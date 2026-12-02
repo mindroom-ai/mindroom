@@ -4,10 +4,19 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
+
+from mindroom.desktop.command_parameters import (
+    reject_unexpected_parameters,
+    required_object_parameter,
+    required_str_parameter,
+)
+from mindroom.desktop.protocol import DesktopProtocolError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+    from mindroom.desktop.protocol import DesktopCommand
 
 MAX_RESULT_CHARS = 32_000
 MAX_RESULT_JSON_BYTES = 24_000
@@ -31,6 +40,62 @@ _LEGACY_UNBOUND_CONTROL_ACTIONS = ("start", "stop", "open")
 ALL_BROWSER_ACTIONS = _OBSERVE_ACTIONS | _CONTROL_ACTIONS
 # Legacy capability fallback set for older bridges that do not advertise stable_targeting=True.
 SUPPORTED_BROWSER_ACTIONS = _OBSERVE_ACTIONS | frozenset(_LEGACY_UNBOUND_CONTROL_ACTIONS)
+
+_PARALLEL_BROWSER_ACTIONS = {
+    "browser_observe": frozenset({"snapshot", "screenshot", "console"}),
+    "browser_control": frozenset({"navigate", "act", "pdf", "dialog", "upload"}),
+}
+# Do not automatically admit new kinds. resize may change a shared Chromium window;
+# close changes lifecycle, and evaluate can run arbitrary page scripts including window operations.
+_PARALLEL_ACT_KINDS = frozenset(
+    {"click", "type", "press", "hover", "drag", "select", "fill", "scroll", "wait", "batch"},
+)
+PARALLEL_EXPLICIT_TARGETS = "parallel_explicit_targets"
+
+
+def browser_command_parameters(parameters: dict[str, object]) -> tuple[str, dict[str, object]]:
+    """Parse the wire envelope shared by browser observe and control commands."""
+    reject_unexpected_parameters(parameters, allowed=frozenset({"browser_action", "browser_parameters"}))
+    return (
+        required_str_parameter(parameters, "browser_action"),
+        required_object_parameter(parameters, "browser_parameters"),
+    )
+
+
+def browser_act_target(parameters: Mapping[str, object], request: Mapping[str, object]) -> str | None:
+    """Resolve the two act target locations, rejecting ambiguous tab identity."""
+    outer = optional_browser_str(parameters, "targetId")
+    inner = optional_browser_str(request, "targetId")
+    if outer is not None and inner is not None and outer != inner:
+        msg = "Conflicting targetId values in act parameters and request."
+        raise PlaywrightBrowserError(msg)
+    return inner or outer
+
+
+def parallel_browser_target(command: DesktopCommand) -> str | None:
+    """Return an explicit tab scheduling key, or None for an exclusive command."""
+    allowed = _PARALLEL_BROWSER_ACTIONS.get(command.action)
+    if allowed is None:
+        return None
+    try:
+        action, parameters = browser_command_parameters(command.parameters)
+        if action not in allowed or ("targetId" in parameters and parameters["targetId"] is None):
+            return None
+        if action == "act":
+            raw_request = parameters.get("request")
+            if not isinstance(raw_request, dict):
+                return None
+            request = cast("dict[str, object]", raw_request)
+            if optional_browser_str(request, "kind") not in _PARALLEL_ACT_KINDS or (
+                "targetId" in request and request["targetId"] is None
+            ):
+                return None
+            target = browser_act_target(parameters, request)
+        else:
+            target = optional_browser_str(parameters, "targetId")
+    except (DesktopProtocolError, PlaywrightBrowserError):
+        return None
+    return target if target is not None and not any(c.isspace() for c in target) else None
 
 
 class PlaywrightBrowserError(RuntimeError):
@@ -195,6 +260,7 @@ __all__ = [
     "MAX_IMAGE_BYTES",
     "MAX_RESULT_CHARS",
     "MAX_RESULT_JSON_BYTES",
+    "PARALLEL_EXPLICIT_TARGETS",
     "STABLE_BROWSER_CONTROL_ACTIONS",
     "SUPPORTED_BROWSER_ACTIONS",
     "BrowserImage",
@@ -202,13 +268,16 @@ __all__ = [
     "BrowserProviderResult",
     "PlaywrightActionOutcomeUnknownError",
     "PlaywrightBrowserError",
+    "browser_act_target",
     "browser_action_requires_control",
+    "browser_command_parameters",
     "browser_provider_capabilities",
     "json_string_size",
     "optional_browser_bool",
     "optional_browser_nonnegative_int",
     "optional_browser_positive_int",
     "optional_browser_str",
+    "parallel_browser_target",
     "reject_unexpected_browser_params",
     "required_browser_str",
     "truncate_result_text",

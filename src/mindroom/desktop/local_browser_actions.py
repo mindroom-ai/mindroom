@@ -14,6 +14,7 @@ from mindroom.desktop.browser_contract import (
     BrowserProviderResult,
     PlaywrightActionOutcomeUnknownError,
     PlaywrightBrowserError,
+    browser_act_target,
     optional_browser_bool,
     optional_browser_nonnegative_int,
     optional_browser_positive_int,
@@ -267,7 +268,6 @@ async def _run_navigate(host: LocalBrowserActionHost, parameters: dict[str, obje
             timeout_ms=pc.DEFAULT_TIMEOUT_MS,
             settle_ms=resolved_settle,
         )
-        host.registry.active_target_id = resolved_id
         obs = await pc.capture_post_action_observation(tab, observation=observation, max_chars=MAX_RESULT_CHARS)
         return title, url, obs
 
@@ -518,14 +518,9 @@ def _parse_act_parameters(
         msg = "Browser parameter request must be an object."
         raise PlaywrightBrowserError(msg)
     request = cast("dict[str, Any]", raw_request)
-    param_target_id = optional_browser_str(parameters, "targetId")
-    request_target_id = pc.clean_str(request.get("targetId"))
-    if param_target_id is not None and request_target_id is not None and param_target_id != request_target_id:
-        msg = "Conflicting targetId values in act parameters and request."
-        raise PlaywrightBrowserError(msg)
     return (
         request,
-        request_target_id or param_target_id,
+        browser_act_target(parameters, request),
         _optional_observation(parameters),
         _optional_settle_ms(parameters),
     )
@@ -552,7 +547,7 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
     """Validate and execute one ``act`` request (or ``batch``) on a bound live tab."""
     request, requested_target_id, observation, settle_ms = _parse_act_parameters(parameters)
     if (
-        request.get("kind") == "close"
+        pc.clean_str(request.get("kind")) == "close"
         and (closed_unattached := await host.close_unattached_tab(requested_target_id)) is not None
     ):
         return BrowserProviderResult(
@@ -570,7 +565,7 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
         host.registry.remove(resolved_id)
 
     async def do_act() -> tuple[str, dict[str, Any]]:
-        kind, extra = await pc.execute_act(
+        return await pc.execute_act(
             tab,
             request,
             on_close=_on_close,
@@ -578,9 +573,6 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
             settle_ms=settle_ms,
             snapshot_max_chars=MAX_RESULT_CHARS,
         )
-        if kind != "close":
-            host.registry.active_target_id = resolved_id
-        return kind, extra
 
     try:
         kind, extra = await host.run_dispatched("act", do_act())

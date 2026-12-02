@@ -1765,6 +1765,86 @@ async def test_active_browser_request_keeps_original_response_owner(transport: A
     assert browser.calls == [("navigate", {"targetUrl": "https://example.org"})]
 
 
+def _browser_command(
+    action: str,
+    sequence: int,
+    target: str,
+    *,
+    kind: str = "batch",
+    session_id: str = "session-1",
+) -> DesktopCommand:
+    control = action == "act"
+    params = {"request": {"kind": kind, "targetId": target}} if control else {"targetId": target}
+    return _command(
+        "browser_control" if control else "browser_observe",
+        request_id=f"request-{sequence}",
+        session_id=session_id,
+        sequence=sequence,
+        parameters={"browser_action": action, "browser_parameters": params},
+    )
+
+
+@pytest.mark.asyncio
+async def test_browser_executor_admits_staggered_tabs_but_never_crosses_a_global_barrier(transport: AsyncMock) -> None:
+    """A second tab can finish while the first blocks; same-tab reads keep FIFO before native work."""
+    entered, release = asyncio.Event(), asyncio.Event()
+    replies: asyncio.Queue[DesktopResponse] = asyncio.Queue()
+    transport.side_effect = lambda *_, content, **_kw: replies.put_nowait(DesktopResponse.from_content(content))
+    provider = FakeProvider()
+
+    class Browser(FakeBrowserProvider):
+        async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
+            self.calls.append((action, parameters))
+            if len(self.calls) == 1:
+                entered.set()
+                await release.wait()
+            if parameters.get("targetId") == "after-barrier":
+                assert ("list_apps", None) in provider.calls
+            return self.result
+
+    browser = Browser()
+    bridge = DesktopBridge(object(), provider, _policy(browser_enabled=True), browser, clock=lambda: NOW_SECONDS)
+    worker = asyncio.create_task(bridge.run())
+    first = _browser_command("snapshot", 1, "tab-a")
+    try:
+        async with asyncio.timeout(3):
+            await bridge.on_to_device_event(_event(first))
+            await entered.wait()
+            await bridge.on_to_device_event(_event(_browser_command("snapshot", 2, "tab-a")))
+            await bridge.on_to_device_event(_event(_browser_command("snapshot", 3, "tab-b")))
+            assert (await replies.get()).request_id == "request-3"
+            await bridge.on_to_device_event(_event(_command("list_apps", request_id="barrier", sequence=4)))
+            await bridge.on_to_device_event(_event(_browser_command("snapshot", 5, "after-barrier")))
+            await bridge.on_to_device_event(_event(first))  # Exact in-flight replay must not dispatch again.
+            await bridge.on_to_device_event(
+                _event(
+                    _command(
+                        "request_status",
+                        request_id="receipt",
+                        sequence=6,
+                        parameters={"request_id": first.request_id},
+                    ),
+                ),
+            )
+            assert (await replies.get()).result["state"] == "running"
+            assert bridge.local_status()["active_action"] == "browser_observe"
+            assert browser.calls == [("snapshot", {"targetId": "tab-a"}), ("snapshot", {"targetId": "tab-b"})]
+            assert ("list_apps", None) not in provider.calls
+            release.set()
+            assert [(await replies.get()).request_id for _ in range(4)] == [
+                "request-1",
+                "request-2",
+                "barrier",
+                "request-5",
+            ]
+            assert bridge.local_status()["active_action"] is None
+    finally:
+        release.set()
+        await bridge.stop()
+        await asyncio.wait_for(worker, 3)
+        bridge.close()
+
+
 @pytest.mark.asyncio
 async def test_browser_screenshot_is_uploaded_as_encrypted_matrix_media(transport: AsyncMock) -> None:
     """Browser-native screenshots use the same encrypted media path as desktop captures."""

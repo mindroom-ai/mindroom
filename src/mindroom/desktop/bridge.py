@@ -29,19 +29,22 @@ from mindroom.desktop.accessibility import (
     state_fingerprint,
 )
 from mindroom.desktop.browser_contract import (
+    PARALLEL_EXPLICIT_TARGETS,
     BrowserImage,
     BrowserProvider,
+    BrowserProviderResult,
     PlaywrightActionOutcomeUnknownError,
     PlaywrightBrowserError,
     browser_action_requires_control,
+    browser_command_parameters,
     browser_provider_capabilities,
+    parallel_browser_target,
 )
 from mindroom.desktop.command_journal import DesktopCommandJournal, controller_journal_key
 from mindroom.desktop.command_parameters import (
     optional_bool_parameter,
     optional_str_parameter,
     reject_unexpected_parameters,
-    required_object_parameter,
     required_str_parameter,
 )
 from mindroom.desktop.file_actions import execute_file
@@ -117,6 +120,7 @@ if TYPE_CHECKING:
     from nio import AuthenticatedToDeviceEvent
 
     from mindroom.desktop.accessibility import AccessibilityState
+    from mindroom.desktop.command_journal import DesktopCommandJournalEntry
     from mindroom.desktop.protocol import EncryptedDesktopMedia
     from mindroom.desktop.shell import DesktopShellRequest
 
@@ -135,6 +139,7 @@ _MAX_FUTURE_SKEW_MS = 30_000
 # Checking a handle is an observation; starting or killing a command has effects that must not repeat.
 _EFFECTFUL_SHELL_ACTIONS = frozenset({"run_shell", "kill_shell"})
 _STOP_DELIVERY_TIMEOUT_SECONDS = 2.0
+_BROWSER_ESCAPE = object()
 _MAX_ERROR_CHARS = 2_048
 _READ_STATE_PARAMETERS: dict[str, frozenset[str]] = {
     "get_app_state": frozenset({"app", "full_state", "window_id", *DESKTOP_APP_STATE_FILTER_PARAMETERS}),
@@ -340,12 +345,16 @@ class DesktopBridge:
     _capacity_available: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _stopped: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _accepting: bool = field(default=True, init=False)
-    _active_action: str | None = field(default=None, init=False)
+    _active_actions: dict[tuple[str, str], str] = field(default_factory=dict, init=False)
     _control_grants: dict[str, _ControlGrant] = field(default_factory=dict, init=False)
     _control_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _user_interrupted_event: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     _interrupted_controllers: set[str] = field(default_factory=set, init=False, repr=False)
-    _active_control_controller: str | None = field(default=None, init=False, repr=False)
+    _active_controls: dict[asyncio.Task[BrowserProviderResult] | None, str] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+    )
     _escape_kill_switch_armed: bool = field(default=False, init=False)
     _hinted_app_sessions: OrderedDict[tuple[str, str, str], None] = field(
         default_factory=OrderedDict,
@@ -397,45 +406,51 @@ class DesktopBridge:
 
     def _is_controller_interrupted(self, controller_key: str) -> bool:
         with self._control_lock:
-            return controller_key in self._interrupted_controllers or self._user_interrupted_event.is_set()
+            return controller_key in self._interrupted_controllers
 
     def _disarm_safety_guards(self) -> None:
         with self._control_lock:
             self._escape_kill_switch_armed = False
-            self._active_control_controller = None
+            self._active_controls.clear()
         try:
             self._escape_monitor.stop(wait=True)
         finally:
             self.display_sleep_assertion.release(force_all=True)
 
     @contextmanager
-    def _active_control_scope(self, controller_key: str) -> Iterator[None]:
-        armed = self._escape_monitor.start()
+    def _active_control_scope(
+        self,
+        controller_key: str,
+        operation: asyncio.Task[BrowserProviderResult] | None = None,
+    ) -> Iterator[None]:
+        first = not self._active_controls
+        armed = self._escape_monitor.start() if first else False
         with self._control_lock:
-            self._user_interrupted_event.clear()
-            self._active_control_controller = controller_key
-            self._escape_kill_switch_armed = armed
+            self._active_controls[operation] = controller_key
+            if first:
+                self._escape_kill_switch_armed = armed
         try:
             with self.display_sleep_assertion:
                 yield
         finally:
             with self._control_lock:
-                if self._user_interrupted_event.is_set():
-                    self._interrupted_controllers.add(controller_key)
+                del self._active_controls[operation]
+                idle = not self._active_controls
+                if idle:
                     self._user_interrupted_event.clear()
-                self._active_control_controller = None
-                self._escape_kill_switch_armed = False
-            self._escape_monitor.stop(wait=False)
+                    self._escape_kill_switch_armed = False
+            if idle:
+                self._escape_monitor.stop(wait=False)
 
     def _on_physical_escape(self) -> None:
         with self._control_lock:
             if not self._escape_kill_switch_armed:
                 return
             self._user_interrupted_event.set()
-            if self._active_control_controller is not None:
-                self._interrupted_controllers.add(self._active_control_controller)
-            self._escape_kill_switch_armed = False
-        self._escape_monitor.stop(wait=False)
+            for operation, key in self._active_controls.items():
+                if operation is not None and key not in self._interrupted_controllers:
+                    operation.get_loop().call_soon_threadsafe(operation.cancel, _BROWSER_ESCAPE)
+            self._interrupted_controllers.update(self._active_controls.values())
         logger.info("desktop_control_interrupted_by_user_escape")
 
     def _match_controller(self, event: AuthenticatedToDeviceEvent) -> str | None:
@@ -536,53 +551,91 @@ class DesktopBridge:
                 self._response_available.set()
 
     async def execute_pending(self, *, shell_starts: bool) -> None:
-        """Execute one lane's admitted work serially while Matrix polling remains independent.
-
-        Shell starts have their own lane: approval can take the whole command lifetime, and status,
-        handle checks, and every other action must keep answering meanwhile.
-        """
+        """Drain admitted work, with shell approval independent of the desktop executor."""
         lock = self._shell_start_lock if shell_starts else self._execution_lock
         if lock.locked():
             return
         async with lock:
-            for entry in self._journal.queued(all_controllers=True):
-                if not self._accepting:
+            if shell_starts:
+                for entry in self._journal.queued(all_controllers=True):
+                    if not self._accepting:
+                        break
+                    if entry.command is not None and entry.command.action == "run_shell":
+                        await self._execute_entry(entry)
+            else:
+                await self._drain_desktop()
+
+    async def _drain_desktop(self) -> None:  # noqa: C901
+        active: dict[str, tuple[str, str]] = {}
+
+        async def execute_tab(entry: DesktopCommandJournalEntry, target: str) -> None:
+            try:
+                await self._execute_entry(entry)
+            finally:
+                del active[target]
+                self._work_available.set()
+
+        async with asyncio.TaskGroup() as group:
+            while True:
+                self._work_available.clear()
+                if self._accepting:
+                    for entry in self._journal.queued(all_controllers=True):
+                        command = entry.command
+                        assert command is not None
+                        entry_key = (entry.controller_key, command.request_id)
+                        if command.action == "run_shell" or entry_key in active.values():
+                            continue
+                        target = parallel_browser_target(command)
+                        # A recovery snapshot waits until interrupted controls have exited.
+                        if command.parameters.get("browser_action") == "snapshot" and self._is_controller_interrupted(
+                            entry.controller_key,
+                        ):
+                            target = None
+                        if target is None:
+                            if not active:
+                                await self._execute_entry(entry)
+                                self._work_available.set()
+                            break  # The first global entry is a barrier, even while it cannot start.
+                        if target not in active:
+                            active[target] = entry_key
+                            group.create_task(execute_tab(entry, target), name=f"desktop_tab:{target}")
+                if not active and not self._work_available.is_set():
                     break
-                command = entry.command
-                assert command is not None
-                if (command.action == "run_shell") != shell_starts:
-                    continue
-                controller_key = entry.controller_key
-                in_flight_key = (controller_key, command.request_id)
-                self._in_flight.add(in_flight_key)
-                if not shell_starts:
-                    self._active_action = command.action
-                started_at = self.monotonic_clock()
-                try:
-                    response = await self._process(command, entry.command_fingerprint, controller_key)
-                    response = replace(
-                        response,
-                        result={
-                            **response.result,
-                            "metrics": response_metrics(
-                                elapsed_ms=max(0, round((self.monotonic_clock() - started_at) * 1000)),
-                                structured_bytes=len(json.dumps(response.result, ensure_ascii=False).encode()),
-                                screenshot_bytes=response.screenshot.size if response.screenshot is not None else 0,
-                            ),
-                        },
-                    )
-                    self._journal.remember_response(command, entry.command_fingerprint, response, controller_key)
-                    self._response_available.set()
-                    logger.info(
-                        "desktop_command_completed",
-                        request_id=command.request_id,
-                        action=command.action,
-                        ok=response.ok,
-                    )
-                finally:
-                    self._in_flight.discard(in_flight_key)
-                    if not shell_starts:
-                        self._active_action = None
+                await self._work_available.wait()  # Admission or completion can make a tab runnable.
+
+    async def _execute_entry(self, entry: DesktopCommandJournalEntry) -> None:
+        command = entry.command
+        assert command is not None
+        controller_key = entry.controller_key
+        in_flight_key = (controller_key, command.request_id)
+        self._in_flight.add(in_flight_key)
+        if command.action != "run_shell":
+            self._active_actions[in_flight_key] = command.action
+        started_at = self.monotonic_clock()
+        try:
+            response = await self._process(command, entry.command_fingerprint, controller_key)
+            response = replace(
+                response,
+                result={
+                    **response.result,
+                    "metrics": response_metrics(
+                        elapsed_ms=max(0, round((self.monotonic_clock() - started_at) * 1000)),
+                        structured_bytes=len(json.dumps(response.result, ensure_ascii=False).encode()),
+                        screenshot_bytes=response.screenshot.size if response.screenshot is not None else 0,
+                    ),
+                },
+            )
+            self._journal.remember_response(command, entry.command_fingerprint, response, controller_key)
+            self._response_available.set()
+            logger.info(
+                "desktop_command_completed",
+                request_id=command.request_id,
+                action=command.action,
+                ok=response.ok,
+            )
+        finally:
+            self._in_flight.discard(in_flight_key)
+            self._active_actions.pop(in_flight_key, None)
 
     async def deliver_pending(self) -> bool:
         """Retry exact recorded results without running desktop work again."""
@@ -663,7 +716,7 @@ class DesktopBridge:
             "gui_mode": status["gui_mode"] if self._accepting else "stopped",
             "lease_expires_at_ms": expires_at_ms,
             "lease_remaining_seconds": remaining,
-            "active_action": self._active_action,
+            "active_action": next(iter(self._active_actions.values()), None),
             "shell": shell_status(self.shell),
             "controllers": {key: self._controller_local_status(key) for key in self._controllers},
         }
@@ -757,9 +810,10 @@ class DesktopBridge:
             raise ValueError(msg)
         target = self._primary_controller_key() if controller_key is None else self._require_controller(controller_key)
         with self._control_lock:
+            if target in self._interrupted_controllers and target in self._active_controls.values():
+                msg = "Wait for interrupted desktop control to finish before granting control again."
+                raise ValueError(msg)
             self._interrupted_controllers.discard(target)
-            if not self._interrupted_controllers and self._active_control_controller is None:
-                self._user_interrupted_event.clear()
             self._control_grants[target] = _ControlGrant(
                 deadline=math.inf if duration_seconds is None else self.monotonic_clock() + duration_seconds,
                 expires_at_ms=None if duration_seconds is None else round((self.clock() + duration_seconds) * 1000),
@@ -826,7 +880,8 @@ class DesktopBridge:
         with self._control_lock:
             for key in invalidated_keys:
                 self._control_grants.pop(key, None)
-                self._interrupted_controllers.discard(key)
+                if key not in self._active_controls.values():
+                    self._interrupted_controllers.discard(key)
         if self.shell is not None:
             for key in invalidated_keys:
                 self.shell.revoke(controller_key=key)
@@ -1582,7 +1637,7 @@ class DesktopBridge:
         if not self.policy.browser_enabled or self.browser_provider is None:
             return "Playwright browser extension support is disabled on this desktop bridge."
         try:
-            browser_action, _browser_parameters = _browser_command_parameters(command.parameters)
+            browser_action, _browser_parameters = browser_command_parameters(command.parameters)
             requires_control = browser_action_requires_control(browser_action)
         except (DesktopProtocolError, PlaywrightBrowserError) as exc:
             return str(exc)
@@ -1599,8 +1654,44 @@ class DesktopBridge:
             return _Execution(await execute_file(self.filesystem, command))
         if command.action in DESKTOP_SHELL_ACTIONS:
             return _Execution(await execute_shell(self.client, self.shell, command, controller_key=controller_key))
+        if command.action in DESKTOP_BROWSER_ACTIONS:
+            return await self._execute_browser(command, controller_key)
         self._live_scope(controller_key)
         return await self._execute_desktop(prepared, controller_key)
+
+    async def _execute_browser(self, command: DesktopCommand, controller_key: str) -> _Execution | DesktopResponse:
+        action, parameters = browser_command_parameters(command.parameters)
+        browser = self.browser_provider
+        assert browser is not None  # Checked by _browser_policy_error.
+        if command.action == "browser_control":
+            if self.provider is None:
+                msg = "Desktop GUI is unavailable for browser control."
+                raise DesktopProtocolError(msg)
+            result = None
+            task = asyncio.create_task(browser.execute(action, parameters), name="desktop_browser_control")
+            with self._active_control_scope(controller_key, task):
+                try:
+                    result = await task
+                except asyncio.CancelledError as exc:
+                    owner = asyncio.current_task()
+                    if exc.args != (_BROWSER_ESCAPE,) or (owner is not None and owner.cancelling()):
+                        raise
+                if result is None or self._is_controller_interrupted(controller_key):
+                    return self._user_interrupted_response(
+                        command,
+                        extra={"action": command.action, "action_outcome": "unknown"},
+                    )
+        else:
+            reobserve = action == "snapshot" and self._is_controller_interrupted(controller_key)
+            if reobserve:
+                with self._control_lock:
+                    if self._interrupted_controllers.intersection(self._active_controls.values()):
+                        return self._user_interrupted_response(command)
+            result = await browser.execute(action, parameters)
+            if reobserve:
+                with self._control_lock:
+                    self._interrupted_controllers.discard(controller_key)
+        return _Execution({**result.payload, PARALLEL_EXPLICIT_TARGETS: True}, browser_image=result.image)
 
     def _gui_permission_error(self, command: DesktopCommand, *, mode: DesktopObservationMode) -> str | None:
         missing = missing_macos_desktop_permissions()
@@ -1651,16 +1742,6 @@ class DesktopBridge:
         command = prepared.command
         mode = prepared.mode
         parameters = command.parameters
-        if command.action in DESKTOP_BROWSER_ACTIONS:
-            browser_action, browser_parameters = _browser_command_parameters(parameters)
-            if self.browser_provider is None:
-                msg = "Playwright browser extension support is disabled on this desktop bridge."
-                raise DesktopProtocolError(msg)
-            if command.action == "browser_control" and self.provider is None:
-                msg = "Desktop GUI is unavailable for browser control."
-                raise DesktopProtocolError(msg)
-            browser_result = await self.browser_provider.execute(browser_action, browser_parameters)
-            return _Execution(browser_result.payload, browser_image=browser_result.image)
         if command.action == "status":
             reject_unexpected_parameters(parameters, allowed=frozenset())
             return await self._status_execution(command, controller_key)
@@ -2373,7 +2454,7 @@ class DesktopBridge:
         else:
             _, expires_at_ms = self._top_level_lease_summary()
         if self.policy.browser_enabled and self.browser_provider is not None:
-            browser_caps = browser_provider_capabilities(self.browser_provider)
+            browser_caps = {**browser_provider_capabilities(self.browser_provider), PARALLEL_EXPLICIT_TARGETS: True}
             if browser_caps.get("stable_targeting") is True:
                 browser_caps["hint"] = _CHROMIUM_BROWSER_HINT
             status["browser"] = browser_caps
@@ -2553,8 +2634,6 @@ class DesktopBridge:
         if command.action in _READ_STATE_PARAMETERS:
             with self._control_lock:
                 self._interrupted_controllers.discard(controller_key)
-                if not self._interrupted_controllers and self._active_control_controller is None:
-                    self._user_interrupted_event.clear()
         return success_response(command, result=candidate, screenshot=screenshot)
 
     @staticmethod
@@ -2849,17 +2928,6 @@ def _command_fingerprint(command: DesktopCommand) -> str:
         sort_keys=True,
     ).encode()
     return hashlib.sha256(encoded).hexdigest()
-
-
-def _browser_command_parameters(parameters: dict[str, object]) -> tuple[str, dict[str, object]]:
-    reject_unexpected_parameters(
-        parameters,
-        allowed=frozenset({"browser_action", "browser_parameters"}),
-    )
-    return (
-        required_str_parameter(parameters, "browser_action"),
-        required_object_parameter(parameters, "browser_parameters"),
-    )
 
 
 __all__ = ["DesktopBridge", "DesktopBridgePolicy", "DesktopControllerPolicy"]
