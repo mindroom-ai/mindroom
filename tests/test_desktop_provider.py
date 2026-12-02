@@ -338,6 +338,11 @@ class FakeAccessibilityBackend:
             allow_xpc_panel=self.allow_xpc_panel,
         )
 
+    def paste_selected_text(self, app_id: str, state_id: str, text: str, *, target: KeyboardTarget) -> bool:
+        """Report that the test backend must use clipboard paste."""
+        del app_id, state_id, text, target
+        return False
+
     def perform_menu_shortcut(
         self,
         app_id: str,
@@ -346,8 +351,10 @@ class FakeAccessibilityBackend:
         *,
         target: KeyboardTarget | None = None,
         is_xpc_panel: bool = False,
+        allow_activation: bool = True,
     ) -> bool:
         """Record menu shortcut dispatch and optionally run the target guard."""
+        del allow_activation
         self.calls.append(("perform_menu_shortcut", (app_id, state_id, tuple(keys))))
         self.menu_shortcut_xpc_flags.append(is_xpc_panel)
         if self.menu_shortcut_result and target is not None:

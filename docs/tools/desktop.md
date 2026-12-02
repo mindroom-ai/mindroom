@@ -312,7 +312,9 @@ Locally, the bridge keeps command arguments and outcomes, including shell comman
 
 On macOS, `get_app_state` returns the app's accessibility tree with roles, names, values, bounds, and available actions, plus a screenshot of the app window.
 The agent normally acts on an element from that state instead of guessing a coordinate, and every completed action returns fresh state for the next step by default.
-On macOS, app screenshots and actions run in the background without bringing the selected app to the front or moving the physical cursor, including when the window is covered by other windows or on another Space.
+On macOS, app screenshots and routine input run in the background without bringing the selected app to the front or moving the physical cursor, including when the window is covered by other windows or on another Space.
+If an inactive app disables a requested Command menu shortcut, some shortcuts and rich-text paste can briefly bring the app forward, perform the shortcut only if it becomes enabled, and restore the previously active app.
+Plain-text paste and Command+A do not use this foreground fallback.
 
 `desktop_read(action=...)` provides read-only observation actions: `status` (screen, lease, enabled capabilities, pending shell request, auto-approval time, and the caller's shell handles), `list_apps`, `get_app_state`, `screenshot`, and `request_status` (see [Uncertain Outcomes](#uncertain-outcomes)).
 With `return_attachment=true`, `screenshot` also returns an `att_*` handle that `matrix_message` can send in the same turn.

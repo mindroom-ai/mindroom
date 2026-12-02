@@ -2122,6 +2122,7 @@ def test_provider_paste_aborts_on_escape_and_restores_clipboard(monkeypatch: pyt
             window=WINDOW,
         ),
         perform_menu_shortcut=_fail_if_sent,
+        paste_selected_text=lambda *_args, **_kwargs: False,
     )
     provider = PyAutoGuiDesktopProvider(
         allowed_app_ids=frozenset({APP_ID}),

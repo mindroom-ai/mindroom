@@ -6470,6 +6470,7 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
             keys: list[str],
             element_index: int | None = None,
             allow_window_fallback: bool = False,
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             target = (
                 backend.prepare_element_keypress(app_id, state_id, element_index)
@@ -6483,6 +6484,7 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
                 keys=keys,
                 element_index=element_index,
                 allow_window_fallback=allow_window_fallback,
+                is_interrupted=is_interrupted,
             )
 
         def click(
@@ -6678,6 +6680,7 @@ class _DiffWindowBatchProvider(FakeProvider):
         keys: list[str],
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         if ("keypress", self._next_call("keypress")) in self.fail_on_call:
             raise self.fail_on_call[("keypress", self.call_counts["keypress"])]
@@ -6687,6 +6690,7 @@ class _DiffWindowBatchProvider(FakeProvider):
             keys=keys,
             element_index=element_index,
             allow_window_fallback=allow_window_fallback,
+            is_interrupted=is_interrupted,
         )
 
 
@@ -6805,6 +6809,7 @@ def _mac_multi_window_batch_harness(
             keys: list[str],
             element_index: int | None = None,
             allow_window_fallback: bool = False,
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             target = (
                 backend.prepare_element_keypress(app_id, state_id, element_index)
@@ -6818,6 +6823,7 @@ def _mac_multi_window_batch_harness(
                 keys=keys,
                 element_index=element_index,
                 allow_window_fallback=allow_window_fallback,
+                is_interrupted=is_interrupted,
             )
 
     provider = _MacBatchProvider()
@@ -7490,6 +7496,7 @@ def _mac_autowait_cross_pr_harness(
             keys: list[str],
             element_index: int | None = None,
             allow_window_fallback: bool = False,
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             target = (
                 backend.prepare_element_keypress(app_id, state_id, element_index)
@@ -7503,6 +7510,7 @@ def _mac_autowait_cross_pr_harness(
                 keys=keys,
                 element_index=element_index,
                 allow_window_fallback=allow_window_fallback,
+                is_interrupted=is_interrupted,
             )
 
     bridge = DesktopBridge(

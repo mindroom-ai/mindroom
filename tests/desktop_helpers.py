@@ -423,8 +423,10 @@ class FakeProvider:
         keys: list[str],
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record fallback or element-targeted keypress."""
+        del is_interrupted
         if element_index is None:
             self.calls.append(("keypress", (app_id, state_id, keys)))
         else:

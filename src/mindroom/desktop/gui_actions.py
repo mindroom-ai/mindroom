@@ -261,6 +261,7 @@ async def execute_fallback_control(
             app_id=app_id,
             state_id=state_id,
             keys=_required_str_list_parameter(parameters, "keys"),
+            is_interrupted=is_interrupted,
             **target_kwargs,  # ty: ignore[invalid-argument-type]
         )
     else:

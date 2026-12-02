@@ -36,6 +36,7 @@ from mindroom.desktop.accessibility import (
     matches_wait_condition,
     state_fingerprint,
 )
+from mindroom.desktop.os_safety import UserInterruptedError
 
 
 class FakeOpenConfiguration:
@@ -140,6 +141,9 @@ class FakeWorkspace:
 
     def runningApplications(self) -> list[FakeRunningApplication]:
         return self.applications
+
+    def frontmostApplication(self) -> FakeRunningApplication | None:
+        return next((app for app in self.applications if app.isActive()), None)
 
     def URLForApplicationWithBundleIdentifier_(self, bundle_identifier: str) -> object | None:
         self.url_queries.append(bundle_identifier)
@@ -3319,6 +3323,97 @@ def test_mac_perform_menu_shortcut_matches_modifiers_skips_disabled_guards_and_f
         backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "z"), target=target)
     services.attributes[("app", 42)] = {}
     assert backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "z"), target=target) is False
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_activations", "expected_press"),
+    [
+        ("enabled-after-activation", [42, 7], True),
+        ("still-disabled", [42, 7], False),
+        ("already-active", [], False),
+        ("no-matching-item", [], False),
+        ("select-all", [], False),
+        ("xpc", [], False),
+        ("activation-opt-out", [], False),
+        ("interrupted-before", [], False),
+        ("interrupted-after", [42, 7], False),
+        ("user-switched", [42], True),
+    ],
+)
+def test_mac_menu_shortcut_activates_only_for_disabled_match_and_restores_foreground(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    expected_activations: list[int],
+    expected_press: bool,
+) -> None:
+    """Model an inactive native menu whose enabled state is not validated until activation."""
+    backend, services, workspace = _fake_mac_backend()
+    application = workspace.applications[0]
+    application.active = mode == "already-active"
+    previous = FakeRunningApplication(pid=7, active=not application.active, bundle_id="com.example.Previous")
+    other = FakeRunningApplication(pid=8, active=False, bundle_id="com.example.Other")
+    workspace.applications.extend([previous, other])
+    services.attributes.update(
+        {
+            ("app", 42): {"AXMenuBar": "menubar"},
+            "menubar": {"role": "AXMenuBar", "children": ["file-bar"]},
+            "file-bar": {"role": "AXMenuBarItem", "enabled": False, "children": ["file-menu"]},
+            "file-menu": {"role": "AXMenu", "children": ["menu-item"]},
+            "menu-item": {
+                "role": "AXMenuItem",
+                "AXMenuItemCmdChar": "A" if mode == "select-all" else "S",
+                "enabled": False,
+            },
+        },
+    )
+    activations: list[int] = []
+
+    def activate(app: FakeRunningApplication) -> None:
+        activations.append(app.pid)
+        for running in workspace.applications:
+            running.active = running is app
+        if app is application and mode != "still-disabled":
+            services.attributes["file-bar"]["enabled"] = True
+            services.attributes["menu-item"]["enabled"] = True
+
+    application.activation_hook = lambda: activate(application)
+    previous.activation_hook = lambda: activate(previous)
+    state = backend.get_app_state("com.example.Editor")
+
+    def check() -> None:
+        if mode == "interrupted-before" or (mode == "interrupted-after" and application.isActive()):
+            raise UserInterruptedError(input_sent=False)
+
+    def on_settle(_delay: float) -> None:
+        assert application.isActive()
+        assert services.performed_actions == [("menu-item", "AXPress")]
+        if mode == "user-switched":
+            other.active, application.active = True, False
+
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", on_settle)
+    target = KeyboardTarget(guard=check, process_id=42, window=state.window)
+    key = {"no-matching-item": "z", "select-all": "a"}.get(mode, "s")
+
+    def press() -> bool:
+        return backend.perform_menu_shortcut(
+            state.app_id,
+            state.state_id,
+            ("command", key),
+            target=target,
+            is_xpc_panel=mode == "xpc",
+            allow_activation=mode != "activation-opt-out",
+        )
+
+    if mode.startswith("interrupted-"):
+        with pytest.raises(UserInterruptedError) as error:
+            press()
+        assert not error.value.input_sent
+    else:
+        assert press() is expected_press
+    assert activations == expected_activations
+    assert bool(services.performed_actions) is expected_press
+    expected_frontmost = {"user-switched": other, "already-active": application}.get(mode, previous)
+    assert workspace.frontmostApplication() is expected_frontmost
 
 
 def test_mac_menu_shortcut_prioritizes_edit_menu_depth_first_past_large_menus(
