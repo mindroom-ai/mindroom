@@ -997,12 +997,11 @@ final class DesktopControlStoreTests: XCTestCase {
     }
 
     func testLaunchDoesNotTrustOrMigratePlaintextConsent() async throws {
-        let suite = "DesktopControlStoreTests.\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = try isolatedConsentDefaults()
         let saved = fullControlStatus(bridge: "stopped")
         defaults.set(try XCTUnwrap(saved.pairingIdentity), forKey: "desktopFullControlPairing")
         defaults.set(true, forKey: "desktopFullControlAddedLoginItem")
+        defaults.set(saved.pairingIdentity, forKey: "desktopFullControlPendingClear")
         let consent = FakeFullControlConsentStore()
         let login = FakeLoginItem()
         var requests: [String] = []
@@ -1019,6 +1018,37 @@ final class DesktopControlStoreTests: XCTestCase {
         XCTAssertFalse(store.fullControl)
         XCTAssertNil(consent.record)
         XCTAssertTrue(login.changes.isEmpty)
+    }
+
+    func testFailedConsentLoadPausesFullControlAndKeepsRevokeAvailable() async throws {
+        for failure in [FullControlConsentLoadResult.failed(errSecNotAvailable), .corrupted] {
+            let saved = fullControlStatus(bridge: "stopped")
+            let consent = try FakeFullControlConsentStore(pairedWith: saved)
+            consent.loadResult = failure
+            var requests: [String] = []
+            let store = DesktopControlStore(request: { action, _, _ in
+                requests.append(action)
+                return try self.response(status: saved)
+            }, defaults: try isolatedConsentDefaults(), loginItem: FakeLoginItem().item, consentStore: consent)
+
+            store.refreshAtLaunch()
+            await waitUntilIdle(store)
+            XCTAssertEqual(requests, ["status"])
+            XCTAssertFalse(store.fullControl)
+            XCTAssertTrue(store.fullControlLoadFailed)
+            XCTAssertTrue(store.canRevokeControl)
+            XCTAssertTrue(store.errorMessage?.contains("Could not read saved full control consent from Keychain") == true)
+            XCTAssertTrue(store.recovery?.contains("Use Revoke") == true)
+
+            store.revokeControl()
+            await waitUntilIdle(store)
+            XCTAssertEqual(requests, ["status", "revoke_control"])
+            XCTAssertEqual(consent.clearCalls, 1)
+            XCTAssertNil(consent.record)
+            XCTAssertFalse(store.fullControlLoadFailed)
+            XCTAssertFalse(store.canRevokeControl)
+            XCTAssertNil(store.errorMessage)
+        }
     }
 
     func testLaunchWithoutFullControlOrWithMissingPermissionsNeverStartsAccess() async throws {
@@ -1093,6 +1123,56 @@ final class DesktopControlStoreTests: XCTestCase {
             XCTAssertFalse(store.fullControl, "Consent clears at once either way")
             XCTAssertEqual(store.errorMessage, shown ? "Revoke failed." : nil)
         }
+    }
+
+    func testRevokingAStoppedBridgeIsSilentExceptForKeychainClearFailure() async throws {
+        let stopped = fullControlStatus(bridge: "stopped")
+        let notRunningErrors: [DesktopBridgeProcessError] = [
+            .notRunning, .helper(DesktopBridgeErrorPayload(
+                code: "not_running", message: "The desktop bridge is not running.", recovery: nil, retryable: false
+            )),
+        ]
+        for notRunning in notRunningErrors {
+            for clearFails in [false, true] {
+                let consent = try FakeFullControlConsentStore(pairedWith: stopped)
+                if clearFails { consent.clearError = .storageFailure(errSecNotAvailable) }
+                var requests: [String] = []
+                let store = DesktopControlStore(request: { action, _, _ in
+                    requests.append(action)
+                    if action == "revoke_control" { throw notRunning }
+                    return try self.response(status: stopped)
+                }, defaults: try isolatedConsentDefaults(), loginItem: FakeLoginItem().item, consentStore: consent)
+
+                store.stop()
+                await waitUntilIdle(store)
+                store.revokeControl()
+                await waitUntilIdle(store)
+
+                XCTAssertEqual(requests, ["stop", "revoke_control"])
+                XCTAssertEqual(consent.clearCalls, 1)
+                XCTAssertEqual(store.fullControl, clearFails)
+                XCTAssertEqual(store.errorMessage, clearFails
+                    ? "Could not remove full control consent from Keychain (\(errSecNotAvailable))." : nil)
+            }
+        }
+    }
+
+    func testRevokingATimedLeaseSkipsKeychain() async throws {
+        let helper = DesktopBridgeProcess()
+        let running = fullControlStatus(bridge: "control")
+        let consent = FakeFullControlConsentStore()
+        var requests: [String] = []
+        let store = DesktopControlStore(helper: helper, request: { action, _, _ in
+            requests.append(action)
+            return try self.response(status: running)
+        }, defaults: try isolatedConsentDefaults(), loginItem: FakeLoginItem().item, consentStore: consent)
+        try await publish(running, through: helper, to: store)
+
+        store.revokeControl()
+        await waitUntilIdle(store)
+        XCTAssertEqual(requests, ["revoke_control"])
+        XCTAssertEqual(consent.clearCalls, 0)
+        XCTAssertNil(store.errorMessage)
     }
 
     func testAnotherPairingOrLosingThePrimaryScreenForgetsFullControl() async throws {
@@ -1281,7 +1361,7 @@ final class DesktopControlStoreTests: XCTestCase {
             let store = DesktopControlStore(helper: helper, request: { action, _, _ in
                 XCTFail("Unexpected bridge request: \(action)")
                 return [:]
-            }, loginItem: login.item, consentStore: consent)
+            }, defaults: try isolatedConsentDefaults(), loginItem: login.item, consentStore: consent)
             try await publish(saved, through: helper, to: store)
             store.turnOnFullControl(approved: try XCTUnwrap(saved.pairingIdentity))
             await waitUntilIdle(store)
@@ -1294,6 +1374,48 @@ final class DesktopControlStoreTests: XCTestCase {
             XCTAssertEqual(store.errorMessage, "Could not save full control consent in Keychain (-1).")
             XCTAssertNotNil(store.recovery)
         }
+    }
+
+    func testPendingConsentRemovalSurvivesColdLaunchAndRetriesKeychainDeletion() async throws {
+        let defaults = try isolatedConsentDefaults()
+        let key = "desktopFullControlPendingClear"
+        let saved = fullControlStatus(bridge: "stopped")
+        let consent = try FakeFullControlConsentStore(pairedWith: saved, addedLoginItem: true)
+        let record = try XCTUnwrap(consent.record)
+        consent.clearError = .storageFailure(errSecNotAvailable)
+        let login = FakeLoginItem(enabled: true)
+        var requests: [String] = []
+        let request: DesktopControlStore.Request = { action, _, _ in
+            requests.append(action)
+            return try self.response(status: saved)
+        }
+
+        let first = DesktopControlStore(request: request, defaults: defaults, loginItem: login.item, consentStore: consent)
+        first.revokeControl()
+        await waitUntilIdle(first)
+        XCTAssertEqual(first.fullControlState, .pendingClear(record))
+        XCTAssertEqual(defaults.string(forKey: key), record.pairingIdentity)
+        XCTAssertEqual(requests, ["revoke_control"])
+        requests.removeAll()
+
+        let second = DesktopControlStore(request: request, defaults: defaults, loginItem: login.item, consentStore: consent)
+        second.refreshAtLaunch()
+        await waitUntilIdle(second)
+        XCTAssertEqual(second.fullControlState, .pendingClear(record))
+        XCTAssertTrue(second.canRevokeControl)
+        XCTAssertEqual(second.errorMessage, first.errorMessage)
+        XCTAssertEqual(requests, ["status"])
+        XCTAssertEqual(consent.clearCalls, 2)
+        XCTAssertTrue(login.changes.isEmpty)
+
+        consent.clearError = nil
+        let third = DesktopControlStore(request: request, defaults: defaults, loginItem: login.item, consentStore: consent)
+        XCTAssertEqual(third.fullControlState, .off)
+        XCTAssertEqual(consent.clearCalls, 3)
+        XCTAssertNil(consent.record)
+        XCTAssertNil(defaults.string(forKey: key))
+        XCTAssertEqual(login.changes, [false])
+        XCTAssertNil(third.errorMessage)
     }
 
     func testKeychainClearFailureRevokesButStaysActionableUntilRetrySucceeds() async throws {
@@ -1313,7 +1435,7 @@ final class DesktopControlStoreTests: XCTestCase {
             let store = DesktopControlStore(helper: helper, request: { action, _, _ in
                 requests.append(action)
                 return try self.response(status: action == "status" ? stopped : saved)
-            }, loginItem: login.item, consentStore: consent)
+            }, defaults: try isolatedConsentDefaults(), loginItem: login.item, consentStore: consent)
 
             if viaSwitch { store.turnOffFullControl() } else { store.revokeControl() }
             await waitUntilIdle(store)
@@ -1347,6 +1469,32 @@ final class DesktopControlStoreTests: XCTestCase {
         }
     }
 
+    func testChangedPairingInStopResponsePreventsSavingAppsForFullControl() async throws {
+        let helper = DesktopBridgeProcess()
+        let running = fullControlStatus(bridge: "observe_only", apps: ["com.example.Editor"])
+        let stopped = fullControlStatus(bridge: "stopped", apps: ["com.example.Editor"], agentNames: ["other"])
+        let consent = FakeFullControlConsentStore()
+        var requests: [String] = []
+        let store = DesktopControlStore(helper: helper, request: { action, _, _ in
+            requests.append(action)
+            return try self.response(status: stopped)
+        }, defaults: try isolatedConsentDefaults(), loginItem: FakeLoginItem().item, consentStore: consent)
+        try await publish(running, through: helper, to: store)
+        XCTAssertFalse(store.canRevokeControl)
+
+        store.turnOnFullControl(approved: try XCTUnwrap(running.pairingIdentity))
+        XCTAssertTrue(store.canRevokeControl, "The staged activation can be revoked during stop")
+        await waitUntilIdle(store)
+
+        XCTAssertEqual(requests, ["stop"])
+        XCTAssertEqual(store.selectedAppIDs, Set(running.savedAppIDs))
+        XCTAssertFalse(store.fullControl)
+        XCTAssertFalse(store.canRevokeControl)
+        XCTAssertEqual(consent.clearCalls, 1)
+        XCTAssertNil(consent.record)
+        XCTAssertEqual(store.errorMessage, "The connection changed, so full control was not turned on. Review it and try again.")
+    }
+
     func testAppSaveFailureRollsBackFullControlConsentAndDraft() async throws {
         for clearError in [nil, FullControlConsentStoreError.storageFailure(errSecNotAvailable)] {
             let helper = DesktopBridgeProcess()
@@ -1362,7 +1510,7 @@ final class DesktopControlStoreTests: XCTestCase {
                 throw DesktopBridgeProcessError.helper(DesktopBridgeErrorPayload(
                     code: "revision_conflict", message: "Apps were not saved.", recovery: nil, retryable: true
                 ))
-            }, loginItem: login.item, consentStore: consent)
+            }, defaults: try isolatedConsentDefaults(), loginItem: login.item, consentStore: consent)
             try await publish(saved, through: helper, to: store)
 
             store.turnOnFullControl(approved: approved)
@@ -1401,6 +1549,7 @@ final class DesktopControlStoreTests: XCTestCase {
         store.turnOnFullControl(approved: try XCTUnwrap(initial.pairingIdentity))
         await waitFor { releaseSave != nil }
         XCTAssertNotNil(consent.record)
+        XCTAssertTrue(store.canRevokeControl)
         store.revokeControl()
         await waitFor { requests.count == 2 }
         releaseSave?.resume()
@@ -1522,6 +1671,12 @@ final class DesktopControlStoreTests: XCTestCase {
     /// A quiet revoke is not a store operation, so tests wait for its request instead of for idleness.
     private func waitFor(_ condition: () -> Bool) async {
         for _ in 0 ..< 500 where !condition() { await Task.yield() }
+    }
+
+    private func isolatedConsentDefaults() throws -> UserDefaults {
+        let suite = "DesktopControlStoreTests.\(UUID())"
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        return try XCTUnwrap(UserDefaults(suiteName: suite))
     }
 
     private func addingSecondaryController(to status: DesktopStatus) throws -> [DesktopControllerConfigStatus] {
@@ -1656,8 +1811,10 @@ final class DesktopControlStoreTests: XCTestCase {
 private final class FakeFullControlConsentStore: FullControlConsentStore {
     let isAvailable: Bool
     var record: FullControlConsentRecord?
+    var loadResult: FullControlConsentLoadResult?
     var saveError: FullControlConsentStoreError?
     var clearError: FullControlConsentStoreError?
+    private(set) var clearCalls = 0
 
     init(isAvailable: Bool = true) { self.isAvailable = isAvailable }
 
@@ -1667,7 +1824,8 @@ private final class FakeFullControlConsentStore: FullControlConsentStore {
     }
 
     func load() -> FullControlConsentLoadResult {
-        isAvailable ? record.map(FullControlConsentLoadResult.loaded) ?? .notFound : .unavailable
+        if let loadResult { return loadResult }
+        return isAvailable ? record.map(FullControlConsentLoadResult.loaded) ?? .notFound : .unavailable
     }
 
     func save(_ record: FullControlConsentRecord) throws {
@@ -1676,6 +1834,7 @@ private final class FakeFullControlConsentStore: FullControlConsentStore {
     }
 
     func clear() throws {
+        clearCalls += 1
         if let clearError { throw clearError }
         record = nil
     }

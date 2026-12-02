@@ -126,6 +126,9 @@ struct DesktopControlView: View {
                 }
             }
             if store.fullControl || (store.status.hasSavedConnection && !store.needsPairing) { fullControlToggle }
+            if store.fullControlLoadFailed || store.activatingFullControl != nil {
+                Button("Revoke Now", role: .destructive) { store.revokeControl() }
+            }
             if store.isBusy {
                 HStack { ProgressView().controlSize(.small); Text("Working… Complete any browser sign-in that opens.").font(.callout) }
             }
@@ -152,7 +155,7 @@ struct DesktopControlView: View {
             )).disabled(!store.fullControl && (store.isBusy || store.hasAccessChanges || !canPersist))
             Group {
                 if case .pendingClear = store.fullControlState {
-                    Text("Turn off Full Control again to remove its consent from Keychain before restarting MindRoom.")
+                    Text("Turn off Full Control again to finish removing saved consent from Keychain.")
                         .font(.callout)
                 } else if !canPersist {
                     Text(DesktopControlStore.fullControlKeychainRequirement).font(.caption)
@@ -472,8 +475,8 @@ struct DesktopControlView: View {
     }
 
     private var primaryFullControlAgents: String {
-        (store.status.effectiveControllers?.first?.allowedAgentNames ?? store.status.config.allowedAgentNames ?? [])
-            .joined(separator: ", ")
+        let agents = store.status.effectiveControllers?.first?.allowedAgentNames ?? store.status.config.allowedAgentNames ?? []
+        return agents.isEmpty ? "all agents on the primary controller" : agents.joined(separator: ", ")
     }
 
     private var savedPairingSummary: String {
