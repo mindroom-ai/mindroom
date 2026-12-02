@@ -609,18 +609,8 @@ class ResponseRunner:
         """Return the events of one room's replies whose span runs in this bot instance."""
         return set(await self.deps.replies.live_event_ids(room_id))
 
-    async def _run_locked_response_lifecycle(
-        self,
-        request: ResponseRequest,
-        *,
-        response_kind: str,
-        locked_operation: Callable[[], Awaitable[SourceFate]],
-        signal_queued_message: bool = True,
-        member_names: Sequence[str] = (),
-    ) -> SourceFate:
-        """Admit one response, then run it under its conversation's lock; return what it did with its sources."""
-        gate = self.deps.runtime.response_admission_gate
-        log_context = {"response_kind": response_kind, **request.response_envelope.target.log_context}
+    def _mid_turn_gate(self, request: ResponseRequest) -> MidTurnGate | None:
+        """Bind this reply's judge and acknowledgement to the request it actually answers."""
 
         async def acknowledge_deferred(key: str, event_id: str) -> None:
             await self.deps.delivery_gateway.send_judgment_reaction(
@@ -630,6 +620,28 @@ class ResponseRunner:
                 key=key,
                 kind="mid_turn_defer",
             )
+
+        return _mid_turn_for_request(
+            request,
+            self.deps.runtime.config,
+            self.deps.runtime_paths,
+            # A contact turn shows only its 👀, never a deferral's reaction on the other side's message.
+            on_defer=None if request.contact is not None else acknowledge_deferred,
+        )
+
+    async def _run_locked_response_lifecycle(
+        self,
+        request: ResponseRequest,
+        *,
+        response_kind: str,
+        locked_operation: Callable[[], Awaitable[SourceFate]],
+        signal_queued_message: bool = True,
+        install_mid_turn_judge: bool = True,
+        member_names: Sequence[str] = (),
+    ) -> SourceFate:
+        """Admit one response, then run it under its conversation's lock; return what it did with its sources."""
+        gate = self.deps.runtime.response_admission_gate
+        log_context = {"response_kind": response_kind, **request.response_envelope.target.log_context}
 
         async with admitted_response_decision(
             gate,
@@ -665,14 +677,12 @@ class ResponseRunner:
                             target=request.response_envelope.target,
                             response_envelope=request.response_envelope,
                             pipeline_timing=request.pipeline_timing,
-                            mid_turn_gate=None
-                            if (not signal_queued_message or (request.disposition and request.disposition.fixed_reply))
-                            else _mid_turn_for_request(
-                                request,
-                                self.deps.runtime.config,
-                                self.deps.runtime_paths,
-                                # A contact turn shows only its 👀, never a deferral's reaction on the other side's message.
-                                on_defer=None if request.contact is not None else acknowledge_deferred,
+                            mid_turn_gate=(
+                                self._mid_turn_gate(request)
+                                if install_mid_turn_judge
+                                and not request.can_refresh_route
+                                and (request.disposition is None or request.disposition.fixed_reply is None)
+                                else None
                             ),
                             locked_operation=lambda: self._run_locked_ending_span(request, locked_operation),
                             signal_queued_message=signal_queued_message and not request.quiet,
@@ -1752,6 +1762,7 @@ class ResponseRunner:
             response_kind=response_kind,
             locked_operation=lambda: self._run_locked_turn(request, team=None, fixed_reply=reply),
             signal_queued_message=False,
+            install_mid_turn_judge=False,
         )
 
     async def _run_team_turn(self, request: ResponseRequest, team_request: _TeamResponseRequest) -> SourceFate:
@@ -1928,7 +1939,7 @@ class ResponseRunner:
         if not isinstance(admitted, ResponseRequest):
             return admitted
         request = admitted
-        route_refreshed = request.payload_preparation is not None and bool(request.prompt_source_event_ids)
+        route_refreshed = request.can_refresh_route
         if route_refreshed:
             refreshed = await self._run_cancellable_preparation(
                 request,
@@ -1943,6 +1954,8 @@ class ResponseRunner:
             activate_run(None)
             await self._settle_fixed_reply(request, reply, response_kind=response_kind)
             return Owned()
+        if route_refreshed:
+            self.lifecycle_coordinator.install_mid_turn_gate(target, self._mid_turn_gate(request))
         team = await self._select_model_path(request, team)
         request, participation = await _normalize_late_stopped_reply(request, participation)
         runtime_model: TurnModel | None = None

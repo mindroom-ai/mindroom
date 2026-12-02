@@ -1232,6 +1232,7 @@ class TurnDispatcher:
             source_thread_id=EventInfo.from_event(event.source).thread_id,
             scheduled_history_budget=_scheduled_history_budget_for_dispatch(event, origin.intent),
             scheduled_model=_scheduled_model_for_dispatch(event, origin.intent),
+            source_disposition=handled_turn.disposition_for(),
         )
 
     async def _commit_routed_edit(

@@ -10,18 +10,28 @@ from unittest.mock import AsyncMock, Mock, patch
 import nio
 import pytest
 
-from mindroom.constants import VOICE_PREFIX
-from mindroom.dispatch_source import EDIT_SOURCE_KIND, HOOK_DISPATCH_SOURCE_KIND, VOICE_SOURCE_KIND
+from mindroom.config.judgment import LLMJudgmentConfig
+from mindroom.config.mid_turn import MidTurnConfig
+from mindroom.constants import ROUTER_AGENT_NAME, VOICE_PREFIX
+from mindroom.dispatch_source import (
+    EDIT_SOURCE_KIND,
+    HOOK_DISPATCH_SOURCE_KIND,
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+    VOICE_SOURCE_KIND,
+)
 from mindroom.event_journal import EventClass, EventKind
+from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME
+from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.reply_scope import current_span
 from mindroom.response_sources import Owned
+from mindroom.turn_origin import classify_turn_origin
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import FixedReply, SourceDisposition, TurnRecord
 from mindroom.turn_store import TurnClaim
 from mindroom.turns.dispatch import run_response_action
 from mindroom.turns.facts import source_disposition_for
 from tests.conftest import unwrap_extracted_collaborator
-from tests.fakes.scripted_model import answer
+from tests.fakes.scripted_model import Await, answer, calls, tool_call
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _plain_request
 from tests.test_queued_message_notify import _bot
@@ -135,6 +145,67 @@ async def test_a_route_edited_to_fixed_branches_under_lock_before_any_model_setu
     deliver.assert_awaited_once()
     prepare_model.assert_not_called()
     title.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_route_edited_from_bare_goal_installs_its_mid_turn_judge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bare routed goal gains the configured Auto judge when a locked refresh turns it into a task."""
+    target = _target(thread_id="$thread")
+    preparation = replace(_preparation(target, prompt="/goal"), human_route=True)
+    request = _request(target, preparation, thread_history=[], prompt_source_event_ids=("$first",))
+    request = replace(
+        request,
+        response_envelope=replace(
+            request.response_envelope,
+            body="/goal",
+            origin=classify_turn_origin(
+                transport_sender_id="@mindroom_router:localhost",
+                requester_id="@user:localhost",
+                sender_entity_name=ROUTER_AGENT_NAME,
+                requester_entity_name=None,
+                source_kind=TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+                original_sender="@user:localhost",
+                trusted_user_relay=True,
+                routed=True,
+            ),
+        ),
+        disposition=SourceDisposition.GOAL_USAGE,
+    )
+    source = _held("$first", "/goal inspect the report", revision="$edit")
+    judge_installed: list[bool] = []
+
+    async def observe_active_reply() -> None:
+        judge_installed.append(turn.runner.lifecycle_coordinator.visible_progress_callback(target) is not None)
+
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        show_tool_calls=False,
+        scripts={
+            "default": [
+                [Await(observe_active_reply), *calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish"))],
+                answer("Report checked."),
+            ],
+        },
+    )
+    turn.bot.config.judgments["default"] = LLMJudgmentConfig(provider="llm", model="default")
+    turn.bot.config.defaults.mid_turn = MidTurnConfig()
+    monkeypatch.setattr(
+        turn.runner.deps.resolver,
+        "fetch_thread_history",
+        AsyncMock(return_value=ThreadHistoryResult([source], is_full_history=True)),
+    )
+
+    assert await turn.runner.generate_response(request) == Owned()
+
+    assert judge_installed == [True]
+    first, _ = turn.models["default"].requests
+    assert source.body in first.messages[-1].get_content_string()
+    assert turn.homeserver.bodies[-1] == "Report checked."
 
 
 @pytest.mark.asyncio

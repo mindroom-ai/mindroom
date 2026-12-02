@@ -37,6 +37,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
+from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import (
     CONTINUED_RUNS_METADATA_KEY,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
@@ -338,18 +339,18 @@ def _config(tmp_path: Path) -> Config:
     )
 
 
-def _new_bot(tmp_path: Path, *, direct_response_admission: bool = True) -> AgentBot:
+def _new_bot(tmp_path: Path, *, agent_name: str = "general", direct_response_admission: bool = True) -> AgentBot:
     config = _config(tmp_path)
     agent_user = AgentMatrixUser(
-        agent_name="general",
+        agent_name=agent_name,
         password=TEST_PASSWORD,
-        display_name="General",
-        user_id="@mindroom_general:localhost",
+        display_name=config.agents[agent_name].display_name,
+        user_id=f"@mindroom_{agent_name}:localhost",
     )
     bot = make_test_agent_bot(agent_user, config, runtime_paths_for(config), rooms=[_ROOM])
     if direct_response_admission:
         install_direct_response_admission(bot)
-    bot.client = make_matrix_client_mock(user_id="@mindroom_general:localhost")
+    bot.client = make_matrix_client_mock(user_id=agent_user.user_id)
     install_runtime_journal_support(bot)
     wrap_extracted_collaborators(bot)
     return bot
@@ -413,14 +414,15 @@ async def _turn(
     show_tool_calls: bool = True,
     tools: Sequence[str | ToolConfigEntry] = (),
     seed_source: bool = True,
+    agent_name: str = "general",
 ) -> _Turn:
     """Build a bot whose models play ``scripts``, optionally with ``$event`` already admitted and pending.
 
     ``streaming`` sets the requester's presence, which decides the driver as it does in production.
     """
-    bot = _new_bot(tmp_path, direct_response_admission=seed_source)
-    bot.config.agents["general"].show_tool_calls = show_tool_calls
-    bot.config.agents["general"].tools = list(tools)
+    bot = _new_bot(tmp_path, agent_name=agent_name, direct_response_admission=seed_source)
+    bot.config.agents[agent_name].show_tool_calls = show_tool_calls
+    bot.config.agents[agent_name].tools = list(tools)
     # Startup makes this bot instance the owner of its replies, so a Stop finds its spans live.
     await bot._reply_runtime.start()
     if seed_source:
@@ -468,14 +470,22 @@ async def _turn(
     )
 
 
-async def _dispatch_room_message(turn: _Turn, event_id: str, timestamp: int, content: dict[str, object]) -> None:
+async def _dispatch_room_message(
+    turn: _Turn,
+    event_id: str,
+    timestamp: int,
+    content: dict[str, object],
+    *,
+    sender: str = _REQUESTER,
+    event_class: EventClass = EventClass.ACTIONABLE,
+) -> None:
     """Admit a real Matrix message or edit and let the dispatcher hand it off to its turn owner."""
     bot = turn.bot
     assert bot.client is not None
     event = nio.Event.parse_event(
         {
             "type": "m.room.message",
-            "sender": _REQUESTER,
+            "sender": sender,
             "room_id": _ROOM,
             "event_id": event_id,
             "origin_server_ts": timestamp,
@@ -483,7 +493,7 @@ async def _dispatch_room_message(turn: _Turn, event_id: str, timestamp: int, con
         },
     )
     dispatcher = bot._journal_dispatcher
-    await admit_dispatch_event(dispatcher, bot.client.rooms[_ROOM], event, EventKind.MESSAGE, EventClass.ACTIONABLE)
+    await admit_dispatch_event(dispatcher, bot.client.rooms[_ROOM], event, EventKind.MESSAGE, event_class)
     await dispatcher.drain_once()
 
 
@@ -1615,11 +1625,14 @@ async def test_a_process_shutdown_mid_stream_leaves_the_reply_for_replay(
     assert await turn.pending()
 
 
+@pytest.mark.parametrize("adaptive", [False, True], ids=["solo", "adaptive-multi-human"])
 async def test_editing_the_original_bare_goal_regenerates_its_usage_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    adaptive: bool,
 ) -> None:
-    """A bare command's fixed reply runs no model and an edit can turn it into a goal on the same event."""
+    """Only one agent answers a bare goal, without a model, and only its reply regenerates on edit."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -1627,8 +1640,45 @@ async def test_editing_the_original_bare_goal_regenerates_its_usage_reply(
         seed_source=False,
         scripts={"default": [calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish")), answer("Report summarized.")]},
     )
-    await _dispatch_room_message(turn, _SOURCE, 2, {"msgtype": "m.text", "body": "/goal"})
-    await drain_coalescing(turn.bot)
+    other = None
+    thread: dict[str, object] = {}
+    if adaptive:
+        other = await _turn(
+            tmp_path / "writer",
+            monkeypatch,
+            streaming=False,
+            seed_source=False,
+            scripts={"writer-model": []},
+            agent_name="writer",
+        )
+        thread = {"m.relates_to": {"rel_type": "m.thread", "event_id": "$root"}}
+        other_human = "@second:localhost"
+        for observer in (turn, other):
+            observer.bot.config.agents["writer"].rooms = [_ROOM]
+            observer.bot.config.defaults.participation = ParticipationConfig()
+            room = observer.bot.client.rooms[_ROOM]
+            for member in (_REQUESTER, other_human, turn.bot.matrix_id.full_id, other.bot.matrix_id.full_id):
+                room.add_member(member, member, None)
+            for index, (sender, body) in enumerate(
+                [
+                    (other_human, "We have a report."),
+                    (turn.bot.matrix_id.full_id, "I found it."),
+                    (other.bot.matrix_id.full_id, "I read it."),
+                ],
+            ):
+                await _dispatch_room_message(
+                    observer,
+                    "$root" if index == 0 else f"$prior-{index}",
+                    index + 1,
+                    {"msgtype": "m.text", "body": body, **(thread if index else {})},
+                    sender=sender,
+                    event_class=EventClass.CONTEXT_ONLY,
+                )
+    observers = (turn,) if other is None else (turn, other)
+    for observer in observers:
+        await _dispatch_room_message(observer, _SOURCE, 4, {"msgtype": "m.text", "body": "/goal", **thread})
+        await drain_coalescing(observer.bot)
+    assert [body for observer in observers for body in observer.homeserver.bodies] == ["Usage: /goal <task>."]
 
     original = await turn.reply()
     assert original.event_id is not None
@@ -1640,19 +1690,20 @@ async def test_editing_the_original_bare_goal_regenerates_its_usage_reply(
     assert record.disposition_for() is SourceDisposition.GOAL_USAGE
 
     task = "/goal summarize the report"
-    await _dispatch_room_message(
-        turn,
-        "$goal-edit",
-        3,
-        {
-            "msgtype": "m.text",
-            "body": f"* {task}",
-            "m.new_content": {"msgtype": "m.text", "body": task},
-            "m.relates_to": {"rel_type": "m.replace", "event_id": _SOURCE},
-        },
-    )
-    await drain_coalescing(turn.bot)
-    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
+    for observer in observers:
+        await _dispatch_room_message(
+            observer,
+            "$goal-edit",
+            5,
+            {
+                "msgtype": "m.text",
+                "body": f"* {task}",
+                "m.new_content": {"msgtype": "m.text", "body": task},
+                "m.relates_to": {"rel_type": "m.replace", "event_id": _SOURCE},
+            },
+        )
+        await drain_coalescing(observer.bot)
+        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=observer.bot._runtime_view)
 
     edited = await turn.reply()
     assert edited.event_id == original.event_id
@@ -1663,6 +1714,10 @@ async def test_editing_the_original_bare_goal_regenerates_its_usage_reply(
     revision = await turn.bot._turn_store.get_turn_record(_SOURCE)
     assert revision is not None
     assert revision.disposition_for() is SourceDisposition.GOAL
+    if other is not None:
+        assert other.homeserver.writes == []
+        assert other.models["writer-model"].requests == []
+        assert await other.bot.journal_principal().replies.for_sources((_SOURCE,)) is None
 
 
 @pytest.mark.parametrize("completed", [False, True], ids=["before-first-request", "after-receipt"])

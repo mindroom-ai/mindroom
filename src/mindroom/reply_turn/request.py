@@ -172,6 +172,11 @@ class ResponseRequest:
         return self.disposition is SourceDisposition.GOAL
 
     @property
+    def can_refresh_route(self) -> bool:
+        """A routed payload still needs to select its authorized revision under the lock."""
+        return self.payload_preparation is not None and bool(self.prompt_source_event_ids)
+
+    @property
     def owner_run(self) -> OwnerRun | None:
         """Start a new obligation for the selected authored revision or reuse this invocation's fulfillment."""
         if not self.requires_model_loop:

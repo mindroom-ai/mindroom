@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 __all__ = [
     "EMPTY_RESPONSE_NOTICE",
     "bind_mid_turn_conversation_context",
+    "bind_mid_turn_gate",
     "queued_message_signal_context",
     "queued_notice_after_tool_batch",
     "queued_notice_on_resume_entry",
@@ -79,6 +80,14 @@ def queued_message_signal_context(
         yield notice_context
     finally:
         _queued_message_notice_context.reset(token)
+
+
+def bind_mid_turn_gate(state: _SupportsQueuedMessageState, gate: MidTurnGate | None) -> None:
+    """Bind the active judge after the locked turn has selected its response path."""
+    notice_context = _queued_message_notice_context.get()
+    assert notice_context is not None
+    assert notice_context.state is state
+    notice_context.mid_turn_gate = gate
 
 
 def bind_mid_turn_conversation_context(

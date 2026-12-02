@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from mindroom import constants
-from mindroom.ai_runtime import queued_message_signal_context
+from mindroom.ai_runtime import bind_mid_turn_gate, queued_message_signal_context
 from mindroom.background_tasks import create_background_task
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.cancellation import current_task_is_process_shutdown
@@ -726,6 +726,14 @@ class ResponseLifecycleCoordinator:
             return None
         return conversation.mid_turn_gate.record_visible_response
 
+    def install_mid_turn_gate(self, target: MessageTarget, gate: MidTurnGate | None) -> None:
+        """Bind the judge to the locked conversation and to the response's model loop."""
+        conversation = self._conversation_for(target)
+        bind_mid_turn_gate(conversation, gate)
+        conversation.mid_turn_gate = gate
+        if gate is not None:
+            gate.on_stop = conversation.mark_stopped_reply
+
     def pending_mid_turn_callback(self, target: MessageTarget) -> Callable[[], tuple[dict[str, str], ...]] | None:
         """Read live indicators for all messages still waiting in this conversation."""
         conversation = self._conversations.get(target.lifecycle_key)
@@ -880,16 +888,14 @@ class ResponseLifecycleCoordinator:
             for notice in notices:
                 notice.release()
             reservation._consume_notice()
-            conversation.mid_turn_gate = mid_turn_gate
             conversation.bind_active_requester(response_envelope.origin.active_human_requester_id)
-            if mid_turn_gate is not None:
-                mid_turn_gate.on_stop = conversation.mark_stopped_reply
             with (
                 # A newer human message also releases the reply's tool waits; other queued turns wait for it.
                 pending_human_messages_context(conversation, calls=conversation.calls),
-                queued_message_signal_context(conversation, mid_turn_gate=mid_turn_gate),
+                queued_message_signal_context(conversation),
             ):
                 try:
+                    self.install_mid_turn_gate(target, mid_turn_gate)
                     return await locked_operation()
                 finally:
                     conversation.mid_turn_gate = None
