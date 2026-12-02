@@ -586,7 +586,7 @@ class RoomMessenger:
         extra[HOOK_MESSAGE_RECEIVED_DEPTH_KEY] = 1
         try:
             # The poster is held from the thread lookup to the send, so a reload waits instead of closing its client.
-            async with poster.admission_fence():
+            async with poster.new_work_admission_fence():
                 event_id = await poster.hook_context.send_message(
                     self._room_id,
                     text,
