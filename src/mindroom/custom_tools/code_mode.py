@@ -646,8 +646,9 @@ async def _run_cell(
     reset_state: bool,
 ) -> ToolOutcome:
     """Run one cell, committing its namespace only after a successful bounded dump."""
-    error, value, worker_failed, completed_script = "", None, False, False
-    dump_error = "The cell ran, but its namespace snapshot could not be saved."
+    error = notice = ""
+    value, worker_failed, completed_script = None, False, False
+    dump_notice = "Note: Namespace snapshot could not be saved; the previous namespace was retained."
     try:
         import pydantic_monty as monty  # noqa: PLC0415 - optional extra
 
@@ -684,11 +685,12 @@ async def _run_cell(
                 except (monty.MontyError, ValueError) as exc:
                     worker_failed = isinstance(exc, monty.MontyCrashedError)
             if not isinstance(dumped, bytes):
-                error = dump_error
+                notice = dump_notice
             elif len(dumped) > _MAX_SNAPSHOT_BYTES:
-                error = (
-                    "The cell ran, but its namespace snapshot exceeded the 2 MiB limit and was not saved. "
-                    "Avoid leaving large payloads in top-level variables, or pass reset_state=True."
+                notice = (
+                    "Note: Namespace snapshot exceeded the 2 MiB limit and was not saved; "
+                    "the previous namespace was retained. For future cells, keep large payloads in function locals "
+                    "or set temporary top-level variables to None before the cell ends."
                 )
             else:
                 code_session.snapshot = dumped
@@ -698,16 +700,23 @@ async def _run_cell(
             is_error=True,
         )
     except monty_runtime.MontyExecutionError as exc:
-        error = dump_error if completed_script else await calls.script_error(exc)
         worker_failed |= exc.worker_failed
-    if error and completed_script:
-        error += " The previous namespace was retained; completed tool calls were not undone."
+        if completed_script:
+            notice = dump_notice
+        else:
+            error = await calls.script_error(exc)
+    if completed_script and worker_failed:
+        error = (
+            "The cell ran, but its namespace snapshot could not be saved. "
+            "The previous namespace was retained; completed tool calls were not undone."
+        )
+        notice = ""
     include_media = completed_script or not worker_failed
     images, audios, videos, files = calls.media() if include_media else ((), (), (), ())
     summary = monty_runtime.bounded_sandbox_text((calls.summary(include_media=include_media),), 4096)
+    status = error or notice
     budget = DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES - len(summary.encode("utf-8")) - 2
-    if error:
-        budget -= len(error.encode("utf-8")) + 2
+    budget -= len(status.encode("utf-8")) + (2 if status else 0)
     body = monty_runtime.format_sandbox_output(
         calls.stdout.decode("utf-8", errors="ignore"),
         value,
@@ -716,7 +725,7 @@ async def _run_cell(
         label_result=True,
     )
     return ToolOutcome(
-        content="\n\n".join(part for part in (error, body, summary) if part),
+        content="\n\n".join(part for part in (error, body, notice, summary) if part),
         is_error=bool(error),
         counts_as_tool_failure=worker_failed,
         images=images,

@@ -2482,14 +2482,21 @@ async def test_completed_cell_with_unsaved_namespace_keeps_outputs_and_previous_
         ],
     )
     _, record = await _run(model, authority, adapt_toolkit(Toolkit(name="media", tools=[pic]), key="media"))
-    result = _result(record, 1, error=True)
-    assert "The cell ran" in result
-    if failure == "too large":
-        assert "exceeded the 2 MiB limit and was not saved" in result
+    crashed = failure == "worker crash"
+    result = _result(record, 1, error=crashed)
+    if crashed:
+        assert "The cell ran, but its namespace snapshot could not be saved." in result
+        assert "previous namespace was retained; completed tool calls were not undone" in result
+    elif failure == "too large":
+        assert "Note: Namespace snapshot exceeded the 2 MiB limit and was not saved" in result
+        assert "previous namespace was retained" in result
+        assert "function locals" in result
         assert "top-level variables" in result
     else:
-        assert "namespace snapshot could not be saved" in result
-    assert "previous namespace was retained; completed tool calls were not undone" in result
+        assert "Note: Namespace snapshot could not be saved; the previous namespace was retained." in result
+    if not crashed:
+        assert record.failing_tools == {}
+    assert "reset_state=True" not in result
     assert "private dump" not in result
     assert "kept stdout\nResult: 42" in result
     assert "media.pic ok x1" in result
@@ -2497,7 +2504,37 @@ async def test_completed_cell_with_unsaved_namespace_keeps_outputs_and_previous_
     assert _follow_up_image_ids(model, 2) == ["kept-img"]
     assert "Result: keep" in _result(record, 2)
     assert record.tools is not None
-    assert record.tools[1].counts_as_tool_failure is (failure == "worker crash")
+    assert record.tools[1].counts_as_tool_failure is crashed
+
+
+@pytest.mark.asyncio
+async def test_filtering_large_tool_result_succeeds_without_saving_namespace(
+    authority: DetachedRequesterContext,
+) -> None:
+    """Filtering a tool response down to a small result succeeds even if the raw response stays in a global."""
+
+    def fetch() -> dict[str, str]:
+        return {"body": "x" * 2_500_000}
+
+    model = ScriptedModel(
+        [
+            _cm("seed", "count = 41"),
+            _cm("filter", "payload = tool('data.fetch')\ncount += 1\nlen(payload['body'])"),
+            _cm("check", "count"),
+            answer("done"),
+        ],
+    )
+    data = adapt_toolkit(Toolkit(name="data", tools=[fetch]), key="data")
+    _, record = await _run(model, authority, data)
+    result = _result(record, 1)
+    assert result.startswith("Result: 2500000\n")
+    assert (
+        "Note: Namespace snapshot exceeded the 2 MiB limit and was not saved; the previous namespace was retained."
+        in result
+    )
+    assert "data.fetch ok x1" in result
+    assert "Result: 41" in _result(record, 2)
+    assert record.failing_tools == {}
 
 
 @pytest.mark.asyncio
