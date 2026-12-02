@@ -415,14 +415,18 @@ def room_thread_activity(
         msg = "A room activity read requires positive limits"
         raise ValueError(msg)
     summary = (_ROOM_ACTIVITY_SUMMARY_BYTES, f'%"{summary_key}"%')
-    excluded = {encode_thread_id(None), encode_thread_id(exclude_thread_id)}
     recent: dict[str, list[_RecentMessage]] = {}
     for row in transaction.fetchall(
         _ROOM_ACTIVITY_ROWS_SQL,
         (*summary, principal_id, room_id, since_ts, until_ts, row_limit),
     ):
-        thread_id = row["thread_id"]
-        if row["is_summary"] or thread_id in excluded or (thread_id not in recent and len(recent) == thread_limit):
+        thread_id = decode_thread_id(str(row["thread_id"]))
+        if (
+            thread_id is None
+            or row["is_summary"]
+            or thread_id == exclude_thread_id
+            or (thread_id not in recent and len(recent) == thread_limit)
+        ):
             continue
         recent.setdefault(thread_id, []).append(
             _RecentMessage(row["logical_event_id"], row["sender"], int(row["created_ts"])),

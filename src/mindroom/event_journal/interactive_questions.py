@@ -11,6 +11,7 @@ from mindroom.interactive_models import (
     InteractiveSelection,
     interactive_prompt_from_content,
 )
+from mindroom.matrix_identifiers import storable_matrix_id
 
 from .identity import decode_thread_id, encode_thread_id, journal_principal_id
 from .membership_state import claim_membership_epoch
@@ -290,8 +291,9 @@ def source_candidate(event: InboundEvent) -> tuple[str | None, str] | None:
     if not isinstance(relation, dict):
         return None
     relation = cast("dict[str, object]", relation)
-    target, key = relation.get("event_id"), relation.get("key")
-    if relation.get("rel_type") == "m.annotation" and isinstance(target, str) and isinstance(key, str):
+    target = storable_matrix_id(relation.get("event_id"))
+    key = relation.get("key")
+    if relation.get("rel_type") == "m.annotation" and target is not None and isinstance(key, str):
         return target, key
     return None
 

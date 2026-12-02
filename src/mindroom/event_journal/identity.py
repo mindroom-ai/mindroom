@@ -1,12 +1,14 @@
 """Leaf identity helpers shared by every event-journal boundary.
 
 These are the encode/decode rules that primary keys depend on, kept free of
-storage and Matrix imports so both backends and the pure reducer can use them.
+storage and Matrix runtime imports so both backends and the pure reducer can use them.
 """
 
 from __future__ import annotations
 
 import uuid
+
+from mindroom.matrix_identifiers import storable_matrix_id
 
 _UNTHREADED_STORAGE_VALUE = ""
 
@@ -29,12 +31,20 @@ def encode_thread_id(thread_id: str | None) -> str:
     if thread_id == _UNTHREADED_STORAGE_VALUE:
         msg = "The empty string is reserved for the unthreaded conversation"
         raise ValueError(msg)
+    if storable_matrix_id(thread_id) is None:
+        msg = "A thread ID must be storable text"
+        raise ValueError(msg)
     return thread_id
 
 
+# LEGACY_COMPAT: The journal accepted invalid thread IDs from Matrix.
+# Legacy format: A stored thread ID can be overlong or, on SQLite, contain a NUL from an unvalidated Matrix relation.
+# Last legacy release: Unversioned external input; no distinct durable format.
+# Handling: Treat unstorable thread IDs as room-level on read and redelivery.
+# Coverage: tests/test_durable_ingestion_admission.py::test_redelivery_matches_a_legacy_sqlite_thread_id.
 def decode_thread_id(stored_thread_id: str) -> str | None:
     """Return the typed thread identity for one stored value."""
-    return None if stored_thread_id == _UNTHREADED_STORAGE_VALUE else stored_thread_id
+    return storable_matrix_id(stored_thread_id)
 
 
 def journal_principal_id(agent_name: str, matrix_user_id: str) -> str:

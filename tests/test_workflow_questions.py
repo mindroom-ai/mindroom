@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import nio
 import pytest
@@ -204,6 +205,26 @@ def _answer_event(card: dict[str, Any], content: dict[str, object], sender: str 
     assert isinstance(event, nio.UnknownEvent)
     event.source["content"] = {"run": card["run_id"], "node": card["node_id"], "m.relates_to": relation, **content}
     return event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run_id", ["\ud800", 7, "not-a-run-id"], ids=["surrogate", "non-string", "invalid"])
+async def test_answer_event_with_invalid_run_id_skips_the_store(stack: WorkflowStack, run_id: object) -> None:
+    """Malformed answer run IDs never reach the SQLite lookup."""
+    card = {"run_id": stack.run_id, "node_id": "n1", "card_event_id": "$question"}
+    event = _answer_event(card, {"run": run_id, "option": "Yes"})
+    room = nio.MatrixRoom(_ROOM, "@mindroom_watcher:example.test")
+
+    with patch.object(stack.store, "get_run", wraps=stack.store.get_run) as lookup:
+        outcome = await handle_workflow_answer(
+            room,
+            event,
+            agent_name=stack.context.agent_name,
+            engine=lambda: stack.engine,
+        )
+
+    assert outcome is None
+    lookup.assert_not_called()
 
 
 @pytest.mark.asyncio

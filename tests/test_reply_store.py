@@ -19,6 +19,7 @@ from mindroom.event_journal import (
     DeliveryStage,
     DepartureSource,
     EventClass,
+    EventJournalStore,
     EventKind,
     InboundEvent,
     PrincipalStore,
@@ -61,9 +62,9 @@ from tests.test_event_journal_store import ROOM, admit, text
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from mindroom.cancellation import TaskCancelSource
-    from mindroom.event_journal import EventJournalStore
 
 pytestmark = pytest.mark.asyncio
 
@@ -400,6 +401,67 @@ async def test_terminal_row_settles_sources_and_its_ack_binds_the_reply(journal_
     assert stored.event_id == "$answer"
     assert stored.confirmed_seq == 1
     assert not await principal.replies.has_unresolved_rows("reply-1")
+
+
+@pytest.mark.parametrize("thread_id", ["$old\x00thread", "$" + "a" * 5_000], ids=["nul", "overlong"])
+async def test_recovery_acknowledges_an_owed_edit_with_a_legacy_thread_id(tmp_path: Path, thread_id: str) -> None:
+    """A historical SQLite reply's owed edit still targets the event it previously showed."""
+    path = tmp_path / "journal.db"
+    store = EventJournalStore.open_sqlite(path)
+    try:
+        principal = store.principal(PRINCIPAL)
+        reply, span = await _claimed(principal)
+        await principal.enqueue_reply_row(
+            ReplyRowRequest(reply_id=reply.reply_id, span_id=span.span_id, decide=_finish()),
+            PreparedReplyRow(payload={"body": "answer"}),
+        )
+        final = {"delivery_id": span.delivery_id, "stage": DeliveryStage.FINAL}
+        assert await principal.claim_matrix_delivery(**final)
+        await principal.acknowledge_matrix_delivery(**final, event_id="$answer", delivered_projections=())
+        await principal.replies.update(
+            reply.reply_id,
+            lambda current: rl.Transition(
+                outcome=rl.Outcome.APPLIED,
+                reply=replace(current, owed_write=OwedWrite(span.span_id, rl.NoteKind.RESTART)),
+            ),
+        )
+    finally:
+        await store.close()
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE reply_messages SET thread_id = ? WHERE reply_id = ?", (thread_id, reply.reply_id))
+
+    store = EventJournalStore.open_sqlite(path)
+    try:
+        principal = store.principal(PRINCIPAL)
+        (owed,) = await principal.replies.with_pending_work()
+        enqueued = await principal.enqueue_reply_row(
+            ReplyRowRequest(
+                reply_id=owed.reply_id,
+                span_id=span.span_id,
+                decide=lambda current, owner: rl.flush_owed_write(
+                    current,
+                    owner,
+                    shown="restarted",
+                    prepared_revision=owed.revision,
+                    span_has_final=True,
+                    now_ns=60,
+                ),
+            ),
+            PreparedReplyRow(payload={"body": "restarted"}),
+        )
+        assert enqueued is not None
+        assert enqueued.delivery_id is not None
+        edit = {"delivery_id": enqueued.delivery_id, "stage": DeliveryStage.EDIT}
+        claimed = await principal.claim_matrix_delivery(**edit)
+        assert claimed is not None
+        assert (claimed.thread_id, claimed.edits_event_id) == (None, "$answer")
+        await principal.acknowledge_matrix_delivery(**edit, event_id="$restarted", delivered_projections=())
+        acknowledged = await principal.load_matrix_delivery(**edit)
+        assert acknowledged is not None
+        assert acknowledged.acknowledged_event_id == "$restarted"
+        assert not await principal.replies.with_pending_work()
+    finally:
+        await store.close()
 
 
 async def test_a_stop_committed_after_rendering_writes_nothing(journal_store: EventJournalStore) -> None:

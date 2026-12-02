@@ -13,6 +13,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.conversation_resolver import ConversationResolver, ConversationResolverDeps
+from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.event_journal import EventClass, EventKind
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.hooks import EVENT_REACTION_RECEIVED, HookContextSupport, HookRegistry, HookRegistryState, hook
@@ -65,6 +66,27 @@ async def _admit(store: PrincipalStore, event: nio.Event, *, project: bool = Tru
 
 
 _CONTENT = {"msgtype": "m.text", "body": "Reply", AI_RUN_METADATA_KEY: {"version": 1, "run_id": "initial-run"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["✅", "🛑"], ids=["approval", "stop"])
+@pytest.mark.parametrize("target", ["$target\x00suffix", "$target\ud800"], ids=["nul", "surrogate"])
+async def test_unstorable_reaction_target_is_ignored_before_dispatch(key: str, target: str) -> None:
+    """Invalid targets never reach any consumer, including approval and stop lookups."""
+    deps = MagicMock()
+    dispatcher = ReactionDispatcher(deps)
+    reaction = _event(
+        "$reaction",
+        "@user:localhost",
+        {"m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": key}},
+        type="m.reaction",
+    )
+    assert isinstance(reaction, nio.ReactionEvent)
+
+    assert (
+        await dispatcher.dispatch(nio.MatrixRoom(_ROOM, _OWNER), reaction) is TurnDispatchOutcome.INTENTIONALLY_IGNORED
+    )
+    assert deps.mock_calls == []
 
 
 @pytest.mark.asyncio
