@@ -915,6 +915,15 @@ class MatrixApiTools(Toolkit):
         assert normalized_event_type is not None
         assert normalized_content is not None
 
+        if normalized_event_type == "m.room.message":
+            return self._error_payload(
+                action="put_state",
+                room_id=room_id,
+                event_type=normalized_event_type,
+                state_key=resolved_state_key,
+                message="m.room.message is a timeline event. Use send_event or matrix_message instead of put_state.",
+            )
+
         policy_error, dangerous = await self._state_write_policy_error(
             context,
             action="put_state",

@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import json
 from collections import Counter
-from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
@@ -29,9 +28,13 @@ from mindroom.tool_jobs.runtime import (
 )
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.invocation import current_tool_call
-from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    ToolRuntimeContext,
+    get_tool_runtime_context,
+    tool_runtime_context,
+    with_derived_turn_restrictions,
+)
 from mindroom.tools.native_helpers import validate_action_params
-from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 from mindroom.workflow_runs.answers import handle_workflow_answer
 from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, limit_reached, run_usage, validate_max_cost_usd
@@ -687,8 +690,7 @@ def _run_job(
     first, unless the run is this job's already.
     """
     run_id = run.run_id
-    restrictions = TurnRestrictions.combine((run.turn_restrictions, context.turn_restrictions)).derived()
-    context = replace(context, turn_restrictions=restrictions)
+    context = with_derived_turn_restrictions(context, run.turn_restrictions)
 
     async def operation() -> BackgroundOutcome:
         launch = partial(engine.launch, run_id, context, limits, owner=job_id)
@@ -707,7 +709,7 @@ def _run_job(
         return json.dumps({"job_id": job.job_id, "run_id": run_id, "status": job.status, "title": run.title})
 
     adapter = {"workflow_job": job_id, "workflow": run_id} | ({"resume": resume} if resume is not None else {})
-    if (policy := restrictions.to_dict()) is not None:
+    if (policy := context.turn_restrictions.to_dict()) is not None:
         adapter[JOB_TURN_RESTRICTIONS_KEY] = policy
     return JobSpec(
         tool_name="workflow",

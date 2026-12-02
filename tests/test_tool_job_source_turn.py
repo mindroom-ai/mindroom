@@ -52,8 +52,8 @@ _SOURCE = {
 }
 _DEFAULT_SOURCE = dict.fromkeys(_SOURCE) | {"message_received_depth": 0}
 _PARTIAL_SOURCE = {name: value for name, value in _SOURCE.items() if name != "automation_origin"}
-_LEGACY_TYPED_KEY = "turn_restrictions"
 _LEGACY_WATCH_SOURCE = _SOURCE | {"hook_source": "event_source:slack"}
+_LEGACY_GITHUB_WATCH_SOURCE = _SOURCE | {"hook_source": "event_source:github:gh"}
 _AUTOMATION = TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY}))
 _SLACK = TurnRestrictions(denied=frozenset({SLACK_WRITE_CAPABILITY}))
 _BOTH = TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
@@ -159,40 +159,33 @@ def test_restore_source_turn(
 @pytest.mark.parametrize(
     ("adapter", "expected"),
     [
-        pytest.param(
-            {SOURCE_TURN_KEY: _SOURCE | {"hook_source": "event_source:github:gh"}},
-            _AUTOMATION,
-            id="nested-legacy",
-        ),
+        pytest.param({SOURCE_TURN_KEY: _LEGACY_GITHUB_WATCH_SOURCE}, _AUTOMATION, id="nested-legacy"),
         pytest.param({"watch_hook_source": "event_source:slack"}, _BOTH, id="outer-legacy"),
+        pytest.param(
+            {SOURCE_TURN_KEY: _LEGACY_WATCH_SOURCE, "watch_hook_source": "event_source:github:gh"},
+            _BOTH,
+            id="nested-and-outer-legacy",
+        ),
+        pytest.param(
+            {"watch_hook_source": "event_source:github:gh", "turn_restrictions": _SLACK.to_dict()},
+            _AUTOMATION,
+            id="ignores-unreleased-outer-field",
+        ),
+        pytest.param(
+            {SOURCE_TURN_KEY: _LEGACY_WATCH_SOURCE | {"turn_restrictions": None}},
+            _BOTH,
+            id="ignores-unreleased-nested-field",
+        ),
+        pytest.param({JOB_TURN_RESTRICTIONS_KEY: _SCOPED.to_dict()}, _AUTOMATION, id="canonical-derived"),
+        pytest.param({JOB_TURN_RESTRICTIONS_KEY: []}, _BOTH, id="canonical-malformed"),
         pytest.param(
             {
                 SOURCE_TURN_KEY: _LEGACY_WATCH_SOURCE,
-                _LEGACY_TYPED_KEY: _SCOPED.to_dict(),
+                "watch_hook_source": "event_source:github:gh",
+                JOB_TURN_RESTRICTIONS_KEY: None,
             },
-            _BOTH,
-            id="mixed",
-        ),
-        pytest.param(
-            {
-                SOURCE_TURN_KEY: _LEGACY_WATCH_SOURCE | {_LEGACY_TYPED_KEY: _SCOPED.to_dict()},
-                _LEGACY_TYPED_KEY: _SLACK.to_dict(),
-            },
-            _BOTH,
-            id="nested-and-outer-typed",
-        ),
-        pytest.param({_LEGACY_TYPED_KEY: _SCOPED.to_dict()}, _AUTOMATION, id="typed-derived"),
-        pytest.param({_LEGACY_TYPED_KEY: []}, _BOTH, id="malformed"),
-        pytest.param(
-            {SOURCE_TURN_KEY: _LEGACY_WATCH_SOURCE | {_LEGACY_TYPED_KEY: None}},
             TurnRestrictions(),
-            id="typed-unrestricted",
-        ),
-        pytest.param({JOB_TURN_RESTRICTIONS_KEY: []}, _BOTH, id="canonical-malformed"),
-        pytest.param(
-            {SOURCE_TURN_KEY: _LEGACY_WATCH_SOURCE, JOB_TURN_RESTRICTIONS_KEY: None},
-            TurnRestrictions(),
-            id="canonical-hook-label-is-only-provenance",
+            id="canonical-null-overrides-legacy-labels",
         ),
     ],
 )
@@ -201,7 +194,7 @@ def test_job_restrictions_restore_from_each_adapter_format(
     adapter: dict[str, object],
     expected: TurnRestrictions,
 ) -> None:
-    """Restarts and follow-ups read both formats without inferring permission from old watch labels."""
+    """Canonical policies win; only released watch labels supply fallback denials."""
     context = _delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path))
     job = BackgroundJob("stopped", job_owner(), "code", 0, "delegation", adapter=adapter)
     assert job_turn_restrictions(job) == expected
@@ -333,7 +326,7 @@ async def test_source_turn_survives_two_restarts(tmp_path: Path, monkeypatch: py
         0,
         "delegation",
         adapter={
-            SOURCE_TURN_KEY: _LEGACY_WATCH_SOURCE | {_LEGACY_TYPED_KEY: _AUTOMATION.to_dict()},
+            SOURCE_TURN_KEY: _LEGACY_GITHUB_WATCH_SOURCE,
             "watch_hook_source": "event_source:github:gh",
         },
     )
@@ -348,7 +341,7 @@ async def test_source_turn_survives_two_restarts(tmp_path: Path, monkeypatch: py
         try:
             await runtime.recover()
             # The continuation supplies Slack denials on the first relaunch only. They must stick after the next one.
-            fields = {"step": step} | ({_LEGACY_TYPED_KEY: _SLACK.to_dict()} if step == 1 else {})
+            fields = {"step": step} | ({JOB_TURN_RESTRICTIONS_KEY: _SLACK.to_dict()} if step == 1 else {})
             adapter = fields.copy()
             spec = JobSpec(tool_name="code", kind="delegation", adapter=adapter, operation=_hold)
 
@@ -364,7 +357,11 @@ async def test_source_turn_survives_two_restarts(tmp_path: Path, monkeypatch: py
             assert (
                 adapter
                 == (await saved_jobs(tmp_path))[job.job_id].adapter
-                == {"step": step, SOURCE_TURN_KEY: _LEGACY_WATCH_SOURCE, JOB_TURN_RESTRICTIONS_KEY: _BOTH.to_dict()}
+                == {
+                    "step": step,
+                    SOURCE_TURN_KEY: _LEGACY_GITHUB_WATCH_SOURCE,
+                    JOB_TURN_RESTRICTIONS_KEY: _BOTH.to_dict(),
+                }
             )
         finally:
             await runtime.shutdown()

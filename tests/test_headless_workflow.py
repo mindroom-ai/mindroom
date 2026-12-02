@@ -105,10 +105,12 @@ async def test_headless_attempt_recovery_rebinds_restrictions_for_cli_catalog(tm
         )
         root = store.update_run(root.run_id, root.epoch, state=WorkflowRunState.RUNNING, script_run_id=attempt.run_id)
         owner.run_id = root.run_id
+        assert engine.authorize(root) is detached
         owner.context = replace(detached, authority=replace(authority, turn_restrictions=slack))
         rebound = owner.resolve(ScriptRunStore(paths).get_run(attempt.run_id), correlation_id="call")
         expected = TurnRestrictions(automation.denied | slack.denied)
         assert rebound.turn_restrictions == expected
+        assert rebound.correlation_id == "call"
         admitted = engine.authorize(root)
         assert isinstance(admitted, DetachedToolRuntime)
         assert admitted.turn_restrictions == expected

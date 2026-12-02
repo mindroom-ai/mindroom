@@ -30,9 +30,8 @@ from mindroom.script_runs.manager import ScriptRunLimits, ScriptRuntimeNotReadyE
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunState, utc_timestamp
 from mindroom.script_runs.store import ScriptRunNotFoundError
 from mindroom.tool_jobs.resources import ExecutionResources
-from mindroom.tool_system.runtime_context import DetachedToolRuntime
+from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
 from mindroom.tool_system.worker_routing import durable_conversation_scope
-from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workflow_runs import interactions, nodes
 from mindroom.workflow_runs.agent_nodes import AgentRuntime, node_prompt, works
 from mindroom.workflow_runs.limits import WorkflowLimits, budget_exceeded, ceiling, limit_reached, run_usage, usd
@@ -86,18 +85,6 @@ _CHARGE_SECONDS = 60.0
 # What the saved owner of a run has now in the run's conversation: its live context once access is confirmed,
 # "pending" while it cannot be checked yet, "revoked" when it is gone.
 type ResumeAccess = ToolExecutionContext | Literal["pending", "revoked"]
-
-
-def _with_run_restrictions(
-    context: ToolExecutionContext,
-    extra: TurnRestrictions | None,
-) -> ToolExecutionContext:
-    restrictions = TurnRestrictions.combine((context.turn_restrictions, extra)).derived()
-    if restrictions == context.turn_restrictions:
-        return context
-    if isinstance(context, DetachedToolRuntime):
-        return replace(context, authority=replace(context.authority, turn_restrictions=restrictions))
-    return replace(context, turn_restrictions=restrictions)
 
 
 class _Unset(Enum):
@@ -569,7 +556,7 @@ class WorkflowEngine:
         access = self.owner_access(run)
         if access is None or access == "pending":
             return None
-        return NO_ACCESS if access == "revoked" else _with_run_restrictions(access, run.turn_restrictions)
+        return NO_ACCESS if access == "revoked" else with_derived_turn_restrictions(access, run.turn_restrictions)
 
     def admit(
         self,
@@ -599,11 +586,11 @@ class WorkflowEngine:
                 caller.execution_identity.resolved_thread_id,
             )
         ):
-            context = _with_run_restrictions(caller, context.turn_restrictions)
+            context = with_derived_turn_restrictions(caller, context.turn_restrictions)
             resolved_limits = limits or self.owner_limits(caller, run.agent_name)
         else:
             if caller is not None:
-                context = _with_run_restrictions(context, caller.turn_restrictions)
+                context = with_derived_turn_restrictions(context, caller.turn_restrictions)
             resolved_limits = self.owner_limits(context, run.agent_name)
         if run.state is WorkflowRunState.STARTING and run.runtime_seconds_left == 0:
             return OUT_OF_TIME.format(hours=resolved_limits.max_runtime_hours)

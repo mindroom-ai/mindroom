@@ -385,6 +385,19 @@ class DetachedToolRuntime:
 type ToolExecutionContext = ToolRuntimeContext | DetachedToolRuntime
 
 
+def with_derived_turn_restrictions[ContextT: ToolExecutionContext](
+    context: ContextT,
+    extra: TurnRestrictions | None,
+) -> ContextT:
+    """Keep both sets of denials across a turn boundary, without carrying any same-turn exception."""
+    restrictions = TurnRestrictions.combine((context.turn_restrictions, extra)).derived()
+    if restrictions == context.turn_restrictions:
+        return context
+    if isinstance(context, DetachedToolRuntime):
+        return replace(context, authority=replace(context.authority, turn_restrictions=restrictions))
+    return replace(context, turn_restrictions=restrictions)
+
+
 def tool_execution_scope(context: ToolExecutionContext) -> AbstractContextManager[None]:
     """Bind the correct tool authority, without inventing a Matrix context for a detached owner."""
     if isinstance(context, DetachedToolRuntime):
@@ -511,8 +524,12 @@ class ToolRuntimeSupport:
         correlation_id: str | None = None,
         source_envelope: MessageEnvelope | None = None,
         turn_id: str,
+        turn_restrictions: TurnRestrictions | None = None,
     ) -> ToolRuntimeContext:
-        """Build the tool context of turn ``turn_id`` this bot runs now; a bot without a Matrix client is restarting."""
+        """Build this bot's turn context, adding any restrictions to those of the source envelope.
+
+        A bot without a Matrix client is restarting.
+        """
         context = self.build_context(
             target,
             user_id=user_id,
@@ -527,7 +544,7 @@ class ToolRuntimeSupport:
         if context is None:
             msg = f"Agent runtime '{self.agent_name}' is restarting."
             raise RuntimeError(msg)
-        return context
+        return context if turn_restrictions is None else context.with_turn_restrictions(turn_restrictions)
 
     def build_execution_identity(
         self,

@@ -63,6 +63,7 @@ from mindroom.tool_system.events import (
     serialize_tool_trace,
 )
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.matrix_delivery import ReplyRowEnqueuer
     from mindroom.event_journal.replies import PostCommitEffect
     from mindroom.tool_system.events import ToolTracePreviewLimits
+    from mindroom.turn_restrictions import TurnRestrictions
 
 
 @dataclass
@@ -582,12 +584,17 @@ class ReplyRuntime:
         thread_id: str | None,
         placeholder: str = AGENT_PLACEHOLDER,
         show_tool_calls: bool = True,
+        turn_restrictions: TurnRestrictions = UNRESTRICTED,
         driving_edit_id: str | None = None,
         existing_event_id: str | None = None,
         interactive_span_id: str | None = None,
     ) -> SpanHandle | ClaimRefused:
         """Claim the reply one span answers, its rows named by its sources, or say why no span opened."""
-        empty = Presentation(placeholder=placeholder, show_tool_calls=show_tool_calls)
+        empty = Presentation(
+            placeholder=placeholder,
+            show_tool_calls=show_tool_calls,
+            turn_restrictions=turn_restrictions,
+        )
         request = await self._new_request(
             sources=sources,
             room_id=room_id,
@@ -691,7 +698,11 @@ class ReplyRuntime:
         Returns neither when the continuation is not ready, or when the reply's
         earlier writes are unresolved, which retry the sources once they resolve.
         """
-        empty = Presentation(placeholder=placeholder, show_tool_calls=continuation.show_tool_calls)
+        empty = Presentation(
+            placeholder=placeholder,
+            show_tool_calls=continuation.show_tool_calls,
+            turn_restrictions=continuation.origin.restrictions,
+        )
         # A resume writes the run's final answer under its paused span's name, where the continuation looks for it.
         claim = replace(
             await self._new_request(
@@ -732,18 +743,20 @@ class ReplyRuntime:
         room_id: str,
         thread_id: str | None,
         text: str,
+        turn_restrictions: TurnRestrictions,
     ) -> ReplyWrite:
         """Return an interactive selection's acknowledgement, the row that creates its reply.
 
         No task runs for its span until the selection's answer claims it, which a Stop or departure before then refuses.
         """
+        empty = Presentation(turn_restrictions=turn_restrictions)
         claim = await self._new_request(
             sources=ResponseSources(pending, logical, discovery),
             room_id=room_id,
             thread_id=thread_id,
-            empty=Presentation(),
+            empty=empty,
         )
-        return _acknowledgement_write(claim, Presentation(placeholder=text))
+        return _acknowledgement_write(claim, replace(empty, placeholder=text))
 
     async def decide(self, handle: SpanHandle, decide: Decide) -> AppliedTransition:
         """Apply one span exit in its own transaction and remember what it left."""
@@ -799,11 +812,13 @@ def _handle_for(
     """Build the handle a claimed span runs with, from the records alone."""
     canonical = decode_presentation(reply.presentation)
     shown = decode_presentation(reply.possibly_shown) if reply.possibly_shown is not None else canonical
+    empty = empty.with_turn_restrictions(canonical.turn_restrictions, shown.turn_restrictions)
     if span.kind in {rl.SpanKind.TURN, rl.SpanKind.REGENERATION}:
         # A first answer starts empty; a regeneration replaces the answer with a fresh body.
         return SpanHandle(runtime=runtime, span=span, reply=reply, base=replace(empty, segments=()))
     if span.kind is rl.SpanKind.APPROVAL_RESUME:
-        return SpanHandle(runtime=runtime, span=span, reply=reply, base=continued_by(canonical, span.span_id))
+        base = continued_by(canonical, span.span_id).with_turn_restrictions(empty.turn_restrictions)
+        return SpanHandle(runtime=runtime, span=span, reply=reply, base=base)
     # A replay continues below what the stopped attempt may have shown: its work, then the restart note.
     restarted = after_restart(shown, config_change=config_change)
     work = restarted.segments[0] if restarted.segments else None
@@ -817,7 +832,12 @@ def _handle_for(
         runtime=runtime,
         span=span,
         reply=reply,
-        base=replace(base, placeholder=empty.placeholder, show_tool_calls=empty.show_tool_calls),
+        base=replace(
+            base,
+            placeholder=empty.placeholder,
+            show_tool_calls=empty.show_tool_calls,
+            turn_restrictions=empty.turn_restrictions,
+        ),
         resumed=resumed,
     )
 

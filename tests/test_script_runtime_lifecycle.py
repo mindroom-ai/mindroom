@@ -81,7 +81,12 @@ from mindroom.tool_system.worker_routing import (
     serialize_tool_execution_identity,
     worker_root_path,
 )
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.models import ConfiguredWorkerBackend, WorkerHandle, WorkerSpec
 from tests.authorization_helpers import make_test_tool_runtime_context
@@ -3860,11 +3865,12 @@ async def test_live_resolver_rebuilds_exact_context_and_worker_authority(
     tmp_path: Path,
     restricted_run: bool,
 ) -> None:
-    """The resolver rebuilds exact runtime, worker, and approval authority."""
+    """The resolver keeps live and saved denials, never the live turn's exception."""
     runtime_paths = _runtime_paths(tmp_path)
-    saved = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})) if restricted_run else TurnRestrictions()
-    live = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    saved = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})) if restricted_run else TurnRestrictions()
     run = replace(_run(runtime_paths), turn_restrictions=saved)
+    scope = GitHubPRScope("gh", run.owner_user_id, run.agent_name, run.room_id, run.thread_root_event_id, "a" * 64)
+    live = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope if restricted_run else None)
     expected_context = make_test_tool_runtime_context(
         agent_name="watcher",
         requester_id=run.owner_user_id,
@@ -3913,6 +3919,8 @@ async def test_live_resolver_rebuilds_exact_context_and_worker_authority(
 
     assert context.turn_restrictions == TurnRestrictions(live.denied | saved.denied)
     assert context == replace(expected_context, turn_restrictions=context.turn_restrictions)
+    if not restricted_run:
+        assert context is expected_context
     assert authority.worker_id == "worker-1"
     assert authority.worker_target.worker_scope is None
     assert decision.approved is True

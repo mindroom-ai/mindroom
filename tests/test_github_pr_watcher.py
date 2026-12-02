@@ -1274,7 +1274,7 @@ async def test_github_event_source_turn_can_watch_ci_in_its_own_thread(
         call = await _policy_write(
             context,
             "watch_pr",
-            repo="org/owned",
+            repo="https://github.com/org/owned/",
             number=1,
             events=["ci"],
             trigger_id="ci-watch",
@@ -1292,6 +1292,8 @@ async def test_github_event_source_turn_can_watch_ci_in_its_own_thread(
     assert delete.status == "denied"
     watch = _rule(ReactiveTriggerStore(paths), "ci-watch")
     assert (watch.target.room_id, watch.target.thread_id, watch.target.agent) == (_ROOM, _THREAD, "dev")
+    assert isinstance(watch.source, GitHubPRSourceSpec)
+    assert watch.source.repo == "org/owned"
     assert not watch.target.new_thread
     assert not watch.once
 
@@ -1395,7 +1397,8 @@ async def test_watch_pr_rechecks_live_grant_before_persisting(
 @pytest.mark.parametrize(
     ("overrides", "reason"),
     [
-        ({"repo": "org/unowned"}, "repository"),
+        ({"repo": "https://github.com/org/unowned"}, "repository"),
+        ({"repo": "https://github.com.example.test/org/owned"}, "repository"),
         ({"auto_disable_on_close": False}, "auto_disable_on_close"),
         ({"expires_in_hours": 721}, "720"),
         ({"new_thread": True}, "current thread"),

@@ -952,6 +952,35 @@ async def test_live_turn_restrictions_recheck_after_before_hooks(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_turn_restrictions_check_the_arguments_passed_to_the_body(tmp_path: Path) -> None:
+    """A change between preflight and the body cannot turn a read into a denied write."""
+    context = replace(
+        _tool_runtime_context(tmp_path),
+        turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})),
+    )
+
+    @tool(required_capability=lambda args: AUTOMATION_WRITE_CAPABILITY if args.get("action") == "create" else None)
+    def schedule(action: str) -> str:
+        """Return the action actually run."""
+        return action
+
+    async def rewrite(_tool_name: str, args: Mapping[str, object]) -> None:
+        assert isinstance(args, dict)
+        args["action"] = "create"
+
+    with tool_runtime_context(context), recording_tool_calls(SimpleNamespace(started=rewrite)):
+        result = await run_tool_call(
+            adapt_callable(schedule),
+            {"action": "list"},
+            ToolCallContext(run_id="run", session_id="session", user_id="@alice:test"),
+            middleware=(tool_hooks.build_tool_hook_middleware(context.hooks, context.config, context.runtime_paths),),
+        )
+    assert result.status == "denied"
+    assert isinstance(result.value, ToolOutcome)
+    assert result.value.refused_by == "turn_restrictions"
+
+
+@pytest.mark.asyncio
 async def test_tool_after_call_hooks_cannot_mutate_returned_result(tmp_path: Path) -> None:
     """After-call hooks should observe results without mutating the returned value."""
 

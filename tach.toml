@@ -668,7 +668,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.reply_presentation"
-depends_on = ["mindroom.reply_lifecycle", "mindroom.streaming", "mindroom.tool_system.events"]
+depends_on = ["mindroom.reply_lifecycle", "mindroom.streaming", "mindroom.tool_system.events", "mindroom.turn_restrictions"]
 
 [[modules]]
 path = "mindroom.reply_scope"
@@ -687,7 +687,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.final_delivery",
     "mindroom.logging_config",
-    "mindroom.redaction",
+    "mindroom.redaction", "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -4026,7 +4026,7 @@ depends_on = [
     "mindroom.script_runs.broker",
     "mindroom.script_runs.manager",
     "mindroom.tool_system.runtime_context",
-    "mindroom.tool_system.worker_routing", "mindroom.turn_restrictions",
+    "mindroom.tool_system.worker_routing",
 ]
 
 [[interfaces]]
@@ -4148,7 +4148,7 @@ depends_on = [
     "mindroom.workflow_runs.saved",
     "mindroom.workflow_runs.store",
     "mindroom.workers.models",
-    "mindroom.workflow_runs.start", "mindroom.turn_restrictions",
+    "mindroom.workflow_runs.start",
 ]
 
 [[modules]]
@@ -4459,7 +4459,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.logging_config",
     "mindroom.model_defaults",
-    "mindroom.voice.openai_realtime_speech",
+    "mindroom.voice.openai_realtime_speech", "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -5509,7 +5509,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.message_target",
     "mindroom.script_runs.broker",
-    "mindroom.script_runs.manager", "mindroom.turn_restrictions",
+    "mindroom.script_runs.manager", "mindroom.tool_system.runtime_context",
 ]
 visibility = ["mindroom.orchestrator"]
 
@@ -9893,7 +9893,7 @@ depends_on = [
     "mindroom.delivery_gateway",
     "mindroom.response_sources",
     "mindroom.turn_record",
-    "mindroom.turn_store",
+    "mindroom.turn_store", "mindroom.turn_restrictions",
 ]
 visibility = [
     "mindroom.bot",
@@ -11258,6 +11258,7 @@ expose = [
     "live_runtime_config",
     "member_tool_scope",
     "require_tool_runtime_context",
+    "with_derived_turn_restrictions",
     "scope_hook_context_kwargs",
     "scope_workspace_root",
     "tool_runtime_context",
@@ -15210,7 +15211,7 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.turn_model",
     "mindroom.token_counting.counts",
-    "mindroom.message_target",
+    "mindroom.message_target", "mindroom.turn_restrictions",
 ]
 visibility = ["mindroom.listening.service"]
 
@@ -19610,7 +19611,7 @@ depends_on = [
     "mindroom.workflow_runs.limits",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.start",
-    "mindroom.workflow_runs.store", "mindroom.turn_restrictions",
+    "mindroom.workflow_runs.store",
 ]
 visibility = ["mindroom.headless"]
 

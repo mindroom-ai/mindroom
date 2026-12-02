@@ -891,8 +891,8 @@ async def _execute_bridge(  # noqa: C901, PLR0915
         ):
             if live is not admitted_config:
                 _require_live_ai_tool_policy(resolved_context, registered_toolkit, config, live)
-                if (refusal := restriction_refusal(kwargs)) is not None:
-                    return refusal
+            if (refusal := restriction_refusal(kwargs)) is not None:
+                return refusal
             return await masked(**kwargs)
 
     # The result-transform hooks check the masked result outside the call's environment, and the record gets what

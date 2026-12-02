@@ -53,7 +53,7 @@ class CallbackManagerTools(Toolkit):
     """Mint a script that wakes this agent when a background task finishes."""
 
     def __init__(self) -> None:
-        super().__init__(name="callback_manager", tools=[self.mint_callback])
+        super().__init__(name="callback_manager")
 
     @staticmethod
     def _context() -> ToolRuntimeContext:

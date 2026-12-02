@@ -79,6 +79,9 @@ class TurnRestrictions:
         return result
 
 
+UNRESTRICTED = TurnRestrictions()
+
+
 def github_allowed_repos_digest(allowed_repos: Iterable[str]) -> str:
     """Fingerprint the canonical repository allowlist, insensitive to order and case."""
     return hashlib.sha256(json.dumps(sorted(repo.lower() for repo in allowed_repos)).encode()).hexdigest()
@@ -86,6 +89,10 @@ def github_allowed_repos_digest(allowed_repos: Iterable[str]) -> str:
 
 def default_capability_denial_message(capability: str) -> str:
     """Explain a capability refusal that has no tool-specific verifier."""
+    if capability == AUTOMATION_WRITE_CAPABILITY:
+        return "This turn cannot change or run automation. Ask the user to request it in a new message."
+    if capability == SLACK_WRITE_CAPABILITY:
+        return "This turn cannot write to Slack. Ask the user to request it in a new message."
     return f"This turn is restricted from using {capability}."
 
 

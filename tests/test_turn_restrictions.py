@@ -24,6 +24,7 @@ from mindroom.turn_restrictions import (
     SLACK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
+    default_capability_denial_message,
     from_legacy_hook_source,
     github_allowed_repos_digest,
     parse_turn_restrictions,
@@ -39,6 +40,17 @@ if TYPE_CHECKING:
 _AUTOMATION = frozenset({AUTOMATION_WRITE_CAPABILITY})
 _SLACK = frozenset({SLACK_WRITE_CAPABILITY})
 _CLOSED = TurnRestrictions(_AUTOMATION | _SLACK)
+
+
+@pytest.mark.parametrize(
+    ("capability", "operation"),
+    [(AUTOMATION_WRITE_CAPABILITY, "change or run automation"), (SLACK_WRITE_CAPABILITY, "write to Slack")],
+)
+def test_builtin_denials_explain_the_operation_and_next_step(capability: str, operation: str) -> None:
+    """Tell the model how to ask for a fresh user turn in place of retrying the denied call."""
+    message = default_capability_denial_message(capability)
+    assert operation in message
+    assert "Ask the user to request it in a new message" in message
 
 
 def test_meet_and_bound_scope() -> None:

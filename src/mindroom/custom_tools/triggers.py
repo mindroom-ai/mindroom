@@ -308,7 +308,8 @@ def _watch_pr_arguments_error(
 ) -> str | None:
     repo = args.get("repo")
     if repo is not None and (
-        not isinstance(repo, str) or not any(repo.strip().lower() == allowed.lower() for allowed in allowed_repos)
+        not isinstance(repo, str)
+        or _normalize_watch_pr_repo(repo).lower() not in {allowed.lower() for allowed in allowed_repos}
     ):
         return "This watch turn's GitHub source does not allow that repository."
     auto_disable = args.get("auto_disable_on_close")
@@ -1067,7 +1068,7 @@ class TriggersTools(Toolkit):
         Pass only parameters for the chosen action:
         - `watch_room` (`prompt`): messages (`room_id`, `thread_id`, `senders`, case-insensitive regex `pattern`, `include_bots`=False, never self; `once`=False).
         - `watch_thread` (`prompt`): tag transition (`room_id`, `thread_id`, `tag`='resolved', `transition`='added', `once`=True).
-        - `watch_pr` (`repo` 'owner/repo', PR `number`): open GitHub PR and Check Runs (`events`, `ignore_actors`, `include_bots`=False, `auto_disable_on_close`=True, `reopen_on_fire`=True, `expires_in_hours`=720, `poll_interval_seconds`).
+        - `watch_pr` (`repo` 'owner/repo' or GitHub repository URL, PR `number`): open GitHub PR and Check Runs (`events`, `ignore_actors`, `include_bots`=False, `auto_disable_on_close`=True, `reopen_on_fire`=True, `expires_in_hours`=720, `poll_interval_seconds`).
         - `watch_script` (`prompt`, Python `source` or workspace `.py` `path`): `def check():` uses `tool(toolkit, function, **kwargs)` or `tool('toolkit.function', **kwargs)` and `state`, returns `None` or dict to wake (`poll_interval_seconds`=300, `once`=False).
         - `subscribe_event` (`source_id` from `triggers_read(action="list")`, `kind`, `prompt`): `match` exact `event.data` dot-paths; source defaults apply, `once=True` for one notification.
         - `create` (`trigger_id`, `public_key`): raw base64/OpenSSH/PEM; `key_id`='default', `allowed_kinds`, `replay_window_seconds`, `max_body_bytes`, `heartbeat_interval_seconds` (30-604800; send `trigger.heartbeat` once per interval, not per poll).
@@ -2019,6 +2020,13 @@ def _require_non_empty_arg(value: str | None, name: str, action: str) -> str:
     return value.strip()
 
 
+def _normalize_watch_pr_repo(repo: str) -> str:
+    """Accept a GitHub HTTPS repository URL as well as an owner/repo slug."""
+    prefix = "https://github.com/"
+    repo = repo.strip()
+    return repo[len(prefix) :].removesuffix("/") if repo.lower().startswith(prefix) else repo
+
+
 def _build_github_pr_source_spec(
     args: _TriggerParams,
     *,
@@ -2045,7 +2053,7 @@ def _build_github_pr_source_spec(
     )
     return GitHubPRSourceSpec.model_validate(
         {
-            "repo": repo,
+            "repo": _normalize_watch_pr_repo(repo),
             "number": number,
             "events": evs,
             "ignore_bots": not bool(raw_include_bots),

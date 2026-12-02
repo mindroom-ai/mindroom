@@ -98,9 +98,8 @@ SOURCE_TURN_KEY = "source_turn"
 # A distinct key makes the hook_source in a normalized source_turn provenance only.
 JOB_TURN_RESTRICTIONS_KEY = "job_turn_restrictions"
 FOLLOW_UP_ID_PREFIX = "job-follow-up:"
-_LEGACY_TURN_RESTRICTIONS_KEY = "turn_restrictions"
 _LEGACY_WATCH_HOOK_SOURCE_KEY = "watch_hook_source"
-_JOB_POLICY_KEYS = {JOB_TURN_RESTRICTIONS_KEY, _LEGACY_TURN_RESTRICTIONS_KEY, _LEGACY_WATCH_HOOK_SOURCE_KEY}
+_JOB_POLICY_KEYS = {JOB_TURN_RESTRICTIONS_KEY, _LEGACY_WATCH_HOOK_SOURCE_KEY}
 _SOURCE_TURN_TEXT = ("automation_origin", "hook_source", "correlation_id", "turn_id")
 SOURCE_TURN_FIELDS = (*_SOURCE_TURN_TEXT, "message_received_depth")
 # Ended jobs, read or not, are deleted this long after their last change, once their originating turn has finished.
@@ -244,26 +243,18 @@ class BackgroundJob:
     progress: str | None = None
 
 
-def _legacy_job_restrictions(payload: Mapping[str, object], hook_key: str) -> TurnRestrictions:
-    # LEGACY_COMPAT: Job adapters preceding the canonical job_turn_restrictions field.
-    # Legacy format: `turn_restrictions` (unreleased), or `source_turn.hook_source` / `watch_hook_source` (pretyped).
-    # Last legacy release: v2026.12.83 for watch provenance; the unreleased replacement normalizes both locations.
-    # Handling: union both locations; within each, use the watch label only when its typed field is absent.
-    # Coverage: tests/test_tool_job_source_turn.py::test_job_restrictions_restore_from_each_adapter_format.
-    if _LEGACY_TURN_RESTRICTIONS_KEY in payload:
-        return parse_turn_restrictions(payload[_LEGACY_TURN_RESTRICTIONS_KEY])
-    return from_legacy_hook_source(payload.get(hook_key))
-
-
 def job_turn_restrictions(job: BackgroundJob) -> TurnRestrictions:
     """Read the denials a job passes on to its continuations."""
     adapter = job.adapter
     if JOB_TURN_RESTRICTIONS_KEY in adapter:
-        denied = parse_turn_restrictions(adapter[JOB_TURN_RESTRICTIONS_KEY]).denied
-    else:
-        denied = _legacy_job_restrictions(adapter, _LEGACY_WATCH_HOOK_SOURCE_KEY).denied
-        if isinstance(source := adapter.get(SOURCE_TURN_KEY), Mapping):
-            denied |= _legacy_job_restrictions(source, "hook_source").denied
+        return parse_turn_restrictions(adapter[JOB_TURN_RESTRICTIONS_KEY]).derived()
+
+    # LEGACY_COMPAT: Jobs through v2026.12.83 record watch provenance in `watch_hook_source`
+    # or `source_turn.hook_source`; union their denials only when the canonical policy is absent.
+    # Coverage: tests/test_tool_job_source_turn.py::test_job_restrictions_restore_from_each_adapter_format.
+    denied = from_legacy_hook_source(adapter.get(_LEGACY_WATCH_HOOK_SOURCE_KEY)).denied
+    if isinstance(source := adapter.get(SOURCE_TURN_KEY), Mapping):
+        denied |= from_legacy_hook_source(source.get("hook_source")).denied
     return TurnRestrictions(denied)
 
 
@@ -278,8 +269,6 @@ def _canonical_job_adapter(
     if source is None and not restrictions.is_restricted and _JOB_POLICY_KEYS.isdisjoint(adapter):
         return None
     normalized = {key: value for key, value in adapter.items() if key not in _JOB_POLICY_KEYS}
-    if isinstance(source, Mapping) and _LEGACY_TURN_RESTRICTIONS_KEY in source:
-        source = {key: value for key, value in source.items() if key != _LEGACY_TURN_RESTRICTIONS_KEY}
     if source is not None:
         normalized[SOURCE_TURN_KEY] = source
     if source is not None or restrictions.is_restricted:

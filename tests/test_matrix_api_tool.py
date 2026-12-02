@@ -1513,6 +1513,29 @@ async def test_matrix_api_put_state_dry_run() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_matrix_api_put_state_rejects_room_message(dry_run: bool) -> None:
+    """Timeline messages must go through a message send, even in a dry run."""
+    ctx = _make_context()
+
+    with tool_runtime_context(ctx):
+        payload = json.loads(
+            await MatrixApiTools().matrix_api_write(
+                action="put_state",
+                event_type="m.room.message",
+                content={"msgtype": "m.text", "body": "Hello"},
+                dry_run=dry_run,
+            ),
+        )
+
+    assert payload["status"] == "error"
+    assert payload["event_type"] == "m.room.message"
+    assert "send_event" in payload["message"]
+    assert "matrix_message" in payload["message"]
+    ctx.client.room_put_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_matrix_api_put_state_blocks_room_create() -> None:
     """m.room.create should be hard-blocked before any Matrix write."""
     tool = MatrixApiTools()

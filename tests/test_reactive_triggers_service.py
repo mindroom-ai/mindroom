@@ -2940,3 +2940,102 @@ async def test_watch_room_inherits_denials_from_attachment_only_matrix_message(
         result["attachment_event_ids"],
         restrictions.derived().to_dict(),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_watch_room_inherits_denials_from_captioned_matrix_voice_message(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
+    """A captioned voice note with no companion text carries denials through a bot-inclusive watch."""
+    from mindroom.custom_tools.matrix_voice_message import MatrixVoiceMessageTools  # noqa: PLC0415
+    from mindroom.matrix.voice_message import PreparedVoiceAudio  # noqa: PLC0415
+
+    config, runtime_paths = _make_config(tmp_path, agent_users=[_OWNER], event_sources={})
+    config.agents["helper"] = AgentConfig(display_name="Helper")
+    ids = entity_ids(config, runtime_paths)
+    helper_id, research_id = ids["helper"].full_id, ids["research"].full_id
+    helper = make_matrix_client_mock(user_id=helper_id)
+    helper.upload.return_value = (nio.UploadResponse("mxc://localhost/voice"), None)
+    helper.room_send.return_value = nio.RoomSendResponse("$voice", _ROOM_A)
+    scope = GitHubPRScope("github", _OWNER, "helper", _ROOM_A, None, "1" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}), scope)
+    hydrator = cast("ConversationHydrator", _FakeHydrator())
+    context = make_test_tool_runtime_context(
+        agent_name="helper",
+        requester_id=_OWNER,
+        target=MessageTarget.resolve(room_id=_ROOM_A, thread_id=None, reply_to_event_id=None),
+        client=helper,
+        config=config,
+        runtime_paths=runtime_paths,
+        conversation_reader=ConversationReader(
+            store=journal_store.principal(journal_principal_id("helper", helper_id)),
+            hydrator=hydrator,
+        ),
+        relations=make_relation_lookup(),
+        turn_restrictions=restrictions,
+    )
+    tool = MatrixVoiceMessageTools(api_key="sk-test", model="tts-test", base_url="https://voice.example")
+    prepared = PreparedVoiceAudio(audio_bytes=b"opus", mimetype="audio/ogg", duration_ms=1200, waveform=[512])
+    with (
+        tool_runtime_context(context),
+        patch.object(tool, "_speech_audio", new=AsyncMock(return_value=b"speech")),
+        patch("mindroom.custom_tools.matrix_voice_message.prepare_voice_audio_bytes", return_value=prepared),
+    ):
+        result = json.loads(await tool.matrix_voice_message("Read this aloud", caption="Voice reply"))
+    assert result["status"] == "ok", result
+    assert result["companion_event_id"] is None
+    helper.room_send.assert_awaited_once()
+    sent = helper.room_send.await_args.kwargs
+    content = sent["content"]
+    assert content["msgtype"] == "m.audio"
+    assert content["body"] == "Voice reply"
+    assert content["org.matrix.msc3245.voice"] == {}
+    assert content["org.matrix.msc1767.audio"] == {"duration": 1200, "waveform": [512]}
+    assert content[TURN_RESTRICTIONS_KEY] == restrictions.derived().to_dict()
+
+    principal = journal_store.principal(journal_principal_id("research", research_id))
+    views = ingestion_timeline_views(
+        room_id=_ROOM_A,
+        source={
+            "type": sent["message_type"],
+            "event_id": result["event_id"],
+            "sender": helper_id,
+            "content": content,
+            "origin_server_ts": 20_000,
+        },
+        self_sender=research_id,
+        provenance=nio.TimelineEventProvenance.LIVE,
+        sender_is_managed=lambda sender: sender == helper_id,
+    )
+    assert views is not None
+    assert views[1] is not None
+    await principal.admit(*views)
+
+    watcher = _make_fake_bot(joined_rooms=[_ROOM_A])
+    watcher.conversation_reader = ConversationReader(store=principal, hydrator=hydrator)
+    watcher.client = make_matrix_client_mock(user_id=research_id)
+    watcher.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [_member_state_source(user_id) for user_id in (_OWNER, helper_id, research_id)],
+        _ROOM_A,
+    )
+    watcher.client.room_send.return_value = nio.RoomSendResponse("$wake", _ROOM_A)
+    store = ReactiveTriggerStore(runtime_paths)
+    store.create_trigger(
+        _room_message_rule(target_room_id=_ROOM_A, target_thread_id=None, include_bots=True),
+        initial_cursor=RoomCursor(created_ts=10_000, logical_event_id="$init"),
+    )
+    service = ReactiveTriggerService(
+        runtime_paths=runtime_paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": watcher},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    await service.poll_room_messages_once()
+    await service.drain_due_firings_once()
+    watcher.client.room_send.assert_awaited_once()
+    wake = watcher.client.room_send.await_args.kwargs["content"]
+    assert wake[REACTIVE_TRIGGER_DEDUPE_KEY] == result["event_id"]
+    assert wake[TURN_RESTRICTIONS_KEY] == restrictions.derived().to_dict()

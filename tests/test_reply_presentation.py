@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from mindroom.constants import (
@@ -35,6 +37,13 @@ from mindroom.streaming import (
     format_stream_error_note,
 )
 from mindroom.tool_system.events import ToolTraceEntry
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    UNRESTRICTED,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 
 
 def _trace(name: str, *, call_id: str | None = None) -> ToolTraceEntry:
@@ -85,6 +94,32 @@ def test_codec_rejects_unknown_versions_and_malformed_segments() -> None:
         decode_presentation(
             '{"version": 1, "segments": [{"kind": "answer"}], "placeholder": "x", "show_tool_calls": true}',
         )
+
+
+def test_codec_stores_only_derived_denials() -> None:
+    """Absent policy is unrestricted; no stored presentation can grant a scoped allowance."""
+    empty = json.loads(encode_presentation(Presentation()))
+    assert "turn_restrictions" not in empty
+    assert decode_presentation(json.dumps(empty)).turn_restrictions == UNRESTRICTED
+
+    policy = TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        GitHubPRScope("github", "@user:localhost", "general", "!room:localhost", "$thread", "1" * 64),
+    )
+    presentation = Presentation(turn_restrictions=policy)
+    assert presentation.turn_restrictions == policy.derived()
+    assert json.loads(encode_presentation(presentation))["turn_restrictions"] == policy.derived().to_dict()
+    assert decode_presentation(json.dumps({**empty, "turn_restrictions": policy.to_dict()})) == presentation
+
+
+@pytest.mark.parametrize("invalid", [None, {}, {"denied": []}, {"denied": [1]}])
+def test_codec_fails_closed_on_present_malformed_restrictions(invalid: object) -> None:
+    """A malformed stored restriction cannot be interpreted as no restrictions."""
+    stored = json.loads(encode_presentation(Presentation()))
+    stored["turn_restrictions"] = invalid
+    assert decode_presentation(json.dumps(stored)).turn_restrictions == TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
+    )
 
 
 @pytest.mark.parametrize(

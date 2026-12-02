@@ -629,7 +629,7 @@ class ApprovalContinuationRunner:
         reply = await handle.runtime.store.replies.load(handle.reply_id)
         assert reply is not None
         handle.note_reply(reply)
-        shown = decode_presentation(reply.presentation)
+        shown = decode_presentation(reply.presentation).with_turn_restrictions(handle.base.turn_restrictions)
         if (ai_run := handle.ai_run_progress.payload(fallback_model=handle.reply_model)) is not None:
             shown = replace(shown, ai_run=ai_run)
         await self.deps.delivery_gateway.end_reply_span(

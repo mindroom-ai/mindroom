@@ -56,14 +56,7 @@ class SchedulerTools(Toolkit):
     """Tools for scheduling tasks in the current Matrix room/thread."""
 
     def __init__(self) -> None:
-        super().__init__(
-            name="scheduler",
-            tools=[
-                self.scheduler,
-                self.schedule_tool_call,
-                self.run_scheduled_call,
-            ],
-        )
+        super().__init__(name="scheduler")
 
     @tool(required_capability=lambda args: None if args.get("action") == "list" else AUTOMATION_WRITE_CAPABILITY)
     async def scheduler(

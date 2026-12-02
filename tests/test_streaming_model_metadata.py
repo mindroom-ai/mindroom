@@ -38,9 +38,10 @@ from mindroom.constants import (
     STREAM_STATUS_ERROR,
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
+    TURN_RESTRICTIONS_KEY,
 )
 from mindroom.delivery_gateway import FinalDeliveryRequest
-from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND
+from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import (
     ApprovalDecisionMetadata,
     CallKey,
@@ -59,6 +60,7 @@ from mindroom.reply_presentation import (
     TEAM_PLACEHOLDER,
     NoteKind,
     Presentation,
+    decode_presentation,
 )
 from mindroom.reply_scope import SpanHandle
 from mindroom.response_sources import Owned, ResponseSources
@@ -66,6 +68,7 @@ from mindroom.streaming import send_streaming_response
 from mindroom.tool_system.events import FailedReply
 from mindroom.turn_model import resolve_turn_model
 from mindroom.turn_policy import ResponseAction
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.budget_helpers import budget_monitor_with_spend
 from tests.conftest import (
@@ -1128,6 +1131,62 @@ async def test_approval_pause_resumed_stream_progress_and_final_carry_model_meta
         assert final_ai_run is not None
         assert final_ai_run["status"] == "completed"
         assert final_ai_run["model"] == expected_model
+    finally:
+        await shutdown_approval_runtime()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quiet", [True, False], ids=["pause-creates-reply", "pause-edits-placeholder"])
+async def test_approval_pause_propagates_turn_denials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    echo_tool: None,
+    *,
+    quiet: bool,
+) -> None:
+    """A real approval pause stamps its create or both layers of its replacement without the PR allowance."""
+    del echo_tool
+    turn = await _setup_turn(
+        tmp_path,
+        monkeypatch,
+        tools=[_ECHO_TOOL],
+        streaming=False,
+        scripts={"default": [calls(tool_call("echo", "call-1", text="hi"))]},
+    )
+    turn.bot.config.tool_approval = ToolApprovalConfig(
+        rules=[ApprovalRuleConfig(match="echo", action="require_approval")],
+    )
+    turn.bot.config.background_tool_jobs.enabled = False
+    request = _plain_request(_target())
+    envelope = request.response_envelope
+    restrictions = TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        GitHubPRScope("github", _REQUESTER, "general", _ROOM, None, "1" * 64),
+    )
+    origin = replace(
+        envelope.origin,
+        restrictions=restrictions,
+        source_kind=SILENT_SCHEDULE_SOURCE_KIND if quiet else envelope.origin.source_kind,
+    )
+    request = replace(request, response_envelope=replace(envelope, origin=origin))
+    _install_approval_store(turn)
+    try:
+        assert await turn.runner.generate_response(request) == Owned()
+        principal = turn.bot.journal_principal()
+        continuation = await principal.approvals.approval_continuation_for_source(_SOURCE)
+        assert continuation is not None
+        assert continuation.state == "waiting"
+        assert continuation.origin.restrictions == restrictions
+        reply = await principal.replies.for_event(continuation.response_event_id)
+        assert reply is not None
+        assert decode_presentation(reply.presentation).turn_restrictions == restrictions.derived()
+        [pause] = [write for write in turn.homeserver.writes if _stream_status(write) == STREAM_STATUS_APPROVAL_PENDING]
+        assert pause[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+        if quiet:
+            assert "m.new_content" not in pause
+        else:
+            assert pause["m.relates_to"] == {"rel_type": "m.replace", "event_id": continuation.response_event_id}
+            assert pause["m.new_content"][TURN_RESTRICTIONS_KEY] == pause[TURN_RESTRICTIONS_KEY]
     finally:
         await shutdown_approval_runtime()
 

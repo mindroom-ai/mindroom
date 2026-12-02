@@ -7,7 +7,7 @@ import ipaddress
 import math
 import socket
 import threading
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal, Protocol
 from urllib.parse import urlsplit
@@ -56,11 +56,11 @@ from mindroom.script_runs.reasons import (
 from mindroom.script_runs.recovery import run_matches_recovery_signature, script_process_authority
 from mindroom.script_runs.store import ScriptRunNotFoundError, ScriptRunStore, ScriptRunStoreError
 from mindroom.script_runs.worker_client import ScriptWorkerClient
+from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
 from mindroom.tool_system.worker_routing import (
     parse_tool_execution_identity_payload,
     worker_log_id,
 )
-from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backend_kinds import worker_backend_kind
 
@@ -285,10 +285,7 @@ class _LiveScriptRuntimeResolver:
         if context is None:
             msg = f"Agent runtime '{run.agent_name}' is restarting."
             raise _ScriptRuntimeUnavailableError(msg)
-        restrictions = TurnRestrictions.combine((context.turn_restrictions, run.turn_restrictions)).derived()
-        return (
-            context if restrictions == context.turn_restrictions else replace(context, turn_restrictions=restrictions)
-        )
+        return with_derived_turn_restrictions(context, run.turn_restrictions)
 
     def resolve_worker_authority(
         self,

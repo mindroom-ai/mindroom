@@ -32,7 +32,8 @@ from mindroom.constants import (
     STREAM_STATUS_STREAMING,
     tracking_dir,
 )
-from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND
+from mindroom.custom_tools import scheduler as scheduler_module
+from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND
 from mindroom.event_journal import ConversationCursor, EventKind, RefreshRequest
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, ToolBeforeCallContext, hook
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
@@ -40,7 +41,7 @@ from mindroom.listening import service as service_module
 from mindroom.listening import turn as turn_module
 from mindroom.listening.markers import ListeningMarkers
 from mindroom.listening.service import ListeningService
-from mindroom.listening.turn import run_silent_turn
+from mindroom.listening.turn import HeardMessage, run_silent_turn
 from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError, ProviderUnavailable
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import ConversationHydrator
@@ -53,14 +54,26 @@ from mindroom.script_runs.policy import resolve_script_launch_grants
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.tool_system.events import FailedReply
+from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import ToolRuntimeSupport, get_tool_runtime_context
+from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+    github_allowed_repos_digest,
+    turn_restrictions_extra_content,
+)
 from tests.access_schema_support import (
     OBSERVER_USER_ID,
     joined_members_response,
     refresh_memberships,
     with_responder_access,
 )
+from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import isolated_membership_index, make_test_tool_runtime_context
 from tests.conftest import (
     bind_runtime_paths,
@@ -86,6 +99,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.identity import MatrixID
     from mindroom.message_target import MessageTarget
     from mindroom.response_turn import ResponseTurnContext, TurnResume, TurnSinks
+    from mindroom.tool_system.invocation import CallResult
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 ROOM = "!lobby:example.org"
@@ -147,14 +161,18 @@ class _Bot:
         """The bot's tool runtime builder, which this fake is."""
         return self
 
-    def build_turn_context(
+    build_turn_context = ToolRuntimeSupport.build_turn_context
+
+    def build_context(
         self,
         target: MessageTarget,
         *,
         user_id: str | None,
         turn_id: str,
         active_model_name: str | None = None,
+        **_unused: object,
     ) -> ToolRuntimeContext:
+        """Supply the fixture's base context to the real turn-context builder."""
         plugins = config_plugins(self.config, self.runtime_paths)
         return make_test_tool_runtime_context(
             agent_name=self.agent_name,
@@ -1476,6 +1494,84 @@ async def test_a_turn_hears_only_what_fits_its_models_context_window(
     assert heard == event_ids
 
 
+async def test_listening_applies_restrictions_only_from_heard_managed_messages(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The selected batch carries authenticated denials, not GitHub exceptions or spoofed metadata."""
+    listening = _listening(tmp_path, journal_store, monkeypatch, context_window=2_000)
+    router = entity_ids(listening.config, listening.runtime_paths)["router"].full_id
+    # Exercise the scheduler's middleware without making a model request or changing Matrix state.
+    scheduler = toolkit_offers(scheduler_module.SchedulerTools(), "scheduler")
+    cancel_task = AsyncMock(return_value="Cancelled")
+    monkeypatch.setattr(scheduler_module, "cancel_scheduled_task", cancel_task)
+    calls_seen: list[tuple[TurnRestrictions, CallResult]] = []
+
+    async def try_schedule_write() -> None:
+        context = get_tool_runtime_context()
+        assert context is not None
+        result = await run_tool_call(
+            scheduler,
+            {"action": "cancel", "task_id": "a-task"},
+            ToolCallContext(run_id="run", session_id=context.session_id, user_id=context.requester_id),
+            middleware=(build_tool_hook_middleware(context.hooks, context.config, context.runtime_paths),),
+        )
+        calls_seen.append((context.turn_restrictions, result))
+
+    listening.turns.meanwhile = try_schedule_write
+    policy = TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        GitHubPRScope("github", ALICE, "scribe", ROOM, "$watch", github_allowed_repos_digest(["example/repo"])),
+    )
+    from_watch = {
+        SOURCE_KIND_KEY: REACTIVE_TRIGGER_SOURCE_KIND,
+        ORIGINAL_SENDER_KEY: ALICE,
+        **turn_restrictions_extra_content(policy),
+    }
+    await listening.service._poll_once(T0)
+    # Only the oldest fits on the first poll; it is a human event even with the same wire metadata.
+    await admit(
+        listening.journal,
+        "$human",
+        room_id=ROOM,
+        sender=ALICE,
+        ts=_ms(10),
+        content={**text("word " * 1_200), **from_watch},
+    )
+    await admit(
+        listening.journal,
+        "$watch",
+        room_id=ROOM,
+        sender=router,
+        ts=_ms(11),
+        content={**text("GitHub event"), **from_watch},
+    )
+    slack_policy = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    await admit(
+        listening.journal,
+        "$also-restricted",
+        room_id=ROOM,
+        sender=router,
+        ts=_ms(12),
+        content={**text("Slack event"), **from_watch, **turn_restrictions_extra_content(slack_policy)},
+    )
+
+    await listening.service._poll_once(T0 + 100)
+    await listening.service._poll_once(T0 + 110)
+
+    assert listening.turns.heard_in(ROOM) == [["$human"], ["$watch", "$also-restricted"]]
+    assert f'event_id="$watch" from="{ALICE}"' in listening.turns.contexts[1].prompt
+    (human_policy, allowed), (watch_policy, refused) = calls_seen
+    assert human_policy == TurnRestrictions()
+    assert (allowed.status, allowed.value) == ("ok", "Cancelled")
+    assert watch_policy == TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
+    assert refused.status == "denied"
+    assert isinstance(refused.value, ToolOutcome)
+    assert refused.value.refused_by == "turn_restrictions"
+    cancel_task.assert_awaited_once()
+
+
 async def test_a_sync_gap_repaired_after_newer_messages_arrived_is_heard(listening: _Listening) -> None:
     """Messages a sync gap skipped are installed before the room is read, so the marker never passes them unheard."""
     await listening.service._poll_once(T0)
@@ -1512,13 +1608,10 @@ async def test_listening_turned_off_and_on_starts_again_at_the_newest_message(li
     assert listening.turns.heard() == ["$back-on"]
 
 
-def _heard_message(event_id: str) -> ResolvedVisibleMessage:
-    return ResolvedVisibleMessage.synthetic(
-        sender=ALICE,
-        body="Alice prefers tea over coffee.",
-        event_id=event_id,
-        timestamp=_ms(10),
-        thread_id=None,
+def _heard_message(event_id: str, body: str = "Alice prefers tea over coffee.") -> HeardMessage:
+    return HeardMessage(
+        ResolvedVisibleMessage.synthetic(sender=ALICE, body=body, event_id=event_id, timestamp=_ms(10)),
+        TurnRestrictions(),
     )
 
 
@@ -1781,7 +1874,7 @@ async def test_silent_turns_store_no_run_and_stand_alone(
             bot=cast("AgentBot", bot),
             agent_name="scribe",
             room_id=ROOM,
-            heard=[ResolvedVisibleMessage.synthetic(sender=ALICE, body=body, event_id=event_id, timestamp=_ms(10))],
+            heard=[_heard_message(event_id, body)],
             listen=listen,
             config=config,
             runtime_paths=runtime_paths,

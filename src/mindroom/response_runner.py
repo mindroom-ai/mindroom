@@ -81,11 +81,7 @@ from mindroom.participation import ParticipationGate
 from mindroom.participation_judgment import create_participation_decider
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.providers import registry as provider_registry
-from mindroom.reply_presentation import (
-    AGENT_PLACEHOLDER,
-    TEAM_PLACEHOLDER,
-    Presentation,
-)
+from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER
 from mindroom.reply_scope import (
     ClaimRefused,
     ReplyWriteRefusedError,
@@ -839,6 +835,7 @@ class ResponseRunner:
             thread_id=request.thread_id,
             placeholder=TEAM_PLACEHOLDER if history_scope.kind == "team" else AGENT_PLACEHOLDER,
             show_tool_calls=self._show_tool_calls(),
+            turn_restrictions=request.response_envelope.origin.restrictions,
             driving_edit_id=request.response_envelope.source_event_id if request.edit_regeneration else None,
             existing_event_id=request.existing_event_id,
             interactive_span_id=request.interactive_span_id,
@@ -1574,7 +1571,7 @@ class ResponseRunner:
                     # could duplicate into two answers in the room.
                     reply_write=initial_write(
                         handle,
-                        Presentation(placeholder=placeholder_message, show_tool_calls=handle.base.show_tool_calls),
+                        replace(handle.base, placeholder=placeholder_message),
                         placeholder_only=True,
                     ),
                 ),

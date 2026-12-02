@@ -396,7 +396,11 @@ def _shown_before(reply: rl.Reply, handle: SpanHandle | None) -> Presentation:
     stored = reply.possibly_shown if reply.possibly_shown is not None else reply.presentation
     shown = decode_presentation(stored)
     if handle is not None:
-        shown = replace(shown, placeholder=handle.base.placeholder, show_tool_calls=handle.base.show_tool_calls)
+        shown = replace(
+            shown.with_turn_restrictions(handle.base.turn_restrictions),
+            placeholder=handle.base.placeholder,
+            show_tool_calls=handle.base.show_tool_calls,
+        )
     return shown
 
 
@@ -1091,6 +1095,9 @@ class DeliveryGateway:
         prepared. A rule that writes no row raises ``ReplyWriteRefusedError``.
         The returned event is the one the reply shows on.
         """
+        # The presentation owns this metadata, not a hook or the caller's extra content. Stamp it before wrapping edits.
+        content.pop(constants.TURN_RESTRICTIONS_KEY, None)
+        content.update(turn_restrictions_extra_content(write.shown.turn_restrictions))
         prepared = await self._capture_reply_row(write, target, content, new_text, result)
         if isinstance(prepared, MatrixDeliveryFailure):
             return prepared
@@ -1506,13 +1513,13 @@ class DeliveryGateway:
             # A Stop recorded meanwhile decides the note, as the finish decides the state.
             shown_note = NoteKind.CANCELLED if reply.unapplied_stop else note
             approval_note = note_segment(shown_note, text if shown_note is NoteKind.ERROR else None)
-            shown = _with_note(_shown_before(reply, None), approval_note)
-            state = ReplyState.CANCELLED if shown_note is NoteKind.CANCELLED else ReplyState.FAILED
-            write = approval_note_write(reply, span, shown, approval_id=approval_id, state=state)
             live_handle = current_span()
             matching_handle = (
                 live_handle if live_handle is not None and live_handle.reply_id == reply.reply_id else None
             )
+            shown = _with_note(_shown_before(reply, matching_handle), approval_note)
+            state = ReplyState.CANCELLED if shown_note is NoteKind.CANCELLED else ReplyState.FAILED
+            write = approval_note_write(reply, span, shown, approval_id=approval_id, state=state)
             live_model = matching_handle.reply_model if matching_handle is not None else None
             model = (
                 live_model
@@ -1911,6 +1918,7 @@ class DeliveryGateway:
         if handle is None or handle.exited:
             # Only a running reply span writes an answer; one that ended meanwhile writes nothing.
             return _refused_reply_outcome(None, request, request.tool_trace, request.extra_content)
+        handle.base = handle.base.with_turn_restrictions(request.identity.response_envelope.origin.restrictions)
         try:
             draft = await self.deps.response_hooks.apply_before_response(
                 identity=request.identity,
@@ -1960,7 +1968,8 @@ class DeliveryGateway:
 
         interactive_response = interactive.parse_and_format_interactive(draft.response_text, extract_mapping=True)
         display_text = interactive_response.formatted_text
-        delivery_extra_content = dict(draft.extra_content or {}) | self._reply_provenance_content(request.identity)
+        delivery_extra_content = dict(draft.extra_content or {})
+        delivery_extra_content.update(self._reply_provenance_content(request.identity, handle))
         if interactive_response.interactive_metadata is not None:
             delivery_extra_content.update(
                 interactive.build_prompt_content(
@@ -2233,10 +2242,10 @@ class DeliveryGateway:
         with response_shutdown_phase(ResponseShutdownPhase.STREAMING_RESPONSE):
             return await self._deliver_stream(request)
 
-    def _reply_provenance_content(self, identity: ResponseIdentity) -> dict[str, object]:
-        """Propagate turn denials and, separately, whom a reply acts for."""
+    def _reply_provenance_content(self, identity: ResponseIdentity, handle: SpanHandle) -> dict[str, object]:
+        """Propagate the reply's denials and, separately, whom the turn acts for."""
         envelope = identity.response_envelope
-        content = turn_restrictions_extra_content(envelope.origin.restrictions, derived=True)
+        content = turn_restrictions_extra_content(handle.base.turn_restrictions)
         if is_access_checked_requester_id(envelope.requester_id, self.deps.runtime.config, self.deps.runtime_paths):
             content[ACTING_REQUESTER_KEY] = envelope.requester_id
         return content
@@ -2284,6 +2293,7 @@ class DeliveryGateway:
         )
         handle = current_span()
         assert handle is not None, "every reply stream runs in its reply span"
+        handle.base = handle.base.with_turn_restrictions(request.identity.response_envelope.origin.restrictions)
         reply_hooks = self._reply_stream_hooks(handle, request.target)
         return await send_streaming_response(
             client,
@@ -2297,7 +2307,7 @@ class DeliveryGateway:
             adopt_existing_placeholder=request.adopt_existing_placeholder,
             # A live view, because the caller keeps adding run metadata to its dict while the stream runs.
             extra_content=ChainMap(
-                self._reply_provenance_content(request.identity),
+                self._reply_provenance_content(request.identity, handle),
                 request.extra_content if request.extra_content is not None else {},
             ),
             tool_trace_collector=request.tool_trace_collector,
@@ -2396,12 +2406,12 @@ class DeliveryGateway:
                 return terminal_write(handle, shown(progress), state=ReplyState.COMPLETED)
             # The final transform reshaped the whole reply: that is what it
             # shows from now on, and the span's own answer stays canonical.
-            whole = Presentation(
+            whole = replace(
+                handle.base,
                 segments=(
                     Segment(kind="answer", text=progress.text, span_id=handle.span_id, tool_trace=progress.tool_trace),
                 ),
-                placeholder=handle.base.placeholder,
-                show_tool_calls=handle.base.show_tool_calls,
+                trailing_note=None,
                 ai_run=handle.ai_run_progress.payload(fallback_model=handle.reply_model),
             )
             canonical = shown(replace(progress, text=progress.untransformed_text))
@@ -2471,6 +2481,7 @@ class DeliveryGateway:
         """
         handle = current_span()
         assert handle is not None, "progress streams into the reply of the span that runs it"
+        handle.base = handle.base.with_turn_restrictions(identity.response_envelope.origin.restrictions)
         hooks = self._reply_stream_hooks(handle, target)
         progress = stream_progress_edits(
             self._ready_client(),
@@ -2479,8 +2490,7 @@ class DeliveryGateway:
             self.deps.runtime_paths,
             event_id=event_id,
             show_tool_calls=show_tool_calls,
-            extra_content=dict(extra_content or {})
-            | turn_restrictions_extra_content(identity.response_envelope.origin.restrictions, derived=True),
+            extra_content=dict(extra_content or {}) | turn_restrictions_extra_content(handle.base.turn_restrictions),
             active_model=lambda: handle.reply_model,
             ai_run_progress=handle.ai_run_progress,
             visible_progress_callback=visible_progress_callback,
