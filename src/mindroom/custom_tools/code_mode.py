@@ -14,7 +14,8 @@ from functools import partial
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
-from pydantic import StrictBool  # noqa: TC002 - the tool's runtime schema uses this annotation.
+from pydantic import StrictBool
+from pydantic import ValidationError as PydanticValidationError
 
 from mindroom import monty_runtime
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
@@ -24,6 +25,7 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
 from mindroom.custom_tools.job import is_job_function
 from mindroom.delegation.state import is_delegate_toolkit_function
+from mindroom.desktop.client import DesktopRequestError
 from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPToolCallError
 from mindroom.redaction import redact_sensitive_text
@@ -294,14 +296,66 @@ def _guest_parameters(binding: PreparedAgentToolBinding) -> dict[str, object]:
     return parameters
 
 
+_NAMED_SUBSCHEMAS = {"properties", "$defs", "definitions", "patternProperties", "dependentSchemas"}
+_SCHEMA_COMPOSITION = {"allOf", "anyOf", "oneOf", "not", "if", "then", "else"}
+_UNEVALUATED = {"unevaluatedItems", "unevaluatedProperties"}
+_SCHEMA_CHILDREN = (
+    _SCHEMA_COMPOSITION
+    | _UNEVALUATED
+    | {"additionalItems", "additionalProperties", "contains", "contentSchema", "items", "prefixItems", "propertyNames"}
+)
+_NO_NULLABLE_HOIST = _SCHEMA_COMPOSITION | _UNEVALUATED | {"enum", "const", "definitions"}
+_COUPLED_SCHEMA_KEYS = (
+    {"additionalProperties", "patternProperties", "properties"},
+    {"contains", "minContains", "maxContains"},
+    {"items", "prefixItems"},
+)
+
+
+def _compact_schema(schema: object) -> object:
+    """Compact schemas for display without touching literal instance data or named schema keys."""
+    if isinstance(schema, list):
+        return [_compact_schema(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    compact = {}
+    for key, value in schema.items():
+        if key == "title":
+            continue
+        if key in _NAMED_SUBSCHEMAS and isinstance(value, dict):
+            compact[key] = {name: _compact_schema(subschema) for name, subschema in value.items()}
+        else:
+            compact[key] = _compact_schema(value) if key in _SCHEMA_CHILDREN else value
+
+    if isinstance(any_of := compact.get("anyOf"), list):
+        non_null = [branch for branch in any_of if branch != {"type": "null"}]
+        if len(non_null) == 1 < len(any_of) and isinstance(inner := non_null[0], dict):
+            inner_type = inner.get("type")
+            types = [inner_type] if isinstance(inner_type, str) else inner_type
+            # Don't hoist constraints that can reject null or depend on their schema scope.
+            if (
+                isinstance(types, list)
+                and all(isinstance(kind, str) for kind in types)
+                and inner.keys().isdisjoint(compact.keys() - {"anyOf"})
+                and not any(key.startswith("$") or key in _NO_NULLABLE_HOIST for key in inner)
+                and not any(keys & inner.keys() and keys & compact.keys() for keys in _COUPLED_SCHEMA_KEYS)
+            ):
+                del compact["anyOf"]
+                compact.update(inner, type=types if "null" in types else [*types, "null"])
+    return compact
+
+
 def _guest_definition(binding: PreparedAgentToolBinding, *, include_instructions: bool) -> dict[str, object]:
     function = binding.function
-    definition = replace(function.definition(), parameters=_guest_parameters(binding))
+    parameters = cast("dict[str, object]", _compact_schema(_guest_parameters(binding)))
+    definition = replace(function.definition(), parameters=parameters)
     result = {"toolkit": binding.key.toolkit, **tool_definition(definition)}
     if include_instructions and binding.instructions:
         result["instructions"] = list(binding.instructions)
     if function.output_schema is not None:
-        result["output_schema"] = function.output_schema
+        output_schema = _compact_schema(function.output_schema)
+        if output_schema not in ({"type": "object", "additionalProperties": True}, {"type": "object"}, {}):
+            result["output_schema"] = output_schema
     if function.returns is not None:
         result["returns"] = function.returns
     return result
@@ -312,11 +366,18 @@ async def _guest_failure(event: AgentToolCallStep, catalog: PreparedAgentToolCat
     error = outcome.error if outcome is not None else None
     if isinstance(error, MCPToolCallError):
         text, limit = str(error), 2000  # Leave room for the input schema MCP may append.
+    elif isinstance(error, (DesktopRequestError, ValueError)) and not isinstance(
+        error,
+        (PydanticValidationError, UnicodeError),
+    ):
+        text, limit = str(error), 500
     elif error is None and event.call.is_error and event.call.result:
         # Mask before truncation, including when the reported call only holds a preview.
         text, limit = (outcome.failure_text if outcome is not None else event.call.result), 500
     else:
-        return None  # Arbitrary host exceptions are not guest-visible.
+        return None
+    if not text.strip():
+        return None
     masked = await mask_given_secret_text(text, catalog.effective_execution_identity, catalog.runtime_paths)
     return redact_sensitive_text(masked, max_length=limit)
 
@@ -393,17 +454,24 @@ class _ScriptCalls:
 
     async def script_error(self, exc: monty_runtime.MontyExecutionError) -> str:
         """Fit the traceback and hint without revealing unavailable toolkits."""
-        if exc.worker_failed or not (
-            match := re.search(r"(?m)^NameError: name '([A-Za-z_][A-Za-z0-9_]*)' is not defined\.?$", str(exc))
-        ):
+        hint = ""
+        if not exc.worker_failed:
+            message = str(exc)
+            if match := re.search(r"(?m)^NameError: name '([A-Za-z_][A-Za-z0-9_]*)' is not defined\.?$", message):
+                symbol = match[1]
+                if len(symbol) <= _MAX_NAME_CHARS and await self._available_bindings(symbol):
+                    hint = (
+                        f"Hint: {symbol!r} is a toolkit, not a Python object. "
+                        f"Call tool('{symbol}.<function>', **kwargs) or describe_tool({symbol!r})."
+                    )
+            elif match := re.search(r"(?m)^ModuleNotFoundError: No module named '([A-Za-z0-9_.]+)'$", message):
+                module = match[1].partition(".")[0]
+                if module in {"concurrent", "threading", "multiprocessing"}:
+                    hint = "Hint: Use batch([(toolkit, function, kwargs), ...], max_concurrent=8) for concurrent tool calls."
+                elif module == "pprint":
+                    hint = "Hint: Use print(json.dumps(value, indent=2)) (with import json) instead of pprint."
+        if not hint:
             return exc.bounded_message(_MAX_ERROR_BYTES)
-        symbol = match[1]
-        if len(symbol) > _MAX_NAME_CHARS or not await self._available_bindings(symbol):
-            return exc.bounded_message(_MAX_ERROR_BYTES)
-        hint = (
-            f"Hint: {symbol!r} is a toolkit, not a Python object. "
-            f"Call tool('{symbol}.<function>', **kwargs) or describe_tool({symbol!r})."
-        )
         return f"{exc.bounded_message(_MAX_ERROR_BYTES - len(hint.encode('utf-8')) - 1)}\n{hint}"
 
     async def _finish_step(
@@ -523,17 +591,23 @@ class _ScriptCalls:
             tasks = [group.create_task(item(index, call)) for index, call in enumerate(calls, first)]
         return [task.result() for task in tasks]
 
-    async def list_tools(self, limit: int = 100, offset: int = 0) -> list[dict[str, object]]:
+    async def list_tools(
+        self,
+        limit: int = 100,
+        offset: int = 0,
+        toolkit: str | None = None,
+    ) -> list[dict[str, object]]:
         if type(offset) is not int or offset < 0:
             msg = "Expected a non-negative integer offset."
             raise RuntimeError(msg)
-        return await self._search_tools("", None, _limit(limit, 100), offset=offset)
+        toolkit = None if toolkit is None else _name(toolkit)
+        return await self._search_tools("", toolkit, _limit(limit, 100), offset=offset)
 
     async def search_tools(
         self,
         query: str = "",
         toolkit: str | None = None,
-        limit: int = 20,
+        limit: int = 100,
     ) -> list[dict[str, object]]:
         if not isinstance(query, str) or len(query) > 256:
             msg = "Expected a search query of at most 256 characters."
@@ -582,10 +656,47 @@ class _ScriptCalls:
             definitions.append(definition)
         return definitions
 
-    def media(self) -> _MediaBundle:
-        return self._media.ordered()
+    def outcome(
+        self,
+        value: object,
+        *,
+        error: str,
+        notice: str,
+        completed_script: bool,
+        worker_failed: bool,
+    ) -> ToolOutcome:
+        """Keep script output inline and distinguish cell errors from worker failures."""
+        if completed_script and worker_failed:
+            error = (
+                "The cell ran, but its namespace snapshot could not be saved. "
+                "The previous namespace was retained; completed tool calls were not undone."
+            )
+            notice = ""
+        include_media = completed_script or not worker_failed
+        images, audios, videos, files = self._media.ordered() if include_media else ((), (), (), ())
+        summary = monty_runtime.bounded_sandbox_text((self._summary(include_media=include_media),), 4096)
+        budget = DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES - len(summary.encode("utf-8")) - 2
+        for part in (error, notice):
+            if part:
+                budget -= len(part.encode("utf-8")) + 2
+        body = monty_runtime.format_sandbox_output(
+            self.stdout.decode("utf-8", errors="ignore"),
+            value,
+            budget,
+            stdout_truncated=self.stdout_truncated,
+            label_result=True,
+        )
+        return ToolOutcome(
+            content="\n\n".join(part for part in (error, body, notice, summary) if part),
+            is_error=bool(error),
+            counts_as_tool_failure=worker_failed,
+            images=images,
+            audios=audios,
+            videos=videos,
+            files=files,
+        )
 
-    def summary(self, *, include_media: bool = True) -> str:
+    def _summary(self, *, include_media: bool) -> str:
         counts = Counter(self.calls)
         entries = ", ".join(f"{name} {status} x{count}" for (name, status), count in counts.items())
         return (
@@ -648,11 +759,13 @@ async def _run_cell(
     """Run one cell, committing its namespace only after a successful bounded dump."""
     error = notice = ""
     value, worker_failed, completed_script = None, False, False
+    had_snapshot = False
     dump_notice = "Note: Namespace snapshot could not be saved; the previous namespace was retained."
     try:
         import pydantic_monty as monty  # noqa: PLC0415 - optional extra
 
         async with code_session.cell_lock:
+            had_snapshot = code_session.snapshot is not None
             prior_snapshot = None if reset_state else code_session.snapshot
             dumped = None
             async with monty_runtime.monty_checkout(
@@ -705,33 +818,15 @@ async def _run_cell(
             notice = dump_notice
         else:
             error = await calls.script_error(exc)
-    if completed_script and worker_failed:
-        error = (
-            "The cell ran, but its namespace snapshot could not be saved. "
-            "The previous namespace was retained; completed tool calls were not undone."
-        )
-        notice = ""
-    include_media = completed_script or not worker_failed
-    images, audios, videos, files = calls.media() if include_media else ((), (), (), ())
-    summary = monty_runtime.bounded_sandbox_text((calls.summary(include_media=include_media),), 4096)
-    status = error or notice
-    budget = DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES - len(summary.encode("utf-8")) - 2
-    budget -= len(status.encode("utf-8")) + (2 if status else 0)
-    body = monty_runtime.format_sandbox_output(
-        calls.stdout.decode("utf-8", errors="ignore"),
+            if not worker_failed:
+                notice = "Note: Variables and imports from this call were not saved"
+                notice += "; the previous namespace was retained." if had_snapshot else "."
+    return calls.outcome(
         value,
-        budget,
-        stdout_truncated=calls.stdout_truncated,
-        label_result=True,
-    )
-    return ToolOutcome(
-        content="\n\n".join(part for part in (error, body, notice, summary) if part),
-        is_error=bool(error),
-        counts_as_tool_failure=worker_failed,
-        images=images,
-        audios=audios,
-        videos=videos,
-        files=files,
+        error=error,
+        notice=notice,
+        completed_script=completed_script,
+        worker_failed=worker_failed,
     )
 
 
@@ -757,7 +852,7 @@ class CodeModeTools(Toolkit):
         Toolkits are not Python objects. Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs).
         For <toolkit>(action=...) tools, repeat the toolkit as function. Failed calls raise RuntimeError.
         Tools may return dicts, lists, or JSON strings; json.loads(...) requires import json.
-        Discover tools with list_tools(limit=100, offset=0), search_tools(query="", toolkit=None, limit=20)
+        Discover tools with list_tools(limit=100, offset=0, toolkit=None), search_tools(query="", toolkit=None, limit=100)
         (rows: toolkit, function, description), and describe_tool(toolkit, function=None) (one schema or a toolkit's list).
         batch(calls, max_concurrent=8) runs (toolkit, function, kwargs) triples concurrently, clamping max_concurrent to 8.
         It returns {"ok": True, "result": ...} or {"ok": False, "error": ...} per item in input order without undoing other calls.
