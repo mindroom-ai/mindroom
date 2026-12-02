@@ -116,7 +116,12 @@ class LocalPlaywrightDesktopBrowser:
         self._watched_context_ids: set[int] = set()
         self.owned_pages: WeakSet[Page] = WeakSet()
         self._background_tasks: set[asyncio.Task[None]] = set()
-        self.registry = pc.BrowserTabRegistry(fallback_active_on_close=False, fallback_to_any_tab=False)
+        self._reset_cleanup: asyncio.Task[None] | None = None
+        self.registry = pc.BrowserTabRegistry(
+            fallback_active_on_close=False,
+            fallback_to_any_tab=False,
+            retire_on_page_close=mode != "extension",
+        )
         self._extension = (
             ExtensionBrowserController(
                 self.registry,
@@ -230,11 +235,11 @@ class LocalPlaywrightDesktopBrowser:
         if self._background_tasks:
             await asyncio.gather(*tuple(self._background_tasks), return_exceptions=True)
 
-    def _spawn_background_task(self, coro: Coroutine[Any, Any, None]) -> None:
-        with suppress(RuntimeError):
-            task = asyncio.get_running_loop().create_task(coro)
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
+    def _spawn_background_task(self, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
 
     async def run_dispatched[T](self, action: str, call: Awaitable[T]) -> T:
         """Await one post-dispatch Playwright call with timeout and outcome-unknown error mapping."""
@@ -266,7 +271,11 @@ class LocalPlaywrightDesktopBrowser:
             if self.running:
                 await self.sync_contexts()
                 return
-            await self._teardown_handles()
+            if self._extension is not None and self._reset_cleanup is not None:
+                # The old relay may still be detaching tabs on this peer.
+                await asyncio.shield(self._reset_cleanup)
+                self._reset_cleanup = None
+            await self._teardown_handles(retire_tabs=self._extension is None)
             await self._launch_or_connect_locked()
 
     async def _launch_or_connect_locked(self) -> None:
@@ -294,7 +303,7 @@ class LocalPlaywrightDesktopBrowser:
                 assert resolved_cdp_ws is not None
                 await self._connect_cdp_locked(playwright, resolved_cdp_ws)
         except BaseException as exc:
-            await self._teardown_handles()
+            await self._teardown_handles(retire_tabs=self._extension is None)
             if isinstance(exc, asyncio.CancelledError | PlaywrightBrowserError):
                 raise
             friendly = (
@@ -365,9 +374,9 @@ class LocalPlaywrightDesktopBrowser:
         await self.sync_contexts()
 
     def _reset_after_external_exit(self) -> None:
-        _, _, dead_playwright, dead_proxy, dead_relay = self._clear_live_handles()
+        _, _, dead_playwright, dead_proxy, dead_relay = self._clear_live_handles(retire_tabs=self._extension is None)
         if dead_playwright is not None or dead_proxy is not None or dead_relay is not None:
-            self._spawn_background_task(
+            self._reset_cleanup = self._spawn_background_task(
                 self._close_resources(playwright=dead_playwright, relay=dead_relay, proxy=dead_proxy),
             )
 
@@ -400,18 +409,18 @@ class LocalPlaywrightDesktopBrowser:
             with suppress(Exception):
                 await proxy.close()
 
-    def _clear_live_handles(self) -> tuple[Any, ...]:
+    def _clear_live_handles(self, *, retire_tabs: bool = True) -> tuple[Any, ...]:
         handles = (
             self._context,
             self._browser,
             self._playwright,
             self._destination_proxy,
-            self._extension.reset_session_state() if self._extension is not None else None,
+            self._extension.reset_session_state(retire_tabs=retire_tabs) if self._extension is not None else None,
         )
         self._context = self._browser = self._playwright = self._destination_proxy = None
         self._watched_context_ids.clear()
         self.owned_pages.clear()
-        self.registry.clear()
+        self.registry.clear(retire=retire_tabs)
         return handles
 
     async def _stop_session(self, *, permanent: bool) -> None:
@@ -426,9 +435,9 @@ class LocalPlaywrightDesktopBrowser:
             finally:
                 self._stopping = False
 
-    async def _teardown_handles(self, *, close_agent_tabs: bool = False) -> None:
+    async def _teardown_handles(self, *, close_agent_tabs: bool = False, retire_tabs: bool = True) -> None:
         await pc.close_tabs_for_teardown(self.registry.tabs.values())
-        context, browser, playwright, proxy, relay = self._clear_live_handles()
+        context, browser, playwright, proxy, relay = self._clear_live_handles(retire_tabs=retire_tabs)
         target = context if self._mode == "profile" else browser
         try:
             if target is not None:
@@ -609,14 +618,16 @@ class LocalPlaywrightDesktopBrowser:
         require_explicit: bool = False,
     ) -> tuple[str, pc.BrowserTabState]:
         """Resolve and verify a live Page handle immediately before dispatch; fail closed on missing/closed tabs."""
+        if require_explicit and target_id is None:
+            msg = f"targetId is required for action={action}."
+            raise PlaywrightBrowserError(msg)
+        if not self.running and self._extension is not None and self._extension.should_auto_connect():
+            await self.ensure_started()
         if not self.running:
             msg = (
                 f"Local desktop browser is not running for action={action}. "
                 "Run browser_control(action='start', target='desktop') or open a tab first."
             )
-            raise PlaywrightBrowserError(msg)
-        if require_explicit and target_id is None:
-            msg = f"targetId is required for action={action}."
             raise PlaywrightBrowserError(msg)
         if self._extension is not None and target_id is not None:
             await self._extension.ensure_target_attached(target_id)
@@ -624,8 +635,8 @@ class LocalPlaywrightDesktopBrowser:
         try:
             tab = self.registry.find(target_id, live_pages=self._live_pages())
         except ValueError:
-            if target_id is not None:
-                self.registry.remove(target_id)
+            if target_id is not None and target_id in self.registry.tabs:
+                self.registry.remove(target_id, retire=self._extension is None)
             msg = (
                 f"Desktop browser tab {target_id!r} was not found or is already closed. "
                 "Run browser_read(action='tabs', target='desktop') to inspect open tabs."
@@ -641,7 +652,7 @@ class LocalPlaywrightDesktopBrowser:
             )
             raise PlaywrightBrowserError(msg)
         if tab.page.is_closed():
-            self.registry.remove(tab.target_id)
+            self.registry.remove(tab.target_id, retire=self._extension is None)
             msg = f"Desktop browser tab {tab.target_id!r} closed before dispatch."
             raise PlaywrightBrowserError(msg)
         return tab.target_id, tab

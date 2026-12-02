@@ -258,6 +258,9 @@ class ExtensionCDPRelay:
                 self._ws, self._auto_attach = None, False
                 self._browser_sessions.clear()
                 self._virtual_sessions.clear()
+                # The driver can exit without a Playwright Browser.disconnected event.
+                if self._on_peer_disconnect is not None:
+                    self._invalidate(close_ws=False)
         return ws
 
     def _emit_attached(self, session: _TabSession) -> None:

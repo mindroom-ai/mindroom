@@ -212,6 +212,7 @@ class BrowserExtensionHub:
         self._server: asyncio.AbstractServer | None = None
         self._peers: dict[str, ExtensionPeer] = {}
         self._active_peer_id: str | None = None
+        self._preferred_instance_id: str | None = None
         self._client_tasks: set[asyncio.Task[None]] = set()
         self._status_listeners: list[Callable[[], None]] = []
         self._event_listeners: list[Callable[[ExtensionPeer, str, list[Any]], None]] = []
@@ -261,8 +262,9 @@ class BrowserExtensionHub:
 
     def set_active_peer(self, peer_id: str) -> bool:
         """Select ``peer_id`` as the active browser peer if connected."""
-        if peer_id not in self._peers:
+        if (peer := self._peers.get(peer_id)) is None:
             return False
+        self._preferred_instance_id = peer.instance_id or None
         if self._active_peer_id != peer_id:
             self._active_peer_id = peer_id
             self._notify_active_peer()
@@ -312,20 +314,27 @@ class BrowserExtensionHub:
         """Close the Unix socket server, disconnect all peers, and unlink our socket file."""
         server, self._server = self._server, None
         bound_path, self._bound_socket_path = self._bound_socket_path, None
+        if server is not None:
+            server.close()
         for peer in list(self._peers.values()):
             peer.mark_disconnected()
             peer.writer.close()
-        for task in list(self._client_tasks):
-            task.cancel()
-        if self._client_tasks:
-            await asyncio.gather(*tuple(self._client_tasks), return_exceptions=True)
         if server is not None:
-            server.close()
-            with suppress(Exception):
-                await server.wait_closed()
+            # Also close accepted transports whose client callback/task has not started yet.
+            server.abort_clients()
+        while self._client_tasks:
+            tasks = tuple(self._client_tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            # gather can finish synchronously before an already-done task's callback runs.
+            self._client_tasks.difference_update(tasks)
+        if server is not None:
+            await server.wait_closed()
         if bound_path is not None:
             with suppress(OSError):
                 bound_path.unlink(missing_ok=True)
+        self._preferred_instance_id = None
         if self._peers or self._active_peer_id is not None:
             had_active, self._active_peer_id = self._active_peer_id is not None, None
             self._peers.clear()
@@ -334,6 +343,9 @@ class BrowserExtensionHub:
             self._notify_status()
 
     def _on_client_connected(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self._server is None:
+            writer.close()
+            return
         self._track_client_task(asyncio.create_task(self._serve_client(reader, writer), name="browser_extension_peer"))
 
     def _track_client_task(self, task: asyncio.Task[None]) -> None:
@@ -351,8 +363,10 @@ class BrowserExtensionHub:
                 parsed = json.loads(raw.decode("utf-8"))
                 if isinstance(parsed, dict) and (message := reassembler.feed(parsed)) is not None:
                     peer = await self._handle_peer_message(peer, writer, message)
-        except (asyncio.CancelledError, EOFError, ExtensionPeerDisconnectedError, OSError, TypeError, ValueError):
+        except (asyncio.CancelledError, EOFError):
             pass
+        except (ExtensionPeerDisconnectedError, OSError, TypeError, ValueError) as exc:
+            logger.warning("browser_extension_peer_read_error", error=str(exc))
         finally:
             reassembler.clear()
             writer.close()
@@ -417,7 +431,13 @@ class BrowserExtensionHub:
                 running_version=peer.extension_version,
                 bundled_version=self._bundled_extension_version,
             )
-        active_changed = was_active or self._active_peer_id is None
+        if self._active_peer_id is None and self._preferred_instance_id is None:
+            self._preferred_instance_id = instance_id or None
+        active_changed = (
+            was_active
+            or self._active_peer_id is None
+            or (instance_id == self._preferred_instance_id and self._active_peer_id != peer.peer_id)
+        )
         if active_changed:
             # Transfer selection before disconnect callbacks can observe a failover.
             self._active_peer_id = peer.peer_id
@@ -460,7 +480,7 @@ class BrowserExtensionHub:
                     "t": "hub_info",
                     "bundledExtensionVersion": self._bundled_extension_version,
                     "activePeer": peer.peer_id == self._active_peer_id,
-                    "peerCount": len(self._peers),
+                    "outdated": is_extension_version_outdated(peer.extension_version, self._bundled_extension_version),
                 },
             )
 

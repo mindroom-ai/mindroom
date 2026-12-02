@@ -12,7 +12,6 @@ import tempfile
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING
 from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
@@ -22,9 +21,6 @@ from mindroom.desktop.native_messaging_framing import (
     allowed_browser_extension_origins,
     compute_extension_id,
 )
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
 
 _MACOS_BROWSER_HOST_DIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Brave", ("Library", "Application Support", "BraveSoftware", "Brave-Browser", "NativeMessagingHosts")),
@@ -41,7 +37,8 @@ _LINUX_BROWSER_HOST_DIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Brave", (".config", "BraveSoftware", "Brave-Browser", "NativeMessagingHosts")),
     ("Chrome", (".config", "google-chrome", "NativeMessagingHosts")),
     ("Chrome Beta", (".config", "google-chrome-beta", "NativeMessagingHosts")),
-    ("Chrome Canary", (".config", "google-chrome-unstable", "NativeMessagingHosts")),
+    ("Chrome Dev", (".config", "google-chrome-unstable", "NativeMessagingHosts")),
+    ("Chrome Canary", (".config", "google-chrome-canary", "NativeMessagingHosts")),
     ("Chromium", (".config", "chromium", "NativeMessagingHosts")),
     ("Edge", (".config", "microsoft-edge", "NativeMessagingHosts")),
     ("Vivaldi", (".config", "vivaldi", "NativeMessagingHosts")),
@@ -271,18 +268,14 @@ def detect_browser_native_messaging_dirs(
     return found
 
 
-def build_native_messaging_manifest(
-    host_executable: Path,
-    *,
-    extra_extension_ids: Sequence[str] = (),
-) -> dict[str, object]:
+def build_native_messaging_manifest(host_executable: Path) -> dict[str, object]:
     """Build the Chrome Native Messaging host manifest with pinned allowed origins."""
     return {
         "name": NATIVE_MESSAGING_HOST_NAME,
         "description": "MindRoom Browser Control Native Messaging Host",
         "path": str(host_executable),
         "type": "stdio",
-        "allowed_origins": list(allowed_browser_extension_origins(extra_ids=extra_extension_ids)),
+        "allowed_origins": list(allowed_browser_extension_origins()),
     }
 
 
@@ -292,10 +285,9 @@ def install_native_messaging_manifests(
     home: Path | None = None,
     platform: str | None = None,
     include_missing: bool = False,
-    extra_extension_ids: Sequence[str] = (),
 ) -> tuple[InstalledNativeMessagingManifest, ...]:
     """Atomically write ``chat.mindroom.browser.json`` for every detected Chromium browser."""
-    manifest = build_native_messaging_manifest(host_executable, extra_extension_ids=extra_extension_ids)
+    manifest = build_native_messaging_manifest(host_executable)
     payload = (json.dumps(manifest, indent=2) + "\n").encode()
     installed: list[InstalledNativeMessagingManifest] = []
     for browser_name, host_dir in detect_browser_native_messaging_dirs(
@@ -317,7 +309,6 @@ def install_browser_extension(
     extension_dir: Path | None = None,
     host_executable: Path | None = None,
     include_missing_browsers: bool = False,
-    extra_extension_ids: Sequence[str] = (),
 ) -> BrowserExtensionInstallResult:
     """Sync the unpacked MV3 extension and register its Native Messaging host manifests."""
     target_ext_dir = (
@@ -333,7 +324,6 @@ def install_browser_extension(
         home=home,
         platform=platform,
         include_missing=include_missing_browsers,
-        extra_extension_ids=extra_extension_ids,
     )
     return BrowserExtensionInstallResult(
         extension_dir=synced_dir,

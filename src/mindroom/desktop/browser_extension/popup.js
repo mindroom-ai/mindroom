@@ -45,7 +45,7 @@ function render(status) {
   const version = status.extensionVersion || manifestVersion;
   els.version.textContent = version ? `v${version}` : "";
   els.update.classList.toggle("hidden", !status.outdated);
-  els.updateText.textContent = status.outdated ? `Update available (v${status.bundledExtensionVersion})` : "";
+  els.updateText.textContent = status.outdated ? `Extension v${status.bundledExtensionVersion} available` : "";
 
   const online = Boolean(status.connected && status.relayConnected);
   els.pill.className = "pill";
