@@ -258,7 +258,7 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
 New, resumed, and detached work uses the live policy when it executes.
 Changes to `ai_policy` or destination tags restart bots in active Matrix calls.
 
-**Global policy only:** Call speech transport, router judgments for responder selection, composer dictation, call transcripts and their notes, room topics, and shared background knowledge-base refreshes do not use an agent trust zone.
+**Global policy only:** AI responder selection (both `router.model` with any applicable overrides and router judgments), call speech transport, composer dictation, call transcripts and their notes, room topics, and shared background knowledge-base refreshes do not use an agent trust zone.
 Agent turns and tools inside a call still use the agent's zone.
 
 ## Auditing Offline (`mindroom config ai-policy`)
@@ -266,6 +266,9 @@ Agent turns and tools inside a call still use the agent's zone.
 Run [`mindroom config ai-policy`](cli.md#config-ai-policy) to see the destinations MindRoom can identify from the config, even before enabling instance policy.
 The audit makes no network calls and reads no credentials; it does not resolve live provider settings or load plugins.
 It shows authored URLs as `scheme://host[:port]`, without credentials, paths, query strings, or fragments.
+
+For Ollama embeddings, the audit shows `memory.embedder.config.host`, but a saved Ollama host or `OLLAMA_HOST` can take precedence at runtime.
+Verify that any such override points to a local service, or clear it, before tagging the embedder `local`.
 
 | Verdict | Meaning |
 | --- | --- |
@@ -281,10 +284,13 @@ The **Ungoverned egress** section is informational: it lists known network and c
 | Flag | Effect |
 | --- | --- |
 | `--path`, `-p` | Use a specific config file instead of auto-detection |
-| `--strict` | Exit `1` if any active primary is `BLOCK`; excluded fallbacks and ungoverned egress do not fail this check |
+| `--strict` | Exit `1` if the offline inventory contains any `BLOCK` row; excluded fallbacks and ungoverned egress do not fail this check |
 | `--blocked-only` | Show only `BLOCK` and `EXCLUDED` destination rows |
 | `--json` | Print the report as JSON |
 | `--control-state-path` | Read persisted reactive trigger judgments from this control-state directory; relative paths resolve from the config directory |
+
+The audit checks `reranker` and `voice.intelligence.model` against the instance policy only, not each agent's zone.
+A mixed setup can pass `--strict` even if MindRoom skips cloud reranking for a restricted agent or uses the raw transcript for inbound voice in its room.
 
 When policy is active, startup, hot reload, and `mindroom config validate` report non-blocking findings for blocked destinations and unused tags.
 For runtime denials, look for the structured log event `ai_policy_blocked`, which names the site, purpose, destination, its tags, the allowed tags, the consequence, and any restricting scope.
