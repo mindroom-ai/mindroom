@@ -8065,7 +8065,7 @@
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",
       "dependencies": [],
-      "description": "Compact conversation context mid-turn in this conversation scope",
+      "description": "Compact conversation context with optional summary focus",
       "display_name": "Context Compaction",
       "docs_url": "https://docs.mindroom.chat/configuration/history/#manual-compaction",
       "executes_code": false,

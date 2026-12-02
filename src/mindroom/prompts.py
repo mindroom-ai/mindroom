@@ -586,6 +586,8 @@ Rules:
 - State each detail once without repeating it across sections.
 - Preserve load-bearing operational and technical details discovered in the conversation and tool outputs — file/log/socket paths, host/SSH/URL access recipes, working commands/flags, function/class names, commit SHAs, Matrix/revision/event IDs, model names, config keys, numeric thresholds, ports, concrete rationales, and exact error text.
 - Preserve tool activity when it matters to current state, especially file edits, commands, and tool results.
+- Cite exact tool_call_id values for large or exact-value results that may need verbatim recall with read_tool_output.
+- Record which workspace skills were loaded and any task-specific rules already applied, without copying boilerplate.
 - Preserve explicit before -> after transitions when a requirement, setting, or plan was revised, and clearly distinguish established user decisions and approvals from pending agent proposals.
 - Do not copy generic standing instructions, style/workflow rules, or reference runbooks loaded via skills or tool outputs into `## Constraints` or `## Next Steps` unless a rule was specifically applied, constrained, or overridden for this task.
 - In Next Steps, put the work the user is still waiting for, such as an unanswered question or an unsent result or report, before the agent's own bookkeeping (notes, logs, snapshots), keeping any steps that work depends on ahead of it.

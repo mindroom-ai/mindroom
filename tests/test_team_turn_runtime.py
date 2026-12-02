@@ -1014,7 +1014,10 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
             await team.stream(show_tool_calls=False)
         assert posts == []
         paused = raised.value.paused
-        assert paused.toolkit_owners == {("checker", "run_shell_command"): "shell"}
+        assert paused.toolkit_owners == {
+            ("checker", "run_shell_command"): "shell",
+            ("checker", "read_tool_output"): "read_tool_output",
+        }
         call = ApprovalCall(
             tool_call_id="call-shell",
             tool_name="run_shell_command",

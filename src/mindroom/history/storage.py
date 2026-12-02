@@ -259,17 +259,18 @@ def set_force_compaction(
     *,
     session: ConversationSession,
     forced: bool,
+    focus: str | None = None,
 ) -> None:
     """Store whether the next run of the scope owning ``session`` compacts first.
 
-    The flag changes in the metadata the stored row holds, which writes nothing when the flag already reads
-    ``forced``, and ``session`` then holds that metadata.
+    The request and its optional focus change together in the stored row, and ``session`` holds that metadata.
     """
 
     def change(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
-        if history_scope_state_from_metadata(metadata).force_compact_before_next_run == forced:
+        state = history_scope_state_from_metadata(metadata)
+        if state.force_compact_before_next_run == forced and state.compaction_focus == (focus if forced else None):
             return metadata
-        return with_force_compaction_flag(metadata, forced=forced)
+        return with_force_compaction_flag(metadata, forced=forced, focus=focus)
 
     storage.update_metadata(session, change)
 

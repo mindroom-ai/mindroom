@@ -82,8 +82,8 @@ class ToolCallContext:
     ``model_name`` is the configured model the run resolved, which ``run_tool_call`` binds as the tool runtime
     context's ``active_model_name`` around the call's middleware; None leaves that as the surrounding context names it.
     A team member's call carries the leader's model; its innermost step (``teams.members``) shows the tool the member's.
-    ``compaction_requests`` is the enclosing run's shared set of scopes queued for immediate mid-turn compaction, or
-    None when the call runs outside a model loop. ``tool_output_reader`` reads pruned results from the run's history.
+    ``compaction_requests`` is the enclosing run's shared mapping of scopes to an optional mid-turn compaction focus, or
+    None when the call runs outside a model loop. ``tool_output_reader`` recalls pruned or folded results.
     """
 
     run_id: str
@@ -94,7 +94,7 @@ class ToolCallContext:
     metadata: dict[str, Any] = field(default_factory=dict)
     history_scope: HistoryScope | None = None
     model_name: str | None = None
-    compaction_requests: set[HistoryScope] | None = None
+    compaction_requests: dict[HistoryScope, str | None] | None = None
     tool_output_reader: ToolOutputReader | None = None
 
 

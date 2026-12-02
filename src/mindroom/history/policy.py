@@ -6,6 +6,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.history.types import (
+    COMPACTION_SUMMARY_MIN_INPUT_TOKENS,
     COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS,
     CompactionAvailabilityReason,
     CompactionDecision,
@@ -216,7 +217,7 @@ def _resolve_summary_input_budget(
     )
     if summary_input_budget_tokens <= 0:
         return summary_input_budget_tokens, "non_positive_summary_input_budget"
-    if summary_input_budget_tokens <= 2 * COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS:
+    if summary_input_budget_tokens < COMPACTION_SUMMARY_MIN_INPUT_TOKENS:
         return summary_input_budget_tokens, "summary_input_budget_without_retry_headroom"
     return summary_input_budget_tokens, None
 

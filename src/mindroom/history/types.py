@@ -18,9 +18,11 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import ConversationSession
 
 COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS = 1_000
+COMPACTION_SUMMARY_MIN_INPUT_TOKENS = 2 * COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS + 1
 
 # Fields of the owner's history state, left out of the stored value at their defaults.
 _FORCE_COMPACTION = "force_compact_before_next_run"
+_COMPACTION_FOCUS = "compaction_focus"
 _PRUNED_OUTPUTS = "pruned_tool_outputs"
 _PENDING_IDLE_COMPACTION = "pending_idle_compaction"
 
@@ -236,6 +238,7 @@ class HistoryScopeState:
     """
 
     force_compact_before_next_run: bool = False
+    compaction_focus: str | None = None
     pruned_tool_outputs: tuple[tuple[str, int], ...] = ()
     pending_idle_compaction: PendingIdleCompaction | None = None
 
@@ -262,8 +265,11 @@ def history_scope_state_from_metadata(metadata: dict[str, Any] | None) -> Histor
         if isinstance(raw, dict)
         else ()
     )
+    forced = state.get(_FORCE_COMPACTION) is True
+    focus = state.get(_COMPACTION_FOCUS)
     return HistoryScopeState(
-        force_compact_before_next_run=state.get(_FORCE_COMPACTION) is True,
+        force_compact_before_next_run=forced,
+        compaction_focus=focus if forced and isinstance(focus, str) else None,
         pruned_tool_outputs=pruned,
         pending_idle_compaction=PendingIdleCompaction.from_metadata(state.get(_PENDING_IDLE_COMPACTION)),
     )
@@ -286,12 +292,15 @@ def _history_state(metadata: dict[str, Any] | None) -> dict[str, Any]:
 # Coverage: tests/test_history_scope_state.py::test_seen_event_ids_match_model_history_visibility,
 # tests/test_history_scope_state.py::test_an_edit_cut_returns_the_messages_only_the_removed_run_read, and
 # tests/test_history_scope_state.py::test_the_force_flag_is_set_and_cleared_beside_the_seen_ids.
-def with_force_compaction_flag(metadata: dict[str, Any] | None, *, forced: bool) -> dict[str, Any]:
-    """Return session ``metadata`` with the owner's force flag set to ``forced``; ``metadata`` is left alone.
-
-    A false flag is left out, and an empty state removes the key.
-    """
-    return _with_history_state(metadata, _FORCE_COMPACTION, forced)
+def with_force_compaction_flag(
+    metadata: dict[str, Any] | None,
+    *,
+    forced: bool,
+    focus: str | None = None,
+) -> dict[str, Any]:
+    """Copy session metadata with the manual compaction flag and its focus set or cleared together."""
+    updated = _with_history_state(metadata, _FORCE_COMPACTION, forced)
+    return _with_history_state(updated, _COMPACTION_FOCUS, focus if forced else None)
 
 
 def with_pruned_tool_outputs(metadata: dict[str, Any] | None, pruned: Mapping[str, int]) -> dict[str, Any]:
@@ -368,6 +377,9 @@ class ResolvedReplayPlan:
     add_history_to_context: bool
     num_history_runs: int | None = None
     num_history_messages: int | None = None
+
+
+NO_STORED_HISTORY = ResolvedReplayPlan(mode="disabled", estimated_tokens=0, add_history_to_context=False)
 
 
 @dataclass(frozen=True)

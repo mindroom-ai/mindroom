@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 from mindroom.history.policy import describe_compaction_unavailability, resolve_history_preparation_inputs
 from mindroom.history.session_context import create_scope_session_storage, scope_session_database_path
 from mindroom.history.storage import new_scope_session, set_force_compaction
+from mindroom.history.summary_focus import focused_summary_budget, format_compaction_focus
+from mindroom.history.types import COMPACTION_SUMMARY_MIN_INPUT_TOKENS
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.turn_model import ModelScope, resolve_turn_model
@@ -68,19 +70,29 @@ async def schedule_compaction_before_next_reply(
     room_id: str | None,
     thread_id: str | None = None,
     budget: TurnBudget | None = None,
+    focus: str | None = None,
 ) -> str | None:
     """Schedule text compaction before the next reply in ``scope``; return why it is unavailable, else None.
 
     ``agent_name`` names the agent that asked (for logging); ``thread_id`` lets the thread's saved model choice
     decide the model when no ``active_model_name`` is given.
     """
-    plan = resolve_manual_compaction_plan(scope, config, runtime_paths, room_id, thread_id, budget, active_model_name)
+    plan = resolve_manual_compaction_plan(
+        scope,
+        config,
+        runtime_paths,
+        room_id,
+        thread_id,
+        budget,
+        active_model_name,
+        focus=focus,
+    )
     if isinstance(plan, str):
         return plan
 
-    # The flag merges into the metadata the stored row holds, in the database's lane as the session's other writes
+    # The request merges into the metadata the stored row holds, in the database's lane as the session's other writes
     # run; a new session names that row, which the write creates when the scope has none yet. No run save writes
-    # session metadata, so the requesting run's own saves keep the flag.
+    # session metadata, so the requesting run's own saves keep the request.
     await run_session_storage_operation(
         partial(
             create_scope_session_storage,
@@ -89,7 +101,12 @@ async def schedule_compaction_before_next_reply(
             runtime_paths=runtime_paths,
             execution_identity=execution_identity,
         ),
-        partial(set_force_compaction, session=new_scope_session(session_id=session_id, scope=scope), forced=True),
+        partial(
+            set_force_compaction,
+            session=new_scope_session(session_id=session_id, scope=scope),
+            forced=True,
+            focus=focus,
+        ),
     )
     logger.info(
         "Manual compaction scheduled",
@@ -107,6 +124,8 @@ def resolve_manual_compaction_plan(
     thread_id: str | None,
     budget: TurnBudget | None,
     active_model_name: str | None = None,
+    *,
+    focus: str | None = None,
 ) -> tuple[str, HistoryPreparationInputs] | str:
     """Resolve the model and history policy without touching session storage."""
     # An agent scope's id is its agent; an ad-hoc team has no authored settings of its own.
@@ -123,4 +142,11 @@ def resolve_manual_compaction_plan(
         active_model_name=model.model_name,
         active_context_window=model.context_window,
     )
-    return describe_compaction_unavailability(inputs.execution_plan) or (model.model_name, inputs)
+    plan = inputs.execution_plan
+    if unavailable := describe_compaction_unavailability(plan):
+        return unavailable
+    assert plan.summary_input_budget_tokens is not None
+    remaining = focused_summary_budget(plan.summary_input_budget_tokens, format_compaction_focus(focus))
+    if remaining < COMPACTION_SUMMARY_MIN_INPUT_TOKENS:
+        return "the summary model has too little input budget after adding the focus; shorten focus and try again"
+    return model.model_name, inputs

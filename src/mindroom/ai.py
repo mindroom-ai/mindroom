@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from mindroom.agent_cli.cli_shell_agent import bind_standard_cli
 from mindroom.agent_cli.events import stream_cli_events
-from mindroom.agent_cli.lifetime import cli_control_calls
+from mindroom.agent_cli.lifetime import cli_control_calls, current_cli_lifetime
 from mindroom.agent_cli.minimal_agent import minimal_attempt, minimal_turn, presented_build
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
 from mindroom.agent_loop.build import prompt_for_turn, tool_owners_by_agent
@@ -149,6 +149,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild
     from mindroom.history.request_messages import TurnMessages
+    from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import PreparedHistoryState, ScopeSummary
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
@@ -628,6 +629,7 @@ async def _start_agent_run(
     *,
     storage: RunStorage,
     terminal: TerminalRecord[RunRecord],
+    include_folded_tool_outputs: bool,
     on_usage_updated: TurnProgressHook | None = None,
 ) -> AsyncIterator[RunEvent]:
     """Run one attempt on the agent loop, storing its terminal record where the turn's scope stores.
@@ -639,13 +641,20 @@ async def _start_agent_run(
     """
     prepared = run_context.prepared_run
     build = prepared.build
+    lifetime = current_cli_lifetime()
+    if lifetime is not None and lifetime.owner is not None and lifetime.owner.approval_waited:
+        include_folded_tool_outputs = False
     run = RunContext(
         run_id=attempt.run_id,
         user_id=run_context.turn.requester_id,
         metadata=attempt.metadata,
         session=storage.session,
         model_name=prepared.runtime_model_name,
-        tool_output_reader=bind_tool_output_reader(storage),
+        tool_output_reader=bind_tool_output_reader(
+            storage,
+            include_folded=include_folded_tool_outputs,
+            replay_plan=prepared.prepared_history.replay_plan,
+        ),
     )
     spec = prepared.spec
     hooks = _agent_loop_hooks(run_context, storage, on_usage_updated=on_usage_updated)
@@ -690,6 +699,7 @@ async def _start_agent_run(
             storage=storage,
             terminal=terminal,
             compaction_requests=run.compaction_requests,
+            tool_output_reader=run.tool_output_reader,
         ),
         agent_name=run_context.agent_name,
         run_child=run_delegated_child_response,
@@ -720,7 +730,8 @@ class _TurnRunContinuation:
     hooks: LoopHooks
     storage: RunStorage
     terminal: TerminalRecord[RunRecord]
-    compaction_requests: set[HistoryScope] | None = None
+    compaction_requests: dict[HistoryScope, str | None] | None = None
+    tool_output_reader: ToolOutputReader | None = None
 
     def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:
         """Resume ``paused`` with ``decisions``; the stream ends as ``resume_from_session``'s does."""
@@ -738,6 +749,7 @@ class _TurnRunContinuation:
             persist=persist_into(self.terminal, self.storage),
             request_template=self.run_context.request_template,
             compaction_requests=self.compaction_requests,
+            tool_output_reader=self.tool_output_reader,
         )
 
 
@@ -1238,6 +1250,7 @@ async def run_delegated_child_response(
     supports_native_tool_approval: bool = True,
     approval_config: Config | None = None,
     prior_usage: Mapping[str, RunMetrics] | None = None,
+    include_folded_tool_outputs: bool = True,
 ) -> str:
     """Execute the normal response envelope for a prepared child owned by either adapter.
 
@@ -1333,7 +1346,10 @@ async def run_delegated_child_response(
             runtime_paths,
             active_config,
             sinks=sinks,
-            resume=TurnResume(prior_usage=prior_usage or {}),
+            resume=TurnResume(
+                prior_usage=prior_usage or {},
+                include_folded_tool_outputs=include_folded_tool_outputs,
+            ),
         )
     if observation is not None:
         if result.completed is not None and result.completed.status is RunStatus.error:
@@ -1516,6 +1532,7 @@ async def _stream_agent_attempt_chunks(
     storage: RunStorage,
     state: _StreamingAttemptState,
     on_attempt_start: Callable[[str, str], None] | None,
+    include_folded_tool_outputs: bool,
     on_usage_updated: TurnProgressHook | None = None,
 ) -> AsyncGenerator[AIStreamChunk]:
     """Start and consume one streaming agent attempt."""
@@ -1533,6 +1550,7 @@ async def _stream_agent_attempt_chunks(
                 attempt,
                 storage=storage,
                 terminal=state.terminal,
+                include_folded_tool_outputs=include_folded_tool_outputs,
                 on_usage_updated=on_usage_updated,
             )
         events = stream_with_llm_request_log_context(run_events, request_context=request_context)
@@ -1682,6 +1700,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             storage=storage,
             state=state,
             on_attempt_start=sinks.on_attempt_start,
+            include_folded_tool_outputs=resume is None or resume.include_folded_tool_outputs,
             on_usage_updated=on_usage_updated,
         )
         async with closing_async_stream(attempt_stream):

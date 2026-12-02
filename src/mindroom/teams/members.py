@@ -136,7 +136,7 @@ def resolve_exact_team_members(
             knowledge=knowledge[agent_name],
             plugins=plugins,
             include_interactive_questions=False,
-            owns_run_tools=False,
+            # No reply-level offers are inherited; the member's lookup is bound only to its own folds.
             outside_matrix=outside_matrix,
             refresh_scheduler=refresh_scheduler,
             supports_native_tool_approval=supports_native_tool_approval,

@@ -487,6 +487,7 @@ async def _execute_child(
                 refresh_scheduler=refresh_scheduler,
                 # The continuation's runs follow the resumed run and the attempts its turn spent before it.
                 prior_usage=prior_usage_by_run(response.metadata) | spent,
+                include_folded_tool_outputs=False,
             )
     return _ChildOutcome(response, toolkit_owners)
 
@@ -501,6 +502,7 @@ async def _start_child_envelope(
     prompt: str,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     prior_usage: Mapping[str, RunMetrics] | None = None,
+    include_folded_tool_outputs: bool = True,
 ) -> _ChildOutcome:
     """Run the normal response loop in the child's retained conversation scope.
 
@@ -518,6 +520,7 @@ async def _start_child_envelope(
             runtime_paths=runtime_paths,
             refresh_scheduler=refresh_scheduler,
             prior_usage=prior_usage,
+            include_folded_tool_outputs=include_folded_tool_outputs,
         )
     except ResponsePausedForApproval as suspension:
         # The paused attempt published its run id and model when it started, through ``run_child``.

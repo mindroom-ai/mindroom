@@ -2380,8 +2380,8 @@ def create_agent(
             attaches directly instead of through mindroom-agent.
         worker_sandbox: Kubernetes sandbox isolation config for sandboxed subagents; builds an
             allowlisted prompt and strips ambient context, memory, skills, and knowledge.
-        owns_run_tools: Offer the run owner's tools, including scoped lookup beside other tools. Team members
-            and voice calls don't own the conversation replay, so those builds pass False.
+        owns_run_tools: Offer built-in lookup beside other tools. Team members own only their run-local folds;
+            voice calls and helper runs without recall pass False.
         owner_tool_offers: Additional native or nested tools for this invocation, never inherited by children.
 
     Returns:

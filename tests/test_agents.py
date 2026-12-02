@@ -5692,10 +5692,10 @@ def test_team_member_matches_solo_agent_construction() -> None:
     assert member.prompt.role == solo.prompt.role
     assert (member.spec.id, member.spec.name) == (solo.spec.id, solo.spec.name)
     assert member.spec.model.identity == solo.spec.model.identity
-    # Only the solo run owns its conversation replay and offers lookup.
-    member_toolkits = [toolkit.name for toolkit in member.spec.toolkits]
-    assert [toolkit.name for toolkit in solo.spec.toolkits] == [*member_toolkits, "read_tool_output"]
-    assert list(_offered(solo)) == [*_offered(member), "read_tool_output"]
+    # Both offer lookup; the member's runtime confines it to its own run-local folds.
+    assert [toolkit.name for toolkit in solo.spec.toolkits] == [toolkit.name for toolkit in member.spec.toolkits]
+    assert list(_offered(solo)) == list(_offered(member))
+    assert "read_tool_output" in _offered(member)
     assert member.prompt.markdown == solo.prompt.markdown
     assert member.history_settings == solo.history_settings
     assert member.prompt.knowledge_block == solo.prompt.knowledge_block

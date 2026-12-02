@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 import pytest
 import pytest_asyncio
 
+from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.event_journal import (
     AdmissionResult,
     ApprovalCall,
@@ -6924,6 +6925,50 @@ class TestApprovalContinuations:
         restored = await alice.approvals.approval_continuation("approval-1")
         assert restored is not None
         assert restored.origin == replace(continuation.origin, acts_for_requester=False)
+
+    @pytest.mark.parametrize(
+        ("intent", "automation_origin", "local_only"),
+        [
+            (TurnIntent.SCHEDULED_FIRE, None, True),
+            (TurnIntent.ROUTER_HANDOFF, SILENT_SCHEDULE_SOURCE_KIND, True),
+            (TurnIntent.ROUTER_HANDOFF, None, False),
+            (TurnIntent.USER_MESSAGE, None, False),
+        ],
+    )
+    async def test_legacy_scheduled_approval_disables_history(
+        self,
+        alice: PrincipalStore,
+        intent: TurnIntent,
+        automation_origin: str | None,
+        *,
+        local_only: bool,
+    ) -> None:
+        """A missing budget fences legacy scheduled rows; an explicit null still means unlimited."""
+        await self.admit_sources(alice)
+        continuation = self.continuation()
+        restrictions = TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY}))
+        continuation = replace(
+            continuation,
+            origin=replace(
+                continuation.origin,
+                intent=intent,
+                automation_origin=automation_origin,
+                restrictions=restrictions,
+            ),
+        )
+        await paused_for_approval(alice, continuation)
+        assert await alice.approvals.approval_continuation("approval-1") == continuation
+
+        stored = await self.stored_context(alice)
+        assert stored.pop("scheduled_history_budget") is None
+        await self.store_context(alice, stored)
+        restored = await alice.approvals.approval_continuation("approval-1")
+        assert restored is not None
+        assert restored.origin.restrictions == restrictions
+        assert restored.history_replay_disabled is local_only
+        assert restored.scheduled_history_budget == (
+            ScheduledHistoryBudget(limit=0, source_event_id="$source-2") if local_only else None
+        )
 
     @pytest.mark.parametrize("codec", ["bound", "legacy", "invalid", "explicit-unrestricted"])
     async def test_continuation_restores_turn_restrictions(

@@ -9,6 +9,7 @@ from mindroom.history.request_messages import request_layout, scope_history_mess
 from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import (
+    NO_STORED_HISTORY,
     HistoryPolicy,
     HistoryScope,
     ResolvedHistorySettings,
@@ -266,8 +267,11 @@ def configured_replay_plan(
     *,
     history_settings: ResolvedHistorySettings,
     estimated_tokens: int,
+    add_history_to_context: bool = True,
 ) -> ResolvedReplayPlan:
-    """Preserve authored replay limits when the history already fits."""
+    """Preserve the configured replay limits, unless this turn was explicitly barred from stored history."""
+    if not add_history_to_context:
+        return NO_STORED_HISTORY
     return ResolvedReplayPlan(
         mode="configured",
         estimated_tokens=estimated_tokens,

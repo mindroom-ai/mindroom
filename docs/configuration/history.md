@@ -112,7 +112,9 @@ Subagents and replies resuming after a tool approval compact the conversation li
 Text compaction keeps every run in the conversation database and replays a merged summary in place of the older ones.
 On a cold turn or to avoid compaction, MindRoom may replay large earlier tool results as short notices instead of their full text.
 The original results remain in stored history, and a notice for saved output still names the file.
-Agents can retrieve shortened inline tool outputs on demand with `read_tool_output`.
+Agents can retrieve pruned and compacted inline tool outputs with `read_tool_output(tool_call_id=...)`, or find them with `read_tool_output(query=...)`.
+Recall covers pruned outputs and text-compacted folds, not outputs hidden only by a provider-native checkpoint.
+Run-local compaction keeps recall available for the current run only; replies resuming after approval cannot recall compacted outputs from stored history.
 
 Compaction deletes no stored history; only Matrix redaction, regenerating an edited message, and conversation deletion remove runs.
 Redacting a message, including one the agent never answered, removes the first stored run that read, answered, or wrote it, and every later run, from an agent's or team's history before that agent or team next replies in the conversation (for a private agent, its next reply to that requester).
@@ -171,6 +173,8 @@ The default idle threshold is half the foreground trigger. Set either `threshold
 ### Manual compaction
 
 Add the `compact_context` tool to an agent's `tools` to let it request compaction itself.
+Its optional `focus` tells the summary what to emphasize or omit, for example `compact_context(focus="Keep the benchmark results; drop the setup attempts")`.
+When automatic compaction is on, an agent with this tool receives a one-time estimate of context usage and cache warmth at half the compaction trigger; a fold re-arms the notice.
 When called inside a running turn, it triggers immediate mid-turn compaction before the next model request of that turn (for a team member, before the team leader's next request in the team scope) and always uses text compaction, even when automatic compaction is disabled.
 When called outside a running turn, it falls back to scheduling compaction before the next reply in the same conversation.
 It requires a summary model with a `context_window` and the same 2,000-token summary input budget; otherwise the tool returns `Error: Compaction is unavailable for this scope because ...` with the reason.
