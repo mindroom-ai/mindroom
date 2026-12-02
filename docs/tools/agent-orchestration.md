@@ -27,6 +27,10 @@ Related tools documented elsewhere:
 
 ## [`delegate`]
 
+<video controls playsinline preload="metadata" aria-label="One agent hands two checks to two other agents, they run in parallel with live usage, and one brief comes back" style="width: 100%" poster="MEDIA-UPLOAD/poster-subagents.jpg">
+  <source src="MEDIA-UPLOAD/clip-subagents.mp4" type="video/mp4">
+</video>
+
 `delegate` gives an agent `run_subagent` and `continue_subagent`, which run another configured agent in a fresh session and return its answer inside the same tool call.
 Use it when the caller needs a specialist's result before continuing; use [`matrix_message`](matrix-message.md#agent-conversations) for a conversation that should be visible in Matrix.
 With [background jobs](#background-jobs) enabled, managed calls accept `background_after`, a child that needs approval posts its own cards from its job, and detached children may overlap.

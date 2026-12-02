@@ -74,6 +74,10 @@ Totals support cost estimates, but provider-specific charging rules and calls ou
 
 ## Reply Cost
 
+<video controls playsinline preload="metadata" aria-label="The Reply details panel shows a reply's model, tokens, and cost, then the thread's model is switched" style="width: 100%" poster="MEDIA-UPLOAD/poster-reply-details.jpg">
+  <source src="MEDIA-UPLOAD/clip-reply-details.mp4" type="video/mp4">
+</video>
+
 With [prices](configuration/models.md#model-config-fields) set on a model, each agent or team reply that uses it records its cost in USD, priced the same way as [budget spend](budgets.md#how-spend-is-counted).
 In MindRoom Chat, open **Reply details** from a reply's ⓘ button or message menu to see its cost and the conversation's cost up to that reply.
 A reply's cost covers every model call made within the reply, including team members on other models and [native compaction](configuration/history.md#native-compaction).
