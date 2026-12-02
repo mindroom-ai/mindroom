@@ -411,7 +411,7 @@ async def test_entire_invalid_proposal_falls_through_and_args_are_snapshotted(tm
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "gate",
-    ["model", "mode", "media", "edit", "rerun", "contact", "quiet", "participation", "eligible"],
+    ["model", "mode", "media", "edit", "rerun", "contact", "quiet", "participation", "goal", "eligible"],
 )
 async def test_ineligible_turn_does_not_discover_or_accept_workflow(
     tmp_path: Path,
@@ -454,6 +454,7 @@ async def test_ineligible_turn_does_not_discover_or_accept_workflow(
         request = replace(request, contact=(object(), "general"))  # type: ignore[arg-type]
     elif gate == "quiet":
         request = _silent_schedule(request)
+    request = replace(request, goal_mode=gate == "goal")
     participation = ParticipationGate(instructions="Decide.") if gate == "participation" else None
     plan = await resolve_turn_plan(
         runtime,

@@ -50,6 +50,7 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system import toolkit_builder
+from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -66,6 +67,7 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     settled_receipt,
     shell_cli_owner,
 )
+from tests.scripted_agent_helpers import registered_toolkit
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 from tests.turn_model_helpers import turn_model
 
@@ -469,6 +471,38 @@ async def test_live_preparation_keeps_hidden_catalog_and_budget_pure(tmp_path: P
             assert owner.shell_env is shell_env
     with pytest.raises(CliAuthenticationError):
         owner.authenticate(shell_env.token, now_ns=time.time_ns())
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_minimal_catalog_keeps_a_plugin_named_complete_goal_on_normal_turns(tmp_path: Path) -> None:
+    class PluginGoal(Toolkit):
+        def __init__(self) -> None:
+            super().__init__(name="plugin_goal", tools=[self.complete_goal])
+
+        def complete_goal(self) -> str:
+            return "ordinary plugin result"
+
+    runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
+    runtime.config.agents["helper"] = AgentConfig(display_name="Helper", tools=["shell", "plugin_goal"])
+    with registered_toolkit("plugin_goal", PluginGoal):
+        build = agents.create_agent(
+            "helper",
+            runtime.config,
+            runtime.runtime_paths,
+            runtime.execution_identity,
+            agent_mode="minimal",
+            knowledge=None,
+            model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
+            plugins=config_plugins(runtime.config, runtime.runtime_paths),
+        )
+        with tool_runtime_context(runtime):
+            async with response_cli_lifetime() as lifetime:
+                spec, _, _ = await _attempt(build, runtime, _session(runtime))
+                assert list(spec.functions) == ["bash"]
+                assert lifetime.owner is not None
+                plugin = await lifetime.owner.catalog.bind(ToolKey("plugin_goal", COMPLETE_GOAL_TOOL_NAME))
+                assert plugin.function.entrypoint() == "ordinary plugin result"
 
 
 @pytest.mark.asyncio

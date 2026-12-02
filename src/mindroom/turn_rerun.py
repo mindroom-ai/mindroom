@@ -5,11 +5,13 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from mindroom.commands.parsing import goal_batch_has_task
 from mindroom.config.models import unsupported_level_message
 from mindroom.contacts.turns import contact_room
 from mindroom.event_journal import AdmissionResult, EventClass, EventKind, InboundEvent
 from mindroom.hooks import MessageEnvelope, TurnRerunResult
 from mindroom.logging_config import get_logger
+from mindroom.matrix.client_visible_messages import latest_visible_sources
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.reply_lifecycle import ReplyState
 from mindroom.reply_turn.request import ResponseRequest, requester_remains_authorized
@@ -195,6 +197,25 @@ async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
     prompt, structured = bot._edit_regenerator.reconstruct_prompt(room, record, record.source_event_ids)
     if not prompt or not prompt.strip():
         return TurnRerunResult("not_regenerable")
+    # Source IDs on routed turns belong to the relay. Read the human events instead of trusting relay flags.
+    authored_ids = tuple(
+        metadata.discovery_event_id
+        if (metadata := (record.source_event_metadata or {}).get(event_id)) and metadata.discovery_event_id
+        else event_id
+        for event_id in record.source_event_ids
+    )
+    sources = await latest_visible_sources(bot.client, room_id, authored_ids, ())
+    goals = bot._edit_regenerator.goal_invocations(room, record, sources)
+    if goals:
+        if not goal_batch_has_task(record.source_event_prompts or {}, goals):
+            return TurnRerunResult("not_regenerable")
+        prompt, structured = bot._edit_regenerator.reconstruct_prompt(
+            room,
+            record,
+            record.source_event_ids,
+            goals=goals,
+        )
+        assert prompt is not None
 
     async def prepare(_history: Sequence[ResolvedVisibleMessage]) -> SourcePreparation:
         # A source can be redacted, edited, or superseded while waiting for the conversation lock.
@@ -238,6 +259,7 @@ async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
         rerun_of_event_id=target_id,
         visible_event_ids=(),
         current_prompt_is_structured=structured,
+        goal_mode=bool(goals),
         prepare_source_turn=prepare,
     )
 

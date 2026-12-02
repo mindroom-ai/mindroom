@@ -9121,9 +9121,9 @@ async def test_goal_follows_a_steward_handoff_without_becoming_a_command(
     await responder.deliver(room, _route_as_delivered(config, route, steward=ROUTER_AGENT_NAME))
 
     if bare:
-        assert responder.runner.requests == []
-        [notice] = responder.gateway.sent
-        assert notice.response_text == constants.GOAL_USAGE_NOTICE
+        [request] = responder.runner.requests
+        assert request.rejection_message == constants.GOAL_USAGE_NOTICE
+        assert not request.goal_mode
     else:
         [request] = responder.runner.requests
         assert request.goal_mode

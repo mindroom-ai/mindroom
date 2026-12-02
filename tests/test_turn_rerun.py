@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, patch
 
@@ -14,7 +15,9 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ModelConfig
 from mindroom.event_journal import ApprovalDecisionMetadata, EventClass, EventKind
+from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME
 from mindroom.hooks import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, TurnPlan, hook
+from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
@@ -48,8 +51,11 @@ async def _original(
     echo: bool = False,
     routed: bool = False,
     legacy: bool = False,
+    goal: str | None = None,
 ) -> str:
     request = _plain_request(_target(thread_id="$root"))
+    if goal is not None:
+        request = replace(request, prompt=goal, goal_mode=True)
     store = turn.bot._turn_store
     record = await store.get_turn_record("$event")
     assert record is not None
@@ -59,7 +65,7 @@ async def _original(
                 ["$event"],
                 has_media=None if legacy else False,
                 discovery_event_ids=["$visible"] if routed else [],
-                source_event_prompts={"$event": request.prompt},
+                source_event_prompts={"$event": f"/goal {goal}" if goal is not None else request.prompt},
                 source_event_metadata={"$event": SourceEventMetadata("@other:localhost" if mixed else request.user_id)},
                 visible_echoes={"$event": "$echo"} if echo else None,
                 requester_id=request.user_id,
@@ -186,6 +192,48 @@ async def test_rerun_creates_a_new_reply_and_durable_deduplication_survives_task
     await _emit(turn.bot, rerun_reply.event_id, event_id="$another-reaction")
     assert [result.status for result in requests[-2:]] == ["unsupported_target", "unsupported_target"]
     assert len(turn.models["other"].requests) == 1
+
+
+async def test_reaction_reruns_a_text_goal_with_a_fresh_completion_tool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reaction reruns the original authorized task, not the literal slash command."""
+    task = "Summarize the report"
+    completion = calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish"))
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        scripts={"default": [completion, answer("Original."), completion, answer("Rerun.")]},
+    )
+    original = await _original(turn, goal=task)
+    source = ResolvedVisibleMessage(
+        sender="@user:localhost",
+        body=f"/goal {task}",
+        timestamp=1,
+        event_id="$event",
+        content={"msgtype": "m.text", "body": f"/goal {task}"},
+        thread_id="$root",
+        latest_event_id="$event",
+    )
+    monkeypatch.setattr("mindroom.turn_rerun.latest_visible_sources", AsyncMock(return_value={"$event": source}))
+    results: list[TurnRerunResult] = []
+
+    @hook(EVENT_REACTION_RECEIVED)
+    async def rerun(ctx: ReactionReceivedContext) -> None:
+        results.append(await ctx.request_rerun())
+
+    _publish_hooks(turn.bot, [rerun])
+    await _emit(turn.bot, original)
+    await turn.runner.inbox.wait_for_source_owned_inbox_responses()
+
+    assert [result.status for result in results] == ["scheduled"]
+    rerun_request = turn.models["default"].requests[2]
+    assert COMPLETE_GOAL_TOOL_NAME in {tool.name for tool in rerun_request.tools}
+    assert task in rerun_request.messages[-1].get_content_string()
+    assert "/goal" not in rerun_request.messages[-1].get_content_string()
+    assert any("Rerun." in body for body in turn.homeserver.bodies)
 
 
 @pytest.mark.parametrize(

@@ -14,6 +14,7 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
+from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, is_goal_completed
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.run_visibility import replays_in_scope
@@ -47,7 +48,7 @@ from mindroom.workflow_runs.saved import save_source
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from mindroom.workflow_runs.view import RunViews
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
 from tests.test_reply_endings_characterization import _stop, _turn
@@ -288,6 +289,25 @@ async def test_selection_placeholder_only_advertises_model_without_planners(
     assert turn.runner.placeholder_ai_run_content(target, requester_id="@user:localhost")
     _planner(turn)
     assert turn.runner.placeholder_ai_run_content(target, requester_id="@user:localhost") == {}
+
+
+async def test_a_workflow_planner_cannot_replace_the_goal_turn(
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A saved workflow cannot replace a goal turn or its completion tool."""
+    turn, stack = direct
+    plans, _ = _planner(turn)
+    model = ScriptedModel([calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish")), answer("Goal done.")])
+    install_model_providers(monkeypatch, {"default": model})
+
+    await turn.runner.generate_response(replace(_plain_request(_target()), goal_mode=True))
+
+    assert [plan.available_workflows for plan in plans] == [()]
+    assert stack.store.list_runs() == []
+    [run] = turn.agent_runs()
+    assert is_goal_completed(run)
+    assert any("Goal done." in body for body in turn.homeserver.bodies)
 
 
 async def test_waiting_question_stays_inside_the_cancellable_reply(

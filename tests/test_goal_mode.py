@@ -38,7 +38,7 @@ from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.participation_hook import _external_decision_messages
 from mindroom.prompts import GOAL_CONTINUATION_NOTICE_TEXT, QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
-from tests.agent_loop.helpers import boom, collect, context, echo, spec, toolkit
+from tests.agent_loop.helpers import collect, context, echo, spec, toolkit
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import replay_settings
 
@@ -129,34 +129,26 @@ async def test_goal_continues_across_prose_and_tools_until_complete() -> None:
     assert record.content == "Planning.\n\nChecking.\n\nHealthy."
     assert record.messages[-2].content == "Goal marked complete. You may now send your final response to the user."
     assert is_goal_mode_metadata(record.metadata)
-    assert is_goal_completed(record, [])  # The execution survives a fold that removed its assistant message.
+    assert is_goal_completed(
+        replace(record, messages=[]),
+    )  # The execution survives a fold that removed its assistant message.
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("sibling", [True, False], ids=["earlier-sibling", "later-batch"])
-async def test_failed_work_invalidates_the_last_completion(sibling: bool) -> None:
-    failure = tool_call("boom", "failed", reason="Probe failed")
-    completion = tool_call(COMPLETE_GOAL_TOOL_NAME, "first")
-    initial = [calls(failure, completion)] if sibling else [calls(completion), calls(failure)]
-    model = ScriptedModel(
-        [*initial, answer("Retrying."), calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "retry")), answer("Fixed.")],
-    )
+@pytest.mark.parametrize("compacted", [False, True])
+def test_a_successful_completion_receipt_survives_sibling_failure_and_compaction(*, compacted: bool) -> None:
+    completion = ToolExecution(tool_call_id="finish", tool_name=COMPLETE_GOAL_TOOL_NAME, is_error=False)
+    failed = ToolExecution(tool_call_id="probe", tool_name="echo", is_error=True)
+    batch = calls(tool_call("echo", "probe"), tool_call(COMPLETE_GOAL_TOOL_NAME, "finish"))[-1]
+    assert isinstance(batch, TurnCompleted)
+    record = RunRecord(run_id="goal", tools=[failed, completion, failed], messages=[] if compacted else [batch.message])
 
-    _, record = await _run_goal(model, toolkit(boom))
-
-    assert is_goal_continuation_notice(model.requests[len(initial) + 1].messages[-1])
     assert is_goal_completed(record)
 
 
-def test_a_paused_sibling_or_an_unfinished_completion_does_not_complete_the_goal() -> None:
-    completion = ToolExecution(tool_call_id="finish", tool_name=COMPLETE_GOAL_TOOL_NAME, is_error=False)
-    paused = ToolExecution(tool_call_id="probe", tool_name="echo", requires_confirmation=True)
-    batch = calls(tool_call("echo", "probe"), tool_call(COMPLETE_GOAL_TOOL_NAME, "finish"))[-1]
-    assert isinstance(batch, TurnCompleted)
-    record = RunRecord(run_id="goal", tools=[paused, completion], messages=[batch.message])
-
-    assert not is_goal_completed(record)
-    assert not is_goal_completed(replace(record, tools=[replace(completion, is_error=None)]))
+@pytest.mark.parametrize("error", [True, None])
+def test_an_error_or_unfinished_completion_leaves_the_goal_open(*, error: bool | None) -> None:
+    receipt = ToolExecution(tool_call_id="finish", tool_name=COMPLETE_GOAL_TOOL_NAME, is_error=error)
+    assert not is_goal_completed(RunRecord(run_id="goal", tools=[receipt]))
 
 
 @pytest.mark.asyncio

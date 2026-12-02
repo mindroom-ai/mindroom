@@ -32,7 +32,7 @@ from mindroom.history.storage import new_scope_session
 from mindroom.history.summary_message import compaction_summary_message, mark_summary_follows
 from mindroom.history.types import HistoryScope, ScopeSummary
 from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.messages import GOAL_CONTINUATION_NOTICE_MARKER_KEY, Message, MessageMeta, ModelProvenance
 from mindroom.llm.runs import AnyRunRecord, RunRecord, RunStatus, TeamRunRecord
 from mindroom.media_delivery import VIEWED_IMAGE_ID_PREFIX
 from mindroom.media_inputs import MediaInputs
@@ -863,6 +863,28 @@ def test_a_run_s_turn_input_holds_its_own_fold_summary_in_place_of_the_context_t
     turn_input = stored_turn_input(stored)
     assert turn_input.context == ()
     assert [message.id for message in turn_input.summary] == [summary.id]
+
+
+def test_a_pending_goal_notice_after_a_fold_is_not_the_prompt_or_a_conversation_slot() -> None:
+    prompt = Message(role="user", content="Inspect the report.")
+    summary = compaction_summary_message("The first section is verified.", run_local=True)
+    notice = Message(role="user", content="Keep working.", provider_data={GOAL_CONTINUATION_NOTICE_MARKER_KEY: True})
+    messages = [prompt, summary, notice]
+
+    turn = stored_turn_input(messages)
+    assert turn.prompt_text == prompt.content
+    assert turn.context == ()
+    assert turn.summary == (summary,)
+    assert not turn.prompt_folded
+
+    history = scope_history_messages(
+        [RunRecord(run_id="goal", agent_id="code", status=RunStatus.completed, messages=messages)],
+        scope=_AGENT,
+        num_history_runs=None,
+        num_history_messages=2,
+        max_tool_calls_from_history=None,
+    )
+    assert [message.content for message in history] == [message.content for message in messages]
 
 
 def test_interrupted_replay_keeps_an_unread_wake_after_the_run_local_summary() -> None:

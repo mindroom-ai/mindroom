@@ -25,6 +25,7 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
 from mindroom.custom_tools.job import is_job_function
 from mindroom.delegation.state import is_delegate_toolkit_function
+from mindroom.goal_mode import is_goal_tool_function
 from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPToolCallError
 from mindroom.redaction import redact_sensitive_text
@@ -120,6 +121,7 @@ def _state_error(message: str) -> NoReturn:
 def _callable(function: ToolFunction, blocked: set[str]) -> bool:
     return not (
         function.gate is not None
+        or is_goal_tool_function(function)
         or is_job_function(function)
         or function.controls_run
         or function.requires_native_run

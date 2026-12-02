@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, NamedTuple
 
 from mindroom.attachments.ids import merge_attachment_ids
+from mindroom.commands.parsing import goal_batch_has_task
 from mindroom.constants import DURABLE_DELIVERY_ID_KEY
 from mindroom.dispatch_handoff import (
     DispatchPayloadMetadata,
@@ -301,9 +302,10 @@ def _render_coalesced_prompt(
     *,
     active_follow_up: bool,
     timestamp_formatter: TimestampFormatter | None,
+    is_coalesced: bool,
 ) -> _CoalescedPromptRendering:
     """Render the coalesced prompt and its structured-ness from one branch decision."""
-    if len(ordered_pending_events) > 1:
+    if is_coalesced:
         if active_follow_up:
             return _CoalescedPromptRendering(
                 _active_follow_up_prompt(ordered_pending_events, timestamp_formatter=timestamp_formatter),
@@ -497,22 +499,24 @@ def build_prepared_turn(
         for pending in ordered_pending_events
         if (goal := goal_invocation_for(pending.facts, source_event_prompts[pending.event.event_id])) is not None
     }
-    goal_mode = any(not goal.is_bare for goal in goals.values())
+    goal_mode = goal_batch_has_task(source_event_prompts, goals)
+    is_coalesced = len(ordered_pending_events) > 1
     prompt_rendering = _render_coalesced_prompt(
         ordered_pending_events,
         active_follow_up=active_follow_up,
         timestamp_formatter=timestamp_formatter,
+        is_coalesced=is_coalesced,
     )
     goal_prompt = (
         _render_coalesced_prompt(
             [
-                replace(pending, event=replace(pending.event, body=goal.prompt))
-                if (goal := goals.get(pending.event.event_id)) is not None
-                else pending
+                replace(pending, event=replace(pending.event, body=goal.prompt)) if goal is not None else pending
                 for pending in ordered_pending_events
+                if (goal := goals.get(pending.event.event_id)) is None or not goal.is_bare
             ],
             active_follow_up=active_follow_up,
             timestamp_formatter=timestamp_formatter,
+            is_coalesced=is_coalesced,
         ).prompt
         if goal_mode
         else None

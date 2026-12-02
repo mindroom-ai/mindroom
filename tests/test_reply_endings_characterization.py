@@ -37,10 +37,16 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, STREAM_STATUS_KEY, TOOL_TRACE_CONTENT_KEY
+from mindroom.constants import (
+    GOAL_USAGE_NOTICE,
+    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+    STREAM_STATUS_KEY,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import DeliveryStage, EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Owed, Suppressed, Suppression
+from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, is_goal_completed, is_goal_mode_metadata
 from mindroom.history.interrupted_replay import is_interrupted_replay_run, persist_interrupted_replay_snapshot
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, STOPPED_BY_USER_NOTE, is_recovered_run
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
@@ -78,6 +84,7 @@ from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     TEST_PASSWORD,
     bind_runtime_paths,
+    drain_coalescing,
     initialize_approval_store_for_test,
     install_model_providers,
     install_runtime_journal_support,
@@ -90,6 +97,7 @@ from tests.conftest import (
     wrap_extracted_collaborators,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
+from tests.journal_helpers import admit_dispatch_event
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _plain_request, _target
 from tests.scripted_agent_helpers import registered_toolkit, stored_runs
@@ -1581,6 +1589,100 @@ async def test_a_process_shutdown_mid_stream_leaves_the_reply_for_replay(
     assert run.content is None
     assert _messages(run) == [("user", _MODEL_PROMPT), ("assistant", None)]
     assert await turn.pending()
+
+
+async def test_editing_the_original_bare_goal_regenerates_its_usage_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deterministic usage notice is editable in place and never starts a model run itself."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        scripts={"default": [calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish")), answer("Report summarized.")]},
+    )
+    bot = turn.bot
+    assert bot.client is not None
+    room = bot.client.rooms[_ROOM]
+    dispatcher = bot._journal_dispatcher
+    dispatcher.release_turn_replay()
+
+    async def deliver(event_id: str, timestamp: int, content: dict[str, object]) -> None:
+        event = nio.Event.parse_event(
+            {
+                "type": "m.room.message",
+                "sender": _REQUESTER,
+                "room_id": _ROOM,
+                "event_id": event_id,
+                "origin_server_ts": timestamp,
+                "content": content,
+            },
+        )
+        await admit_dispatch_event(dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
+        await dispatcher.drain_once()
+        await drain_coalescing(bot)
+
+    await deliver("$bare-goal", 2, {"msgtype": "m.text", "body": "/goal"})
+    original = await bot.journal_principal().replies.for_sources(("$bare-goal",))
+    assert original is not None
+    assert original.event_id is not None
+    assert original.state is rl.ReplyState.COMPLETED
+    assert GOAL_USAGE_NOTICE in turn.homeserver.bodies
+    assert turn.models["default"].requests == []
+
+    await deliver(
+        "$goal-edit",
+        3,
+        {
+            "msgtype": "m.text",
+            "body": "* /goal summarize the report",
+            "m.new_content": {"msgtype": "m.text", "body": "/goal summarize the report"},
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$bare-goal"},
+        },
+    )
+    await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
+
+    edited = await bot.journal_principal().replies.for_sources(("$bare-goal",))
+    assert edited is not None
+    assert edited.event_id == original.event_id
+    assert any("Report summarized." in body for body in turn.homeserver.bodies)
+    assert COMPLETE_GOAL_TOOL_NAME in {tool.name for tool in turn.models["default"].requests[0].tools}
+
+
+async def test_a_restarted_goal_does_not_reopen_after_completing_before_the_final_answer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A receipt in an earlier attempt turns off goal mode even when the reply is still open."""
+    writing_final = asyncio.Event()
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        scripts={
+            "default": [calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish")), [_blocks(writing_final)], answer("Done.")],
+        },
+    )
+    request = replace(_plain_request(_target()), goal_mode=True)
+    task = asyncio.create_task(turn.runner.generate_response(request))
+    await asyncio.wait_for(writing_final.wait(), SETTLE_TIMEOUT_SECONDS)
+    request_task_cancel(task, process_shutdown=True)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    [attempt] = turn.agent_runs()
+    assert is_goal_completed(attempt)
+    assert await turn.pending()
+
+    turn.bot._reply_runtime.generation += "-replacement"
+    await turn.bot._reply_runtime.start()
+    await turn.runner.generate_response(request)
+
+    assert COMPLETE_GOAL_TOOL_NAME not in {tool.name for tool in turn.models["default"].requests[-1].tools}
+    [_, replay] = turn.agent_runs()
+    assert not is_goal_mode_metadata(replay.metadata)
+    assert (await turn.reply()).state is rl.ReplyState.COMPLETED
+    assert any("Done." in body for body in turn.homeserver.bodies)
 
 
 @pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "whole"])

@@ -36,7 +36,8 @@ from mindroom.turns.facts import IngressFacts, goal_invocation_for
         ("> /goal inspect", None),
         ('"/goal inspect"', None),
         ("@Unknown /goal inspect", None),
-        ("Code /goal inspect", None),
+        ("Code /goal inspect", GoalInvocation("Code inspect", False)),
+        ("Code !goal inspect", GoalInvocation("Code inspect", False)),
     ],
 )
 def test_goal_invocation(message: str, expected: GoalInvocation | None) -> None:

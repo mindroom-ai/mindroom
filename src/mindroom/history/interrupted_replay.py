@@ -14,6 +14,7 @@ from mindroom.llm.messages import (
     Message,
     MessageMeta,
     is_consumable_runtime_event,
+    is_goal_continuation_notice,
     is_media_follow_up,
     is_own_model_message,
     is_queued_notice_message,
@@ -108,6 +109,7 @@ def _is_turn_input(message: Message) -> bool:
     if (
         is_own_model_message(message)
         or is_queued_notice_message(message)
+        or is_goal_continuation_notice(message)
         or (is_consumable_runtime_event(message) and message.meta.runtime_event != "wake")
         or is_media_follow_up(message)
     ):

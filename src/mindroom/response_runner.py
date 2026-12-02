@@ -58,7 +58,6 @@ from mindroom.final_delivery import (
     Suppression,
     TurnProgress,
 )
-from mindroom.goal_mode import GOAL_MODE_METADATA_KEY
 from mindroom.history.manual import resolve_manual_compaction_plan
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.runtime import compact_scope_now
@@ -274,8 +273,6 @@ def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
     """
     envelope = request.response_envelope
     recorded = {**(request.matrix_run_metadata or {}), TURN_INTENT_RUN_METADATA_KEY: envelope.origin.intent.value}
-    if request.goal_mode:
-        recorded[GOAL_MODE_METADATA_KEY] = True
     if envelope.hook_source is not None:
         recorded[HOOK_SOURCE_RUN_METADATA_KEY] = envelope.hook_source
     return recorded
@@ -1428,6 +1425,8 @@ class ResponseRunner:
                 event_ids={*request.sources.pending_event_ids, *request.sources.logical_source_event_ids},
                 natively=restarts <= _NATIVE_RECOVERY_LIMIT,
             )
+            if request.goal_mode and turn.goal_completed:
+                request = replace(request, goal_mode=False)
             if turn.prompt_folded and request.response_envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP:
                 prompt = (
                     "[SYSTEM NOTICE - INTERRUPTED TURN RESUMED] Continue from the compacted history "
@@ -1874,7 +1873,7 @@ class ResponseRunner:
         except Exception:
             self.deps.logger.warning("contact_turn_receipt_failed", room_id=request.room_id, exc_info=True)
 
-    async def _prepare_locked_turn(
+    async def _prepare_locked_turn(  # noqa: C901 - one admitted reply lifecycle
         self,
         request: ResponseRequest,
         *,
@@ -1918,7 +1917,10 @@ class ResponseRunner:
         request, participation = await _normalize_late_stopped_reply(admitted, participation)
         runtime_model: TurnModel | None = None
         team_models: TeamTurnModelSelection | None = None
-        if team is None:
+        placeholder_model_name: str | None = None
+        # A usage reply needs no model. A route can still pick up a newer edit when its payload is prepared.
+        may_generate = request.rejection_message is None or bool(request.prompt_source_event_ids)
+        if team is None and may_generate:
             _approve_continued_reply(participation, request)
             # The cold-cache judge sees the model before the budget, which the response runtime applies after it.
             runtime_model = resolve_turn_model(
@@ -1932,29 +1934,25 @@ class ResponseRunner:
                 ),
                 None,
             )
-            placeholder_model_name: str | None = self._agent_placeholder_model_name(
+            placeholder_model_name = self._agent_placeholder_model_name(
                 target,
                 requester_id=request.response_envelope.requester_id,
                 explicit=runtime_model.model_name,
             )
-        else:
-            team_models = (
-                None
-                if team.rejection_message is not None
-                else resolve_team_turn_models(
-                    self.deps.runtime.config,
-                    self.deps.runtime_paths,
-                    ModelScope(
-                        entity=self.deps.agent_name,
-                        room_id=request.room_id,
-                        thread_id=target.resolved_thread_id,
-                        explicit=request.scheduled_model,
-                    ),
-                    list(team.member_names),
-                    self._turn_budget(request),
-                )
+        elif team is not None and may_generate and team.rejection_message is None:
+            team_models = resolve_team_turn_models(
+                self.deps.runtime.config,
+                self.deps.runtime_paths,
+                ModelScope(
+                    entity=self.deps.agent_name,
+                    room_id=request.room_id,
+                    thread_id=target.resolved_thread_id,
+                    explicit=request.scheduled_model,
+                ),
+                list(team.member_names),
+                self._turn_budget(request),
             )
-            placeholder_model_name = team_models.team_model_name if team_models is not None else None
+            placeholder_model_name = team_models.team_model_name
         # A planner (or resumed workflow) may answer without a model.
         handle = current_span()
         replay = handle is not None and handle.span.kind is rl.SpanKind.REPLAY
@@ -1969,7 +1967,7 @@ class ResponseRunner:
             execution_identity=execution_identity,
             placeholder_message=(
                 None
-                if request.quiet or request.participation is not None
+                if request.quiet or request.participation is not None or request.rejection_message is not None
                 else AGENT_PLACEHOLDER
                 if team is None
                 else TEAM_PLACEHOLDER
@@ -2767,11 +2765,11 @@ class ResponseRunner:
         assert handle is not None
         origin = f"turn:{handle.reply_id}:{handle.span.delivery_id}"
         replay = handle.span.kind is rl.SpanKind.REPLAY
-        store = self.deps.runtime.orchestrator.workflow_engine.store if replay else None
+        store = self.deps.runtime.orchestrator.workflow_engine.store if replay and not request.goal_mode else None
         saved = await asyncio.to_thread(store.run_at_origin, origin) if store is not None else None
         resolve = partial(resolve_turn_plan, participation=participation, replay=replay)
         plan = None if saved else await resolve(self.deps.tool_runtime, request, runtime_model, execution_identity)
-        selection = saved or (plan.workflow if plan else None)
+        selection = None if request.goal_mode else saved or (plan.workflow if plan else None)
         active_model_name = (
             None
             if selection or (plan and plan.model_name)

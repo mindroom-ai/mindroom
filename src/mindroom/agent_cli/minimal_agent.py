@@ -20,7 +20,7 @@ from mindroom.agent_loop.prompt import join_sections
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
-from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, goal_toolkit
+from mindroom.goal_mode import is_goal_tool_function, is_goal_toolkit
 from mindroom.hooks import render_enrichment_block, render_system_enrichment_block, render_transient_context
 from mindroom.llm.messages import Message, system_text
 from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority
@@ -109,7 +109,9 @@ def _skill_document(skill: Skill, policy: ToolOutputFilePolicy | None) -> str:
 def _minimal_sandbox_note(build: AgentBuild) -> str:
     sandbox = build.surface.worker_sandbox
     assert sandbox is not None
-    only_bash = build.spec.functions.keys().isdisjoint({READ_TOOL_OUTPUT_NAME, COMPLETE_GOAL_TOOL_NAME})
+    only_bash = READ_TOOL_OUTPUT_NAME not in build.spec.functions and not any(
+        is_goal_toolkit(toolkit) for toolkit in build.spec.toolkits
+    )
     bash = "Bash is your only tool and runs" if only_bash else "Bash runs"
     return (
         f"{bash} inside an isolated Kubernetes sandbox.\n"
@@ -183,7 +185,6 @@ def _minimal_wire_toolkits(
     bash: AdaptedToolkit,
     middleware: tuple[ToolMiddleware, ...] = (),
 ) -> tuple[AdaptedToolkit, ...]:
-    goal = goal_toolkit() if COMPLETE_GOAL_TOOL_NAME in build.spec.functions else None
     sandboxed = build.surface.worker_sandbox is not None
     return (
         bash,
@@ -195,7 +196,7 @@ def _minimal_wire_toolkits(
                 ),
             )
             for toolkit in build.spec.toolkits
-            if toolkit == goal or (sandboxed and toolkit.name == READ_TOOL_OUTPUT_NAME)
+            if is_goal_toolkit(toolkit) or (sandboxed and toolkit.name == READ_TOOL_OUTPUT_NAME)
         ),
     )
 
@@ -246,7 +247,7 @@ async def prepare_minimal_catalog(
         )
     catalog = tool_catalog(build, run=run, authority=authority, storage=storage, record=record)
     try:
-        await catalog.prepare(build.spec.toolkits, include=lambda function: function.name != COMPLETE_GOAL_TOOL_NAME)
+        await catalog.prepare(build.spec.toolkits, include=lambda function: not is_goal_tool_function(function))
         await catalog.connect(build.spec.toolkits)
         loaded = {item["toolkit"] for item in catalog.metadata()}
         for deferred in build.surface.deferred:

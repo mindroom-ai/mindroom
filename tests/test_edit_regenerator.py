@@ -419,6 +419,8 @@ async def test_simple_edit_regenerates_and_records_new_response(tmp_path: Path) 
     ("before", "after", "expected"),
     [
         ("inspect", "/goal inspect", "inspect"),
+        ("/goal", "/goal summarize the report", "summarize the report"),
+        ("/goal", "summarize the report", None),
         ("/goal inspect", "inspect normally", None),
         ("inspect", "/goal", None),
     ],

@@ -35,6 +35,7 @@ from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.lifecycle import child_run_context, child_tool_runtime_context, start_child_turn
 from mindroom.delegation.state import DelegationChild
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
+from mindroom.goal_mode import goal_toolkit
 from mindroom.history.request_messages import build_resume_request
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, hook
 from mindroom.llm.events import ToolProgress
@@ -550,6 +551,22 @@ assert batch([('data', 'typo', {{}})]) == [{{'ok': False, 'error': expected}}]
     )
     assert "Result: hint checked" in result
     assert "unavailable failed x2" in result.splitlines()[-1]
+
+
+@pytest.mark.asyncio
+async def test_code_mode_cannot_call_the_builtin_goal_tool(authority: DetachedRequesterContext) -> None:
+    """The sandbox cannot discover or run the goal turn's direct completion tool."""
+    result = await _script_result(
+        f"""{_REFUSAL}
+assert [entry['toolkit'] for entry in list_tools()] == ['data', 'data']
+refusal(lambda: tool('goal.complete_goal'), 'the direct completion tool ran')
+'goal tool hidden'
+""",
+        authority,
+        goal_toolkit(),
+        _data(),
+    )
+    assert "Result: goal tool hidden" in result
 
 
 @pytest.mark.asyncio

@@ -1451,6 +1451,9 @@ depends_on = [
     "mindroom.tool_system.tool_schema",
 ]
 visibility = [
+    "mindroom.agent_cli.cli_shell_agent",
+    "mindroom.custom_tools.code_mode",
+    "mindroom.history.run_checkpoint",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.agent_cli.minimal_agent",
     "mindroom.agents",
@@ -1458,7 +1461,6 @@ visibility = [
     "mindroom.approval.execution",
     "mindroom.history.summary_input",
     "mindroom.loop_hooks",
-    "mindroom.response_runner",
     "mindroom.teams",
 ]
 
@@ -1469,6 +1471,8 @@ expose = [
     "GOAL_MODE_METADATA_KEY",
     "complete_goal",
     "goal_toolkit",
+    "is_goal_tool_function",
+    "is_goal_toolkit",
     "with_goal_toolkit",
     "goal_mode_enrichment_item",
     "is_goal_mode_metadata",
@@ -4673,6 +4677,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.edit_regenerator"
 depends_on = [
+    "mindroom.commands.parsing",
     "mindroom.thread_utils",
     "mindroom.reply_turn.enrichment",
     "mindroom.entity_resolution",
@@ -5887,7 +5892,6 @@ depends_on = [
     "mindroom.turn_plan",
     "mindroom.reply_turn.workflow",
     "mindroom.llm",
-    "mindroom.goal_mode",
 ]
 
 [[modules]]
@@ -7492,6 +7496,7 @@ depends_on = [
     "mindroom.tool_system.events",
 ]
 visibility = [
+    "mindroom.turn_rerun",
     "mindroom.response_payload_preparation",
     "mindroom.api.openai_request_parsing",
     "mindroom.approval.continuation_runner",
@@ -9769,6 +9774,8 @@ visibility = ["mindroom.response_runner"]
 [[modules]]
 path = "mindroom.turn_rerun"
 depends_on = [
+    "mindroom.matrix.client_visible_messages",
+    "mindroom.commands.parsing",
     "mindroom.config.models",
     "mindroom.contacts.turns",
     "mindroom.hooks",
@@ -9814,6 +9821,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.coalescing.batch"
 depends_on = [
+    "mindroom.commands.parsing",
     "mindroom.constants",
     "mindroom.matrix.event_info",
     "mindroom.mid_turn",
@@ -14410,6 +14418,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.cli_shell_agent"
 depends_on = [
+    "mindroom.goal_mode",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.response_owner",
     "mindroom.custom_tools.job",
@@ -15609,6 +15618,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.run_checkpoint"
 depends_on = [
+    "mindroom.goal_mode",
     "mindroom.history.interrupted_replay",
     "mindroom.agent_loop",
     "mindroom.ai_run_metadata",
@@ -18103,6 +18113,7 @@ depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config"]
 [[modules]]
 path = "mindroom.custom_tools.code_mode"
 depends_on = [
+    "mindroom.goal_mode",
     "mindroom.agent_cli.shell_contract",
     "mindroom.agent_loop",
     "mindroom.approval.tool_owners",

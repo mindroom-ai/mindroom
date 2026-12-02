@@ -5,10 +5,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mindroom.constants import VOICE_PREFIX
 from mindroom.logging_config import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 logger = get_logger(__name__)
 
@@ -159,12 +162,10 @@ class Command:
     raw_text: str
 
 
-def _without_leading_mentions(text: str, names: tuple[str, ...], *, require_at_sign: bool = False) -> str:
+def _without_leading_mentions(text: str, names: tuple[str, ...]) -> str:
     """Return a command without the mentions before it, which aim it: `@Research Expert !model`."""
     rest = text
     for _ in range(_MAX_LEADING_MENTIONS):
-        if require_at_sign and not rest.startswith("@"):
-            break
         body = rest.removeprefix("@")
         spans = [len(n) for n in names if body[: len(n)].lower() == n.lower() and body[len(n) :][:1].isspace()]
         if not spans:
@@ -184,11 +185,19 @@ class GoalInvocation:
 def parse_goal_invocation(message: str, mention_names: tuple[str, ...] = ()) -> GoalInvocation | None:
     """Remove the goal token while keeping any addressing mentions and the task's text."""
     text = message.removeprefix(VOICE_PREFIX)
-    rest = _without_leading_mentions(text, mention_names, require_at_sign=True)
+    rest = _without_leading_mentions(text, mention_names)
     if (match := _GOAL_PATTERN.fullmatch(rest)) is None:
         return None
     body = match.group(1) or ""
     return GoalInvocation(text.removesuffix(rest) + body, is_bare=not body.strip())
+
+
+def goal_batch_has_task(prompts: Mapping[str, str], goals: Mapping[str, GoalInvocation]) -> bool:
+    """Return whether the batch invokes goal mode and contains a task, possibly in a sibling source."""
+    return bool(goals) and any(
+        not goals[event_id].is_bare if event_id in goals else bool(prompt.strip())
+        for event_id, prompt in prompts.items()
+    )
 
 
 class _CommandParser:

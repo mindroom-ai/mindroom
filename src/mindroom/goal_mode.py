@@ -43,6 +43,16 @@ def goal_toolkit() -> AdaptedToolkit:
     return AdaptedToolkit(name="goal", functions=(function,), instructions=None)
 
 
+def is_goal_tool_function(fn: ToolFunction) -> bool:
+    """Identify the built-in completion tool, not a configured tool with the same name."""
+    return fn.entrypoint is complete_goal
+
+
+def is_goal_toolkit(toolkit: AdaptedToolkit) -> bool:
+    """Return whether this toolkit offers the built-in goal tool."""
+    return any(is_goal_tool_function(fn) for fn in toolkit.functions)
+
+
 def with_goal_toolkit(toolkits: Sequence[AdaptedToolkit]) -> tuple[AdaptedToolkit, ...]:
     """Offer the built-in completion tool in place of any toolkit's function of the same name."""
     retained = []
@@ -82,29 +92,9 @@ def with_goal_mode_metadata(metadata: dict[str, Any] | None, *, goal_mode: bool)
     return metadata
 
 
-def is_goal_completed(record: AnyRunRecord, messages: Sequence[Message] | None = None) -> bool:
-    """Read completion from the run's tools even after compaction removed their messages."""
-    tools = record.tools or ()
-    for tool in reversed(tools):
-        if tool.is_error is True:
-            return False
-        if tool.tool_name == COMPLETE_GOAL_TOOL_NAME and tool.is_error is False:
-            siblings = _goal_batch_siblings(record.messages if messages is None else messages, tool.tool_call_id)
-            return not any(
-                sibling.tool_call_id in siblings and (sibling.is_error is True or sibling.is_paused)
-                for sibling in tools
-            )
-    return False
-
-
-def _goal_batch_siblings(messages: Sequence[Message], call_id: str) -> set[str]:
-    for message in reversed(messages):
-        if message.role != "assistant" or message.from_history or not message.tool_calls:
-            continue
-        ids = {call["id"] for call in message.tool_calls if isinstance(call.get("id"), str)}
-        if call_id in ids:
-            return ids - {call_id}
-    return set()
+def is_goal_completed(record: AnyRunRecord) -> bool:
+    """Read the successful completion receipt, which survives message compaction."""
+    return any(tool.tool_name == COMPLETE_GOAL_TOOL_NAME and tool.is_error is False for tool in (record.tools or ()))
 
 
 def goal_continuation_hook(goal_notice: str, pause_notice: str, *, steering: bool) -> AfterTextTurnHook:
@@ -116,7 +106,7 @@ def goal_continuation_hook(goal_notice: str, pause_notice: str, *, steering: boo
             or not state.has_tool_budget
             or turn.stop_reason not in (None, "end")
             or not turn.message.get_content_string().strip()
-            or is_goal_completed(state.record, state.messages)
+            or is_goal_completed(state.record)
         ):
             return EndRun()
         decision = await ai_runtime.check_waiting_before_continuation(

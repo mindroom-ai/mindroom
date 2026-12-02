@@ -363,6 +363,31 @@ def test_goal_in_voice_and_media_batch_keeps_raw_source_prompts() -> None:
     assert turn.media_events == (upload.event.raw_event,)
 
 
+def test_bare_goal_uses_a_substantive_sibling_as_its_task() -> None:
+    """The batch answers both sources without handing the bare modifier to the model."""
+    room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")
+    report = make_pending_event(
+        _text_event("$report", "Summarize the report", 1000),
+        room,
+        source_kind=MESSAGE_SOURCE_KIND,
+    )
+    bare = make_pending_event(_text_event("$goal", "/goal", 2000), room, source_kind=MESSAGE_SOURCE_KIND)
+    turn = build_prepared_turn(
+        requester_coalescing_key(room.room_id, None, report.facts.run_requester_id),
+        [report, bare],
+        queues_other_run=nothing_else_queued,
+        timestamp_formatter=lambda _timestamp: None,
+    )
+
+    assert turn.goal_mode
+    assert not turn.goal_is_bare
+    assert turn.current_prompt_is_structured
+    assert turn.goal_prompt is not None
+    assert "Summarize the report" in turn.goal_prompt
+    assert "$goal" not in turn.goal_prompt
+    assert turn.handled_turn.source_event_ids == ("$report", "$goal")
+
+
 def test_active_follow_up_prompt_renders_timestamp_attributes() -> None:
     """Queued message tags should carry per-message local timestamps."""
     key = active_follow_up_coalescing_key("!room:localhost", "$thread:localhost")

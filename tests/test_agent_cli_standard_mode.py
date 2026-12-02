@@ -25,6 +25,7 @@ from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.lifecycle import prepare_child_turn
+from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME
 from mindroom.llm.messages import system_text
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.tool_system import toolkit_builder
@@ -68,10 +69,16 @@ def _helper_runtime(
     return runtime
 
 
-async def _respond(runtime: ToolRuntimeContext, *, agent_mode: Literal["standard", "minimal"] = "standard") -> str:
+async def _respond(
+    runtime: ToolRuntimeContext,
+    *,
+    agent_mode: Literal["standard", "minimal"] = "standard",
+    goal_mode: bool = False,
+) -> str:
     turn = replace(
         _turn_context(),
         agent_mode=agent_mode,
+        goal_mode=goal_mode,
         run_id=None,
         prompt="Add two and three",
         execution_identity=runtime.execution_identity,
@@ -328,6 +335,28 @@ async def test_code_mode_stays_native_only_in_standard_mode(
     listing = _tool_output(provider).replace(" ", "")
     assert '"function":"calculate"' in listing, listing
     assert '"toolkit":"code_mode"' not in listing, listing
+
+
+@pytest.mark.asyncio
+async def test_the_builtin_completion_tool_is_native_only_not_callable_via_the_shell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Only the run's native completion is recorded; a nested shell call is refused."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    provider = ScriptedProvider(
+        steps=[
+            [("run_shell_command", {"args": "mindroom-agent tools call goal complete_goal '{}'"})],
+            [(COMPLETE_GOAL_TOOL_NAME, {})],
+            "Done.",
+        ],
+    )
+    provider.install(monkeypatch)
+
+    assert "Done." in await _respond(runtime, goal_mode=True)
+    assert COMPLETE_GOAL_TOOL_NAME in offered_tools(provider.requests[0])
+    assert "No toolkit" in _tool_output(provider)
 
 
 def test_the_model_switch_is_not_offered_to_the_cli() -> None:

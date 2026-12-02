@@ -2165,7 +2165,7 @@ def _create_sandbox_agent(
 def _goal_turn_tool_filter(
     keep: Callable[[ToolFunction], bool] | None,
 ) -> Callable[[ToolFunction], bool]:
-    """Reserve the completion name before assembling ordinary tools or their job definitions."""
+    """Reserve the name before catalog and job definitions bind the original entrypoint."""
     return lambda function: function.name != COMPLETE_GOAL_TOOL_NAME and (keep is None or keep(function))
 
 

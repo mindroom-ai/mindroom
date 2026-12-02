@@ -801,11 +801,7 @@ class TurnDispatcher:
             if local_action is None:
                 await self._maybe_queue_passive_thread_summary(prepared, after_route=True)
                 return
-            response_action = (
-                ResponseAction(kind="reject", rejection_message=GOAL_USAGE_NOTICE)
-                if prepared.dispatch.goal_is_bare
-                else local_action
-            )
+            response_action = local_action
             self._queue_prompt_summary(prepared, response_action)
         else:
             assert plan.response_action is not None
@@ -848,7 +844,9 @@ class TurnDispatcher:
         handled_turn = pending_turn.record
         publish_voice = (
             partial(self._publish_voice_transcripts, prepared, handled_turn)
-            if response_history_scope is not None and prepared.turn.payload.voice_transcript
+            if response_history_scope is not None
+            and prepared.turn.payload.voice_transcript
+            and not prepared.dispatch.goal_is_bare
             else None
         )
         # An adaptive agent's plan only invites it to decide: it posts once its participation approves the reply.
@@ -1298,7 +1296,11 @@ class TurnDispatcher:
                 response_event_id = await self.deps.visible_responses.deliver_recoverable_text(
                     handled_turn,
                     target=dispatch.target,
-                    response_text=action.rejection_message,
+                    response_text=(
+                        GOAL_USAGE_NOTICE
+                        if dispatch.goal_is_bare and action.rejection_message != ROUTE_TOO_LARGE_NOTICE
+                        else action.rejection_message
+                    ),
                     # One rejection, then the turn is terminal, so this send
                     # satisfies the outbox's once-per-(turn, stage) rule.
                     recovered_response_event_id=response_event_id,
@@ -1329,7 +1331,11 @@ class TurnDispatcher:
                 assert action.form_team is not None
                 assert action.form_team.mode is not None
                 target_member_names = action.form_team.eligible_member_names
-                if action.form_team.intent is not TeamIntent.CONFIGURED_TEAM and event.body:
+                if (
+                    not dispatch.goal_is_bare
+                    and action.form_team.intent is not TeamIntent.CONFIGURED_TEAM
+                    and event.body
+                ):
                     with bot_judgment_observation(
                         self.deps.ingress_hook_runner.hook_context,
                         correlation_id=dispatch.correlation_id,
@@ -1379,7 +1385,9 @@ class TurnDispatcher:
                 scheduled_history_budget=dispatch.scheduled_history_budget,
                 scheduled_model=dispatch.scheduled_model,
                 goal_mode=dispatch.goal_mode,
-                participation=action.participation,
+                # Record the usage notice as a reply so an edit can replace it, without starting a model run.
+                rejection_message=GOAL_USAGE_NOTICE if dispatch.goal_is_bare else None,
+                participation=None if dispatch.goal_is_bare else action.participation,
                 on_participation_approved=on_participation_approved,
                 payload_preparation=payload_preparation,
                 current_timestamp_ms=current_timestamp_ms,

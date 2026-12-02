@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.coalescing.batch import coalesced_prompt, tagged_coalesced_prompt
+from mindroom.commands.parsing import goal_batch_has_task
 from mindroom.constants import GOAL_USAGE_NOTICE
 from mindroom.dispatch_source import EDIT_SOURCE_KIND
 from mindroom.entity_resolution import persisted_bot_user_ids
@@ -270,10 +271,15 @@ class EditRegenerator:
         live_sources: tuple[str, ...],
         *,
         single_source_text: str | None = None,
-        prompt_overrides: Mapping[str, str] | None = None,
+        goals: Mapping[str, GoalInvocation] | None = None,
     ) -> tuple[str | None, bool]:
         """Rebuild a turn from all selected source bodies, and say whether it is structured."""
-        prompt_map = {**(record.source_event_prompts or {}), **(prompt_overrides or {})}
+        prompt_map = {**(record.source_event_prompts or {})}
+        if goals:
+            prompt_map.update({event_id: goal.prompt for event_id, goal in goals.items()})
+            live_sources = tuple(
+                event_id for event_id in live_sources if event_id not in goals or not goals[event_id].is_bare
+            )
         if not record.is_coalesced:
             if single_source_text is not None:
                 return single_source_text, False
@@ -293,19 +299,21 @@ class EditRegenerator:
                 return tagged, True
         return coalesced_prompt([part for part in parts if part is not None]), False
 
-    def _sibling_goals(
+    def goal_invocations(
         self,
         room: nio.MatrixRoom,
         record: TurnRecord,
         sources: Mapping[str, ResolvedVisibleMessage],
     ) -> dict[str, GoalInvocation]:
-        """Re-parse known human siblings, not the wrapped prompt or a relay's text."""
+        """Re-parse known human sources, using the original visible text when a relay stripped the modifier."""
         goals: dict[str, GoalInvocation] = {}
         ingress = self.deps.ingress
         if ingress is None:
             return goals
         for event_id, source in sources.items():
-            if (prompt := (record.source_event_prompts or {}).get(event_id)) is None:
+            prompt_id = record.prompt_source_event_id(event_id)
+            prompt = (record.source_event_prompts or {}).get(prompt_id) if prompt_id == event_id else source.body
+            if prompt is None:
                 continue
             facts = ingress.classify_source(
                 source.sender,
@@ -313,8 +321,11 @@ class EditRegenerator:
                 source_kind=EDIT_SOURCE_KIND,
                 room_id=room.room_id,
             )
-            if (goal := goal_invocation_for(facts, prompt)) is not None:
-                goals[event_id] = goal
+            if (
+                facts.run_requester_id == record.requester_id_for_source(prompt_id)
+                and (goal := goal_invocation_for(facts, prompt)) is not None
+            ):
+                goals[prompt_id] = goal
         return goals
 
     async def _request(
@@ -344,16 +355,20 @@ class EditRegenerator:
             self.deps.runtime.config,
             self.deps.runtime_paths,
         )
-        goals = self._sibling_goals(room, record, sources)
+        goals = self.goal_invocations(room, record, sources)
         if goal is not None:
             goals[edited_id] = goal
-        goal_mode = any(not invocation.is_bare for invocation in goals.values())
+        prompts = record.source_event_prompts or {}
+        goal_mode = goal_batch_has_task(
+            {event_id: prompts[event_id] for event_id in edited.live_source_event_ids},
+            goals,
+        )
         if goal_mode:
             goal_prompt, structured = self.reconstruct_prompt(
                 room,
                 record,
                 edited.live_source_event_ids,
-                prompt_overrides={event_id: invocation.prompt for event_id, invocation in goals.items()},
+                goals=goals,
             )
             assert goal_prompt is not None  # All source bodies were checked before the old reply stopped.
             prompt = goal_prompt
