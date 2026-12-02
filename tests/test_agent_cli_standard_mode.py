@@ -40,6 +40,7 @@ from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit, current_call
 from mindroom.tool_system.events import build_tool_trace_content
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_callable
@@ -179,17 +180,18 @@ async def test_standard_shell_python_discovers_and_calls_code_mode_only_tools(
 
     first = provider.requests[0]
     assert {"calculate", "tool_search", "read_file"}.isdisjoint(offered_tools(first))
-    hints = [line for line in system_text(first.messages).splitlines() if "Discover and call these toolkits" in line]
-    (hint,) = hints
+    prefix = "Discover and call these toolkits only through "
+    blocks = [block for block in system_text(first.messages).split("\n\n") if block.startswith(prefix)]
+    entries = builtin_tool_registry().entries
+    calculator = f"- calculator - {entries['calculator'].description}"
     if monty_enabled:
-        assert (
-            "`code_mode` (use `search_tools()` and `describe_tool()`) or `mindroom-agent python` in the shell: calculator"
-            in hint
-        )
-        assert "`mindroom-agent` in the shell: filesystem" in hint
+        assert blocks == [
+            f"{prefix}`code_mode` (use `search_tools()` and `describe_tool()`) "
+            f"or `mindroom-agent python` in the shell:\n{calculator}",
+            f"{prefix}`mindroom-agent` in the shell:\n- filesystem - {entries['filesystem'].description}",
+        ]
     else:
-        assert "`code_mode`" not in hint
-        assert hint.endswith("`mindroom-agent` in the shell: calculator.")
+        assert blocks == [f"{prefix}`mindroom-agent` in the shell:\n{calculator}"]
     assert not any(log["event"] == "code_mode_deferred_tools_unreachable" for log in logs)
     assert _tool_output(provider) == "42.0"
 

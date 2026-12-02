@@ -2945,7 +2945,7 @@
     "functions": [
       {
         "name": "code_mode",
-        "description": "Use sandboxed Python for pagination, parallel calls, or filtering large tool results. Only prints and the final value are shown.\nEach call runs in a fresh namespace; local variables and imports do not persist. Save reusable values in\nthe JSON-serializable `state` dict (up to 64 KiB). It persists within this turn, resets when the turn finishes\nor pauses for approval, and is never written to disk/storage. Pass reset_state=True to clear it.\nToolkits are not Python objects. Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs).\nFor <toolkit>(action=...) tools, repeat the toolkit as function. Failed calls raise RuntimeError.\nTools may return dicts, lists, or JSON strings; json.loads(...) requires import json.\nDiscover tools with list_tools(limit=100, offset=0), search_tools(query=\"\", toolkit=None, limit=20)\n(rows: toolkit, function, description), and describe_tool(toolkit, function=None) (one schema or a toolkit's list).\nbatch(calls, max_concurrent=8) runs (toolkit, function, kwargs) triples concurrently, clamping max_concurrent to 8.\nIt returns {\"ok\": True, \"result\": ...} or {\"ok\": False, \"error\": ...} per item in input order without undoing other calls.\nMedia from inner tools (images, audio, video, files; up to 8 items / 20 MiB) attaches natively to the result.\nNo direct OS access, shell, or approval-gated tools.",
+        "description": "Use sandboxed Python for pagination, parallel calls, or filtering large tool results. Only prints and the final value are shown.\nVariables, functions, imports, and a pre-initialized `state` dict persist across calls within this turn\n(up to a 2 MiB in-memory namespace snapshot). The namespace resets when the turn finishes or pauses for\napproval and is never written to disk or storage. Pass reset_state=True to start a call with a fresh namespace.\nToolkits are not Python objects. Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs).\nFor <toolkit>(action=...) tools, repeat the toolkit as function. Failed calls raise RuntimeError.\nTools may return dicts, lists, or JSON strings; json.loads(...) requires import json.\nDiscover tools with list_tools(limit=100, offset=0, toolkit=None), search_tools(query=\"\", toolkit=None, limit=100)\n(rows: toolkit, function, description), and describe_tool(toolkit, function=None) (one schema or a toolkit's list).\nbatch(calls, max_concurrent=8) runs (toolkit, function, kwargs) triples concurrently, clamping max_concurrent to 8.\nIt returns {\"ok\": True, \"result\": ...} or {\"ok\": False, \"error\": ...} per item in input order without undoing other calls.\nMedia from inner tools (images, audio, video, files; up to 8 items / 20 MiB) attaches natively to the result.\nNo direct OS access, shell, or approval-gated tools.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -13283,7 +13283,7 @@
     "functions": [
       {
         "name": "todo",
-        "description": "Manage this thread's visible work plan (tasks, priorities, dependencies, assignees, and reusable templates).\n- `plan`: batch-create from newline-separated `tasks` (optional `[low|medium|high|critical]` prefix).\n- `add`: add one task (`title`; optional `priority`, `depends_on`, `assigned_agent`).\n- `list`: list actionable (priority-ordered) and blocked tasks (`show_all=True` adds done/cancelled).\n- `update`: update `todo_id` (marking `done`/`cancelled` reports newly unblocked tasks).\n- `apply_template` / `list_templates`: expand (`template_name`, `params`, `dry_run`) or list built-in/workspace templates.",
+        "description": "Manage this thread's visible work plan (tasks, priorities, dependencies, assignees, and reusable templates).\n- `plan`: batch-create from newline-separated `tasks` (optional `[low|medium|high|critical]` prefix).\n- `add`: add one task (`title`; optional `priority`, `status`, `depends_on`, `assigned_agent`).\n- `list`: list actionable, waiting, and dependency-blocked tasks (`show_all=True` adds done/cancelled).\n- `update`: update `todo_id` (marking `done`/`cancelled` reports newly unblocked tasks).\n- `apply_template` / `list_templates`: expand (`template_name`, `params`, `dry_run`) or list built-in/workspace templates.\n\nAuto-poke wakes an idle assignee once per actionable state, then waits for items to change or a human to reply;\nuse `scheduler` or `triggers` for timed or external follow-ups.\nUse `status=\"waiting\"` for work blocked on a human or other external input. It is never auto-poked.\nSet it back to `open` when ready to resume; its dependents stay blocked until it is `done` or `cancelled`.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -13317,7 +13317,7 @@
             },
             "status": {
               "type": "string",
-              "description": "`open`, `done`, or `cancelled` (`update`)."
+              "description": "`open` (`add` default) or `waiting`; `update` also accepts `done` and `cancelled`."
             },
             "depends_on": {
               "type": "string",

@@ -297,7 +297,7 @@ It also loads the configured plugins and fails on [automation](https://docs.mind
 ### config ai-policy
 
 Audit configured AI destinations without contacting providers or reading credentials.
-Use `--strict` to exit with status 1 if an active primary destination is blocked, or `--blocked-only` to show only blocked primaries and excluded fallbacks.
+Use `--strict` to exit with status 1 if the [offline audit](https://docs.mindroom.chat/ai-policy/#auditing-offline-mindroom-config-ai-policy) reports a `BLOCK` row, or `--blocked-only` to show only blocked primaries and excluded fallbacks.
 If `.env` sets your storage or control-state path, pass `--control-state-path` with the control-state directory so the audit can include persisted reactive trigger judgments.
 
 <!-- CODE:START -->

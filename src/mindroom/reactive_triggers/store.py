@@ -8,6 +8,7 @@ import threading
 import time
 from contextlib import closing, contextmanager
 from typing import TYPE_CHECKING, Literal
+from uuid import uuid4
 
 from pydantic import ValidationError
 
@@ -28,6 +29,7 @@ from mindroom.reactive_triggers.models import (
     ThreadCheckpoint,
     ThreadTagSourceSpec,
     TriggerEvent,
+    TriggerHealthNoticeRecord,
 )
 from mindroom.sqlite_utils import begun, ensure_delete_journal
 
@@ -39,7 +41,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-_SCHEMA_VERSION = 5
+_SCHEMA_VERSION = 6
 _DB_FILENAME = "reactive_triggers.db"
 _TRIGGER_ID_LOCK_FILENAME = ".trigger_id_creation.lock"
 _FINISHED_FIRING_STATUSES = ("triaged_no", "delivered", "failed", "skipped")
@@ -163,7 +165,25 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     "REFERENCES reactive_triggers(trigger_id) ON DELETE CASCADE, revision INTEGER NOT NULL DEFAULT 1, "
     "source_utf8 TEXT NOT NULL, identity_json TEXT NOT NULL, state_json TEXT NOT NULL, next_poll_at REAL, "
     "consecutive_errors INTEGER NOT NULL DEFAULT 0, last_error_code TEXT, last_error_message TEXT, "
-    "last_run_at REAL, updated_at REAL NOT NULL)",
+    "active_error_streak_id TEXT, last_run_at REAL, updated_at REAL NOT NULL)",
+    """
+    CREATE TABLE IF NOT EXISTS trigger_health_notices (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        trigger_id TEXT NOT NULL REFERENCES reactive_triggers(trigger_id) ON DELETE CASCADE,
+        rule_uid TEXT NOT NULL,
+        streak_id TEXT NOT NULL,
+        error_code TEXT NOT NULL,
+        error_message TEXT,
+        failure_sent_at REAL,
+        recovered_at REAL,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        next_retry_at REAL,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        UNIQUE(trigger_id, streak_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_trigger_health_notices_due ON trigger_health_notices(next_retry_at, id)",
     "CREATE INDEX IF NOT EXISTS idx_reactive_triggers_owner ON reactive_triggers(owner_user_id)",
     "CREATE INDEX IF NOT EXISTS idx_reactive_triggers_source_type ON reactive_triggers(source_type, enabled)",
     "CREATE INDEX IF NOT EXISTS idx_reactive_triggers_source_room ON reactive_triggers(source_room_id)",
@@ -418,13 +438,22 @@ class ReactiveTriggerStore:
             )
             if cursor.rowcount == 0:
                 return None
-            if isinstance(live.source, ScriptCheckSourceSpec) and isinstance(persisted.source, ScriptCheckSourceSpec):
+            reenabling = not was_on and now_on
+            old, new = live.source, persisted.source
+            script_check = isinstance(old, ScriptCheckSourceSpec) and isinstance(new, ScriptCheckSourceSpec)
+            if (live.enabled and not persisted.enabled) or (reenabling and not script_check):
+                _clear_trigger_health(
+                    conn,
+                    persisted.trigger_id,
+                    reset_github_pr=reenabling and isinstance(old, GitHubPRSourceSpec),
+                )
+            if isinstance(old, ScriptCheckSourceSpec) and isinstance(new, ScriptCheckSourceSpec):
                 _sync_script_check_checkpoint_on_update(
                     conn,
                     trigger_id=persisted.trigger_id,
-                    old_poll_interval_seconds=live.source.poll_interval_seconds,
-                    new_poll_interval_seconds=persisted.source.poll_interval_seconds,
-                    reenabling=not live.enabled and effective_enabled,
+                    old_poll_interval_seconds=old.poll_interval_seconds,
+                    new_poll_interval_seconds=new.poll_interval_seconds,
+                    reenabling=reenabling,
                     now=ts,
                 )
             row = conn.execute(
@@ -450,14 +479,15 @@ class ReactiveTriggerStore:
             ex = conn.execute(ex_q, (trigger_id,)).fetchone()
             if ex is None or (expected_rule_uid is not None and str(ex["rule_uid"]) != expected_rule_uid):
                 return None
-            if _try_record_from_row(ex) is None:
+            live = _try_record_from_row(ex)
+            if live is None:
                 return None
             owner = str(ex["owner_user_id"])
             reason = None if enabled else ("pr_closed" if ex["disabled_reason"] == "pr_closed" else "manual")
             if enabled and ex["disabled_reason"] == "pr_closed":
                 _check_owner_quota(conn, owner, max_per_owner, trigger_id)
             unexp = ex["expires_at"] is None or float(ex["expires_at"]) > now
-            reenabling = enabled and not bool(ex["enabled"])
+            reenabling = enabled and not live.enabled
             if reenabling and str(ex["source_type"]) == "github_pr" and unexp:
                 _check_pr_quota(conn, owner, max_github_pr_per_owner, now, trigger_id)
             if reenabling and str(ex["source_type"]) == "script_check" and unexp:
@@ -468,6 +498,8 @@ class ReactiveTriggerStore:
                 return None
             if reenabling and str(ex["source_type"]) == "script_check":
                 _reset_script_check_checkpoint_on_reenable(conn, trigger_id=trigger_id, now=now)
+            elif live.enabled != enabled or (not enabled and reason == "manual"):
+                _clear_trigger_health(conn, trigger_id, reset_github_pr=reenabling and ex["source_type"] == "github_pr")
             row = conn.execute(
                 "SELECT * FROM reactive_triggers WHERE trigger_id = ?",
                 (trigger_id,),
@@ -592,8 +624,7 @@ class ReactiveTriggerStore:
     def get_github_pr_checkpoint(self, trigger_id: str) -> GitHubPRCheckpoint | None:
         """Return the persisted GitHub PR checkpoint for a trigger, or None."""
         with self._read_connection() as conn:
-            row = conn.execute("SELECT * FROM github_pr_checkpoints WHERE trigger_id = ?", (trigger_id,)).fetchone()
-        return _github_pr_checkpoint_from_row(row) if row is not None else None
+            return _get_github_pr_checkpoint(conn, trigger_id)
 
     def upsert_github_pr_checkpoint(
         self,
@@ -622,6 +653,65 @@ class ReactiveTriggerStore:
             sql = f"UPDATE github_pr_checkpoints SET next_poll_at = ?, updated_at = ? WHERE trigger_id IN ({q})"  # noqa: S608
             return int(conn.execute(sql, (now, now, *ids)).rowcount)
 
+    def nudge_idle_webhook_github_pr_checkpoints(self, *, now: float) -> int:
+        """Schedule a catch-up poll for idle webhook watches without replacing pending polls or backoff."""
+        with self._write_transaction() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE github_pr_checkpoints AS cp SET next_poll_at = ?, updated_at = ?
+                WHERE cp.next_poll_at IS NULL AND cp.seeded = 1 AND EXISTS (
+                    SELECT 1 FROM reactive_triggers rt WHERE rt.trigger_id = cp.trigger_id
+                    AND rt.source_type = 'github_pr' AND rt.enabled = 1
+                    AND (rt.expires_at IS NULL OR rt.expires_at > ?)
+                    AND CASE WHEN json_valid(rt.spec_json) THEN
+                        json_extract(rt.spec_json, '$.source.webhook_source_id') IS NOT NULL
+                        AND (cp.pr_state IS NULL OR cp.pr_state = 'open'
+                             OR json_extract(rt.spec_json, '$.source.auto_disable_on_close') = 0)
+                    END
+                )
+                """,
+                (now, now, now),
+            )
+            return int(cursor.rowcount)
+
+    def record_github_pr_error(
+        self,
+        trigger_id: str,
+        checkpoint: GitHubPRCheckpoint,
+        *,
+        error_code: str,
+        error_message: str | None,
+        expected_rule_uid: str,
+        poll_started_at: float | None = None,
+    ) -> bool:
+        """Save a PR poll error and return whether it opened a new notice streak."""
+        ts = checkpoint.updated_at
+        with self._write_transaction() as conn:
+            if not _rule_is_active(conn, trigger_id, expected_rule_uid, ts):
+                return False
+            live = _get_github_pr_checkpoint(conn, trigger_id)
+            live_next_poll_at = live.next_poll_at if live is not None else None
+            next_poll_at = checkpoint.next_poll_at
+            if (
+                poll_started_at is not None
+                and live_next_poll_at is not None
+                and live_next_poll_at > poll_started_at
+                and next_poll_at is not None
+            ):
+                next_poll_at = min(next_poll_at, live_next_poll_at)
+            live_streak_id = live.active_error_streak_id if live is not None else None
+            streak_id = live_streak_id or _queue_health_notice(
+                conn,
+                trigger_id,
+                expected_rule_uid,
+                error_code,
+                error_message,
+                ts,
+            )
+            cp = checkpoint.model_copy(update={"active_error_streak_id": streak_id, "next_poll_at": next_poll_at})
+            _upsert_github_pr_checkpoint(conn, trigger_id, cp)
+            return live_streak_id is None
+
     def update_github_pr_checkpoint_and_enqueue(
         self,
         trigger_id: str,
@@ -644,11 +734,19 @@ class ReactiveTriggerStore:
             if uid is None:
                 msg = f"Cannot update GitHub PR checkpoint for unknown trigger: {trigger_id}"
                 raise ReactiveTriggerStoreError(msg)
-            q = "SELECT next_poll_at FROM github_pr_checkpoints WHERE trigger_id=? AND next_poll_at>?"
-            chk = poll_started_at is not None and checkpoint.next_poll_at is None
-            cur = conn.execute(q, (trigger_id, poll_started_at)).fetchone() if chk else None
-            cp = checkpoint.model_copy(update={"next_poll_at": float(cur["next_poll_at"])}) if cur else checkpoint
+            live = _get_github_pr_checkpoint(conn, trigger_id)
+            cp = checkpoint.model_copy(update={"active_error_streak_id": None})
+            if (
+                live is not None
+                and live.next_poll_at is not None
+                and poll_started_at is not None
+                and cp.next_poll_at is None
+                and live.next_poll_at > poll_started_at
+            ):
+                cp.next_poll_at = live.next_poll_at
             _upsert_github_pr_checkpoint(conn, trigger_id, cp)
+            if live is not None and live.active_error_streak_id is not None:
+                _recover_health_notice(conn, trigger_id, uid, live.active_error_streak_id, ts)
             if event is not None:
                 fn = _insert_pending_firing
                 return fn(conn, trigger_id=trigger_id, rule_uid=uid, dedupe_key=event.event_id, event=event, now=ts)
@@ -751,6 +849,7 @@ class ReactiveTriggerStore:
             "cp.identity_json AS cp_identity_json, cp.state_json AS cp_state_json, "
             "cp.next_poll_at AS cp_next_poll_at, cp.consecutive_errors AS cp_consecutive_errors, "
             "cp.last_error_code AS cp_last_error_code, cp.last_error_message AS cp_last_error_message, "
+            "cp.active_error_streak_id AS cp_active_error_streak_id, "
             "cp.last_run_at AS cp_last_run_at, cp.updated_at AS cp_updated_at "
             "FROM reactive_triggers rt "
             "JOIN script_check_checkpoints cp ON cp.trigger_id = rt.trigger_id "
@@ -776,6 +875,40 @@ class ReactiveTriggerStore:
                     break
         return due
 
+    def record_script_check_error(
+        self,
+        trigger_id: str,
+        checkpoint: ScriptCheckCheckpoint,
+        *,
+        error_code: str,
+        error_message: str | None,
+        expected_rule_uid: str,
+        expected_revision: int,
+    ) -> bool:
+        """Save a script tick error and return whether it opened a new notice streak."""
+        ts = checkpoint.updated_at
+        with self._write_transaction() as conn:
+            if not _rule_is_active(conn, trigger_id, expected_rule_uid, ts):
+                return False
+            live = conn.execute(
+                "SELECT revision, active_error_streak_id FROM script_check_checkpoints WHERE trigger_id=?",
+                (trigger_id,),
+            ).fetchone()
+            if live is None or int(live["revision"]) != expected_revision:
+                return False
+            live_streak_id = live["active_error_streak_id"]
+            streak_id = live_streak_id or _queue_health_notice(
+                conn,
+                trigger_id,
+                expected_rule_uid,
+                error_code,
+                error_message,
+                ts,
+            )
+            cp = checkpoint.model_copy(update={"active_error_streak_id": streak_id})
+            _upsert_script_check_checkpoint(conn, trigger_id, cp)
+            return live_streak_id is None
+
     def update_script_check_checkpoint_and_enqueue(
         self,
         trigger_id: str,
@@ -799,7 +932,7 @@ class ReactiveTriggerStore:
                 raise ReactiveTriggerStoreError(msg)
             uid, exp = str(tr["rule_uid"]), tr["expires_at"]
             cp = conn.execute(
-                "SELECT revision FROM script_check_checkpoints WHERE trigger_id=?",
+                "SELECT revision, active_error_streak_id FROM script_check_checkpoints WHERE trigger_id=?",
                 (trigger_id,),
             ).fetchone()
             ok = (
@@ -811,7 +944,10 @@ class ReactiveTriggerStore:
             if not ok:
                 return False
             next_rev = (int(cp["revision"]) + 1) if cp is not None else max(1, checkpoint.revision)
-            _upsert_script_check_checkpoint(conn, trigger_id, checkpoint.model_copy(update={"revision": next_rev}))
+            healthy = checkpoint.model_copy(update={"revision": next_rev, "active_error_streak_id": None})
+            _upsert_script_check_checkpoint(conn, trigger_id, healthy)
+            if cp is not None and (streak_id := cp["active_error_streak_id"]) is not None:
+                _recover_health_notice(conn, trigger_id, uid, streak_id, ts)
             if event is None:
                 return False
             return _insert_pending_firing(
@@ -822,6 +958,65 @@ class ReactiveTriggerStore:
                 event=event,
                 now=ts,
             )
+
+    def list_due_health_notices(self, *, now: float | None = None, limit: int = 50) -> list[TriggerHealthNoticeRecord]:
+        """Return each trigger's oldest outstanding notice if due; retries block newer streaks."""
+        if limit <= 0:
+            return []
+        ts = time.time() if now is None else now
+        with self._read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT n.* FROM trigger_health_notices AS n
+                JOIN (
+                    SELECT MIN(id) AS id FROM trigger_health_notices
+                    WHERE failure_sent_at IS NULL OR recovered_at IS NOT NULL
+                    GROUP BY trigger_id
+                ) AS head ON n.id = head.id
+                WHERE n.next_retry_at IS NULL OR n.next_retry_at <= ?
+                ORDER BY n.id ASC LIMIT ?
+                """,
+                (ts, limit),
+            )
+            return [TriggerHealthNoticeRecord.model_validate(dict(row)) for row in rows]
+
+    def mark_health_notice_failure_sent(self, notice_id: int, *, now: float | None = None) -> bool:
+        """Acknowledge delivery and reset the retry backoff."""
+        ts = time.time() if now is None else now
+        with self._write_transaction() as conn:
+            return (
+                conn.execute(
+                    "UPDATE trigger_health_notices SET failure_sent_at=?, attempt_count=0, next_retry_at=NULL, updated_at=? "
+                    "WHERE id=? AND failure_sent_at IS NULL",
+                    (ts, ts, notice_id),
+                ).rowcount
+                > 0
+            )
+
+    def delete_health_notice(self, notice_id: int, *, unless_recovered: bool = False) -> bool:
+        """Remove a completed, stale, or undeliverable notice."""
+        with self._write_transaction() as conn:
+            return (
+                conn.execute(
+                    "DELETE FROM trigger_health_notices WHERE id=? AND (? OR recovered_at IS NULL)",
+                    (notice_id, not unless_recovered),
+                ).rowcount
+                > 0
+            )
+
+    def defer_health_notice(self, notice_id: int, *, now: float | None = None) -> RetryResult:
+        """Back off a failed notice delivery without discarding it."""
+        ts = time.time() if now is None else now
+        with self._write_transaction() as conn:
+            row = conn.execute("SELECT attempt_count FROM trigger_health_notices WHERE id=?", (notice_id,)).fetchone()
+            if row is None:
+                return "failed"
+            attempt = int(row["attempt_count"]) + 1
+            conn.execute(
+                "UPDATE trigger_health_notices SET attempt_count=?, next_retry_at=?, updated_at=? WHERE id=?",
+                (attempt, ts + _retry_backoff_seconds(attempt), ts, notice_id),
+            )
+            return "retrying"
 
     def enqueue_firing(
         self,
@@ -1135,7 +1330,7 @@ class ReactiveTriggerStore:
             if attempt >= max_attempts:
                 next_status, next_retry_at, result = "failed", None, "failed"
             else:
-                backoff_seconds = min(_MAX_BACKOFF_SECONDS, _BASE_BACKOFF_SECONDS * (2 ** (attempt - 1)))
+                backoff_seconds = _retry_backoff_seconds(attempt)
                 next_status, next_retry_at, result = expected_status, current_time + backoff_seconds, "retrying"
 
             cursor = conn.execute(
@@ -1394,7 +1589,7 @@ class ReactiveTriggerStore:
         thread_key_ttl_seconds: float = THREAD_KEY_TTL_SECONDS,
         now: float | None = None,
     ) -> int:
-        """Delete old finished firing rows and expired thread_key bindings; return deleted firing count."""
+        """Prune old firings, expired thread bindings and notices; return the deleted firing count."""
         current_time = time.time() if now is None else now
         cutoff = current_time - retention_seconds
         thread_key_cutoff = current_time - thread_key_ttl_seconds
@@ -1408,6 +1603,11 @@ class ReactiveTriggerStore:
                 (*_FINISHED_FIRING_STATUSES, cutoff),
             )
             conn.execute("DELETE FROM trigger_thread_keys WHERE updated_at < ?", (thread_key_cutoff,))
+            conn.execute(
+                "DELETE FROM trigger_health_notices WHERE trigger_id IN ("
+                "SELECT trigger_id FROM reactive_triggers WHERE expires_at IS NOT NULL AND expires_at <= ?)",
+                (current_time,),
+            )
             return cursor.rowcount
 
     def _initialize_database(self) -> None:
@@ -1434,10 +1634,17 @@ class ReactiveTriggerStore:
             # Legacy format: script_check_checkpoints without last_error_message (detected by column name).
             # Last legacy release: v2026.12.42 as of this change; replaced by schema v5.
             # Handling: add a nullable column in place without rewriting existing checkpoint data.
-            # Coverage: tests/test_script_check_store_and_poller.py::test_sqlite_migration_to_v5_preserves_existing_data
+            # Coverage: tests/test_script_check_store_and_poller.py::test_sqlite_migration_to_v6_preserves_existing_data
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(script_check_checkpoints)")}
             if "last_error_message" not in columns:
                 conn.execute("ALTER TABLE script_check_checkpoints ADD COLUMN last_error_message TEXT")
+            # LEGACY_COMPAT: v5 script check checkpoints have no notice streak ID column.
+            # Legacy format: script_check_checkpoints without active_error_streak_id (detected by column name).
+            # Last legacy release: v2026.12.83 as of this change; replaced by schema v6.
+            # Handling: add a nullable column; the next failed poll opens a streak if no ID is present.
+            # Coverage: tests/test_script_check_store_and_poller.py::test_sqlite_migration_to_v6_preserves_existing_data
+            if "active_error_streak_id" not in columns:
+                conn.execute("ALTER TABLE script_check_checkpoints ADD COLUMN active_error_streak_id TEXT")
             if version is None:
                 conn.execute("INSERT INTO schema_version (version) VALUES (?)", (_SCHEMA_VERSION,))
             else:
@@ -1491,7 +1698,7 @@ def _read_schema_version(conn: sqlite3.Connection) -> int | None:
     if row is None:
         return None
     version = int(row["version"])
-    if version not in (1, 2, 3, 4, _SCHEMA_VERSION):
+    if version not in (1, 2, 3, 4, 5, _SCHEMA_VERSION):
         msg = f"Unsupported reactive triggers schema version: {row['version']}"
         raise ReactiveTriggerStoreError(msg)
     return version
@@ -1774,6 +1981,52 @@ def _check_script_check_quota(
         raise ReactiveTriggerLimitError(msg)
 
 
+def _rule_is_active(conn: sqlite3.Connection, trigger_id: str, rule_uid: str, now: float) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM reactive_triggers WHERE trigger_id=? AND rule_uid=? "
+            "AND enabled=1 AND (expires_at IS NULL OR expires_at>?)",
+            (trigger_id, rule_uid, now),
+        ).fetchone()
+        is not None
+    )
+
+
+def _queue_health_notice(
+    conn: sqlite3.Connection,
+    trigger_id: str,
+    rule_uid: str,
+    error_code: str,
+    error_message: str | None,
+    now: float,
+) -> str:
+    streak_id = uuid4().hex[:16]
+    conn.execute(
+        "INSERT INTO trigger_health_notices "
+        "(trigger_id, rule_uid, streak_id, error_code, error_message, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (trigger_id, rule_uid, streak_id, error_code, error_message, now, now),
+    )
+    return streak_id
+
+
+def _recover_health_notice(
+    conn: sqlite3.Connection,
+    trigger_id: str,
+    rule_uid: str,
+    streak_id: str,
+    now: float,
+) -> None:
+    conn.execute(
+        "UPDATE trigger_health_notices SET recovered_at=?, next_retry_at=NULL, attempt_count=0, updated_at=? "
+        "WHERE trigger_id=? AND rule_uid=? AND streak_id=? AND recovered_at IS NULL",
+        (now, now, trigger_id, rule_uid, streak_id),
+    )
+
+
+def _retry_backoff_seconds(attempt: int) -> float:
+    return min(_MAX_BACKOFF_SECONDS, _BASE_BACKOFF_SECONDS * (2 ** min(attempt - 1, 6)))
+
+
 def _reset_script_check_checkpoint_on_reenable(
     conn: sqlite3.Connection,
     *,
@@ -1791,11 +2044,13 @@ def _reset_script_check_checkpoint_on_reenable(
             "consecutive_errors": 0,
             "last_error_code": None,
             "last_error_message": None,
+            "active_error_streak_id": None,
             "next_poll_at": now,
             "updated_at": now,
         },
     )
     _upsert_script_check_checkpoint(conn, trigger_id, updated_cp)
+    conn.execute("DELETE FROM trigger_health_notices WHERE trigger_id = ?", (trigger_id,))
 
 
 def _sync_script_check_checkpoint_on_update(
@@ -1836,7 +2091,8 @@ def _upsert_script_check_checkpoint(conn: sqlite3.Connection, trigger_id: str, c
     sql = (
         "INSERT OR REPLACE INTO script_check_checkpoints "
         "(trigger_id, revision, source_utf8, identity_json, state_json, next_poll_at, consecutive_errors, "
-        "last_error_code, last_error_message, last_run_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "last_error_code, last_error_message, active_error_streak_id, last_run_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     vals = (
         trigger_id,
@@ -1848,6 +2104,7 @@ def _upsert_script_check_checkpoint(conn: sqlite3.Connection, trigger_id: str, c
         cp.consecutive_errors,
         cp.last_error_code,
         cp.last_error_message,
+        cp.active_error_streak_id,
         cp.last_run_at,
         cp.updated_at,
     )
@@ -1866,9 +2123,22 @@ def _script_check_checkpoint_from_row(row: sqlite3.Row, *, prefix: str = "") -> 
         consecutive_errors=int(row[f"{prefix}consecutive_errors"]),
         last_error_code=row[f"{prefix}last_error_code"],
         last_error_message=row[f"{prefix}last_error_message"],
+        active_error_streak_id=row[f"{prefix}active_error_streak_id"],
         last_run_at=None if last_run is None else float(last_run),
         updated_at=float(row[f"{prefix}updated_at"]),
     )
+
+
+def _clear_trigger_health(conn: sqlite3.Connection, trigger_id: str, *, reset_github_pr: bool) -> None:
+    conn.execute("DELETE FROM trigger_health_notices WHERE trigger_id = ?", (trigger_id,))
+    if reset_github_pr and (cp := _get_github_pr_checkpoint(conn, trigger_id)) is not None:
+        healthy = cp.model_copy(update={"consecutive_errors": 0, "active_error_streak_id": None})
+        _upsert_github_pr_checkpoint(conn, trigger_id, healthy)
+
+
+def _get_github_pr_checkpoint(conn: sqlite3.Connection, trigger_id: str) -> GitHubPRCheckpoint | None:
+    row = conn.execute("SELECT * FROM github_pr_checkpoints WHERE trigger_id = ?", (trigger_id,)).fetchone()
+    return _github_pr_checkpoint_from_row(row) if row is not None else None
 
 
 def _upsert_github_pr_checkpoint(conn: sqlite3.Connection, trigger_id: str, cp: GitHubPRCheckpoint) -> None:

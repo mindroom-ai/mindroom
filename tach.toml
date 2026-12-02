@@ -740,6 +740,7 @@ depends_on = ["mindroom.constants"]
 visibility = [
     "mindroom.listening.service",
     "mindroom.matrix.journal_ingress",
+    "mindroom.orchestration.todo_poke_runtime",
     "mindroom.reactive_triggers.service",
     "mindroom.response_payload_preparation",
 ]
@@ -5425,8 +5426,10 @@ depends_on = [
     "mindroom.custom_tools.todo_poke",
     "mindroom.custom_tools.todo_state",
     "mindroom.entity_resolution",
+    "mindroom.matrix.agent_authored",
     "mindroom.matrix.client_room_admin",
     "mindroom.scheduling.tasks",
+    "mindroom.thread_workflow",
     "mindroom.authorization",
     "mindroom.background_tasks",
     "mindroom.logging_config",
@@ -16063,6 +16066,7 @@ depends_on = [
     "mindroom.reactive_triggers.models",
     "mindroom.external_triggers.policy",
     "mindroom.logging_config",
+    "mindroom.redaction",
 ]
 
 [[modules]]
@@ -18113,6 +18117,7 @@ depends_on = [
     "mindroom.approval.tool_owners",
     "mindroom.background_tasks",
     "mindroom.constants",
+    "mindroom.desktop.client",
     "mindroom.logging_config",
     "mindroom.mcp.errors",
     "mindroom.monty_runtime",

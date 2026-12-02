@@ -338,11 +338,12 @@ class ScriptCheckPoller:
                 "consecutive_errors": 0,
                 "last_error_code": None,
                 "last_error_message": None,
+                "active_error_streak_id": None,
                 "last_run_at": now,
                 "updated_at": now,
             },
         )
-        return await asyncio.to_thread(
+        enqueued = await asyncio.to_thread(
             self._store.update_script_check_checkpoint_and_enqueue,
             rule.trigger_id,
             next_cp,
@@ -350,6 +351,9 @@ class ScriptCheckPoller:
             expected_rule_uid=rule.rule_uid,
             expected_revision=cp.revision,
         )
+        if cp.active_error_streak_id is not None and self._on_enqueued is not None:
+            self._on_enqueued()
+        return enqueued
 
     async def _record_error(
         self,
@@ -373,16 +377,27 @@ class ScriptCheckPoller:
             consecutive_errors=errors,
             error_message=sanitized,
         )
-        await self._save_non_ok(
-            rule,
-            cp,
-            consecutive_errors=errors,
-            last_error_code=code,
-            last_error_message=sanitized,
-            last_run_at=now,
-            next_poll_at=now + backoff,
-            updated_at=now,
+        next_cp = cp.model_copy(
+            update={
+                "consecutive_errors": errors,
+                "last_error_code": code,
+                "last_error_message": sanitized,
+                "last_run_at": now,
+                "next_poll_at": now + backoff,
+                "updated_at": now,
+            },
         )
+        queued = await asyncio.to_thread(
+            self._store.record_script_check_error,
+            rule.trigger_id,
+            next_cp,
+            error_code=code,
+            error_message=sanitized,
+            expected_rule_uid=rule.rule_uid,
+            expected_revision=cp.revision,
+        )
+        if queued and self._on_enqueued is not None:
+            self._on_enqueued()
 
     async def _save_non_ok(self, rule: ReactiveTriggerRecord, cp: ScriptCheckCheckpoint, **updates: object) -> None:
         await asyncio.to_thread(

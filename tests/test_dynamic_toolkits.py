@@ -43,7 +43,7 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.agent_tool_helpers import call_entrypoint, offered_function, source_toolkit, toolkit_offers
-from tests.conftest import test_runtime_paths
+from tests.conftest import register_test_tool, test_runtime_paths
 from tests.identity_helpers import persist_entity_accounts
 from tests.test_generated_agents import _created, _load, _personal, _with_template
 from tests.turn_model_helpers import turn_model
@@ -1005,6 +1005,38 @@ def test_native_tool_search_does_not_defer_eager_local_collision_survivor(
     assert bool(discovery_blocks) is not collide_all
     if discovery_blocks:
         assert "mcp_demo" in discovery_blocks[0]
+
+
+@pytest.mark.parametrize("blank_description", ["", " \t\n "], ids=["empty", "whitespace-only"])
+def test_code_mode_only_catalog_normalizes_metadata_descriptions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    blank_description: str,
+) -> None:
+    """MCP summaries become one line, while toolkits without a description get a bare bullet."""
+    metadata = builtin_tool_registry().entries["calculator"]
+    register_test_tool(monkeypatch, replace(metadata, description=blank_description))
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = [  # type: ignore[index]
+        "code_mode",
+        {"calculator": {"defer": "code_mode"}},
+        {"mcp_demo": {"defer": "code_mode"}},
+    ]
+    raw["mcp_servers"] = {
+        "demo": {
+            "transport": "streamable-http",
+            "url": "https://mcp.example.test/mcp",
+            "summary": "  Search   and\n\tread notes.  ",
+            "auth": {"type": "oauth"},
+        },
+    }
+    agent = _code_agent(_validated_config(tmp_path, raw), tmp_path)
+
+    assert (
+        "Discover and call these toolkits only through `code_mode` (use `search_tools()` and `describe_tool()`):\n"
+        "- calculator\n"
+        "- mcp_demo - Search and read notes."
+    ) in _build_prompt(agent)
 
 
 @pytest.mark.asyncio

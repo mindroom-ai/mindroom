@@ -19,6 +19,7 @@ from mcp.types import CallToolResult, ListToolsResult, TextContent
 from mindroom.browser import playwright_mcp_session
 from mindroom.browser.playwright_mcp_session import PlaywrightMCPSession
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.process_helpers import linux_pid_is_running
 
 _TURN_OWNER: contextvars.ContextVar[object] = contextvars.ContextVar("turn_owner")
 
@@ -377,8 +378,7 @@ setInterval(()=>{},1000);
         with pytest.raises(expected_error):
             await asyncio.wait_for(call, SETTLE_TIMEOUT_SECONDS)
         await asyncio.wait_for(session.close(), SETTLE_TIMEOUT_SECONDS)
-        stat = Path(f"/proc/{pid}/stat")
-        assert not stat.exists() or stat.read_text().split()[2] == "Z"
+        assert not linux_pid_is_running(pid)
     finally:
         try:
             await asyncio.wait_for(session.close(), SETTLE_TIMEOUT_SECONDS)

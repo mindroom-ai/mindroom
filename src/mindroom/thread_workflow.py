@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.constants import ACTING_REQUESTER_KEY
@@ -23,7 +24,8 @@ from mindroom.thread_tags import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+    from collections.abc import Collection, Sequence
+    from datetime import datetime
 
     import nio
 
@@ -53,11 +55,13 @@ def _classify_thread_workflow(status: Mapping[str, Any], now: int) -> dict[str, 
     return {"workflow": "needs_you", "why": "your_turn"}
 
 
-def _lifecycle_tags(events: list[dict[str, Any]]) -> dict[tuple[str, str], tuple[ThreadTagRecord, object]]:
+def _lifecycle_tags(events: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str], tuple[ThreadTagRecord, object]]:
     """Each thread's tags and their event's server time; per-tag events override or (`{}`) remove legacy tags."""
     legacy: dict[tuple[str, str], tuple[ThreadTagRecord, object]] = {}
     per_tag: dict[tuple[str, str], tuple[ThreadTagRecord | None, object]] = {}
     for event in events:
+        if not isinstance(event, Mapping):
+            continue
         content, state_key, ts = event.get("content"), event.get("state_key"), event.get("origin_server_ts")
         if event.get("type") != THREAD_TAGS_EVENT_TYPE or not isinstance(content, dict):
             continue
@@ -70,6 +74,16 @@ def _lifecycle_tags(events: list[dict[str, Any]]) -> dict[tuple[str, str], tuple
                 if isinstance(tag, str) and (record := parse_thread_tag_record(tag, value)) is not None:
                     legacy[state_key, tag] = (record, ts)
     return {key: (record, ts) for key, (record, ts) in (legacy | per_tag).items() if record is not None}
+
+
+def suppressed_lifecycle_thread_ids(events: Sequence[Mapping[str, Any]], now: datetime) -> frozenset[str]:
+    """Suppress automated wakes in resolved or still-snoozed threads, even when pinned."""
+    return frozenset(
+        thread_id
+        for (thread_id, tag), (record, _) in _lifecycle_tags(events).items()
+        if tag == RESOLVED_THREAD_TAG
+        or (tag == SNOOZED_THREAD_TAG and (until := snooze_until(record)) is not None and until > now)
+    )
 
 
 def _published_jobs(events: list[dict[str, Any]], bot_ids: Collection[str]) -> list[dict[str, Any]]:

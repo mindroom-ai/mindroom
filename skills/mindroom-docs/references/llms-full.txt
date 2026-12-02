@@ -73,7 +73,8 @@ You can run all of it yourself: the chat app, the server, and the AI backend.
 
     You choose the model for each agent.
     A private agent can run on a local model through Ollama or llama.cpp, so you can share your most personal data with it, while an agent that writes code uses a frontier model from Anthropic, OpenAI, or Google ([Models](https://docs.mindroom.chat/configuration/models/)).
-    Pair a local model with local memory and your own server, and nothing that agent sees leaves your home ([Memory](https://docs.mindroom.chat/memory/), [Deployment](https://docs.mindroom.chat/deployment/)).
+    Pair a local model with local memory and your own server to run chat and memory processing locally ([Memory](https://docs.mindroom.chat/memory/), [Deployment](https://docs.mindroom.chat/deployment/)).
+    Use [AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/) to restrict which AI services MindRoom can call for each agent.
     Each agent keeps its own memory, tools, and access, so what you tell a private agent stays out of shared ones, and rooms can be end-to-end encrypted ([End-to-End Encryption](https://docs.mindroom.chat/matrix/#end-to-end-encryption)).
 
 -   ### :lucide-brain:{ .lg } They remember, and keep improving
@@ -1627,7 +1628,7 @@ Keep `models.default` configured, because room topic generation and automatic th
 | --- | --- | --- |
 | `agents` | Individual AI agents | [Agents](https://docs.mindroom.chat/configuration/agents/) |
 | `models` | Model providers and IDs | [Models](https://docs.mindroom.chat/configuration/models/) |
-| `ai_policy` | Allow AI destinations by trust tag and purpose | [AI Policy](#ai-policy-ai_policy) |
+| `ai_policy` | Allow AI destinations by trust tag and purpose | [AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/) |
 | `teams` | Multi-agent collaboration | [Teams](https://docs.mindroom.chat/configuration/teams/) |
 | `router` | Message routing | [Router](https://docs.mindroom.chat/configuration/router/) |
 | `judgments` | Named decision backends shared by routing, agent features, contact checks, and trigger triage | [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/) |
@@ -1667,59 +1668,11 @@ Tools that stay out of the model's context until the agent searches for them are
 
 ## AI Policy (`ai_policy`)
 
-Use `ai_policy` to limit which configured AI destinations MindRoom can use for each purpose.
-**Tags are operator trust labels that attest to a configured destination, not a hostname firewall.**
-For example, to use local Ollama models for replies and semantic memory while blocking external AI-service tools, add the following to your configuration and make both models available in Ollama:
-
-```yaml
-models:
-  default:
-    provider: ollama
-    id: qwen3.8:27b
-    tags: [local]
-
-memory:
-  backend: file
-  search:
-    mode: semantic
-  embedder:
-    provider: ollama
-    config:
-      model: nomic-embed-text
-      host: http://localhost:11434
-    tags: [local]
-
-ai_policy:
-  default: [local]
-  purposes:
-    ai_tool: []
-```
-
-Omit `ai_policy` to leave the instance-wide policy unrestricted.
-When present, `default` is required: `"any"` is unrestricted (specify at least one `purposes` or `tool_tags` entry), `[]` denies all, and `[tag, ...]` allows destinations with at least one matching tag.
-**`purposes.<purpose>` replaces `default` rather than extending it.**
-For an emergency stop, set `default: []` and remove any purpose overrides.
-
-The purposes are `chat` (including history compaction), `routing`, `judgment`, `summary`, `memory`, `embedding`, `rerank`, `speech`, and `ai_tool`.
-Use `ai_policy.tool_tags` to assign tags by toolkit name for external AI-service tools, such as `tool_tags: {gemini: [approved-cloud]}`.
-Run [`mindroom config ai-policy --strict`](https://docs.mindroom.chat/cli/#config-ai-policy) to check the configured destinations offline before applying the policy.
+Use [`ai_policy`](https://docs.mindroom.chat/ai-policy/#instance-policy-ai_policy) to limit which configured AI destinations MindRoom can use by purpose and trust tag.
 
 ### Agent trust zones (`allow_ai_tags`)
 
-Set `agents.<name>.allow_ai_tags: [local]` to limit MindRoom-governed AI requests made on that agent's behalf to destinations tagged `local`, even if the instance policy is unrestricted.
-Omit it, set it to `null`, or use `"any"` to inherit; `[]` denies all AI destinations for that agent.
-A destination must have a tag in the intersection of the global allowlist for its purpose, the executing agent's allowlist, and any active outer restriction.
-Teams use the intersection of all participating members' zones, including for the coordinator, team-mode selection, and summaries; delegated children use both caller and child zones.
-Changes apply from live config at execution, including for resumed or detached work; past restrictions aren't stored with its results.
-Set the zone on an agent or its operator-authored personal agent template, not through self-config, per-user overrides, or generated-agent edits.
-Use `ai_policy: {default: any, tool_tags: {gemini: [approved-cloud]}}` to tag AI-service tools without limiting them instance-wide.
-
-This is an execution policy, not a data isolation boundary: another authorized agent reading Matrix history or a completed job or workflow report uses its own live zone.
-Zones don't label, redact, or filter saved data and don't track the ancestry of persisted jobs or histories; for strict data isolation use a separate room or instance.
-Inbound Matrix voice messages apply the intersection of the zones of all agents and teams available to the sender in the room as well as global `ai_policy`.
-If `voice.stt` is blocked, the voice message is not processed; if only `voice.intelligence.model` is blocked, MindRoom uses the raw transcript.
-Call speech transport, router judgments, composer dictation, call-transcript notes, room topics, and shared background knowledge-base refreshes use global `ai_policy` only.
-Agent turns and tools inside a call still use the agent's zone.
+Use [`allow_ai_tags`](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags) to restrict AI destinations for one agent, even when no instance-wide policy is configured.
 
 ## Splitting the Configuration Into Multiple Files
 
@@ -1985,6 +1938,7 @@ agents:
 | `matrix_username` | string or null | `null` | Exact localpart of the Matrix account MindRoom creates for the agent, such as `jarvis` for `@jarvis:example.com`, using lowercase letters, digits, `.`, `_`, `=`, `-`, or `/`. When unset, the account is `mindroom_<agent key>`; unlike that default name, `matrix_username` gets no `_<MINDROOM_NAMESPACE>` suffix. MindRoom uses it when it creates the account, so set it before the agent's first start; changing it to another name later stops startup with `agents.<agent key>.matrix_username cannot be changed after the agent's Matrix account has been created.`, and removing it keeps the existing account. Installs paired with a provisioning service, such as hosted `mindroom.chat`, can register only `mindroom_` names the service allows, so a name such as `jarvis` is refused there. To use an account that already exists, see [Use an Existing Matrix Account](https://docs.mindroom.chat/matrix/#use-an-existing-matrix-account) |
 | `role` | string | `""` | System prompt describing the agent's purpose and expertise |
 | `model` | string | `"default"` | Key of an entry under `models:` |
+| `allow_ai_tags` | list of tags, `"any"`, or `null` | `null` | Restrict AI destinations for this agent; see [Agent Trust Zones](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags) |
 | `cheap_model` | string or null | `null` | Cheaper model key this agent may switch to; used by `cold_cache`. Inherits `defaults.cheap_model`. See [Cold-Cache Model](https://docs.mindroom.chat/configuration/models/#cold-cache-model) |
 | `tools` | list | `[]` | Tool names or single-key dicts with per-agent overrides; see [Tools](https://docs.mindroom.chat/tools/) and [Per-Agent Tool Configuration](https://docs.mindroom.chat/tools/#per-agent-tool-configuration). The agent gets these plus `defaults.tools`, without duplicates |
 | `include_default_tools` | bool | `true` | Set `false` to leave out `defaults.tools` and its overrides for this agent |
@@ -2337,6 +2291,7 @@ The [macOS app's local model setup](https://docs.mindroom.chat/installation/maco
 |-------|----------|---------|-------------|
 | `provider` | Yes | - | The AI provider (see supported providers above) |
 | `id` | Yes | - | Model ID specific to the provider; for Azure OpenAI, the deployment name |
+| `tags` | No | `[]` | List of [AI policy tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations) for this destination |
 | `display_name` | No | `null` | Friendly model name shown in clients |
 | `icon` | No | `null` | Image path relative to the config file's directory, or a Matrix `mxc://` URI |
 | `api` | No | `null` | `responses` or `chat_completions` for `openai` and `openrouter`; unset selects automatically for `openai` and uses Chat Completions for `openrouter` (see [OpenAI API Models](#openai-api-models)) |
@@ -3311,6 +3266,7 @@ Set `threshold` at the use site, not in a registry entry.
 | --- | --- | --- | --- |
 | `provider` | All | Required | `typesafe` for System One, `openai_decisions` for the OpenAI Decisions API, or `llm` for a configured model alias |
 | `model` | `llm` | Required | Existing alias under `models`, which can be cheaper than the reply model |
+| `tags` | `typesafe`, `openai_decisions` | `[]` | List of [AI policy tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations); `llm` uses the referenced model's tags instead |
 | `credentials_service` | `openai_decisions` | `null` | Credential service holding the OpenAI API key instead of the OpenAI model credential |
 | `timeout_seconds` | All | `5` for `llm`, otherwise `1.5` | Positive deadline of at most `30` seconds; for participation, it starts after `debounce_seconds` |
 
@@ -4198,6 +4154,7 @@ With [`rerank`](#searching-file-memory), on by default with an `openai_decisions
 
 Set the global backend with `memory.backend` (`mem0`, `file`, or `none`; default `mem0`), and override it for one agent with `agents.<name>.memory_backend`.
 `memory: none` is shorthand for `memory: {backend: none}`.
+Use `memory.embedder.tags` and `memory.llm.tags` to label the embedding and Mem0 extraction destinations for [AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/#tagging-destinations).
 
 ```yaml
 memory:
@@ -4257,7 +4214,7 @@ Config load rejects `vertex_ai` while any memory would use Mem0, so with it set 
 |---|---|---|
 | `provider` | `openai` | Embedding provider |
 | `config.model` | `text-embedding-3-small` | Embedding model name |
-| `config.host` | `null` | Base URL for OpenAI-compatible endpoints, or the Ollama host; for `openai`, without it the embedder uses [`OPENAI_BASE_URL`](https://docs.mindroom.chat/configuration/#model-providers), else OpenAI's API; for `ollama`, a configured `OLLAMA_HOST` takes precedence over `host`, and without either the host is `http://localhost:11434` |
+| `config.host` | `null` | Base URL for OpenAI-compatible endpoints, or the Ollama host; for `openai`, without it the embedder uses [`OPENAI_BASE_URL`](https://docs.mindroom.chat/configuration/#model-providers), else OpenAI's API; for `ollama`, a saved Ollama host (or `OLLAMA_HOST` when no Ollama credential is saved) takes precedence over `host`; the fallback is `http://localhost:11434` |
 | `config.dimensions` | `null` | Embedding dimension override (>= 1) for OpenAI-compatible providers and `vertex_ai` |
 | `config.api_key` | `null` | Explicit API key for the `openai` provider |
 | `config.credentials_service` | `null` | Credential service that supplies the `openai` provider's key |
@@ -4857,6 +4814,7 @@ Earlier releases named this setting `knowledge_reranker`; that name still loads,
 |-------|------|---------|-------------|
 | `provider` | `cohere`, `sentence_transformers`, `vertex_ai`, `typesafe`, or `openai_decisions` | required | `cohere` calls a rerank API in Cohere's request format; `sentence_transformers` runs a cross-encoder such as `BAAI/bge-reranker-v2-m3` inside MindRoom, installing the `sentence-transformers` extra on first use; `vertex_ai` calls Google's Vertex AI ranking API; `typesafe` and `openai_decisions` ask a [judgment backend](#judgment-rerankers) |
 | `model` | string | required | Rerank model name, such as `semantic-ranker-default@latest` for `vertex_ai`; not set for `typesafe` and `openai_decisions` |
+| `tags` | list of tags | `[]` | [AI policy tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations) for the reranker |
 | `url` | string | `https://api.cohere.com/v2/rerank` | Rerank endpoint for `cohere`; Jina (`https://api.jina.ai/v1/rerank`), vLLM, and Infinity accept the same format |
 | `api_key` | string | `null` | API key for `cohere` |
 | `credentials_service` | string | `cohere` | Credential service that holds the `cohere` API key when `api_key` is unset |
@@ -6291,6 +6249,7 @@ Without `api_key` or `credentials_service`, MindRoom sends a non-secret placehol
 | `voice.visible_router_echo` | `true` | Post the transcript of a voice message before the reply ("Voice Transcript" in the dashboard); see [Voice Message Processing](#voice-message-processing). |
 | `voice.stt.provider` | `openai` | `openai` or `openai_compatible`. |
 | `voice.stt.model` | `gpt-transcribe` | STT model name. |
+| `voice.stt.tags` | `[]` | List of [AI policy tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations) for this speech service. |
 | `voice.stt.host` | none | Service root or `/v1` base URL; must be an HTTP(S) URL. Required for `openai_compatible`. |
 | `voice.stt.api_key` | none | Inline API key. |
 | `voice.stt.credentials_service` | `openai` for `provider: openai`, otherwise none | Named credential service holding the API key. |
@@ -6331,7 +6290,7 @@ The `voice.intelligence.model` cleans up each raw transcript before dispatch:
 - Spoken text is never rewritten into `!command` syntax.
 - Light speech-recognition errors are corrected.
 
-If cleanup fails or times out, MindRoom uses the raw transcript.
+If cleanup fails, times out, or is blocked by [AI policy or the room's responder trust zones](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags), MindRoom uses the raw transcript.
 Choose a faster or stronger model in `voice.intelligence.model` to trade cleanup speed against accuracy.
 
 ## Voice Fallback (No STT Available)
@@ -6340,8 +6299,8 @@ When voice is disabled, STT is unavailable, or transcription fails, the voice me
 The audio is registered as an attachment, so responders with audio-capable models receive it directly and tool-using responders can fetch it with the `attachments` tool.
 Attachment IDs follow the context-scoping rules in [File & Video Attachments](https://docs.mindroom.chat/attachments/).
 If the audio cannot be downloaded from Matrix, the fallback text is dispatched without an attachment.
-When voice is enabled but AI policy blocks `voice.stt`, MindRoom leaves the message unprocessed rather than falling back to raw audio.
-It posts a Matrix notice explaining that AI policy blocked transcription.
+When voice is enabled but [AI policy or the room's responder trust zones](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags) block `voice.stt` for the sender, MindRoom does not download the audio or use the raw-audio fallback.
+It posts a Matrix notice where it can reply.
 
 Without a transcript, routing has little text to work with, so use explicit `@mentions` or reply in an existing thread in rooms with several responders.
 
@@ -6349,6 +6308,7 @@ Without a transcript, routing has little text to work with, so use explicit `@me
 
 Clients with a Matrix client session can dictate directly into the message composer using the same `voice.stt` backend.
 Dictation is configured when `voice.dictation` is `true`, or when `voice.dictation` is unset and `voice.enabled` is `true`.
+Unlike inbound voice messages, dictation uses only the [instance-wide AI policy](https://docs.mindroom.chat/ai-policy/#instance-policy-ai_policy), not the room's responder trust zones.
 
 - `GET /api/dictation/v1/status` (optional `?room_id=...`): returns `{"enabled": true, "maxSegmentSeconds": 30, "maxSegmentBytes": 1000000}` for authorized users when STT is available.
   If AI policy blocks `voice.stt`, it returns the same limits with `"enabled": false`.
@@ -6434,6 +6394,7 @@ Configuration loading fails with one of these errors when references are wrong:
 | Field | Required | Description |
 |-------|----------|-------------|
 | `backend` | yes | `realtime` |
+| `tags` | no | List of [AI policy tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations) for the speech transport; defaults to `[]`. |
 | `model` | yes | OpenAI realtime speech-to-speech model ID. |
 | `credentials_service` | yes | Named credential service holding the OpenAI API key. |
 | `voice` | yes | Realtime voice preset. |
@@ -6444,6 +6405,7 @@ Configuration loading fails with one of these errors when references are wrong:
 | Field | Required | Description |
 |-------|----------|-------------|
 | `backend` | yes | `live` |
+| `tags` | no | List of [AI policy tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations) for the speech transport; defaults to `[]`. |
 | `model` | yes | OpenAI Live speech model ID, independent of `agent_model`. |
 | `credentials_service` | yes | Named credential service holding the OpenAI API key; Live needs no separate STT or TTS credentials. |
 | `voice` | yes | Live voice preset name, or a custom prompt-to-voice reference (`{id: "voice_..."}`). |
@@ -6466,6 +6428,7 @@ Each speech service (`stt` and `tts`) has these fields:
 |-------|---------|-------------|
 | `provider` | `openai` | `openai` or `openai_compatible`. |
 | `model` | required | Speech model name. |
+| `tags` | `[]` | List of [AI policy tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations) for this speech service. |
 | `credentials_service` | none | Named credential service holding the API key. |
 | `api_key` | none | Inline API key. |
 | `host` | none | Service root or its `/v1` base URL; must be an HTTP(S) URL. |
@@ -10050,7 +10013,7 @@ Run `mindroom-agent python` in an eligible [standard-mode or minimal-mode](#stan
 | Mode | Tool or command | Calls MindRoom tools | Lifetime and replay | Use when |
 | --- | --- | --- | --- | --- |
 | Code mode (inline Python) | `mindroom-agent python` in `shell` | Yes, through the current shell's CLI grant | Lives with the shell command; no durable replay | Batch and filter tool results for the current reply |
-| [Code mode (Monty sandbox)](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) | `code_mode` | Yes, eligible non-shell, non-approval tools offered in the current native run | Fresh Monty sandbox per call; 30s Python compute limit; in-memory JSON `state` persists within the turn | Batch and filter tool results in one reply without shell access |
+| [Code mode (Monty sandbox)](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) | `code_mode` | Yes, eligible non-shell, non-approval tools offered in the current native run | In-memory Python namespace persists within the turn; 30s Python compute limit per call | Batch and filter tool results in one reply without shell access |
 | [Sandboxed Python](https://docs.mindroom.chat/tools/execution-and-coding/#python_sandbox) | `python_sandbox` | No | Fresh sandbox per call; no saved state | Parse or compute on data already in hand without shell access |
 | [Scheduled Python checks](https://docs.mindroom.chat/external-triggers/#scheduled-python-checks-actionwatch_script) | `triggers_write(action="watch_script")` | Yes, through the check's permitted tools | Fresh `check()` each tick; JSON `state` persists across ticks and restarts | Poll on a schedule and wake an agent only when needed |
 | [Durable workflows](https://docs.mindroom.chat/tools/workflows/) | `workflow` | Yes, including agent calls through the workflow SDK | Resumes after interruption and reuses saved calls | Orchestrate multiple steps or agents without repeating saved calls |
@@ -10217,13 +10180,15 @@ For shared CLI call budgets, receipt limits, and shell lifetimes, see [Approvals
 
 ## Shell-Free Code Mode (`code_mode`)
 
-Unlike `mindroom-agent python`, [`code_mode(code, reset_state=False)`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) runs each snippet in a fresh Monty sandbox without a shell grant.
+Unlike `mindroom-agent python`, [`code_mode(code, reset_state=False)`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) runs snippets in a Monty sandbox without a shell grant.
 The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
-Discover tools with `list_tools()`, `search_tools(query="", toolkit=None, limit=20)`, or `describe_tool()`.
+Discover tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
+Use `describe_tool(toolkit, function=None)` to see compact schemas.
 Call one with `tool("toolkit.function", **arguments)`, or call several with `batch(calls, max_concurrent=8)`, which clamps concurrency to 8.
 Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct shell or filesystem access.
 The guest catalog excludes the `shell` and `filesystem` toolkits, approval-gated tools, and tools that wait for human input.
-An in-memory JSON-serializable `state` dict persists across calls within the current turn and resets when the turn finishes or pauses for approval (pass `reset_state=True` to start a call with an empty dict).
+Variables, functions, imports, and the pre-initialized `state` dict carry over between calls within the turn.
+Pass `reset_state=True` to start a call with a fresh namespace.
 Media returned by successful inner tool calls attaches natively to the `code_mode` result.
 Nested calls leave summaries in history, not their arguments or raw results.
 
@@ -12777,10 +12742,10 @@ calculate("is_prime", 97)
 ## [`code_mode`]
 
 Add `code_mode` to an agent's `tools` to call its other authorized tools from one Python snippet. No `shell` toolkit is needed.
-Each `code_mode(code, reset_state=False)` call runs in a fresh Monty sandbox with no direct filesystem, network, environment, or subprocess access.
-Discover callable tools with `list_tools()` or `search_tools(query)`.
+Each `code_mode(code, reset_state=False)` call runs in a Monty sandbox with no direct filesystem, network, environment, or subprocess access.
+Discover callable tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
 `describe_tool(toolkit)` returns a list of descriptors for that toolkit's callable tools; use `describe_tool(toolkit, function)` or `describe_tool("toolkit.function")` for a single descriptor.
-Each descriptor includes `parameters` and, when declared, `output_schema` and `returns`.
+Each descriptor shows compact `parameters` and includes `output_schema` and `returns` when declared, omitting empty or unconstrained object output schemas.
 Approval-gated tools, jobs, run controls, delegation, and recursive Code Mode calls are not available inside the script.
 The guest catalog excludes shell and filesystem tools, sandbox execution tools (but not inspection tools), and tools that wait for human input.
 Tools may return structured dicts or lists, or JSON strings you can parse with `json.loads(...)` when needed.
@@ -12793,12 +12758,17 @@ second = json.loads(tool("calculator.calculate", action="add", a=first["result"]
 second["result"]  # 43
 ```
 
-`batch([(toolkit, function, kwargs), ...], max_concurrent=8)` runs independent calls concurrently and returns one result or error per item, in input order.
+Concurrent `code_mode` calls within a turn run one at a time.
+Use `batch([(toolkit, function, kwargs), ...], max_concurrent=8)` to run independent tool calls concurrently and get one result or error per item, in input order.
 A failed `tool()` call raises `RuntimeError` in the script. The tool returns bounded printed output, the final expression's value if not `None`, and a call summary.
 Intermediate results and derived tool arguments stay out of the model context, reply recovery records, and `tool_calls.jsonl` unless the script prints them, returns them, or raises an uncaught exception containing them. Individual tools may still write to their own application logs.
 The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
 Each script has a maximum of 64 tool calls, subject to the remaining turn budget.
-An in-memory JSON-serializable `state` dict (up to 64 KiB, max depth 32) persists across `code_mode` calls within the current execution turn and resets when the turn finishes or pauses for approval (never written to disk or storage). Pass `reset_state=True` to start a call with an empty dict; failed, timed-out, or invalid scripts leave previously committed state untouched even when `reset_state=True`.
+Variables, functions, imports, and a pre-initialized `state` dict persist across `code_mode` calls within the turn, up to a 2 MiB in-memory namespace snapshot.
+The namespace resets when the turn finishes or pauses for approval and is never written to disk or storage.
+Pass `reset_state=True` to start a call with a fresh namespace and an empty `state` dict.
+If a cell fails or its snapshot cannot be saved, the previous namespace is retained even with `reset_state=True`, and completed tool calls are not undone.
+If a cell completes but its snapshot exceeds 2 MiB, it still returns its output normally with a note that the previous namespace was retained.
 Media returned by successful inner tool calls (images, audio, video, and files) is attached natively to the `code_mode` result in deterministic call order, deduplicated and capped at 8 items (10 MiB per item, 20 MiB total, retaining the newest items).
 
 ## [`python_sandbox`]
@@ -15839,7 +15809,9 @@ todo(action="apply_template", template_name="mindroom-dev", params={"ISSUE_REF":
 ```
 
 - `action="plan"` creates one item per non-empty line, with optional `[low]`, `[medium]`, `[high]`, or `[critical]` prefixes.
-- Each item has a priority, a dependency list, a status of `open`, `done`, or `cancelled`, and an optional assigned agent.
+- Each item has a priority, a dependency list, a status of `open`, `waiting`, `done`, or `cancelled`, and an optional assigned agent.
+- Use `status="waiting"` on `add` or `update` for work blocked on a person or other external input; it appears under **Waiting** and is never auto-poked.
+- Set a waiting item back to `open` when it is ready for the assignee to resume.
 - An open item stays blocked until each of its dependencies is `done` or `cancelled`, so cancelling a prerequisite also unblocks the items that depend on it.
 - `action="plan"`, `action="add"` without an assignee, and template items without an assignee assign the work to the calling agent, so that agent is [auto-poked](#auto-poke) about it.
 - `action="update"` changes the title, priority, status, dependencies, or assignee, and `todo(action="list", show_all=True)` includes finished items.
@@ -15884,9 +15856,10 @@ Workspace templates have these limits:
 ### Auto-Poke
 
 MindRoom wakes an idle agent that has open, unblocked work assigned to it, with no plugin or configuration needed.
-An agent is poked once its actionable work in a thread has been quiet for the quiet period, and each scan pokes a given agent at most once.
-A pending scheduled task for the same thread suppresses the poke.
-Changed work is poked again after a cooldown, and unchanged work gets at most three more pokes, one hour apart.
+An agent is poked once both its actionable work and messages from humans it may reply to in the thread have been quiet for the quiet period, and each scan pokes a given agent at most once.
+A pending scheduled task, active snooze, or resolved tag for the same thread suppresses the poke, even if the thread is pinned.
+After delivery, another poke requires a change to the assignee's actionable work or a new message from a human it may reply to, followed by the quiet period and cooldown.
+Time alone and changes to unrelated todos do not trigger repeat pokes.
 The poke mentions only the assigned agent and quotes todo titles as plain text.
 
 Work whose requester is a human is poked on that human's behalf, so the agent applies its normal reply access and tool authorization to that human.
@@ -18688,6 +18661,314 @@ Schedules belong to their room, while external triggers, background scripts, pri
 Attachments are scoped to their room and thread, so an authorized response may read attachments other participants uploaded in that conversation.
 None of these ownership rules grants responder access.
 
+# AI Policy & Trust Zones
+
+Use AI policy to decide which configured AI destinations MindRoom can call for replies, memory, speech, and other AI tasks.
+Use an agent trust zone to make that agent more restrictive than the rest of the instance.
+
+**No destination is trusted by default.** Every destination starts with `tags: []`, including local endpoints; MindRoom never infers trust from the provider or hostname.
+An untagged destination still works wherever there is no allowlist.
+Tags are operator assertions about the configured destination, checked when MindRoom uses it; they are not a network firewall or a data-isolation boundary.
+
+## Common Setups
+
+### One local-only private agent
+
+Give the private agent a local model and `allow_ai_tags: [local]`, while the general agent uses a cloud model without an agent-level restriction.
+This example uses Ollama for chat and semantic memory search, a local OpenAI-compatible service for speech-to-text, and a separate local service for spoken replies.
+The local `default` model also keeps the default thread-summary model available to the private agent.
+
+```yaml
+models:
+  default:
+    provider: ollama
+    id: qwen3.8:27b
+    host: http://localhost:11434
+    tags: [local]
+  cloud:
+    provider: openai
+    id: gpt-6.2-astra
+
+agents:
+  general:
+    display_name: General
+    model: cloud
+    rooms: [lobby]
+  private:
+    display_name: Private
+    model: default
+    rooms: [journal]
+    private:
+      per: user_agent
+    allow_ai_tags: [local]
+    tools:
+      - matrix_voice_message:
+          model: kokoro
+          base_url: http://localhost:8880/v1
+
+memory:
+  backend: file
+  search:
+    mode: semantic
+  embedder:
+    provider: ollama
+    config:
+      model: nomic-embed-text
+      host: http://localhost:11434
+    tags: [local]
+
+reranker:
+  provider: openai_decisions
+
+voice:
+  enabled: true
+  stt:
+    provider: openai_compatible
+    model: whisper-1
+    host: http://localhost:8080/v1
+    tags: [local]
+  intelligence:
+    model: cloud
+
+ai_policy:
+  default: any
+  tool_tags:
+    matrix_voice_message: [local]
+```
+
+`tool_tags` lets the private agent use the configured [local TTS toolkit](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_voice_message) without imposing a tag allowlist on general agents.
+The untagged cloud `reranker` is skipped for the private agent, and voice messages in its room use the raw transcript instead of cloud cleanup.
+General agents can still use cloud reranking and, in rooms where the sender has no restricted responder, cloud transcript cleanup.
+
+If you configure a cloud `judgments.default` and use `participation` or `mid_turn`, define a local `provider: llm` judgment pointing to `models.default` and select its alias under `agents.private.participation.judgment` and `agents.private.mid_turn.judgment` for the features you use.
+Use a private Matrix room and [responder access rules](https://docs.mindroom.chat/authorization/#responder-access) to control who can see the messages or use the agent; the zone does not set room permissions.
+
+### Instance-wide local-only AI
+
+Use a global `[local]` allowlist and deny every AI-service toolkit.
+Run Ollama with both models below; tag any other AI destination only after checking that it stays local.
+
+```yaml
+models:
+  default:
+    provider: ollama
+    id: qwen3.8:27b
+    host: http://localhost:11434
+    tags: [local]
+
+agents:
+  assistant:
+    display_name: Assistant
+    rooms: [lobby]
+
+memory:
+  backend: file
+  search:
+    mode: semantic
+  embedder:
+    provider: ollama
+    config:
+      model: nomic-embed-text
+      host: http://localhost:11434
+    tags: [local]
+
+ai_policy:
+  default: [local]
+  purposes:
+    ai_tool: []
+```
+
+File memory needs no separate Mem0 extraction model.
+If you use Mem0 instead, configure and tag its local `memory.llm` explicitly; the implicit model is untagged and will be blocked.
+
+### Zero-data-retention cloud and local AI
+
+Allow local models and cloud destinations approved for zero data retention (ZDR), but keep embeddings local.
+Confirm the retention terms for the actual endpoint, account, and features before applying `zdr`; the label does not change a provider's behavior.
+
+```yaml
+models:
+  default:
+    provider: ollama
+    id: qwen3.8:27b
+    host: http://localhost:11434
+    tags: [local]
+  approved_cloud:
+    provider: openai
+    id: gpt-6.2-astra
+    extra_kwargs:
+      base_url: https://ai-gateway.example.com/v1
+    tags: [zdr]
+
+agents:
+  research:
+    display_name: Research
+    model: approved_cloud
+    rooms: [research]
+    tools: [gemini]
+
+memory:
+  backend: file
+  search:
+    mode: semantic
+  embedder:
+    provider: ollama
+    config:
+      model: nomic-embed-text
+      host: http://localhost:11434
+    tags: [local]
+
+ai_policy:
+  default: [local, zdr]
+  purposes:
+    embedding: [local]
+  tool_tags:
+    gemini: [zdr]
+```
+
+Replace the example gateway with your approved endpoint.
+Keep the `gemini` tool and its tag only if the toolkit's actual service and account are also approved; approving a chat model does not approve a toolkit.
+To keep one agent local in this setup, give it a local model and `allow_ai_tags: [local]`.
+
+### Emergency kill switch
+
+Replace the `ai_policy` block with this, leaving no `purposes` overrides:
+
+```yaml
+ai_policy: {default: []}
+```
+
+Blocked destinations do not prevent an otherwise valid configuration from reloading.
+Once the reload takes effect, the new policy refuses every governed AI request checked against it, including requests to local services.
+Work that already passed its policy check may finish, and traffic outside the policy's scope is unaffected.
+
+## Tagging Destinations
+
+Tags are lowercase slugs matching `^[a-z0-9][a-z0-9._-]{0,63}$` (1–64 characters after trimming whitespace).
+Duplicates are rejected, and `"any"` is reserved for allowlists, not a tag.
+
+| Destination tags | Purpose | Applies to |
+| --- | --- | --- |
+| `models.<name>.tags` | Depends on use | Any configured model alias, including reply models, LLM judgments, and `voice.intelligence.model` |
+| `memory.embedder.tags` | `embedding` | Embeddings for Mem0, semantic file memory, and semantic knowledge bases |
+| `memory.llm.tags` | `memory` | Mem0 extraction model; when `memory.llm` is omitted, the implicit Ollama `gemma4` has `tags: []` |
+| `judgments.<name>.tags` | `judgment` | `typesafe` and `openai_decisions`; `provider: llm` uses the referenced model's tags instead |
+| `reranker.tags` | `rerank` | Memory and knowledge reranker, including judgment-based rerankers |
+| `voice.stt.tags` | `speech` | Voice-message STT, composer dictation, and call transcription via `voice.stt` |
+| `calls.profiles.<name>.tags` | `speech` | `realtime` and `live` call transport |
+| `calls.profiles.<name>.stt.tags`, `calls.profiles.<name>.tts.tags` | `speech` | The two services of a `cascaded` call profile; both must be allowed |
+| `ai_policy.tool_tags.<toolkit>` | `ai_tool` | Declared AI-service toolkits, by toolkit name |
+
+A `model@level` [reasoning variant](https://docs.mindroom.chat/configuration/models/#reasoning-levels) inherits its base model's tags.
+If the primary model is allowed, its `fallbacks` chain skips disallowed models; a policy denial on the primary does not trigger the chain.
+
+These 20 built-in toolkits are governed by `ai_tool`:
+
+- `openai`, `gemini`, `groq`, `cartesia`, `eleven_labs`, `fal`, `replicate`, `modelslabs`, `lumalabs`, `claude_agent`, `mem0`, `zep`
+- `matrix_voice_message`, `agentql`, `scrapegraph`, `tavily`, `linkup`, `exa`, `jina`, `firecrawl`
+
+[Plugins](https://docs.mindroom.chat/plugins/#decorator-fields) can declare `ai_service_tool=True` to opt a toolkit into the same policy.
+Avatar generation also uses `ai_tool`, with tags from `ai_policy.tool_tags.avatar_generation`.
+Tool tags apply by toolkit name across agents, not by action or URL, so check every endpoint the toolkit can use before labeling it.
+
+## Instance Policy (`ai_policy`)
+
+Omit `ai_policy` to leave the instance-wide policy off.
+A destination passes a concrete allowlist if it carries at least one allowed tag.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `default` | `"any"` or list of tags | required | `"any"` is unrestricted, `[]` denies all, and `[tag, ...]` allows matching destinations |
+| `purposes` | map of purpose to `"any"` or list of tags | `{}` | An entry **replaces** `default` for that purpose; it does not extend it |
+| `tool_tags` | map of toolkit name to list of tags | `{}` | Labels toolkits; does not enable them or set a separate allowlist |
+
+`default: any` requires at least one `purposes` or `tool_tags` entry.
+The same destination can be allowed for one purpose and blocked for another.
+
+| Purpose | What it covers | If blocked |
+| --- | --- | --- |
+| `chat` | Replies, including automatic and manual history compaction | A blocked reply model refuses the turn; a blocked compaction destination is not used |
+| `routing` | Router model and ad hoc team-mode selection without a separate judgment backend | No suggestion from the router model; team-mode selection keeps its provisional mode |
+| `judgment` | Decisions such as responder selection, participation, coalescing, contact checks, and trigger triage | The judge returns no decision; the feature follows its [own fallback](https://docs.mindroom.chat/configuration/judgments/#where-judgments-are-used) |
+| `summary` | Thread summaries, room topics, and call notes | The blocked model does not generate a title, topic, or notes |
+| `memory` | Extraction, file-memory auto-flush, knowledge graph and chunk context, and skill review | The model-backed work is skipped or fails without using the destination |
+| `embedding` | Embedding text for memory and knowledge search and indexing | Operations requiring embeddings cannot use them; semantic file-memory search falls back to keywords |
+| `rerank` | Reranking memory and knowledge candidates | Results keep their order without reranking |
+| `speech` | STT, transcript cleanup, and call speech transport | STT refuses transcription, cleanup keeps the raw transcript, and blocked call profiles are unavailable |
+| `ai_tool` | Declared AI-service toolkits and avatar generation | Blocked toolkits are not offered and attempts to invoke them are refused; avatar generation is blocked |
+
+## Agent Trust Zones (`allow_ai_tags`)
+
+Set `agents.<name>.allow_ai_tags` to a list of tags to restrict calls on behalf of that agent, even when the global `ai_policy` is omitted.
+Omit it, set it to `null`, or use `"any"` to inherit; `[]` denies all governed AI calls in that zone.
+
+A destination must have a tag in the **intersection** of the instance allowlist for that purpose, the agent's zone, and any active outer restriction.
+An unrestricted rule adds no constraint; no nested scope can widen the result.
+For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an embedder even if it carries both tags, because the allowlists have no tag in common.
+
+- **Teams:** Configured and ad hoc teams use the intersection of all participating members' zones, including for coordinator calls, team-mode selection, and summaries.
+- **Delegation and subagents:** The child runs under both the caller's and the child's zones.
+- **Personal agents:** Set the zone on the authored agent or the operator-authored `personal_agents.<template>.agent`.
+  It cannot be set through `self_config`, `personal_agents.<template>.users` overrides, or edits to a generated agent.
+- **Inbound Matrix voice messages:** Before choosing a responder, MindRoom applies the instance policy and the intersection of the zones of all agents and teams available to the sender in the room.
+  If `voice.stt` is blocked while voice is enabled, MindRoom does not download or process the audio and posts a Matrix notice where it can reply.
+  If only `voice.intelligence.model` is blocked, MindRoom uses the raw transcript without model cleanup.
+
+New, resumed, and detached work uses the live policy when it executes.
+Changes to `ai_policy` or destination tags restart bots in active Matrix calls.
+
+**Global policy only:** AI responder selection (both `router.model` with any applicable overrides and router judgments), call speech transport, composer dictation, call transcripts and their notes, room topics, and shared background knowledge-base refreshes do not use an agent trust zone.
+In a `realtime` or `live` call, the speech-to-speech model receives the agent's prompt and follows the instance-wide `speech` policy, not the agent's zone.
+Within calls, the agent's zone still applies to tool calls and MindRoom responder turns, including `cascaded` replies and `live` delegated turns.
+
+## Auditing Offline (`mindroom config ai-policy`)
+
+Run [`mindroom config ai-policy`](https://docs.mindroom.chat/cli/#config-ai-policy) to see the destinations MindRoom can identify from the config, even before enabling instance policy.
+The audit makes no network calls and reads no credentials; it does not resolve live provider settings or load plugins.
+It shows authored URLs as `scheme://host[:port]`, without credentials, paths, query strings, or fragments.
+
+For Ollama embeddings, the audit shows `memory.embedder.config.host`, but a saved Ollama host or `OLLAMA_HOST` can take precedence at runtime.
+Verify that any such override points to a local service, or clear it, before tagging the embedder `local`.
+
+| Verdict | Meaning |
+| --- | --- |
+| `ALLOW` | The destination passes the applicable allowlist; this does not test service availability |
+| `BLOCK` | An active primary destination is denied |
+| `EXCLUDED` | A fallback is disallowed and excluded |
+| `UNREACHED` | The fallback cannot be reached because the primary is blocked |
+
+The audit warns about allowed tags that match no configured destination and, when policy is active, destination tags that no allowlist references.
+Check these warnings for misspellings when rollout results differ from what you expected.
+The **Ungoverned egress** section is informational: it lists known network and code tools, enabled MCP servers, and enabled plugins the audit cannot resolve.
+
+| Flag | Effect |
+| --- | --- |
+| `--path`, `-p` | Use a specific config file instead of auto-detection |
+| `--strict` | Exit `1` if the offline inventory contains any `BLOCK` row; excluded fallbacks and ungoverned egress do not fail this check |
+| `--blocked-only` | Show only `BLOCK` and `EXCLUDED` destination rows |
+| `--json` | Print the report as JSON |
+| `--control-state-path` | Read persisted reactive trigger judgments from this control-state directory; relative paths resolve from the config directory |
+
+The audit checks `reranker` and `voice.intelligence.model` against the instance policy only, not each agent's zone.
+A mixed setup can pass `--strict` even if MindRoom skips cloud reranking for a restricted agent or uses the raw transcript for inbound voice in its room.
+
+When policy is active, startup, hot reload, and `mindroom config validate` report non-blocking findings for blocked destinations and unused tags.
+For runtime denials, look for the structured log event `ai_policy_blocked`, which names the site, purpose, destination, its tags, the allowed tags, the consequence, and any restricting scope.
+
+## Scope & Boundaries
+
+| Control | What it governs |
+| --- | --- |
+| `ai_policy` and `allow_ai_tags` | Which tagged destinations MindRoom may use at its AI call sites; does not intercept arbitrary requests from shells, browsers, MCP servers, or unmarked plugins |
+| [Agent Keys (`egress_broker`)](https://docs.mindroom.chat/deployment/egress-broker/) | Which matching worker requests get a credential injected, without giving the worker the secret; not a general traffic allowlist |
+| [Approved Egress](https://docs.mindroom.chat/deployment/approved-egress/) and OS firewalls | Where network traffic can go; Approved Egress controls dedicated Kubernetes worker HTTP traffic through a hostname allowlist and approved grants |
+
+Trust zones govern execution, not data isolation or taint tracking.
+Saved Matrix history, memory files, job results, and workflow reports are not labeled or filtered by zone.
+Another authorized agent that reads them uses its own live zone, not the zone of the agent that wrote them.
+A separate Matrix room with its own access controls limits who can see the room and its messages, but an agent's memory is not partitioned by room.
+For strict data isolation, use separate MindRoom instances or keep agents, teams, and memory stores separate on each side of the boundary.
+
 # Tool Approval
 
 <video controls playsinline preload="metadata" aria-label="A shell command waits for approval with its full arguments, then runs once" style="width: 100%" poster="https://github.com/user-attachments/assets/8ef91e00-ae48-4f84-a81e-2c0da32244f7">
@@ -19536,6 +19817,7 @@ If a finding contradicts an intentional behavior below, do not change the code; 
 ## Trust model
 
 A worker container, reached through the sandbox proxy, is the only security boundary between an agent and the MindRoom runtime.
+[AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/#scope-boundaries) govern configured AI calls, not general network egress or access to stored data.
 
 Tools that run arbitrary programs cannot be confined inside their own process, because a program started by a shell or Python tool ignores any in-process path or command check.
 MindRoom therefore never filters the paths, commands, or imports of code-execution tools as a security measure; it isolates them only by routing them to a worker with `worker_tools`.
@@ -23658,6 +23940,10 @@ Set `triggers.script_check_runtime` to choose how new checks run.
 Monty checks cannot access the host filesystem or network directly; use permitted `tool()` calls instead.
 The runtime is saved when the watch is created and never changed during a tick; existing watches without a saved runtime keep using CPython.
 
+`watch_script` and [`watch_pr`](#watching-github-pull-requests-actionwatch_pr) post one passive notice on the first poll failure in a streak and one on the next successful poll.
+Failure details are redacted. Notices go to the configured thread or, with `new_thread=True`, the room timeline.
+They don't wake agents, reopen threads, or count as firings. Deferred checks, access denials, and GitHub rate limits don't start or end a failure streak.
+
 ```python
 import json
 
@@ -24017,11 +24303,15 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
 - **Delivery modes (`delivery_mode`):**
   - **`"webhook"`:** Selected automatically at creation when an authorized shared `github` webhook event source covers `repo` **and** its `allowed_events` covers every requested category (`"pull_request"` always; `"issue_comment"`, `"pull_request_review"`, and `"pull_request_review_comment"` when `"activity"` is watched; at least one of `"check_run"` or `"check_suite"` when `"ci"` is watched).
     Webhook-backed watches do not poll while idle and check the PR immediately when an in-scope webhook other than `ping` arrives for `repo`.
+    On service startup or restart, idle webhook-backed watches make one ETag catch-up check to recover changes from webhooks missed during downtime; config hot reload does not trigger this check.
     Later revocation fails closed without falling back to periodic polling.
   - **`"poll"`:** Selected at creation when no covering webhook source exists and `triggers.github_pr_polling_enabled` is `true` (interval clamped to `min_github_pr_poll_interval_seconds..86400`, default `300s`).
     If an authorized source covers the repository but lacks required events, the success result includes `webhook_fallback_hint`; when polling is disabled, the error includes the same hint.
 - **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one all-green notification when every Check Run passes); legacy GitHub Commit Statuses are not tracked.
+  Creating a watch returns the seeded baseline in `ci`, plus an actionable `note` when checks already failed, passed, or completed without all passing, when the check list was truncated, or when `head_sha` was unavailable.
+  CI notifications fire only for subsequent transitions, not for the seeded baseline.
 - **Auth modes (`auth_mode`):** Uses the watch owner's connected GitHub credentials (`"app"` or `"token"`), falling back to `"anonymous"` only when no owner credentials exist. Unreadable owner credential stores fail closed and never downgrade to anonymous requests.
+- **Health notices:** Both delivery modes post passive failure and recovery notices for GitHub poll errors, even when the successful poll closes the watch.
 - **Auto-disable (`pr_closed`):** When `auto_disable_on_close=True` (default), closing or merging the PR disables the watch with `disabled_reason="pr_closed"` once any terminal firing settles (or immediately if close/merge is not subscribed). Retired `pr_closed` watches do not consume `max_reactive_triggers_per_owner` or `max_github_pr_watches_per_owner`, and re-enabling enforces both quotas and silently re-seeds the checkpoint.
 
 External event-source watch turns cannot change triggers, create or change scheduled tasks, run pre-approved scheduled calls, or mint callbacks; they can still list schedules.
@@ -29403,7 +29693,7 @@ It also loads the configured plugins and fails on [automation](https://docs.mind
 ### config ai-policy
 
 Audit configured AI destinations without contacting providers or reading credentials.
-Use `--strict` to exit with status 1 if an active primary destination is blocked, or `--blocked-only` to show only blocked primaries and excluded fallbacks.
+Use `--strict` to exit with status 1 if the [offline audit](https://docs.mindroom.chat/ai-policy/#auditing-offline-mindroom-config-ai-policy) reports a `BLOCK` row, or `--blocked-only` to show only blocked primaries and excluded fallbacks.
 If `.env` sets your storage or control-state path, pass `--control-state-path` with the control-state directory so the audit can include persisted reactive trigger judgments.
 
 <!-- CODE:START -->

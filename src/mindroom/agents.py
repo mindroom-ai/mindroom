@@ -2287,10 +2287,14 @@ def _append_tool_access_instructions(
         else:
             unreachable.append(toolkit)
             continue
-        by_route.setdefault(route, []).append(toolkit)
-    if by_route:
-        groups = "; ".join(f"{route}: {', '.join(toolkits)}" for route, toolkits in by_route.items())
-        instructions.append(f"Discover and call these toolkits only through {groups}.")
+        metadata = tools.get(toolkit)
+        description = " ".join(metadata.description.split()) if metadata is not None else ""
+        row = f"- {toolkit} - {description}" if description else f"- {toolkit}"
+        by_route.setdefault(route, []).append(row)
+    instructions.extend(
+        "\n".join((f"Discover and call these toolkits only through {route}:", *rows))
+        for route, rows in by_route.items()
+    )
     if unreachable:
         logger.warning("code_mode_deferred_tools_unreachable", agent=spec.id, toolkits=unreachable)
     return unreachable

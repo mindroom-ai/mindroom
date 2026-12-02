@@ -21,6 +21,7 @@ from mindroom.external_triggers.policy import is_source_subscriber_allowed
 from mindroom.logging_config import get_logger
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.reactive_triggers import models as rm
+from mindroom.redaction import redact_sensitive_text
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -53,13 +54,15 @@ _IGNORED_TIMELINE_EVENTS = frozenset(
 )
 _SEEN_AND_TEXT_LIMIT = 500
 _MAX_PAGES = 3
+_MAX_SEEDED_FAILED_CHECKS = 10
+_MAX_SEEDED_URL_LEN = 2048
 _MAX_BACKOFF_SECONDS = 3600.0
 _API_ERRORS = (httpx.HTTPError, TimeoutError, ghc.GitHubClientError)
 
 type _JsonDict = dict[str, Any]
 type _FetchFn = Callable[[str, str | None], Awaitable[ghc.GitHubGetResult]]
 type _EventPairs = list[tuple[_JsonDict, str]]
-type _SyncResult = tuple[Literal["open", "closed", "merged"], str | None, _JsonDict, _EventPairs]
+type _SyncResult = tuple[Literal["open", "closed", "merged"], str | None, _JsonDict, _EventPairs, _JsonDict | None]
 
 
 class _GitHubPRWatchError(ValueError):
@@ -70,11 +73,25 @@ class _RateLimitedError(RuntimeError):
     """Internal signal that a credential bucket is rate-limited until ``args[0]``."""
 
 
+def _poll_error_code(exc: Exception) -> str:
+    if isinstance(exc, CredentialsUnreadableError):
+        return "credentials_unreadable"
+    if isinstance(exc, OAuthProviderError):
+        return "oauth_error"
+    if isinstance(exc, ghc.GitHubClientError):
+        return "github_api_error"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    return "network_error"
+
+
 class _SeededPRState(NamedTuple):
-    """Initial checkpoint and auth mode captured when creating a github_pr watch."""
+    """Initial checkpoint, auth mode, and optional CI snapshot for a new github_pr watch."""
 
     checkpoint: rm.GitHubPRCheckpoint
     auth_mode: ghc.GitHubAuthMode
+    ci: _JsonDict | None = None
+    note: str | None = None
 
 
 def is_ignored_activity_actor(
@@ -232,7 +249,7 @@ async def seed_github_pr_watch(
             webhook_source_id=webhook_source_id,
         )
         try:
-            pr_state, head_sha, state, _ = await _sync_pr(source_spec, None, _fetch, now=now, require_open=True)
+            pr_state, head_sha, state, _, ci = await _sync_pr(source_spec, None, _fetch, now=now, require_open=True)
         except _API_ERRORS as exc:
             _fail(f"Failed to reach GitHub API for {repo}#{number}: {exc}", exc)
     next_poll_at = None if webhook_source_id is not None else now + float(poll_interval_seconds)
@@ -244,7 +261,37 @@ async def seed_github_pr_watch(
         state=state,
         updated_at=now,
     )
-    return _SeededPRState(checkpoint=checkpoint, auth_mode=auth_mode)
+    if "ci" in source_spec.events and head_sha is None:
+        ci = {"status": "unavailable"}
+    note = _seeded_ci_note(ci) if ci is not None else None
+    return _SeededPRState(checkpoint=checkpoint, auth_mode=auth_mode, ci=ci, note=note)
+
+
+def _seeded_ci_note(ci: _JsonDict) -> str | None:
+    match ci["status"]:
+        case "failing":
+            return (
+                "Existing failing Check Runs were seeded as the baseline and will not re-notify; "
+                "inspect ci.failed_checks now."
+            )
+        case "passing":
+            return (
+                "All observed Check Runs already passed for this head SHA; "
+                "no ci_passing notification will fire for this baseline."
+            )
+        case "non_passing":
+            return (
+                "Observed Check Runs for this head SHA already completed without all passing (for example cancelled); "
+                "no notification will fire for this baseline."
+            )
+        case "unavailable":
+            return "PR head SHA was unavailable when seeding, so existing Check Runs were not inspected."
+        case "pending" | "none" if ci["truncated"]:
+            return (
+                "More than 300 Check Runs exist for this head SHA; seeded CI counts cover only the first 3 pages "
+                "and ci_passing is suppressed while truncated."
+            )
+    return None
 
 
 class GitHubPRPoller:
@@ -294,8 +341,8 @@ class GitHubPRPoller:
                 logger.warning("Unexpected github_pr poll error", trigger_id=rule.trigger_id, error=str(outcome))
             elif isinstance(outcome, BaseException):
                 raise outcome
-        enqueued_count = sum(outcome is True for outcome in outcomes)
-        if enqueued_count and self._on_enqueued is not None:
+        enqueued_count = outcomes.count("firing")
+        if (enqueued_count or "health_notice" in outcomes) and self._on_enqueued is not None:
             self._on_enqueued()
         return enqueued_count
 
@@ -306,7 +353,7 @@ class GitHubPRPoller:
         config: Config,
         http_client: httpx.AsyncClient,
         now: float,
-    ) -> bool:
+    ) -> Literal["firing", "health_notice"] | None:
         async with self._semaphore:
             assert isinstance(rule.source, rm.GitHubPRSourceSpec)
             source_spec = rule.source
@@ -319,28 +366,44 @@ class GitHubPRPoller:
             if access_error is not None:
                 if source_spec.webhook_source_id and checkpoint is not None:
                     await self._save_checkpoint(rule, checkpoint, now, next_poll_at=None)
-                return False
+                return None
             try:
-                return await self._run_poll(rule, source_spec, checkpoint, config, http_client, now)
+                fired = await self._run_poll(rule, source_spec, checkpoint, config, http_client, now)
             except _RateLimitedError as exc:
                 await self._save_checkpoint(rule, checkpoint, now, next_poll_at=float(exc.args[0]))
             except (CredentialsUnreadableError, OAuthProviderError, *_API_ERRORS) as exc:
+                code = _poll_error_code(exc)
+                message = redact_sensitive_text(str(exc), max_length=500)
                 logger.warning(
                     "GitHub PR poll failed",
                     trigger_id=rule.trigger_id,
                     repo=source_spec.repo,
-                    error=str(exc),
+                    error=message,
                 )
-                errors = (checkpoint.consecutive_errors if checkpoint is not None else 0) + 1
+                base = checkpoint or rm.GitHubPRCheckpoint(updated_at=now)
+                errors = base.consecutive_errors + 1
                 backoff = min(_MAX_BACKOFF_SECONDS, float(source_spec.poll_interval_seconds) * (2 ** min(errors, 5)))
-                await self._save_checkpoint(
-                    rule,
-                    checkpoint,
-                    now,
-                    consecutive_errors=errors,
-                    next_poll_at=now + backoff,
+                next_checkpoint = base.model_copy(
+                    update={
+                        "consecutive_errors": errors,
+                        "next_poll_at": now + backoff,
+                        "updated_at": now,
+                    },
                 )
-            return False
+                queued = await asyncio.to_thread(
+                    self._store.record_github_pr_error,
+                    rule.trigger_id,
+                    next_checkpoint,
+                    error_code=code,
+                    error_message=message,
+                    expected_rule_uid=rule.rule_uid,
+                    poll_started_at=base.next_poll_at if base.next_poll_at is not None else now,
+                )
+                if queued:
+                    return "health_notice"
+            else:
+                return "firing" if fired else None
+            return None
 
     async def _run_poll(
         self,
@@ -374,7 +437,7 @@ class GitHubPRPoller:
 
         is_seed = checkpoint is None or not checkpoint.seeded
         previous_pr_state = "open" if is_seed or checkpoint is None else checkpoint.pr_state
-        pr_state, head_sha, next_state, event_pairs = await _sync_pr(
+        pr_state, head_sha, next_state, event_pairs, _ = await _sync_pr(
             source_spec,
             None if is_seed else checkpoint,
             _fetch,
@@ -408,7 +471,7 @@ class GitHubPRPoller:
         poll_started_at = (
             checkpoint.next_poll_at if checkpoint is not None and checkpoint.next_poll_at is not None else now
         )
-        return await asyncio.to_thread(
+        enqueued = await asyncio.to_thread(
             self._store.update_github_pr_checkpoint_and_enqueue,
             rule.trigger_id,
             next_checkpoint,
@@ -417,6 +480,9 @@ class GitHubPRPoller:
             expected_rule_uid=rule.rule_uid,
             poll_started_at=poll_started_at,
         )
+        if checkpoint is not None and checkpoint.active_error_streak_id is not None and self._on_enqueued is not None:
+            self._on_enqueued()
+        return enqueued
 
     async def _save_checkpoint(
         self,
@@ -477,15 +543,16 @@ async def _sync_pr(
     if "activity" in source_spec.events:
         await _poll_timeline(source_spec, state, fetch, pairs, seed_only=is_seed)
         await _poll_review_comments(source_spec, state, fetch, pairs, seed_only=is_seed, now=now)
+    ci = None
     if "ci" in source_spec.events and pr_state == "open" and head_sha:
-        await _poll_check_runs(source_spec, head_sha, state, fetch, pairs, seed_only=is_seed)
+        ci = await _poll_check_runs(source_spec, head_sha, state, fetch, pairs, seed_only=is_seed)
     terminal_event_type = {"merged": "merge", "closed": "close"}.get(pr_state)
     if not is_seed and previous_pr_state == "open" and terminal_event_type in source_spec.events:
         summary = f"PR #{source_spec.number} {'merged' if pr_state == 'merged' else 'closed without merge'}"
         occurrence_key = closed_at or head_sha or ""
         terminal_item: _JsonDict = {"type": pr_state, "url": state.get("pr_url"), "summary": summary}
         pairs.append((terminal_item, f"pr:{pr_state}:{occurrence_key}"))
-    return pr_state, head_sha, state, pairs
+    return pr_state, head_sha, state, pairs, ci
 
 
 def _load_seen_ids(state: _JsonDict, key: str, *, seed_only: bool) -> dict[str, None]:
@@ -621,7 +688,7 @@ async def _poll_check_runs(
     out: _EventPairs,
     *,
     seed_only: bool,
-) -> None:
+) -> _JsonDict | None:
     if seed_only or state.get("ci_head_sha") != head_sha:
         state.update(ci_head_sha=head_sha, checks_etag=None, notified_failed_checks=[], last_ci_overall="none")
     runs: dict[str, Mapping[str, Any]] = {}
@@ -635,7 +702,7 @@ async def _poll_check_runs(
         response = await fetch(check_path, None if step > 0 else request_etag)
         if response.status_code == 304:
             state["checks_etag"] = response.etag
-            return
+            return None
         raw_runs = _as_mapping(response.data).get("check_runs")
         for run in raw_runs if isinstance(raw_runs, list) else ():
             if isinstance(run, Mapping):
@@ -648,7 +715,7 @@ async def _poll_check_runs(
             break
         page = response.next_page
 
-    failed, overall = _tally_checks(runs, truncated=truncated)
+    failed, overall, pending_count = _tally_checks(runs, truncated=truncated)
     notified_failed = (
         set(failed) if seed_only else {key for key in state.get("notified_failed_checks", []) if isinstance(key, str)}
     )
@@ -664,27 +731,58 @@ async def _poll_check_runs(
     state["checks_etag"] = single_page_etag
     state["notified_failed_checks"] = sorted(notified_failed | set(failed))
     state["last_ci_overall"] = overall
+    return _seeded_ci_summary(failed, overall, len(runs), pending_count, truncated=truncated) if seed_only else None
 
 
-def _tally_checks(runs: dict[str, Mapping[str, Any]], *, truncated: bool) -> tuple[dict[str, _JsonDict], str]:
+def _seeded_ci_summary(
+    failed: dict[str, _JsonDict],
+    overall: str,
+    total: int,
+    pending_count: int,
+    *,
+    truncated: bool,
+) -> _JsonDict:
+    return {
+        "status": overall,
+        "total_checks": total,
+        "pending_checks": pending_count,
+        "failed_count": len(failed),
+        "failed_checks": [
+            {
+                "id": key,
+                "name": item["name"],
+                "conclusion": item["conclusion"],
+                "url": url if isinstance(url := item["url"], str) and len(url) <= _MAX_SEEDED_URL_LEN else None,
+            }
+            for key, item in sorted(failed.items(), key=lambda kv: (kv[1]["name"], kv[0]))[:_MAX_SEEDED_FAILED_CHECKS]
+        ],
+        "truncated": truncated,
+    }
+
+
+def _tally_checks(runs: dict[str, Mapping[str, Any]], *, truncated: bool) -> tuple[dict[str, _JsonDict], str, int]:
     failed: dict[str, _JsonDict] = {}
-    has_pending = False
+    pending_count = 0
     has_non_passing = False
     for key, run in runs.items():
         status = (_clean_str(run.get("status")) or "").lower()
         conclusion = (_clean_str(run.get("conclusion")) or "").lower()
         if status != "completed":
-            has_pending = True
+            pending_count += 1
         elif conclusion in _CI_FAIL_CONCLUSIONS:
             url = _clean_str(run.get("html_url") or run.get("url"))
-            failed[key] = {"name": _clean_str(run.get("name")) or "check", "conclusion": conclusion, "url": url}
+            failed[key] = {
+                "name": _clean_str(run.get("name"), _SEEN_AND_TEXT_LIMIT) or "check",
+                "conclusion": conclusion,
+                "url": url,
+            }
         elif conclusion not in _CI_PASS_CONCLUSIONS:
             has_non_passing = True
     if not runs or failed:
-        return failed, "failing" if failed else "none"
-    if has_pending or truncated:
-        return failed, "pending"
-    return failed, "non_passing" if has_non_passing else "passing"
+        return failed, "failing" if failed else "none", pending_count
+    if pending_count or truncated:
+        return failed, "pending", pending_count
+    return failed, "non_passing" if has_non_passing else "passing", pending_count
 
 
 def _format_timeline(
