@@ -30,7 +30,7 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
-from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig, ModelPricing, ToolConfigEntry
+from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig, ModelPricing
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner, record_helper_usage
 from mindroom.history.turn_recorder import TurnRecorder
@@ -53,7 +53,6 @@ from mindroom.matrix_rtc.call_tools import (
     _spoken,
     _wrap_tool_function,
     build_call_tools,
-    matrix_message_available_during_call,
 )
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse
 from mindroom.memory import MemoryPromptParts
@@ -104,6 +103,7 @@ if TYPE_CHECKING:
     from mindroom.response_turn import ResponseTurnContext, TurnSinks
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.invocation import ToolMiddleware, ToolNext
+    from mindroom.tool_system.runtime_context import ToolRuntimeSupport
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 AGENT = "helper"
@@ -2535,22 +2535,69 @@ async def test_build_call_tools_requires_runtime_context(tmp_path: Path) -> None
         )
 
 
-def test_matrix_message_available_during_call_needs_the_tool_without_approval() -> None:
-    """Calls need a direct matrix_message that does not require approval."""
-    config = _config()
-    assert not matrix_message_available_during_call(config, AGENT)
-    config.agents[AGENT].tools = [ToolConfigEntry(name="matrix_message", defer="code_mode")]
-    assert not matrix_message_available_during_call(config, AGENT)
-    config.agents[AGENT].tools = ["matrix_message"]
-    assert matrix_message_available_during_call(config, AGENT)
-    config.tool_approval = ToolApprovalConfig(
-        rules=[ApprovalRuleConfig(match="matrix_message", agents="other", action="require_approval")],
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("defer_message", "code_mode", "approval", "realtime_available", "native_available"),
+    [
+        pytest.param(False, None, None, True, True, id="direct"),
+        pytest.param(False, None, "matrix_message", False, False, id="direct-refused"),
+        pytest.param(True, None, None, False, False, id="no-code-mode"),
+        pytest.param(True, "code_mode", None, False, True, id="monty"),
+        pytest.param(
+            True,
+            {"code_mode": {"exclude_tools": ["code_mode"]}},
+            None,
+            False,
+            False,
+            id="code-mode-filtered",
+        ),
+        pytest.param(True, "code_mode", "code_mode", False, False, id="code-mode-refused"),
+        pytest.param(True, "code_mode", "matrix_message", False, False, id="matrix-message-refused"),
+    ],
+)
+async def test_call_handoff_note_requires_a_callable_matrix_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    defer_message: bool,
+    code_mode: str | dict[str, object] | None,
+    approval: str | None,
+    realtime_available: bool,
+    native_available: bool,
+) -> None:
+    """Only the native responder can use Monty to send a message, and calls cannot answer approval prompts."""
+    pytest.importorskip("pydantic_monty")
+    runtime_paths = test_runtime_paths(tmp_path)
+    tools: list[str | dict[str, object]] = [
+        {"matrix_message": {"defer": "code_mode"}} if defer_message else "matrix_message",
+    ]
+    if code_mode is not None:
+        tools.append(code_mode)
+    config = _ollama_config(runtime_paths, tools=tools, include_default_tools=False, memory_backend="none")
+    if approval is not None:
+        config.tool_approval.rules = [ApprovalRuleConfig(match=approval, agents=AGENT, action="require_approval")]
+    model = ScriptedModel([answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+    build = partial(
+        build_call_tools,
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=cast("ToolRuntimeSupport", _tool_support(config, runtime_paths)),
+        room_id="!room:example.org",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
     )
-    assert matrix_message_available_during_call(config, AGENT)
-    config.tool_approval = ToolApprovalConfig(
-        rules=[ApprovalRuleConfig(match="matrix_message", agents=AGENT, action="require_approval")],
-    )
-    assert not matrix_message_available_during_call(config, AGENT)
+    note = "Start longer work in the origin thread."
+
+    realtime = await build()
+    native = await build(enable_responder=True, handoff_note=note)
+
+    assert realtime.matrix_message_available is realtime_available
+    assert ("matrix_message" in _tool_names(realtime.tools)) is realtime_available
+    assert native.responder is not None
+    assert (await native.responder("Can you do some work?", None)).text == "Done."
+    assert (note in system_text(model.requests[0].messages)) is native_available
 
 
 def test_an_interrupted_voice_reply_drops_the_tools_its_fold_summarized() -> None:

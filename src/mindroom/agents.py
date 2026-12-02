@@ -1262,6 +1262,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     delegation_executor: DelegationExecutor | None = None,
     include_tool_output_lookup: bool = True,
     window_shell: bool = False,
+    require_persona_tool_routes: bool = True,
 ) -> _AgentToolAssembly:
     """Assemble the toolkits one agent instance offers and its dynamic-tool visibility.
 
@@ -1580,17 +1581,6 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     # Only a retained native shell command can open a standard CLI window, including in a managed subagent's run.
     windowed_toolkits = wrap_native_shell_window(tuple(entry.adapted for entry in offered)) if window_shell else None
     cli_shell = windowed_toolkits is not None
-    if persona_tools is not None:
-        routes = partial(_nested_routes, tools=agent_tools.tools, monty=code_mode_offered(offered), cli=cli_shell)
-        # Only remove nested-only functions that survived the approval policy; approval-hidden functions still count.
-        for entry in built:
-            if entry.adapted.model_visible:
-                continue
-            for fn in entry.adapted.functions:
-                if (name := fn.registered_toolkit) and (fn.name in left_out.get(name, ()) or not any(routes((fn,)))):
-                    persona_built[name] -= {fn.name}
-        persona_built = {name: names for name, names in persona_built.items() if names}
-        require_built_persona_tools(persona_tools, persona_built, left_out)
     if windowed_toolkits is not None:
         offered = tuple(
             replace(entry, adapted=adapted) if adapted is not entry.adapted else entry
@@ -1674,6 +1664,26 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     elif not has_surviving_deferred and built_dynamic_tools is not None:
         offered = tuple(entry for entry in offered if entry.toolkit is not built_dynamic_tools.toolkit)
         local_tool_names = [name for name in local_tool_names if name != "dynamic_tools"]
+    if persona_tools is not None:
+        if require_persona_tool_routes:
+            routes = partial(_nested_routes, tools=agent_tools.tools, monty=code_mode_offered(offered), cli=cli_shell)
+            reachable = {
+                (fn.registered_toolkit, fn.name)
+                for entry in offered
+                for fn in entry.adapted.functions
+                if entry.adapted.model_visible or any(routes((fn,)))
+            }
+            # Compare only built functions so tools hidden by approval policy still count toward admission.
+            for entry in built:
+                for fn in entry.adapted.functions:
+                    if (
+                        (name := fn.registered_toolkit) is not None
+                        and name in persona_built
+                        and (name, fn.name) not in reachable
+                    ):
+                        persona_built[name] -= {fn.name}
+            persona_built = {name: names for name, names in persona_built.items() if names}
+        require_built_persona_tools(persona_tools, persona_built, left_out)
     cli_deferred = []
     for deferred_entry in deferred_configs.values():
 
@@ -2114,6 +2124,7 @@ def _create_sandbox_agent(
     tool_names: tuple[str, ...] | None,
     worker_sandbox: WorkerSandboxConfig,
     include_tool_output_lookup: bool = True,
+    require_persona_tool_routes: bool = True,
 ) -> AgentBuild:
     """Build a sandboxed subagent strictly by allowlist (no workspace scaffold, memory, skills, knowledge, or ambient prompt)."""
     with _agent_create_timing("resolve_runtime"):
@@ -2161,6 +2172,7 @@ def _create_sandbox_agent(
         skills=None,
         worker_sandbox=worker_sandbox,
         include_tool_output_lookup=include_tool_output_lookup,
+        require_persona_tool_routes=require_persona_tool_routes,
     )
     spec = AgentSpec(
         id=agent_name,
@@ -2310,6 +2322,7 @@ def create_agent(
     worker_sandbox: WorkerSandboxConfig | None = None,
     delegation_executor: DelegationExecutor | None = None,
     include_tool_output_lookup: bool = True,
+    require_persona_tool_routes: bool = True,
 ) -> AgentBuild:
     """Build an agent from configuration: its model, tools, prompt, request settings, and surface.
 
@@ -2350,6 +2363,8 @@ def create_agent(
         inline_tools: Whether every tool call finishes inside the turn that made it, as a voice call's and a
             contact turn's do, so none can become a background job.
         persona: Authored subagent presentation: its authored prompt, which replaces the configured identity, and optional tool, skill, and knowledge base subsets.
+        require_persona_tool_routes: Check that the persona's tools are reachable in the final build. An approval
+            resume skips this admission check because it cannot reopen the original shell CLI window.
         tool_names: The agent's own toolkits or ``toolkit.function`` entries the build may offer, as a contact turn
             narrows them; unlike a persona it keeps the agent's identity, instructions, and memory, but loads no
             skills or knowledge, and a listed toolkit that fails to build is left out like in any other build.
@@ -2389,6 +2404,7 @@ def create_agent(
             tool_names=tool_names,
             worker_sandbox=worker_sandbox,
             include_tool_output_lookup=include_tool_output_lookup,
+            require_persona_tool_routes=require_persona_tool_routes,
         )
     with _agent_create_timing("resolve_runtime"):
         agent_runtime = resolve_agent_runtime(
@@ -2490,6 +2506,7 @@ def create_agent(
         skills=offered_skills,
         delegation_executor=delegation_executor,
         include_tool_output_lookup=include_tool_output_lookup,
+        require_persona_tool_routes=require_persona_tool_routes,
         window_shell=agent_cli_in_shell
         and agent_mode == "standard"
         and not disable_runtime_capabilities

@@ -7848,7 +7848,6 @@ depends_on = [
     "mindroom.room_settings",
     "mindroom.session_storage.types",
     "mindroom.tool_jobs.execution",
-    "mindroom.tool_system.agent_tools",
     "mindroom.turn_model",
     "mindroom.history.storage",
     "mindroom.session_storage.lanes",

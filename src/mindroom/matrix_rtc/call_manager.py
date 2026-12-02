@@ -59,7 +59,6 @@ from mindroom.matrix_rtc.call_tools import (
     CallAgentTooling,
     build_call_tools,
     call_helper_usage,
-    matrix_message_available_during_call,
     record_call_token_usage,
     record_call_voice_usage,
 )
@@ -1811,6 +1810,7 @@ class CallManager:
             active_model_name = call_config.agent_model
         elif call_config.backend == "cascaded":
             active_model_name = call_config.model
+        origin = origin_context.origin if origin_context else None
         starting_rate = (
             initial_speaking_rate
             if initial_speaking_rate is not None
@@ -1833,13 +1833,20 @@ class CallManager:
             active_model_name=active_model_name,
             reconcile_spoken_response=call_config.backend != "live",
             origin_brief=partial(self._call_context_text, origin_context) if enable_responder else None,
-            instructions_room_id=origin_context.origin.room_id if origin_context is not None else None,
+            handoff_note=build_call_handoff_note(origin, agent_name=self._agent_name) if enable_responder else None,
+            instructions_room_id=origin.room_id if origin is not None else None,
             set_speaking_rate=set_speaking_rate,
             speaking_rate_bounds=call_config.speaking_rate_bounds,
             initial_speaking_rate=starting_rate,
         )
 
-    def _call_context_text(self, origin_context: CallOriginContext | None, counter: TokenCounter) -> str:
+    def _call_context_text(
+        self,
+        origin_context: CallOriginContext | None,
+        counter: TokenCounter,
+        *,
+        matrix_message_available: bool = False,
+    ) -> str:
         """Return the origin brief, sized for the model that counts with ``counter``, plus where to start longer work.
 
         The note on where to start longer work comes only when the agent can message.
@@ -1849,7 +1856,7 @@ class CallManager:
             if origin_context
             else "",
         ]
-        if matrix_message_available_during_call(self._config, self._agent_name):
+        if matrix_message_available:
             origin = origin_context.origin if origin_context else None
             parts.append(build_call_handoff_note(origin, agent_name=self._agent_name))
         return "\n\n".join(part for part in parts if part)
@@ -1917,7 +1924,11 @@ class CallManager:
             return VoiceAgentOptions(
                 instructions=_build_call_instructions(
                     tooling.instructions,
-                    self._call_context_text(origin_context, openai_model_counter(realtime_config.model)),
+                    self._call_context_text(
+                        origin_context,
+                        openai_model_counter(realtime_config.model),
+                        matrix_message_available=tooling.matrix_message_available,
+                    ),
                 ),
                 model=realtime_config.model,
                 api_key=backend.realtime_api_key,
