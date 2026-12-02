@@ -893,8 +893,8 @@ async def _turn_model_and_provider(
     config: Config,
     runtime_paths: RuntimePaths,
     on_model_resolved: Callable[[str], None] | None,
-) -> tuple[TurnModel, ModelProvider]:
-    """Resolve the turn's model and build its provider once.
+) -> tuple[TurnModel, ModelProvider, AgentBuild | None]:
+    """Resolve the turn's model and either reuse a compatible build or construct its provider.
 
     Both run off the event loop: resolution reads thread and room model overrides from disk (#1260).
     ``on_model_resolved`` hears the model before its provider is built, so a failure from there on names it.
@@ -913,8 +913,11 @@ async def _turn_model_and_provider(
     )
     if on_model_resolved is not None:
         on_model_resolved(runtime_model.model_name)
-    if ctx.reusable_build is not None:
-        return runtime_model, ctx.reusable_build.spec.model
+    # A mismatch falls back to generic create_agent. Voice turns have no thread ID and pass the same
+    # explicit model to the cache and the turn.
+    reusable_build = ctx.reusable_build
+    if reusable_build is not None and reusable_build.model_name in (None, runtime_model.model_name):
+        return runtime_model, reusable_build.spec.model, reusable_build
     provider = await asyncio.to_thread(
         provider_registry.build_model_provider,
         config,
@@ -922,7 +925,7 @@ async def _turn_model_and_provider(
         runtime_model.model_name,
         execution_identity=ctx.execution_identity,
     )
-    return runtime_model, provider
+    return runtime_model, provider, None
 
 
 @timed("system_prompt_assembly")
@@ -945,11 +948,16 @@ async def _prepare_agent_and_prompt(
     pipeline_timing = ctx.pipeline_timing
     owns_scoped_replay = scope_context is not None and ctx.usage_kind is None
 
-    runtime_model, provider = await _turn_model_and_provider(ctx, config, runtime_paths, on_model_resolved)
+    runtime_model, provider, reusable_build = await _turn_model_and_provider(
+        ctx,
+        config,
+        runtime_paths,
+        on_model_resolved,
+    )
 
     def _build_agent() -> tuple[TurnModel, AgentBuild]:
         """Build the agent off the event loop (#1260): it walks workspace scaffolding and reads context files."""
-        build = ctx.reusable_build
+        build = reusable_build
         if build is None:
             build = create_agent(
                 agent_name,
@@ -987,7 +995,7 @@ async def _prepare_agent_and_prompt(
     parallel_branches = memory_backend == "mem0"
     serial_reason: str | None = None
     if memory_backend == "file":
-        parallel_branches = ctx.reusable_build is not None or await asyncio.to_thread(
+        parallel_branches = reusable_build is not None or await asyncio.to_thread(
             agent_build_can_overlap_file_memory,
             agent_name,
             config,

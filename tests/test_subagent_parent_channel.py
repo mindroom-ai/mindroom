@@ -27,7 +27,7 @@ from mindroom.delegation.lifecycle import (
 )
 from mindroom.llm.messages import Message
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
@@ -208,7 +208,6 @@ async def test_foreground_blocker_then_bounded_idle_wakes(  # noqa: PLR0915
                     config=config,
                     runtime_paths=paths,
                     caller_execution_identity=ctx.execution_identity,
-                    parent_delegation_id=child.delegation_id,
                 )
                 async with child_run_context(nested, config=config, runtime_paths=paths) as local:
                     tools = SubagentParentTools.build(enabled=True)

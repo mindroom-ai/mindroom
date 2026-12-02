@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import pickle
 from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -42,6 +44,37 @@ def test_runtime_paths_snapshots_environment_layers(tmp_path: Path, proxy_input:
         assert snapshot.env_digest == expected_digest
         # A new snapshot recomputes the digest from the frozen values, not a cached value.
         assert replace(snapshot).env_digest == expected_digest
+        with pytest.raises(TypeError):
+            snapshot.process_env["PROCESS_KEY"] = "mutated"
+        with pytest.raises(TypeError):
+            snapshot.env_file_values["DOTENV_KEY"] = "mutated"
+
+
+def test_runtime_paths_pickle_and_copy(tmp_path: Path) -> None:
+    """Pickling and copying preserve frozen environment layers without carrying over the digest cache."""
+    paths = constants.RuntimePaths(
+        config_path=tmp_path / "config.yaml",
+        config_dir=tmp_path,
+        env_path=tmp_path / ".env",
+        storage_root=tmp_path / "storage",
+        control_state_root=tmp_path / "control",
+        process_env={"PROCESS_KEY": "original"},
+        env_file_values={"DOTENV_KEY": "file-value"},
+    )
+    digest = paths.env_digest
+
+    pickled: list[constants.RuntimePaths] = [
+        pickle.loads(pickle.dumps(paths, protocol))  # noqa: S301
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1)
+    ]
+    for snapshot in (*pickled, copy.deepcopy(paths), copy.copy(paths)):
+        assert snapshot is not paths
+        assert "env_digest" not in vars(snapshot)
+        assert snapshot == paths
+        assert snapshot.control_state_root == tmp_path / "control"
+        assert snapshot.process_env == {"PROCESS_KEY": "original"}
+        assert snapshot.env_file_values == {"DOTENV_KEY": "file-value"}
+        assert snapshot.env_digest == digest
         with pytest.raises(TypeError):
             snapshot.process_env["PROCESS_KEY"] = "mutated"
         with pytest.raises(TypeError):

@@ -118,7 +118,7 @@ async def post_external_trigger(trigger_id: str, request: Request) -> ExternalTr
     _require_allowed_kind(trigger_snapshot, payload.kind)
     target_bot = _require_trigger_target(request, trigger_snapshot)
     try:
-        async with target_bot.admission_fence():
+        async with target_bot.new_work_admission_fence():
             config_lifecycle.rebind_current_request_snapshot(request)
             config, runtime_paths, trigger_snapshot = await _request_config_and_trigger_snapshot(trigger_id, request)
             if len(body) > trigger_snapshot.max_body_bytes:

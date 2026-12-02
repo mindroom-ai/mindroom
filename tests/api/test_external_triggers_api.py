@@ -269,7 +269,7 @@ def _bind_runtime(
         client=client,
         running=True,
         conversation_reader=object(),
-        admission_fence=partial(
+        new_work_admission_fence=partial(
             admitted_response_decision,
             admission_gate,
             wait_for_admission_or_shutdown or wait_for_admission,

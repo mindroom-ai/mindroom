@@ -81,7 +81,8 @@ Matrix sync callback
 | `coalescing/gate.py` | Live message coalescing gate; ordinary text dispatches immediately, adaptive text waits for its quiet window, and media waits for attachments and a trailing caption |
 | `coalescing/batch.py` | Coalesced dispatch batch construction |
 | `router/relay.py` | Routing as a room's steward: responder selection with its fallback, responder readiness, relay metadata, and the hidden `io.mindroom.route` event |
-| `turn_policy.py` | Pure turn policy: decide ignore, route, or respond for inbound turns; only the room's steward routes |
+| `router/route_event.py` | Builds and validates the hidden route wire payload and defines which context survives normalization |
+| `turn_policy.py` | Turn policy: decide ignore, route, or respond for inbound turns; only the room's steward routes |
 | `participation.py` | Framework-independent participation state: one immutable decision, concurrent checks, and approval-preserving settlement |
 | `participation_hook.py` | The reply's participation check as a pre-request loop hook: the configured judgment backend on a projection with tool calls and files as placeholders, or a decision request on the reply's exact messages, ending the run when it stays silent |
 | `judgment/` | Backend-independent boolean and choice questions, minimized context, shared execution limits, the bounded HTTP client, and LLM, System One, and OpenAI Decisions adapters |
@@ -233,7 +234,7 @@ Matrix sync callback
 | `delegation/background.py` | A subagent call's job: the child it is known by, its saved snapshot, its outcome, and its cleanup inside the generic execution owner |
 | `delegation/steering.py` | Parent-owned in-process mailbox for updates to a running managed subagent turn |
 | `delegation/job_approvals.py` | A child's approval requests, asked through the cards of the job that runs it |
-| `tool_jobs/instances.py` | One per-storage-root instance: startup-pinned setting and published runtime |
+| `tool_jobs/instances.py` | Per-storage-root settings and lookup of the scoped or published runtime |
 | `tool_jobs/settings.py` | Startup-pinned feature and toolkit exclusion settings |
 | `tool_jobs/execution.py` | The loop's job admission middleware, the managed call it runs as a tool's or a subagent's job, and the `background_after` definitions step |
 | `tool_jobs/consumption.py` | Exact durable acknowledgement after the parent run saves a consumed result |
@@ -246,7 +247,9 @@ Matrix sync callback
 | `tool_jobs/background_after.py` | The reserved `background_after` argument of managed calls and its validation |
 | `tool_jobs/results.py` | Non-executable durable tool-value and rich-artifact serialization |
 | `tool_jobs/legacy_results.py` | Job result payloads in the shapes earlier releases saved them |
-| `tool_jobs/conversation.py` | The conversation key a reply finds its jobs by, and how long a reply waits for a job's approval |
+| `tool_jobs/conversation.py` | How a reply finds its jobs, waits for their approval, and carries its turn provenance into a job continuation |
+| `tool_jobs/conversation_key.py` | Requester and conversation identity shared by job discovery and follow-ups |
+| `tool_jobs/legacy_source_turn.py` | Turn provenance inferred from jobs saved without a source-turn payload |
 | `tool_jobs/notices.py` | The notice on a tool result and the turn-start note about jobs that ended |
 | `tool_jobs/publication.py` | Each agent's live jobs, published per room as state for the client jobs bar |
 | `tool_jobs/client_cancel.py` | Client cancel events, `!jobs` and `!cancel_job`, a stopped reply's jobs that await approval, and a left room's jobs |

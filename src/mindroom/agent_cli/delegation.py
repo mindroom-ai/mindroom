@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
-from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.agent_cli.approval import CliApprovalCall
-from mindroom.delegation.execution import advance_delegation_call, persist_delegation_state, prepare_delegation_state
+from mindroom.delegation.execution import advance_hidden_delegation_call
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.event_journal import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.llm.runs import RunStatus
@@ -79,27 +78,14 @@ async def advance_cli_delegation(
         msg = "CLI external call is not owned by the delegate toolkit"
         raise ValueError(msg)
     config = context.current_config if context is not None else catalog.config
-    state, previous, _parent_decisions = prepare_delegation_state(
-        response,
-        agent_name=catalog.agent_name,
-        config=config,
-        approval_calls=approval_calls,
-    )
-    if approval_calls is None:
-        # A CLI requirement has no member agent, so its gate key is the bare call ID, which the CLI caller
-        # chooses; a fresh call therefore never inherits an approval saved under the same ID.
-        state.gates.pop(tool.tool_call_id, None)
-    persist = partial(persist_delegation_state, catalog.store, catalog.session, response)
-
     # Same mutation/authorization owner as ordinary prepared dispatch. The parent never resumes, and no hidden
     # requirement enters its provider history.
     with catalog.tool_scope():
-        result = await advance_delegation_call(
+        result = await advance_hidden_delegation_call(
             requirement,
             response=response,
-            state=state,
-            previous_state=previous,
-            persist=persist,
+            store=catalog.store,
+            session=catalog.session,
             agent_name=catalog.agent_name,
             run_child=run_child,
             config=config,
@@ -110,7 +96,6 @@ async def advance_cli_delegation(
             approval_calls=approval_calls,
             on_event=on_event,
         )
-        await persist(state)
     if result is not None:
         return replace(tool, result=result, external_execution_required=False)
     view = deepcopy(response)

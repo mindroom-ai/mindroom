@@ -32,10 +32,11 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs import runtime as runtime_module
 from mindroom.tool_jobs.consumption import ConsumptionOwner
 from mindroom.tool_jobs.control import job_checkpoint, pending_human_messages_context
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload, read_result_payload
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobAccessError, ToolJobRuntime, register_background_runtime
+from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.tool_job_helpers import (
@@ -59,7 +60,7 @@ from tests.tool_job_helpers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     from mindroom.event_journal import EventJournalStore
@@ -112,13 +113,38 @@ async def test_a_wait_whose_access_is_still_resolving_is_released_not_refused(
         assert waited.claim is None
         assert waited.job.status == "completed"
         assert not waited.job.consumed
+        assert waited.access_pending is True
+        assert (waited.job.result, waited.job.summary_truncated, waited.job.progress) == (None, False, None)
         # Once the grant resolves, the outcome is still there to retrieve.
         grant["access"] = "allowed"
         retrieved = await runtime.wait("job-1", owner=owner, depth=0)
         assert retrieved.claim is not None
+        assert not retrieved.access_pending
+        assert retrieved.job.result == "paid"
         await runtime.release_wait("job-1", retrieved.claim)
     finally:
         finish.set()
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_reattach_with_pending_access_withholds_the_saved_result(tmp_path: Path) -> None:
+    """Reattaching does not read the saved output while the original caller's grant is unresolved."""
+    grant = {"access": "allowed"}
+    runtime = await tool_job_runtime(tmp_path, grant=lambda _job: grant["access"])
+
+    async def operation() -> BackgroundOutcome:
+        return BackgroundOutcome("completed", "paid " * 200)
+
+    options = {"tool_name": "pay", "depth": 0, "adapter": {}, "owner": job_owner(), "operation": operation}
+    try:
+        await start_job(runtime, "job-1", **options)
+        await wait_for_status(runtime, "job-1", "completed")
+        grant["access"] = "pending"
+
+        job, claim = await runtime.start("job-1", reattach=True, **options)
+        assert (job.status, claim, job.result, job.summary_truncated) == ("completed", None, None, False)
+    finally:
         await runtime.shutdown()
 
 
@@ -131,21 +157,37 @@ async def test_a_wait_that_starts_while_access_resolves_gives_back_its_claim(tmp
         grant=lambda _job: grant["access"],
     )
     owner = job_owner()
+    working, finish = asyncio.Event(), asyncio.Event()
 
     async def operation() -> BackgroundOutcome:
+        report_tool_progress("processing payment")
+        # The runtime schedules the progress update on this loop, before this event wakes the test.
+        asyncio.get_running_loop().call_soon(working.set)
+        await finish.wait()
         return BackgroundOutcome("completed", "paid")
 
     try:
         _, claim = await runtime.start("job-1", tool_name="pay", depth=0, adapter={}, owner=owner, operation=operation)
+        await asyncio.wait_for(working.wait(), JOB_TEST_TIMEOUT)
+        other = await runtime.wait("job-1", owner=owner, depth=0, timeout=0)
+        assert other.claim is None
+        assert not other.access_pending
+        assert other.job.progress == "processing payment"
+
         grant["access"] = "pending"
         waited = await runtime.wait("job-1", owner=owner, depth=0, claim=claim)
         assert waited.claim is None
+        assert waited.access_pending is True
+        assert (waited.job.result, waited.job.summary_truncated, waited.job.progress) == (None, False, None)
+        finish.set()
         await wait_for_status(runtime, "job-1", "completed")
         grant["access"] = "allowed"
         retrieved = await runtime.wait("job-1", owner=owner, depth=0, timeout=0)
         assert retrieved.claim is not None
+        assert retrieved.job.result == "paid"
         await runtime.release_wait("job-1", retrieved.claim)
     finally:
+        finish.set()
         await runtime.shutdown()
 
 
@@ -2610,6 +2652,45 @@ async def test_an_adapter_save_keeps_the_jobs_status_and_leaves_an_ended_job_alo
         await runtime.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_failed_adapter_save_does_not_publish_its_patch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a successful save updates the exact mapping owned by the running operation."""
+    runtime = await tool_job_runtime(tmp_path)
+    adapter = {"step": "admitted"}
+
+    async def operation() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    def fail(_job: dict[str, object], _payload: object) -> None:
+        msg = "save failed"
+        raise OSError(msg)
+
+    try:
+        await start_job(
+            runtime,
+            "saved",
+            tool_name="tool",
+            depth=0,
+            adapter=adapter,
+            owner=job_owner(),
+            operation=operation,
+        )
+        with monkeypatch.context() as patches:
+            intercept_job_saves(patches, before=fail)
+            with pytest.raises(OSError, match="save failed"):
+                await runtime.save_adapter("saved", step="started")
+        assert runtime.owns_execution("saved", adapter)
+        assert runtime._entries["saved"].job.adapter is adapter
+        assert adapter == {"step": "admitted"}
+
+        await runtime.save_adapter("saved", other="kept")
+        assert runtime._entries["saved"].job.adapter is adapter
+        assert adapter == (await saved_jobs(tmp_path))["saved"].adapter == {"step": "admitted", "other": "kept"}
+    finally:
+        await runtime.shutdown()
+
+
 async def _start_done(
     runtime: ToolJobRuntime,
     job_id: str,
@@ -2630,8 +2711,10 @@ async def _start_done(
 @asynccontextmanager
 async def _job_tools_harness(
     tmp_path: Path,
+    *,
+    grant: Callable[[runtime_module.BackgroundJob], runtime_module.JobGrant] = lambda _job: "allowed",
 ) -> AsyncIterator[tuple[ToolJobRuntime, ToolExecutionIdentity, JobTools]]:
-    runtime, paths = await tool_job_runtime(tmp_path), _runtime_paths(tmp_path)
+    runtime, paths = await tool_job_runtime(tmp_path, grant=grant), _runtime_paths(tmp_path)
     config = Config(
         background_tool_jobs=BackgroundToolJobsConfig(enabled=True),
         agents={"leader": AgentConfig(display_name="Leader")},
@@ -2646,6 +2729,27 @@ async def _job_tools_harness(
     finally:
         release_background_tool_jobs(paths, instance)
         await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_job_wait_marks_pending_access_without_output(tmp_path: Path) -> None:
+    """The management tool does not disclose an ended job's output until its grant resolves."""
+    access: runtime_module.JobGrant = "allowed"
+    async with _job_tools_harness(tmp_path, grant=lambda _job: access) as (runtime, owner, tools):
+        job_id = "a" * 64
+        await _start_done(runtime, job_id, owner, "paid" * 200)
+        access = "pending"
+
+        result = await tools.job(action="wait", job_id=job_id)
+        assert isinstance(result, str)
+        handle = json.loads(result)
+        assert (handle["status"], handle["access"], handle["summary"], handle["summary_truncated"]) == (
+            "completed",
+            "pending",
+            None,
+            False,
+        )
+        assert "paid" not in result
 
 
 @pytest.mark.asyncio

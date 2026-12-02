@@ -1,5 +1,7 @@
 """Shared constants and runtime path helpers for the mindroom package."""
 
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -192,6 +194,20 @@ class RuntimePaths:
         """Snapshot both layers, including mapping proxies backed by a caller's mutable dict."""
         object.__setattr__(self, "process_env", MappingProxyType(dict(self.process_env)))
         object.__setattr__(self, "env_file_values", MappingProxyType(dict(self.env_file_values)))
+
+    def __reduce__(
+        self,
+    ) -> tuple[type[RuntimePaths], tuple[Path, Path, Path, Path, Path | None, dict[str, str], dict[str, str]]]:
+        """Pickle and copy via the constructor, restoring read-only env layers without the cached digest."""
+        return type(self), (
+            self.config_path,
+            self.config_dir,
+            self.env_path,
+            self.storage_root,
+            self.control_state_root,
+            dict(self.process_env),
+            dict(self.env_file_values),
+        )
 
     @overload
     def env_value(self, name: str, *, default: str) -> str: ...
