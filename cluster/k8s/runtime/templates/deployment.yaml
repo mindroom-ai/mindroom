@@ -167,13 +167,13 @@ spec:
             - name: {{ include "mindroom-runtime.storageVolumeName" . }}
               mountPath: {{ .Values.storage.mountPath }}
         # Kubelet waits for the TCP bind before starting the sandbox runner.
-        - name: api-proxy
+        - name: api-socket-holder
           restartPolicy: Always
           image: {{ include "mindroom-runtime.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["tini", "--", "/app/.venv/bin/python", "-P", "-s", "-m", "mindroom.api.tcp_uds_proxy", "--listen-host", {{ .Values.runtime.apiHost | quote }}, "--listen-port", {{ .Values.runtime.apiPort | quote }}, "--uds", "/run/mindroom-api/api.sock"]
+          command: ["tini", "--", "/app/.venv/bin/python", "-P", "-s", "-m", "mindroom.api.api_socket_holder", "--listen-host", {{ .Values.runtime.apiHost | quote }}, "--listen-port", {{ .Values.runtime.apiPort | quote }}, "--control-socket", "/run/mindroom-api/holder.sock"]
           startupProbe:
-            tcpSocket: { port: {{ .Values.runtime.apiPort }} }
+            exec: { command: ["test", "-S", "/run/mindroom-api/holder.sock"] }
             periodSeconds: 1
             timeoutSeconds: 2
             failureThreshold: 30
@@ -203,8 +203,8 @@ spec:
             - --api-port
             - {{ .Values.runtime.apiPort | quote }}
             {{- if eq .Values.workers.backend "static_runner" }}
-            - --api-uds
-            - /run/mindroom-api/api.sock
+            - --api-socket-holder
+            - /run/mindroom-api/holder.sock
             {{- end }}
             {{- if $bootstrap.path }}
             - --bootstrap-config-bundle

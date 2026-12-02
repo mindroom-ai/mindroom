@@ -19,6 +19,7 @@ from tests.api.conftest import trusted_upstream_env, trusted_upstream_headers
 from tests.runtime_fakes import bind_test_embedded_runtime
 
 if TYPE_CHECKING:
+    import socket
     from collections.abc import Iterator
     from pathlib import Path
 
@@ -325,8 +326,9 @@ async def test_embedded_api_binds_and_clears_live_sources(
     shutdown_requested = asyncio.Event()
     shutdown_requested.set()
 
-    async def serve(server: object) -> None:
+    async def serve(server: object, *, sockets: list[socket.socket] | None) -> None:
         del server
+        assert sockets is None
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
             response = await client.get("/api/responses/activity")
         assert response.status_code == 200

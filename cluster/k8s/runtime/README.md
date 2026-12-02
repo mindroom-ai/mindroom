@@ -850,7 +850,7 @@ workers:
   `apiAuth.allowUnauthenticatedPrimary: true` removes the key and is unsafe unless other primary API authentication is configured.
 - Set `workers.sandbox.credentialsEncryptionKey.existingSecret` when encrypted credential storage is enabled so the primary runtime receives the Secret-backed key.
 - `workers.backend: static_runner` adds a sandbox-runner sidecar to the runtime pod.
-  It requires Kubernetes native sidecars (enabled by default in 1.29+), so the API port stays reserved across primary-container restarts.
+  It requires Kubernetes native sidecars (enabled by default in 1.29+), so the API port stays reserved across primary-container restarts and the primary still sees the original TCP peer address.
   The sidecar never receives the credentials encryption key, and saved settings for each proxied tool reach it as per-call leases from the primary.
   From the storage PVC it mounts only the `agents`, `private_instances`, and `shared_directories` directories read-write over its own `sandbox-runner` directory, so agent workspaces and shared directories persist while the credential store, Matrix state, and the primary's config stay out of reach.
   It mounts neither the config ConfigMap nor a file-sourced config; each request carries the allowlisted config fields the runner resolves.

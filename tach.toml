@@ -4174,12 +4174,13 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.api.startup_probes"
-depends_on = ["mindroom.startup_errors"]
+depends_on = ["mindroom.api.api_socket_holder", "mindroom.startup_errors"]
 visibility = ["mindroom.cli.main", "mindroom.orchestrator"]
 
 [[modules]]
-path = "mindroom.api.tcp_uds_proxy"
+path = "mindroom.api.api_socket_holder"
 depends_on = []
+visibility = ["mindroom.api.startup_probes", "mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.api.skills"
@@ -5535,6 +5536,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
+    "mindroom.api.api_socket_holder",
     "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.api.app_state",
     "mindroom.agent_cli.session",

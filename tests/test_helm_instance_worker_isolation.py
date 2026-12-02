@@ -3474,67 +3474,71 @@ def test_runtime_chart_dedicated_workers_skip_static_runner_storage() -> None:
 
     assert [container["name"] for container in pod_spec["containers"]] == ["mindroom"]
     assert "initContainers" not in pod_spec
-    assert "--api-uds" not in pod_spec["containers"][0]["command"]
+    assert "--api-socket-holder" not in pod_spec["containers"][0]["command"]
     assert all(volume["name"] != "api-socket" for volume in pod_spec["volumes"])
 
 
-@pytest.mark.parametrize("chart", ["instance", "runtime"])
-def test_static_runner_api_socket_is_private_to_runtime_and_native_sidecar(chart: str) -> None:
+@pytest.mark.parametrize(
+    ("chart", "host", "port"),
+    [("instance", "0.0.0.0", 8765), ("runtime", "127.0.0.1", 18765), ("runtime", "::", 18765)],  # noqa: S104
+)
+def test_static_runner_api_socket_is_private_to_runtime_and_native_sidecar(chart: str, host: str, port: int) -> None:
     """A native sidecar startup probe reserves the external port before the worker can bind it."""
     if chart == "instance":
         deployment = _resource(_render_instance_chart(), "Deployment", "mindroom-demo")
-        host, port = "0.0.0.0", 8765  # noqa: S104  # Render only; no socket is bound.
     else:
         deployment = _resource(
-            _render_runtime_chart("workers.backend=static_runner", "runtime.apiHost=::", "runtime.apiPort=18765"),
+            _render_runtime_chart(
+                "workers.backend=static_runner",
+                f"runtime.apiHost={host}",
+                f"runtime.apiPort={port}",
+            ),
             "Deployment",
             "mindroom-runtime",
         )
-        host, port = "::", 18765
-
-    proxy = _init_container(deployment, "api-proxy")
+    holder = _init_container(deployment, "api-socket-holder")
     mindroom = _container(deployment, "mindroom")
     runner = _container(deployment, "sandbox-runner")
     mount = {"name": "api-socket", "mountPath": "/run/mindroom-api"}
-    socket_path = "/run/mindroom-api/api.sock"
-    assert proxy["restartPolicy"] == "Always"
-    assert proxy["startupProbe"] == {
-        "tcpSocket": {"port": port},
+    socket_path = "/run/mindroom-api/holder.sock"
+    assert holder["restartPolicy"] == "Always"
+    assert holder["startupProbe"] == {
+        "exec": {"command": ["test", "-S", socket_path]},
         "periodSeconds": 1,
         "timeoutSeconds": 2,
         "failureThreshold": 30,
     }
-    assert proxy["command"] == [
+    assert holder["command"] == [
         "tini",
         "--",
         "/app/.venv/bin/python",
         "-P",
         "-s",
         "-m",
-        "mindroom.api.tcp_uds_proxy",
+        "mindroom.api.api_socket_holder",
         "--listen-host",
         host,
         "--listen-port",
         str(port),
-        "--uds",
+        "--control-socket",
         socket_path,
     ]
-    assert proxy["image"] == mindroom["image"]
-    assert proxy["imagePullPolicy"] == mindroom["imagePullPolicy"]
-    assert proxy["securityContext"] == mindroom["securityContext"]
-    assert proxy["volumeMounts"] == [mount]
+    assert holder["image"] == mindroom["image"]
+    assert holder["imagePullPolicy"] == mindroom["imagePullPolicy"]
+    assert holder["securityContext"] == mindroom["securityContext"]
+    assert holder["volumeMounts"] == [mount]
     assert mount in mindroom["volumeMounts"]
     assert all(item["name"] != "api-socket" for item in runner["volumeMounts"])
     assert _volumes_by_name(deployment)["api-socket"]["emptyDir"] == {"sizeLimit": "1Mi"}
     assert next(entry["containerPort"] for entry in mindroom["ports"] if entry["name"] == "api") == port
     assert all(mindroom[f"{probe}Probe"]["httpGet"]["port"] == "api" for probe in ("startup", "readiness", "liveness"))
     if chart == "instance":
-        assert _env_by_name(mindroom)["MINDROOM_API_UDS"]["value"] == socket_path
-        assert proxy["resources"]["requests"]["ephemeral-storage"] == "64Mi"
-        assert "ephemeral-storage" in proxy["resources"]["limits"]
+        assert _env_by_name(mindroom)["MINDROOM_API_SOCKET_HOLDER"]["value"] == socket_path
+        assert holder["resources"]["requests"]["ephemeral-storage"] == "64Mi"
+        assert "ephemeral-storage" in holder["resources"]["limits"]
     else:
         command = mindroom["command"]
-        assert command[command.index("--api-uds") + 1] == socket_path
+        assert command[command.index("--api-socket-holder") + 1] == socket_path
 
 
 def test_runtime_chart_runs_runtime_image_containers_as_non_root() -> None:

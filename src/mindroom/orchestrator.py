@@ -10,7 +10,6 @@ from contextlib import AbstractAsyncContextManager, ExitStack, contextmanager, s
 from contextvars import Context
 from dataclasses import dataclass, field
 from functools import partial
-from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, cast, overload
 from uuid import uuid4
 
@@ -20,8 +19,9 @@ from mindroom.agent_cli.session import TurnToolRegistry
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex, RefreshOutcome
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
 from mindroom.agents import ensure_default_agent_workspaces
+from mindroom.api.api_socket_holder import borrow_listening_sockets
 from mindroom.api.app_state import EmbeddedRuntime
-from mindroom.api.startup_probes import prepare_api_socket, serve_startup_probes, unlink_api_socket
+from mindroom.api.startup_probes import serve_startup_probes
 from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.manager import approval_card_store, initialize_approval_store
 from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
@@ -166,7 +166,7 @@ from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceTh
 if TYPE_CHECKING:
     import socket
     from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
-    from os import stat_result
+    from pathlib import Path
     from types import FrameType
 
     import nio
@@ -246,24 +246,16 @@ class _SignalAwareUvicornServer(uvicorn.Server):
         self._shutdown_requested = shutdown_requested
         self._on_started = on_started
         self.received_signal_name: str | None = None
-        self.uds_identity: stat_result | None = None
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         """Publish the API address only after Uvicorn successfully binds it."""
         await super().startup(sockets=sockets)
         if not self.started:
             return
-        if self.config.uds is not None:
-            path = Path(self.config.uds)
-            self.uds_identity = path.lstat()
-            path.chmod(0o600)
-            # Clients still connect to the proxy's advertised TCP address.
-            bound_host, bound_port = self.config.host, self.config.port
-        else:
-            listeners = self.servers[0].sockets
-            assert listeners is not None
-            bound_address = cast("tuple[str, int] | tuple[str, int, int, int]", listeners[0].getsockname())
-            bound_host, bound_port = bound_address[:2]
+        listeners = self.servers[0].sockets
+        assert listeners is not None
+        bound_address = cast("tuple[str, int] | tuple[str, int, int, int]", listeners[0].getsockname())
+        bound_host, bound_port = bound_address[:2]
         set_api_server_address(bound_host, bound_port)
         if self._on_started is not None:
             await self._on_started(bound_host, bound_port)
@@ -1769,7 +1761,7 @@ async def _run_api_server(
     orchestrator: _MultiAgentOrchestrator,
     shutdown_requested: asyncio.Event,
     *,
-    api_uds: Path | None = None,
+    api_socket_holder: Path | None = None,
 ) -> None:
     """Serve the bundled dashboard/API, lending it the runtime's shared state for exactly as long as it serves."""
     from mindroom.api import main as api_main  # noqa: PLC0415
@@ -1789,7 +1781,6 @@ async def _run_api_server(
         api_main.app,
         host=host,
         port=port,
-        uds=str(api_uds) if api_uds is not None else None,
         log_level=log_level.lower(),
         ws="websockets-sansio",
     )
@@ -1800,9 +1791,17 @@ async def _run_api_server(
 
     server = _SignalAwareUvicornServer(config, shutdown_requested, on_started=on_started)
     logger.info("embedded_api_server_starting", **api_server.log_context())
+    sockets = None
     try:
-        if api_uds is not None:
-            prepare_api_socket(api_uds)
+        if api_socket_holder is not None:
+            try:
+                sockets = borrow_listening_sockets(api_socket_holder)
+            except OSError as exc:
+                _raise_embedded_api_server_exit(
+                    api_server,
+                    reason=f"cannot borrow listeners from {api_socket_holder}",
+                    cause=exc,
+                )
         try:
             async with (
                 # The broker reads the API's committed config, so service edits apply without a restart.
@@ -1835,17 +1834,18 @@ async def _run_api_server(
                     log_level=log_level,
                 ),
             ):
-                await server.serve()
+                await server.serve(sockets=sockets)
         except SystemExit as exc:
             _raise_embedded_api_server_exit(api_server, reason="server.serve() raised SystemExit", cause=exc)
     finally:
+        for sock in sockets or ():
+            with suppress(OSError):
+                sock.close()
         # The script gateway's address first, so no script call reaches a broker the API no longer exposes.
         await script_runtime.unbind_api()
         unbind_room_members(api_main.app)
         api_main.unbind_embedded_runtime(api_main.app)
         clear_api_server_address()
-        if api_uds is not None and server.uds_identity is not None:
-            unlink_api_socket(api_uds, server.uds_identity)
     shutdown_expected = shutdown_requested.is_set()
     logger.info(
         "embedded_api_server_serve_returned",
@@ -2138,7 +2138,7 @@ async def main(
     api: bool = True,
     api_port: int = 8765,
     api_host: str = "0.0.0.0",  # noqa: S104
-    api_uds: Path | None = None,
+    api_socket_holder: Path | None = None,
 ) -> None:
     """Main entry point for the multi-agent bot system; one runtime per storage root.
 
@@ -2150,7 +2150,14 @@ async def main(
         msg = f"Another MindRoom is already running with the storage at {runtime_paths.storage_root}"
         raise PermanentStartupError(msg)
     try:
-        await _run_runtime(log_level, runtime_paths, api=api, api_port=api_port, api_host=api_host, api_uds=api_uds)
+        await _run_runtime(
+            log_level,
+            runtime_paths,
+            api=api,
+            api_port=api_port,
+            api_host=api_host,
+            api_socket_holder=api_socket_holder,
+        )
     finally:
         release_file_lock(runtime_lock)
 
@@ -2162,7 +2169,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
     api: bool,
     api_port: int,
     api_host: str,
-    api_uds: Path | None = None,
+    api_socket_holder: Path | None = None,
 ) -> None:
     """Run the multi-agent bot system until it stops."""
     orchestrator: _MultiAgentOrchestrator | None = None
@@ -2207,7 +2214,12 @@ async def _run_runtime(  # noqa: C901, PLR0915
                 before_conversion=(
                     partial(
                         probes.enter_context,
-                        serve_startup_probes(api_host, api_port, detail="Converting conversation storage", uds=api_uds),
+                        serve_startup_probes(
+                            api_host,
+                            api_port,
+                            detail="Converting conversation storage",
+                            socket_holder=api_socket_holder,
+                        ),
                     )
                     if api
                     else None
@@ -2240,7 +2252,14 @@ async def _run_runtime(  # noqa: C901, PLR0915
 
         if api:
             api_task = asyncio.create_task(
-                _run_api_server(api_host, api_port, log_level, orchestrator, shutdown_requested, api_uds=api_uds),
+                _run_api_server(
+                    api_host,
+                    api_port,
+                    log_level,
+                    orchestrator,
+                    shutdown_requested,
+                    api_socket_holder=api_socket_holder,
+                ),
                 name="api_server",
             )
         elif egress_broker_enabled(runtime_paths):

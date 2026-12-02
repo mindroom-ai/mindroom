@@ -6,19 +6,17 @@ import errno
 import json
 import socket
 import threading
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from os.path import samestat
-from pathlib import Path
-from stat import S_ISSOCK
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+from mindroom.api.api_socket_holder import borrow_listening_sockets
 from mindroom.startup_errors import PermanentStartupError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from os import stat_result
+    from pathlib import Path
 
 
 class _ProbeHandler(BaseHTTPRequestHandler):
@@ -48,45 +46,50 @@ class _ProbeHandler(BaseHTTPRequestHandler):
 
 
 class _ProbeServer(ThreadingHTTPServer):
-    def __init__(self, family: socket.AddressFamily, address: tuple | str, detail: str) -> None:
+    def __init__(self, family: socket.AddressFamily, address: tuple, detail: str) -> None:
         self.address_family = family
         self.detail = detail
-        # Binding is deferred to the caller; our server_bind also handles Unix paths.
-        super().__init__(address, _ProbeHandler, bind_and_activate=False)  # ty: ignore[invalid-argument-type]
+        # The caller either binds the socket or replaces it with a borrowed listener.
+        super().__init__(address, _ProbeHandler, bind_and_activate=False)
 
     def server_bind(self) -> None:
-        if self.address_family == socket.AF_UNIX:
-            self.socket.bind(self.server_address)
-            return  # HTTPServer.server_bind assumes a TCP host and port.
         # Like asyncio's create_server behind Uvicorn, an IPv6 listener leaves IPv4 to its own listener.
         if self.address_family == socket.AF_INET6:
             self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         super().server_bind()
 
 
-def prepare_api_socket(uds: Path) -> None:
-    """Create the API socket directory and discard a socket left by an unclean exit."""
-    uds.parent.mkdir(parents=True, exist_ok=True)
-    with suppress(FileNotFoundError):
-        if S_ISSOCK(uds.lstat().st_mode):
-            uds.unlink()
-
-
-def unlink_api_socket(uds: Path, identity: stat_result) -> None:
-    """Remove the API socket only if the path still names the one we bound."""
-    with suppress(FileNotFoundError):
-        if samestat(uds.lstat(), identity):
-            uds.unlink()
-
-
 def _start_probe_server(server: _ProbeServer, servers: ExitStack) -> None:
-    server.server_activate()
     threading.Thread(target=server.serve_forever, name="startup_probes", daemon=True).start()
     servers.callback(server.shutdown)
 
 
+def _start_borrowed_probes(socket_holder: str | Path, detail: str, servers: ExitStack) -> None:
+    try:
+        sockets = borrow_listening_sockets(socket_holder)
+        for sock in sockets:
+            servers.callback(sock.close)
+        for sock in sockets:
+            # Uvicorn leaves the underlying open file description nonblocking across restarts.
+            sock.setblocking(True)
+            server = _ProbeServer(sock.family, sock.getsockname(), detail)
+            server.socket.close()
+            server.socket = sock
+            servers.callback(server.server_close)
+            _start_probe_server(server, servers)
+    except OSError as exc:
+        msg = f"Cannot borrow API listeners from {socket_holder} ({exc.strerror or exc}); check --api-socket-holder."
+        raise PermanentStartupError(msg) from exc
+
+
 @contextmanager
-def serve_startup_probes(host: str, port: int, *, detail: str, uds: str | Path | None = None) -> Iterator[None]:
+def serve_startup_probes(
+    host: str,
+    port: int,
+    *,
+    detail: str,
+    socket_holder: str | Path | None = None,
+) -> Iterator[None]:
     """Serve `/api/health` and a `/api/ready` not ready for ``detail`` on the API address until the block exits.
 
     Container probes then see a live process that is waiting, for pairing or for the conversation storage conversion,
@@ -94,19 +97,8 @@ def serve_startup_probes(host: str, port: int, *, detail: str, uds: str | Path |
     before the wait.
     """
     with ExitStack() as servers:
-        if uds is not None:
-            path = Path(uds)
-            try:
-                prepare_api_socket(path)
-                server = _ProbeServer(socket.AF_UNIX, str(path), detail)
-                servers.callback(server.server_close)
-                server.server_bind()
-                servers.callback(unlink_api_socket, path, path.lstat())
-                path.chmod(0o600)
-                _start_probe_server(server, servers)
-            except OSError as exc:
-                msg = f"Cannot listen on the API socket {path} ({exc.strerror or exc}); change --api-uds or pass --no-api."
-                raise PermanentStartupError(msg) from exc
+        if socket_holder is not None:
+            _start_borrowed_probes(socket_holder, detail, servers)
             yield
             return
         try:
@@ -136,6 +128,7 @@ def serve_startup_probes(host: str, port: int, *, detail: str, uds: str | Path |
                     if exc.errno == errno.EADDRNOTAVAIL:
                         continue
                     raise
+                server.server_activate()
                 _start_probe_server(server, servers)
                 listening += 1
             if not listening:

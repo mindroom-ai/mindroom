@@ -194,7 +194,7 @@ Because worker code can reach the host network, `mindroom run` adds a generated 
 
 In Kubernetes the shared runner runs in the MindRoom pod and is reached over `localhost`.
 This is the default `static_runner` mode of both Helm charts; see [Kubernetes Deployment](https://docs.mindroom.chat/deployment/kubernetes/#shared-sidecar-mode) for the chart values and `cluster/k8s/instance/templates/deployment-mindroom.yaml` for the manifest.
-This mode requires Kubernetes native sidecars (enabled by default in 1.29+) so the runner can reach, but cannot take over, the API port when the primary container restarts.
+This mode requires Kubernetes native sidecars (enabled by default in 1.29+) so the runner can reach, but cannot take over, the API port when the primary container restarts; the sidecar reserves the port without proxying traffic.
 
 The sidecar mounts only these parts of the storage PVC:
 

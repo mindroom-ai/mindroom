@@ -247,13 +247,13 @@ spec:
             drop:
               - ALL
       # Kubelet waits for the TCP bind before starting the sandbox runner.
-      - name: api-proxy
+      - name: api-socket-holder
         restartPolicy: Always
         image: {{ .Values.mindroom_image | default "ghcr.io/mindroom-ai/mindroom:latest" }}
         imagePullPolicy: {{ .Values.mindroom_image_pull_policy | default "Always" }}
-        command: ["tini", "--", "/app/.venv/bin/python", "-P", "-s", "-m", "mindroom.api.tcp_uds_proxy", "--listen-host", "0.0.0.0", "--listen-port", "8765", "--uds", "/run/mindroom-api/api.sock"]
+        command: ["tini", "--", "/app/.venv/bin/python", "-P", "-s", "-m", "mindroom.api.api_socket_holder", "--listen-host", "0.0.0.0", "--listen-port", "8765", "--control-socket", "/run/mindroom-api/holder.sock"]
         startupProbe:
-          tcpSocket: { port: 8765 }
+          exec: { command: ["test", "-S", "/run/mindroom-api/holder.sock"] }
           periodSeconds: 1
           timeoutSeconds: 2
           failureThreshold: 30
@@ -284,8 +284,8 @@ spec:
         - containerPort: 8765
           name: api
         env:
-        - name: MINDROOM_API_UDS
-          value: /run/mindroom-api/api.sock
+        - name: MINDROOM_API_SOCKET_HOLDER
+          value: /run/mindroom-api/holder.sock
         - name: OPENAI_API_KEY_FILE
           value: "/etc/secrets/openai_key"
         - name: ANTHROPIC_API_KEY_FILE

@@ -840,7 +840,7 @@ def test_run_validates_config_once_without_pairing_and_revalidates_after_pairing
     """Skipping pairing avoids a duplicate config load while preserving api_port; pairing re-validates refreshed state."""
     monkeypatch.delenv("MINDROOM_PORT", raising=False)
     api_socket = tmp_path / "from-env.sock"
-    monkeypatch.setenv("MINDROOM_API_UDS", str(api_socket))
+    monkeypatch.setenv("MINDROOM_API_SOCKET_HOLDER", str(api_socket))
     config_path = tmp_path / "config.yaml"
     config_path.write_text("agents: {}\nmodels: {}\nrouter:\n  model: default\n", encoding="utf-8")
 
@@ -862,7 +862,7 @@ def test_run_validates_config_once_without_pairing_and_revalidates_after_pairing
     assert result.exit_code == 0, result.output
     assert load_spy.call_count == 1
     bot_main.assert_awaited_once()
-    assert bot_main.await_args.kwargs["api_uds"] == api_socket
+    assert bot_main.await_args.kwargs["api_socket_holder"] == api_socket
     passed_paths = bot_main.await_args.kwargs["runtime_paths"]
     assert passed_paths.env_value("MINDROOM_PORT") == "9876"
 
@@ -887,13 +887,22 @@ def test_run_validates_config_once_without_pairing_and_revalidates_after_pairing
     ):
         result = runner.invoke(
             app,
-            ["run", "--no-api", "--config", str(config_path), "--api-port", "9877", "--api-uds", str(override_socket)],
+            [
+                "run",
+                "--no-api",
+                "--config",
+                str(config_path),
+                "--api-port",
+                "9877",
+                "--api-socket-holder",
+                str(override_socket),
+            ],
         )
 
     assert result.exit_code == 0, result.output
     assert load_spy_paired.call_count == 2
     bot_main_paired.assert_awaited_once()
-    assert bot_main_paired.await_args.kwargs["api_uds"] == override_socket
+    assert bot_main_paired.await_args.kwargs["api_socket_holder"] == override_socket
     refreshed_paths = bot_main_paired.await_args.kwargs["runtime_paths"]
     assert refreshed_paths.env_value("MINDROOM_LOCAL_CLIENT_ID") == "paired_id"
     assert refreshed_paths.env_value("MINDROOM_PORT") == "9877"
