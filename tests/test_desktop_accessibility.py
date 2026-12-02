@@ -626,6 +626,8 @@ def test_mac_set_value_focuses_text_field_and_verifies_result() -> None:
     field = next(element for element in state.elements if element.name == "Save")
 
     backend.set_value(state.app_id, state.state_id, field.index, "published")
+    with pytest.raises(AccessibilityError, match="target element changed"):
+        backend.set_value(state.app_id, state.state_id, field.index, "stale write")
 
     assert services.performed_actions == [("button", "AXPress")]
     assert services.attributes["button"]["value"] == "published"

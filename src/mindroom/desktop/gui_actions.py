@@ -102,6 +102,7 @@ async def execute_semantic_control(
             state_id=state_id,
             element_index=required_int_parameter(parameters, "element_index"),
             value=required_str_parameter(parameters, "value", allow_empty=True),
+            allow_value_change=allow_value_change,
         )
     elif command.action == "scroll_element":
         reject_unexpected_parameters(

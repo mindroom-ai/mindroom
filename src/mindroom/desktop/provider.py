@@ -174,7 +174,15 @@ class DesktopProvider(Protocol):
         """Press one state-scoped semantic element, with optional click count and modifier keys."""
         ...
 
-    def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
+    def set_value(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        value: str,
+        allow_value_change: bool = False,
+    ) -> None:
         """Set one writable state-scoped semantic element."""
         ...
 
@@ -629,12 +637,20 @@ class PyAutoGuiDesktopProvider:
             allow_xpc_panel=fallback_target.allow_xpc_panel,
         )
 
-    def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
+    def set_value(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        value: str,
+        allow_value_change: bool = False,
+    ) -> None:
         """Set one writable semantic value without keyboard emulation."""
         if len(value) > 2000:
             msg = "value must not exceed 2000 characters."
             raise DesktopProviderError(msg)
-        self._accessibility.set_value(app_id, state_id, element_index, value)
+        self._accessibility.set_value(app_id, state_id, element_index, value, allow_value_change=allow_value_change)
 
     def scroll_element(
         self,

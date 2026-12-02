@@ -296,8 +296,17 @@ class FakeProvider:
         else:
             self.calls.append(("click_element", (app_id, state_id, element_index)))
 
-    def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
+    def set_value(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        value: str,
+        allow_value_change: bool = False,
+    ) -> None:
         """Record one semantic value change."""
+        del allow_value_change
         self.calls.append(("set_value", (app_id, state_id, element_index, value)))
 
     def scroll_element(

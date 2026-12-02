@@ -6427,9 +6427,23 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
             self.calls.append(("get_app_state", app_id))
             return backend.get_app_state(app_id, include_elements=include_elements, window_id=window_id)
 
-        def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
-            backend.set_value(app_id, state_id, element_index, value)
-            super().set_value(app_id=app_id, state_id=state_id, element_index=element_index, value=value)
+        def set_value(
+            self,
+            *,
+            app_id: str,
+            state_id: str,
+            element_index: int,
+            value: str,
+            allow_value_change: bool = False,
+        ) -> None:
+            backend.set_value(app_id, state_id, element_index, value, allow_value_change=allow_value_change)
+            super().set_value(
+                app_id=app_id,
+                state_id=state_id,
+                element_index=element_index,
+                value=value,
+                allow_value_change=allow_value_change,
+            )
 
         def select_text(
             self,
@@ -6511,7 +6525,7 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
     provider = _MacBackedProvider()
     bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
 
-    # 1. Selection and typing see the new value without replacing the original ref.
+    # 1. Repeated writes, selection and typing all reuse the original ref.
     await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
     state1 = _response(transport).result["state"]
     field_ref1 = next(el["ref"] for el in state1["elements"] if el["role"] == "AXTextArea")
@@ -6523,6 +6537,7 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
         state_id=state1["state_id"],
         observation="tree",
         steps=[
+            {"action": "set_value", "element_ref": field_ref1, "value": "intermediate"},
             {"action": "set_value", "element_ref": field_ref1, "value": "first query"},
             {"action": "select_text", "element_ref": field_ref1, "text": "query"},
             {"action": "type_text", "element_ref": field_ref1, "text": "typed text"},
@@ -6531,7 +6546,7 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
         ],
     )
     resp1 = _response(transport)
-    assert (resp1.ok, resp1.result["action_completed"], resp1.result["completed_steps"]) == (True, True, 5)
+    assert (resp1.ok, resp1.result["action_completed"], resp1.result["completed_steps"]) == (True, True, 6)
     assert services.attributes["button"]["AXSelectedTextRange"] == (6, 4)
     assert services.focused_element == "button"
 
@@ -6661,11 +6676,25 @@ class _DiffWindowBatchProvider(FakeProvider):
             has_attached_sheet=self.window_sheets[active_wid],
         )
 
-    def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
+    def set_value(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        value: str,
+        allow_value_change: bool = False,
+    ) -> None:
         if ("set_value", self._next_call("set_value")) in self.fail_on_call:
             raise self.fail_on_call[("set_value", self.call_counts["set_value"])]
         self.window_values[202] = value
-        super().set_value(app_id=app_id, state_id=state_id, element_index=element_index, value=value)
+        super().set_value(
+            app_id=app_id,
+            state_id=state_id,
+            element_index=element_index,
+            value=value,
+            allow_value_change=allow_value_change,
+        )
 
     def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
         if ("click_element", self._next_call("click_element")) in self.fail_on_call:
@@ -6791,9 +6820,23 @@ def _mac_multi_window_batch_harness(
                 raise AccessibilityWindowChangedError(msg)
             return super().screenshot(app_id=app_id, state_id=state_id)
 
-        def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
-            backend.set_value(app_id, state_id, element_index, value)
-            super().set_value(app_id=app_id, state_id=state_id, element_index=element_index, value=value)
+        def set_value(
+            self,
+            *,
+            app_id: str,
+            state_id: str,
+            element_index: int,
+            value: str,
+            allow_value_change: bool = False,
+        ) -> None:
+            backend.set_value(app_id, state_id, element_index, value, allow_value_change=allow_value_change)
+            super().set_value(
+                app_id=app_id,
+                state_id=state_id,
+                element_index=element_index,
+                value=value,
+                allow_value_change=allow_value_change,
+            )
 
         def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
             fallback = backend.click_element(app_id, state_id, element_index)
@@ -7484,9 +7527,23 @@ def _mac_autowait_cross_pr_harness(
             backend.click_element(app_id, state_id, element_index)
             super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
 
-        def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
-            backend.set_value(app_id, state_id, element_index, value)
-            super().set_value(app_id=app_id, state_id=state_id, element_index=element_index, value=value)
+        def set_value(
+            self,
+            *,
+            app_id: str,
+            state_id: str,
+            element_index: int,
+            value: str,
+            allow_value_change: bool = False,
+        ) -> None:
+            backend.set_value(app_id, state_id, element_index, value, allow_value_change=allow_value_change)
+            super().set_value(
+                app_id=app_id,
+                state_id=state_id,
+                element_index=element_index,
+                value=value,
+                allow_value_change=allow_value_change,
+            )
 
         def keypress(
             self,

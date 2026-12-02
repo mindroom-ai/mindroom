@@ -1410,6 +1410,33 @@ def test_plain_paste_edits_native_selection_in_background_without_clipboard(
     assert workspace.applications[0].activation_options == []
 
 
+@pytest.mark.parametrize("ax_error", [-25205, -25208, -25204])
+def test_plain_paste_falls_back_only_for_unsupported_ax_write(monkeypatch: pytest.MonkeyPatch, ax_error: int) -> None:
+    """An unsupported native write can use the clipboard; an uncertain outcome cannot be retried."""
+    backend, services, _ = _batched_backend()
+    services.attributes["button"].update(role="AXTextArea", settable=True)
+    services.settable_attributes["button"] = {"value", "focused", "AXSelectedText"}
+    services.focused_element = "button"
+    state = backend.get_app_state(APP_ID)
+    native_write = Mock(return_value=ax_error)
+    clipboard_paste = Mock()
+    monkeypatch.setattr(services, "AXUIElementSetAttributeValue", native_write)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
+    monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_args, **_kwargs: 7)
+    monkeypatch.setattr(macos_paste, "paste_with_clipboard", clipboard_paste)
+    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+
+    if ax_error == -25204:  # kAXErrorCannotComplete
+        with pytest.raises(AccessibilityActionOutcomeUnknownError, match="outcome is unknown"):
+            provider.paste(app_id=APP_ID, state_id=state.state_id, text="payload")
+        clipboard_paste.assert_not_called()
+    else:
+        provider.paste(app_id=APP_ID, state_id=state.state_id, text="payload")
+        clipboard_paste.assert_called_once()
+    native_write.assert_called_once_with("button", "AXSelectedText", "payload")
+
+
 def test_plain_paste_stops_if_escape_arrives_during_final_ax_focus_read(monkeypatch: pytest.MonkeyPatch) -> None:
     """An Escape during native paste revalidation must not write the selection or fall back to the clipboard."""
     backend, services, _ = _batched_backend()

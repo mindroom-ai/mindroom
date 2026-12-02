@@ -635,7 +635,15 @@ class AccessibilityBackend(Protocol):
         """Invoke a matching enabled macOS menu item for a Command chord, returning whether it ran."""
         ...
 
-    def set_value(self, app_id: str, state_id: str, element_index: int, value: str) -> None:
+    def set_value(
+        self,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        value: str,
+        *,
+        allow_value_change: bool = False,
+    ) -> None:
         """Set one accessibility value after verifying it is writable."""
         ...
 
@@ -1699,10 +1707,14 @@ class MacAccessibilityBackend:
         if is_interrupted is not None and is_interrupted():
             raise os_safety.UserInterruptedError(input_sent=False)
         error = self._services.AXUIElementSetAttributeValue(reference, selected_text_attr, text)
-        if error != self._services.kAXErrorSuccess:
+        if error not in {
+            self._services.kAXErrorSuccess,
+            getattr(self._services, "kAXErrorAttributeUnsupported", -25205),
+            getattr(self._services, "kAXErrorNotImplemented", -25208),
+        }:
             msg = f"macOS accessibility paste returned error {error}; the outcome is unknown."
             raise AccessibilityActionOutcomeUnknownError(msg)
-        return True
+        return error == self._services.kAXErrorSuccess
 
     def perform_menu_shortcut(
         self,
@@ -1991,9 +2003,22 @@ class MacAccessibilityBackend:
             raise AccessibilityError(msg)
         self._focusable_keyboard_target(current, index, typing=typing)
 
-    def set_value(self, app_id: str, state_id: str, element_index: int, value: str) -> None:
+    def set_value(
+        self,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        value: str,
+        *,
+        allow_value_change: bool = False,
+    ) -> None:
         """Set a writable AXValue after refreshing the element reference without raising the app."""
-        current, current_index = self._current_action_state(app_id, state_id, element_index)
+        current, current_index = self._current_action_state(
+            app_id,
+            state_id,
+            element_index,
+            allow_value_change=allow_value_change,
+        )
         reference = self._writable_value_target(current, current_index)
         element = current.public.elements[current_index]
         if element.role in _FOCUS_BEFORE_SET_ROLES and self._services.kAXPressAction in element.actions:
@@ -3235,9 +3260,17 @@ class ScreenshotOnlyAccessibilityBackend:
         del app_id, state_id, keys, target, is_xpc_panel, allow_activation
         return False
 
-    def set_value(self, app_id: str, state_id: str, element_index: int, value: str) -> None:
+    def set_value(
+        self,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        value: str,
+        *,
+        allow_value_change: bool = False,
+    ) -> None:
         """Reject semantic value changes on a screenshot-only backend."""
-        del value
+        del value, allow_value_change
         self.element_for_action(app_id, state_id, element_index)
 
     def perform_action(self, app_id: str, state_id: str, element_index: int, action: str) -> None:
