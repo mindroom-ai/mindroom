@@ -435,7 +435,7 @@ async def test_extension_controller_drops_closed_pending_attach_and_wraps_hub_st
     assert list(controller._pending_attached_chrome_tab_ids) == [202]
 
     fake_page = SimpleNamespace(on=lambda *_args, **_kwargs: None, is_closed=lambda: False)
-    bound_id = controller.bind_new_page(fake_page, attach_dialog_handler=False)  # type: ignore[arg-type]
+    bound_id = controller.bind_new_page(fake_page)  # type: ignore[arg-type]
     assert bound_id == "tid-2"
     assert bound_id in registry.tabs
 

@@ -273,7 +273,7 @@ On a helper that does not advertise `parallel_explicit_targets: true`, send brow
 Sequential `navigate` and `act` calls select the tab they use as the default, but overlapping calls have no guaranteed completion order; after a parallel batch, keep passing `targetId` or `focus` the tab before sending a call without a target.
 If physical `Esc` interrupts a browser action, wait for the interrupted calls to return and take a fresh browser snapshot before resuming (or list tabs if no tab is open); a browser-side effect may already have happened, so do not retry it automatically.
 Esc also blocks further input during browser startup or tab setup, but lets the helper settle that setup within its existing browser timeout.
-A pre-armed JavaScript dialog answer only runs under the same live control grant. Esc, revoke, and Stop Access invalidate the answer; if the tab stays open, you can handle the dialog yourself.
+A pre-armed JavaScript dialog answer only runs under the same live control grant. Revoke and Stop Access invalidate the answer, as does physical Esc during active control. If the tab stays open, you can handle the dialog yourself.
 
 ## Security Model
 

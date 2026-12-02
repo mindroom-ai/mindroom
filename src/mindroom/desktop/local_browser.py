@@ -496,7 +496,7 @@ class LocalPlaywrightDesktopBrowser:
     def _handle_cdp_new_page(self, page: Page) -> None:
         owned = page in self.owned_pages
         if self._extension is not None:
-            self._extension.bind_new_page(page, attach_dialog_handler=owned)
+            self._extension.bind_new_page(page)
         else:
             self.registry.register(page, attach_dialog_handler=owned)
         if not owned and self.owned_pages and callable(getattr(page, "opener", None)):
@@ -511,7 +511,7 @@ class LocalPlaywrightDesktopBrowser:
             opener = await result if inspect.isawaitable(result) else result
             if opener is not None and opener in self.owned_pages:
                 self.owned_pages.add(page)
-                self.registry.register(page, attach_dialog_handler=True)
+                self.registry.register(page, attach_dialog_handler=self._extension is None)
                 await self.install_page_route(page)
 
     async def _attach_cdp_context(self, context: BrowserContext) -> None:
@@ -616,7 +616,7 @@ class LocalPlaywrightDesktopBrowser:
                 if self._mode in {"cdp", "extension"}:
                     await self.install_page_route(page)
                 self.owned_pages.add(page)
-                target_id = self.registry.register(page, attach_dialog_handler=True)
+                target_id = self.registry.register(page, attach_dialog_handler=self._extension is None)
                 self.registry.active_target_id = target_id
                 return self.registry.tabs[target_id]
             except BaseException:

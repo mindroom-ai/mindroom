@@ -26,6 +26,7 @@ import pytest
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from mindroom.browser import page_controller as pc
 from mindroom.browser.destination_proxy import PROXIED_WEBRTC_ONLY_ARG, RELAY_ONLY_PROXY_BYPASS
 from mindroom.browser.fetch_guard import (
     continue_or_abort_browser_fetch,
@@ -2308,6 +2309,66 @@ async def test_local_browser_cdp_allow_loopback_guards_http_and_websocket(
             else ws_route.close.assert_awaited_once_with(code=1008, reason="Destination blocked")
         )
     await cdp_loopback.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_extension_detach_does_not_answer_kept_tab_dialog(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    disconnect: bool,
+) -> None:
+    """Only the extension decides which tabs to close; neither detach path answers their dialogs."""
+    context = _FakeContext()
+    browser = _FakeBrowser([context])
+    manager = _FakePlaywrightManager(cdp_browser=browser)
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+    provider = LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path)
+    extension = provider._extension
+    assert extension is not None
+    unkept: list[_FakePage] = []
+
+    async def stop_relay(*, close_agent_tabs: bool) -> None:
+        if close_agent_tabs:
+            for page in unkept:
+                await page.close()
+
+    relay = SimpleNamespace(peer=SimpleNamespace(connected=True), stop=AsyncMock(side_effect=stop_relay))
+
+    async def start_relay(**_kwargs: object) -> str:
+        monkeypatch.setattr(extension, "relay", relay)
+        return "ws://127.0.0.1:9222"
+
+    monkeypatch.setattr(extension, "start_relay", start_relay)
+    try:
+        kept = await provider.open_tab(focus=False)
+        await provider.open_tab(focus=False)
+        kept_page, agent_page = context.pages
+        unkept.extend(context.pages)
+        unkept.remove(kept_page)  # Chrome's Keep Tab action does not change the Python handle.
+        dialog = SimpleNamespace(
+            type="prompt",
+            message="Fixture prompt",
+            default_value="",
+            accept=AsyncMock(),
+            dismiss=AsyncMock(),
+        )
+        pc.arm_dialog(kept, accept=True, prompt_text="fixture-answer", may_answer=lambda: False)
+        kept_page.emit("dialog", dialog)
+        await asyncio.sleep(0)
+        assert kept.active_dialog is not None  # No simulated human dismissal before teardown.
+
+        if disconnect:
+            browser.emit("disconnected")
+        await provider.close()
+        relay.stop.assert_awaited_once_with(close_agent_tabs=not disconnect)
+        assert agent_page.is_closed() is (not disconnect)
+        assert not kept_page.is_closed()
+        dialog.accept.assert_not_awaited()
+        dialog.dismiss.assert_not_awaited()
+    finally:
+        await provider.close()
 
 
 @pytest.mark.asyncio

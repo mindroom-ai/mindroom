@@ -124,10 +124,10 @@ class ExtensionBrowserController:
             target_id = uuid4().hex[:12]
         return target_id
 
-    def bind_new_page(self, page: Page, *, attach_dialog_handler: bool) -> str:
-        """Register one newly attached Playwright ``Page`` while preserving any pre-assigned ``targetId``."""
+    def bind_new_page(self, page: Page) -> str:
+        """Preserve the target ID without taking ownership of tab teardown from the extension."""
         if any(tab.page is page for tab in self._registry.tabs.values()):
-            return self._registry.register(page, attach_dialog_handler=attach_dialog_handler)
+            return self._registry.register(page, attach_dialog_handler=False)
         chrome_tab_id = (
             self._pending_attached_chrome_tab_ids.popleft() if self._pending_attached_chrome_tab_ids else None
         )
@@ -136,11 +136,11 @@ class ExtensionBrowserController:
             self.unattached_tab_ids.pop(existing_tid, None)
             target_id = self._registry.register(
                 page,
-                attach_dialog_handler=attach_dialog_handler,
+                attach_dialog_handler=False,
                 target_id=existing_tid,
             )
         else:
-            target_id = self._registry.register(page, attach_dialog_handler=attach_dialog_handler)
+            target_id = self._registry.register(page, attach_dialog_handler=False)
             if chrome_tab_id is not None:
                 self._chrome_tab_to_target_id[chrome_tab_id] = target_id
                 self._target_id_to_chrome_tab[target_id] = chrome_tab_id
