@@ -139,8 +139,10 @@ function ensureOwnershipLoaded() {
     const handoff = local.status === "fulfilled" ? local.value?.[RELOAD_HANDOFF_STORAGE_KEY] : undefined;
     const savedId = handoff?.instanceId ?? stored?.[INSTANCE_ID_STORAGE_KEY];
     instanceId = typeof savedId === "string" && savedId ? savedId : crypto.randomUUID();
+    if (handoff) {
+      try { await localStorageArea.remove(RELOAD_HANDOFF_STORAGE_KEY); } catch { /* best-effort */ }
+    }
     try {
-      if (handoff) await localStorageArea.remove(RELOAD_HANDOFF_STORAGE_KEY);
       if (instanceId !== stored?.[INSTANCE_ID_STORAGE_KEY]) {
         await sessionStorageArea?.set({ [INSTANCE_ID_STORAGE_KEY]: instanceId });
       }

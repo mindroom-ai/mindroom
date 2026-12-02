@@ -7333,6 +7333,7 @@ depends_on = [
     "mindroom.desktop.local_browser_extension",
     "mindroom.desktop.local_browser_runtime",
     "mindroom.desktop.native_config",
+    "mindroom.logging_config",
 ]
 visibility = [
     "mindroom.desktop.bridge_session",

@@ -44,8 +44,7 @@ class ExtensionBrowserController:
         self.unattached_tab_ids: dict[str, int] = {}
         self._chrome_tab_to_target_id: dict[int, str] = {}
         self._target_id_to_chrome_tab: dict[str, int] = {}
-        self._owned_target_ids: set[str] = set()
-        self._known_ownership_target_ids: set[str] = set()
+        self._target_ownership: dict[str, bool] = {}
         self._pending_attached_chrome_tabs: deque[tuple[int, bool | None]] = deque()
         self._attach_lock = asyncio.Lock()
         self._pending_bind_chrome_tab_id: int | None = None
@@ -140,22 +139,11 @@ class ExtensionBrowserController:
 
     def is_target_owned(self, target_id: str) -> bool:
         """Return the last ownership reported by Chrome for a known target."""
-        return target_id in self._owned_target_ids
+        return self._target_ownership.get(target_id, False)
 
     def has_known_ownership(self, target_id: str) -> bool:
         """Return whether Chrome has confirmed ownership for this target."""
-        return target_id in self._known_ownership_target_ids
-
-    def _record_ownership(self, target_id: str, *, owned: bool) -> None:
-        self._known_ownership_target_ids.add(target_id)
-        if owned:
-            self._owned_target_ids.add(target_id)
-        else:
-            self._owned_target_ids.discard(target_id)
-
-    def _forget_ownership(self, target_id: str) -> None:
-        self._known_ownership_target_ids.discard(target_id)
-        self._owned_target_ids.discard(target_id)
+        return target_id in self._target_ownership
 
     def bind_new_page(self, page: Page, *, attach_dialog_handler: bool) -> str:
         """Register one newly attached Playwright ``Page`` while preserving any pre-assigned ``targetId``."""
@@ -167,8 +155,8 @@ class ExtensionBrowserController:
         target_id = None
         if chrome_tab_id is not None:
             existing_tid = self._chrome_tab_to_target_id.get(chrome_tab_id)
-            if owned is None and existing_tid is not None and self.has_known_ownership(existing_tid):
-                owned = self.is_target_owned(existing_tid)
+            if owned is None and existing_tid is not None:
+                owned = self._target_ownership.get(existing_tid)
             if (
                 existing_tid is not None
                 and existing_tid in self.unattached_tab_ids
@@ -181,12 +169,12 @@ class ExtensionBrowserController:
                 self.unattached_tab_ids.pop(existing_tid, None)
                 if existing_tid != target_id:
                     self._target_id_to_chrome_tab.pop(existing_tid, None)
-                    self._forget_ownership(existing_tid)
+                    self._target_ownership.pop(existing_tid, None)
                     self._registry.remove(existing_tid)
             self._chrome_tab_to_target_id[chrome_tab_id] = target_id
             self._target_id_to_chrome_tab[target_id] = chrome_tab_id
             if owned is not None:
-                self._record_ownership(target_id, owned=owned)
+                self._target_ownership[target_id] = owned
         effective_owned = attach_dialog_handler or owned is True
         target_id = self._registry.register(page, attach_dialog_handler=effective_owned, target_id=target_id)
         if (
@@ -259,7 +247,7 @@ class ExtensionBrowserController:
         if relay is self.relay:
             self._on_tab_removed(chrome_tab_id)
         else:
-            self._forget_ownership(target_id)
+            self._target_ownership.pop(target_id, None)
             self._registry.remove(target_id)
         return True
 
@@ -268,7 +256,7 @@ class ExtensionBrowserController:
         if target_id is not None and target_id in self._registry.retired_target_ids:
             self.unattached_tab_ids.pop(target_id, None)
             self._target_id_to_chrome_tab.pop(target_id, None)
-            self._forget_ownership(target_id)
+            self._target_ownership.pop(target_id, None)
             target_id = None
         if target_id is None:
             target_id = self._target_id_for_chrome_tab(chrome_tab_id)
@@ -287,7 +275,7 @@ class ExtensionBrowserController:
         if attachable and target_id not in self._registry.tabs:
             target_id = self._remember_unattached_tab(tab_id)
         if target_id is not None:
-            self._record_ownership(target_id, owned=owned)
+            self._target_ownership[target_id] = owned
         return target_id
 
     async def list_tabs(self) -> list[dict[str, Any]]:
@@ -374,7 +362,7 @@ class ExtensionBrowserController:
         if tid is not None:
             self._target_id_to_chrome_tab.pop(tid, None)
             self.unattached_tab_ids.pop(tid, None)
-            self._forget_ownership(tid)
+            self._target_ownership.pop(tid, None)
             self._registry.remove(tid)
 
     async def retire_owned_tabs(self) -> None:
@@ -408,8 +396,7 @@ class ExtensionBrowserController:
         self.unattached_tab_ids.clear()
         self._chrome_tab_to_target_id.clear()
         self._target_id_to_chrome_tab.clear()
-        self._owned_target_ids.clear()
-        self._known_ownership_target_ids.clear()
+        self._target_ownership.clear()
         relay, self.relay = self.relay, None
         return relay
 

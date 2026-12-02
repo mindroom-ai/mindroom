@@ -416,6 +416,29 @@ class SimulatedChromeExtension:
             payload["agentCreated"] = tab_id in self._agent_created_tabs
         await self._uds_send({"t": "event", "method": "extension.userAttachTab", "params": [payload]})
 
+    async def attach_agent_popup(self, opener_tab_id: int, url: str) -> None:
+        """Report a real popup using the extension's v1.2 ownership metadata."""
+        assert opener_tab_id in self._agent_created_tabs
+        opener_id = self._tab_to_target[opener_tab_id]
+
+        def popup_tabs() -> list[int]:
+            return [
+                self._target_to_tab[target_id]
+                for target_id, info in self._target_infos.items()
+                if info.get("openerId") == opener_id and info.get("url") == url
+            ]
+
+        await wait_for_condition(lambda: bool(popup_tabs()))
+        [tab_id] = popup_tabs()
+        self._agent_created_tabs.add(tab_id)
+        payload = {
+            "tabId": tab_id,
+            "openerTabId": opener_tab_id,
+            "targetInfo": await self._attach_tab_cdp(tab_id),
+            "agentCreated": True,
+        }
+        await self._uds_send({"t": "event", "method": "chrome.tabs.onPopupAttached", "params": [payload]})
+
     async def navigate_as_user(self, tab_id: int, url: str) -> None:
         """Navigate directly in Chromium without announcing the tab to the relay."""
         await self._attach_tab_cdp(tab_id)

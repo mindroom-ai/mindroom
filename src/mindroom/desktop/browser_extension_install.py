@@ -147,11 +147,13 @@ def build_chrome_web_store_zip(output_path: Path, *, source_dir: Path | None = N
         msg = "Chrome Web Store packaging does not allow host_permissions or content_scripts."
         raise ValueError(msg)
     output = output_path.absolute()
-    files = {
-        file.relative_to(src).as_posix(): file
-        for file in src.rglob("*")
-        if file.is_file() and file.absolute() != output
-    }
+    files = {}
+    for file in src.rglob("*"):
+        rel = file.relative_to(src)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        if file.is_file() and file.absolute() != output:
+            files[rel.as_posix()] = file
     icons = manifest.get("icons")
     action = manifest.get("action")
     action_icon = action.get("default_icon") if isinstance(action, dict) else None

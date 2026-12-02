@@ -6,7 +6,7 @@ import asyncio
 import inspect
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
-from weakref import WeakSet
+from weakref import WeakKeyDictionary, WeakSet
 
 from mindroom.browser import page_controller as pc
 from mindroom.browser.destination_proxy import (
@@ -40,6 +40,7 @@ from mindroom.desktop.local_browser_runtime import (
     validate_local_browser_url,
 )
 from mindroom.desktop.native_config import NativeBrowserConfig, NativeConfigError, validate_local_cdp_url
+from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
 _async_playwright: Callable[[], Any] | None = None
 
 _LOCAL_BROWSER_MODES = frozenset({"extension", "profile", "cdp"})
+logger = get_logger(__name__)
 
 
 def _preserve_unarmed_dialog(_dialog: Dialog) -> None:
@@ -116,7 +118,7 @@ class LocalPlaywrightDesktopBrowser:
         self._watched_context_ids: set[int] = set()
         self.owned_pages: WeakSet[Page] = WeakSet()
         self._guarded_pages: WeakSet[Page] = WeakSet()
-        self._page_guard_lock = asyncio.Lock()
+        self._guard_tasks: WeakKeyDictionary[Page, asyncio.Task[None]] = WeakKeyDictionary()
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._reset_cleanup: asyncio.Task[None] | None = None
         self.registry = pc.BrowserTabRegistry(
@@ -240,8 +242,13 @@ class LocalPlaywrightDesktopBrowser:
     def _spawn_background_task(self, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
         task = asyncio.create_task(coro)
         self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        task.add_done_callback(self._finish_background_task)
         return task
+
+    def _finish_background_task(self, task: asyncio.Task[None]) -> None:
+        self._background_tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.debug("desktop_browser_background_task_failed", error=str(error))
 
     async def run_dispatched[T](self, action: str, call: Awaitable[T]) -> T:
         """Await one post-dispatch Playwright call with timeout and outcome-unknown error mapping."""
@@ -423,6 +430,9 @@ class LocalPlaywrightDesktopBrowser:
         self._watched_context_ids.clear()
         self.owned_pages.clear()
         self._guarded_pages.clear()
+        for task in self._guard_tasks.values():
+            task.cancel()
+        self._guard_tasks.clear()
         self.registry.clear(retire=self._extension is None)
         return handles
 
@@ -466,9 +476,16 @@ class LocalPlaywrightDesktopBrowser:
 
     async def install_page_route(self, page: Page) -> None:
         """Install the private-network and loopback fetch/WebSocket guards on one bridge-owned page."""
-        async with self._page_guard_lock:
-            if page in self._guarded_pages:
-                return
+        if page in self._guarded_pages:
+            return
+        if (task := self._guard_tasks.get(page)) is None:
+            task = self._spawn_background_task(self._install_page_guards(page))
+            self._guard_tasks[page] = task
+        # A cancelled action must not interrupt installation for other callers or for the page itself.
+        await asyncio.shield(task)
+
+    async def _install_page_guards(self, page: Page) -> None:
+        try:
             await install_browser_page_guards(
                 page,
                 allow_private_networks=self._allow_private_networks,
@@ -476,6 +493,9 @@ class LocalPlaywrightDesktopBrowser:
                 resolve_hostnames=True,
             )
             self._guarded_pages.add(page)
+        finally:
+            if self._guard_tasks.get(page) is asyncio.current_task():
+                self._guard_tasks.pop(page)
 
     async def _attach_profile_context(self, context: BrowserContext) -> None:
         if id(context) not in self._watched_context_ids:
@@ -501,10 +521,11 @@ class LocalPlaywrightDesktopBrowser:
         owned = page in self.owned_pages
         if self._extension is not None:
             target_id = self._extension.bind_new_page(page, attach_dialog_handler=owned)
-            if self._extension.is_target_owned(target_id):
+            if not owned and self._extension.is_target_owned(target_id):
                 owned = True
                 self.owned_pages.add(page)
                 self.registry.tabs[target_id].owns_tab = True
+                self._spawn_background_task(self.install_page_route(page))
         else:
             self.registry.register(page, attach_dialog_handler=owned)
         if not owned and self.owned_pages and callable(getattr(page, "opener", None)):

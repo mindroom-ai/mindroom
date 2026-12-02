@@ -26,7 +26,7 @@ from mindroom.desktop.native_messaging_framing import (
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Coroutine
     from pathlib import Path
 
 logger = get_logger(__name__)
@@ -73,10 +73,7 @@ class ExtensionPeer:
     attached_tab_ids: set[int] = field(default_factory=set)
     _write_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _pending: dict[str, asyncio.Future[Any]] = field(default_factory=dict, repr=False)
-    _pending_hooks: dict[str, Callable[[Any, ExtensionRPCError | None], None]] = field(
-        default_factory=dict,
-        repr=False,
-    )
+    _pending_hooks: dict[str, Callable[[Any, ExtensionRPCError | None], None]] = field(default_factory=dict, repr=False)
     _disconnected: bool = field(default=False, repr=False)
 
     @property
@@ -183,21 +180,12 @@ def _unlink_stale_unix_socket(socket_path: Path) -> None:
         raise RuntimeError(msg)
 
 
-async def _read_async_frame(reader: asyncio.StreamReader) -> bytes | None:
-    reading_header = True
-    try:
-        header = await reader.readexactly(4)
-        reading_header = False
-        (length,) = struct.unpack("<I", header)
-        if length == 0 or length > MAX_FRAME_BYTES:
-            msg = f"Extension frame length {length} exceeds allowed bounds (1..{MAX_FRAME_BYTES})."
-            raise ValueError(msg)
-        return await reader.readexactly(length)
-    except asyncio.IncompleteReadError as exc:
-        if reading_header and not exc.partial:
-            return None
-        msg = "Unexpected EOF in Unix socket frame."
-        raise EOFError(msg) from exc
+async def _read_async_frame(reader: asyncio.StreamReader) -> bytes:
+    (length,) = struct.unpack("<I", await reader.readexactly(4))
+    if not 1 <= length <= MAX_FRAME_BYTES:
+        msg = f"Extension frame length {length} exceeds allowed bounds (1..{MAX_FRAME_BYTES})."
+        raise ValueError(msg)
+    return await reader.readexactly(length)
 
 
 class BrowserExtensionHub:
@@ -209,6 +197,7 @@ class BrowserExtensionHub:
         )
         self._configured_socket_path = socket_path
         self._bound_socket_path: Path | None = None
+        self._bound_socket_inode: tuple[int, int] | None = None
         self._server: asyncio.AbstractServer | None = None
         self._peers: dict[str, ExtensionPeer] = {}
         self._active_peer_id: str | None = None
@@ -306,6 +295,8 @@ class BrowserExtensionHub:
         ensure_secure_socket_dir(target_path.parent)
         _unlink_stale_unix_socket(target_path)
         self._server = await asyncio.start_unix_server(self._on_client_connected, path=str(target_path))
+        st = os.lstat(target_path)
+        self._bound_socket_inode = (st.st_dev, st.st_ino)
         target_path.chmod(0o600)
         self._bound_socket_path = target_path
         return target_path
@@ -314,26 +305,26 @@ class BrowserExtensionHub:
         """Close the Unix socket server, disconnect all peers, and unlink our socket file."""
         server, self._server = self._server, None
         bound_path, self._bound_socket_path = self._bound_socket_path, None
+        bound_inode, self._bound_socket_inode = self._bound_socket_inode, None
         if server is not None:
             server.close()
-        for peer in list(self._peers.values()):
-            peer.mark_disconnected()
-            peer.writer.close()
-        if server is not None:
             # Also close accepted transports whose client callback/task has not started yet.
             server.abort_clients()
-        while self._client_tasks:
-            tasks = tuple(self._client_tasks)
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            # gather can finish synchronously before an already-done task's callback runs.
-            self._client_tasks.difference_update(tasks)
+        # asyncio normally unlinks on close. Any fallback must finish before yielding and only remove our socket.
+        if bound_path is not None and bound_inode is not None:
+            with suppress(OSError):
+                st = os.lstat(bound_path)
+                if (st.st_dev, st.st_ino) == bound_inode:
+                    bound_path.unlink()
+        for peer in self._peers.values():
+            peer.mark_disconnected()
+        tasks = tuple(self._client_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._client_tasks.difference_update(tasks)
         if server is not None:
             await server.wait_closed()
-        if bound_path is not None:
-            with suppress(OSError):
-                bound_path.unlink(missing_ok=True)
         self._preferred_instance_id = None
         if self._peers or self._active_peer_id is not None:
             had_active, self._active_peer_id = self._active_peer_id is not None, None
@@ -346,9 +337,10 @@ class BrowserExtensionHub:
         if self._server is None:
             writer.close()
             return
-        self._track_client_task(asyncio.create_task(self._serve_client(reader, writer), name="browser_extension_peer"))
+        self._spawn_client_task(self._serve_client(reader, writer), name="browser_extension_peer")
 
-    def _track_client_task(self, task: asyncio.Task[None]) -> None:
+    def _spawn_client_task(self, coro: Coroutine[Any, Any, None], *, name: str) -> None:
+        task = asyncio.create_task(coro, name=name)
         self._client_tasks.add(task)
         task.add_done_callback(self._client_tasks.discard)
 
@@ -359,13 +351,13 @@ class BrowserExtensionHub:
         try:
             if sock is None or not verify_peer_uid(sock):
                 return
-            while (raw := await _read_async_frame(reader)) is not None:
-                parsed = json.loads(raw.decode("utf-8"))
+            while True:
+                parsed = json.loads((await _read_async_frame(reader)).decode("utf-8"))
                 if isinstance(parsed, dict) and (message := reassembler.feed(parsed)) is not None:
                     peer = await self._handle_peer_message(peer, writer, message)
-        except (asyncio.CancelledError, EOFError):
+        except (asyncio.CancelledError, EOFError, ConnectionError, ExtensionPeerDisconnectedError):
             pass
-        except (ExtensionPeerDisconnectedError, OSError, TypeError, ValueError) as exc:
+        except (OSError, TypeError, ValueError) as exc:
             logger.warning("browser_extension_peer_read_error", error=str(exc))
         finally:
             reassembler.clear()
@@ -393,13 +385,12 @@ class BrowserExtensionHub:
             return peer
         if msg_type == "hello":
             return self._register_or_update_peer(peer, writer, message)
-        if peer is None:
-            return None
-        if msg_type == "res" and isinstance(request_id := message.get("id"), str):
-            peer.resolve_response(request_id, message)
-        elif msg_type == "event" and isinstance(method := message.get("method"), str):
-            raw_params = message.get("params")
-            self._handle_peer_event(peer, method, raw_params if isinstance(raw_params, list) else [])
+        if peer is not None:
+            if msg_type == "res" and isinstance(request_id := message.get("id"), str):
+                peer.resolve_response(request_id, message)
+            elif msg_type == "event" and isinstance(method := message.get("method"), str):
+                raw_params = message.get("params")
+                self._handle_peer_event(peer, method, raw_params if isinstance(raw_params, list) else [])
         return peer
 
     def _register_or_update_peer(
@@ -409,11 +400,9 @@ class BrowserExtensionHub:
         hello: dict[str, Any],
     ) -> ExtensionPeer:
         instance_id = _hello_string(hello.get("instanceId"), 128)
-        stale_peers = (
-            [p for p in self._peers.values() if p.instance_id == instance_id]
-            if existing is None and instance_id
-            else []
-        )
+        stale_peers = []
+        if existing is None and instance_id:
+            stale_peers = [peer for peer in self._peers.values() if peer.instance_id == instance_id]
         was_active = any(stale.peer_id == self._active_peer_id for stale in stale_peers)
         peer = existing if existing is not None else ExtensionPeer(peer_id=uuid4().hex[:12], writer=writer)
         self._peers[peer.peer_id] = peer
@@ -450,9 +439,8 @@ class BrowserExtensionHub:
         return peer
 
     def _unregister_peer(self, peer: ExtensionPeer, *, replaced: bool = False) -> None:
-        removed = self._peers.pop(peer.peer_id, None)
         peer.mark_disconnected()
-        if removed is None:
+        if self._peers.pop(peer.peer_id, None) is None:
             return
         active_changed = self._active_peer_id == peer.peer_id
         if active_changed:
@@ -469,9 +457,7 @@ class BrowserExtensionHub:
         self._notify_status()
         if self._server is not None:  # Do not spawn more tasks while stopping.
             for peer in self._peers.values():
-                self._track_client_task(
-                    asyncio.create_task(self._send_hub_info(peer), name="browser_extension_hub_info"),
-                )
+                self._spawn_client_task(self._send_hub_info(peer), name="browser_extension_hub_info")
 
     async def _send_hub_info(self, peer: ExtensionPeer) -> None:
         with suppress(ExtensionPeerDisconnectedError, OSError):

@@ -12,7 +12,7 @@ import stat
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
 from urllib.parse import urlsplit
 
@@ -41,6 +41,9 @@ from tests.test_desktop_local_browser import (
     _probe_page_websocket,
     _stop_cdp_chromium,
 )
+
+if TYPE_CHECKING:
+    from playwright.async_api import Page
 
 _FIXTURE_HTML = """<!doctype html>
 <html>
@@ -340,6 +343,73 @@ async def test_extension_e2e_restores_owned_tab_guards_after_driver_restart(tmp_
     finally:
         server.close()
         await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_page_guard_callers_share_inflight_installation(tmp_path: Path) -> None:
+    """Wait for both guards and finish installing them even if one caller is cancelled."""
+    installing, waiting, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def install_websocket_route(*_args: object) -> None:
+        installing.set()
+        await release.wait()
+
+    route, route_websocket = AsyncMock(), AsyncMock(side_effect=install_websocket_route)
+    page = cast("Page", Mock(route=route, route_web_socket=route_websocket))
+    provider = LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path)
+
+    async def join_installation() -> None:
+        waiting.set()
+        await provider.install_page_route(page)
+
+    try:
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(provider.install_page_route(page))
+            await installing.wait()
+            second = tasks.create_task(join_installation())
+            await waiting.wait()
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert not second.done()
+            release.set()
+    finally:
+        release.set()
+        await provider.close()
+
+    route.assert_awaited_once()
+    route_websocket.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_extension_e2e_guards_new_agent_popup_without_targeting_it(tmp_path: Path) -> None:
+    """A v1.2 popup attach installs both network guards without a browser action targeting the popup."""
+    server_hits: list[bytes] = []
+    server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    base_url = f"http://127.0.0.1:{port}"
+    async with server, extension_e2e_harness(tmp_path, allow_private_networks=False) as (_hub, sim, provider):
+        await provider.ensure_started()
+        context = await provider.primary_context()
+        opener = await context.new_page()
+        [opener_tab_id] = sim.attached_tab_ids
+        popup_url = f"{base_url}/popup"
+        async with context.expect_page() as popup_info:
+            await opener.evaluate("url => { window.open(url); }", popup_url)
+            await sim.attach_agent_popup(opener_tab_id, popup_url)
+        popup = await popup_info.value
+        assert await popup.opener() is opener
+        assert popup in provider.owned_pages
+        await wait_for_condition(lambda: not provider._background_tasks)
+
+        # Probe from the page, bypassing action dispatch; same-origin requests isolate the MindRoom guards.
+        assert (await _probe_page_fetch(popup, f"{base_url}/probe")).startswith("blocked:")
+        assert await _probe_page_websocket(popup, f"ws://127.0.0.1:{port}/ws") == {
+            "event": "close",
+            "code": 1008,
+            "reason": "Destination blocked",
+        }
+        assert not any(b" /probe " in hit or b" /ws " in hit for hit in server_hits)
 
 
 @pytest.mark.asyncio
@@ -922,7 +992,7 @@ _BG_CREATE_ENV_JS = r"""
 const fs = require("fs"), vm = require("vm");
 const assert = require("node:assert/strict");
 
-function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}, groupFailModes = [], sharedTabs, sharedGroups, sessionStore, localStore, onWindowsGet } = {}) {
+function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}, groupFailModes = [], sharedTabs, sharedGroups, sessionStore, localStore, onWindowsGet, failLocalRemove = false } = {}) {
   const tabs = sharedTabs || new Map([[1, { id: 1, windowId: 1, active: true, url: "https://user.example", title: "User Tab" }]]);
   let nextTabId = Math.max(9, ...tabs.keys()) + 1;
   const groups = sharedGroups || new Map(existingGroups.map((g) => [g.id, { ...g }]));
@@ -975,7 +1045,10 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
         await Promise.resolve();
         for (const [k, v] of Object.entries(items)) store.set(k, JSON.stringify(v));
       },
-      remove: async (key) => store.delete(key),
+      remove: async (key) => {
+        if (store === localStore && failLocalRemove) throw new Error("local remove failed");
+        store.delete(key);
+      },
     };
   }
   chrome.storage = { session: storageArea(sessionStore, true), local: storageArea(localStore) };
@@ -1466,10 +1539,12 @@ async def test_extension_service_worker_restart_preserves_tab_ownership() -> Non
 
 
 @pytest.mark.asyncio
-async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership() -> None:
-    """Explicit reload clears session storage, but must consume the one-time local handoff."""
+@pytest.mark.parametrize("fail_local_remove", [False, True], ids=["handoff-removed", "handoff-remove-failed"])
+async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(*, fail_local_remove: bool) -> None:
+    """Explicit reload restores ownership from the local handoff even if removing the key fails."""
     await _run_extension_js_harness(
         _BG_CREATE_ENV_JS
+        + f"const failLocalRemove = {json.dumps(fail_local_remove)};\n"
         + r"""
 (async () => {
   const sessionStore = new Map(), localStore = new Map();
@@ -1486,7 +1561,7 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
   assert.equal(sessionStore.size, 0);
   first.tabs.delete(stale.tabId);
 
-  const second = createEnv({ sessionStore, localStore, sharedTabs: first.tabs, sharedGroups: first.groups });
+  const second = createEnv({ sessionStore, localStore, sharedTabs: first.tabs, sharedGroups: first.groups, failLocalRemove });
   await second.api.handleIncomingMessage({ t: "relay_status", connected: true });
   assert.equal(second.calls.frames.find((m) => m.t === "hello").instanceId, instanceId);
   assert.equal(JSON.parse(sessionStore.get("mindroomInstanceId")), instanceId);
@@ -1495,7 +1570,7 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
   assert.deepEqual(JSON.parse(sessionStore.get("mindroomTabOwnership")), {
     agentCreatedTabs: [agent.tabId], userKeptTabs: [kept.tabId], agentTabGroupIds: [[agent.tabId, groupId]],
   });
-  assert(!localStore.has("mindroomReloadHandoff"));
+  assert.equal(localStore.has("mindroomReloadHandoff"), failLocalRemove);
   assert.deepEqual(JSON.parse(JSON.stringify(second.calls.storageGet)), [["mindroomTabOwnership", "mindroomInstanceId"]]);
   await second.popupMsg({ action: "closeAgentTabs" });
   assert(!second.tabs.has(agent.tabId));

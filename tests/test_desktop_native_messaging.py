@@ -136,7 +136,7 @@ def test_extension_manifest_key_permissions_and_icons() -> None:
     assert manifest["manifest_version"] == 3
     assert manifest["name"] == "MindRoom Browser Control"
     assert manifest["version"] == bundled_browser_extension_version() == "1.2.0"
-    assert manifest["minimum_chrome_version"] == "116"
+    assert manifest["minimum_chrome_version"] == "125"
     assert manifest["homepage_url"] == "https://mindroom.chat"
     assert manifest["permissions"] == ["debugger", "tabs", "tabGroups", "nativeMessaging", "alarms", "storage"]
     assert "host_permissions" not in manifest
@@ -194,8 +194,11 @@ def test_bundled_manifest_version_unavailable_or_invalid(tmp_path: Path) -> None
 
 
 def test_chrome_web_store_archive_is_keyless_and_deterministic(tmp_path: Path) -> None:
-    """Archive at the root, preserve bundled assets, and don't overwrite the zip on validation failure."""
+    """Preserve bundled assets, exclude hidden entries, and don't overwrite the zip on validation failure."""
     source = shutil.copytree(bundled_browser_extension_dir(), tmp_path / "source")
+    (source / ".DS_Store").touch()
+    (source / ".hidden").mkdir()
+    (source / ".hidden" / "file.js").touch()
     output = source / "store.zip"
     assert build_chrome_web_store_zip(output, source_dir=source) == output
     archive_bytes = output.read_bytes()
@@ -204,6 +207,7 @@ def test_chrome_web_store_archive_is_keyless_and_deterministic(tmp_path: Path) -
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     with ZipFile(output) as archive:
         assert archive.namelist() == sorted(archive.namelist())
+        assert {".DS_Store", ".hidden/file.js"}.isdisjoint(archive.namelist())
         assert {info.date_time for info in archive.infolist()} == {(1980, 1, 1, 0, 0, 0)}
         assert json.loads(archive.read("manifest.json")) == {k: v for k, v in manifest.items() if k != "key"}
         assert archive.read("background.js") == (source / "background.js").read_bytes()
@@ -622,6 +626,50 @@ async def test_hub_stop_with_client_connecting(short_sock_dir: Path) -> None:
         writer.close()
         await writer.wait_closed()
         await hub.stop()
+
+
+@pytest.mark.asyncio
+async def test_hub_stop_preserves_replacement_socket(short_sock_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A new hub can take over the socket while the old one is still draining a client."""
+    path = short_sock_dir / "live" / "relay.sock"
+    first = BrowserExtensionHub(socket_path=path)
+    replacement = BrowserExtensionHub(socket_path=path)
+    await first.start()
+    reader, writer = await _connect_raw_peer(path)
+    draining, release = asyncio.Event(), asyncio.Event()
+    try:
+        assert (await _read_shim_message(reader))["activePeer"] is True
+        peer = first.active_peer
+        assert peer is not None
+        wait_closed = peer.writer.wait_closed
+
+        async def pause_client_close() -> None:
+            draining.set()
+            await release.wait()
+            await wait_closed()
+
+        monkeypatch.setattr(peer.writer, "wait_closed", pause_client_close)
+        stop_task = asyncio.create_task(first.stop())
+        try:
+            await asyncio.wait_for(draining.wait(), timeout=5)
+            assert not first.running
+            await replacement.start()
+        finally:
+            release.set()
+            await stop_task
+
+        assert path.is_socket()
+        new_reader, new_writer = await _connect_raw_peer(path)
+        try:
+            assert (await _read_shim_message(new_reader))["activePeer"] is True
+        finally:
+            new_writer.close()
+            await new_writer.wait_closed()
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await replacement.stop()
+        await first.stop()
 
 
 @pytest.mark.asyncio
