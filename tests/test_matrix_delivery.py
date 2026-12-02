@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import re
-from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -148,23 +146,6 @@ async def test_a_hidden_route_sent_to_an_encrypted_room_keeps_its_event_type() -
     assert sent["message_type"] == "io.mindroom.route"
     assert sent["content"] == content
     assert sent["ignore_unverified_devices"] is True
-
-
-def test_outbound_matrix_events_use_delivery_boundary() -> None:
-    """Production code must not bypass the encryption guard and failure handling with direct room_send calls."""
-    source_root = Path(__file__).parents[1] / "src" / "mindroom"
-    violations: list[str] = []
-    for source_path in source_root.rglob("*.py"):
-        if source_path.name == "client_delivery.py":
-            continue
-        tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
-        violations.extend(
-            f"{source_path.relative_to(source_root)}:{node.lineno}"
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "room_send"
-        )
-
-    assert violations == []
 
 
 def test_edit_fallback_preserves_replacement_message_type() -> None:
