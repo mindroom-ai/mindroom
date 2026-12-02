@@ -173,6 +173,14 @@ def _pair_local_client(client: TestClient, headers: dict[str, str] = ALICE_OPENI
     return polled.json()
 
 
+def _check_agents(
+    client: TestClient,
+    usernames: list[str],
+    headers: dict[str, str] = ALICE_OPENID_HEADERS,
+) -> httpx.Response:
+    return client.post("/v1/local-mindroom/check-agents", json={"usernames": usernames}, headers=headers)
+
+
 def _stored_rows(state_path: Path, table: str) -> list[dict[str, str | None]]:
     """Read one table of the state database through a separate connection."""
     with closing(sqlite3.connect(state_path)) as db:
@@ -738,8 +746,223 @@ def test_state_persists_between_restarts(tmp_path: Path, monkeypatch: pytest.Mon
             headers=ALICE_OPENID_HEADERS,
         )
         assert listed.status_code == 200
+        assert listed.headers["Cache-Control"] == "private, no-store"
         assert len(listed.json()["connections"]) == 1
         assert isinstance(listed.json()["connections"][0]["namespace"], str)
+
+
+def test_check_agents_only_reports_active_owned_namespaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report unique, normalized localparts in request order and drop revoked namespaces."""
+    _patch_openid_auth(monkeypatch)
+    app = provisioning.create_app(_service_config(tmp_path / "state.sqlite3"))
+
+    with TestClient(app) as client:
+        alice = _pair_local_client(client)
+        other_alice_install = _pair_local_client(client)
+        bob = _pair_local_client(client, BOB_OPENID_HEADERS)
+        general = _managed_agent_username("general", alice["namespace"])
+        router = _managed_agent_username("router", alice["namespace"])
+        other_general = _managed_agent_username("general", other_alice_install["namespace"])
+        requested = [
+            _managed_agent_username("general", bob["namespace"]),
+            router.upper(),
+            "mindroom_general",
+            general,
+            router,
+            other_general,
+            "mindroom_router",
+            "mindroom_",
+            _managed_agent_username("bad name", alice["namespace"]),
+            _managed_agent_username("", alice["namespace"]),
+            f"other_general_{alice['namespace']}",
+        ]
+        checked = _check_agents(client, requested)
+        assert checked.status_code == 200
+        assert checked.headers["Cache-Control"] == "private, no-store"
+        assert checked.json() == {"owned_usernames": [router, general, other_general]}
+
+        revoked = client.delete(f"/v1/local-mindroom/connections/{alice['client_id']}", headers=ALICE_OPENID_HEADERS)
+        assert revoked.status_code == 200
+        assert _check_agents(client, requested).json() == {"owned_usernames": [other_general]}
+
+
+def test_check_agents_exempt_user_respects_retained_claims(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The operator may claim plain names, not another user's namespace after revocation or eviction."""
+    _patch_openid_auth(monkeypatch)
+    clock = _FrozenClock(monkeypatch)
+    monkeypatch.setattr(provisioning, "time", SimpleNamespace(monotonic=lambda: clock.now.timestamp()))
+    state_path = tmp_path / "state.sqlite3"
+    app = provisioning.create_app(_service_config(state_path))
+
+    with TestClient(app) as client:
+        exempt = _pair_local_client(client)
+        namespaced = _pair_local_client(client)
+        bob = _pair_local_client(client, BOB_OPENID_HEADERS)
+    _set_connection_namespace(state_path, exempt["client_id"], "")
+
+    bob_username = _managed_agent_username("general", bob["namespace"])
+    alice_usernames = [
+        "mindroom_general",
+        "mindroom_mindroom_dev",
+        _managed_agent_username("general", namespaced["namespace"]),
+    ]
+    # Even an unclaimed suffix such as "research" is ambiguous if it looks like a namespace.
+    requested = [*alice_usernames, bob_username, "mindroom_router", "mindroom_web_research"]
+    alice_owned = {"owned_usernames": alice_usernames}
+    bob_claim = {"namespace": bob["namespace"], "user_id": "@bob:mindroom.chat"}
+
+    with TestClient(app) as client:
+        assert _check_agents(client, requested).json() == alice_owned
+        assert _check_agents(client, requested, BOB_OPENID_HEADERS).json() == {"owned_usernames": [bob_username]}
+        revoked = client.delete(f"/v1/local-mindroom/connections/{bob['client_id']}", headers=BOB_OPENID_HEADERS)
+        assert revoked.status_code == 200
+        assert bob_claim in _stored_rows(state_path, "claimed_namespaces")
+        assert _check_agents(client, requested).json() == alice_owned
+        assert _check_agents(client, requested, BOB_OPENID_HEADERS).json() == {"owned_usernames": []}
+
+        # Pair 20 more installs for Bob, exceeding the default retention cap and evicting his revoked install.
+        for _ in range(20):
+            clock.advance(timedelta(seconds=61))
+            _pair_local_client(client, BOB_OPENID_HEADERS)
+        connections = client.get("/v1/local-mindroom/connections", headers=BOB_OPENID_HEADERS).json()["connections"]
+        assert len(connections) == 20
+        assert bob["client_id"] not in {connection["id"] for connection in connections}
+        assert bob_claim in _stored_rows(state_path, "claimed_namespaces")
+        assert _check_agents(client, requested, BOB_OPENID_HEADERS).json() == {"owned_usernames": []}
+
+    with TestClient(app) as restarted:
+        assert _check_agents(restarted, requested).json() == alice_owned
+
+        # Force the next allocation to try Bob's evicted namespace before drawing a fresh one.
+        collision = iter(bob["namespace"])
+        choice = provisioning.secrets.choice
+
+        def _try_collision(alphabet: str) -> str:
+            if alphabet == provisioning.NAMESPACE_ALPHABET:
+                return next(collision, None) or choice(alphabet)
+            return choice(alphabet)
+
+        monkeypatch.setattr(provisioning.secrets, "choice", _try_collision)
+        assert _pair_local_client(restarted)["namespace"] != bob["namespace"]
+        assert _check_agents(restarted, requested).json() == alice_owned
+
+        revoked = restarted.delete(
+            f"/v1/local-mindroom/connections/{exempt['client_id']}",
+            headers=ALICE_OPENID_HEADERS,
+        )
+        assert revoked.status_code == 200
+        assert _check_agents(restarted, requested).json() == {"owned_usernames": alice_usernames[-1:]}
+
+
+def test_check_agents_exempt_blocks_pre_upgrade_evictions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unrecorded namespaces in either historical format must not count as plain names."""
+    _patch_openid_auth(monkeypatch)
+    state_path = tmp_path / "state.sqlite3"
+    app = provisioning.create_app(_service_config(state_path))
+    own_namespace = "abgh2345"
+    with TestClient(app) as client:
+        exempt = _pair_local_client(client)
+        active = _pair_local_client(client)
+    _set_connection_namespace(state_path, exempt["client_id"], "")
+    _set_connection_namespace(state_path, active["client_id"], own_namespace)
+    with closing(sqlite3.connect(state_path)) as db, db:
+        db.execute("DROP TABLE claimed_namespaces")  # No ledger before the upgrade.
+
+    expected = [
+        "mindroom_general",
+        "mindroom_mindroom_dev",
+        "mindroom_home_assistant",
+        _managed_agent_username("general", own_namespace),
+    ]
+    requested = [*expected, "mindroom_general_gjkz2345", "mindroom_general_01deadbf"]
+
+    with TestClient(app) as client:
+        # The two historical namespaces have no connection rows or claims to load.
+        assert _stored_rows(state_path, "claimed_namespaces") == [
+            {"namespace": own_namespace, "user_id": "@alice:mindroom.chat"},
+        ]
+        checked = _check_agents(client, requested)
+        assert checked.status_code == 200
+        assert checked.json() == {"owned_usernames": expected}
+
+
+def test_check_agents_blocks_multiple_exempt_users(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Multiple exempt installs for one user are fine; multiple exempt users are ambiguous."""
+    _patch_openid_auth(monkeypatch)
+    state_path = tmp_path / "state.sqlite3"
+    app = provisioning.create_app(_service_config(state_path))
+    with TestClient(app) as client:
+        alice_exempt = [_pair_local_client(client) for _ in range(2)]
+        alice_namespaced = _pair_local_client(client)
+        bob_exempt = _pair_local_client(client, BOB_OPENID_HEADERS)
+        bob_namespaced = _pair_local_client(client, BOB_OPENID_HEADERS)
+    for connection in alice_exempt:
+        _set_connection_namespace(state_path, connection["client_id"], "")
+
+    plain = "mindroom_general"
+    alice_agent = _managed_agent_username("general", alice_namespaced["namespace"])
+    bob_agent = _managed_agent_username("general", bob_namespaced["namespace"])
+    requested = [plain, alice_agent, bob_agent]
+    with TestClient(app) as client:
+        assert _check_agents(client, requested).json() == {"owned_usernames": [plain, alice_agent]}
+
+    _set_connection_namespace(state_path, bob_exempt["client_id"], "")
+    with TestClient(app) as client:
+        assert _check_agents(client, requested).json() == {"owned_usernames": [alice_agent]}
+        assert _check_agents(client, requested, BOB_OPENID_HEADERS).json() == {"owned_usernames": [bob_agent]}
+
+
+@pytest.mark.parametrize("evict_at_startup", [False, True], ids=["revoked", "evicted"])
+def test_check_agents_remembers_former_exempt_user(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    evict_at_startup: bool,
+) -> None:
+    """A revoked exempt install must count even if startup trims it before serving requests."""
+    _patch_openid_auth(monkeypatch)
+    state_path = tmp_path / "state.sqlite3"
+    app = provisioning.create_app(_service_config(state_path))
+    with TestClient(app) as client:
+        alice = _pair_local_client(client)
+        _pair_local_client(client)
+        bob = _pair_local_client(client, BOB_OPENID_HEADERS)
+    _set_connection_namespace(state_path, alice["client_id"], "")
+    requested = ["mindroom_general"]
+    with TestClient(app) as client:
+        assert _check_agents(client, requested).json() == {"owned_usernames": requested}
+        revoked = client.delete(f"/v1/local-mindroom/connections/{alice['client_id']}", headers=ALICE_OPENID_HEADERS)
+        assert revoked.status_code == 200
+
+    with closing(sqlite3.connect(state_path)) as db, db:
+        db.execute("DROP TABLE IF EXISTS exempt_owners")  # Simulate upgrade with Alice's revoked row still present.
+    if evict_at_startup:
+        monkeypatch.setattr(provisioning, "MAX_CONNECTIONS_PER_USER", 1)
+    with TestClient(app):
+        present_ids = {row["id"] for row in _stored_rows(state_path, "connections")}
+        assert (alice["client_id"] not in present_ids) == evict_at_startup
+
+    _set_connection_namespace(state_path, bob["client_id"], "")
+    with TestClient(app) as client:
+        assert _check_agents(client, requested, BOB_OPENID_HEADERS).json() == {"owned_usernames": []}
+        assert {row["user_id"] for row in _stored_rows(state_path, "exempt_owners")} == {
+            "@alice:mindroom.chat",
+            "@bob:mindroom.chat",
+        }
+
+
+def test_check_agents_limits_batch_size_and_requests_per_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bound batch size and username length, and give verified users separate rate budgets."""
+    _patch_openid_auth(monkeypatch)
+    app = provisioning.create_app(_service_config(tmp_path / "state.sqlite3"))
+
+    with TestClient(app) as client:
+        assert _check_agents(client, ["mindroom_general"] * 65).status_code == 422
+        assert _check_agents(client, ["x" * 256]).status_code == 422
+        assert _check_agents(client, ["x" * 255] * 64).status_code == 200
+        for _ in range(59):
+            assert _check_agents(client, []).status_code == 200
+        assert _check_agents(client, []).status_code == 429
+        assert _check_agents(client, [], BOB_OPENID_HEADERS).status_code == 200
 
 
 @pytest.mark.asyncio
@@ -1550,7 +1773,7 @@ def test_loading_state_over_the_per_user_cap_trims_and_persists_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """State saved with more connections per user than the cap is trimmed at startup and written back."""
+    """Startup backfills namespace claims before trimming existing connections to the cap."""
     _patch_openid_auth(monkeypatch)
     clock = _FrozenClock(monkeypatch)
     state_path = tmp_path / "state.sqlite3"
@@ -1560,6 +1783,8 @@ def test_loading_state_over_the_per_user_cap_trims_and_persists_it(
         kept = _pair_local_client(client)
         clock.advance(timedelta(minutes=1))
         newest = _pair_local_client(client)
+    with closing(sqlite3.connect(state_path)) as db, db:
+        db.execute("DROP TABLE claimed_namespaces")  # Simulate a database created before namespace claims.
 
     monkeypatch.setattr(provisioning, "MAX_CONNECTIONS_PER_USER", 2)
     with TestClient(provisioning.create_app(_service_config(state_path))) as restarted:
@@ -1568,6 +1793,9 @@ def test_loading_state_over_the_per_user_cap_trims_and_persists_it(
         assert _post_heartbeat(restarted, kept["client_id"], kept["client_secret"]).status_code == 200
 
     assert {connection["id"] for connection in persisted} == {kept["client_id"], newest["client_id"]}
+    assert {row["namespace"]: row["user_id"] for row in _stored_rows(state_path, "claimed_namespaces")} == {
+        pair["namespace"]: "@alice:mindroom.chat" for pair in (oldest, kept, newest)
+    }
 
 
 def test_each_change_writes_only_the_records_it_touches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1625,7 +1853,7 @@ def test_each_change_writes_only_the_records_it_touches(tmp_path: Path, monkeypa
         _call("DELETE", f"/v1/local-mindroom/connections/{complete['client_id']}", headers=ALICE_OPENID_HEADERS)
 
     # device start, approve, poll, heartbeat, throttled heartbeat, revoke
-    assert rows_written == [1, 1, 2, 1, 0, 1]
+    assert rows_written == [1, 1, 3, 1, 0, 1]
     assert len(_stored_rows(state_path, "connections")) == 5001
     assert len(_stored_rows(state_path, "pair_sessions")) == 5001
 
@@ -1966,11 +2194,11 @@ async def test_openid_userinfo_rejects_managed_agent_accounts(
     assert exc_info.value.detail == "Managed agent accounts cannot authenticate to the provisioning service"
 
 
-def test_agent_account_cannot_approve_device_pairing_or_list_connections(
+def test_agent_account_cannot_approve_pairing_or_check_ownership(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An agent account with a valid OpenID token gets 403 on approve and connections, while @mindroom stays allowed."""
+    """An agent with a valid OpenID token cannot approve pairings or query ownership, while @mindroom can."""
     token_to_user = {
         "openid-agent": "@mindroom_code_abcd2345:mindroom.chat",
         "openid-human": "@mindroom:mindroom.chat",
@@ -2001,6 +2229,8 @@ def test_agent_account_cannot_approve_device_pairing_or_list_connections(
             headers={OPENID_TOKEN_HEADER: "openid-agent"},
         )
         assert listed.status_code == 403
+        checked = _check_agents(client, ["mindroom_code_abcd2345"], {OPENID_TOKEN_HEADER: "openid-agent"})
+        assert checked.status_code == 403
         # A plain human username without the `mindroom_` prefix is still accepted.
         human_ok = client.get(
             "/v1/local-mindroom/connections",
@@ -2103,7 +2333,7 @@ def test_browser_endpoints_reject_access_tokens(
     monkeypatch: pytest.MonkeyPatch,
     headers: dict[str, str],
 ) -> None:
-    """Device inspect/approve and connection list/revoke accept only OpenID tokens, never Matrix access tokens."""
+    """Browser endpoints accept only OpenID tokens, never Matrix access tokens."""
     _patch_openid_auth(monkeypatch)
     app = provisioning.create_app(_service_config(tmp_path / "state.sqlite3"))
 
@@ -2120,6 +2350,7 @@ def test_browser_endpoints_reject_access_tokens(
         ]
         responses.append(client.get("/v1/local-mindroom/connections", headers=headers))
         responses.append(client.delete(f"/v1/local-mindroom/connections/{complete['client_id']}", headers=headers))
+        responses.append(_check_agents(client, ["mindroom_general"], headers))
 
         for response in responses:
             assert response.status_code == 401
@@ -2180,21 +2411,35 @@ def test_cors_rejects_removed_browser_headers(tmp_path: Path, header: str) -> No
     assert header not in response.headers["access-control-allow-headers"].lower()
 
 
-def test_cors_allows_openid_token_header(tmp_path: Path) -> None:
-    """Browsers may send the OpenID token header cross-origin from the chat client."""
-    app = provisioning.create_app(_service_config(tmp_path / "state.sqlite3"))
+@pytest.mark.parametrize("origin", ["https://chat.mindroom.chat", "capacitor://localhost"])
+@pytest.mark.parametrize("configured_origins", [None, ""])
+def test_default_cors_allows_openid_token_header(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str,
+    configured_origins: str | None,
+) -> None:
+    """By default the web and Mac chat apps may send the OpenID token header cross-origin."""
+    _set_base_service_env(monkeypatch)
+    monkeypatch.setenv("MINDROOM_PROVISIONING_STATE_PATH", str(tmp_path / "state.sqlite3"))
+    if configured_origins is None:
+        monkeypatch.delenv("MINDROOM_PROVISIONING_CORS_ORIGINS", raising=False)
+    else:
+        monkeypatch.setenv("MINDROOM_PROVISIONING_CORS_ORIGINS", configured_origins)
+    app = provisioning.create_app()
 
     with TestClient(app) as client:
         response = client.options(
-            "/v1/local-mindroom/pair/device/approve",
+            "/v1/local-mindroom/check-agents",
             headers={
-                "Origin": "https://chat.mindroom.chat",
+                "Origin": origin,
                 "Access-Control-Request-Method": "POST",
                 "Access-Control-Request-Headers": "content-type,x-matrix-openid-token",
             },
         )
 
     assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == origin
     assert "x-matrix-openid-token" in response.headers["access-control-allow-headers"].lower()
 
 
