@@ -235,13 +235,21 @@ class DockerWorkerBackendConfig:
     runtime: str | None = None
 
     def __post_init__(self) -> None:
-        """Reject an unknown security policy, reserved labels, and an invalid mount layout or endpoint host."""
+        """Validate worker identity, policy, mounts, labels, and endpoint host."""
         if self.worker_port == WORKER_SSH_PORT:
             msg = f"{_PORT_ENV} cannot be {WORKER_SSH_PORT}; that port is reserved for SSH."
             raise WorkerBackendError(msg)
         if self.security_policy not in {"runtime_default", "computer"}:
             msg = f"{_SECURITY_POLICY_ENV} must be runtime_default or computer; got {self.security_policy!r}."
             raise WorkerBackendError(msg)
+        if self.user is not None:
+            uid_part = self.user.partition(":")[0].strip()
+            if not uid_part or re.fullmatch(r"root|[+-]?0+", uid_part):
+                msg = (
+                    f"Docker workers require a non-root user; got {self.user!r}. "
+                    f"Run MindRoom as a non-root user or set {_USER_ENV} to a non-root user."
+                )
+                raise WorkerBackendError(msg)
         validate_docker_extra_labels(self.extra_labels)
         validate_docker_mount_layout(
             storage_mount_path=self.storage_mount_path,
@@ -250,19 +258,13 @@ class DockerWorkerBackendConfig:
         validate_docker_endpoint_host(endpoint_host=self.endpoint_host)
 
     def validate_runtime_security(self, runtime_paths: RuntimePaths) -> None:
-        """Require a non-root worker user and a compatible pool policy when Computer is enabled."""
+        """Require a compatible pool policy when Computer is enabled."""
         computer_enabled = runtime_paths.env_flag(WORKER_COMPUTER_ENABLED_ENV) or read_bool_env(
             self.extra_env,
             WORKER_COMPUTER_ENABLED_ENV,
         )
         if computer_enabled and self.security_policy != "computer":
             msg = f"{WORKER_COMPUTER_ENABLED_ENV}=true requires {_SECURITY_POLICY_ENV}=computer."
-            raise WorkerBackendError(msg)
-        if self.user is not None and re.fullmatch(r"root|[+-]?0+", self.user.partition(":")[0]):
-            msg = (
-                f"Docker workers require a non-root user; got {self.user!r}. "
-                f"Run MindRoom as a non-root user or set {_USER_ENV} to a non-root user."
-            )
             raise WorkerBackendError(msg)
 
     @classmethod

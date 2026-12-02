@@ -473,7 +473,7 @@ Unsupported resources or oversized results produce a tool error.
   Runtimes that block Chromium's namespace sandbox need the profile described in [Worker Computer](../tools/worker-computer.md#browser-and-container-sandboxing).
 - All dedicated Docker workers drop all Linux capabilities (`cap_drop=ALL`) and set `no-new-privileges`.
   They share one bridge per runtime with direct container-to-container traffic disabled; the primary still uses published ports.
-  If your host firewall only allows workers through `docker0`, update it to allow the worker bridge instead.
+  If your host firewall only allows workers through `docker0`, update it to allow the [stable worker bridge interface](egress-broker.md#docker-workers) instead.
   Worker Computer additionally requires `MINDROOM_DOCKER_WORKER_SECURITY_POLICY=computer`; see [Browser and container sandboxing](../tools/worker-computer.md#browser-and-container-sandboxing).
 - Dedicated runners refuse to start as root on POSIX. If the primary runs as root, set `MINDROOM_DOCKER_WORKER_USER` to a non-root user or leave it explicitly empty to use the image's non-root default.
 - Dedicated Docker workers share the host kernel, so a kernel bug can let worker code escape its container.

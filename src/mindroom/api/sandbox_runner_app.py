@@ -23,6 +23,7 @@ from mindroom.api.sandbox_runner import (
     close_inprocess_shell_scopes,
     initialize_sandbox_runner_app,
     load_config_from_startup_runtime,
+    require_non_root_dedicated_worker,
     start_eager_worker_setup,
     startup_runner_token_from_env,
     startup_sandbox_mount_from_env,
@@ -59,6 +60,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         runtime_paths, config = load_config_from_startup_runtime()
         sandbox_mount = startup_sandbox_mount_from_env()
     else:
+        require_non_root_dedicated_worker(runtime_paths)
         config = app_runtime_config(app)
         runner_token = app_runner_token(app)
         sandbox_mount = app_sandbox_mount(app)
@@ -69,15 +71,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         runner_token=runner_token,
         sandbox_mount=sandbox_mount,
     )
-    dedicated = sandbox_exec.runner_uses_dedicated_worker(runtime_paths)
-    if dedicated and os.name == "posix" and os.geteuid() == 0:
-        msg = "Dedicated workers require a non-root effective user."
-        raise RuntimeError(msg)
     computer = None
     dedicated_key = sandbox_exec.runner_dedicated_worker_key(runtime_paths)
     dedicated_scope = resolved_worker_key_scope(dedicated_key) if dedicated_key is not None else None
     if runtime_paths.env_flag(WORKER_COMPUTER_ENABLED_ENV):
-        if not dedicated:
+        if dedicated_key is None:
             msg = "Worker computer requires a dedicated worker."
             raise RuntimeError(msg)
         # The primary opens a Computer only on a user_agent worker (computer_runtime), and execution refuses a Computer

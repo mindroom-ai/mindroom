@@ -773,8 +773,9 @@ export MINDROOM_EGRESS_BROKER_TOKEN_TTL_SECONDS=604800
 ```
 
 On Linux, find the worker network (`<worker-prefix>-net-<runtime-namespace>`) in `docker network ls` after the first worker starts.
-Docker names the host bridge `br-` followed by the first 12 characters of the network ID.
-Allow TCP 8768 only from that interface, not `docker0`, and update the firewall rule if Docker recreates the bridge with a new ID.
+Run `docker network inspect` on that network and read `Options["com.docker.network.bridge.name"]` to find its host interface.
+The `mr-<12-hex>` interface name is derived from the network name, so it stays stable across clean restarts and network recreation.
+Allow TCP 8768 only from that interface, not `docker0`.
 
 The broker port must not be published beyond the worker network.
 Do not add it to a published ports list in `docker run -p` or Docker Compose `ports:`, because that would let any code on the host network use a leaked token until it expires.

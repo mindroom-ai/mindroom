@@ -168,6 +168,7 @@ if TYPE_CHECKING:
 
     class _DockerNetwork(Protocol):
         attrs: dict[str, object]
+        id: str
 
         def remove(self) -> None: ...
 
@@ -256,6 +257,7 @@ _WORKER_TMPFS = {"/tmp": "rw,nosuid,nodev,mode=1777,size=1g"}  # noqa: S108
 # Minimal-mode shells call the MindRoom API back, which usually listens on the Docker host.
 _WORKER_EXTRA_HOSTS = {DOCKER_HOST_ALIAS: "host-gateway"}
 _WORKER_NETWORK_ICC_OPTION = "com.docker.network.bridge.enable_icc"
+_WORKER_NETWORK_BRIDGE_NAME_OPTION = "com.docker.network.bridge.name"
 # Only the image command is replaced, so the image's init entrypoint stays PID 1 and reaps orphaned children.
 _WORKER_COMMAND = ["/app/run-sandbox-runner.sh"]
 
@@ -1056,9 +1058,14 @@ class DockerWorkerBackend(WorkerBackendDefaults):
         except self._docker_errors.NotFound:
             return None
 
-    def _ensure_worker_network(self) -> str:
+    def _ensure_worker_network(self) -> _DockerNetwork:
         """Reuse or create this runtime's bridge, with direct inter-container communication disabled."""
         name = self._worker_network_name()
+        # Keep the firewall's interface name stable even when Docker assigns a new network ID.
+        expected_options = {
+            _WORKER_NETWORK_ICC_OPTION: "false",
+            _WORKER_NETWORK_BRIDGE_NAME_OPTION: f"mr-{hashlib.sha256(name.encode()).hexdigest()[:12]}",
+        }
         with self._network_lock:
             try:
                 network = self._read_worker_network(name)
@@ -1067,7 +1074,7 @@ class DockerWorkerBackend(WorkerBackendDefaults):
                         network = self._client.networks.create(
                             name,
                             driver="bridge",
-                            options={_WORKER_NETWORK_ICC_OPTION: "false"},
+                            options=expected_options,
                             labels=self._worker_network_labels(),
                         )
                     except self._docker_errors.DockerException:
@@ -1085,11 +1092,18 @@ class DockerWorkerBackend(WorkerBackendDefaults):
             if (
                 network.attrs.get("Driver") != "bridge"
                 or not isinstance(options, dict)
-                or options.get(_WORKER_NETWORK_ICC_OPTION) != "false"
+                or any(options.get(option) != value for option, value in expected_options.items())
             ):
-                msg = f"Docker worker network '{name}' must be a bridge with {_WORKER_NETWORK_ICC_OPTION}=false."
+                expected = ", ".join(f"{option}={value}" for option, value in expected_options.items())
+                msg = f"Docker worker network '{name}' must be a bridge with {expected}."
                 raise WorkerBackendError(msg)
-        return name
+        return network
+
+    def _container_uses_worker_network(self, container: _DockerContainer, network: _DockerNetwork) -> bool:
+        settings = container.attrs.get("NetworkSettings")
+        networks = settings.get("Networks") if isinstance(settings, dict) else None
+        attachment = networks.get(self._worker_network_name()) if isinstance(networks, dict) else None
+        return isinstance(attachment, dict) and attachment.get("NetworkID") == network.id
 
     def _worker_container_state(
         self,
@@ -1192,9 +1206,13 @@ class DockerWorkerBackend(WorkerBackendDefaults):
             self._remove_container(container)
             return self._create_container(paths, spec=spec, launch=launch, image_id=state.image_id)
         if not self._container_is_running(container):
+            network = self._ensure_worker_network()
+            if not self._container_uses_worker_network(container, network):
+                # A pruned bridge is recreated with a new ID, but the stopped container still records the old one.
+                self._remove_container(container)
+                return self._create_container(paths, spec=spec, launch=launch, image_id=state.image_id)
             # Docker resolves every bind destination again on start, through whatever worker code left in its root.
             self._prepare_nested_storage_mount_targets(paths, (mount[1] for mount in state.mounts))
-            self._ensure_worker_network()
             try:
                 container.start()
             except self._docker_errors.DockerException as exc:

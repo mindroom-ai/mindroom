@@ -520,10 +520,10 @@ def test_dedicated_runner_startup_requires_nonroot_effective_identity(
     scope: str | None,
 ) -> None:
     """Actual worker identity covers named/image users before any requests are prepared."""
-    process = SimpleNamespace(name=platform)
+    process = SimpleNamespace(name=platform, environ=sandbox_runner.os.environ)
     if platform == "posix":
         process.geteuid = lambda: effective_uid
-    monkeypatch.setattr(sandbox_runner_app, "os", process)
+    monkeypatch.setattr(sandbox_runner, "os", process)
     prepared = []
 
     async def prepare(_app: FastAPI) -> None:

@@ -187,7 +187,7 @@ class _FakeContainer:
 
 
 class _FakeContainersApi:
-    def __init__(self, *, images: _FakeImagesApi | None = None) -> None:
+    def __init__(self, *, networks: _FakeNetworksApi, images: _FakeImagesApi | None = None) -> None:
         self.by_name: dict[str, _FakeContainer] = {}
         self.created_containers: list[_FakeContainer] = []
         self.run_calls: list[dict[str, object]] = []
@@ -195,6 +195,7 @@ class _FakeContainersApi:
         self.get_calls: list[str] = []
         self.next_host_port = 43001
         self.images = images
+        self.networks = networks
 
     def get(self, name: str) -> _FakeContainer:
         self.get_calls.append(name)
@@ -240,6 +241,9 @@ class _FakeContainersApi:
             environment=dict(environment) if isinstance(environment, dict) else {},
             labels=dict(labels) if isinstance(labels, dict) else {},
         )
+        network = kwargs.get("network")
+        if isinstance(network, str):
+            container.attrs["NetworkSettings"]["Networks"] = {network: {"NetworkID": self.networks.get(network).id}}
         ports = kwargs.get("ports")
         if isinstance(ports, dict) and "2222/tcp" in ports:
             container.attrs["NetworkSettings"]["Ports"]["2222/tcp"] = [
@@ -293,7 +297,8 @@ class _FakeImagesApi:
 
 
 class _FakeNetwork:
-    def __init__(self, attrs: dict[str, object]) -> None:
+    def __init__(self, network_id: str, attrs: dict[str, object]) -> None:
+        self.id = network_id
         self.attrs = attrs
         self.removed = False
 
@@ -304,6 +309,7 @@ class _FakeNetwork:
 class _FakeNetworksApi:
     def __init__(self) -> None:
         self.by_name: dict[str, _FakeNetwork] = {}
+        self.next_id = 1
 
     def get(self, name: str) -> _FakeNetwork:
         network = self.by_name.get(name)
@@ -320,7 +326,8 @@ class _FakeNetworksApi:
         labels: dict[str, str],
     ) -> _FakeNetwork:
         assert name not in self.by_name or self.by_name[name].removed
-        network = _FakeNetwork({"Driver": driver, "Options": dict(options), "Labels": dict(labels)})
+        network = _FakeNetwork(str(self.next_id), {"Driver": driver, "Options": dict(options), "Labels": dict(labels)})
+        self.next_id += 1
         self.by_name[name] = network
         return network
 
@@ -329,8 +336,8 @@ class _FakeDockerClient:
     def __init__(self) -> None:
         self.api = SimpleNamespace(timeout=None)
         self.images = _FakeImagesApi()
-        self.containers = _FakeContainersApi(images=self.images)
         self.networks = _FakeNetworksApi()
+        self.containers = _FakeContainersApi(images=self.images, networks=self.networks)
 
 
 class _WorkerThreadContext(threading.local):
@@ -4769,9 +4776,34 @@ def test_docker_backend_shutdown_keeps_network_when_container_removal_fails(
     assert not client.networks.get(backend._worker_network_name()).removed
 
 
+def test_docker_backend_shutdown_reports_network_removal_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """An unexpected daemon error removing the owned bridge surfaces after worker cleanup."""
+    backend, client, _ = _backend(monkeypatch, tmp_path)
+    handle = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
+    container = client.containers.get(handle.worker_id)
+
+    def fail_removal() -> Never:
+        msg = "network has active endpoints"
+        raise _FakeDockerError(msg)
+
+    monkeypatch.setattr(client.networks.get(backend._worker_network_name()), "remove", fail_removal)
+    with pytest.raises(WorkerBackendError, match=r"Failed to shut down Docker workers: .*network has active endpoints"):
+        backend.shutdown()
+    assert container.removed == 1
+
+
 @pytest.mark.parametrize(
     ("attr", "value", "error"),
-    [("Labels", {}, "not owned"), ("Driver", "overlay", "must be a bridge"), ("Options", {}, "enable_icc=false")],
+    [
+        ("Labels", {}, "not owned"),
+        ("Driver", "overlay", "must be a bridge"),
+        ("Options", {}, "enable_icc=false"),
+        (
+            "Options",
+            {"com.docker.network.bridge.enable_icc": "false", "com.docker.network.bridge.name": "other-bridge"},
+            r"bridge\.name=mr-",
+        ),
+    ],
 )
 def test_docker_backend_rejects_untrusted_worker_network(
     monkeypatch: pytest.MonkeyPatch,
@@ -4783,13 +4815,8 @@ def test_docker_backend_rejects_untrusted_worker_network(
     """An unsafe bridge cannot be used for a new or restarted worker; shutdown leaves foreign networks alone."""
     backend, client, _ = _backend(monkeypatch, tmp_path)
     spec = _spec(backend, _TEST_UNSCOPED_WORKER_KEY)
-    name = backend._worker_network_name()
-    network = client.networks.create(
-        name,
-        driver="bridge",
-        options={"com.docker.network.bridge.enable_icc": "false"},
-        labels=backend._worker_network_labels(),
-    )
+    backend._ensure_worker_network()
+    network = client.networks.get(backend._worker_network_name())
     attrs = dict(network.attrs)
     network.attrs[attr] = value
     with pytest.raises(WorkerBackendError, match=error):
@@ -4820,6 +4847,34 @@ def test_docker_backend_adopts_network_created_concurrently(monkeypatch: pytest.
     monkeypatch.setattr(client.networks, "create", concurrent_create)
     backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
     assert client.containers.run_calls[0]["network"] == backend._worker_network_name()
+
+
+def test_docker_backend_recreates_stopped_worker_only_after_bridge_is_pruned(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A stopped worker can restart only while it still references the current bridge ID."""
+    backend, client, _ = _backend(monkeypatch, tmp_path)
+    spec = _spec(backend, _TEST_UNSCOPED_WORKER_KEY)
+    handle = backend.ensure_worker(spec, now=10.0)
+    container = client.containers.get(handle.worker_id)
+    name = backend._worker_network_name()
+    network = client.networks.get(name)
+
+    container.stop()
+    backend.ensure_worker(spec, now=20.0)
+    assert container.started == 1 and container.removed == 0
+    assert client.containers.get(handle.worker_id) is container
+
+    container.stop()
+    network.remove()
+    backend.ensure_worker(spec, now=30.0)
+    assert container.started == 1 and container.removed == 1
+    new_container = client.containers.get(handle.worker_id)
+    new_network = client.networks.get(name)
+    assert new_network.id != network.id
+    assert new_network.attrs["Options"] == network.attrs["Options"]
+    assert new_container.attrs["NetworkSettings"]["Networks"][name]["NetworkID"] == new_network.id
 
 
 def _edit_config_file(path: Path, edit: Callable[[dict[str, Any]], None]) -> None:
@@ -6290,7 +6345,10 @@ def test_docker_workers_share_an_isolated_bridge_but_not_runner_tokens(
     assert fake_client.networks.by_name.keys() == {name}
     assert fake_client.networks.get(name).attrs == {
         "Driver": "bridge",
-        "Options": {"com.docker.network.bridge.enable_icc": "false"},
+        "Options": {
+            "com.docker.network.bridge.enable_icc": "false",
+            "com.docker.network.bridge.name": f"mr-{hashlib.sha256(name.encode()).hexdigest()[:12]}",
+        },
         "Labels": {
             "app.mindroom.ai/managed-by": "mindroom",
             "mindroom.ai/component": "worker-network",
@@ -6533,7 +6591,7 @@ def test_docker_security_policy_resolution(
     assert DockerWorkerBackendConfig.from_runtime(paths).security_policy == expected
 
 
-@pytest.mark.parametrize("user", ["0", "0:0", "000:1000", "+0:0", "-0:0", "root", "root:users"])
+@pytest.mark.parametrize("user", ["0", "0:0", "000:1000", "+0:0", "-0:0", "root", "root:users", ":1000", " :1000"])
 @pytest.mark.parametrize(("policy", "enabled"), [("runtime_default", "false"), ("computer", "true")])
 def test_docker_rejects_root_user(tmp_path: Path, user: str, policy: str, enabled: str) -> None:
     """Known root identities fail configuration under either worker policy."""
@@ -6557,27 +6615,16 @@ def test_docker_rejects_inherited_root_user(tmp_path: Path, monkeypatch: pytest.
         DockerWorkerBackendConfig.from_runtime(paths)
 
 
-@pytest.mark.parametrize("user", ["0:0", "root"])
-def test_docker_direct_backend_rejects_root_before_client(
+@pytest.mark.parametrize("user", ["0:0", "root", ":1000", " :1000"])
+def test_docker_direct_config_rejects_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     user: str,
 ) -> None:
-    """Supplied configuration cannot skip the user check at backend construction."""
+    """A directly supplied config rejects root without needing a Docker backend."""
     backend, _, _ = _backend(monkeypatch, tmp_path)
-    paths = resolve_primary_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path,
-        process_env={},
-    )
-    config = replace(backend.config, user=user)
-
-    def forbidden_client(**_kwargs: object) -> None:
-        pytest.fail("Root worker configuration reached Docker client construction")
-
-    monkeypatch.setattr("mindroom.workers.backends.docker._load_docker_client_and_errors", forbidden_client)
     with pytest.raises(WorkerBackendError, match="non-root"):
-        _docker_backend(config=config, auth_token=_TEST_AUTH_TOKEN, storage_root=tmp_path, runtime_paths=paths)
+        replace(backend.config, user=user)
 
 
 @pytest.mark.parametrize(

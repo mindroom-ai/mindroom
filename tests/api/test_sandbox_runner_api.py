@@ -568,6 +568,33 @@ def test_lifespan_scrubs_runner_token_before_loading_plugins(
     assert sandbox_runner_module.app_runner_token(app) == "runner-secret"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX effective user check")
+@pytest.mark.parametrize("initialized", [False, True])
+def test_dedicated_lifespan_rejects_root_before_loading_config_or_plugins(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    initialized: bool,
+) -> None:
+    """Neither manifest startup nor an existing app context can run plugin code as root."""
+    paths = _dedicated_worker_manifest_runtime(tmp_path)
+    app = FastAPI(lifespan=sandbox_runner_app_module._lifespan)
+    if initialized:
+        sandbox_runner_module.initialize_sandbox_runner_app(app, paths, config=Config(), runner_token=SANDBOX_TOKEN)
+    else:
+        _set_startup_manifest(monkeypatch, manifest_path=_write_startup_manifest(runtime_paths=paths))
+        monkeypatch.setenv("MINDROOM_SANDBOX_PROXY_TOKEN", SANDBOX_TOKEN)
+
+    def unexpected_load(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Root dedicated runner reached config or plugin loading")
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(sandbox_runner_module, "_runtime_config_or_empty", unexpected_load)
+    monkeypatch.setattr(sandbox_runner_module, "refresh_plugins", unexpected_load)
+    with pytest.raises(RuntimeError, match="non-root"), TestClient(app):
+        pass
+
+
 def test_lifespan_reuses_initialized_runner_context_without_reloading_disk_config(tmp_path: Path) -> None:
     """Existing sandbox-runner state should survive lifespan startup without reparsing config.yaml."""
     config_path = tmp_path / "config.yaml"
