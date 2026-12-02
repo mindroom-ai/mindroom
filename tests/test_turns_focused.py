@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import httpx
 import nio
 import pytest
 from pydantic import ValidationError
@@ -53,8 +54,11 @@ from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig, RouterConfig
 from mindroom.config.participation import ParticipationConfig
+from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry, personal_agent_roster_path
 from mindroom.config.plugin import PluginEntryConfig
+from mindroom.config.voice import VoiceSTTConfig
 from mindroom.constants import DURABLE_DELIVERY_ID_KEY, ROUTER_AGENT_NAME, WAKE_MENTIONED_KEY
+from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.conversation_resolver import ConversationResolver, ConversationResolverDeps, MessageContext
 from mindroom.conversation_state_writer import ConversationStateWriter, ConversationStateWriterDeps
 from mindroom.credentials.manager import get_runtime_credentials_manager
@@ -3716,6 +3720,134 @@ async def test_voice_checkpoint_rechecks_room_zone_on_restart(voice_config: Conf
     assert await restarted.turn_store.prepared_voice_for_source(event.event_id) == checkpoint
     with pytest.raises(AIPolicyError, match=r"voice\.stt"):
         await restarted.voice.deps.readiness.prepare(**args)
+
+
+@pytest.fixture
+def contact_voice(tmp_path: Path) -> tuple[Config, nio.MatrixRoom, nio.RoomMessageAudio]:
+    """A human contact can address an owner-only personal agent only in its contact room."""
+    paths = test_runtime_paths(tmp_path)
+    owner, contact = "@owner:localhost", "@contact:example.com"
+    roster = PersonalAgentRoster(
+        entries=[
+            PersonalAgentRosterEntry(
+                template="mind",
+                user_id=owner,
+                username="owner",
+                agent_name="mind_owner",
+                matrix_username=None,
+                user_display_name="Owner",
+                source_room_id="!lobby:localhost",
+            ),
+        ],
+    )
+    roster_path = personal_agent_roster_path(paths)
+    roster_path.parent.mkdir(parents=True, exist_ok=True)
+    roster_path.write_text(roster.model_dump_json(), encoding="utf-8")
+    config = bind_runtime_paths(
+        Config.model_validate(
+            {
+                "personal_agents": {
+                    "mind": {"agent": {"display_name": "Mind", "contacts": {}, "allow_ai_tags": ["local"]}},
+                },
+                "voice": {"enabled": True, "stt": {"api_key": "test-speech-key"}},
+            },
+        ),
+        paths,
+    )
+    room = _room_with_members(config, ROUTER_AGENT_NAME, "mind_owner", room_id="!contact:localhost")
+    room.add_member(contact, None, None)
+    record = ContactRecord(
+        id="c1",
+        status="active",
+        requester=ContactParty(kind="agent", id="mind_owner", owner=owner),
+        target=ContactParty(kind="person", id=contact, owner=contact),
+        reason="Plan dinner",
+        requester_side=ContactSide(),
+        target_side=ContactSide(),
+        origin_room_id="!origin:localhost",
+        origin_thread_id=None,
+        room_id=room.room_id,
+    )
+    update_contacts(paths, lambda book: book.contacts.append(record))
+    return config, room, mentioned_voice_event(room, sender=contact, mention=_entity_user_id(config, "mind_owner"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("path", ["prepare", "raw-fallback", "checkpoint-replay"])
+async def test_contact_voice_blocks_cloud_stt_before_download(
+    contact_voice: tuple[Config, nio.MatrixRoom, nio.RoomMessageAudio],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    """Honor the joined personal agent's zone even when the contact has no direct access grant."""
+    config, room, event = contact_voice
+    readiness = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME).voice.deps.readiness
+    download = AsyncMock(return_value=None)
+    monkeypatch.setattr(voice_handler, "_download_audio", download)
+    request = VoiceNormalizationRequest(room=room, event=event, thread_id=None)
+    operation: Awaitable[object]
+    if path == "checkpoint-replay":
+        checkpoint = PreparedVoiceSource.from_content(
+            "A saved transcript",
+            {"msgtype": "m.text", "body": "A saved transcript", constants.VOICE_TRANSCRIPT_KEY: True},
+        )
+        assert await readiness.turn_store.record_prepared_voice(room.room_id, event.event_id, checkpoint) == checkpoint
+        operation = readiness.prepare(
+            room=room,
+            event=event,
+            target=MessageTarget.resolve(room.room_id, None, event.event_id),
+            coalescing_thread_id=None,
+            dispatch_timing=None,
+        )
+    elif path == "raw-fallback":
+        operation = readiness.normalizer.prepare_raw_voice_fallback_event(request)
+    else:
+        operation = readiness.normalizer.prepare_voice_event(request)
+
+    with pytest.raises(AIPolicyError, match=r"voice\.stt"):
+        await operation
+
+    download.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_contact_voice_keeps_local_stt_transcript_when_cloud_normalization_is_blocked(
+    contact_voice: tuple[Config, nio.MatrixRoom, nio.RoomMessageAudio],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A contact's audio can reach local STT, but its text cannot reach the cloud normalizer."""
+    config, room, event = contact_voice
+    config.voice.stt = VoiceSTTConfig(provider="openai_compatible", host="http://localhost:10301", tags=["local"])
+    readiness = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME).voice.deps.readiness
+    monkeypatch.setattr(
+        voice_handler,
+        "_download_audio",
+        AsyncMock(return_value=Audio(content=b"audio", mime_type="audio/ogg")),
+    )
+    normalizer = ScriptedModel([answer("Normalized transcript.")])
+    requests: list[httpx.Request] = []
+
+    def transcribe(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"text": "raw transcript"})
+
+    stt_client = partial(httpx.AsyncClient, transport=httpx.MockTransport(transcribe))
+    with (
+        patch.object(voice_handler.httpx, "AsyncClient", side_effect=stt_client),
+        patch("mindroom.providers.registry._build_adapter", return_value=normalizer),
+    ):
+        prepared = await readiness.normalizer.prepare_voice_event(
+            VoiceNormalizationRequest(room=room, event=event, thread_id=None),
+        )
+
+    assert [str(request.url) for request in requests] == ["http://localhost:10301/v1/audio/transcriptions"]
+    assert normalizer.requests == []
+    assert prepared is not None
+    assert prepared.event.body == f"{constants.VOICE_PREFIX}raw transcript"
 
 
 @pytest.mark.asyncio

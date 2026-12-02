@@ -30,6 +30,7 @@ from mindroom.constants import (
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_TRANSCRIPT_KEY,
 )
+from mindroom.contacts.turns import contact_admission
 from mindroom.credentials.sync import resolve_speech_api_key
 from mindroom.dispatch_source import VOICE_SOURCE_KIND
 from mindroom.entity_resolution import EntityIdentityRegistry, entity_identity_registry
@@ -47,6 +48,7 @@ from mindroom.matrix.media import (
     media_mime_type,
 )
 from mindroom.matrix.mentions import format_message_with_mentions, resolve_entity_name_for_mention_localpart
+from mindroom.matrix.room_membership import cached_joined_member_ids
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.providers import registry as provider_registry
 
@@ -404,7 +406,7 @@ def room_voice_ai_policy_scope(
     runtime_paths: RuntimePaths,
     membership_index: AgentReplyMembershipIndex,
 ) -> Iterator[None]:
-    """Intersect allowed and pending responders' trust zones for enabled inbound voice."""
+    """Intersect allowed, pending, and contact-admitted responders' trust zones for enabled inbound voice."""
     with ExitStack() as stack:
         if config.voice.enabled:
             candidates = classify_responder_candidates_from_cached_room(
@@ -415,9 +417,24 @@ def room_voice_ai_policy_scope(
                 membership_index,
             )
             registry = entity_identity_registry(config, runtime_paths)
-            for responder in (*candidates.allowed, *candidates.pending):
+            responders = (*candidates.allowed, *candidates.pending)
+            for responder in responders:
                 entity = registry.current_entity_name_for_user_id(responder.full_id, include_router=False)
                 if entity is not None:
+                    stack.enter_context(entity_ai_policy_scope(config, entity))
+            # A contact can start a turn as the personal agent's owner without a direct access grant.
+            for user_id in sorted(cached_joined_member_ids(room).difference(r.full_id for r in responders)):
+                entity = registry.current_entity_name_for_user_id(user_id, include_router=False)
+                if entity is None or entity not in config.agents:
+                    continue
+                admission = contact_admission(
+                    config,
+                    runtime_paths,
+                    room_id=room.room_id,
+                    agent_name=entity,
+                    sender_ids=(sender_id,),
+                )
+                if admission is not None and admission.requester_id is not None:
                     stack.enter_context(entity_ai_policy_scope(config, entity))
         yield
 
