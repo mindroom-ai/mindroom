@@ -21,10 +21,10 @@ struct AppSettingsView: View {
             }
             AppSectionCard {
                 Toggle("Open menu bar app at login", isOn: Binding(
-                    get: { startAtLogin || desktop.fullControl },
+                    get: { startAtLogin || desktop.willGrantFullControl },
                     set: { _ in toggleLogin() }
-                )).disabled(!LoginItemController.shared.canToggle || desktop.fullControl)
-                Text(desktop.fullControl
+                )).disabled(!LoginItemController.shared.canToggle || desktop.willGrantFullControl)
+                Text(desktop.willGrantFullControl
                      ? "Full control of this Mac needs MindRoom to open at login. Turn full control off in Computer access to change this."
                      : "Starts quietly in the menu bar. Local agents have their own background service; computer access starts only when you choose.")
                     .font(.callout).foregroundStyle(.secondary)

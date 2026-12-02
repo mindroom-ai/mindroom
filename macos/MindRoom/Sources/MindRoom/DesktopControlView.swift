@@ -126,7 +126,7 @@ struct DesktopControlView: View {
                 }
             }
             if store.fullControl || (store.status.hasSavedConnection && !store.needsPairing) { fullControlToggle }
-            if store.fullControlLoadFailed || store.activatingFullControl != nil {
+            if store.hasFullControlConsentToRevoke && !store.fullControl {
                 Button("Revoke Now", role: .destructive) { store.revokeControl() }
             }
             if store.isBusy {
@@ -149,10 +149,11 @@ struct DesktopControlView: View {
                 set: { enabled in
                     guard enabled else { return store.turnOffFullControl() }
                     // The confirmation is for exactly the connection shown when it opened.
-                    fullControlApproval = store.status.pairingIdentity
+                    guard let pairing = store.status.pairingIdentity else { return }
+                    fullControlApproval = pairing
                     isFullControlConfirmationPresented = true
                 }
-            )).disabled(!store.fullControl && (store.isBusy || store.hasAccessChanges || !canPersist))
+            )).disabled(!store.fullControl && (!canPersist || store.isBusy || store.hasAccessChanges || store.status.pairingIdentity == nil))
             Group {
                 if case .pendingClear = store.fullControlState {
                     Text("Turn off Full Control again to finish removing saved consent from Keychain.")

@@ -152,7 +152,6 @@ if [[ -n "$PROVISIONING_PROFILE" ]]; then
     APP_ENTITLEMENTS="$TEMP_DIR/MindRoom.entitlements"
     CODESIGN_IDENTITY=$(python3 - "$TEMP_DIR/profile.plist" "$INFO_PLIST" "$ENTITLEMENTS_PLIST" "$APP_ENTITLEMENTS" \
         "$CODESIGN_IDENTITY" "${APPLE_TEAM_ID:-}" "$NOTARIZE" <<'PY'
-import base64
 from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
@@ -169,17 +168,6 @@ def resolve_identity(identity: str, listing: str) -> str:
     if len(matches) != 1:
         sys.exit(f"CODESIGN_IDENTITY must match exactly one valid private-key identity (found {len(matches)}).")
     return matches[0]
-
-
-def signing_certificate(fingerprint: str, listing: bytes) -> bytes:
-    for block in listing.split(b"-----END CERTIFICATE-----")[:-1]:
-        header, marker, pem = block.partition(b"-----BEGIN CERTIFICATE-----")
-        hashes = re.findall(rb"^SHA-1 hash:[ \t]*([0-9A-Fa-f]{40})[ \t]*\r?$", header, re.M)
-        if marker and hashes and hashes[-1].decode().upper() == fingerprint:
-            der = base64.b64decode(b"".join(pem.split()), validate=True)
-            if hashlib.sha1(der, usedforsecurity=False).hexdigest().upper() == fingerprint:
-                return der
-    sys.exit("The certificate for the resolved signing identity was not found in the keychain search list.")
 
 
 profile_path, info_path, base_path, output_path, identity, expected_team, notarize = sys.argv[1:]
@@ -203,10 +191,9 @@ if notarize == "1" and "ProvisionedDevices" in profile:
     sys.exit("Notarization requires a distribution profile, not a development profile.")
 identities = subprocess.check_output(["security", "find-identity", "-v", "-p", "codesigning"], text=True, timeout=15)
 fingerprint = resolve_identity(identity, identities)
-certificates = subprocess.check_output(["security", "find-certificate", "-a", "-Z", "-p"], timeout=15)
-certificate = signing_certificate(fingerprint, certificates)
-profile_hashes = {hashlib.sha256(cert).digest() for cert in profile["DeveloperCertificates"]}
-if hashlib.sha256(certificate).digest() not in profile_hashes:
+profile_fingerprints = {hashlib.sha1(cert, usedforsecurity=False).hexdigest().upper()
+                        for cert in profile.get("DeveloperCertificates", [])}
+if fingerprint not in profile_fingerprints:
     sys.exit("The macOS provisioning profile does not include the signing certificate.")
 
 merged = plistlib.loads(Path(base_path).read_bytes())
@@ -221,23 +208,12 @@ PY
     )
 fi
 
-codesign_args() {
-    printf '%s\0' --force --sign "$CODESIGN_IDENTITY"
-    if [[ "$CODESIGN_IDENTITY" != "-" ]]; then
-        printf '%s\0' --timestamp --options runtime
-    fi
-}
-
 sign_executable() {
-    local args=()
-    while IFS= read -r -d '' arg; do
-        args+=("$arg")
-    done < <(codesign_args)
+    local args=(--force --sign "$CODESIGN_IDENTITY")
+    if [[ "$CODESIGN_IDENTITY" != "-" ]]; then
+        args+=(--timestamp --options runtime)
+    fi
     codesign "${args[@]}" "$@"
-}
-
-sign_helper_app() {
-    sign_executable --deep --entitlements "$ENTITLEMENTS_PLIST" "$1"
 }
 
 sign_sparkle_framework() {
@@ -471,7 +447,7 @@ sign_sparkle_framework "$APP_DIR/Contents/Frameworks/Sparkle.framework"
 HELPER_INFO="$HELPER_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $HELPER_VERSION" "$HELPER_INFO"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $HELPER_BUILD_VERSION" "$HELPER_INFO"
-sign_helper_app "$HELPER_APP"
+sign_executable --deep --entitlements "$ENTITLEMENTS_PLIST" "$HELPER_APP"
 if [[ -n "$PROVISIONING_PROFILE" ]]; then
     cp "$PROVISIONING_PROFILE" "$APP_DIR/Contents/embedded.provisionprofile"
     chmod 644 "$APP_DIR/Contents/embedded.provisionprofile"
@@ -480,17 +456,14 @@ sign_executable --entitlements "$APP_ENTITLEMENTS" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 "$HELPER_VERIFY_SCRIPT" "$HELPER_APP"
 if [[ -n "$PROVISIONING_PROFILE" ]]; then
-    codesign -d --entitlements - --xml "$APP_DIR" > "$TEMP_DIR/signed.entitlements"
-    python3 - "$APP_ENTITLEMENTS" "$TEMP_DIR/signed.entitlements" <<'PY'
-from pathlib import Path
+    codesign -d --entitlements - --xml "$APP_DIR" | python3 -c '
 import plistlib
 import sys
 
-expected, signed = (plistlib.loads(Path(path).read_bytes()) for path in sys.argv[1:])
-for key in ("com.apple.application-identifier", "com.apple.developer.team-identifier", "keychain-access-groups"):
-    if signed.get(key) != expected[key]:
-        sys.exit(f"Signed MindRoom.app has an unexpected {key} entitlement.")
-PY
+with open(sys.argv[1], "rb") as expected:
+    if plistlib.dumps(plistlib.loads(sys.stdin.buffer.read())) != plistlib.dumps(plistlib.load(expected)):
+        sys.exit("Signed MindRoom.app entitlements do not match the build entitlements.")
+' "$APP_ENTITLEMENTS"
 fi
 
 echo "Built $APP_DIR"

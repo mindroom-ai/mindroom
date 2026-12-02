@@ -237,20 +237,16 @@ extension DesktopStatus {
     var savedAppIDs: [String] { config.allowedAppIDs ?? [] }
 
     var effectiveControllers: [DesktopControllerConfigStatus]? {
-        if let controllers = config.controllers {
-            guard !controllers.isEmpty, controllers.allSatisfy({
-                !$0.userID.isEmpty && !$0.deviceID.isEmpty && !$0.ed25519.isEmpty
-            }) else { return nil }
-            return controllers
-        }
         // Older helpers describe just one controller in the top-level status fields.
-        guard let userID = config.controllerUserID, !userID.isEmpty,
-              let deviceID = config.controllerDeviceID, !deviceID.isEmpty,
-              let ed25519 = pairing.controllerFingerprint, !ed25519.isEmpty else { return nil }
-        return [DesktopControllerConfigStatus(
-            controllerKey: nil, userID: userID, deviceID: deviceID, ed25519: ed25519,
+        let controllers = config.controllers ?? [DesktopControllerConfigStatus(
+            controllerKey: nil, userID: config.controllerUserID ?? "", deviceID: config.controllerDeviceID ?? "",
+            ed25519: pairing.controllerFingerprint ?? "",
             allowedRequesterIDs: config.allowedRequesterIDs ?? [], allowedAgentNames: config.allowedAgentNames ?? []
         )]
+        guard !controllers.isEmpty, controllers.allSatisfy({
+            !$0.userID.isEmpty && !$0.deviceID.isEmpty && !$0.ed25519.isEmpty
+        }) else { return nil }
+        return controllers
     }
 
     /// Names who holds this Mac's connection; the app remembers full control for exactly this pairing.
@@ -270,7 +266,7 @@ extension DesktopStatus {
     }
 
     func matchesPairingIdentity(_ identity: String) -> Bool {
-        pairingIdentity?.utf8.elementsEqual(identity.utf8) == true
+        pairingIdentity?.isExactly(identity) == true
     }
 
     /// Screen and input permissions matter only for saved apps; folders and shell never need them.
@@ -445,4 +441,8 @@ extension DesktopStatus {
         if !hasSavedConnection || needsPairing { return .setup }
         return canStopBridge ? .stopAndSave : .save
     }
+}
+
+extension String {
+    func isExactly(_ other: String) -> Bool { utf8.elementsEqual(other.utf8) }
 }

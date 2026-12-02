@@ -39,9 +39,8 @@ final class DesktopControlStore: ObservableObject {
     @Published var fileRoots: [String] = [] { didSet { configurationFieldChanged(\.fileRoots) } }
     @Published var shellEnabled = false { didSet { configurationFieldChanged(\.shellEnabled) } }
     @Published var controlMinutes = 15
-    @Published private(set) var fullControlState: FullControlState = .off
-    @Published private(set) var fullControlLoadFailed = false
-    @Published private(set) var loginItemNeedsApproval = false
+    @Published var fullControlState: FullControlState = .off
+    @Published var loginItemNeedsApproval = false
 
     @Published private(set) var applications = InstalledApplicationCatalog.applications()
     private let helper: DesktopBridgeProcess
@@ -49,8 +48,6 @@ final class DesktopControlStore: ObservableObject {
     let consentStore: FullControlConsentStore
     let loginItem: LoginItem
     let defaults: UserDefaults
-    // Persisted during an app-selection save, but not yet eligible to start or grant control.
-    @Published private(set) var activatingFullControl: FullControlConsentRecord?
     private var subscriptions = Set<AnyCancellable>()
     private var countdownTimer: Timer?
     @Published private var confirmedIdentity: String?
@@ -539,15 +536,6 @@ final class DesktopControlStore: ObservableObject {
     func shutdownHelper(completion: @escaping () -> Void) -> Bool {
         helper.shutdown(completion: completion)
     }
-
-    func updateFullControl(_ state: FullControlState, loadFailed: Bool = false) {
-        fullControlState = state
-        fullControlLoadFailed = loadFailed
-    }
-
-    func updateLoginItemApproval(_ needsApproval: Bool) { loginItemNeedsApproval = needsApproval }
-
-    func stageFullControl(_ record: FullControlConsentRecord?) { activatingFullControl = record }
 
     func warnFullControl(_ message: String?, recovery: String = "") {
         fullControlWarning = message.map { ($0, recovery) }

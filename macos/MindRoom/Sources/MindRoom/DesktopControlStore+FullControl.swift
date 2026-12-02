@@ -2,12 +2,14 @@ import Foundation
 
 enum FullControlState: Equatable {
     case off
+    case loadFailed
+    case activating(FullControlConsentRecord)
     case enabled(FullControlConsentRecord)
     case pendingClear(FullControlConsentRecord)
 
     var record: FullControlConsentRecord? {
         switch self {
-        case .off: nil
+        case .off, .loadFailed, .activating: nil
         case let .enabled(record), let .pendingClear(record): record
         }
     }
@@ -25,23 +27,25 @@ extension DesktopControlStore {
         switch consentStore.load() {
         case let .loaded(record):
             // The preference can only withdraw consent; only a Keychain record can enable it.
-            if defaults.string(forKey: Self.pendingClearKey)?.utf8.elementsEqual(record.pairingIdentity.utf8) == true {
-                updateFullControl(.pendingClear(record))
-                if let error = clearFullControlConsent() { showConsentClearError(error) }
+            if defaults.bool(forKey: Self.pendingClearKey) {
+                fullControlState = .pendingClear(record)
+                finishRevokingFullControl()
             } else {
-                updateFullControl(.enabled(record))
+                fullControlState = .enabled(record)
             }
         case let .failed(status):
             showConsentLoadError("Could not read saved full control consent from Keychain (\(status)).")
         case .corrupted:
             showConsentLoadError("Could not read saved full control consent from Keychain: the record is invalid.")
-        case .notFound, .unavailable:
+        case .notFound:
+            defaults.removeObject(forKey: Self.pendingClearKey)
+        case .unavailable:
             break
         }
     }
 
     private func showConsentLoadError(_ message: String) {
-        updateFullControl(.off, loadFailed: true)
+        fullControlState = .loadFailed
         warnFullControl(
             message, recovery: "Full control is paused for this launch. Use Revoke when Keychain is available to clear saved consent."
         )
@@ -50,18 +54,17 @@ extension DesktopControlStore {
     /// Revoke also turns full control off, so it stays off.
     func revokeControl() {
         perform("revoke_control", urgent: true, ignoringStoppedBridge: true)
-        if hasFullControlConsentToRevoke { finishRevokingFullControl() }
+        finishRevokingFullControl()
     }
 
-    var fullControl: Bool { fullControlState != .off }
+    var fullControl: Bool { fullControlState.record != nil }
+    var fullControlLoadFailed: Bool { fullControlState == .loadFailed }
     var fullControlPairing: String? { fullControlState.record?.pairingIdentity }
     var willGrantFullControl: Bool { activeFullControlConsent != nil }
     var canRevokeControl: Bool { hasFullControlConsentToRevoke || status.authority.controlAvailable }
     var canPersistFullControl: Bool { consentStore.isAvailable }
 
-    private var hasFullControlConsentToRevoke: Bool {
-        fullControl || activatingFullControl != nil || fullControlLoadFailed
-    }
+    var hasFullControlConsentToRevoke: Bool { fullControlState != .off }
 
     private var activeFullControlConsent: FullControlConsentRecord? {
         if case let .enabled(record) = fullControlState { return record }
@@ -83,42 +86,41 @@ extension DesktopControlStore {
         let needsScreen = !status.savedAppIDs.contains("primary-screen")
         guard !isBusy, !needsScreen || !hasAccessChanges else { return }
         let record = FullControlConsentRecord(
-            pairingIdentity: pairing, addedLoginItem: fullControlState.record?.addedLoginItem == true || !loginItem.isEnabled()
+            pairingIdentity: pairing,
+            addedLoginItem: fullControlState.record?.addedLoginItem == true || (!needsScreen && !loginItem.isEnabled())
         )
         do { try consentStore.save(record) } catch {
             showConsentSaveError(error)
             return
         }
         defaults.removeObject(forKey: Self.pendingClearKey)
-        if fullControlLoadFailed { updateFullControl(.off) }
         warnFullControl(nil)
         reportError(nil)
         guard needsScreen else {
             activateFullControl(status, record: record)
             return
         }
-        stageFullControl(record)
+        fullControlState = .activating(record)
         selectedAppIDs.insert("primary-screen")
         saveAllowedApplications(shouldSend: { [weak self] stopped in
-            guard self?.activatingFullControl != nil else { return false }
+            guard let self, case .activating = self.fullControlState else { return false }
             if let stopped, !stopped.matchesPairingIdentity(pairing) {
                 throw FullControlActivationError.pairingChanged
             }
             return true
         }, onFailure: { [weak self] in self?.rollbackFullControlActivation() }) { [weak self] saved in
-            guard let self, let record = self.activatingFullControl else { return }
+            guard let self, case let .activating(record) = self.fullControlState else { return }
             guard self.fullControlApplies(to: saved, consent: record) else {
                 self.reportError(FullControlActivationError.pairingChanged)
                 self.rollbackFullControlActivation()
                 return
             }
-            self.stageFullControl(nil)
             self.activateFullControl(saved, record: record)
         }
     }
 
     private func rollbackFullControlActivation() {
-        guard activatingFullControl != nil else { return }
+        guard case .activating = fullControlState else { return }
         let originalError = errorMessage
         if let clearError = clearFullControlConsent() {
             reportError(nil)
@@ -144,7 +146,7 @@ extension DesktopControlStore {
     }
 
     private func activateFullControl(_ saved: DesktopStatus, record: FullControlConsentRecord) {
-        updateFullControl(.enabled(record))
+        fullControlState = .enabled(record)
         applyFullControl(saved, consent: record)
     }
 
@@ -176,20 +178,20 @@ extension DesktopControlStore {
                 // Record ownership before enabling a login item that revocation should remove later.
                 let updated = FullControlConsentRecord(pairingIdentity: consent.pairingIdentity, addedLoginItem: true)
                 do { try consentStore.save(updated) } catch {
-                    updateLoginItemApproval(true)
+                    loginItemNeedsApproval = true
                     showConsentSaveError(error)
                     return
                 }
-                updateFullControl(.enabled(updated))
+                fullControlState = .enabled(updated)
             }
             try? loginItem.setEnabled(true)
         }
-        updateLoginItemApproval(!loginItem.isEnabled())
+        loginItemNeedsApproval = !loginItem.isEnabled()
     }
 
     /// The bridge keeps control only while it runs, so every start for this pairing is followed by a new grant.
     func followFullControl(bridgeCameOnline: Bool) {
-        guard let consent = activeFullControlConsent, activatingFullControl == nil, status.helper.state != "stopped" else { return }
+        guard let consent = activeFullControlConsent, status.helper.state != "stopped" else { return }
         if !fullControlApplies(to: status, consent: consent) {
             turnOffFullControl()
         } else if bridgeCameOnline {
@@ -198,7 +200,7 @@ extension DesktopControlStore {
     }
 
     private func hasActiveFullControl(_ pairing: String) -> Bool {
-        activeFullControlConsent?.pairingIdentity.utf8.elementsEqual(pairing.utf8) == true
+        activeFullControlConsent?.pairingIdentity.isExactly(pairing) == true
     }
 
     /// A withdrawal can overtake a grant still waiting in the helper, so a grant that lands after
@@ -221,26 +223,24 @@ extension DesktopControlStore {
     }
 
     private func finishRevokingFullControl() {
+        guard hasFullControlConsentToRevoke else { return }
         if let clearError = clearFullControlConsent() { showConsentClearError(clearError) }
     }
 
     private func clearFullControlConsent() -> String? {
-        let previous = activatingFullControl ?? fullControlState.record
-        // A staged record has not registered a login item yet.
-        let removeLoginItem = fullControlState.record?.addedLoginItem == true
-        if activatingFullControl != nil {
-            stageFullControl(nil)
+        let previous: FullControlConsentRecord?
+        if case let .activating(record) = fullControlState {
+            previous = record
             discardAppSelectionChanges()
+        } else {
+            previous = fullControlState.record
         }
-        updateLoginItemApproval(false)
+        loginItemNeedsApproval = false
         do {
             try consentStore.clear()
-        } catch FullControlConsentStoreError.unavailable where !consentStore.isAvailable {
         } catch {
-            if let previous {
-                defaults.set(previous.pairingIdentity, forKey: Self.pendingClearKey)
-                updateFullControl(.pendingClear(previous))
-            }
+            defaults.set(true, forKey: Self.pendingClearKey)
+            if let previous { fullControlState = .pendingClear(previous) }
             if case let FullControlConsentStoreError.storageFailure(status) = error {
                 return "Could not remove full control consent from Keychain (\(status))."
             }
@@ -250,9 +250,9 @@ extension DesktopControlStore {
             return "Could not remove full control consent from Keychain: \(error.localizedDescription)"
         }
         defaults.removeObject(forKey: Self.pendingClearKey)
-        updateFullControl(.off)
+        fullControlState = .off
         warnFullControl(nil)
-        if removeLoginItem { try? loginItem.setEnabled(false) }
+        if previous?.addedLoginItem == true { try? loginItem.setEnabled(false) }
         return nil
     }
 
