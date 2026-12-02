@@ -108,18 +108,19 @@ async def test_agent_node_runs_a_child_job_and_saves_the_raw_answer_and_usage(st
 
 
 @pytest.mark.asyncio
-async def test_watch_workflow_blocks_direct_writes_and_passes_provenance_to_its_self_copy(
+@pytest.mark.parametrize("hook_source", [None, "event_source:github:gh"], ids=["human", "watch"])
+async def test_inline_workflow_preserves_watch_origin_for_tool_nodes_and_self_copies(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    hook_source: str | None,
 ) -> None:
-    """A workflow's reconstructed context must not let a tool node or a self-copy escape a watch turn."""
+    """An inline workflow keeps watch provenance without needing a parent job; reads still work."""
     monkeypatch.setattr(script_manager, "background_script_supervision_supported", lambda: True)
     denied = [
-        tool_args("triggers", "triggers_write", action="delete", trigger_id="old-watch"),
-        tool_args("scheduler", "scheduler", action="cancel", task_id="old-task"),
+        tool_args("triggers", "triggers_write", action="watch_pr", repo="org/repo", number=1),
+        tool_args("scheduler", "scheduler", action="create", message="Check CI", delay_seconds=30, new_thread=False),
         tool_args("callback_manager", "mint_callback", label="old-task"),
     ]
-    hook_source = "event_source:github:gh"
     turns: list[tuple[str | None, str | None]] = []
 
     async def observe() -> None:
@@ -136,22 +137,32 @@ async def test_watch_workflow_blocks_direct_writes_and_passes_provenance_to_its_
         try:
             stack.script_agents(monkeypatch)
             context = replace(stack.context, hook_source=hook_source, turn_id="watch-turn")
-            handle = json.loads(
-                await stack.call(
-                    "workflow_write",
-                    action="start",
-                    source="def main(args):\n    return 1\n",
-                    context=context,
-                ),
-            )
-            stack.run_id = handle["run_id"]
-            await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING)
-            for index, args in enumerate(denied):
-                with pytest.raises(NodeFailed, match="no longer available"):
-                    await stack.result(f"@{index}", "tool", args)
-            stack.child_script([Await(observe), *answer("Done")])
-            assert await stack.result("@3", "agent", _PROMPT) == "Done"
-            assert turns == [(hook_source, f"workflow:{stack.run_id}")]
+            async with asyncio.TaskGroup() as group:
+                call = group.create_task(
+                    stack.call(
+                        "workflow_write",
+                        action="start",
+                        source="def main(args):\n    return 1\n",
+                        context=context,
+                        depth=1,
+                    ),
+                )
+                await stack.until(lambda: any(run.state is WorkflowRunState.RUNNING for run in stack.store.list_runs()))
+                (run,) = stack.store.list_runs()
+                stack.run_id = run.run_id
+                assert run.job_id is None
+                assert run.hook_source == stack.attempt.hook_source == hook_source
+                listing = await stack.result("@0", "tool", tool_args("triggers", "triggers_read", action="list"))
+                assert json.loads(listing)["status"] == "ok"
+                if hook_source is not None:
+                    for index, args in enumerate(denied, start=1):
+                        receipt = await stack.settled(await stack.submit(f"@{index}", "tool", args))
+                        assert "Ask me in a new message" in str(receipt.error or receipt.result)
+                stack.child_script([Await(observe), *answer("Done")])
+                assert await stack.result("@4", "agent", _PROMPT) == "Done"
+                assert turns == [(hook_source, f"run:{run.run_id}" if hook_source is not None else None)]
+                await stack.finish_attempt("finished")
+                assert "finished" in await call
         finally:
             await stack.close()
 

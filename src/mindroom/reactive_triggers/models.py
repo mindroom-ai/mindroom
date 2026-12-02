@@ -377,6 +377,8 @@ class TriggerEvent(BaseModel):
     summary: str | None = None
     text: str | None = None
     data: dict[str, Any] = Field(default_factory=dict)
+    # Server-owned proof of the YAML verifier used before the event was queued, not a payload field.
+    verified_source_kind: Literal["github", "hmac", "ed25519"] | None = None
 
     @field_validator("thread_key")
     @classmethod

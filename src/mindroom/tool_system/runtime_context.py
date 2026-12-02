@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
 from mindroom.attachments.ids import unique_attachment_ids
+from mindroom.event_sources import is_event_source_watch_turn
 from mindroom.hooks import (
     CustomEventContext,
     HookBindings,
@@ -147,6 +148,19 @@ class ToolRuntimeContext:
     def is_delegated_child(self) -> bool:
         """Whether this turn is a delegated child for requester authorization."""
         return self._delegated_child if self._delegated_child is not None else self.parent_turn_id is not None
+
+    def with_run_watch_provenance(self, run_id: str, hook_source: str | None) -> ToolRuntimeContext:
+        """Restore a durable run's watch marker without giving it a direct-turn exception."""
+        if not is_event_source_watch_turn(hook_source):
+            return self
+        turn = f"run:{run_id}"
+        return replace(
+            self,
+            hook_source=hook_source,
+            turn_id=turn,
+            parent_turn_id=turn,
+            _delegated_child=self.is_delegated_child,
+        )
 
     def judgment_observation(
         self,

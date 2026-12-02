@@ -288,25 +288,12 @@ def test_launch_grants_exclude_claude_agent(tmp_path: Path) -> None:
     assert all(grant.toolkit_name != "claude_agent" for grant in grants)
 
 
-@pytest.mark.parametrize(
-    ("toolkit", "function"),
-    [
-        ("slack", "slack_send"),
-        ("triggers", "triggers_write"),
-        ("scheduler", "scheduler"),
-        ("callback_manager", "mint_callback"),
-    ],
-)
-def test_script_grants_exclude_toolkits_that_require_watch_provenance(
-    tmp_path: Path,
-    toolkit: str,
-    function: str,
-) -> None:
-    """Neither launch nor live policy allows these tools in rebuilt contexts without hook provenance."""
+def test_launch_grants_exclude_slack(tmp_path: Path) -> None:
+    """A script's calls rebuild the tool context without the turn's hook source, so Slack writes stay in chat."""
     context = _context_for_config(
         tmp_path,
         Config(
-            agents={"general": AgentConfig(display_name="General Agent", tools=["calculator", toolkit])},
+            agents={"general": AgentConfig(display_name="General Agent", tools=["calculator", "slack"])},
             defaults=DefaultsConfig(tools=[]),
             models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
         ),
@@ -315,9 +302,9 @@ def test_script_grants_exclude_toolkits_that_require_watch_provenance(
     grants = resolve_script_launch_grants(context)
 
     assert ScriptToolGrant("calculator", "calculate") in grants
-    assert all(grant.toolkit_name != toolkit for grant in grants)
-    assert toolkit not in resolve_script_launch_toolkit_names(context)
-    assert resolve_current_script_tool(context, ScriptToolGrant(toolkit, function)) is None
+    assert all(grant.toolkit_name != "slack" for grant in grants)
+    assert "slack" not in resolve_script_launch_toolkit_names(context)
+    assert resolve_current_script_tool(context, ScriptToolGrant("slack", "slack_send")) is None
 
 
 def test_launch_grants_leave_out_a_function_that_can_stop_the_run(tmp_path: Path) -> None:

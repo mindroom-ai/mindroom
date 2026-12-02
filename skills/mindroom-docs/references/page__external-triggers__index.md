@@ -579,7 +579,7 @@ Leave `target_thread_id` unset or use the current thread's root event ID, not a 
 Both webhook and poll deliveries from `watch_pr` are leaf watch turns (`github_pr:*`), so they cannot create another watch.
 Delegated children, including workflow agent turns, keep the write restrictions and cannot use the GitHub exception.
 Automatic follow-ups to background jobs keep watch restrictions, even when they also report jobs from a human turn; jobs from distinct watch sources do not inherit the GitHub exception.
-Direct script and workflow tool calls cannot use `triggers`, `scheduler`, `callback_manager`, or `slack`.
+Scripts and workflows started or resumed from a watch turn also keep its write restrictions, without the GitHub exception; read-only trigger and schedule calls remain available if granted.
 
 ## Sending Events
 

@@ -29,11 +29,9 @@ __all__ = [
 ]
 
 
-# These act on the calling turn's context, loaded tools, or tool ceiling. Watch-turn write guards read hook_source,
-# which rebuilt script and workflow tool contexts do not carry.
-_WORKFLOW_RESTRICTED_TOOLKITS = frozenset(
-    {"compact_context", "dynamic_tools", "script", "slack", "callback_manager", "scheduler", "triggers"},
-)
+# These act on the calling turn's context, loaded tools, or tool ceiling. Slack's write guard reads the turn's
+# hook source, which the rebuilt tool context does not carry.
+_WORKFLOW_RESTRICTED_TOOLKITS = frozenset({"compact_context", "dynamic_tools", "script", "slack"})
 
 _SCRIPT_RESTRICTED_TOOLKITS = _WORKFLOW_RESTRICTED_TOOLKITS | frozenset(
     {
@@ -53,11 +51,14 @@ _SCRIPT_RESTRICTED_TOOLKITS = _WORKFLOW_RESTRICTED_TOOLKITS | frozenset(
 _SCRIPT_CHECK_RESTRICTED_TOOLKITS = _SCRIPT_RESTRICTED_TOOLKITS | frozenset(
     {
         "browser_mcp",
+        "callback_manager",
         "config_manager",
         "desktop",
         "oauth_connections",
+        "scheduler",
         "shared_directories",
         "terminal",
+        "triggers",
     },
 )
 

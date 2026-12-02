@@ -1191,6 +1191,22 @@ async def test_resume_registers_a_new_job_when_the_old_one_ended(stack: Workflow
 
 
 @pytest.mark.asyncio
+async def test_resume_from_watch_turn_tightens_run_and_later_human_attempts(stack: WorkflowStack) -> None:
+    """Both the resumed workflow and its attempts keep the restriction even after a human resumes it again."""
+    await _started(stack)
+    await stack.finish_attempt("First attempt")
+    human = stack.context
+    hook_source = "event_source:slack"
+    stack.context = replace(human, hook_source=hook_source)
+    run = await stack.resume(stack.run_id)
+    assert run.hook_source == stack.attempt.hook_source == hook_source
+    await stack.finish_attempt("Watch attempt")
+    stack.context = human
+    run = await stack.resume(stack.run_id)
+    assert run.hook_source == stack.attempt.hook_source == hook_source
+
+
+@pytest.mark.asyncio
 async def test_resume_from_another_thread_runs_in_the_runs_own_conversation(stack: WorkflowStack) -> None:
     """The run's calls stay in the conversation it was started in; only the report goes to where the resume was called."""
     first = await _failed(stack)

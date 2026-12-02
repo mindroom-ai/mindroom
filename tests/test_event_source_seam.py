@@ -1483,7 +1483,7 @@ async def test_watch_turn_mutation_refusal_precedes_parameter_validation(tmp_pat
 
 
 def test_dispatch_stamps_github_watch_authority_only_for_yaml_github(tmp_path: Path) -> None:
-    """The source kind is fixed at delivery, and registered names never inherit YAML authority."""
+    """GitHub authority requires a recorded verification kind and unambiguous live YAML configuration."""
     config, paths = _make_config(tmp_path)
     registry = EventSourceRegistry(lambda: config, AsyncMock())
     registry.register(_SimpleSource(), owner_plugin="acme")
@@ -1498,17 +1498,18 @@ def test_dispatch_stamps_github_watch_authority_only_for_yaml_github(tmp_path: P
             "acme_builds": github,
         },
     )
-    for source_id, origin, expected in (
-        ("gh", "yaml", "event_source:github:gh"),
-        ("hmac", "yaml", "event_source:hmac"),
-        ("ed25519", "yaml", "event_source:ed25519"),
-        ("acme_builds", "registered", "event_source:acme_builds"),
-        ("acme_builds", "yaml", "event_source:acme_builds"),
+    for source_id, origin, verified_as, expected in (
+        ("gh", "yaml", "github", "event_source:github:gh"),
+        ("gh", "yaml", None, "event_source:gh"),
+        ("hmac", "yaml", "hmac", "event_source:hmac"),
+        ("ed25519", "yaml", "ed25519", "event_source:ed25519"),
+        ("acme_builds", "registered", None, "event_source:acme_builds"),
+        ("acme_builds", "yaml", "github", "event_source:acme_builds"),
     ):
         rule = _make_rule(source_id=source_id, source_origin=origin)
         content = _build_dispatch_content(
             rule=rule,
-            firing=_make_firing(rule, _ext_event(source_id, "delivery")),
+            firing=_make_firing(rule, _ext_event(source_id, "delivery", verified_source_kind=verified_as)),
             triage_reason=None,
             thread_event_id=None,
             latest_thread_event_id=None,
@@ -1518,6 +1519,64 @@ def test_dispatch_stamps_github_watch_authority_only_for_yaml_github(tmp_path: P
             event_sources=registry,
         )
         assert content[HOOK_SOURCE_KEY] == expected
+
+
+@pytest.mark.asyncio
+async def test_queued_hmac_firing_cannot_gain_github_authority_after_source_reload(tmp_path: Path) -> None:
+    """The queued record, not a later config publication, names the verifier that authorized the event."""
+    env = _seam_env(tmp_path)
+    github = env.config.triggers.event_sources["github"]
+    assert isinstance(github, GitHubEventSourceConfig)
+    hmac_source = HmacEventSourceConfig(secret_env=github.secret_env, subscribers=[_OWNER])
+    env.config.triggers.event_sources["shared"] = hmac_source
+    rule = _make_rule(
+        source_id="shared",
+        source_origin="yaml",
+        kind="push",
+        target=TriggerTargetSpec(agent="research", room_id=_PRIVATE_ROOM, prompt="Handle event."),
+    )
+    env.store.create_trigger(rule)
+    event = _ext_event("shared", "delivery", kind="push", data={"repo": "org/app"})
+    assert (
+        fan_out_external_event(
+            source_id="shared",
+            source=hmac_source,
+            event=event,
+            store=env.store,
+            config=env.config,
+            runtime_paths=env.runtime_paths,
+            now=1000.0,
+        )
+        == 1
+    )
+    (firing,) = env.store.list_due_firings(now=1000.0)
+    assert firing.event.verified_source_kind == "hmac"
+    env.config.triggers.event_sources["shared"] = github
+    with (
+        patch(
+            "mindroom.reactive_triggers.dispatch.read_room_state",
+            new=AsyncMock(return_value=_room_state(_PRIVATE_ROOM, _OWNER)),
+        ),
+        patch(
+            "mindroom.reactive_triggers.dispatch.send_matrix_message",
+            new=AsyncMock(return_value=DeliveredMatrixEvent(event_id="$wake", content_sent={})),
+        ) as send,
+    ):
+        result = await dispatch_reactive_trigger(
+            rule=rule,
+            firing=firing,
+            triage_reason=None,
+            store=env.store,
+            config=env.config,
+            runtime_paths=env.runtime_paths,
+            memberships=AgentReplyMembershipIndex(),
+            target_bot=_bot(joined_rooms=(_PRIVATE_ROOM,)),
+        )
+    assert result.status == "delivered"
+    provenance = send.await_args.args[2][HOOK_SOURCE_KEY]
+    assert provenance == "event_source:shared"
+    refused = await env.call("watch_pr", hook_source=provenance, repo="org/app", number=1)
+    assert refused["message"] == "Ask me in a new message to change your triggers."
 
 
 @pytest.mark.asyncio

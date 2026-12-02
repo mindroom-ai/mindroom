@@ -674,6 +674,7 @@ def _build_dispatch_content(
         source_id = rule.source.source_id
         if (
             rule.source.source_origin == "yaml"
+            and firing.event.verified_source_kind == "github"
             and isinstance(config.triggers.event_sources.get(source_id), GitHubEventSourceConfig)
             and (event_sources is None or event_sources.get(source_id) is None)
         ):

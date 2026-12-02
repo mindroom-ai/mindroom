@@ -19840,7 +19840,7 @@ The route's own log lines name the method, the path's kind (such as `/repos/{own
 Their outbound ETag REST polls stay pinned to `https://api.github.com` with at most 3 same-host redirects (no userinfo or non-default port), webhook-nudged watches recheck their bound webhook source grant fail-closed without falling back to periodic polling, and observed PR facts are delivered inside `<untrusted_event_data>` boundaries only to Matrix rooms and agents the trigger owner is authorized to address.
 Background-job follow-ups keep the watch restrictions of the jobs that prompted them, even when a replay runs after those jobs were collected.
 Slack provenance takes precedence when jobs are combined, and distinct watch sources fail closed on the same-thread GitHub `watch_pr` exception.
-The exception requires both GitHub provenance stamped at delivery and an authorized YAML GitHub source in the live config, so changing a source's kind cannot upgrade older turns.
+The exception requires GitHub verification recorded before queueing and an authorized YAML GitHub source at delivery and tool use, so changing a source's kind cannot upgrade queued events or older turns.
 
 A plugin's `origin_module` router answers every request on its hosts, `<label>.<plugin>.<MINDROOM_PLUGIN_ORIGIN_DOMAIN>`, on the listener `MINDROOM_PLUGIN_ORIGIN_PORT` turns on, beside the API; MindRoom adds no authentication there, only the API's request body limit, so the plugin's router decides who sees each page, and a plugin reaches only hosts with its own name, which comes from the host, never from the request's path or query.
 Each host is an origin of its own, so its pages share no origin with the dashboard, the API's client routes, or another plugin's hosts; they do share a site with every other host of the domain, which is why the docs put the domain on a registrable domain of its own, and MindRoom's cookie-authenticated API changes require the API's own `Origin`.
@@ -23987,7 +23987,7 @@ Leave `target_thread_id` unset or use the current thread's root event ID, not a 
 Both webhook and poll deliveries from `watch_pr` are leaf watch turns (`github_pr:*`), so they cannot create another watch.
 Delegated children, including workflow agent turns, keep the write restrictions and cannot use the GitHub exception.
 Automatic follow-ups to background jobs keep watch restrictions, even when they also report jobs from a human turn; jobs from distinct watch sources do not inherit the GitHub exception.
-Direct script and workflow tool calls cannot use `triggers`, `scheduler`, `callback_manager`, or `slack`.
+Scripts and workflows started or resumed from a watch turn also keep its write restrictions, without the GitHub exception; read-only trigger and schedule calls remain available if granted.
 
 ## Sending Events
 

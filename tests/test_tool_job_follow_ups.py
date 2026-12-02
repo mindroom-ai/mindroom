@@ -1371,7 +1371,20 @@ async def test_a_follow_up_a_restart_cut_short_answers_again(tmp_path: Path, *, 
         await runtime.shutdown()
 
 
-async def test_follow_up_replay_keeps_tighter_provenance_from_a_collected_late_job(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("admitted_hook", "job_hook", "streak", "expected"),
+    [
+        pytest.param("event_source:github:gh", "event_source:hmac", 0, "github_pr:poll", id="mixed"),
+        pytest.param(None, "event_source:slack", _FOLLOW_UP_LIMIT, "event_source:slack", id="capped"),
+    ],
+)
+async def test_follow_up_replay_keeps_tighter_provenance_from_a_collected_late_job(
+    tmp_path: Path,
+    admitted_hook: str | None,
+    job_hook: str,
+    streak: int,
+    expected: str,
+) -> None:
     """A job finishing after admission can tighten a follow-up even after its first reply collects the job."""
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
@@ -1384,22 +1397,30 @@ async def test_follow_up_replay_keeps_tighter_provenance_from_a_collected_late_j
     async def generate(request: ResponseRequest) -> Owned:
         stored = await principal.load_event(source_id)
         assert stored is not None
-        assert stored.source == {"requester_id": key.requester_id, "hook_source": "github_pr:poll"}
-        assert request.response_envelope.hook_source == "github_pr:poll"
+        assert stored.source == {"requester_id": key.requester_id, "hook_source": expected}
+        assert request.response_envelope.hook_source == expected
         return Owned()
 
     try:
-        await bot.admit_job_follow_up(key, source_id, hook_source="event_source:github:gh")
-        context = replace(job_context(tmp_path, owner), hook_source="event_source:hmac")
+        await _ended(runtime, "human", BackgroundOutcome("completed", "done"), owner=owner)
+        await bot.admit_job_follow_up(key, source_id, hook_source=admitted_hook)
+        context = replace(job_context(tmp_path, owner), hook_source=job_hook)
         with tool_runtime_context(context):
-            await _ended(runtime, "late", BackgroundOutcome("completed", "done"), owner=owner)
+            await _ended(
+                runtime,
+                "late",
+                BackgroundOutcome("completed", "done"),
+                owner=owner,
+                source_event_id=_follow_up_event_id(key, (), streak),
+            )
         event = await principal.load_event(source_id)
         assert event is not None
         with patch.object(runner, "_generate_job_follow_up", side_effect=generate) as attempt:
             await runner._run_job_follow_up(event)
             _, span = await _claim_reply(principal, key, source_id)
-            collected = await runtime.wait("late", owner=owner, depth=0, timeout=0)
-            await runtime.acknowledge_wait("late", collected.claim)
+            for job_id in ("late", "human"):
+                collected = await runtime.wait(job_id, owner=owner, depth=0, timeout=0)
+                await runtime.acknowledge_wait(job_id, collected.claim)
             await _end_span_for_replay(principal, span)
             assert await runtime.ended_jobs(key) == ()
             replay = await principal.load_event(source_id)

@@ -3853,21 +3853,24 @@ def test_live_resolver_reports_a_restarting_agent_runtime(tmp_path: Path, bot_st
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hook_source", [None, "github_pr:poll"], ids=["human", "watch"])
 async def test_live_resolver_rebuilds_exact_context_and_worker_authority(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    hook_source: str | None,
 ) -> None:
     """The resolver rebuilds exact runtime, worker, and approval authority."""
     runtime_paths = _runtime_paths(tmp_path)
-    run = _run(runtime_paths)
-    expected_context = SimpleNamespace(
+    run = replace(_run(runtime_paths), hook_source=hook_source)
+    expected_context = make_test_tool_runtime_context(
         agent_name="watcher",
         requester_id=run.owner_user_id,
-        room_id=run.room_id,
-        resolved_thread_id=run.thread_root_event_id,
+        target=MessageTarget.resolve(run.room_id, run.thread_root_event_id, None),
         config=_config(),
-        current_config=_config(),
         runtime_paths=runtime_paths,
+        client=MagicMock(),
+        relations=make_relation_lookup(),
+        conversation_reader=make_conversation_reader_mock(),
     )
     support = SimpleNamespace(build_context=MagicMock(return_value=expected_context))
     bot = SimpleNamespace(agent_name="watcher", running=True, tool_runtime_support=support)
@@ -3901,7 +3904,11 @@ async def test_live_resolver_rebuilds_exact_context_and_worker_authority(
         timeout_seconds=30.0,
     )
 
-    assert context is expected_context
+    assert context.hook_source == hook_source
+    if hook_source is None:
+        assert context is expected_context
+    else:
+        assert context.turn_id == context.parent_turn_id == f"run:{run.run_id}"
     assert authority.worker_id == "worker-1"
     assert authority.worker_target.worker_scope is None
     assert decision.approved is True
