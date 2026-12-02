@@ -9,7 +9,6 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import pytest
-from structlog.testing import capture_logs
 
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.orchestration.tool_job_runtime import _continues
@@ -19,10 +18,8 @@ from mindroom.tool_jobs.runtime import saved_jobs as readable_saved_jobs
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.tool_job_helpers import (
-    continue_stopped_jobs,
     delegating_config,
     intercept_job_saves,
-    job_child,
     job_owner,
     saved_jobs,
     start_job,
@@ -225,54 +222,45 @@ async def test_source_turn_survives_two_restarts(tmp_path: Path, monkeypatch: py
 
 
 @pytest.mark.asyncio
-async def test_malformed_turn_ends_job_instead_of_retrying(tmp_path: Path) -> None:
-    """A corrupt current-format row is permanently interrupted, not silently restored as a human turn."""
-    config, paths = delegating_config(), _runtime_paths(tmp_path)
-    context = _delegate_runtime_context(config, paths)
-    child = replace(job_child(), caller_agent_name="leader", child_agent_name="code")
+@pytest.mark.parametrize("kind", ["delegation", "workflow"])
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({}, id="missing-adapter"),
+        pytest.param({"adapter": None}, id="null-adapter"),
+        pytest.param({"adapter": []}, id="list-adapter"),
+        pytest.param({"adapter": {SOURCE_TURN_KEY: None}}, id="null-source-turn"),
+        pytest.param({"adapter": {SOURCE_TURN_KEY: {}}}, id="empty-source-turn"),
+        pytest.param({"adapter": {SOURCE_TURN_KEY: _PARTIAL_SOURCE}}, id="missing-required-field"),
+        pytest.param({"adapter": {SOURCE_TURN_KEY: _SOURCE | {"turn_id": 1}}}, id="invalid-field-type"),
+        pytest.param({"adapter": {SOURCE_TURN_KEY: _SOURCE | {"message_received_depth": -1}}}, id="negative-depth"),
+    ],
+)
+async def test_recovery_rejects_corrupt_saved_source_turn(
+    tmp_path: Path,
+    kind: str,
+    overrides: dict[str, object],
+) -> None:
+    """Recovery fails without adopting or rewriting a corrupt row, and read-only scans skip it."""
     job = BackgroundJob(
         "stopped",
-        context.execution_identity,
-        "code",
+        job_owner(),
+        "test",
         0,
-        "delegation",
+        kind,
         source_event_id="job-follow-up:visible",
         source_kind="message",
-        adapter={"child": asdict(child), SOURCE_TURN_KEY: {}},
     )
-    await write_saved_job(tmp_path, job.job_id, json.dumps(asdict(job)))
-    runtime = await tool_job_runtime(tmp_path, continues=_continues)
-    try:
-        await runtime.recover()
-        with capture_logs() as logs:
-            await continue_stopped_jobs(runtime, config, paths, context)
-        assert (await saved_jobs(tmp_path))[job.job_id].status == "interrupted"
-        assert not runtime.awaiting_continuation()
-        assert any(log.get("reason") == "its saved source turn is unreadable" for log in logs)
-        owner = job.owner
-        [listed] = await runtime.list_jobs(owner=owner, depth=0)
-        assert (listed.job_id, listed.status) == (job.job_id, "interrupted")
-        waited = await runtime.wait(job.job_id, owner=owner, depth=0)
-        assert waited.job == listed
-        assert waited.claim is not None
-        assert runtime.awaited_job_ids() == {job.job_id}
-        await runtime.acknowledge_wait(job.job_id, waited.claim)
-        assert not runtime.awaited_job_ids()
-    finally:
-        await runtime.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_recovery_rejects_non_dict_saved_adapter(tmp_path: Path) -> None:
-    """Recovery rejects an invalid snapshot without rewriting it, while a read-only scan skips it."""
-    job = BackgroundJob("stopped", job_owner(), "workflow_write", 0, "workflow")
-    raw = json.dumps({**asdict(job), "adapter": None})
+    snapshot = asdict(job)
+    del snapshot["adapter"]
+    raw = json.dumps(snapshot | overrides)
     await write_saved_job(tmp_path, job.job_id, raw)
 
     runtime = await tool_job_runtime(tmp_path, continues=_continues)
     try:
         with pytest.raises(ValueError, match="Invalid tool job snapshot"):
             await runtime.recover()
+        assert not runtime._entries
         assert await readable_saved_jobs(runtime.journal) == []
         assert [row.job_json for row in await runtime.journal.tool_jobs("reader").load_all()] == [raw]
     finally:

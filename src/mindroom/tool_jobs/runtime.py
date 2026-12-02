@@ -93,6 +93,8 @@ _JOB_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,63}")
 _JOB_SUMMARY_MAX_CHARS = 500
 PRE_EXECUTION_APPROVAL_KEY = "pre_execution_approval"
 SOURCE_TURN_KEY = "source_turn"
+_SOURCE_TURN_TEXT = ("automation_origin", "hook_source", "correlation_id", "turn_id")
+SOURCE_TURN_FIELDS = (*_SOURCE_TURN_TEXT, "message_received_depth")
 # Ended jobs, read or not, are deleted this long after their last change, once their originating turn has finished.
 _ENDED_JOB_RETENTION = timedelta(days=30)
 # A job whose own call returned its result inline is never listed or reported once it ended, so after its turn only a
@@ -108,6 +110,33 @@ type _Cleanup = Callable[[BackgroundJob], Awaitable[BackgroundOutcome | None]]
 type _Continues = Callable[[BackgroundJob], bool]
 # A job's current access: proven allowed, proven denied, or still resolving, such as while room membership loads.
 type JobGrant = Literal["allowed", "denied", "pending"]
+
+
+def validate_source_turn(payload: object, *, allow_missing: bool = False) -> dict[str, Any]:
+    """Validate a saved or legacy source-turn provenance payload."""
+    if not isinstance(payload, Mapping):
+        msg = "Saved source turn must be an object"
+        raise ValueError(msg)  # noqa: TRY004 - malformed saved fields share one error contract.
+    if not allow_missing:
+        missing = [name for name in SOURCE_TURN_FIELDS if name not in payload]
+        if missing:
+            msg = f"Saved source turn is missing {', '.join(missing)}"
+            raise ValueError(msg)
+
+    fields: dict[str, Any] = {}
+    for name in _SOURCE_TURN_TEXT:
+        value = payload.get(name) if allow_missing else payload[name]
+        if not isinstance(value, str | None):
+            msg = f"Saved source turn {name} must be a string or null"
+            raise ValueError(msg)  # noqa: TRY004 - malformed saved fields share one error contract.
+        fields[name] = value
+
+    depth = payload.get("message_received_depth", 0) if allow_missing else payload["message_received_depth"]
+    if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
+        msg = "Saved source turn message_received_depth must be a non-negative integer"
+        raise ValueError(msg)
+    fields["message_received_depth"] = depth
+    return fields
 
 
 class JobAccessError(ValueError):
@@ -294,10 +323,16 @@ def _parse_saved_job(saved: SavedToolJob) -> BackgroundJob:
     sources = (job.source_event_id, job.source_kind)
     if (
         job.job_id != saved.job_id
+        or "adapter" not in payload
         or not isinstance(job.adapter, dict)
         or not all(isinstance(value, str | None) for value in sources)
     ):
         raise ValueError(msg)
+    if SOURCE_TURN_KEY in job.adapter:
+        try:
+            validate_source_turn(job.adapter[SOURCE_TURN_KEY])
+        except ValueError as error:
+            raise ValueError(msg) from error
     return job
 
 

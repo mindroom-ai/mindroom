@@ -12,7 +12,7 @@ from mindroom.reply_scope import current_span
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.legacy_source_turn import legacy_source_turn
-from mindroom.tool_jobs.runtime import SOURCE_TURN_KEY, get_background_runtime
+from mindroom.tool_jobs.runtime import SOURCE_TURN_FIELDS, SOURCE_TURN_KEY, get_background_runtime, validate_source_turn
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 
 if TYPE_CHECKING:
@@ -21,40 +21,10 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
-_SOURCE_TURN_TEXT = ("automation_origin", "hook_source", "correlation_id", "turn_id")
-_SOURCE_TURN_FIELDS = (*_SOURCE_TURN_TEXT, "message_received_depth")
-_SOURCE_TURN_DEFAULTS: dict[str, Any] = {**dict.fromkeys(_SOURCE_TURN_TEXT), "message_received_depth": 0}
-
-
-def _validate_source_turn(payload: object) -> dict[str, Any]:
-    if not isinstance(payload, Mapping):
-        msg = "Saved source turn must be an object"
-        raise ValueError(msg)  # noqa: TRY004 - malformed saved fields share one error contract.
-    missing = [name for name in _SOURCE_TURN_FIELDS if name not in payload]
-    if missing:
-        msg = f"Saved source turn is missing {', '.join(missing)}"
-        raise ValueError(msg)
-
-    fields: dict[str, Any] = {}
-    for name in _SOURCE_TURN_TEXT:
-        value = payload[name]
-        if not isinstance(value, str | None):
-            msg = f"Saved source turn {name} must be a string or null"
-            raise ValueError(msg)  # noqa: TRY004 - malformed saved fields share one error contract.
-        fields[name] = value
-
-    depth = payload["message_received_depth"]
-    if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
-        msg = "Saved source turn message_received_depth must be a non-negative integer"
-        raise ValueError(msg)
-    fields["message_received_depth"] = depth
-    return fields
-
-
 def current_source_turn() -> dict[str, Any] | None:
     """Snapshot the bound turn's provenance for a job that might continue after restart."""
     context = get_tool_runtime_context()
-    return None if context is None else {name: getattr(context, name) for name in _SOURCE_TURN_FIELDS}
+    return None if context is None else {name: getattr(context, name) for name in SOURCE_TURN_FIELDS}
 
 
 def restored_job_context(context: ToolRuntimeContext, job: BackgroundJob) -> ToolRuntimeContext:
@@ -63,9 +33,9 @@ def restored_job_context(context: ToolRuntimeContext, job: BackgroundJob) -> Too
         msg = "Saved source turn adapter must be an object"
         raise ValueError(msg)  # noqa: TRY004 - malformed saved fields share one error contract.
     fields = (
-        _validate_source_turn(job.adapter[SOURCE_TURN_KEY])
+        validate_source_turn(job.adapter[SOURCE_TURN_KEY])
         if SOURCE_TURN_KEY in job.adapter
-        else _validate_source_turn(_SOURCE_TURN_DEFAULTS | legacy_source_turn(job))
+        else validate_source_turn(legacy_source_turn(job), allow_missing=True)
     )
     return replace(context, membership_turn_id=job.source_event_id, source_kind=job.source_kind, **fields)
 

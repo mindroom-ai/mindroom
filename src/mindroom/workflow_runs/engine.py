@@ -709,10 +709,9 @@ class WorkflowEngine:
     ) -> WorkflowRun:
         """Revoke the run's attempt, end its process and end the run in *state*; completed nodes stay saved.
 
-        An attempt that ended before the stop ends the run as it did, unless it would replay. With *owner*, only a
-        run that is still that invocation's is stopped, and with *epoch* only that attempt: a run that a resume took
-        since is left. A stop wins against a launch: when the run got an attempt before the stop's write, that attempt
-        is stopped too.
+        An attempt that ended before the stop ends the run as it did. With *owner*, only a run that is still that
+        invocation's is stopped, and with *epoch* only that attempt: a run that a resume took since is left. A stop
+        wins against a launch: when the run got an attempt before the stop's write, that attempt is stopped too.
         """
         async with self.condition(run_id):
             run = self.store.get_run(run_id)
@@ -726,10 +725,8 @@ class WorkflowEngine:
                 await self.scripts.revoke(run.script_run_id, reason=reason)
                 attempt = await self.scripts.reconcile_durable(run_id=run.script_run_id)
                 if attempt.state in TERMINAL_SCRIPT_RUN_STATES:
-                    decided = _run_outcome(self.store.get_run(run_id), attempt, stopped=state)
-                    # An infrastructure interruption leaves the run waiting for another attempt, even before settle.
-                    if decided[0] is not WorkflowRunState.INTERRUPTED or decided[1] not in AUTO_RESUME_REASONS:
-                        outcome = decided
+                    # The same rule as the maintenance pass: an attempt that ended before the stop ends as it did.
+                    outcome = _run_outcome(self.store.get_run(run_id), attempt, stopped=state)
             run = await self.end_run(run, *outcome)
         return run
 
@@ -1030,20 +1027,6 @@ class WorkflowEngine:
         *launch*, again after a moment when that started none. A run that another invocation took is not waited
         for: its report is that one's.
         """
-        if launch is None or owner is None:
-            return await self._wait_for_run(run_id, launch, owner)
-        self._attending[owner] += 1
-        try:
-            return await self._wait_for_run(run_id, launch, owner)
-        finally:
-            self._attending -= Counter({owner: 1})
-
-    async def _wait_for_run(
-        self,
-        run_id: str,
-        launch: Callable[[], Awaitable[WorkflowRun]] | None,
-        owner: str | None,
-    ) -> WorkflowRun:
         cond = self.condition(run_id)
         while True:
             async with cond:

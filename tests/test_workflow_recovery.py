@@ -45,7 +45,7 @@ from mindroom.script_runs.reasons import (
     WORKFLOW_TOOL_REMOVED,
 )
 from mindroom.tool_jobs import runtime as job_runtime_module
-from mindroom.tool_jobs.runtime import SOURCE_TURN_KEY, workflow_job_standing
+from mindroom.tool_jobs.runtime import workflow_job_standing
 from mindroom.tool_system.worker_routing import (
     parse_tool_execution_identity_payload,
     serialize_tool_execution_identity,
@@ -1006,81 +1006,6 @@ async def test_call_that_may_have_run_is_not_run_because_a_call_before_it_ran_ag
     with pytest.raises(NodeFailed) as error:
         await stack.result("@1", "tool", _A)
     assert (error.value.kind, stack.counting_tool.lines) == ("indeterminate", ["b", "a", "b"])
-
-
-@pytest.mark.asyncio
-async def test_run_whose_job_has_an_unreadable_source_turn_is_not_replayed(stack: WorkflowStack) -> None:
-    """Recovery stops the run when its job cannot establish the source turn's restrictions."""
-    handle = await _started(stack)
-    await stack.jobs.save_adapter(handle["job_id"], **{SOURCE_TURN_KEY: None})
-    await stack.restart(kill=True)
-    # Settle the old attempt while the job still owns the next one.
-    assert await stack.recover() == []
-    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.STARTING
-
-    await stack.continue_jobs()
-    assert await stack.recover() == []
-    job_id, owner = handle["job_id"], stack.context.execution_identity
-    [listed] = await stack.jobs.list_jobs(owner=owner, depth=0)
-    assert (listed.job_id, listed.status) == (job_id, "denied")
-    waited = await stack.jobs.wait(job_id, owner=owner, depth=0)
-    assert waited.job == listed
-    assert waited.claim is not None
-    await stack.jobs.acknowledge_wait(job_id, waited.claim)
-    assert not stack.jobs.awaited_job_ids()
-
-    run = stack.store.get_run(stack.run_id)
-    assert (run.state, run.attempt, stack.scripts.launched) == (WorkflowRunState.CANCELLED, 1, [])
-
-
-async def _started_with_nested_run(stack: WorkflowStack) -> tuple[str, str, str]:
-    handle = await _started(stack)
-    root_id, job_id = handle["run_id"], handle["job_id"]
-    start = tool_args("workflow", "workflow_write", action="start", source=SCRIPT)
-    await stack.submit("@0", "tool", start)
-    await stack.until(lambda: [child.state for child in stack.store.child_runs(root_id)] == [WorkflowRunState.RUNNING])
-    [child] = stack.store.child_runs(root_id)
-    assert (child.owner or "").startswith("nested:")
-    assert child.job_id is None
-    return root_id, job_id, child.run_id
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("recover_while_held", [True, False], ids=["held-then-denied", "denied-first"])
-async def test_nested_run_whose_root_job_has_an_unreadable_source_turn_is_not_replayed(
-    stack: WorkflowStack,
-    recover_while_held: bool,
-) -> None:
-    """A newer inline child waits for its root job's provenance check, then stops with a denied root."""
-    root_id, job_id, child_id = await _started_with_nested_run(stack)
-
-    await stack.jobs.save_adapter(job_id, **{SOURCE_TURN_KEY: None})
-    await stack.restart(kill=True)
-    paths = stack.context.runtime_paths
-    assert workflow_job_standing(paths, job_id) == "held"
-    if recover_while_held:
-        assert await stack.recover() == []
-        assert all(stack.store.get_run(run_id).state is WorkflowRunState.STARTING for run_id in (root_id, child_id))
-
-    await stack.continue_jobs()
-    assert workflow_job_standing(paths, job_id) == "stopped"
-    assert await stack.recover() == []
-    for run_id in (root_id, child_id):
-        run = stack.store.get_run(run_id)
-        assert (run.state, run.attempt) == (WorkflowRunState.CANCELLED, 1)
-    assert stack.scripts.launched == []
-
-
-@pytest.mark.asyncio
-async def test_nested_run_replays_once_its_root_job_is_continued(stack: WorkflowStack) -> None:
-    """An authorized root's job still owns it while its unattended child gets a second attempt."""
-    _, job_id, child_id = await _started_with_nested_run(stack)
-    await stack.restart(kill=True)
-    await stack.next_primary()
-    assert workflow_job_standing(stack.context.runtime_paths, job_id) == "held"
-    assert await stack.maintain() == [child_id]
-    child = stack.store.get_run(child_id)
-    assert (child.state, child.attempt) == (WorkflowRunState.RUNNING, 2)
 
 
 @pytest.mark.asyncio
