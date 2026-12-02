@@ -24,7 +24,7 @@ from mindroom.agent_loop.spec import AgentSpec
 from mindroom.agent_loop.tools import offered_toolkits
 from mindroom.agents import create_agent
 from mindroom.ai import TurnResult
-from mindroom.ai_policy import AIPolicyError
+from mindroom.ai_policy import AIPolicyError, allowed_tags
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -152,6 +152,7 @@ def _context() -> SimpleNamespace:
     # stand-in suffices.
     return SimpleNamespace(
         room_id="!room:example.org",
+        current_config=_config(),
         hooks=HookBindings(registry=object()),  # type: ignore[arg-type]
         orchestrator=None,
         tool_output_paths=True,
@@ -603,6 +604,32 @@ async def test_wrapped_tool_executes_async_entrypoint() -> None:
         return f"sum={a + b}"
 
     assert await _wrap(_function(add))({"a": 1, "b": 1}) == "sum=2"
+
+
+@pytest.mark.asyncio
+async def test_retained_voice_tool_uses_the_live_agent_zone() -> None:
+    """Speech transport does not impose an agent zone, but the realtime model's tool call inherits one."""
+    context = _context()
+
+    def observe(a: int, b: int) -> str:
+        return f"{a + b}: {sorted(allowed_tags(None, 'ai_tool') or ())}"
+
+    wrapped = _wrap_tool_function(
+        _function(observe),
+        middleware=(),
+        call_context=_CALL_CONTEXT,
+        context=context,  # type: ignore[arg-type]
+        agent_name=AGENT,
+        authorize_operation=_authorized_call_operation,
+        usage_owner=_USAGE_OWNER,
+        shell_scope=ShellBackgroundScope(),
+        connect=_unconnected,
+    )
+    context.current_config.agents[AGENT].allow_ai_tags = ["local"]
+    assert await wrapped({"a": 2, "b": 3}) == "5: ['local']"
+    context.current_config.agents[AGENT].allow_ai_tags = ["remote"]
+    assert await wrapped({"a": 2, "b": 3}) == "5: ['remote']"
+    assert allowed_tags(None, "ai_tool") is None
 
 
 @pytest.mark.asyncio

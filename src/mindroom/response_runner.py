@@ -15,6 +15,7 @@ from mindroom import reply_lifecycle as rl
 from mindroom.agent_modes import resolve_agent_mode
 from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai import stream_agent_response
+from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.ai_run_metadata import (
     ai_run_extra_content_from_metadata,
     build_streaming_ai_run_metadata_content,
@@ -614,6 +615,7 @@ class ResponseRunner:
         response_kind: str,
         locked_operation: Callable[[], Awaitable[SourceFate]],
         signal_queued_message: bool = True,
+        member_names: Sequence[str] = (),
     ) -> SourceFate:
         """Admit one response, then run it under its conversation's lock; return what it did with its sources."""
         gate = self.deps.runtime.response_admission_gate
@@ -647,6 +649,7 @@ class ResponseRunner:
             try:
                 # A contact turn reaches its contact room only through sends its message policy approved.
                 with (
+                    entity_ai_policy_scope(self.deps.runtime.config, self.deps.agent_name, member_names),
                     bot_judgment_observation(
                         self.deps.tool_runtime.hook_context,
                         correlation_id=correlation_id_for_request(request),
@@ -890,6 +893,7 @@ class ResponseRunner:
             response_kind=continuation_response_kind(continuation),
             locked_operation=ownership_disappeared,
             signal_queued_message=False,
+            member_names=continuation.team_member_names,
         )
 
     # What runs each kind of runtime source, looked up on the runner so a kind's handler stays its own method.
@@ -1029,7 +1033,7 @@ class ResponseRunner:
             else nullcontext()
         )
         async with lease_cm:
-            with tool_runtime_context(tool_context):
+            with entity_ai_policy_scope(config, self.deps.agent_name), tool_runtime_context(tool_context):
                 empty = await compact_scope_now(context, inputs, build, lifecycle, config, paths)
         return "Nothing to compact." if empty else None
 
@@ -1742,6 +1746,7 @@ class ResponseRunner:
             request,
             response_kind="team",
             locked_operation=lambda: self._run_locked_turn(request, team=team_request, participation=None),
+            member_names=team_request.member_names,
         )
 
     async def generate_response_for_empty_prompt(

@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from mindroom.ai_policy import allowed_tags, narrow_ai_policy_scope
 from mindroom.config.agent import AgentConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.delegate import DelegateTools
@@ -369,6 +370,36 @@ async def test_an_attempt_follows_the_live_setting_not_its_responses_snapshot(tm
         with tool_runtime_context(runtime):
             async with child_run_context(child, config=snapshot, runtime_paths=paths):
                 assert placement_for_session(child.session_id) == DedicatedWorkerPlacement(child.subagent_id)
+
+
+@pytest.mark.asyncio
+async def test_child_execution_uses_live_caller_and_target_zones(tmp_path: Path) -> None:
+    """Even a resumed attempt uses the current caller/target intersection and respects an in-process parent."""
+    paths = _paths(tmp_path, _KUBERNETES)
+    snapshot, live = _config(paths), _config(paths)
+    live.agents["leader"].allow_ai_tags = ["local", "private"]
+    live.agents["code"].allow_ai_tags = ["local", "remote"]
+    child = _child(snapshot, paths)
+    await start_child_turn(
+        child,
+        parent_run_id="parent",
+        config=snapshot,
+        runtime_paths=paths,
+        caller_execution_identity=_identity(),
+    )
+    runtime = replace(
+        _delegate_runtime_context(snapshot, paths, execution_identity=_identity()),
+        config_provider=lambda: live,
+    )
+    with tool_runtime_context(runtime):
+        async with child_run_context(child, config=snapshot, runtime_paths=paths):
+            assert allowed_tags(None, "chat") == {"local"}
+        with narrow_ai_policy_scope(["remote"], label="outer delegation"):
+            async with child_run_context(child, config=snapshot, runtime_paths=paths):
+                assert allowed_tags(None, "chat") == set()
+        live.agents["leader"].allow_ai_tags = "any"
+        async with child_run_context(child, config=snapshot, runtime_paths=paths):
+            assert allowed_tags(None, "chat") == {"local", "remote"}
 
 
 def test_child_snapshot_without_worker_fields_runs_on_its_normal_worker(tmp_path: Path) -> None:

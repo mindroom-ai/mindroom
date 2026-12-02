@@ -5,7 +5,7 @@
 - **Original size estimate:** ~670–830 net production LOC (~34–36 Python files + `tach.toml`), ~600–750 test LOC
 - **Landed PR 1 scope:** Roughly 1,900 net lines across 100 backend source files and 4,000 net test lines, plus dashboard tag editing and schema updates, operator docs, and Tach changes.
   In addition to the original gates and audit, PR 1 covers provider setup and credential probes, worker protocol v16 with per-call policy rather than startup projection, and the retained-handle and reload paths in §5.3.
-  Per-agent trust zones remain out of scope.
+  §6 defines the follow-up execution-only per-agent trust zones.
 
 ## 1. Goal, Threat Model & Scope
 
@@ -22,7 +22,7 @@ Give MindRoom operators explicit, declarative, fail-closed control over which co
 
 ### Roadmap split
 - **PR 1 (this spec):** Destination `tags` on every configured AI endpoint, instance-wide `ai_policy` (`default`, `purposes`, `tool_tags`), fail-closed enforcement at all 6 outbound choke points, startup/`config validate` warnings, and offline `mindroom config ai-policy` audit CLI (including provider/host and ungoverned egress inventory).
-- **PR 2 (planned follow-up, ~200–250 LOC):** Agent trust zones (`AgentConfig.allow_ai_tags: AITags | None`) allowing individual agents (and their subagents, tools, and delegated jobs) to monotonically narrow the instance's allowed tags via set intersection.
+- **PR 2:** Agent trust zones (`AgentConfig.allow_ai_tags`), scoped to execution as defined in §6.
 - **Out of scope for PR 1:** Changing `thread_summary` model-selection precedence to respect `room_models`. Today `resolve_thread_summary_model_name()` checks `room_thread_summary_models` → `defaults.thread_summary_model` → `"default"`; making `room_models` override `defaults.thread_summary_model` would silently displace an intentional `local-fast` summary model with a cloud coding model. PR 1 strictly audits and gates what MindRoom already selects.
 
 ---
@@ -90,7 +90,7 @@ On root `Config`:
 - **Validation guardrails:**
   - `ai_policy: None` (omitted) = policy off (unrestricted).
   - When `ai_policy` is present, `default` is **required** (so omitting `default` can never silently fail open, and `ai_policy: {}` is rejected).
-  - `default: any` with empty `purposes: {}` is rejected as an accidental no-op.
+  - `default: any` requires at least one `purposes` or `tool_tags` entry.
   - `tool_tags` keys are canonicalized via `canonical_tool_name()` and reject duplicates after canonicalization.
 
 ### 2.4 Evaluation semantics (pure set intersection lattice)
@@ -196,7 +196,7 @@ Two subtle call sites handled explicitly:
 ## 5. Validation, Hot-Reload & Offline Audit CLI
 
 ### 5.1 Config validation vs runtime enforcement
-- **Config load (`Config.model_validate`):** rejects syntax/schema errors only (invalid/duplicate tags, reserved `"any"` inside a tag list, missing `default` when `ai_policy` is present, accidental no-op `default: any` with empty `purposes`, unknown purpose keys, duplicate canonical `tool_tags`). Never rejects a valid mixed config with blocked destinations — so flipping `ai_policy: { default: [] }` as an emergency kill switch always reloads cleanly.
+- **Config load (`Config.model_validate`):** rejects syntax/schema errors only (invalid/duplicate tags, reserved `"any"` inside a tag list, missing `default` when `ai_policy` is present, accidental no-op `default: any` with empty `purposes` and `tool_tags`, unknown purpose keys, duplicate canonical `tool_tags`). Never rejects a valid mixed config with blocked destinations — so flipping `ai_policy: { default: [] }` as an emergency kill switch always reloads cleanly.
 - **`mindroom config validate` & startup/reload (`orchestration/config_warnings.py`):**
   - Warns on enabled call sites whose primary destination is blocked.
   - Reports excluded disallowed fallbacks (when the primary is allowed) as informational, not a broken deployment.
@@ -206,7 +206,7 @@ Two subtle call sites handled explicitly:
 ### 5.2 Offline audit CLI: `mindroom config ai-policy`
 - Command under `config_app` (`rich_help_panel="Inspect"`), options: `--path/-p`, `--json`, `--strict`, `--blocked-only`.
 - Backed by `src/mindroom/ai_policy_audit.py` (shared with `orchestration/config_warnings.py`, reusing runtime config resolvers so it stays in sync with runtime selection).
-- **Runs even when `ai_policy` is omitted** (Goal C: shows every active destination as reachable so operators can inspect their deployment before writing policy).
+- **Runs even when `ai_policy` is omitted** (Goal C: inventories destinations and evaluates any configured agent zones so operators can inspect their deployment before setting global policy).
 - **Strictly offline & secret-free:** resolves no credentials, constructs no SDK clients, contacts no endpoints, and strips userinfo/path/query when formatting configured endpoint hosts (`scheme://host[:port]` or `<provider default>`).
 - **Views rendered:**
   1. **Policy summary:** both directions — per-purpose accepted tags (`chat: [local, zdr]`, …) and per-tag granted purposes (`zdr: [chat, judgment, rerank]`, …), plus any unused-tag warnings.
@@ -230,14 +230,23 @@ Two subtle call sites handled explicitly:
 
 ---
 
-## 6. PR 2 Compatibility (`AgentConfig.allow_ai_tags`)
+## 6. Agent Trust Zones (`AgentConfig.allow_ai_tags`)
 
-PR 1 computes an instance-wide allowlist.
-Per-agent policy in PR 2 should narrow that allowlist by intersection, never widen it:
-1. Propagate the active per-agent allowlist (`ContextVar` in-turn + explicit serialization across subagent continuations, background jobs, and worker requests).
-2. Pass the scope to policy checks and add per-scope checks wherever clients, evaluators, or other handles outlive the scope that built them.
-   PR 1 does not provide general live revalidation inside provider streams, embedder clients, or bound probability judgment evaluators; PR 2 must check at use or bind/cache by scope where needed.
-3. Add per-agent `AgentTools` filtering (+2 LOC) and per-agent rows in `ai_policy_audit.py`.
+`AgentConfig.allow_ai_tags` governs where MindRoom-governed AI requests on behalf of this execution may go, evaluated against live config.
+A destination needs at least one tag in the intersection of the instance's allowlist for that purpose, the executing agent's allowlist, and any active in-process or delegation-chain restriction.
+For a configured or ad hoc team, use the intersection of all participating members' allowlists for every member, the coordinator, mode selection, and team summaries.
+A child uses the live allowlists of its recorded caller and target, intersected with the active parent scope if nested in-process.
+`null` and `"any"` inherit; `[]` denies all AI destinations, even without a global `ai_policy`.
+A narrower execution scope can never widen the instance policy or an outer scope.
+Detached workflows and scripts use their executing identity's live scope, and approval continuations use the live scope of the entity and recorded team members.
+Worker requests receive the effective intersection in their config snapshot, not a saved tag ancestry.
+
+**Out of scope:** No cross-turn data taint tracking: an authorized agent reading Matrix history or a completed job or workflow report uses its own live policy.
+For strict data isolation, use a separate room or instance.
+There are no frozen ancestry fields, SQLite or JSON migrations, job-disclosure redaction, journal batch pinning, run-history ceilings, or history replay filters.
+Zones do not coalesce or cool down shared knowledge refreshes or introduce memory auto-flush backoff loops.
+Call speech transport, router judgments, voice-message STT and voice intelligence, call-transcript notes, room topics, and shared background knowledge-base refreshes use only global `ai_policy`.
+Agent turns and tools inside a call still use the agent's zone.
 
 ---
 

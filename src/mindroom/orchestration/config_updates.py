@@ -58,6 +58,7 @@ _ENTITY_CONSTRUCTION_PROMPTS = frozenset(
 _AGENT_LIVE_FIELDS = frozenset(
     {
         "access",
+        "allow_ai_tags",
         "allow_self_config",
         "automations",
         "cheap_model",

@@ -27,6 +27,7 @@ from mindroom import ai_runtime
 from mindroom.agent_loop.model_loop import LoopHooks, SendRequest
 from mindroom.agent_loop.output_limit import output_limit_policy
 from mindroom.agent_loop.tools import failed_answer
+from mindroom.ai_policy import restricted_ai_policy_scope
 from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.delegation.lifecycle import (
@@ -256,7 +257,13 @@ def _loop_hooks(
             )
 
         before_request.append(
-            participation_hook(participation, model, judgment_model=judgment_model if turn.config.ai_policy else None),
+            participation_hook(
+                participation,
+                model,
+                judgment_model=judgment_model
+                if turn.config.ai_policy or restricted_ai_policy_scope() is not None
+                else None,
+            ),
         )
     before_request.append(approval_receipt_hook)
     before_request.append(_prune_in_turn_tool_images_hook(model))

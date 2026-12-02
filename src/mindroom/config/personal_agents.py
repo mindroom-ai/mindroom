@@ -135,6 +135,9 @@ class PersonalAgentTemplateConfig(BaseModel):
     def _validate_users(cls, value: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         validate_concrete_matrix_user_ids(list(value), field_name="users")
         for user_id, overrides in value.items():
+            if "allow_ai_tags" in overrides:
+                msg = f"users[{user_id!r}]: allow_ai_tags must be set on the personal agent template"
+                raise ValueError(msg)
             if unknown := sorted(set(overrides) - set(AgentConfig.model_fields)):
                 msg = f"users[{user_id!r}] has unknown agent fields: {', '.join(unknown)}"
                 raise ValueError(msg)

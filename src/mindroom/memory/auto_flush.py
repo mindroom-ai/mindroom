@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, TypedDict
 from uuid import uuid4
 
 from mindroom.agent_loop.helper import complete_prompt
-from mindroom.ai_policy import AIPolicyError
+from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.config.resolution import entity_model_name, memory_backend
 from mindroom.constants import tracking_dir
@@ -514,7 +514,8 @@ class _MemoryAutoFlushWorker:
                 fresh = _unflushed_turns(pending, conversation.turns, session_id, memories)
                 batch, lines = _next_batch(fresh, settings)
                 if lines:
-                    await self._write_note(config, scope, session_id, batch[-1], lines, memories)
+                    with agent_ai_policy_scope(config, scope.agent_name):
+                        await self._write_note(config, scope, session_id, batch[-1], lines, memories)
         except ModelSafeguardRefusal:
             # The model refuses the same turns every time, so they are given up at once instead of retried.
             logger.warning(

@@ -954,9 +954,9 @@ def config_validate(
     rooms = config.get_all_configured_rooms()
     print_literal(f"  Rooms:  {len(rooms)} (", ", ".join(sorted(rooms)) or "none", ")")
 
-    if config.ai_policy is not None:
-        from mindroom.ai_policy_audit import audit_ai_policy  # noqa: PLC0415
+    from mindroom.ai_policy_audit import audit_ai_policy, has_ai_policy  # noqa: PLC0415
 
+    if has_ai_policy(config):
         report = audit_ai_policy(config, control_state_root=runtime_paths.control_state_root)
         for level, finding in report["findings"]:
             print_literal("[yellow]Warning:[/yellow] " if level == "warning" else "[dim]Info:[/dim] ", finding)

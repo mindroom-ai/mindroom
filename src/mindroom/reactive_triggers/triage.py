@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from mindroom.ai_policy import entity_ai_policy_scope, with_ai_policy_scope
 from mindroom.config.judgment_resolution import resolve_judgment
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import (
@@ -46,6 +47,7 @@ class TriageOutcome:
     failure: str | None = None
 
 
+@with_ai_policy_scope(lambda *, config, rule, **_: entity_ai_policy_scope(config, rule.target.agent))
 async def evaluate_triage(
     rule: ReactiveTriggerRecord,
     event: TriggerEvent,

@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.spec import UnstoredSession
+from mindroom.ai_policy import current_ai_policy_scope, rebind_ai_policy_scope
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRequirement
 from mindroom.runtime_resolution import resolve_agent_execution
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 
     from mindroom.agent_loop.spec import RunContext
+    from mindroom.ai_policy import AIPolicyScope
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.llm.runs import RunRecord
@@ -183,6 +185,7 @@ class PreparedAgentToolCatalog:
     record: RunRecord | None = None
     enclosing_tool: str = SHELL_FUNCTION
     allow_team_member: bool = False
+    _ai_policy_scope: AIPolicyScope | None = field(default_factory=current_ai_policy_scope, init=False)
     _bindings: dict[ToolKey, PreparedAgentToolBinding] = field(default_factory=dict, init=False)
     _deferred: dict[str, DeferredAgentToolkit] = field(default_factory=dict, init=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
@@ -258,12 +261,13 @@ class PreparedAgentToolCatalog:
     @contextmanager
     def tool_scope(self) -> Iterator[None]:
         """Rebind this catalog's authority without manufacturing a Matrix conversation."""
-        if (detached := self.detached_authority) is not None:
-            with detached_authority_scope(detached.context, detached.execution_identity):
-                yield
-        else:
-            with tool_runtime_context(self.runtime_context):
-                yield
+        authority = (
+            detached_authority_scope(detached.context, detached.execution_identity)
+            if (detached := self.detached_authority) is not None
+            else tool_runtime_context(self.runtime_context)
+        )
+        with authority, rebind_ai_policy_scope(self._ai_policy_scope):
+            yield
 
     @property
     def session(self) -> ConversationSession:
@@ -447,7 +451,8 @@ class PreparedAgentToolCatalog:
             if deferred is not None:
                 with self.tool_scope():
                     toolkit = await deferred.materialize()
-                await connect_toolkits((toolkit,), self._closes)
+                with rebind_ai_policy_scope(self._ai_policy_scope):
+                    await connect_toolkits((toolkit,), self._closes)
                 # A deferred toolkit's functions are reached under the name it was listed under, which an agent's
                 # build gives as the registered tool they come from.
                 self._prepare(toolkit, toolkit.functions, deferred.name)

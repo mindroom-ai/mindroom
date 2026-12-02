@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
+from mindroom.ai_policy import narrowed_ai_policy
 from mindroom.browser.call_limit import browser_request_budget_seconds
 from mindroom.constants import (
     EXECUTION_ENV_TOOL_NAMES,
@@ -521,9 +522,11 @@ def runner_config_snapshot(runtime_paths: RuntimePaths, runtime_config: Config |
     """
     if runtime_config is None:
         return None
+    policy = narrowed_ai_policy(runtime_config.ai_policy)
     if worker_backend_kind(runtime_paths) is WorkerBackendKind.DOCKER:
-        policy = runtime_config.ai_policy
         return {"ai_policy": policy.model_dump(mode="json", exclude_unset=True)} if policy is not None else None
+    if policy is not runtime_config.ai_policy:
+        runtime_config = runtime_config.model_copy(update={"ai_policy": policy})
     return worker_config_snapshot(runtime_config, include_ai_policy=True)
 
 

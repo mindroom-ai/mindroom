@@ -170,7 +170,7 @@ def create_configured_embedder(
 
 def embedder_client_signature(config: Config, runtime_paths: RuntimePaths) -> str:
     """Fingerprint the runtime client and its embedding permissions without exposing credentials."""
-    accepted = allowed_tags(config.ai_policy, "embedding")
+    accepted = allowed_tags(config.ai_policy, "embedding", include_active_scope=False)
     payload = (
         resolve_embedder_settings(config, runtime_paths).client_signature,
         sorted(config.memory.embedder.tags),

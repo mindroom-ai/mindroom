@@ -17,6 +17,7 @@ from mindroom.agent_loop.spec import AgentSpec
 from mindroom.agent_loop.tools import toolkit_instructions
 from mindroom.agents import create_agent, team_background_jobs, team_tool_output_toolkit
 from mindroom.ai import run_delegated_child_response
+from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.state import DelegationExecutor
 from mindroom.knowledge.utils import resolve_agent_knowledge_access
@@ -37,6 +38,7 @@ from mindroom.turn_model import ModelScope, resolve_turn_model
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+    from contextlib import AbstractContextManager
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import LoopHooks
@@ -73,6 +75,13 @@ class ResolvedExactTeamMembers:
     build: Callable[[str, str], AgentBuild] = field(repr=False, compare=False)
 
 
+@with_ai_policy_scope(
+    lambda *, config, requested_agent_names, configured_team_name, **_: team_ai_policy_scope(
+        config,
+        requested_agent_names,
+        team_name=configured_team_name,
+    ),
+)
 def resolve_exact_team_members(
     requested_agent_names: list[str],
     *,
@@ -85,6 +94,7 @@ def resolve_exact_team_members(
     unavailable_bases: dict[str, KnowledgeAvailabilityDetail] | None = None,
     supports_native_tool_approval: bool = False,
     required_tool_names: Mapping[str, tuple[str, ...]] | None = None,
+    configured_team_name: str | None = None,
 ) -> ResolvedExactTeamMembers:
     """Resolve the exact team-member set: each member's model and knowledge, and its build.
 
@@ -106,6 +116,9 @@ def resolve_exact_team_members(
     model_names = {agent_name: active_model_names[agent_name] for agent_name in requested_agent_names}
     plugins = current_plugins(config, runtime_paths)
 
+    @with_ai_policy_scope(
+        lambda **_: team_ai_policy_scope(config, requested_agent_names, team_name=configured_team_name),
+    )
     def build(agent_name: str, model_name: str) -> AgentBuild:
         # The team turn froze each member's model; the build runs it as chosen.
         model = resolve_turn_model(config, runtime_paths, ModelScope(entity=agent_name, explicit=model_name), None)
@@ -180,6 +193,7 @@ def resolve_team_members(
         refresh_scheduler=orchestrator.knowledge_refresh_scheduler,
         supports_native_tool_approval=True,
         active_model_names=active_model_names,
+        configured_team_name=configured_team_name,
     )
 
 
@@ -299,6 +313,15 @@ class BuiltTeam:
     timezone: str
     leader_middleware: tuple[ToolMiddleware, ...]
     leader_jobs: JobActor | None
+    configured_team_name: str | None = None
+
+    def ai_policy_scope(self, config: Config) -> AbstractContextManager[None]:
+        """Bind the materialized team's exact member set."""
+        return team_ai_policy_scope(
+            config,
+            tuple(member.id for member in self.spec.members),
+            team_name=self.configured_team_name,
+        )
 
 
 def _leader_identity(
@@ -330,6 +353,13 @@ def _leader_identity(
     )
 
 
+@with_ai_policy_scope(
+    lambda *, config, members, configured_team_name, **_: team_ai_policy_scope(
+        config,
+        members.requested_agent_names,
+        team_name=configured_team_name,
+    ),
+)
 def build_team_spec(
     *,
     members: ResolvedExactTeamMembers,
@@ -397,6 +427,7 @@ def build_team_spec(
         timezone=timezone,
         leader_middleware=() if jobs is None else jobs.middleware,
         leader_jobs=None if jobs is None else jobs.actor,
+        configured_team_name=configured_team_name,
     )
 
 

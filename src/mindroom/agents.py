@@ -29,6 +29,7 @@ from mindroom.agent_loop.prompt import (
 )
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.agent_loop.tools import offered_toolkits, toolkit_instructions
+from mindroom.ai_policy import with_agent_ai_policy_scope
 from mindroom.approval.tool_approval import (
     ToolApprovalScriptError,
     approval_policy_names,
@@ -2294,6 +2295,7 @@ def _append_tool_access_instructions(
     return unreachable
 
 
+@with_agent_ai_policy_scope
 @timed("system_prompt_assembly.agent_create")
 def create_agent(
     agent_name: str,

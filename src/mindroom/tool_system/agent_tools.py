@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from mindroom.ai_policy import check_tool_allowed
+from mindroom.ai_policy import agent_ai_policy_scope, check_tool_allowed
 from mindroom.config.models import EffectiveToolConfig
 from mindroom.config.resolution import agent_policy, agent_tool_facts, expanded_tool_names
 from mindroom.constants import MAX_DELEGATION_DEPTH
@@ -100,16 +100,19 @@ class AgentTools:
     def _available(self, name: str) -> bool:
         if not self.tools.available(name):
             return False
-        return (
-            check_tool_allowed(
-                self.config.ai_policy,
-                name,
-                is_ai_service=is_ai_service_tool(name, self.tools.get(name)),
-                site="agent_tools",
-                consequence="omitted",
+        if not is_ai_service_tool(name, self.tools.get(name)):
+            return True
+        with agent_ai_policy_scope(self.config, self.facts.agent_name):
+            return (
+                check_tool_allowed(
+                    self.config.ai_policy,
+                    name,
+                    is_ai_service=True,
+                    site="agent_tools",
+                    consequence="omitted",
+                )
+                is None
             )
-            is None
-        )
 
     def _owner_precedence(self, entry: EffectiveToolConfig) -> tuple[int, int, int]:
         directly_authored = entry.name == (entry.authored_name or entry.name)

@@ -15,6 +15,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from weakref import WeakValueDictionary
 
+from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.background_tasks import (
     create_background_task,
     run_blocking_until_complete,
@@ -649,13 +650,14 @@ class WorkflowEngine:
             if isinstance(admitted, tuple):
                 context, limits = admitted
                 try:
-                    attempt = await self.scripts.run(
-                        context,
-                        source=run.source,
-                        workflow_run_id=run_id,
-                        resource_profile=cast("ScriptResourceProfileName | None", run.resource_profile),
-                        limits=ScriptRunLimits(max_tool_calls_per_minute=limits.max_tool_calls_per_minute),
-                    )
+                    with entity_ai_policy_scope(context.current_config, run.agent_name):
+                        attempt = await self.scripts.run(
+                            context,
+                            source=run.source,
+                            workflow_run_id=run_id,
+                            resource_profile=cast("ScriptResourceProfileName | None", run.resource_profile),
+                            limits=ScriptRunLimits(max_tool_calls_per_minute=limits.max_tool_calls_per_minute),
+                        )
                 except Exception as exc:
                     run_state = self._state(run_id)
                     if not run_state.refused:

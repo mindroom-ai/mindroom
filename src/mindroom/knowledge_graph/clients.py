@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from graphiti_core.cross_encoder.client import CrossEncoderClient
@@ -28,7 +28,7 @@ from mindroom.providers import registry as provider_registry
 from mindroom.session_storage.agent_storage import create_session_storage
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Awaitable, Callable, Iterable
 
     from graphiti_core.driver.driver import GraphDriver
     from graphiti_core.prompts.models import Message
@@ -144,17 +144,37 @@ class MindRoomLLMClient(LLMClient):
 class MindRoomEmbedder(EmbedderClient):
     """Embed with the ``memory.embedder`` that MindRoom's other semantic search uses."""
 
-    def __init__(self, embedder: Embedder) -> None:
+    def __init__(
+        self,
+        embedder: Embedder | Callable[[], Awaitable[Embedder]],
+        *,
+        check_policy: Callable[[], None] | None = None,
+    ) -> None:
         self._embedder = embedder
+        self._check_policy = check_policy
+        self._lock = asyncio.Lock()
         # Cleared once the server answers a batch with the wrong number of vectors.
-        self._batches = embedder.sends_batches
+        self._batches = True
+
+    async def _configured_embedder(self) -> Embedder:
+        async with self._lock:
+            if self._check_policy is not None:
+                self._check_policy()
+            embedder = self._embedder
+            if callable(embedder):
+                load = cast("Callable[[], Awaitable[Embedder]]", embedder)
+                self._embedder = embedder = await load()
+                if self._check_policy is not None:
+                    self._check_policy()
+            return embedder
 
     # Graphiti embeds node names, facts and search queries through the same two calls, so it cannot say which a text
     # is. Every graph text is embedded as a query, which keeps names, facts and searches comparable with each other.
     async def create(self, input_data: str | list[str] | Iterable[int] | Iterable[Iterable[int]]) -> list[float]:
         """Embed one text, which Graphiti passes as a one-element list."""
         if isinstance(input_data, list) and input_data and isinstance(input_data[0], str):
-            return (await self._embedder.aembed([input_data[0]], purpose="query"))[0]
+            embedder = await self._configured_embedder()
+            return (await embedder.aembed([input_data[0]], purpose="query"))[0]
         msg = "The knowledge graph embeds text only"
         raise TypeError(msg)
 
@@ -164,9 +184,10 @@ class MindRoomEmbedder(EmbedderClient):
         Graphiti passes every node name or fact of an episode at once, and one request per text then opened so many
         connections at the same moment that they timed out connecting.
         """
-        if self._batches:
+        embedder = await self._configured_embedder()
+        if self._batches and embedder.sends_batches:
             try:
-                embeddings = await self._embedder.aembed(input_data_list, purpose="query")
+                embeddings = await embedder.aembed(input_data_list, purpose="query")
             except EmbedderRequestError as exc:
                 # Some OpenAI-compatible servers accept an array but answer with one vector.
                 if not embedder_batch_cardinality_mismatch(exc):
@@ -178,7 +199,7 @@ class MindRoomEmbedder(EmbedderClient):
 
         async def embed_one(text: str) -> list[float]:
             async with slots:
-                return (await self._embedder.aembed([text], purpose="query"))[0]
+                return (await embedder.aembed([text], purpose="query"))[0]
 
         return list(await asyncio.gather(*(embed_one(text) for text in input_data_list)))
 

@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from itertools import combinations, product
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlparse
 
-from mindroom.ai_policy import allowed_tags, check_tags_allowed, is_model_allowed
+from mindroom.ai_policy import (
+    allowed_tags,
+    check_tags_allowed,
+    entity_ai_policy_scope,
+    intersect_allowlists,
+    is_model_allowed,
+)
 from mindroom.config import judgment_resolution as judgments
 from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AI_PURPOSES
@@ -22,7 +29,7 @@ from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolFileA
 from mindroom.tool_system.registry import builtin_tool_registry
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Collection, Iterator, Sequence
     from pathlib import Path
     from typing import Any
 
@@ -48,6 +55,7 @@ class _Site(NamedTuple):
     target: str | _Target | None
     fallback_model: str | None = None
     fallback_of: str | None = None
+    owner: str | None = None
 
 
 class _Warning(NamedTuple):
@@ -117,21 +125,34 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any] | _Warning]:
         }
 
 
-def _judgment(site: str, judge: JudgmentConfig | None) -> _Site:
+def _judgment(site: str, judge: JudgmentConfig | None, *, owner: str | None = None) -> _Site:
     if judge is None:
-        return _Site(site, "judgment", None)
+        return _Site(site, "judgment", None, owner=owner)
     target = (
         judge.model
         if isinstance(judge, LLMJudgmentConfig)
         else _Target(judge.provider, judge.provider, judge.tags, None)
     )
-    return _Site(site, "judgment", target)
+    return _Site(site, "judgment", target, owner=owner)
 
 
-def _compaction(site: str, settings: CompactionConfig, model: str) -> _Site:
+def _compaction(site: str, settings: CompactionConfig, model: str, *, owner: str | None = None) -> _Site:
     # Manual compaction still uses these destinations when automatic compaction is disabled.
     ref = settings.model or (model if settings.fallback_model else None)
-    return _Site(f"{site}.compaction.model", "chat", ref, settings.fallback_model)
+    return _Site(f"{site}.compaction.model", "chat", ref, settings.fallback_model, owner=owner)
+
+
+def _agent_site(name: str) -> str:
+    return name if name.startswith("personal_agents.") else f"agents.{name}"
+
+
+def _has_zone(config: Config, owner: str) -> bool:
+    if owner in config.teams:
+        members = (
+            config.agents[member].allow_ai_tags for member in config.teams[owner].agents if member in config.agents
+        )
+        return intersect_allowlists(*members) is not None
+    return (agent := config.agents.get(owner)) is not None and intersect_allowlists(agent.allow_ai_tags) is not None
 
 
 def _network_or_code(tool: ToolMetadata) -> bool:
@@ -170,18 +191,25 @@ def _inherited_reply_models(
         )
 
 
-def _skill_review_sites(config: Config, agent: AgentConfig, site: str, cheap: str | None) -> Iterator[_Site | _Warning]:
+def _skill_review_sites(
+    config: Config,
+    agent: AgentConfig,
+    site: str,
+    cheap: str | None,
+    *,
+    owner: str,
+) -> Iterator[_Site | _Warning]:
     learning = agent.skill_learning
     if not learning.enabled:
         return
     review = f"{site}.skill_learning"
     if learning.model is not None:
-        yield _Site(f"{review}.model", "memory", learning.model)
+        yield _Site(f"{review}.model", "memory", learning.model, owner=owner)
         return
     yield from _inherited_reply_models(
         config,
         agent,
-        _Site(review, "memory", None),
+        _Site(review, "memory", None, owner=owner),
         context="skill-review",
         cheap_model=cheap,
         primary_suffix=".model",
@@ -194,16 +222,35 @@ def _participation_sites(
     settings: ParticipationConfig | None,
     agent: AgentConfig,
     cheap: str | None,
+    *,
+    owner: str,
 ) -> Iterator[_Site | _Warning]:
     if settings is None:
         return
     name = f"{site}.participation"
     if (judge := judgments.participation_judgment(config, settings)) is None:
-        reply = _Site(name, "judgment", None)
+        reply = _Site(name, "judgment", None, owner=owner)
     else:
-        yield _judgment(name, judge)
-        reply = _Site(f"{name}.reply_model", "judgment", None, fallback_of=name)
+        yield _judgment(name, judge, owner=owner)
+        reply = _Site(f"{name}.reply_model", "judgment", None, fallback_of=name, owner=owner)
     yield from _inherited_reply_models(config, agent, reply, context="participation", cheap_model=cheap)
+
+
+def _entity_room_sites(
+    config: Config,
+    site_prefix: str,
+    owner: str,
+    rooms: Collection[str],
+) -> Iterator[_Site]:
+    for room, ref in config.room_models.items():
+        if any(authored_rooms_match(room, assigned) for assigned in rooms):
+            yield _Site(f"{site_prefix}.room_models.{room}", "chat", ref, owner=owner)
+    for room, ref in config.room_thread_summary_models.items():
+        if any(authored_rooms_match(room, assigned) for assigned in rooms):
+            yield _Site(f"{site_prefix}.room_thread_summary_models.{room}", "summary", ref, owner=owner)
+
+    summary_model = config.room_thread_summary_models.get(owner) or config.defaults.thread_summary_model or "default"
+    yield _Site(f"{site_prefix}.thread_summary", "summary", summary_model, owner=owner)
 
 
 def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]:
@@ -211,27 +258,30 @@ def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]
     tool_tags = config.ai_policy.tool_tags if config.ai_policy else {}
     auto_flush = config.memory.auto_flush
     for name, agent in config.agents.items():
-        site = name if name.startswith("personal_agents.") else f"agents.{name}"
+        site = _agent_site(name)
         resolved = config.resolve_agent(name)
         cold_cache = judgments.cold_cache(config, name)
         cheap = cold_cache[1] if cold_cache else None
-        yield _Site(site, "chat", agent.model)
-        yield _compaction(site, resolved.history_settings.compaction_config, agent.model)
-        yield _Site(f"{site}.listen.model", "chat", agent.listen.model if agent.listen else None)
+        yield _Site(site, "chat", agent.model, owner=name)
+        yield _compaction(site, resolved.history_settings.compaction_config, agent.model, owner=name)
+        zoned = _has_zone(config, name)
+        if zoned:
+            yield from _entity_room_sites(config, site, name, agent.rooms)
+        yield _Site(f"{site}.listen.model", "chat", agent.listen.model if agent.listen else None, owner=name)
         for automation in resolved.automations:
-            yield _Site(f"{site}.automations.{automation.name}.model", "chat", automation.model)
-        yield from _skill_review_sites(config, agent, site, cheap)
-        if auto_flush.enabled and auto_flush.extractor.model is None and resolved.memory_backend == "file":
-            yield _Site(f"{site}.memory.auto_flush", "memory", agent.model)
-        yield _Site(f"{site}.cheap_model", "chat", cheap)
+            yield _Site(f"{site}.automations.{automation.name}.model", "chat", automation.model, owner=name)
+        yield from _skill_review_sites(config, agent, site, cheap, owner=name)
+        if auto_flush.enabled and resolved.memory_backend == "file" and (auto_flush.extractor.model is None or zoned):
+            yield _Site(f"{site}.memory.auto_flush", "memory", auto_flush.extractor.model or agent.model, owner=name)
+        yield _Site(f"{site}.cheap_model", "chat", cheap, owner=name)
         participation, mid_turn = judgments.participation(config, name), judgments.mid_turn(config, name)
-        yield from _participation_sites(config, site, participation, agent, cheap)
+        yield from _participation_sites(config, site, participation, agent, cheap, owner=name)
         for feature, judge in (
             ("mid_turn", judgments.mid_turn_judgment(config, mid_turn) if mid_turn else None),
             ("cold_cache", judgments.cold_cache_judgment(config, *cold_cache) if cold_cache else None),
             ("contacts", judgments.contacts_judgment(config, name)),
         ):
-            yield _judgment(f"{site}.{feature}", judge)
+            yield _judgment(f"{site}.{feature}", judge, owner=name)
         tool_overrides = {entry.name: entry.tool_config_overrides for entry in resolved.tools.authored}
         for tool in dict.fromkeys((*resolved.tools.tool_names, *resolved.tools.injected)):
             tool_site = f"{site}.tools.{tool}"
@@ -247,9 +297,30 @@ def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]
                     None,
                 )
                 endpoint = host if isinstance(host, str) else None
-                yield _Site(tool_site, "ai_tool", _Target(f"tools.{tool}", tool, tool_tags.get(tool, []), endpoint))
+                yield _Site(
+                    tool_site,
+                    "ai_tool",
+                    _Target(f"tools.{tool}", tool, tool_tags.get(tool, []), endpoint),
+                    owner=name,
+                )
             elif metadata and _network_or_code(metadata):
                 yield tool_site, "tool"
+
+
+def _team_sites(config: Config) -> Iterator[_Site]:
+    for name, team in config.teams.items():
+        yield _Site(f"teams.{name}", "chat", team.model, owner=name)
+        yield _compaction(
+            f"teams.{name}",
+            config.resolve_scope(name).history_settings.compaction_config,
+            team.model,
+            owner=name,
+        )
+        if _has_zone(config, name):
+            yield from _entity_room_sites(config, f"teams.{name}", name, team.rooms)
+            for member in team.agents:
+                if (agent := config.agents.get(member)) is not None:
+                    yield _Site(f"teams.{name}.agents.{member}", "chat", agent.model, owner=name)
 
 
 def _room_sites(config: Config) -> Iterator[_Site]:
@@ -278,18 +349,23 @@ def _room_sites(config: Config) -> Iterator[_Site]:
         yield _judgment("router.judgment", judge) if judge else _Site("router.judgment", "judgment", inherited_model)
 
 
-def _active_sites(config: Config, triage: dict[str, str | None]) -> Iterator[_Site | _Warning | tuple[str, str]]:
-    # Ad hoc teams need two real agents, not two projections of a personal-agent template.
-    if len(config.agents) >= 2 and (defaults := config.defaults.compaction) is not None:
+def _active_sites(
+    config: Config,
+    triage: dict[str, tuple[str | None, str | None]],
+    *,
+    ad_hoc_teams: bool,
+) -> Iterator[_Site | _Warning | tuple[str, str]]:
+    if ad_hoc_teams and (defaults := config.defaults.compaction) is not None:
         yield _compaction("defaults", defaults, "default")
-    config = _with_templates(config)
     yield from _agent_sites(config)
-    for name, team in config.teams.items():
-        yield _Site(f"teams.{name}", "chat", team.model)
-        yield _compaction(f"teams.{name}", config.resolve_scope(name).history_settings.compaction_config, team.model)
+    yield from _team_sites(config)
     yield from _room_sites(config)
-    for trigger, alias in triage.items():
-        yield _judgment(f"reactive_triggers.{trigger}.triage", judgments.resolve_judgment(config, alias))
+    for trigger, (alias, target_agent) in triage.items():
+        yield _judgment(
+            f"reactive_triggers.{trigger}.triage",
+            judgments.resolve_judgment(config, alias),
+            owner=target_agent,
+        )
     if config.defaults.thread_summary_model or config.agents or config.teams:
         yield _Site("defaults.thread_summary_model", "summary", config.defaults.thread_summary_model or "default")
     rooms = (config.rooms.get(key) for key in config.managed_room_keys())
@@ -303,8 +379,42 @@ def _active_sites(config: Config, triage: dict[str, str | None]) -> Iterator[_Si
     yield from ((f"plugins[{i}]", "plugin (unresolved)") for i, plugin in enumerate(config.plugins) if plugin.enabled)
 
 
+def _embedder_target(config: Config) -> _Target:
+    embed = config.memory.embedder
+    return _Target(embed.config.model, embed.provider, embed.tags, embed.config.host)
+
+
+def _mem0_llm_target(config: Config) -> _Target:
+    if (llm := config.memory.llm) is None:
+        return _Target("ollama/default", "ollama", [], None)
+    host = llm.config.get(f"{llm.provider}_base_url")
+    if not host and (alternate_host := {"ollama": "host", "openrouter": "openai_base_url"}.get(llm.provider)):
+        host = llm.config.get(alternate_host)
+    model = llm.config.get("model")
+    return _Target(
+        f"{llm.provider}/{model if isinstance(model, str) else 'default'}",
+        llm.provider,
+        llm.tags,
+        host if isinstance(host, str) else None,
+    )
+
+
+def _scoped_mem0_sites(config: Config, embedder: _Target, mem0_llm: _Target) -> Iterator[_Site]:
+    for name in config.agents:
+        if memory_backend(config, name) == "mem0" and _has_zone(config, name):
+            site = _agent_site(name)
+            yield _Site(f"{site}.memory.embedder", "embedding", embedder, owner=name)
+            yield _Site(f"{site}.memory.llm", "memory", mem0_llm, owner=name)
+    for name, team in config.teams.items():
+        if team_memory_backend(config, team.agents) == "mem0" and _has_zone(config, name):
+            yield _Site(f"teams.{name}.memory.embedder", "embedding", embedder, owner=name)
+            yield _Site(f"teams.{name}.memory.llm", "memory", mem0_llm, owner=name)
+
+
 def _memory_sites(config: Config) -> Iterator[_Site]:
     memory = config.memory
+    embedder = _embedder_target(config)
+    mem0_llm = _mem0_llm_target(config)
     backends = {memory_backend(config, name) for name in config.agents}
     if memory.auto_flush.enabled and "file" in backends:
         yield _Site("memory.auto_flush.extractor.model", "memory", memory.auto_flush.extractor.model)
@@ -312,26 +422,10 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
     uses_mem0 = "mem0" in (backends or {memory.backend})
     graph = bool(config.knowledge_graph_agents())
     if semantic_embedder_configured(config):
-        embed = memory.embedder
-        yield _Site(
-            "memory.embedder",
-            "embedding",
-            _Target(embed.config.model, embed.provider, embed.tags, embed.config.host),
-        )
+        yield _Site("memory.embedder", "embedding", embedder)
     if uses_mem0:
-        target = _Target("ollama/default", "ollama", [], None)
-        if llm := memory.llm:
-            host = llm.config.get(f"{llm.provider}_base_url")
-            if not host and (alternate_host := {"ollama": "host", "openrouter": "openai_base_url"}.get(llm.provider)):
-                host = llm.config.get(alternate_host)
-            model = llm.config.get("model")
-            target = _Target(
-                f"{llm.provider}/{model if isinstance(model, str) else 'default'}",
-                llm.provider,
-                llm.tags,
-                host if isinstance(host, str) else None,
-            )
-        yield _Site("memory.llm", "memory", target)
+        yield _Site("memory.llm", "memory", mem0_llm)
+    yield from _scoped_mem0_sites(config, embedder, mem0_llm)
     yield _Site("knowledge_graph.model", "memory", config.knowledge_graph.model if graph else None)
     for name, base in config.knowledge_bases.items():
         if base.mode == "semantic":
@@ -364,16 +458,27 @@ def _voice_sites(config: Config) -> Iterator[_Site]:
     if not calls.enabled:
         return
     authored = config.authored_model_dump().get("calls", {}) if config.personal_agents else {}
-    for name in dict.fromkeys((*calls.agents.values(), *authored.get("agents", {}).values())):
+    assignments = calls.agents | authored.get("agents", {})
+    for name in dict.fromkeys(assignments.values()):
         profile, site = calls.profiles[name], f"calls.profiles.{name}"
         if profile.backend == "cascaded":
             yield _speech(f"{site}.stt", profile.stt)
             yield _speech(f"{site}.tts", profile.tts)
-            yield _Site(f"{site}.model", "chat", profile.model)
         else:
             yield _Site(site, "speech", _Target(profile.model, "openai", profile.tags, None))
-            if profile.backend == "live":
-                yield _Site(f"{site}.agent_model", "chat", profile.agent_model)
+    for agent, name in assignments.items():
+        profile = calls.profiles[name]
+        if profile.backend == "realtime":
+            continue
+        field, ref = ("model", profile.model) if profile.backend == "cascaded" else ("agent_model", profile.agent_model)
+        owners = (
+            (f"personal_agents.{agent}.agent", *(f"personal_agents.{agent}.users[{user}]" for user in template.users))
+            if (template := config.personal_agents.get(agent)) is not None
+            else (agent if agent in config.agents else None,)
+        )
+        site = f"calls.profiles.{name}.{field}"
+        for owner in owners:
+            yield _Site(f"{_agent_site(owner)}.{site}" if owner is not None else site, "chat", ref, owner=owner)
 
 
 def _configured_tags(config: Config) -> set[str]:
@@ -418,6 +523,12 @@ def _tag_findings(configured: set[str], referenced: set[str], *, active: bool) -
         yield "warning", f"Destination tags not referenced by ai_policy: {', '.join(sorted(unused))}"
 
 
+def has_ai_policy(config: Config) -> bool:
+    """Return whether this config opts into instance or agent AI policy."""
+    agents = (*config.agents.values(), *(template.agent for template in config.personal_agents.values()))
+    return config.ai_policy is not None or any(agent.allow_ai_tags not in (None, "any") for agent in agents)
+
+
 def audit_ai_policy(
     config: Config,
     *,
@@ -425,10 +536,17 @@ def audit_ai_policy(
     blocked_only: bool = False,
 ) -> AIPolicyAuditReport:
     """Inventory active AI destinations, without provider or plugin initialization."""
+    active = has_ai_policy(config)
+    # Ad hoc teams need two real agents, not two projections of a personal-agent template.
+    ad_hoc_teams = len(config.agents) >= 2
+    config = _with_templates(config)
     policy = config.ai_policy
     accepted = {p: "any" if (tags := allowed_tags(policy, p)) is None else sorted(tags) for p in AI_PURPOSES}
     allowlists = (policy.default, *policy.purposes.values()) if policy else ()
     referenced = {tag for tags in allowlists if tags != "any" for tag in tags}
+    referenced.update(
+        tag for agent in config.agents.values() if isinstance(tags := agent.allow_ai_tags, list) for tag in tags
+    )
     configured = _configured_tags(config)
     by_tag = {
         tag: [p for p in accepted if accepted[p] == "any" or tag in accepted[p]]
@@ -440,8 +558,8 @@ def audit_ai_policy(
     entries, egress, findings = [], {}, []
     if triage is None:
         findings.append(("warning", "Could not read reactive trigger state; triage judgments were not audited."))
-    findings.extend(_tag_findings(configured, referenced, active=policy is not None))
-    for use in _active_sites(config, triage or {}):
+    findings.extend(_tag_findings(configured, referenced, active=active))
+    for use in _active_sites(config, triage or {}, ad_hoc_teams=ad_hoc_teams):
         if isinstance(use, _Warning):
             findings.append(("warning", use.message))
             continue
@@ -449,7 +567,9 @@ def audit_ai_policy(
             site, kind = use
             egress[site] = kind
             continue
-        for row in _rows(config, use):
+        with entity_ai_policy_scope(config, use.owner) if use.owner is not None else nullcontext():
+            rows = list(_rows(config, use))
+        for row in rows:
             if isinstance(row, _Warning):
                 findings.append(("warning", row.message))
                 continue
@@ -461,7 +581,7 @@ def audit_ai_policy(
             if not blocked_only or verdict in {"BLOCK", "EXCLUDED"}:
                 entries.append(row)
     return {
-        "active": policy is not None,
+        "active": active,
         "by_purpose": accepted,
         "by_tag": by_tag,
         "entries": entries,

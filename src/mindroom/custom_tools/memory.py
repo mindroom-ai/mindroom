@@ -7,9 +7,18 @@ memory extraction that happens after every response.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.ai_policy import AIPolicyError, require_embedder_allowed, require_mem0_llm_allowed, retained_destination
+from mindroom.ai_policy import (
+    AIPolicyError,
+    agent_ai_policy_scope,
+    refresh_active_ai_policy_scope,
+    require_embedder_allowed,
+    require_mem0_llm_allowed,
+    restricted_ai_policy_scope,
+    retained_destination,
+)
 from mindroom.config.resolution import memory_backend
 from mindroom.embeddings.errors import classified_embedder_error, is_embedder_auth_failure_detail
 from mindroom.failure_text import failure_text
@@ -28,6 +37,8 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.memory import MemoryResult, MemorySearchOutcome
@@ -182,14 +193,21 @@ class MemoryTools(Toolkit):
             tools=[self.memory],
         )
 
+    @contextmanager
+    def _live_scope(self) -> Iterator[None]:
+        live = live_runtime_config()
+        cfg = live if live is not None else self._config
+        with refresh_active_ai_policy_scope(cfg), agent_ai_policy_scope(cfg, self._agent_name):
+            yield
+
     def _live_policy_config(self) -> Config:
         """Apply current trust rules without rebinding the turn's workspace, stores, or destinations."""
         pinned = self._config
         live = live_runtime_config()
-        if live is None or live is pinned or (live.ai_policy is None and pinned.ai_policy is None):
+        if live is None or live is pinned:
             return pinned
-        if live.ai_policy is None:
-            return pinned.model_copy(update={"ai_policy": None})
+        if live.ai_policy is None and restricted_ai_policy_scope() is None:
+            return pinned if pinned.ai_policy is None else pinned.model_copy(update={"ai_policy": None})
         llm, reranker = pinned.memory.llm, pinned.reranker
         return pinned.model_copy(
             update={
@@ -239,41 +257,44 @@ class MemoryTools(Toolkit):
             limit=limit,
         ):
             return err
-        if action == "add":
-            assert content is not None
-            return await self._add_memory(content)
-        if action == "search":
-            assert query is not None
-            return await self._search_memories(query, limit=5 if limit is None else limit)
-        if action == "list":
-            return await self._list_memories(limit=50 if limit is None else limit)
-        if action == "get":
+        with self._live_scope():
+            if action == "add":
+                assert content is not None
+                return await self._add_memory(content)
+            if action == "search":
+                assert query is not None
+                return await self._search_memories(query, limit=5 if limit is None else limit)
+            if action == "list":
+                return await self._list_memories(limit=50 if limit is None else limit)
+            if action == "get":
+                assert memory_id is not None
+                return await self._get_memory(memory_id)
+            if action == "update":
+                assert memory_id is not None
+                assert content is not None
+                return await self._update_memory(memory_id, content)
             assert memory_id is not None
-            return await self._get_memory(memory_id)
-        if action == "update":
-            assert memory_id is not None
-            assert content is not None
-            return await self._update_memory(memory_id, content)
-        assert memory_id is not None
-        return await self._delete_memory(memory_id)
+            return await self._delete_memory(memory_id)
 
     async def _add_memory(self, content: str) -> str:
         try:
             config = self._live_policy_config()
-            if config.ai_policy is not None and memory_backend(config, self._agent_name) == "mem0":
+            if memory_backend(config, self._agent_name) == "mem0":
                 # A rejected add must not send its content in the similar-memory lookup either.
                 require_embedder_allowed(config)
                 require_mem0_llm_allowed(config)
             # Look up before storing, so the new entry cannot list itself as similar.
             similar = await self._similar_memories(content, config)
-            await add_agent_memory(
-                content,
-                self._agent_name,
-                self._live_policy_config(),
-                self._runtime_paths,
-                metadata={"source": "explicit_tool"},
-                execution_identity=self._execution_identity,
-            )
+            # The live zone or destination tags may have tightened during the lookup.
+            with self._live_scope():
+                await add_agent_memory(
+                    content,
+                    self._agent_name,
+                    self._live_policy_config(),
+                    self._runtime_paths,
+                    metadata={"source": "explicit_tool"},
+                    execution_identity=self._execution_identity,
+                )
         except Exception as e:
             detail = _memory_tool_failure(e, action="add", agent=self._agent_name)
             return f"Failed to store memory: {detail}"

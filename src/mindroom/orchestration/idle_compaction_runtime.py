@@ -10,6 +10,7 @@ from functools import partial
 from typing import TYPE_CHECKING, NamedTuple
 from uuid import uuid4
 
+from mindroom.ai_policy import entity_ai_policy_scope, with_ai_policy_scope
 from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
 from mindroom.history.compaction import ConversationChangedError, SummaryBudgetExceededError
 from mindroom.history.idle_compaction import (
@@ -306,6 +307,7 @@ class IdleCompactionService:
             turn_id=correlation_id,
         )
 
+        @with_ai_policy_scope(lambda **_: entity_ai_policy_scope(config, entity))
         async def compact(guard: CompactionCommitGuard) -> CompactionOutcome | None:
             model = await asyncio.to_thread(
                 provider_registry.build_model_provider,

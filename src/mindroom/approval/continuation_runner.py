@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_cli.cli_approval_waits import CliApprovalWaits, CliWaiters
+from mindroom.ai_policy import entity_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_run_metadata import model_payload, streaming_ai_run_content
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.continuation_rules import (
@@ -996,6 +997,13 @@ class ApprovalContinuationRunner:
             current,
         )
 
+    @with_ai_policy_scope(
+        lambda *, self, claimed, **_: entity_ai_policy_scope(
+            self.deps.runtime.config,
+            claimed.entity_name,
+            claimed.team_member_names,
+        ),
+    )
     async def _run_claimed_approval_lifecycle(
         self,
         claimed: ApprovalContinuation,
@@ -1143,6 +1151,13 @@ class ApprovalContinuationRunner:
             interactive_metadata=interactive_metadata,
         )
 
+    @with_ai_policy_scope(
+        lambda *, self, continuation, **_: entity_ai_policy_scope(
+            self.deps.runtime.config,
+            continuation.entity_name,
+            continuation.team_member_names,
+        ),
+    )
     async def _finalize_frozen_final(
         self,
         continuation: ApprovalContinuation,

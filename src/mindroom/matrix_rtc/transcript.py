@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from mindroom.ai_policy import (
     AIPolicyError,
+    agent_ai_policy_scope,
     is_mem0_extraction_allowed,
     require_embedder_allowed,
     require_mem0_llm_allowed,
@@ -313,17 +314,23 @@ class CallTranscript:
                     truncate=True,
                 )
                 memory_content = f"{summary}\n\n{redact_memory_text(transcript.decode('utf-8', errors='replace'))}"
-                effective_config = policy_config_provider() if policy_config_provider is not None else config
-                if not is_mem0_extraction_allowed(config, effective_config):
+            effective_config = policy_config_provider() if policy_config_provider is not None else config
+            with agent_ai_policy_scope(effective_config, self.agent_name):
+                if memory_backend == "mem0" and not is_mem0_extraction_allowed(config, effective_config):
                     _report_mem0_extraction_denial(config, effective_config)
                     return
-            await add_agent_memory(
-                memory_content,
-                self.agent_name,
-                config,
-                runtime_paths,
-                metadata={"source": "matrix_rtc_call", "transcript_path": transcript_path},
-                execution_identity=self.execution_identity,
-            )
+                if memory_backend == "file" and effective_config is not config:
+                    # Keep the active call's workspace and embedder route, but check live permissions.
+                    embedder = retained_destination(config.memory.embedder, effective_config.memory.embedder)
+                    memory = config.memory.model_copy(update={"embedder": embedder})
+                    config = config.model_copy(update={"ai_policy": effective_config.ai_policy, "memory": memory})
+                await add_agent_memory(
+                    memory_content,
+                    self.agent_name,
+                    config,
+                    runtime_paths,
+                    metadata={"source": "matrix_rtc_call", "transcript_path": transcript_path},
+                    execution_identity=self.execution_identity,
+                )
         except Exception as error:
             logger.warning("call_memory_reference_failed", agent=self.agent_name, error=str(error))

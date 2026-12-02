@@ -22,6 +22,7 @@ from mindroom.config.access import (
     RoomJoinPolicy,
     validate_concrete_matrix_user_ids,
 )
+from mindroom.config.ai_policy import AITagAllowlist  # noqa: TC001
 from mindroom.config.automations import AutomationList  # noqa: TC001
 from mindroom.config.cold_cache import ColdCacheConfig  # noqa: TC001
 from mindroom.config.contacts import ContactsConfig  # noqa: TC001
@@ -362,6 +363,11 @@ class AgentConfig(BaseModel):
         default="default",
         description="Configured model alias used for this agent's replies",
         json_schema_extra=dashboard_hint(reference="model"),
+    )
+    allow_ai_tags: AITagAllowlist | None = Field(
+        default=None,
+        description="Further restrict AI destinations by tag (null or 'any' inherits; [] denies all)",
+        json_schema_extra=dashboard_hint(explicit_empty=True),
     )
     cheap_model: str | None = Field(
         default=None,
