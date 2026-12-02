@@ -259,7 +259,8 @@ New, resumed, and detached work uses the live policy when it executes.
 Changes to `ai_policy` or destination tags restart bots in active Matrix calls.
 
 **Global policy only:** AI responder selection (both `router.model` with any applicable overrides and router judgments), call speech transport, composer dictation, call transcripts and their notes, room topics, and shared background knowledge-base refreshes do not use an agent trust zone.
-Agent turns and tools inside a call still use the agent's zone.
+In a `realtime` call, the speech-to-speech model receives the agent's prompt and follows the instance-wide `speech` policy, not the agent's zone.
+Within calls, the agent's zone still applies to tool calls and MindRoom responder turns, including `cascaded` replies and `live` delegated turns.
 
 ## Auditing Offline (`mindroom config ai-policy`)
 
@@ -279,7 +280,7 @@ Verify that any such override points to a local service, or clear it, before tag
 
 The audit warns about allowed tags that match no configured destination and, when policy is active, destination tags that no allowlist references.
 Check these warnings for misspellings when rollout results differ from what you expected.
-The **Ungoverned egress** section is informational: it lists known network and code tools, enabled MCP servers, and configured plugins the audit cannot resolve.
+The **Ungoverned egress** section is informational: it lists known network and code tools, enabled MCP servers, and enabled plugins the audit cannot resolve.
 
 | Flag | Effect |
 | --- | --- |
@@ -306,4 +307,5 @@ For runtime denials, look for the structured log event `ai_policy_blocked`, whic
 Trust zones govern execution, not data isolation or taint tracking.
 Saved Matrix history, memory files, job results, and workflow reports are not labeled or filtered by zone.
 Another authorized agent that reads them uses its own live zone, not the zone of the agent that wrote them.
-Use a separate room with appropriate access controls, or a separate instance, for strict data isolation.
+A separate Matrix room with its own access controls limits who can see the room and its messages, but an agent's memory is not partitioned by room.
+For strict data isolation, use separate MindRoom instances or keep agents, teams, and memory stores separate on each side of the boundary.
