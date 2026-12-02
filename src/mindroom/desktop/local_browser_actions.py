@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
-from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.browser import page_controller as pc
 from mindroom.desktop.browser_contract import (
     BROWSER_INPUT_GUARD,
@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from weakref import WeakSet
 
-    from playwright.async_api import BrowserContext, Page
+    from playwright.async_api import Page
 
 _OPEN_ALLOWED_PARAMS = frozenset({"targetUrl", "observation", "focus", "settle_ms", "settleMs"})
 _NAVIGATE_ALLOWED_PARAMS = frozenset({"targetUrl", "targetId", "observation", "settle_ms", "settleMs"})
@@ -105,16 +105,8 @@ class LocalBrowserActionHost(Protocol):
         """Close an unattached extension tab without attaching the debugger, returning its targetId if closed."""
         ...
 
-    async def primary_context(self) -> BrowserContext:
-        """Return the primary browser context."""
-        ...
-
-    async def open_background_page(self, context: BrowserContext) -> Page:
-        """Open a new tab in the background without stealing active tab focus."""
-        ...
-
-    async def install_page_route(self, page: Page) -> None:
-        """Install the private-network fetch guard on a bridge-owned page."""
+    async def open_tab(self, *, focus: bool) -> pc.BrowserTabState:
+        """Open a new blank tab with guards installed."""
         ...
 
     async def validate_url(self, raw_url: str) -> str:
@@ -158,28 +150,10 @@ async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object])
 
     before_input = BROWSER_INPUT_GUARD.get()
 
-    async def initialize_tab() -> pc.BrowserTabState:
-        context = await host.primary_context()
-        page = await (context.new_page() if focus else host.open_background_page(context))
-        host.owned_pages.add(page)
-        target_id = host.registry.register(page, attach_dialog_handler=True)
-        tab = host.registry.tabs[target_id]
-        if host.mode in {"cdp", "extension"}:
-            try:
-                await host.install_page_route(page)
-            except Exception:
-                with suppress(Exception):
-                    await pc.close_tab_page(tab)
-                raise
-        host.registry.active_target_id = target_id
-        return tab
-
     async def do_open() -> tuple[str, str, str, dict[str, Any]]:
-        # Playwright can create/register the page while the caller is being cancelled.
-        # Finish guard installation before yielding the exclusive lane, not the subsequent input.
         if before_input is not None:
             before_input()
-        tab = await run_coroutine_until_complete(initialize_tab())
+        tab = await host.open_tab(focus=focus)
         if before_input is not None:
             before_input()
         if focus:

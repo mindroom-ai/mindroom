@@ -325,18 +325,6 @@ class ExtensionBrowserController:
         relay, self.relay = self.relay, None
         return relay
 
-    async def stop(
-        self,
-        *,
-        close_agent_tabs: bool = False,
-        relay: ExtensionCDPRelay | None = None,
-    ) -> None:
-        """Stop the active or detached extension relay, optionally closing unmarked agent tabs."""
-        active_relay = relay if relay is not None else self.reset_session_state()
-        if active_relay is not None:
-            with suppress(Exception):
-                await active_relay.stop(close_agent_tabs=close_agent_tabs)
-
     async def stop_owned_hub(self) -> None:
         """Stop the fallback ``BrowserExtensionHub`` if this controller created it."""
         if self._owns_hub and self._hub is not None:

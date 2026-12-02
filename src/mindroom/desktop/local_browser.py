@@ -8,8 +8,8 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
 from weakref import WeakSet
 
-from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.browser import page_controller as pc
+from mindroom.browser.cdp_session import detach_cdp_session
 from mindroom.browser.destination_proxy import (
     PROXIED_WEBRTC_ONLY_ARG,
     RELAY_ONLY_PROXY_BYPASS,
@@ -268,11 +268,10 @@ class LocalPlaywrightDesktopBrowser:
             if self.running:
                 await self.sync_contexts()
                 return
-            await run_coroutine_until_complete(self._teardown_handles())
-            # Cold startup includes ownership, guard installation, and Playwright handle registration.
+            await self._teardown_handles()
             if (before_input := BROWSER_INPUT_GUARD.get()) is not None:
                 before_input()
-            await run_coroutine_until_complete(self._launch_or_connect_locked())
+            await self.run_dispatched("start", self._launch_or_connect_locked())
 
     async def _launch_or_connect_locked(self) -> None:
         pw_factory = load_async_playwright(override=_async_playwright)
@@ -291,7 +290,7 @@ class LocalPlaywrightDesktopBrowser:
 
         manager = pw_factory()
         try:
-            playwright = await pc.within_seconds(self._call_timeout_seconds, manager.start())
+            playwright = await manager.start()
             self._playwright = playwright
             if self._mode == "profile":
                 await self._launch_profile_locked(playwright)
@@ -299,7 +298,7 @@ class LocalPlaywrightDesktopBrowser:
                 assert resolved_cdp_ws is not None
                 await self._connect_cdp_locked(playwright, resolved_cdp_ws)
         except BaseException as exc:
-            await self._teardown_handles()
+            await self._discard_session()
             if isinstance(exc, asyncio.CancelledError | PlaywrightBrowserError):
                 raise
             friendly = (
@@ -338,10 +337,7 @@ class LocalPlaywrightDesktopBrowser:
         if (executable := resolve_profile_chromium_executable(playwright, self._executable_path)) is not None:
             launch_kwargs["executable_path"] = str(executable)
         pc.give_chromium_a_short_tmpdir(launch_kwargs)
-        context = await pc.within_seconds(
-            self._call_timeout_seconds,
-            playwright.chromium.launch_persistent_context(**launch_kwargs),
-        )
+        context = await playwright.chromium.launch_persistent_context(**launch_kwargs)
         self._context = context
         context.on("close", lambda _ctx=None: self._on_external_disconnect(expected=context, current=self._context))
         await self._attach_profile_context(context)
@@ -352,12 +348,11 @@ class LocalPlaywrightDesktopBrowser:
             self.registry.active_target_id = next(iter(self.registry.tabs))
 
     async def _connect_cdp_locked(self, playwright: Playwright, ws_url: str) -> None:
-        connect = playwright.chromium.connect_over_cdp(
+        browser = await playwright.chromium.connect_over_cdp(
             ws_url,
             timeout=int(self._call_timeout_seconds * 1000),
             no_defaults=True,
         )
-        browser = await pc.within_seconds(self._call_timeout_seconds, connect)
         self._browser = browser
         if callable(on_disconnect := getattr(browser, "on", None)):
             on_disconnect(
@@ -392,18 +387,24 @@ class LocalPlaywrightDesktopBrowser:
         proxy: BrowserDestinationProxy | None,
         close_agent_tabs: bool = False,
     ) -> None:
-        if relay is not None:
-            if self._extension is not None:
-                await self._extension.stop(close_agent_tabs=close_agent_tabs, relay=relay)
-            else:
+        try:
+            if relay is not None:
                 with suppress(Exception):
                     await relay.stop(close_agent_tabs=close_agent_tabs)
-        if playwright is not None:
-            with suppress(Exception):
-                await playwright.stop()
-        if proxy is not None:
-            with suppress(Exception):
-                await proxy.close()
+        finally:
+            try:
+                if playwright is not None:
+                    with suppress(Exception):
+                        await playwright.stop()
+            finally:
+                if proxy is not None:
+                    with suppress(Exception):
+                        await proxy.close()
+
+    async def _discard_session(self) -> None:
+        """Retire partial handles without sending another browser command to a stalled session."""
+        _, _, playwright, proxy, relay = self._clear_live_handles()
+        await self._close_resources(playwright=playwright, relay=relay, proxy=proxy)
 
     def _clear_live_handles(self) -> tuple[Any, ...]:
         handles = (
@@ -438,7 +439,7 @@ class LocalPlaywrightDesktopBrowser:
         try:
             if target is not None:
                 with suppress(Exception):
-                    await target.close()
+                    await pc.within_seconds(self._call_timeout_seconds, target.close())
         finally:
             await self._close_resources(
                 playwright=playwright,
@@ -569,7 +570,7 @@ class LocalPlaywrightDesktopBrowser:
                         try:
                             bcid = await self._lookup_browser_context_id(page_cdp)
                         finally:
-                            await page_cdp.detach()
+                            await detach_cdp_session(page_cdp, fast=True)
             else:
                 assert callable(new_page_cdp)
                 cdp = await new_page_cdp(existing_page)
@@ -590,8 +591,25 @@ class LocalPlaywrightDesktopBrowser:
             return await context.new_page()
         finally:
             if cdp is not None:
-                with suppress(Exception):
-                    await cdp.detach()
+                await detach_cdp_session(cdp, fast=True)
+
+    async def open_tab(self, *, focus: bool) -> pc.BrowserTabState:
+        """Create a blank tab, install its guards, then make it available for input."""
+        async with self._lifecycle_lock:
+            try:
+                context = await self.primary_context()
+                page = await (context.new_page() if focus else self.open_background_page(context))
+                if self._mode in {"cdp", "extension"}:
+                    await self.install_page_route(page)
+                self.owned_pages.add(page)
+                target_id = self.registry.register(page, attach_dialog_handler=True)
+                self.registry.active_target_id = target_id
+                return self.registry.tabs[target_id]
+            except BaseException:
+                # The browser may have created the blank page without returning its handle.
+                # Retire the session rather than letting an incompletely initialized page take input.
+                await self._discard_session()
+                raise
 
     async def primary_context(self) -> BrowserContext:
         """Return the primary context for opening a new bridge-owned tab."""

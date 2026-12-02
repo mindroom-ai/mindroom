@@ -151,13 +151,19 @@ class ExtensionCDPRelay:
             return
         self._stopped = True
         self._clear_unsubs()
-        if self._peer.connected:
-            with suppress(Exception):
-                await self._peer.request(
-                    "tabs.detachAll",
-                    {"closeAgentTabs": close_agent_tabs},
-                    timeout_seconds=_DETACH_ALL_STOP_TIMEOUT_SECONDS,
-                )
+        try:
+            if self._peer.connected:
+                with suppress(Exception):
+                    async with asyncio.timeout(_DETACH_ALL_STOP_TIMEOUT_SECONDS):
+                        await self._peer.request(
+                            "tabs.detachAll",
+                            {"closeAgentTabs": close_agent_tabs},
+                            timeout_seconds=_DETACH_ALL_STOP_TIMEOUT_SECONDS,
+                        )
+        finally:
+            await self._close_transport()
+
+    async def _close_transport(self) -> None:
         self._pending_events.clear()
         tasks = [*self._background_tasks, *([self._event_drain_task] if self._event_drain_task else ())]
         self._event_drain_task = None

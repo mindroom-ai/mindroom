@@ -431,62 +431,46 @@ async def test_profile_mode_lazy_status_start_stop_restart_and_permanent_close(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["start", "open"])
-async def test_cancelled_browser_initialization_finishes_guards_before_allowing_observation(
+async def test_stalled_browser_initialization_times_out_and_releases_the_session(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     action: str,
 ) -> None:
-    """Cancelled cold start and open finish installing guards but do not send follow-on input."""
+    """A stalled guard install cannot outlive the browser budget or publish a partial tab."""
     entered, release = asyncio.Event(), asyncio.Event()
     _install_public_url_validator(monkeypatch)
-    _patch_cdp_version_response(
-        monkeypatch,
-        httpx.Response(
-            200,
-            json={
-                "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/abc",
-            },
-        ),
-    )
     context = _FakeContext()
     manager = _FakePlaywrightManager(profile_context=context, cdp_browser=_FakeBrowser([context]))
     monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
     provider = LocalPlaywrightDesktopBrowser(
         mode="profile" if action == "start" else "cdp",
         output_dir=tmp_path / "browser-out",
-        cdp_url="http://127.0.0.1:9222" if action == "open" else None,
+        cdp_url="ws://127.0.0.1:9222/devtools/browser/abc" if action == "open" else None,
+        call_timeout_seconds=1,
     )
     owner, method = (context, "route") if action == "start" else (provider, "install_page_route")
-    install = getattr(owner, method)
 
-    async def install_after_cancel(*args: object) -> None:
+    async def stalled_install(*_args: object) -> None:
         entered.set()
         await release.wait()
-        await install(*args)
 
-    monkeypatch.setattr(owner, method, install_after_cancel)
+    monkeypatch.setattr(owner, method, stalled_install)
     parameters = {} if action == "start" else {"targetUrl": "https://example.com/", "focus": True}
     task = asyncio.create_task(provider.execute(action, parameters))
     try:
-        async with asyncio.timeout(3):
-            await entered.wait()
-            task.cancel()
-            release.set()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            observed = await provider.execute("tabs", {})
-            assert observed.payload["running"] is True
-            assert len(observed.payload["tabs"]) == 1
-            (page,) = context.pages
-            assert page.actions == []
-            if action == "start":
-                assert len(context.routes) == 1
-            else:
-                assert (len(page.routes), len(page.ws_routes)) == (1, 1)
+        await asyncio.wait_for(entered.wait(), 3)
+        done, _ = await asyncio.wait({task}, timeout=3)
+        assert task in done, "Stalled initialization ignored the configured browser timeout"
+        with pytest.raises(PlaywrightActionOutcomeUnknownError, match="did not finish within 1 seconds"):
+            await task
+        observed = await provider.execute("tabs", {})
+        assert observed.payload["running"] is False
+        assert observed.payload["tabs"] == []
+        assert all(page.actions == [] for page in context.pages)
+        assert manager.stopped == 1
     finally:
         release.set()
-        with suppress(asyncio.CancelledError):
-            await task
+        await asyncio.gather(task, return_exceptions=True)
         await provider.close()
 
 

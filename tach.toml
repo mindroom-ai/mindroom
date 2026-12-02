@@ -7323,7 +7323,7 @@ visibility = [
 [[modules]]
 path = "mindroom.desktop.local_browser"
 depends_on = [
-    "mindroom.background_tasks",
+    "mindroom.browser.cdp_session",
     "mindroom.browser.destination_proxy",
     "mindroom.browser.fetch_guard",
     "mindroom.browser.page_controller",
@@ -18818,6 +18818,7 @@ visibility = [
     "mindroom.browser.browser_ax_snapshot",
     "mindroom.browser.cdp_targeting",
     "mindroom.browser.page_snapshot",
+    "mindroom.desktop.local_browser",
 ]
 
 [[modules]]

@@ -20,6 +20,7 @@ from PIL import Image
 
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
+from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
 from tests.desktop_extension_sim import (
@@ -449,8 +450,6 @@ async def test_extension_controller_drops_closed_pending_attach_and_wraps_hub_st
 
 def _make_fake_relay_with_announced_tab() -> tuple[Any, Any, Any, list[tuple[str, dict[str, Any]]]]:
     from types import SimpleNamespace  # noqa: PLC0415
-
-    from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay  # noqa: PLC0415
 
     rpc_calls: list[tuple[str, dict[str, Any]]] = []
 
@@ -1287,23 +1286,45 @@ async def test_extension_service_worker_restart_preserves_tab_ownership() -> Non
 
 
 @pytest.mark.asyncio
-async def test_extension_relay_stop_and_controller_close_agent_tabs_flag() -> None:
-    """ExtensionCDPRelay.stop defaults closeAgentTabs=False and passes closeAgentTabs=True when requested via controller.stop."""
-    from mindroom.browser import page_controller as pc  # noqa: PLC0415
-    from mindroom.desktop.local_browser_extension import ExtensionBrowserController  # noqa: PLC0415
-
+async def test_extension_relay_stop_flags() -> None:
+    """Relay teardown only closes agent tabs when requested."""
     relay_default, _peer1, _session1, calls_default = _make_fake_relay_with_announced_tab()
     await relay_default.stop()
     assert calls_default == [("tabs.detachAll", {"closeAgentTabs": False})]
 
     relay_close, _peer2, _session2, calls_close = _make_fake_relay_with_announced_tab()
-    controller = ExtensionBrowserController(
-        pc.BrowserTabRegistry(fallback_active_on_close=False, fallback_to_any_tab=False),
-    )
-    controller.relay = relay_close
-    await controller.stop(close_agent_tabs=True)
-    assert controller.relay is None
+    await relay_close.stop(close_agent_tabs=True)
     assert calls_close == [("tabs.detachAll", {"closeAgentTabs": True})]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_extension_detach_drains_the_relay_listener(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One shutdown cancellation must not strand the relay after it marks itself stopped."""
+    _, peer, _, _ = _make_fake_relay_with_announced_tab()
+    relay = ExtensionCDPRelay(BrowserExtensionHub(), peer)
+    entered = asyncio.Event()
+
+    async def detach(method: str, _params: object, **_kwargs: object) -> None:
+        assert method == "tabs.detachAll"
+        entered.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(peer, "request", detach)
+    url = urlsplit(await relay.start())
+    runner = relay._runner
+    assert runner is not None
+    stop = asyncio.create_task(relay.stop())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        stop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(stop, 3)
+        await relay.stop()
+        assert runner.addresses == []
+        with pytest.raises(ConnectionRefusedError):
+            await asyncio.wait_for(asyncio.open_connection(url.hostname, url.port), 3)
+    finally:
+        await runner.cleanup()
 
 
 @pytest.mark.asyncio

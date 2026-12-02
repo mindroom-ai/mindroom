@@ -1858,6 +1858,7 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
 ) -> None:
     """A physical Esc cancels browser provider work, not the executor or the other caller's recovery."""
     second = PinnedMatrixDevice("@second:example.org", "SECOND", "second-fingerprint")
+    third = PinnedMatrixDevice("@third:example.org", "THIRD", "third-fingerprint")
     monkeypatch.setattr(
         "mindroom.desktop.bridge.authenticated_sender_matches",
         lambda _client, event, pin: event.sender == pin.user_id,
@@ -1916,9 +1917,9 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
         FakeProvider(),
         replace(
             policy,
-            controllers=(
-                DesktopControllerPolicy(CONTROLLER, frozenset({ALICE}), frozenset({"computer"})),
-                DesktopControllerPolicy(second, frozenset({ALICE}), frozenset({"computer"})),
+            controllers=tuple(
+                DesktopControllerPolicy(pin, frozenset({ALICE}), frozenset({"computer"}))
+                for pin in (CONTROLLER, second, third)
             ),
         ),
         browser,
@@ -1943,8 +1944,8 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
             await bridge.on_to_device_event(_event(batch(1, "a")))
             await bridge.on_to_device_event(_event(batch(2, "b"), second))
             await bridge.on_to_device_event(
-                _event(batch(3, "a")),
-            )  # Already admitted before Esc, blocked by the first batch.
+                _event(batch(3, "a"), third),
+            )  # This idle controller already has input queued on the first tab.
             await asyncio.gather(*(event.wait() for event in entered.values()))
             assert armed == ["start"]
             await asyncio.to_thread(bridge._on_physical_escape)
@@ -2050,13 +2051,105 @@ async def test_browser_esc_recovers_from_empty_tabs_but_requires_snapshot_if_a_t
 
 
 @pytest.mark.asyncio
+async def test_stop_access_cancels_a_stalled_browser_open_and_drains_its_finally(transport: AsyncMock) -> None:
+    """Stopping access cannot wait for an in-flight browser input RPC to answer."""
+    entered, release = asyncio.Event(), asyncio.Event()
+    drained = asyncio.Event()
+
+    class Browser(FakeBrowserProvider):
+        async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
+            try:
+                entered.set()
+                await release.wait()
+                return await super().execute(action, parameters)
+            finally:
+                drained.set()
+
+    bridge = DesktopBridge(
+        object(),
+        FakeProvider(),
+        _policy(allow_control=True, browser_enabled=True),
+        Browser(),
+        clock=lambda: NOW_SECONDS,
+    )
+    worker = asyncio.create_task(bridge.run())
+    stop = None
+    try:
+        await bridge.on_to_device_event(
+            _event(
+                _command(
+                    "browser_control",
+                    parameters={"browser_action": "open", "browser_parameters": {"targetUrl": "https://example.org/"}},
+                ),
+            ),
+        )
+        await asyncio.wait_for(entered.wait(), 3)
+        stop = asyncio.create_task(bridge.stop())
+        done, _ = await asyncio.wait({stop}, timeout=3)
+        assert stop in done, "Stop Access waited for an unanswered browser input"
+        await stop
+        assert drained.is_set()
+        assert _response(transport).result["action_outcome"] == "unknown"
+        assert "interrupted_by_user" not in _response(transport).result
+    finally:
+        release.set()
+        await (bridge.stop() if stop is None else stop)
+        await asyncio.wait_for(worker, 3)
+        bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_escape_does_not_cancel_browser_stop_teardown(transport: AsyncMock) -> None:
+    """A physical interrupt during exclusive cleanup cannot strand the browser teardown."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Monitor(EscapeInterruptMonitor):
+        def start(self) -> bool:
+            return True
+
+        def stop(self, *, wait: bool = False) -> None:
+            del wait
+
+    class Browser(FakeBrowserProvider):
+        async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
+            entered.set()
+            await release.wait()
+            return await super().execute(action, parameters)
+
+    browser = Browser()
+    bridge = DesktopBridge(
+        object(),
+        FakeProvider(),
+        _policy(allow_control=True, browser_enabled=True),
+        browser,
+        clock=lambda: NOW_SECONDS,
+        escape_monitor_factory=Monitor,
+    )
+    command = _command("browser_control", parameters={"browser_action": "stop", "browser_parameters": {}})
+    task = asyncio.create_task(_handle(bridge, _event(command)))
+    try:
+        async with asyncio.timeout(3):
+            await entered.wait()
+            await asyncio.to_thread(bridge._on_physical_escape)
+            release.set()
+            await task
+        assert browser.calls == [("stop", {})]
+        assert _response(transport).ok
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await bridge.stop()
+        bridge.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("shutdown", ["stop", "cancel"])
 async def test_browser_workers_drain_or_leave_started_receipts_without_replay(
     transport: AsyncMock,
     tmp_path: Path,
     shutdown: str,
 ) -> None:
-    """Stop waits for active replies; cancellation leaves started receipts that restart marks unknown."""
+    """Stop records unknown receipts; cancelled workers leave started entries that recover as unknown."""
     started: asyncio.Queue[None] = asyncio.Queue()
     release = asyncio.Event()
 
@@ -2079,11 +2172,7 @@ async def test_browser_workers_drain_or_leave_started_receipts_without_replay(
             await started.get()
             await started.get()
             if shutdown == "stop":
-                stop = asyncio.create_task(bridge.stop())
-                await asyncio.sleep(0)
-                assert not stop.done()
-                release.set()
-                await stop
+                await bridge.stop()
                 await worker
                 assert len(transport.await_args_list) == 2
             else:
@@ -2102,7 +2191,7 @@ async def test_browser_workers_drain_or_leave_started_receipts_without_replay(
         restarted.recover_interrupted()
         for sequence in (1, 2):
             await _handle(restarted, _event(_browser_command("act", sequence, "ab"[sequence - 1], kind="wait")))
-            assert _response(transport).result.get("action_outcome") == ("unknown" if shutdown == "cancel" else None)
+            assert _response(transport).result["action_outcome"] == "unknown"
             assert "interrupted_by_user" not in _response(transport).result
         assert len(browser.calls) == 2
     finally:
