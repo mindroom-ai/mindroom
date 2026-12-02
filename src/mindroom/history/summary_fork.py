@@ -15,7 +15,7 @@ from mindroom.history.types import replayed_summary_text
 from mindroom.hooks.enrichment import render_transient_context
 from mindroom.llm.errors import WarmCacheUnavailableError
 from mindroom.llm.messages import Message
-from mindroom.llm.prompt_cache import prompt_activity_window
+from mindroom.llm.prompt_cache import effective_activity_window
 from mindroom.llm.provider import ModelRequest, answering_identity
 from mindroom.llm.request_identity import is_v2_stamp, message_digest
 from mindroom.native_compaction import checkpoint_items
@@ -310,7 +310,7 @@ def pin_warm_dispatch(
     if context is not None and not (context.cache_read_tokens or context.cache_write_tokens):
         return None, "cache_not_populated"
     policy = model.capabilities.prompt_cache
-    activity = prompt_activity_window(answer)
+    activity = effective_activity_window(answer, routing=model.cache_route_key)
     # A warm assessment proved both.
     assert policy is not None
     assert activity is not None

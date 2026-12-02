@@ -14,13 +14,13 @@ import httpx2
 
 from mindroom.llm.errors import WarmCacheUnavailableError
 from mindroom.llm.messages import MessageMeta, system_texts
-from mindroom.llm.provider import ToolCallReady
+from mindroom.llm.provider import ToolCallReady, UsageReported
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.logging_config import get_logger
 from mindroom.model_defaults import AZURE_OPENAI_API_VERSION_DEFAULT
 from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, cache_route_stamp, finished_turn
-from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
+from mindroom.providers.extra_kwargs import force_prewarm_kwargs, sdk_request_body, settings_params
 from mindroom.providers.openai.adapter_common import (
     SDKClients,
     dynamic_routing_headers,
@@ -33,6 +33,7 @@ from mindroom.providers.openai.chat_wire import (
     ChatStream,
     ChatWire,
     chat_body_parts,
+    chat_completion_parts,
     chat_request_kwargs,
     chat_stop_reason,
     chat_turn_error,
@@ -197,7 +198,7 @@ class ChatAdapter:
         """Identify the tool definitions and settings the body ``stream`` sends for ``request``."""
         if self.settings.has_body_overrides(("messages",)):
             return None
-        body = sdk_request_body(self._request_kwargs(replace(request, messages=())), SDK_OPTION_KEYS)
+        body = sdk_request_body(self._request_kwargs(replace(request, messages=(), prewarm=False)), SDK_OPTION_KEYS)
         # Wrapping changes the tokens Gemini sees compared with unwrapped requests.
         wrapping = (
             ("openrouter_gemini_tool_results",)
@@ -256,6 +257,8 @@ class ChatAdapter:
 
     def _request_kwargs(self, request: ModelRequest, *, for_dispatch: bool = False) -> dict[str, Any]:
         kwargs = self._chat_kwargs(request)
+        if request.prewarm:
+            force_prewarm_kwargs(kwargs)
         # The cache ladder runs on the final body.
         if (cache_control := self._cache_control(request)) is None:
             return kwargs
@@ -264,7 +267,7 @@ class ChatAdapter:
             raise WarmCacheUnavailableError(reason)
         return request_kwargs_with_prompt_cache(kwargs, cache_control, system_texts(request.messages))
 
-    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:  # noqa: C901, PLR0912
         """Send one Chat Completions request and yield its deltas, usage, and finished turn."""
         timer = TurnTimer()
         # Reading and encoding attachments can be slow, so the body is built off the event loop.
@@ -281,27 +284,31 @@ class ChatAdapter:
             if dynamic
             else None
         )
+        accumulator = None
         try:
             client = await self.clients.client()
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
-            # Made as the request goes out: its reasoning's start is the send.
-            accumulator = ChatStream(self.wire, breakpoint_cache=self._cache_control(request) is not None)
-            sdk_stream = await client.chat.completions.create(
-                **with_large_fields_untyped(kwargs, ("messages", "tools")),
-            )
-            # The SDK's chunks end alike at the ``[DONE]`` sentinel and where the body just ends, but the SDK
-            # stops decoding at the sentinel, so a body decoded to its end never sent one.
-            body = _WatchedBody(cast("httpx2.AsyncByteStream", sdk_stream.response.stream))
-            sdk_stream.response.stream = body
-            try:
-                async for chunk in sdk_stream:
-                    for event in timer.chunk(accumulator.add(chunk)):
-                        yield event
-            finally:
-                await sdk_stream.close()
-            if body.decoded_to_end and accumulator.parts.finish_reason is None:
-                # Servers may omit a finish reason or ``[DONE]``, but a stream with neither was cut off.
-                return
+            sdk_kwargs = with_large_fields_untyped(kwargs, ("messages", "tools"))
+            if request.prewarm:
+                parts = chat_completion_parts(await client.chat.completions.create(**sdk_kwargs))
+            else:
+                # Made as the request goes out: its reasoning's start is the send.
+                accumulator = ChatStream(self.wire, breakpoint_cache=self._cache_control(request) is not None)
+                sdk_stream = await client.chat.completions.create(**sdk_kwargs)
+                # The SDK's chunks end alike at the ``[DONE]`` sentinel and where the body just ends, but the SDK
+                # stops decoding at the sentinel, so a body decoded to its end never sent one.
+                body = _WatchedBody(cast("httpx2.AsyncByteStream", sdk_stream.response.stream))
+                sdk_stream.response.stream = body
+                try:
+                    async for chunk in sdk_stream:
+                        for event in timer.chunk(accumulator.add(chunk)):
+                            yield event
+                finally:
+                    await sdk_stream.close()
+                if body.decoded_to_end and accumulator.parts.finish_reason is None:
+                    # Servers may omit a finish reason or ``[DONE]``, but a stream with neither was cut off.
+                    return
+                parts = accumulator.parts
         except sdk_failures() as error:
             failure = provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint)
             # OpenRouter's rejections index the body its upstream received, which it rewrote, so they name nothing here.
@@ -315,10 +322,12 @@ class ChatAdapter:
                     endpoint=self.identity.endpoint,
                 )
             raise failure from error
-        parts = accumulator.parts
-        stop_reason = self._resolve_terminal_stop(parts)
-        for event in accumulator.finish():
-            yield timer.output(event)
+        if request.prewarm and parts.usage is not None:
+            yield UsageReported(parts.usage, final=False)
+        stop_reason = self._resolve_terminal_stop(parts, prewarm=request.prewarm)
+        if accumulator is not None:
+            for event in accumulator.finish():
+                yield timer.output(event)
         # A stream assembles its tool calls from their pieces, so each is complete only now.
         for call in parts.tool_calls:
             yield timer.output(ToolCallReady(call))
@@ -338,11 +347,12 @@ class ChatAdapter:
         ):
             yield event
 
-    def _resolve_terminal_stop(self, parts: ChatTurnParts) -> StopReason | None:
+    def _resolve_terminal_stop(self, parts: ChatTurnParts, *, prewarm: bool) -> StopReason | None:
         """Log abnormal finishes, raise provider turn errors, and return the normalized stop reason."""
         stop_reason = chat_stop_reason(parts.finish_reason, parts.native_finish_reason)
         turn_error = chat_turn_error(parts, provider=self.identity.provider)
-        if turn_error is not None or parts.finish_reason == "error" or stop_reason in ABNORMAL_STOP_REASONS:
+        abnormal = stop_reason in ABNORMAL_STOP_REASONS and not (prewarm and stop_reason == "output_limit")
+        if turn_error is not None or parts.finish_reason == "error" or abnormal:
             logger.warning(
                 "chat_abnormal_finish",
                 provider=self.identity.provider,

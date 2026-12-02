@@ -41,7 +41,7 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.file_locks import advisory_file_lock
+from mindroom.file_locks import advisory_file_lock, touch_file_version
 from mindroom.llm.messages import Message, MessageMeta
 from mindroom.llm.prompt_cache import FIXED_24H_PROMPT_CACHE, assess_idle_prompt_cache
 from mindroom.llm.provider import TurnCompleted
@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
 
-__all__ = ["held_request", "prompt_hold_path", "prompt_hold_stream"]
+__all__ = ["held_request", "prompt_hold_path", "prompt_hold_stream", "resolve_pinned_prompt_hold", "touch_prompt_hold"]
 
 # What a conversation's file holds; and the messages a request sends with what the file holds once it sent them.
 type _State = dict[str, Any]
@@ -286,6 +286,15 @@ def held_request(inner: ModelProvider, request: ModelRequest, *, pins: bool = Fa
     return sent
 
 
+def resolve_pinned_prompt_hold(model: ModelProvider, request: ModelRequest) -> ModelRequest:
+    """Resolve the full read-only request using the same inner provider as the prompt-hold stage."""
+    while isinstance(model, WrappedProvider):
+        if model.stage is prompt_hold_stream:
+            return held_request(model.inner, request, pins=True)
+        model = model.inner
+    return request
+
+
 def _commit(inner: ModelProvider, request: ModelRequest) -> tuple[ModelRequest, os.stat_result | None]:
     """Project ``request`` and record its hold, saving updates even if sending the request fails."""
     now = time.time()
@@ -320,13 +329,9 @@ def _commit(inner: ModelProvider, request: ModelRequest) -> tuple[ModelRequest, 
     return replace(sent, messages=plan[0]), version
 
 
-def _touch_completed_hold(path: Path, version: os.stat_result) -> None:
+def touch_prompt_hold(path: Path, version: os.stat_result, *, now: float | None = None) -> None:
     """Refresh only the hold this request actually sent, not a replacement or an invalidated file."""
-    with suppress(OSError), advisory_file_lock(path.parent / ".lock"):
-        current = path.stat()
-        now = time.time()
-        if current.st_ino == version.st_ino and version.st_mtime_ns <= current.st_mtime_ns and current.st_mtime <= now:
-            os.utime(path, (now, now))
+    touch_file_version(path, version, now=time.time() if now is None else now)
 
 
 async def prompt_hold_stream(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
@@ -344,7 +349,7 @@ async def prompt_hold_stream(inner: ModelProvider, request: ModelRequest) -> Asy
         async for event in events:
             if sent is not request and isinstance(event, TurnCompleted) and not event.message.meta.attempt_rewritten:
                 if path is not None and version is not None:
-                    await asyncio.to_thread(_touch_completed_hold, path, version)
+                    await asyncio.to_thread(touch_prompt_hold, path, version)
                 # The identity of the request as it was sent, which reading the hold again would not surely give.
                 identity = (await asyncio.to_thread(_identities, inner, request, sent))[-1]
                 if identity is not None:

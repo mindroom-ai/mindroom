@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -30,6 +31,7 @@ from mindroom.config.models import (
     IdleCompactionConfig,
     IdleCompactionOverrideConfig,
     ModelConfig,
+    PromptCacheKeepWarmConfig,
 )
 from mindroom.constants import AI_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.event_journal import EventClass, EventKind, InboundEvent
@@ -44,10 +46,17 @@ from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_COMPACTION_AFTER, CompactionHookContext, HookBindings, HookRegistry, hook
 from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError
 from mindroom.llm.messages import Message
-from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, FIXED_5M_PROMPT_CACHE
-from mindroom.llm.provider import Capabilities, ModelRequest
+from mindroom.llm.prompt_cache import (
+    ELASTIC_PROMPT_CACHE,
+    EXTENDED_PROMPT_CACHE,
+    FIXED_5M_PROMPT_CACHE,
+    clear_prompt_cache_refreshes,
+    session_warm_touch,
+)
+from mindroom.llm.provider import Capabilities, ModelRequest, TurnCompleted, UsageReported
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.memory import entrypoint_snapshot_path
 from mindroom.message_target import MessageTarget
 from mindroom.native_compaction import (
     AFTER_CHECKPOINT_KEY,
@@ -58,6 +67,7 @@ from mindroom.native_compaction import (
 from mindroom.orchestration import idle_compaction_runtime
 from mindroom.orchestration.idle_compaction_runtime import IdleCompactionService
 from mindroom.providers.identity import model_identity
+from mindroom.providers.pipeline import prompt_hold
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.providers.registry import build_model_provider
@@ -78,7 +88,7 @@ from tests.conftest import (
     seed_session,
     test_runtime_paths,
 )
-from tests.fakes.scripted_model import Await, ScriptedModel, usage
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
 from tests.history_helpers import (
     RecordingCompactionLifecycle,
@@ -88,7 +98,7 @@ from tests.history_helpers import (
     stamp_request_identity,
 )
 from tests.providers.anthropic_family_support import claude_message, native_settings, route_provider
-from tests.providers.golden_support import Wire
+from tests.providers.golden_support import Wire, pipeline_provider
 from tests.tool_job_helpers import start_job, tool_job_runtime, wait_for_status
 
 if TYPE_CHECKING:
@@ -220,12 +230,17 @@ class _Environment:
         wrong_frame: bool = False,
         text: str = _LARGE,
         report_usage: bool = True,
+        cached_tokens: int = 0,
     ) -> ConversationStore:
         run = _run("warm", text, at=_T0)
         run.model, run.model_provider = self.model.identity.id, self.model.identity.provider
         reply = run.messages[-1]
         if report_usage:
-            reply.metrics = usage(input_tokens=2500 if text == _LARGE else 20, output_tokens=10)
+            reply.metrics = usage(
+                input_tokens=2500 if text == _LARGE else 20,
+                output_tokens=10,
+                cache_read_tokens=cached_tokens,
+            )
         request = ModelRequest(messages=tuple(run.messages[:1]))
         stamp_request_identity(reply, self.model, request)
         scope = HistoryScope("agent", "agent")
@@ -284,8 +299,10 @@ def idle_compaction_env(
     xml = summary_model(default="Idle must never use the XML model.")
     install_model_providers(monkeypatch, {"default": model, "summary": xml})
     clear_fork_frames()
+    clear_prompt_cache_refreshes()
     yield _Environment(config, paths, bot, model, xml)
     clear_fork_frames()
+    clear_prompt_cache_refreshes()
 
 
 type _WarmIdle = tuple[_Environment, ConversationStore, ModelProvider, str | None]
@@ -1113,3 +1130,172 @@ async def test_idle_redaction_scrub_removes_the_warm_turn_before_spending(idle_c
     assert not case.model.requests
     assert not case.xml.requests
     assert not _stored(store).runs
+
+
+def _enable_keep_warm(case: _Environment, *, compaction: bool = False) -> ConversationStore:
+    case.config.defaults.prompt_cache_keep_warm = PromptCacheKeepWarmConfig(min_tokens=800, max_pings=2)
+    case.config.models["default"].extra_kwargs = {"extended_cache_time": True}
+    case.model.capabilities = Capabilities(prompt_cache=EXTENDED_PROMPT_CACHE, prompt_cache_prewarm=True)
+    if not compaction:
+        case.config.defaults.compaction = None
+    return case.seed(cached_tokens=1600)
+
+
+def _keep_warm_usage(store: ConversationStore) -> list[dict[str, Any]]:
+    with store.transaction(write=False) as connection:
+        rows = connection.execute(
+            f"SELECT usage_data FROM {quote_identifier(store.names.usage)} WHERE run_id LIKE ?",  # noqa: S608
+            ("prompt_cache_keep_warm:%",),
+        ).fetchall()
+    return [json.loads(row[0]) for row in rows]
+
+
+@pytest.mark.asyncio
+async def test_keep_warm_replays_only_the_prefix_and_rearms_to_cap(idle_compaction_env: _Environment) -> None:
+    """Two confirmed hits only move local warmth and record independent usage, not conversation history."""
+    case = idle_compaction_env
+    store = _enable_keep_warm(case)
+    before = _stored(store)
+    snapshot = entrypoint_snapshot_path(store.path, _SESSION)
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text("kept snapshot")
+    os.utime(snapshot, (_T0, _T0))
+    case.model.turns[:] = [answer("", usage(0, 0, cache_read_tokens=1500)) for _ in range(2)]
+    case.note()
+    case.now += 1
+    await case.due()
+    for count in (1, 2):
+        candidate = next(iter(case.service._pending.values()))
+        assert candidate.wake_at == _T0 + (3300 - 120) * count
+        assert candidate.pings_sent == count - 1
+        case.now = candidate.wake_at
+        await case.due()
+        assert session_warm_touch("agent", _SESSION) == case.now
+        assert snapshot.stat().st_mtime == case.now
+    assert not case.service._pending
+    assert _stored(store) == before
+    assert len(case.model.requests) == 2
+    for request in case.model.requests:
+        assert request.prewarm
+        assert request.overrides.warm_cache_only
+        assert not request.overrides.wait_for_connectivity
+        assert [(msg.role, msg.content) for msg in request.messages] == [("user", _LARGE)]
+    accounted = _keep_warm_usage(store)
+    assert len(accounted) == 2
+    assert all(row["user_id"] == _REQUESTER for row in accounted)
+    assert all(row["requests"][0]["metrics"]["cache_read_tokens"] == 1500 for row in accounted)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["miss", "output", "provider-error", "redaction", "room-timeline"])
+async def test_keep_warm_failure_never_refreshes_or_changes_history(
+    idle_compaction_env: _Environment,
+    outcome: str,
+) -> None:
+    """A paid miss, unexpected output, or partial failure is still metered; ineligible scopes never dispatch."""
+    case = idle_compaction_env
+    store = _enable_keep_warm(case)
+    before = _stored(store)
+    snapshot = entrypoint_snapshot_path(store.path, _SESSION)
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text("kept snapshot")
+    os.utime(snapshot, (_T0, _T0))
+
+    async def fail() -> None:
+        message = "test error"
+        raise AuthenticationFailed(message, provider="Anthropic")
+
+    case.model.turns[:] = (
+        [[UsageReported(usage(0, 0, cache_read_tokens=900), final=False), Await(fail)]]
+        if outcome == "provider-error"
+        else [
+            answer(
+                "Unexpected" if outcome == "output" else "",
+                usage(0, 0, cache_read_tokens=5 if outcome == "miss" else 900),
+            ),
+        ]
+    )
+    if outcome == "redaction":
+        case.bot.redactions["$event-warm"] = None
+    case.note(MessageTarget.resolve(_ROOM, None, None) if outcome == "room-timeline" else None)
+    case.now += 3180
+    await case.due()
+    expected_sends = int(outcome not in {"redaction", "room-timeline"})
+    assert len(case.model.requests) == expected_sends
+    assert len(_keep_warm_usage(store)) == expected_sends
+    assert not case.service._pending
+    assert session_warm_touch("agent", _SESSION) is None
+    assert snapshot.stat().st_mtime == _T0
+    assert _stored(store) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compaction_dispatches", [False, True])
+async def test_compaction_dispatch_stops_keep_warm_for_this_turn(
+    idle_compaction_env: _Environment,
+    *,
+    compaction_dispatches: bool,
+) -> None:
+    """A compaction that sends excludes the ping, but a pre-dispatch rejection leaves it scheduled."""
+    case = idle_compaction_env
+    _enable_keep_warm(case, compaction=True)
+    idle = case.config.defaults.compaction.idle
+    idle.threshold_tokens = 2_000 if compaction_dispatches else 8_000
+    case.model.turns[:] = [
+        summary_steps("Short summary") if compaction_dispatches else answer("", usage(0, 0, cache_read_tokens=1000)),
+    ]
+    case.note()
+    case.now += 3000
+    await case.due()
+    assert len(case.model.requests) == int(compaction_dispatches)
+    if compaction_dispatches:
+        assert not case.service._pending
+    else:
+        candidate = next(iter(case.service._pending.values()))
+        assert candidate.compaction_checked
+        assert candidate.wake_at == _T0 + 3180
+        case.now = candidate.wake_at
+        await case.due()
+    (request,) = case.model.requests
+    assert request.prewarm is not compaction_dispatches
+
+
+@pytest.mark.asyncio
+async def test_keep_warm_resolves_held_updates_before_slicing_the_answer(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The held system and its appended update must match the last reply's actual prefix."""
+    case = idle_compaction_env
+    store = _enable_keep_warm(case)
+    session = _stored(store)
+    (run,) = session.runs
+    case.model.capabilities = replace(case.model.capabilities, system_updates=lambda _: True)
+    model = pipeline_provider(case.model)
+    install_model_providers(monkeypatch, {"default": model})
+    monkeypatch.setattr(prompt_hold, "time", SimpleNamespace(time=lambda: case.now))
+    hold = prompt_hold.prompt_hold_path(store.path, _SESSION)
+    request = ModelRequest(messages=(Message(role="system", content="Old system"), run.messages[0]), prompt_hold=hold)
+    case.model.turns[:] = [answer("Noted"), answer("Noted"), answer("", usage(0, 0, cache_read_tokens=1500))]
+    _ = [event async for event in model.stream(request)]
+    os.utime(hold, (_T0, _T0))
+    changed = replace(request, messages=(Message(role="system", content="New system"), run.messages[0]))
+    completed = [event async for event in model.stream(changed)][-1]
+    assert isinstance(completed, TurnCompleted)
+    stamp_request_identity(completed.message, model, changed)
+    run.messages[-1].meta = completed.message.meta
+    assert store.save_interrupted_record(session, run) == "written"
+    remember_fork_frame(warm_frame_key(store.path, HistoryScope("agent", "agent"), _SESSION), changed)
+    sent_prefix = case.model.requests[-1].messages
+    assert len(sent_prefix) == 3  # held system, ordinary user message, appended system update
+    case.note()
+    case.now += 3180
+    await case.due()
+    assert len(case.model.requests) == 3
+    ping = case.model.requests[-1]
+    assert ping.prewarm
+    assert ping.prompt_hold is None
+    assert [(item.role, item.content) for item in ping.messages] == [(item.role, item.content) for item in sent_prefix]
+    assert hold.stat().st_mtime == case.now
+    (billed,) = _keep_warm_usage(store)
+    assert billed["provider_calls"][0]["outcome"] == "completed"

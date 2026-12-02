@@ -46,6 +46,7 @@ def _context(
         agent_user_id=runtime.matrix_id.full_id,
         source_event_ids=request.sources.logical_source_event_ids,
         now=now,
+        session_key=(agent, session_id),
     )
     configured = config.models.get(model.model_name)
     cache = assess_idle_prompt_cache(

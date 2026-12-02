@@ -6,7 +6,7 @@ import asyncio
 import os
 import sys
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -68,6 +68,7 @@ __all__ = [
     "expose_inherited_file_lock",
     "file_lock_is_held",
     "release_file_lock",
+    "touch_file_version",
     "try_exclusive_file_lock",
     "wait_for_exclusive_lock",
 ]
@@ -133,6 +134,14 @@ def advisory_file_lock(lock_path: Path, *, exclusive: bool = True) -> Iterator[N
         if acquired:
             _unlock(lock_file.fileno())
         lock_file.close()
+
+
+def touch_file_version(path: Path, version: os.stat_result, *, now: float) -> None:
+    """Advance a sidecar's mtime only if it still holds the captured version, never a replacement."""
+    with suppress(OSError), advisory_file_lock(path.parent / ".lock"):
+        current = path.stat()
+        if current.st_ino == version.st_ino and version.st_mtime_ns <= current.st_mtime_ns and current.st_mtime <= now:
+            os.utime(path, (now, now))
 
 
 def acquire_shared_file_lock(lock_path: Path) -> TextIO:

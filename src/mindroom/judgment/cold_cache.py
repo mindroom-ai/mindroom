@@ -8,7 +8,7 @@ from mindroom.config.judgment_resolution import cold_cache_judgment
 from mindroom.constants import PROMPT_CACHE_IDLE_SECONDS
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, fit_judgment_request
-from mindroom.llm.prompt_cache import PromptCachePolicy, assess_idle_prompt_cache
+from mindroom.llm.prompt_cache import PromptCachePolicy, assess_idle_prompt_cache, session_warm_touch
 from mindroom.logging_config import get_logger
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 
@@ -56,6 +56,7 @@ def idle_seconds_before_turn(
     agent_user_id: str,
     source_event_ids: tuple[str, ...],
     now: float,
+    session_key: tuple[str, str] | None = None,
 ) -> float | None:
     """Return how long the agent's last reply before this turn has been idle, or None when it never replied."""
     last_ms = None
@@ -65,7 +66,11 @@ def idle_seconds_before_turn(
         if message.sender == agent_user_id:
             # A streamed reply's final edit marks its last provider request.
             last_ms = max(message.timestamp, message.edited_timestamp or 0)
-    return None if last_ms is None else now - last_ms / 1000
+    if last_ms is None:
+        return None
+    last_reply = last_ms / 1000
+    touched_at = session_warm_touch(*session_key) if session_key is not None else None
+    return now - (touched_at if touched_at is not None and last_reply < touched_at <= now else last_reply)
 
 
 async def select_cold_cache_model(

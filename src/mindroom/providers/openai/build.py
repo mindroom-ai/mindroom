@@ -45,6 +45,7 @@ from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.chat_wire import ChatWire, deepseek_request_thinks
 from mindroom.providers.openai.codex_auth import CODEX_BASE_URL, CodexAuthError, borrow_codex_key
 from mindroom.providers.openai.kimi_auth import KIMI_BASE_URL, KimiAuthError, borrow_kimi_token
+from mindroom.providers.openai.openrouter_cache import openrouter_prompt_cache_control
 from mindroom.providers.openai.responses import ResponsesAdapter, recover_sticky_replay
 from mindroom.providers.openai.responses_wire import ResponsesWire
 from mindroom.providers.openai.settings import (
@@ -470,12 +471,28 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
     if route_key == "deepseek" and deepseek_request_thinks(settings):
         # DeepSeek rejects a forced tool call in thinking mode (https://api-docs.deepseek.com/api/create-chat-completion).
         structured_output = "json_mode"
+    prompt_cache = configured_prompt_cache_policy(model_config)
     capabilities = Capabilities(
         structured_output=structured_output,
         omitted_media=route.omitted_media,
         url_media=frozenset({"image"}),
         provider_default_sampling=_provider_default_sampling(identity.id),
-        prompt_cache=configured_prompt_cache_policy(model_config),
+        prompt_cache=prompt_cache,
+        prompt_cache_prewarm=(
+            route_key == "openrouter"
+            and identity.endpoint == OPENROUTER_BASE_URL_DEFAULT
+            and prompt_cache is not None
+            and not identity.id.startswith("openrouter/")
+            and "@preset/" not in identity.id
+            and not settings.models
+            and not settings.has_body_overrides((*_MODEL_REROUTING_KEYS, "fallbacks", "messages"))
+            and openrouter_prompt_cache_control(
+                identity.id,
+                cache_system_prompt=settings.cache_system_prompt,
+                extended_cache_time=settings.extended_cache_time,
+            )
+            is not None
+        ),
     )
     adapter = ChatAdapter(
         identity=identity,

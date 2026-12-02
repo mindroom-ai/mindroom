@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import PurePath, PureWindowsPath
-from typing import Any, Literal, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
@@ -50,6 +50,9 @@ from mindroom.matrix.identity import valid_matrix_server_name
 from mindroom.model_defaults import OPENAI_EMBEDDING_SMALL
 from mindroom.providers.names import PROVIDER_ROUTES, provider_route
 from mindroom.tool_system.worker_routing import WorkerScope  # noqa: TC001
+
+if TYPE_CHECKING:
+    from mindroom.config.main import Config
 
 FileAccess = Literal["workspace", "unrestricted"]
 ToolDeferMode = Literal["code_mode"] | bool
@@ -625,6 +628,24 @@ class CompactionConfig(BaseModel):
         return self
 
 
+class PromptCacheKeepWarmConfig(BaseModel):
+    """Cost and size limits for refreshing a warm prompt cache in an idle thread."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    enabled: bool = Field(default=True, description="Refresh proven warm prompt caches on eligible idle threads")
+    min_tokens: int = Field(default=50_000, ge=1, description="Minimum cached input tokens reported by the last reply")
+    max_pings: int = Field(default=3, ge=0, description="Maximum refresh requests after a reply; zero disables them")
+
+
+def resolve_prompt_cache_keep_warm(config: Config, entity_name: str) -> PromptCacheKeepWarmConfig:
+    """Apply only the fields authored on the agent or team over the default keep-warm policy."""
+    defaults = config.defaults.prompt_cache_keep_warm
+    entity = config.agents.get(entity_name) or config.teams.get(entity_name)
+    override = entity.prompt_cache_keep_warm if entity is not None else None
+    return defaults if override is None else defaults.model_copy(update=override.model_dump(exclude_unset=True))
+
+
 class DefaultsConfig(BaseModel):
     """Default configuration values for agents."""
 
@@ -676,6 +697,10 @@ class DefaultsConfig(BaseModel):
     mid_turn: MidTurnConfig | None = Field(
         default=None,
         description="Default judgments for messages queued during any agent response",
+    )
+    prompt_cache_keep_warm: PromptCacheKeepWarmConfig = Field(
+        default_factory=PromptCacheKeepWarmConfig,
+        description="Refresh large prompt caches on supported idle threads",
     )
     cold_cache: ColdCacheConfig | None = Field(
         default=None,

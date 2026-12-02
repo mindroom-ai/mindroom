@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from enum import StrEnum
 from math import isfinite
+from threading import Lock
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.llm.message_meta import ModelProvenance
@@ -15,6 +17,26 @@ if TYPE_CHECKING:
 
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelIdentity, ModelProvider, ModelRequest
+
+
+__all__ = [
+    "ELASTIC_PROMPT_CACHE",
+    "EXTENDED_PROMPT_CACHE",
+    "FIXED_5M_PROMPT_CACHE",
+    "FIXED_24H_PROMPT_CACHE",
+    "PromptCachePolicy",
+    "PromptCacheReason",
+    "PromptCacheState",
+    "PromptCacheStatus",
+    "assess_idle_prompt_cache",
+    "assess_request_prompt_cache",
+    "carried_answered_audio",
+    "clear_prompt_cache_refreshes",
+    "effective_activity_window",
+    "prompt_activity_window",
+    "record_prompt_cache_refresh",
+    "session_warm_touch",
+]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -117,6 +139,69 @@ def prompt_activity_window(message: Message) -> tuple[float, float] | None:
     )
 
 
+_REFRESH_LOCK = Lock()
+_MAX_REFRESHES = 512
+_CACHE_REFRESHES: OrderedDict[tuple[str, str], tuple[float, float]] = OrderedDict()
+_SESSION_WARM_TOUCHES: OrderedDict[tuple[str, str], float] = OrderedDict()
+
+
+def _remember[T](ledger: OrderedDict[tuple[str, str], T], key: tuple[str, str], value: T) -> None:
+    ledger[key] = value
+    ledger.move_to_end(key)
+    if len(ledger) > _MAX_REFRESHES:
+        ledger.popitem(last=False)
+
+
+def _lookup[T](ledger: OrderedDict[tuple[str, str], T], key: tuple[str, str]) -> T | None:
+    value = ledger.get(key)
+    if value is not None:
+        ledger.move_to_end(key)
+    return value
+
+
+def record_prompt_cache_refresh(
+    *,
+    request_identity: str,
+    cache_route_key: str,
+    started_at: float,
+    finished_at: float,
+    session_key: tuple[str, str] | None = None,
+) -> None:
+    """Record a confirmed cache hit without modifying the answer or session it refreshed."""
+    key, window = (request_identity, cache_route_key), (started_at, finished_at)
+    with _REFRESH_LOCK:
+        if (previous := _CACHE_REFRESHES.get(key)) is None or window >= previous:
+            _remember(_CACHE_REFRESHES, key, window)
+        if session_key is not None and finished_at >= _SESSION_WARM_TOUCHES.get(session_key, float("-inf")):
+            _remember(_SESSION_WARM_TOUCHES, session_key, finished_at)
+
+
+def effective_activity_window(message: Message, *, routing: str | None = None) -> tuple[float, float] | None:
+    """Prefer a newer refresh proven for the answer's wire prefix and cache partition."""
+    from mindroom.llm.request_identity import is_v2_stamp  # noqa: PLC0415 - keep llm.provider slim
+
+    base = prompt_activity_window(message)
+    identity, route = message.meta.request_identity, routing or message.meta.cache_routing
+    if base is None or identity is None or route is None or not (is_v2_stamp(identity) and is_v2_stamp(route)):
+        return base
+    with _REFRESH_LOCK:
+        refreshed = _lookup(_CACHE_REFRESHES, (identity, route))
+    return refreshed if refreshed is not None and refreshed[0] >= base[0] and refreshed[1] >= base[1] else base
+
+
+def session_warm_touch(entity_name: str, session_id: str) -> float | None:
+    """Read the last keep-warm hit without loading the conversation store."""
+    with _REFRESH_LOCK:
+        return _lookup(_SESSION_WARM_TOUCHES, (entity_name, session_id))
+
+
+def clear_prompt_cache_refreshes() -> None:
+    """Forget all in-memory cache refreshes."""
+    with _REFRESH_LOCK:
+        _CACHE_REFRESHES.clear()
+        _SESSION_WARM_TOUCHES.clear()
+
+
 def assess_idle_prompt_cache(
     policy: PromptCachePolicy | None,
     *,
@@ -198,7 +283,10 @@ def _assess_unanchored(
             reason="routing_mismatch" if same_route else "route_mismatch",
             policy=policy,
         )
-    latest = max((window[1] for msg in candidates if (window := prompt_activity_window(msg)) is not None), default=None)
+    latest = max(
+        (window[1] for msg in candidates if (window := effective_activity_window(msg)) is not None),
+        default=None,
+    )
     idle = assess_idle_prompt_cache(policy, last_touched_at=latest, now=now)
     if idle.is_cold or idle.status is PromptCacheStatus.UNKNOWN:
         return idle
@@ -243,7 +331,7 @@ def assess_request_prompt_cache(
         and not meta.attempt_rewritten
         and not answered_audio
     ):
-        earliest, latest = prompt_activity_window(newest) or (None, None)
+        earliest, latest = effective_activity_window(newest, routing=routing) or (None, None)
         return assess_idle_prompt_cache(policy, last_touched_at=latest, earliest_touched_at=earliest, now=now)
     reason: PromptCacheReason = (
         "prefix_mismatch"

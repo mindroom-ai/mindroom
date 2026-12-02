@@ -208,6 +208,18 @@
           "default": null,
           "description": "Judgments for messages queued during this agent's response across all rooms; inherits defaults.mid_turn, or set enabled: false to opt out"
         },
+        "prompt_cache_keep_warm": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PromptCacheKeepWarmConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Override defaults.prompt_cache_keep_warm for this agent"
+        },
         "cold_cache": {
           "anyOf": [
             {
@@ -1938,6 +1950,15 @@
           ],
           "default": null,
           "description": "Default judgments for messages queued during any agent response"
+        },
+        "prompt_cache_keep_warm": {
+          "$ref": "#/$defs/PromptCacheKeepWarmConfig",
+          "default": {
+            "enabled": true,
+            "min_tokens": 50000,
+            "max_pings": 3
+          },
+          "description": "Refresh large prompt caches on supported idle threads"
         },
         "cold_cache": {
           "anyOf": [
@@ -5412,6 +5433,34 @@
       "title": "PluginEntryConfig",
       "type": "object"
     },
+    "PromptCacheKeepWarmConfig": {
+      "additionalProperties": false,
+      "description": "Cost and size limits for refreshing a warm prompt cache in an idle thread.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Refresh proven warm prompt caches on eligible idle threads",
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "min_tokens": {
+          "default": 50000,
+          "description": "Minimum cached input tokens reported by the last reply",
+          "minimum": 1,
+          "title": "Min Tokens",
+          "type": "integer"
+        },
+        "max_pings": {
+          "default": 3,
+          "description": "Maximum refresh requests after a reply; zero disables them",
+          "minimum": 0,
+          "title": "Max Pings",
+          "type": "integer"
+        }
+      },
+      "title": "PromptCacheKeepWarmConfig",
+      "type": "object"
+    },
     "PromptCurationAutomation": {
       "additionalProperties": false,
       "description": "Daily check that asks the agent to condense its always-loaded prompt files once they grow too large.",
@@ -6308,6 +6357,18 @@
           ],
           "title": "Mode",
           "type": "string"
+        },
+        "prompt_cache_keep_warm": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PromptCacheKeepWarmConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Override defaults.prompt_cache_keep_warm for this team"
         },
         "compaction": {
           "anyOf": [
@@ -7300,6 +7361,11 @@
         "knowledge_graph_edits": true,
         "participation": null,
         "mid_turn": null,
+        "prompt_cache_keep_warm": {
+          "enabled": true,
+          "max_pings": 3,
+          "min_tokens": 50000
+        },
         "cold_cache": null,
         "cheap_model": null,
         "compaction": {

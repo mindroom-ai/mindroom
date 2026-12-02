@@ -212,7 +212,6 @@ async def compact_native_scope(  # noqa: C901, PLR0915 - keep the provider call 
     threshold_tokens: int,
     warm_clock: Callable[[], float] | None = None,
     guard_commit: CompactionCommitGuard | None = None,
-    before_request: Callable[[], None] | None = None,
     on_usage: SummaryUsageRecorder | None = None,
     complete: _Complete | None = None,
     max_after_tokens: int | None = None,
@@ -243,8 +242,6 @@ async def compact_native_scope(  # noqa: C901, PLR0915 - keep the provider call 
     if sent is None:
         return None
     model = fork.sizer.model
-    if before_request is not None:
-        before_request()
     try:
         item, usage = await request_native_compaction(
             model=model,

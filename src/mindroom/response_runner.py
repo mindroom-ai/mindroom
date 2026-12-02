@@ -2795,6 +2795,7 @@ class ResponseRunner:
                 agent_user_id=self.deps.matrix_full_id,
                 source_event_ids=request.sources.logical_source_event_ids,
                 now=time.time(),
+                session_key=(self.deps.agent_name, request.response_envelope.target.session_id),
             ),
             context=self.locked.judgment_context(request),
             prompt=request.prompt,
