@@ -2,8 +2,8 @@
 """The request and tool loop shared by agents, team leaders, and skill reviews.
 
 One iteration sends the live message list to the model, appends the assistant message it answers with, runs the
-tool calls it requested, and appends their results; the loop ends when the model answers without tool calls, when
-a tool stops it, when the run waits for a decision, when a pre-request hook ends it, when the run's request cap
+tool calls it requested, and appends their results; the loop ends when the model answers without tool calls and no
+hook continues, when a tool stops it, when the run waits for a decision, when a hook ends it, when the request cap
 is reached, or when the model keeps calling a tool the loop refused because it keeps failing. A resume enters the
 loop with the paused batch's decided calls, which it answers as the rest of that batch before any request. A run
 waits for a decision when a call of its own paused, or when a tool left an unresolved requirement on the record, as
@@ -79,7 +79,7 @@ EMPTY_REQUEST = ModelRequest(messages=())
 
 @dataclass
 class LoopState:
-    """What a pre-request hook sees and may change before one model request.
+    """What a loop hook sees and may change during a run.
 
     ``messages`` is the live list the loop sends and appends to, so a hook rewrites it in place; ``offered`` holds the
     functions that answer the run's calls; ``tools`` are the definitions this request offers, which start as the
@@ -97,6 +97,19 @@ class LoopState:
     record: AnyRunRecord
     request_index: int
     request_template: ModelRequest
+    max_tool_calls_per_turn: int | None = None
+
+    @property
+    def can_request(self) -> bool:
+        """Whether another request fits this run's request cap."""
+        limit = self.max_tool_calls_per_turn
+        return limit is None or self.request_index < limit + _EXTRA_MODEL_REQUESTS
+
+    @property
+    def has_tool_budget(self) -> bool:
+        """Whether the run can admit another tool call, including nested calls in its count."""
+        limit = self.max_tool_calls_per_turn
+        return limit is None or self.record.counted_tool_calls < limit
 
     def request(self, messages: Sequence[Message] | None = None) -> ModelRequest:
         """Return the request the loop sends with ``messages``, the live messages unless given."""
@@ -114,10 +127,28 @@ class EndRun:
     """End the loop before this request, as a completed run with the text produced so far."""
 
 
+@dataclass(frozen=True, slots=True)
+class PassText:
+    """Leave the continuation decision to the next hook."""
+
+
+@dataclass(frozen=True, slots=True)
+class ContinueText:
+    """Send another request, appending its optional notice only if the loop continues."""
+
+    notice: Message | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StopText:
+    """End the run without consulting later continuation hooks."""
+
+
+type TextContinuation = PassText | ContinueText | StopText
 type RequestDecision = SendRequest | EndRun
 type BeforeRequestHook = Callable[[LoopState], Awaitable[RequestDecision]]
 type AfterTurnHook = Callable[[LoopState, ModelRequest, Message], Awaitable[None]]
-type ContinueAfterTextHook = Callable[[LoopState, bool], bool]
+type ContinueAfterTextHook = Callable[[LoopState, TurnCompleted], Awaitable[TextContinuation]]
 type RewriteToolCalls = Callable[[list[dict[str, Any]], Mapping[str, ToolFunction]], list[dict[str, Any]]]
 type AnswerToolCalls = Callable[[Sequence[Message], StopReason | None], list[Message] | None]
 type BeforeDispatchHook = Callable[[LoopState, Sequence[PlannedCall]], Awaitable[None]]
@@ -136,8 +167,8 @@ class LoopHooks:
     - ``after_turn``: awaited in order with the loop state (whose messages end with the accepted assistant message),
       the request that produced it, and that message, immediately after each completed model turn is accepted and
       before tool calls or loop exit (native compaction observer hooks).
-    - ``continue_after_text``: called after a turn without tool calls with the state and whether another request
-      fits the cap; a hook returning true keeps the loop running.
+    - ``continue_after_text``: awaited after an accepted turn without tool calls. The first decision other than
+      ``PassText`` wins; without ``ContinueText`` and room for another request the loop ends.
     - ``answer_tool_calls``: sees the live messages, which end with an assistant message that requests tools,
       together with the turn's stop reason; when it returns result messages, one per call in call order, they answer
       the batch in place of running it, and each call is recorded and announced as a failed call (the output-limit
@@ -245,19 +276,21 @@ async def run_model_loop(  # noqa: C901
                 workflow_run_id=workflow_run_id if isinstance(workflow_run_id, str) else None,
             ),
         ),
+        max_tool_calls_per_turn=max_tool_calls_per_turn,
     )
-    max_requests = None if max_tool_calls_per_turn is None else max_tool_calls_per_turn + _EXTRA_MODEL_REQUESTS
     progress = _Progress()
+    earlier_prose = False
     if resumed is not None:
         async for event in _answer_resumed(resumed, state, progress, hooks, nested_host):
             yield event
     while not (progress.stopped or progress.paused):
-        if not await _before_request(hooks, state, max_requests=max_requests):
+        if not await _before_request(hooks, state):
             break
         request = state.request()
         progress.last_request = request
         tracker = StreamTracker(identity)
         turn: TurnCompleted | None = None
+        started_prose = False
         events = _stream_turn(
             model,
             request,
@@ -282,16 +315,19 @@ async def run_model_loop(  # noqa: C901
                 # the usage of a turn it still holds, and _accept_turn counts a handed-off one.
                 if isinstance(event, TurnCompleted):
                     turn = event
+                elif isinstance(event, TextDelta) and event.text and not started_prose:
+                    started_prose = True
+                    yield replace(event, separate=True) if earlier_prose else event
                 else:
                     yield event
         assert turn is not None
         message = turn.message
+        earlier_prose = earlier_prose or started_prose or bool(message.get_content_string().strip())
         _accept_turn(message, state, progress, tracker)
         _notify_usage_updated(hooks, state)
         await _after_turn(hooks, state, request, message)
         if not message.tool_calls:
-            can_request = max_requests is None or state.request_index < max_requests
-            if not any(hook(state, can_request) for hook in hooks.continue_after_text):
+            if not await _continue_after_text(hooks, state, turn):
                 break
             continue
         batch_events = _run_tool_batch(turn, state, progress, hooks, max_tool_calls_per_turn, nested_host)
@@ -320,18 +356,13 @@ def _add_text(text: str, state: LoopState, progress: _Progress) -> None:
     state.record.content = joined_texts([state.record.carried_content or "", *progress.text_parts])
 
 
-async def _before_request(
-    hooks: LoopHooks,
-    state: LoopState,
-    *,
-    max_requests: int | None,
-) -> bool:
+async def _before_request(hooks: LoopHooks, state: LoopState) -> bool:
     """Apply the request cap, then the pre-request hooks; return whether to send the request or end the loop."""
-    if max_requests is not None and state.request_index >= max_requests:
+    if not state.can_request:
         logger.warning(
             "tool_call_limit_reached",
             entity=_entity(state.record),
-            budget=max_requests - _EXTRA_MODEL_REQUESTS,
+            budget=state.max_tool_calls_per_turn,
             model_requests=state.request_index,
         )
         return False
@@ -339,6 +370,19 @@ async def _before_request(
         if isinstance(await hook(state), EndRun):
             return False
     return True
+
+
+async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCompleted) -> bool:
+    for hook in hooks.continue_after_text:
+        decision = await hook(state, turn)
+        if isinstance(decision, PassText):
+            continue
+        if isinstance(decision, ContinueText) and state.can_request:
+            if decision.notice is not None:
+                state.messages.append(decision.notice)
+            return True
+        break
+    return False
 
 
 def _notify_usage_updated(hooks: LoopHooks, state: LoopState) -> None:
@@ -829,15 +873,19 @@ __all__ = [
     "BeforeDispatchHook",
     "BeforeRequestHook",
     "ContinueAfterTextHook",
+    "ContinueText",
     "EndRun",
     "LoopEndHook",
     "LoopEnded",
     "LoopEvent",
     "LoopHooks",
     "LoopState",
+    "PassText",
     "RequestDecision",
     "RewriteToolCalls",
     "SendRequest",
+    "StopText",
+    "TextContinuation",
     "TurnProgressHook",
     "run_model_loop",
 ]

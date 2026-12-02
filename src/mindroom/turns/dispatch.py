@@ -61,8 +61,7 @@ from mindroom.response_payload_preparation import (
 )
 from mindroom.response_sources import ResponseSources
 from mindroom.router.relay import execute_router_relay
-from mindroom.teams.formation import TeamIntent, select_ad_hoc_team_mode
-from mindroom.teams.spec import TeamMode
+from mindroom.teams.formation import TeamIntent
 from mindroom.thread_models import apply_root_thread_model, copy_thread_model_override
 from mindroom.thread_summary.automatic import (
     maybe_generate_prompt_summary,
@@ -85,7 +84,7 @@ from mindroom.timing import (
 from mindroom.timing import timing_scope as timing_scope_context
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import PreparedDispatch, ResponseAction
-from mindroom.turn_record import TurnRecord, canonicalize_turn_record
+from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError, TurnRecord, canonicalize_turn_record
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -109,6 +108,7 @@ if TYPE_CHECKING:
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_sources import SourceFate
     from mindroom.turn_policy import DispatchPlan, TurnPolicy
+    from mindroom.turn_record import SourceDisposition, SourceEventRevision
     from mindroom.turn_store import TurnClaim, TurnStore
     from mindroom.turns.facts import IngressFacts, RunIdentity
     from mindroom.turns.interactive_selection import InteractiveSelections
@@ -319,17 +319,15 @@ async def run_response_action(
     runner: ResponseRunner,
     request: ResponseRequest,
     action: ResponseAction,
-    *,
-    team_mode: TeamMode | None = None,
 ) -> SourceFate:
-    """Run one prepared request through the runner entry its team or individual response action names.
-
-    ``team_mode`` replaces the team's resolved mode, as the mode chosen for an ad hoc team does.
-    """
+    """Run the selected fixed, team, or individual response through its reply lifecycle."""
+    if action.kind == "reject":
+        assert action.rejection_message is not None
+        return await runner.deliver_fixed_reply(request, FixedReply(action.rejection_message))
     if action.kind != "team":
         return await runner.generate_response(request)
     assert action.form_team is not None
-    mode = action.form_team.mode if team_mode is None else team_mode
+    mode = action.form_team.mode
     assert mode is not None
     return await runner.generate_team_response_helper(
         request,
@@ -493,9 +491,15 @@ class TurnDispatcher:
                 )
                 if dispatch_timing is not None:
                     dispatch_timing.mark("dispatch_plan_ready")
-                # Only a turn this agent or its team answers; a routed one gets its title from its responder.
-                if plan.response_action is not None and plan.response_action.kind in {"individual", "team"}:
-                    self._queue_prompt_summary(prepared, plan.response_action)
+                action = plan.response_action
+                disposition = prepared.handled_turn.disposition_for()
+                if (
+                    not turn.facts.routed_event_ids
+                    and action is not None
+                    and action.kind in {"individual", "team"}
+                    and (disposition is None or disposition.fixed_reply is None)
+                ):
+                    self._queue_prompt_summary(prepared, action)
                 await self._apply_turn_plan(prepared, plan, take_claim=take_claim, detach_notices=detach_notices)
         finally:
             if held is not None:
@@ -575,6 +579,10 @@ class TurnDispatcher:
             not config.defaults.thread_summary_passive
             or not policy.is_room_steward(room_id)
             or turn.command is not None
+            or (
+                (disposition := prepared.handled_turn.disposition_for()) is not None
+                and disposition.fixed_reply is not None
+            )
             or turn.facts.sender_is_managed
             or turn.facts.routed_event_ids
             or dispatch.context.mentioned_agents
@@ -790,7 +798,6 @@ class TurnDispatcher:
                 await self._maybe_queue_passive_thread_summary(prepared, after_route=True)
                 return
             response_action = local_action
-            self._queue_prompt_summary(prepared, local_action)
         else:
             assert plan.response_action is not None
             response_action = plan.response_action
@@ -800,6 +807,7 @@ class TurnDispatcher:
         # Orderly shutdown has closed task ownership, so no response is planned after it.
         if self.deps.runtime.phase is RunPhase.SHUTTING_DOWN:
             raise ResponseAdmissionRefusedError
+        # Keep a configured team's scope even if its execution action rejects because a member is unavailable.
         response_history_scope = (
             self.deps.turn_store.response_history_scope(
                 response_action,
@@ -808,6 +816,11 @@ class TurnDispatcher:
             if response_action.kind in {"individual", "team"}
             else None
         )
+        response_action = self.deps.turn_policy.effective_response_action(response_action)
+        disposition = prepared.handled_turn.disposition_for()
+        fixed = response_action.kind == "reject" or (disposition is not None and disposition.fixed_reply is not None)
+        if plan.kind == "route" and not fixed:
+            self._queue_prompt_summary(prepared, response_action)
 
         payload_inputs = DispatchPayloadInputs(
             message_attachment_ids=tuple(message_attachment_ids),
@@ -829,24 +842,54 @@ class TurnDispatcher:
         pending_turn = await self.deps.turn_store.record_pending_turn(handled_turn)
         if pending_turn is None or await visible_responses.settle_deleted_sources(pending_turn, room_id=room.room_id):
             return
-        handled_turn = pending_turn.record
+        await self._handoff_pending_response(
+            prepared,
+            response_action,
+            payload_inputs,
+            pending_turn.record,
+            fixed=fixed,
+            take_claim=take_claim,
+            detach_notices=detach_notices,
+        )
+
+    async def _handoff_pending_response(
+        self,
+        prepared: _PreparedTextDispatch,
+        response_action: ResponseAction,
+        payload_inputs: DispatchPayloadInputs,
+        handled_turn: TurnRecord,
+        *,
+        fixed: bool,
+        take_claim: Callable[[], TurnClaim],
+        detach_notices: Callable[[], None],
+    ) -> None:
+        """Transfer a stored turn's claim and notices to its runner-owned response task."""
+        turn = prepared.turn
+        routed = bool(turn.facts.routed_event_ids)
         publish_voice = (
             partial(self._publish_voice_transcripts, prepared, handled_turn)
-            if response_history_scope is not None and prepared.turn.payload.voice_transcript
+            if payload_inputs.voice_transcript and (not fixed or routed) and response_action.kind != "reject"
             else None
         )
-        # An adaptive agent's plan only invites it to decide: it posts once its participation approves the reply.
-        if publish_voice is not None and response_action.participation is None:
-            await publish_voice()
+        # Adaptive replies echo on approval. Routed replies without a gate wait for the locked revision:
+        # an edit can switch between a fixed reply and a model response.
+        ungated_voice = publish_voice if response_action.participation is None else None
+        if not routed and ungated_voice is not None:
+            await ungated_voice()
+
+        async def on_model_response_selected() -> None:
+            self._queue_prompt_summary(prepared, response_action)
+            if ungated_voice is not None:
+                await ungated_voice()
 
         # The inbox handoff is complete once the runner takes the conversation's
         # response lock; the response itself keeps running on a runner-owned task.
-        own_notices = prepared.turn.notices
+        own_notices = turn.notices
         response_started = asyncio.Event()
         response_task = self.deps.response_runner.inbox.track_inbox_response(
             self._execute_response_action(
-                room,
-                prepared.turn.event,
+                turn.room,
+                turn.event,
                 prepared.dispatch,
                 response_action,
                 payload_inputs,
@@ -854,12 +897,15 @@ class TurnDispatcher:
                 handled_turn=handled_turn,
                 matrix_run_metadata=self.deps.turn_store.build_run_metadata(handled_turn),
                 on_lifecycle_lock_acquired=response_started.set,
-                on_participation_approved=publish_voice,
-                reconcile_visible_response=pending_turn.resumes_response,
+                on_participation_approved=publish_voice if response_action.participation is not None else None,
+                human_route=turn.facts.human_route,
+                on_model_response_selected=on_model_response_selected
+                if routed and response_action.kind in {"individual", "team"}
+                else None,
                 notices=own_notices,
             ),
-            name=f"inbox_response:{prepared.turn.event.event_id}",
-            room_id=room.room_id,
+            name=f"inbox_response:{turn.event.event_id}",
+            room_id=turn.room.room_id,
             recovery_proof_ready=lambda: self.deps.turn_store.response_recovery_ready(handled_turn),
             # The claim moves to the response task, which releases it when it ends. If this dispatch is
             # cancelled while waiting for the lifecycle lock, it must not reopen the source meanwhile.
@@ -937,9 +983,7 @@ class TurnDispatcher:
                     requester_user_id=prepared.dispatch.requester_user_id,
                     extra_content=extra_content,
                     media_events=list(turn.media_events) or None,
-                    handled_turn=None
-                    if ids in ((), (turn.event.event_id,), (route_event.event_id,))
-                    else prepared.handled_turn,
+                    handled_turn=prepared.handled_turn,
                     prompt_is_structured=turn.current_prompt_is_structured,
                     mid_turn_mode=prepared.dispatch.mid_turn_mode,
                 )
@@ -1222,7 +1266,34 @@ class TurnDispatcher:
             source_thread_id=EventInfo.from_event(event.source).thread_id,
             scheduled_history_budget=_scheduled_history_budget_for_dispatch(event, origin.intent),
             scheduled_model=_scheduled_model_for_dispatch(event, origin.intent),
+            source_disposition=handled_turn.disposition_for(),
         )
+
+    async def _commit_routed_edit(
+        self,
+        record: TurnRecord,
+        event_id: str,
+        *,
+        prompt: str,
+        revision: SourceEventRevision,
+        disposition: SourceDisposition | None,
+    ) -> dict[str, Any] | None:
+        store = self.deps.turn_store
+        await store.record_edit(
+            record,
+            edited_event_id=event_id,
+            prompt=prompt,
+            revision=revision,
+            disposition=disposition,
+        )
+        current = await store.get_turn_record(record.source_event_ids[0])
+        if (
+            current is None
+            or (current.source_event_revisions or {}).get(record.prompt_source_event_id(event_id)) != revision
+        ):
+            msg = "Routed edit changed before locked response preparation"
+            raise RevisionSnapshotChangedError(msg)
+        return store.build_run_metadata(current)
 
     async def _execute_response_action(
         self,
@@ -1237,11 +1308,11 @@ class TurnDispatcher:
         matrix_run_metadata: dict[str, Any] | None = None,
         on_lifecycle_lock_acquired: Callable[[], None] | None = None,
         on_participation_approved: Callable[[], Awaitable[None]] | None = None,
-        reconcile_visible_response: bool = False,
+        human_route: bool = False,
+        on_model_response_selected: Callable[[], Awaitable[None]] | None = None,
         notices: tuple[QueuedHumanNoticeReservation, ...] = (),
     ) -> None:
-        """Execute one final response path for a prepared dispatch action."""
-        action = self.deps.turn_policy.effective_response_action(action)
+        """Execute one final response path for the resolved dispatch action."""
         dispatch_timing = get_dispatch_pipeline_timing(event.source)
         if dispatch_timing is not None:
             dispatch_timing.note(response_action_kind=action.kind)
@@ -1255,33 +1326,6 @@ class TurnDispatcher:
             reply_to_event_id=event.event_id,
             correlation_id=dispatch.correlation_id,
         ):
-            if action.kind == "reject":
-                assert action.rejection_message is not None
-                response_event_id = (
-                    await self.deps.visible_responses.recovered_response_event_id(
-                        handled_turn,
-                        room_id=dispatch.target.room_id,
-                    )
-                    if reconcile_visible_response
-                    else None
-                )
-                response_event_id = await self.deps.visible_responses.deliver_recoverable_text(
-                    handled_turn,
-                    target=dispatch.target,
-                    response_text=action.rejection_message,
-                    # One rejection, then the turn is terminal, so this send
-                    # satisfies the outbox's once-per-(turn, stage) rule.
-                    recovered_response_event_id=response_event_id,
-                )
-                await self.deps.turn_store.record_responded_turn(
-                    canonicalize_turn_record(handled_turn, response_event_id=response_event_id),
-                )
-                if dispatch_timing is not None and response_event_id is not None:
-                    dispatch_timing.mark_first_visible_reply("final", substantive=True)
-                    dispatch_timing.mark("response_complete")
-                    dispatch_timing.emit_summary(self.deps.logger, outcome="reject")
-                return
-
             if not dispatch.context.am_i_mentioned:
                 self.deps.logger.info("Will respond to unmentioned turn")
 
@@ -1292,44 +1336,44 @@ class TurnDispatcher:
 
             self.deps.logger.info("Processing", event_id=event.event_id)
             current_timestamp_ms = normalize_timestamp_ms(event.server_timestamp)
-            target_member_names: tuple[str, ...] | None = None
-            team_mode: TeamMode | None = None
             turn_id = uuid4().hex
-            if action.kind == "team":
-                assert action.form_team is not None
-                assert action.form_team.mode is not None
-                target_member_names = action.form_team.eligible_member_names
-                if action.form_team.intent is not TeamIntent.CONFIGURED_TEAM and event.body:
-                    with bot_judgment_observation(
-                        self.deps.ingress_hook_runner.hook_context,
-                        correlation_id=dispatch.correlation_id,
-                        room_id=dispatch.target.room_id,
-                        thread_id=dispatch.target.resolved_thread_id,
-                        turn_id=turn_id,
-                    ):
-                        team_mode = await select_ad_hoc_team_mode(
-                            event.body,
-                            action.form_team.eligible_member_names,
-                            self.deps.runtime.config,
-                            self.deps.runtime_paths,
-                            fallback_mode=TeamMode.COLLABORATE if dispatch.routed_team else action.form_team.mode,
-                        )
-            payload_preparation = ResponsePayloadPreparation(
-                dispatch=dispatch,
-                room=room,
-                prompt=event.body,
-                action_kind=action.kind,
-                payload_inputs=payload_inputs,
-                target_member_names=target_member_names,
-                dispatch_started_at=dispatch_started_at,
-                context_ready_monotonic=context_ready_monotonic,
-                routed_revision=event.source.get("content", {}).get(ROUTE_REVISION_KEY),
+            team = action.form_team if action.kind == "team" else None
+            route_ids = tuple(event.source.get(ROUTE_EVENT_TYPE, ()))
+            prompt = event.body
+            routed_revision = event.source.get("content", {}).get(ROUTE_REVISION_KEY)
+            commit_routed_edit = None
+            if len(route_ids) == 1 and handled_turn.turn_key is not None:
+                source_id = handled_turn.prompt_source_event_id(route_ids[0])
+                prompt = (handled_turn.source_event_prompts or {}).get(source_id, "")
+                if selected := (handled_turn.source_event_revisions or {}).get(source_id):
+                    routed_revision = list(selected)
+                commit_routed_edit = partial(self._commit_routed_edit, handled_turn, route_ids[0])
+            too_large = bool(route_ids and event.source["content"].get(ROUTE_TOO_LARGE_KEY))
+            payload_preparation = (
+                None
+                if action.kind == "reject" and (not route_ids or too_large)
+                else ResponsePayloadPreparation(
+                    dispatch=dispatch,
+                    room=room,
+                    prompt=prompt,
+                    action_kind=action.kind,
+                    payload_inputs=payload_inputs,
+                    target_member_names=team.eligible_member_names if team is not None else None,
+                    dispatch_started_at=dispatch_started_at,
+                    context_ready_monotonic=context_ready_monotonic,
+                    routed_revision=routed_revision,
+                    human_route=human_route,
+                    commit_routed_edit=commit_routed_edit,
+                    on_model_response_selected=on_model_response_selected,
+                    select_team_mode=team is not None and team.intent is not TeamIntent.CONFIGURED_TEAM,
+                )
             )
 
             response_request = ResponseRequest(
                 thread_history=dispatch.context.thread_history,
                 member_display_names=room_member_display_names(room),
-                prompt=event.body,
+                prompt=prompt,
+                disposition=None if too_large else handled_turn.disposition_for(),
                 sources=ResponseSources(
                     pending_event_ids=tuple(
                         dict.fromkeys((event.event_id, *handled_turn.source_event_ids)),
@@ -1337,7 +1381,7 @@ class TurnDispatcher:
                     logical_source_event_ids=handled_turn.source_event_ids,
                     discovery_event_ids=handled_turn.discovery_event_ids,
                 ),
-                prompt_source_event_ids=tuple(event.source.get(ROUTE_EVENT_TYPE, ())),
+                prompt_source_event_ids=route_ids,
                 user_id=dispatch.requester_user_id,
                 # A replay finds the reply its earlier attempt left through the reply's records.
                 response_envelope=dispatch.envelope,
@@ -1362,11 +1406,6 @@ class TurnDispatcher:
                     thread_history=history,
                 ),
             )
-            fate = await run_response_action(
-                self.deps.response_runner,
-                response_request,
-                action,
-                team_mode=team_mode,
-            )
+            fate = await run_response_action(self.deps.response_runner, response_request, action)
             # A reply's records settle the sources it took and record the turn answered; the rest settle here.
             await self.deps.visible_responses.settle_turn_fate(fate, handled_turn, room_id=dispatch.target.room_id)

@@ -15,6 +15,7 @@ import pytest
 
 from mindroom import loop_hooks
 from mindroom import reply_lifecycle as rl
+from mindroom.agent_loop.model_loop import ContinueText, LoopHooks, SendRequest, StopText
 from mindroom.ai import ai_response
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
@@ -22,11 +23,13 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, resolve_runtime_paths
 from mindroom.dispatch_source import ScheduledHistoryBudget
+from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT
 from mindroom.history.conversation_text import utterances
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.run_checkpoint import (
     INTERRUPTED_CALL_RESULT,
     STOPPED_BY_USER_NOTE,
+    checkpoint_hooks,
     is_recovered_run,
     link_response_event,
     recover_interrupted_run,
@@ -35,21 +38,25 @@ from mindroom.history.run_checkpoint import (
 )
 from mindroom.history.storage import new_scope_session, remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.hooks.enrichment import continuation_notice_message
+from mindroom.llm.messages import Message, MessageMeta, ModelProvenance, is_continuation_notice
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import RunMetrics
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
 from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt
 from mindroom.response_turn import TurnSinks, build_matrix_run_metadata
+from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.summary_rows import Fold, append_summary
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage.storage import run_usage_snapshot
 from tests.access_schema_support import with_responder_access
+from tests.agent_loop.helpers import run_loop, spec
 from tests.conftest import bind_runtime_paths, install_model_providers, make_turn_context, runtime_paths_for
 from tests.delegation_helpers import ScriptedAgents, _runtime_paths, native_delegation_config, respond
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
@@ -61,6 +68,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Iterator, Sequence
     from pathlib import Path
 
+    from mindroom.agent_loop.model_loop import LoopState, TextContinuation
     from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore
@@ -96,6 +104,7 @@ async def _respond(
     model_prompt: str | None = None,
     scheduled_history_budget: ScheduledHistoryBudget | None = None,
     sinks: TurnSinks | None = None,
+    owner_run: OwnerRun | None = None,
 ) -> None:
     ctx = replace(
         make_turn_context(
@@ -106,6 +115,7 @@ async def _respond(
         ),
         prompt=prompt,
         model_prompt=model_prompt,
+        owner_run=owner_run,
     )
     await ai_response(ctx, runtime_paths_for(config), config, sinks=sinks)
 
@@ -136,16 +146,23 @@ def _crashing_turns(read_path: str = "a") -> list[Sequence[Any]]:
     ]
 
 
-async def _crash_mid_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, turns: list[Sequence[Any]]) -> ModelRequest:
-    """Run a turn until its shell call keeps running and copy its storage there, as a kill leaves it.
+async def _crash_mid_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    turns: list[Sequence[Any]],
+    *,
+    reached: asyncio.Event | None = None,
+    owner_run: OwnerRun | None = None,
+) -> ModelRequest:
+    """Copy storage while a tool call or provider request is in flight, as a kill leaves it.
 
     Returns the last request the turn sent; ``tmp_path / "crashed"`` holds the copy.
     """
     config = _config(tmp_path / "live")
     model = ScriptedModel(turns)
     install_model_providers(monkeypatch, {"default": model})
-    turn = asyncio.create_task(_respond(config))
-    await asyncio.wait_for(ProbeTools.running.wait(), 10)
+    turn = asyncio.create_task(_respond(config, owner_run=owner_run))
+    await asyncio.wait_for((reached or ProbeTools.running).wait(), 10)
     shutil.copytree(tmp_path / "live", tmp_path / "crashed")
     turn.cancel()
     with suppress(asyncio.CancelledError):
@@ -620,6 +637,63 @@ async def test_redacting_a_reply_removes_an_attempt_whose_calls_a_mid_turn_fold_
     assert after.summary is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("folded", [False, True])
+async def test_prose_is_checkpointed_before_a_follow_up_and_recoverable_after_a_fold(
+    tmp_path: Path,
+    *,
+    folded: bool,
+) -> None:
+    """A restart keeps the first answer even when a fold has already taken its original message."""
+    store = _store(_config(tmp_path))
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    checkpoint = checkpoint_hooks(RunStorage(store, session, _SCOPE))
+    assert checkpoint is not None
+    notice = continuation_notice_message("Continue")
+
+    async def continue_once(state: LoopState, turn: TurnCompleted) -> TextContinuation:
+        assert not state.has_tool_budget
+        assert turn.stop_reason == "end"
+        assert state.can_request == (state.request_index == 1)
+        return ContinueText(notice) if state.can_request else StopText()
+
+    async def unexpected(_state: LoopState, _turn: TurnCompleted) -> TextContinuation:
+        pytest.fail("StopText must not consult later hooks")
+
+    async def fold(state: LoopState) -> SendRequest:
+        if folded and state.request_index == 1:
+            del state.messages[1]
+        return SendRequest()
+
+    saved: list[RunRecord] = []
+
+    async def read_checkpoint() -> None:
+        record = store.get_run("run-1")
+        assert isinstance(record, RunRecord)
+        assert record.status is RunStatus.cancelled
+        assert not record.tools
+        saved.append(record)
+
+    model = ScriptedModel([answer("First answer."), [Await(read_checkpoint), *answer("Second answer.")]])
+    events, _ = await run_loop(
+        spec(model, max_tool_calls_per_turn=0),
+        [Message(role="user", content="Start")],
+        record=RunRecord(run_id="run-1", session_id=_SESSION, agent_id="general", metrics=RunMetrics()),
+        hooks=LoopHooks(
+            before_request=(fold, checkpoint.before_request),
+            continue_after_text=(continue_once, unexpected),
+        ),
+    )
+    assert [delta.text for delta in events if isinstance(delta, TextDelta) and delta.separate] == ["Seco"]
+    [record] = saved
+    assert record.content == "First answer."
+    assert [message.role for message in record.messages] == (
+        ["user", "user"] if folded else ["user", "assistant", "user"]
+    )
+    assert recover_interrupted_run(store, session, record)
+    assert store.get_run(record.run_id).status is RunStatus.completed
+
+
 def test_a_recovered_run_keeps_the_usage_of_a_cut_off_response(tmp_path: Path) -> None:
     """The empty message a response cut off mid-stream left goes, and the run keeps that request's usage."""
     config = _config(tmp_path)
@@ -676,6 +750,38 @@ async def _stop(
     with suppress(asyncio.CancelledError):
         await turn
     return model.requests[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_kill_during_a_goal_s_second_request_recovers_accepted_prose_and_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A running second request leaves its accepted first response durable, without any tool call."""
+    reached = asyncio.Event()
+    owner = OwnerRun(OwnerRunOption.GOAL, _EVENT)
+    request = await _crash_mid_call(
+        tmp_path,
+        monkeypatch,
+        [answer("First section verified.", usage(10, 5)), [_hanging(reached)]],
+        reached=reached,
+        owner_run=owner,
+    )
+    assert is_continuation_notice(request.messages[-1])
+    assert GOAL_CONTINUATION_NOTICE_TEXT in request.messages[-1].get_content_string()
+    crashed = _config(tmp_path / "crashed")
+    checkpoint = _only_run(crashed)
+    assert checkpoint.status is RunStatus.cancelled
+    assert not checkpoint.tools
+    assert _recover(crashed) == [checkpoint.run_id]
+
+    recovered = _only_run(crashed)
+    assert is_recovered_run(recovered)
+    assert restore_owner_run(recovered) == owner
+    assert recovered.messages[-2].content == "First section verified."
+    assert is_continuation_notice(recovered.messages[-1])
+    assert GOAL_CONTINUATION_NOTICE_TEXT in recovered.messages[-1].get_content_string()
+    assert _recorded_usage(tmp_path / "crashed") == [15]
 
 
 def _recorded_usage(storage: Path) -> list[int]:

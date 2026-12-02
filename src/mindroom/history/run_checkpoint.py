@@ -1,11 +1,11 @@
 """Checkpoints of a running run, and the recovery of a run that ended without finishing.
 
-A run stores its terminal record once, when it ends. Its hooks also save it at every tool-batch boundary as a
-cancelled row, which history never replays, so a process that dies keeps the run's work through the last boundary.
+A run stores its terminal record once, when it ends. Its hooks also save its progress before follow-up requests
+and tool dispatch as a cancelled row, which history never replays until recovery.
 Recovery turns such a row, or the cancelled row a stop or an orderly shutdown left, into a finished turn that holds the
 stored messages as the run sent them. Later requests replay them unchanged, so they extend the interrupted run's
-requests and a provider's prompt cache still matches them. A run a restart cut short is recovered once it called a
-tool, since its replay sends the prompt again; a run its user stopped, once a response of it had begun.
+requests and a provider's prompt cache still matches them. A run a restart cut short is recovered once it produced
+prose or called a tool; a run its user stopped, once a response of it had begun.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import team_run_usage
 from mindroom.logging_config import get_logger
+from mindroom.owner_run_options import restore_owner_run
 from mindroom.session_storage.store import source_event_ids, write_with_session_state
 from mindroom.session_storage.summary_rows import folded_tool_call_ids, has_folded_wake
 from mindroom.usage.storage import carry_request_usage
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
     from mindroom.history.types import HistoryScope
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import RunMetrics
+    from mindroom.owner_run_options import OwnerRun
     from mindroom.run_storage import RunStorage
     from mindroom.session_storage.store import ConversationStore, SaveOutcome
     from mindroom.session_storage.types import ConversationSession
@@ -56,7 +58,7 @@ _CRASH_LOOP_ERROR = "Left out of history: the turn kept being interrupted while 
 
 
 class CheckpointHooks(NamedTuple):
-    """The two loop hooks that checkpoint a run: after each tool batch's results, and before each batch runs."""
+    """Checkpoint the accepted work before a request and the tool calls before dispatch."""
 
     before_request: BeforeRequestHook
     before_dispatch: BeforeDispatchHook
@@ -84,8 +86,8 @@ def checkpoint_hooks(
     """Return the hooks that checkpoint a run stored in ``storage``, or None for a run that stores no turn.
 
     The hooks save the run before a tool batch runs, so its row ends in the calls about to take effect, and before
-    each request of a run that has called a tool, so it holds the batch's results, a subagent's answer the run paused
-    for included. A checkpoint a reply can do without: a failed save is logged. ``on_saved``, when given, runs after
+    each further request, so it holds accepted prose or the batch's results, including a subagent's answer the run
+    paused for. A checkpoint a reply can do without: a failed save is logged. ``on_saved``, when given, runs after
     each checkpoint whose row is written.
     """
     if storage is None or storage.store is None or storage.usage_kind is not None:
@@ -104,8 +106,7 @@ def checkpoint_hooks(
             await on_saved(run)
 
     async def before_request(state: LoopState) -> RequestDecision:
-        # A run that has called no tool holds only its prompt, which a replayed turn sends again.
-        if state.record.tools:
+        if state.record.tools or (state.record.content or "").strip():
             await checkpoint(state)
         return SendRequest()
 
@@ -133,9 +134,8 @@ def recover_interrupted_run(
     own requests sent. Only what no request could follow changes: the usage a cut-off response left on a message
     without content goes (the run keeps its request's usage), and each call of the last batch that has no result
     message gets one, the result its execution recorded when a sibling finished before the stop, the denial of a call
-    its approval denied, else ``INTERRUPTED_CALL_RESULT``. A run that called no tool, not even one a mid-turn fold
-    took into the scope's summary, holds no work to keep and stays as it is. The run's usage is recorded, which a
-    checkpoint never is.
+    its approval denied, else ``INTERRUPTED_CALL_RESULT``. A run that produced no prose and called no tool, not even
+    one a mid-turn fold took into the scope's summary, holds no work to keep. Recovery records the run's usage.
 
     ``stopped`` says the run's user stopped it, so no replay continues it: its turn then ends with one more assistant
     message, the text of the response the stop cut off (``meta.cut_off_text``), which the reply showed, and
@@ -152,6 +152,7 @@ def recover_interrupted_run(
     calling = max((index for index, message in enumerate(messages) if message.tool_calls), default=None)
     if (
         calling is None
+        and not (run.content or "").strip()
         and not (stopped and cut_off)
         and not folded_tool_call_ids(store, session_id=session.session_id, run_id=run.run_id)
     ):
@@ -233,6 +234,7 @@ class InterruptedTurn(NamedTuple):
     usage: dict[str, RunMetrics]
     ran: dict[str, dict[str, Any] | None]
     prompt_folded: bool = False
+    owner_run_fulfilled: bool = False
 
 
 async def wake_was_folded(store: ConversationStore, session_id: str, scope: HistoryScope, ids: Collection[str]) -> bool:
@@ -247,6 +249,7 @@ def recover_interrupted_turn(
     event_ids: Collection[str],
     *,
     natively: bool,
+    owner_run: OwnerRun | None = None,
 ) -> InterruptedTurn:
     """Recover the runs of ``scope`` cut short while they answered ``event_ids``; return the attempts their replay continues.
 
@@ -267,13 +270,23 @@ def recover_interrupted_turn(
     attempts: list[str] = []
     usage: list[Mapping[str, RunMetrics]] = []
     ran: dict[str, dict[str, Any] | None] = {}
+    owner_run_fulfilled = False
     prompt_folded = has_folded_wake(store, session_id=session_id, scope_key=scope.key, event_ids=event_ids)
     # The loaded session leaves out the runs a summary covers, so the turn's attempts are read from every stored run.
     runs = store.list_runs(session_id)
     for run in runs:
         if run.parent_run_id is not None or not run_in_scope(run, scope):
             continue
-        if not source_event_ids(run.metadata).intersection(event_ids):
+        restored = restore_owner_run(run) if owner_run is not None else None
+        # A reaction rerun's rows retain the original sources for redaction, not its synthetic source.
+        if (
+            restored is not None
+            and owner_run is not None
+            and restored.option is owner_run.option
+            and restored.invocation == owner_run.invocation
+        ):
+            owner_run_fulfilled |= restored.fulfilled
+        elif not source_event_ids(run.metadata).intersection(event_ids):
             continue
         if natively:
             recover_interrupted_run(store, session, run)
@@ -288,7 +301,7 @@ def recover_interrupted_turn(
             usage += [prior_usage_by_run(run.metadata), {} if own is None else {run.run_id: own}]
             ran.update({record.run_id: record.metadata for record in (run, *members)})
     spent = {run_id: used for run_id, used in merge_usage(*usage).items() if run_id != LEGACY_COST_ID}
-    return InterruptedTurn(attempts, spent, ran, prompt_folded=prompt_folded)
+    return InterruptedTurn(attempts, spent, ran, prompt_folded, owner_run_fulfilled)
 
 
 def link_response_event(store: ConversationStore, session_id: str, run_id: str, response_event_id: str) -> None:

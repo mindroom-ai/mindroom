@@ -371,6 +371,7 @@ def _build_response_runner(
             request_preparer=ResponsePayloadPreparer(
                 normalizer=MagicMock(),
                 ingress_hook_runner=IngressHookRunner(hook_context=hook_context),
+                ingress=bot.ingress_validator,
                 agent_name=bot.agent_name,
                 logger=bot.logger,
             ),

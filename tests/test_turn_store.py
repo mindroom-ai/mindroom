@@ -52,6 +52,7 @@ from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import (
     PreparedVoiceSource,
     RevisionReplay,
+    SourceDisposition,
     SourceEventMetadata,
     TurnRecord,
     canonicalize_turn_record,
@@ -518,6 +519,7 @@ async def test_redaction_sanitizes_only_turns_referencing_that_revision(journal_
             _owned_turn_record(target),
             source_event_prompts={"$user_msg": "Deleted edit"},
             source_event_revisions={"$user_msg": (10, "$physical-edit")},
+            source_dispositions={"$user_msg": SourceDisposition.GOAL},
         ),
     )
     await store.record_turn(
@@ -532,12 +534,17 @@ async def test_redaction_sanitizes_only_turns_referencing_that_revision(journal_
         ),
     )
 
+    original = await store.get_turn_record("$user_msg")
+    assert original.disposition_for() is SourceDisposition.GOAL
+    await store.record_edit(original, edited_event_id="$user_msg", revision=(9, "$stale"), prompt="Stale text")
+    assert (await store.get_turn_record("$user_msg")).disposition_for() is SourceDisposition.GOAL
     await _redact(journal_store, "$physical-edit")
 
     edited = await store.get_turn_record("$user_msg")
     consumer = await store.get_turn_record("$context-consumer")
     assert edited.source_event_prompts is None
     assert edited.source_event_revisions is None
+    assert edited.source_dispositions is None
     assert edited.revision_watermark("$user_msg") == (10, "$physical-edit")
     assert consumer.source_event_prompts == {"$context-consumer": "Surviving message"}
     assert "$physical-edit" in consumer.revision_replay

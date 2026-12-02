@@ -588,7 +588,7 @@ class _CallAgentCache:
             supports_native_tool_approval=True,
             eager_deferred_tools=True,
             inline_tools=True,
-            include_tool_output_lookup=False,
+            owns_run_tools=False,
             delegation_executor=DelegationExecutor(
                 run_child=run_delegated_child_response,
                 run_direct_child=run_delegated_child_response,
@@ -757,7 +757,7 @@ async def build_call_tools(
                 refresh_scheduler=refresh_scheduler,
                 eager_deferred_tools=True,
                 inline_tools=True,
-                include_tool_output_lookup=False,
+                owns_run_tools=False,
                 model=turn_model,
                 provider=_TOOLS_ONLY_MODEL,
                 delegation_executor=DelegationExecutor(

@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING
 from mindroom.agent_loop.build import appended_context, prompt_for_turn, tool_owners_by_agent
 from mindroom.agent_loop.prompt import MARKDOWN_OUTPUT_FORMAT, matrix_markdown_output_format
 from mindroom.agent_loop.spec import AgentSpec
-from mindroom.agent_loop.tools import toolkit_instructions
-from mindroom.agents import create_agent, team_background_jobs, team_tool_output_toolkit
+from mindroom.agent_loop.tools import offered_toolkits, toolkit_instructions
+from mindroom.agents import create_agent, team_background_jobs
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.delegation.execution import delegation_call_job
@@ -33,6 +33,7 @@ from mindroom.teams.formation import (
 )
 from mindroom.teams.prompt import render_leader_system_messages
 from mindroom.teams.spec import MemberBuild, TeamMember, TeamSpec
+from mindroom.tool_system.owner_tools import reserved_owner_tool_names, tool_output_offer, without_reserved_tools
 from mindroom.tool_system.runtime_context import current_plugins, member_tool_scope
 from mindroom.turn_model import ModelScope, resolve_turn_model
 
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     from mindroom.teams.spec import TeamMode
     from mindroom.tool_jobs.execution import JobActor
     from mindroom.tool_system.invocation import ToolCall, ToolMiddleware, ToolNext
+    from mindroom.tool_system.owner_tools import OwnerToolOffer
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -134,7 +136,7 @@ def resolve_exact_team_members(
             knowledge=knowledge[agent_name],
             plugins=plugins,
             include_interactive_questions=False,
-            include_tool_output_lookup=False,
+            owns_run_tools=False,
             outside_matrix=outside_matrix,
             refresh_scheduler=refresh_scheduler,
             supports_native_tool_approval=supports_native_tool_approval,
@@ -372,6 +374,8 @@ def build_team_spec(
     configured_team_name: str | None,
     timezone: str,
     system_enrichment: str = "",
+    owner_enrichment: str = "",
+    owner_tool_offers: tuple[OwnerToolOffer, ...] = (),
     outside_matrix: bool = False,
 ) -> BuiltTeam:
     """Build the team the leader loop runs: its model, prompt, job controls, call budget, and members.
@@ -396,16 +400,23 @@ def build_team_spec(
         _team_member(agent_name, members, system_enrichment, config=config, runtime_paths=runtime_paths)
         for agent_name in members.requested_agent_names
     )
-    lookup = team_tool_output_toolkit()
+    offers = (*owner_tool_offers, tool_output_offer())
+    reserved = reserved_owner_tool_names(offers)
+    toolkits = tuple(offer.project() for offer in offers)
+    if jobs is not None:
+        toolkits = (without_reserved_tools(jobs.controls, reserved), *toolkits)
     leader = AgentSpec(
         id=scope_context.scope.scope_id,
         name=label,
         model=model,
         system_messages=(),
-        toolkits=(lookup,) if jobs is None else (jobs.controls, lookup),
+        toolkits=offered_toolkits(toolkits, agent=label),
         max_tool_calls_per_turn=team_scope.max_tool_calls_per_turn,
     )
-    turn_context = appended_context(render_session_context(config, timezone), system_enrichment)
+    turn_context = appended_context(
+        appended_context(render_session_context(config, timezone), system_enrichment),
+        owner_enrichment,
+    )
     team_config = config.teams.get(configured_team_name) if configured_team_name is not None else None
     system_messages = render_leader_system_messages(
         team_members,

@@ -60,7 +60,7 @@ class VisibleResponseReconciler:
             raise RuntimeError(msg)
         return client
 
-    async def recovered_response_event_id(
+    async def _recovered_response_event_id(
         self,
         handled_turn: TurnRecord,
         *,
@@ -294,7 +294,7 @@ class VisibleResponseReconciler:
         if pending_turn is None or await self.settle_deleted_sources(pending_turn, room_id=target.room_id):
             return None, None
         recovered_response_event_id = (
-            await self.recovered_response_event_id(pending_turn.record, room_id=target.room_id)
+            await self._recovered_response_event_id(pending_turn.record, room_id=target.room_id)
             if pending_turn.resumes_response
             else None
         )
