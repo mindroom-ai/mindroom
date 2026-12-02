@@ -295,6 +295,10 @@ def test_validate_source_state_and_normalize_event() -> None:
         "tool('x. ')",
         "tool(x, None)",
         "tool(' ', y)",
+        "tool('feed.fetch_items', {'ids': [1]})",
+        "tool(['feed'], 'fetch')",
+        "tool(('feed', 'fetch'))",
+        "tool({'feed'})",
     ],
 )
 def test_validate_tool_call_rejects_invalid_literals_and_arity(call: str) -> None:
@@ -310,6 +314,8 @@ def test_validate_tool_call_rejects_invalid_literals_and_arity(call: str) -> Non
         "def tool(): pass\ndef check(): return tool()",
         "class tool: pass\ndef check(): return tool()",
         "import substitute as tool\ndef check(): return tool()",
+        "from helpers import *\ndef check(): return tool()",
+        "def install():\n    global tool\n    tool = helper\ndef check(): return tool()",
         "async def helper(tool): return lambda: tool()\ndef check(): pass",
         "def check():\n    tool: object\n    tool = helper\n    tool += other\n    return tool()",
         "def check():\n    with manager() as tool:\n        return tool()",
@@ -318,27 +324,19 @@ def test_validate_tool_call_rejects_invalid_literals_and_arity(call: str) -> Non
         "def check(): return (lambda tool: tool())(helper), [tool() for tool in helpers]",
         "def check():\n    [(tool := helper) for helper in helpers]\n    return tool()",
         "class Owner:\n    tool = helper\n    value = tool()\ndef check(): pass",
+        "def check():\n    [tool() for tool in helpers]\n    return tool()",
     ],
 )
-def test_validate_tool_call_allows_dynamic_targets_and_shadowed_calls(source: str) -> None:
-    """Bindings and nonliteral targets are not mistaken for invalid calls to the injected tool."""
+def test_validate_tool_call_defers_for_dynamic_targets_or_possible_rebinding(source: str) -> None:
+    """Defer to runtime for dynamic targets or if any binding could replace the helper."""
     validate_script_check_source(source.encode())
 
 
-@pytest.mark.parametrize(
-    "source",
-    [
-        "def check(): return [tool for tool in tool()]",
-        "def check(): return (lambda tool=tool(): tool())()",
-        "def check():\n    [tool() for tool in helpers]\n    return tool()",
-        "class Owner:\n    tool = helper\n    def method(self): return tool()\ndef check(): pass",
-        "def check():\n    tool = helper\n    def inner():\n        global tool\n        return tool()",
-    ],
-)
-def test_validate_tool_call_does_not_leak_shadowing_between_scopes(source: str) -> None:
-    """Calls are checked in their evaluation scope, not neighboring or class scopes."""
-    with pytest.raises(ValueError, match=re.escape(SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)):
-        validate_script_check_source(source.encode())
+def test_validate_source_with_deep_expression() -> None:
+    """A valid, deeply nested expression does not exhaust the validator's call stack."""
+    expression = " + ".join(["1"] * 1500)
+    source = f"def check():\n    return {expression}\n"
+    assert validate_script_check_source(source.encode())[0] == source
 
 
 @pytest.mark.parametrize("legacy_version", [1, 2, 3, 4])

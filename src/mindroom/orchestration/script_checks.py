@@ -26,7 +26,7 @@ from mindroom.reactive_triggers.script_check import (
     SCRIPT_CHECK_BOOTSTRAP_SOURCE,
     check_script_check_access,
     is_owner_joined_in_state,
-    sanitize_script_check_error_message,
+    sanitize_script_check_output_excerpt,
 )
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckTickOutcome, ScriptCheckTickRunner
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError, ScriptRuntimeNotReadyError
@@ -121,10 +121,6 @@ async def _retire_and_prune(
         raise
 
 
-def _tail_excerpt(output: str) -> str | None:
-    return next((line for line in reversed(output.splitlines()) if line.strip()), None)
-
-
 def _failed_tick(
     code: str,
     message: str | None,
@@ -132,12 +128,7 @@ def _failed_tick(
     run_id: str,
     status: Literal["error", "unauthorized"] = "error",
 ) -> ScriptCheckTickOutcome:
-    return ScriptCheckTickOutcome(
-        status=status,
-        run_id=run_id,
-        error_code=code,
-        error_message=sanitize_script_check_error_message(message),
-    )
+    return ScriptCheckTickOutcome(status=status, run_id=run_id, error_code=code, error_message=message)
 
 
 def _evaluate_outcome(
@@ -169,7 +160,7 @@ def _evaluate_outcome(
         elif error_code == "timeout":
             raw_error = raw_error or "Script check exceeded its time limit."
         elif error_code in {"process_exited_without_result", "nonzero_exit"} and final is not None:
-            raw_error = raw_error or final.error or _tail_excerpt(final.output)
+            raw_error = raw_error or final.error or sanitize_script_check_output_excerpt(final.output)
         return _failed_tick(error_code, raw_error, run_id=run_id)
     return ScriptCheckTickOutcome(
         status="ok",

@@ -137,7 +137,8 @@ async def _run_monty(
     except (monty.MontySyntaxError, monty.MontyRuntimeError) as exc:
         if isinstance(exc.exception(), TimeoutError):
             raise TimeoutError from exc
-        raise MontyScriptCheckError(exc.display(format="traceback")) from exc
+        # Diagnostics retained after a tick must not contain traceback source lines.
+        raise MontyScriptCheckError(exc.display(format="traceback" if call is None else "type-msg")) from exc
     except monty.MontyCrashedError as exc:
         if exc.timed_out:
             raise TimeoutError from exc

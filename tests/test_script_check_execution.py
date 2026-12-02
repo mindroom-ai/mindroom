@@ -45,14 +45,18 @@ from mindroom.reactive_triggers.models import (
     TriggerTargetSpec,
 )
 from mindroom.reactive_triggers.monty_check import resolve_script_check_source
-from mindroom.reactive_triggers.script_check import SCRIPT_CHECK_TOOL_SIGNATURE_ERROR
+from mindroom.reactive_triggers.script_check import (
+    MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS,
+    SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
+)
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckPoller
 from mindroom.reactive_triggers.service import ReactiveTriggerService
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.reactive_triggers.triage import TriageOutcome
-from mindroom.script_runs.broker import ScriptRuntimeWorkerAuthority, ScriptToolBroker
+from mindroom.redaction import REDACTED
+from mindroom.script_runs.broker import ScriptCheckTickSlot, ScriptRuntimeWorkerAuthority, ScriptToolBroker
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
-from mindroom.script_runs.models import ScriptRunRecord, ScriptToolGrant, utc_timestamp
+from mindroom.script_runs.models import ScriptRunRecord, ScriptRunState, ScriptToolGrant, utc_timestamp
 from mindroom.script_runs.policy import resolve_current_script_tool
 from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED
 from mindroom.script_runs.store import ScriptRunStore, ScriptRunStoreError, mint_script_capability
@@ -509,6 +513,32 @@ def check():
         checkpoint = h.trig_store.get_script_check_checkpoint("sc_shell")
         assert checkpoint is not None
         assert (checkpoint.last_error_code, checkpoint.state) == (None, {"exit_code": 3})
+
+
+@pytest.mark.parametrize(
+    ("submitted", "code", "output"),
+    [
+        (False, "process_exited_without_result", "Earlier output\nAuthorization: Bearer\nfixtureValue0123\n\n"),
+        (True, "nonzero_exit", "Earlier output\n-----BEGIN PRIVATE KEY-----\nfixtureKeyBody0123\n"),
+    ],
+)
+def test_worker_output_fallback_redacts_before_taking_last_line(submitted: bool, code: str, output: str) -> None:
+    """Credential context on earlier lines is still available to the output redactor."""
+    final = ScriptRunRecord(
+        run_id="script-tick",
+        agent_name="coder",
+        owner_user_id=_OWNER,
+        room_id=_ROOM,
+        source_digest=_DIGEST,
+        grants=(),
+        token_hash=mint_script_capability()[1],
+        state=ScriptRunState.EXITED,
+        exit_code=1,
+        output=output,
+    )
+    slot = ScriptCheckTickSlot(source=_SRC, source_digest=_DIGEST, initial_state={}, submitted=submitted)
+    outcome = sc_mod._evaluate_outcome(final.run_id, slot, final, timed_out=False)
+    assert (outcome.error_code, outcome.error_message) == (code, REDACTED)
 
 
 @_LINUX_ONLY
@@ -1064,10 +1094,14 @@ def check():
             assert feed.reads == 2
 
             h.trig_store.delete_trigger(rule.trigger_id)
+            error = "oops: api_key=placeholder-test-key\n" + "x" * (MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS + 1)
             _create_live_rule(
                 h,
                 "sc_broken",
-                source.replace('    previous = state.get("seen")', '    raise RuntimeError("oops")'),
+                source.replace(
+                    '    previous = state.get("seen")',
+                    f'    raise RuntimeError("private-source-literal"[:0] + {error!r})',
+                ),
                 runtime="monty",
             )
             with patch.object(ScriptRunManager, "run", new_callable=AsyncMock) as worker_launch:
@@ -1076,7 +1110,11 @@ def check():
             assert feed.reads == 3  # The successful host call still happened once despite the guest error.
             broken = h.trig_store.get_script_check_checkpoint("sc_broken")
             assert (broken.state, broken.last_error_code) == ({}, "script_error")
-            assert "RuntimeError: oops" in (broken.last_error_message or "")
+            message = broken.last_error_message or ""
+            assert message.startswith(f"RuntimeError: oops: api_key={REDACTED}")
+            assert "private-source-literal" not in message
+            assert "placeholder-test-key" not in message
+            assert len(message) == MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS
 
 
 @pytest.mark.asyncio

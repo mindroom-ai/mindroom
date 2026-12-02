@@ -64,6 +64,11 @@ def sanitize_script_check_error_message(message: str | None) -> str | None:
     return redact_sensitive_text(text, max_length=MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS)
 
 
+def sanitize_script_check_output_excerpt(output: str) -> str | None:
+    """Redact with full worker-output context before taking the last non-empty line."""
+    return next((line for line in reversed(redact_sensitive_text(output).splitlines()) if line.strip()), None)
+
+
 def validate_script_check_source(source_bytes: bytes) -> tuple[str, str]:
     """Validate script_check Python bytes and return ``(source_text, sha256_hex)``."""
     if len(source_bytes) > _MAX_SCRIPT_CHECK_SOURCE_BYTES:
@@ -101,81 +106,34 @@ def _validate_check_function(tree: ast.Module) -> None:
                 _reject("script_check check() must take no required or positional arguments; use global tool()/state")
 
 
-@dataclass(slots=True)
-class _ToolScope:
-    parent: _ToolScope | None = None
-    class_body: bool = False
-    walrus_scope: _ToolScope | None = None
-    bound: bool = False
-    global_tool: bool = False
-
-    def shadows_tool(self, module: _ToolScope) -> bool:
-        if self.bound:
-            return True
-        parent = module if self.global_tool and self is not module else self.parent
-        return parent is not None and parent.shadows_tool(module)
-
-
-def _validate_tool_calls(tree: ast.Module) -> None:  # noqa: C901 - lexical-scope AST walk
-    module = _ToolScope()
-    calls: list[tuple[ast.Call, _ToolScope]] = []
-
-    def visit(node: ast.AST, scope: _ToolScope) -> None:  # noqa: C901, PLR0912 - AST dispatch
-        # Class locals are visible in the class body, but are not captured by nested scopes.
-        parent = scope.parent if scope.class_body else scope
+def _validate_tool_calls(tree: ast.Module) -> None:
+    # If the script can replace the injected helper, leave call validation to runtime.
+    for node in ast.walk(tree):
         match node:
-            case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.Lambda() | ast.ClassDef():
-                body = {node.body} if isinstance(node, ast.Lambda) else set(node.body)
-                if not isinstance(node, ast.Lambda) and node.name == "tool":
-                    scope.bound = True
-                inner = _ToolScope(parent, class_body=isinstance(node, ast.ClassDef))
-                if not isinstance(node, ast.ClassDef):
-                    inner.bound = any(
-                        arg.arg == "tool" for arg in ast.iter_child_nodes(node.args) if isinstance(arg, ast.arg)
-                    )
-                # Decorators, defaults and bases are evaluated in the enclosing scope.
-                for child in ast.iter_child_nodes(node):
-                    visit(child, inner if child in body else scope)
-                return
-            case ast.ListComp() | ast.SetComp() | ast.DictComp() | ast.GeneratorExp():
-                first, *rest = node.generators
-                visit(first.iter, scope)
-                inner = _ToolScope(parent, walrus_scope=scope.walrus_scope or scope)
-                for child in (first.target, *first.ifs, *rest):
-                    visit(child, inner)
-                for child in ast.iter_child_nodes(node):
-                    if isinstance(child, ast.expr):
-                        visit(child, inner)
-                return
-            case ast.NamedExpr(target=ast.Name(id="tool"), value=value):
-                (scope.walrus_scope or scope).bound = True
-                visit(value, scope)
-                return
             case (
-                ast.Name(id="tool", ctx=ast.Store() | ast.Del())
+                ast.FunctionDef(name="tool")
+                | ast.AsyncFunctionDef(name="tool")
+                | ast.ClassDef(name="tool")
+                | ast.arg(arg="tool")
+                | ast.Name(id="tool", ctx=ast.Store() | ast.Del())
                 | ast.ExceptHandler(name="tool")
                 | ast.MatchAs(name="tool")
                 | ast.MatchStar(name="tool")
                 | ast.MatchMapping(rest="tool")
             ):
-                scope.bound = True
-            case ast.alias(name=name, asname=alias) if (alias or name.partition(".")[0]) == "tool":
-                scope.bound = True
-            case ast.Global(names=names) if "tool" in names:
-                scope.global_tool = True
-            case ast.Call(func=ast.Name(id="tool")):
-                calls.append((node, scope))
-        for child in ast.iter_child_nodes(node):
-            visit(child, scope)
-
-    visit(tree, module)
-    for call, scope in calls:
-        if not scope.shadows_tool(module) and not any(isinstance(arg, ast.Starred) for arg in call.args):
-            _validate_tool_call_signature(call)
+                return
+            case ast.alias(name=name, asname=alias) if name == "*" or (alias or name.partition(".")[0]) == "tool":
+                return
+    for node in ast.walk(tree):
+        match node:
+            case ast.Call(func=ast.Name(id="tool")) if not any(isinstance(arg, ast.Starred) for arg in node.args):
+                _validate_tool_call_signature(node)
 
 
 def _validate_tool_call_signature(call: ast.Call) -> None:
     message = f"Line {call.lineno}: {SCRIPT_CHECK_TOOL_SIGNATURE_ERROR}"
+    if any(isinstance(arg, ast.Dict | ast.List | ast.Tuple | ast.Set) for arg in call.args):
+        _reject(message)
     match call.args:
         case [ast.Constant(value=value)]:
             try:

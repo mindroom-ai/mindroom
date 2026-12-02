@@ -294,9 +294,7 @@ class ScriptCheckPoller:
             if outcome.status == "unauthorized" or outcome.error_code is not None:
                 extra = {
                     "last_error_code": outcome.error_code,
-                    "last_error_message": sanitize_script_check_error_message(outcome.error_message)
-                    if outcome.error_code is not None
-                    else None,
+                    "last_error_message": sanitize_script_check_error_message(outcome.error_message),
                 }
             await self._save_non_ok(rule, cp, next_poll_at=now + delay, updated_at=now, **extra)
             return False
