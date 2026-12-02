@@ -101,6 +101,7 @@ class ScriptRunRecord:
     output: str = ""
     cancel_requested_at: str | None = None
     cancellation_reason: str | None = None
+    hook_source: str | None = None
 
     def __post_init__(self) -> None:
         """Validate the run kind and that Monty runs do not claim process ownership."""

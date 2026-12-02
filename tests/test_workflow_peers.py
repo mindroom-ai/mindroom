@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import socket
 import sqlite3
@@ -46,7 +47,13 @@ from mindroom.workflow_runs import agent_nodes, peers
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import interactions as interactions_module
 from mindroom.workflow_runs.graph import graph_rows
-from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.models import (
+    TERMINAL_RUN_STATES,
+    WorkflowNodeState,
+    WorkflowRun,
+    WorkflowRunState,
+    new_workflow_run_id,
+)
 from mindroom.workflow_runs.peers import (
     NodeRef,
     PeerTooLargeError,
@@ -1156,32 +1163,52 @@ agents:
     # Exercise _start_with_args with a real SQLite store containing the marked source + peer messages + contract state.
     db_path = storage_dir / "workflow_runs" / "workflow_runs.sqlite3"
     store = WorkflowRunStore(db_path)
+    run_id = new_workflow_run_id()
     marker = "blind_negotiate_abcd"
 
     def _fake_ask(text: str, _dev: Path | None) -> str:
         written = (deployment.workspace / f"blind_{marker}.py").read_text(encoding="utf-8")
         assert f"# blind_token={marker}\n" in written
         assert f'path="blind_{marker}.py"' in text
+        store.reserve_run(
+            WorkflowRun(
+                run_id=run_id,
+                agent_name="helper",
+                owner_user_id="@u:test",
+                room_id="!lobby:test",
+                thread_root_event_id=None,
+                execution_identity={},
+                persona=None,
+                title=None,
+                source=written,
+                source_digest=hashlib.sha256(written.encode()).hexdigest(),
+                args=negotiate.args,
+                max_concurrent=4,
+                max_cost_usd=None,
+                resource_profile=None,
+                runtime_seconds_left=None,
+                origin_job_id="job-1",
+                state=WorkflowRunState.COMPLETED,
+                epoch=1,
+                attempt=1,
+                result="ok",
+                created_at="2026-01-01T00:00:00Z",
+                finished_at="2026-01-01T00:00:01Z",
+            ),
+        )
         with store.write_transaction() as conn:
-            conn.execute(
-                "INSERT INTO workflow_runs VALUES "
-                "(?, ?, ?, NULL, NULL, 0, 1, 'owner', '{}', 'helper', '@u:test', '!lobby:test', NULL, '{}', '{}', NULL, "
-                "?, 'd', NULL, '{}', 4, NULL, 0, NULL, NULL, 'completed', 1, 0, NULL, NULL, NULL, NULL, ?, NULL, "
-                "'2026-01-01T00:00:00Z', '2026-01-01T00:00:01Z')",
-                ("wf-1", "job-1", "res-1", written, json.dumps("ok")),
-            )
             for seq, (key, name) in enumerate([("@0", "backend"), ("@1", "frontend"), ("@2", "integrator")], start=1):
                 conn.execute(
                     "INSERT INTO workflow_nodes VALUES "
                     "(?, ?, ?, 'agent', '', ?, 'd', '{}', 1, 1, 'running', NULL, '{}', 0, ?, ?, NULL, '[]', NULL, 0, "
                     "'2026-01-01T00:00:00Z', '2026-01-01T00:00:01Z', ?, NULL, '{}', '{}')",
-                    ("wf-1", key, seq, seq, name, name, json.dumps("ok")),
+                    (run_id, key, seq, seq, name, name, json.dumps("ok")),
                 )
-        peers.send(store, "wf-1", op_id="m1", sender=NodeRef("@0", 1, "backend"), to="frontend", text="propose v1")
-        peers.send(store, "wf-1", op_id="m2", sender=NodeRef("@1", 1, "frontend"), to="backend", text="accept v1")
-        peers.set_state(store, "wf-1", op_id="s1", key="contract", value={"endpoint": "/avatar"})
+        peers.send(store, run_id, op_id="m1", sender=NodeRef("@0", 1, "backend"), to="frontend", text="propose v1")
+        peers.send(store, run_id, op_id="m2", sender=NodeRef("@1", 1, "frontend"), to="backend", text="accept v1")
+        peers.set_state(store, run_id, op_id="s1", key="contract", value={"endpoint": "/avatar"})
         with store.write_transaction() as conn:
-            conn.execute("UPDATE workflow_nodes SET state = 'completed' WHERE run_id = 'wf-1'")
+            conn.execute("UPDATE workflow_nodes SET state = 'completed' WHERE run_id = ?", (run_id,))
         return "$ev1"
 
     monkeypatch.setattr(deployment, "ask", _fake_ask)

@@ -284,7 +284,7 @@ class _LiveScriptRuntimeResolver:
         if context is None:
             msg = f"Agent runtime '{run.agent_name}' is restarting."
             raise _ScriptRuntimeUnavailableError(msg)
-        return context
+        return context.with_run_watch_provenance(run.run_id, run.hook_source)
 
     def resolve_worker_authority(
         self,

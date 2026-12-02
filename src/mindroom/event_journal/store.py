@@ -130,6 +130,10 @@ class PrincipalStore(
         """Admit one event and update the projection in a single transaction."""
         return await self._write(journal.admit_snapshotting_source, event, projected)
 
+    async def record_follow_up_hook_source(self, event_id: str, hook_source: str) -> None:
+        """Keep tightened watch provenance for any replay of a pending job follow-up."""
+        await self._write(journal.record_follow_up_hook_source, event_id, hook_source)
+
     async def response_recovery_state(self, turn_record: TurnRecord) -> ResponseRecoveryState:
         """Read one response's durable handoff through the reserved recovery lane."""
         return await self._recovery_read(journal.response_recovery_state, turn_record)

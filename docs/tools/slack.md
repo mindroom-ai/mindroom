@@ -256,8 +256,9 @@ A Slack watch delivers only while all of these hold, so someone else never reads
 | `room members could not be checked` | Try again when the homeserver answers. |
 
 Security: Slack text comes from other people, so during a turn started by a Slack trigger (`event_source:slack`), `slack_send` and `slack_manage` refuse with `Ask me in a new message to post to Slack`, and `triggers_write` actions (`subscribe_event`, `update`, `set_enabled`, `delete`, etc.) refuse with `Ask me in a new message to change your triggers.`.
-A new message from the owner in the same thread can post or change triggers normally.
-Work that turn schedules or delegates still runs as the owner, so add the [approval](#approval) rules below to keep Slack writes behind a person's approval.
+The turn also cannot change or run scheduled tasks with `scheduler` or mint callbacks with `callback_manager`.
+Delegated children and automatic follow-ups to background jobs keep these restrictions; a new message from the owner in the same thread can use these tools normally.
+Use the [approval](#approval) rules below if Slack writes should also require approval outside watch turns.
 
 ## MCP
 

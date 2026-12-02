@@ -4007,6 +4007,7 @@ depends_on = [
     "mindroom.ai_policy",
     "mindroom.cancellation",
     "mindroom.delegation.personas",
+    "mindroom.event_sources",
     "mindroom.tool_jobs.resources",
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.workflow_runs.interactions",
@@ -4022,6 +4023,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.script_runs.broker",
     "mindroom.script_runs.manager",
+    "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.worker_routing",
 ]
 
@@ -4126,6 +4128,7 @@ depends_on = [
     "mindroom.config.main",
     "mindroom.constants",
     "mindroom.delegation.lifecycle",
+    "mindroom.event_sources",
     "mindroom.matrix.event_types",
     "mindroom.matrix.state",
     "mindroom.tool_jobs.control",
@@ -5773,6 +5776,7 @@ depends_on = [
     "mindroom.bot_runtime_view",
     "mindroom.conversation_resolver",
     "mindroom.event_journal",
+    "mindroom.event_sources",
     "mindroom.history.manual",
     "mindroom.history.runtime",
     "mindroom.history.session_context",
@@ -8730,6 +8734,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.runtime_context"
 depends_on = [
+    "mindroom.event_sources",
     "mindroom.hooks",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.context_bound_streams",
@@ -13971,6 +13976,7 @@ depends_on = [
     "mindroom.ai_runtime",
     "mindroom.approval.receipt_readers",
     "mindroom.event_journal",
+    "mindroom.event_sources",
     "mindroom.tool_jobs.control",
     "mindroom.tool_jobs.conversation_key",
     "mindroom.tool_system.worker_routing",
@@ -14562,6 +14568,7 @@ depends_on = [
     "mindroom.tool_jobs.runtime",
     "mindroom.delegation.parent_updates",
     "mindroom.event_journal",
+    "mindroom.event_sources",
     "mindroom.hooks.context",
     "mindroom.tool_jobs.conversation_key",
     "mindroom.dispatch_source",
@@ -15984,6 +15991,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.reactive_triggers.dispatch"
 depends_on = [
+    "mindroom.config.triggers",
     "mindroom.constants",
     "mindroom.entity_resolution",
     "mindroom.hooks.sender",
@@ -17633,6 +17641,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.custom_tools.external_trigger_context",
     "mindroom.custom_tools.tool_payloads",
+    "mindroom.event_sources",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.placement",
@@ -18106,6 +18115,7 @@ depends_on = ["mindroom.tool_system.authoring", "mindroom.tool_system.invocation
 [[modules]]
 path = "mindroom.custom_tools.scheduler"
 depends_on = [
+    "mindroom.event_sources",
     "mindroom.scheduling.tasks",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.runtime_context",
@@ -19189,6 +19199,7 @@ depends_on = [
     "mindroom.dispatch_handoff",
     "mindroom.dispatch_source",
     "mindroom.entity_resolution",
+    "mindroom.event_sources",
     "mindroom.logging_config",
     "mindroom.matrix.media",
     "mindroom.matrix.message_content",
@@ -19201,7 +19212,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.router.route_event"
-depends_on = ["mindroom.constants", "mindroom.matrix.identity"]
+depends_on = ["mindroom.constants", "mindroom.event_sources", "mindroom.matrix.identity"]
 visibility = ["mindroom.router.relay", "mindroom.journal_dispatch", "mindroom.matrix.journal_ingress"]
 
 [[modules]]
@@ -19265,6 +19276,7 @@ depends_on = [
     "mindroom.config.resolution",
     "mindroom.config.tool_aliases",
     "mindroom.constants",
+    "mindroom.event_sources",
     "mindroom.failure_text",
     "mindroom.logging_config",
     "mindroom.origins",
@@ -19279,6 +19291,7 @@ depends_on = [
     "mindroom.script_runs.wire",
     "mindroom.shell.supervisor",
     "mindroom.tool_system.placement",
+    "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.sandbox_proxy",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.backend",
@@ -19599,6 +19612,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.config.resolution",
     "mindroom.delegation.lifecycle",
+    "mindroom.event_sources",
     "mindroom.script_runs.manager",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.runtime_context",

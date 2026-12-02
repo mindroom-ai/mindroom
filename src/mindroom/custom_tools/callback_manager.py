@@ -16,6 +16,7 @@ from mindroom.custom_tools.external_trigger_context import (
     require_external_trigger_owner_context,
 )
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
+from mindroom.event_sources import is_event_source_watch_turn
 from mindroom.external_triggers.auth import mint_trigger_capability
 from mindroom.external_triggers.store import (
     ExternalTriggerStore,
@@ -57,6 +58,9 @@ class CallbackManagerTools(Toolkit):
     @staticmethod
     def _context() -> ToolRuntimeContext:
         context = require_external_trigger_owner_context("Callback manager")
+        if is_event_source_watch_turn(context.hook_source):
+            msg = "Ask me in a new message to create callbacks."
+            raise ExternalTriggerContextError(msg)
         if not context.config.triggers.enabled:
             msg = "Callback manager requires external triggers to be enabled."
             raise ExternalTriggerContextError(msg)

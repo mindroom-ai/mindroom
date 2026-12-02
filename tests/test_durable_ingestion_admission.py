@@ -366,11 +366,17 @@ async def test_batch_projection_failure_rolls_back_all_records_and_receipt(
     principal = await principal_for(store, batch.stream_id)
     original = journal._snapshot_interactive_source
 
-    def block_second(transaction: Transaction, principal_id: str, event: InboundEvent) -> None:
+    def block_second(
+        transaction: Transaction,
+        principal_id: str,
+        event: InboundEvent,
+        *,
+        allow_unresolved_prompt_delivery: bool,
+    ) -> None:
         if event.event_id == "$second":
             message = "projection pending"
             raise DeliveryProjectionPendingError(message)
-        original(transaction, principal_id, event)
+        original(transaction, principal_id, event, allow_unresolved_prompt_delivery=allow_unresolved_prompt_delivery)
 
     monkeypatch.setattr(journal, "_snapshot_interactive_source", block_second)
     session = Session(batch)
@@ -395,9 +401,15 @@ async def test_a_batch_freezes_each_admitted_source_once(tmp_path: Path, monkeyp
     original = journal._snapshot_interactive_source
     snapshotted: list[str] = []
 
-    def counting(transaction: Transaction, principal_id: str, event: InboundEvent) -> None:
+    def counting(
+        transaction: Transaction,
+        principal_id: str,
+        event: InboundEvent,
+        *,
+        allow_unresolved_prompt_delivery: bool,
+    ) -> None:
         snapshotted.append(event.event_id)
-        original(transaction, principal_id, event)
+        original(transaction, principal_id, event, allow_unresolved_prompt_delivery=allow_unresolved_prompt_delivery)
 
     monkeypatch.setattr(journal, "_snapshot_interactive_source", counting)
 
@@ -1080,7 +1092,14 @@ async def test_producer_membership_position_rolls_back_with_failed_admission(
     batch = SyncBatch(stream, 1, (record, message("$blocked")))
     snapshot = journal._snapshot_interactive_source
 
-    def blocked(_transaction: Transaction, _principal_id: str, _event: InboundEvent) -> None:
+    def blocked(
+        _transaction: Transaction,
+        _principal_id: str,
+        _event: InboundEvent,
+        *,
+        allow_unresolved_prompt_delivery: bool,
+    ) -> None:
+        assert not allow_unresolved_prompt_delivery
         message = "pending projection"
         raise DeliveryProjectionPendingError(message)
 

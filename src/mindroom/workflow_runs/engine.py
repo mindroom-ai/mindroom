@@ -24,12 +24,14 @@ from mindroom.background_tasks import (
 )
 from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.delegation.personas import persona_allows
+from mindroom.event_sources import combine_watch_hook_sources
 from mindroom.logging_config import get_logger
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.manager import ScriptRunLimits, ScriptRuntimeNotReadyError
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunState, utc_timestamp
 from mindroom.script_runs.store import ScriptRunNotFoundError
 from mindroom.tool_jobs.resources import ExecutionResources
+from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.workflow_runs import interactions, nodes
 from mindroom.workflow_runs.agent_nodes import AgentRuntime, node_prompt, works
@@ -60,7 +62,7 @@ if TYPE_CHECKING:
     from mindroom.script_runs.broker import ScriptToolBroker
     from mindroom.script_runs.manager import ScriptResourceProfileName, ScriptRunManager
     from mindroom.script_runs.models import ScriptRunRecord, ScriptToolGrant
-    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.workflow_runs.store import WorkflowRunStore
 
 logger = get_logger(__name__)
@@ -585,7 +587,12 @@ class WorkflowEngine:
                 caller.execution_identity.resolved_thread_id,
             )
         ):
-            context, resolved_limits = caller, limits or self.owner_limits(caller, run.agent_name)
+            context = (
+                caller.with_run_watch_provenance(run.run_id, run.hook_source)
+                if isinstance(caller, ToolRuntimeContext)
+                else caller
+            )
+            resolved_limits = limits or self.owner_limits(caller, run.agent_name)
         else:
             resolved_limits = self.owner_limits(context, run.agent_name)
         if run.state is WorkflowRunState.STARTING and run.runtime_seconds_left == 0:
@@ -998,6 +1005,7 @@ class WorkflowEngine:
             source=text,
             source_digest=hashlib.sha256(text.encode()).hexdigest(),
             persona=ceiling(context, persona, run.persona),
+            hook_source=combine_watch_hook_sources((run.hook_source, context.hook_source)),
             previous_source_digest=run.source_digest,
             max_cost_usd=run.max_cost_usd if max_cost_usd is None else max_cost_usd,
             runtime_seconds_left=limits.max_runtime_hours * 3600 if limits.max_runtime_hours else None,

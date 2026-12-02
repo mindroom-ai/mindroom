@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, TypedDict
 from uuid import uuid4
 
 from mindroom.authorization import ReplyMembershipPendingError, accessed_entities, is_sender_allowed_for_responder
@@ -45,6 +45,7 @@ from mindroom.tool_jobs.authorization import locally_allowed, toolkit_offered
 from mindroom.tool_jobs.conversation import current_source_turn, restored_job_context, unheld_jobs
 from mindroom.tool_jobs.follow_ups import (
     follow_up_jobs,
+    follow_up_watch_hook_source,
     held_jobs,
     held_notice,
     next_blocker_follow_up_id,
@@ -67,7 +68,7 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     import nio
 
@@ -93,6 +94,15 @@ _ACCESS_WAIT_SECONDS = 600.0
 _REFUSED_NOT_AUTHORIZED = "Tool execution is no longer authorized for this caller."
 _REFUSED_RUNTIME_UNAVAILABLE = "This tool is currently unavailable in the current runtime."
 _REFUSED_PLUGIN_NOT_LOADED = "The plugin that supplied this tool for this turn did not load in the current runtime."
+
+
+class _FollowUpHookArgs(TypedDict, total=False):
+    hook_source: str
+
+
+def _follow_up_hook_kwargs(jobs: Sequence[BackgroundJob]) -> _FollowUpHookArgs:
+    hook_source = follow_up_watch_hook_source(jobs)
+    return {"hook_source": hook_source} if hook_source is not None else {}
 
 
 def _caller_refusal_reason(
@@ -728,7 +738,7 @@ class ToolJobRuntimeCoordinator:
             if jobs := follow_up_jobs(ended):
                 follow_up_id = next_follow_up_id(key, jobs)
                 if follow_up_id not in self._admitted_follow_ups:
-                    await bot.admit_job_follow_up(key, follow_up_id)
+                    await bot.admit_job_follow_up(key, follow_up_id, **_follow_up_hook_kwargs(jobs))
                     self._admitted_follow_ups.add(follow_up_id)
                     blocker_keys.discard(key)
                 due.add(follow_up_id)
@@ -774,7 +784,12 @@ class ToolJobRuntimeCoordinator:
             active = await runtime.wakeable_blocker_jobs(key)
             jobs = follow_up_jobs(await unheld_jobs(active, principal.replies))
             if jobs:
-                await bot.admit_job_follow_up(key, next_blocker_follow_up_id(key, jobs), subagent_update=True)
+                await bot.admit_job_follow_up(
+                    key,
+                    next_blocker_follow_up_id(key, jobs),
+                    subagent_update=True,
+                    **_follow_up_hook_kwargs(jobs),
+                )
                 for job in jobs:
                     await runtime.mark_blocker_woke(job.job_id, latest_blocker_seq(parent_channel(job)))
 

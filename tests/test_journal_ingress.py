@@ -5453,8 +5453,8 @@ class TestRouteDispatch:
     ) -> None:
         """The responder answers the event the route names, in the thread it names, and reads no text for people.
 
-        Only the relay context a responder reads comes along: a route cannot make its message a hook's, a
-        finished reply, or one written for somebody else.
+        Only the relay context a responder reads comes along: a route cannot make its message an arbitrary
+        hook's, a finished reply, or one written for somebody else.
         """
         event = route_event(
             "$route",
@@ -5499,6 +5499,36 @@ class TestRouteDispatch:
         }
         # What makes the message a route is outside its content, where only this dispatch writes.
         assert delivered.source[ROUTE_EVENT_TYPE] == ["$earlier", "$question"]
+
+    @pytest.mark.parametrize(
+        ("hook_source", "preserved"),
+        [
+            pytest.param("event_source:slack", True, id="slack-watch"),
+            pytest.param("event_source:github:gh", True, id="github-watch"),
+            pytest.param("github_pr:poll", True, id="pr-watch"),
+            pytest.param("plugin/hook", False, id="arbitrary-hook"),
+            pytest.param(["github_pr:poll"], False, id="non-string"),
+        ],
+    )
+    async def test_route_normalization_preserves_only_watch_hook_provenance(
+        self,
+        alice: PrincipalStore,
+        hook_source: object,
+        preserved: bool,
+    ) -> None:
+        """Watch restrictions survive routing, but arbitrary hooks do not gain ownership of the message."""
+        event = route_event(
+            "$route",
+            extra_content={HOOK_SOURCE_KEY: hook_source},
+        )
+
+        [delivered] = await self._delivered(alice, event)
+
+        content = delivered.source["content"]
+        if preserved:
+            assert content[HOOK_SOURCE_KEY] == hook_source
+        else:
+            assert HOOK_SOURCE_KEY not in content
 
     async def test_a_message_that_carries_the_mark_of_a_route_reaches_its_callback_without_it(
         self,

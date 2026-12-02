@@ -971,7 +971,7 @@ _SCHEMA_STATEMENTS = (
         max_concurrent INTEGER NOT NULL, max_cost_usd REAL, large INTEGER NOT NULL, resource_profile TEXT,
         runtime_seconds_left REAL, state TEXT NOT NULL, attempt INTEGER NOT NULL, idle_resumes INTEGER NOT NULL,
         script_run_id TEXT, job_id TEXT, card_event_id TEXT, card_epoch INTEGER, result_json TEXT NOT NULL, error TEXT,
-        created_at TEXT NOT NULL, finished_at TEXT
+        created_at TEXT NOT NULL, finished_at TEXT, hook_source TEXT
     )
     """,
     "CREATE INDEX IF NOT EXISTS workflow_runs_script_run_idx ON workflow_runs(script_run_id)",
@@ -1156,6 +1156,17 @@ def _add_log_attempt(connection: sqlite3.Connection) -> None:
     connection.execute("CREATE INDEX IF NOT EXISTS workflow_log_run_attempt_idx ON workflow_log(run_id, attempt, id)")
 
 
+# LEGACY_COMPAT: Workflow-run rows without a watch provenance column.
+# Legacy format: Workflow schema v2 and earlier lacked hook_source.
+# Last legacy release: v2026.12.70 at this base; schema v3 stores verified watch provenance.
+# Handling: Add a nullable column; do not guess the origin of old rows.
+# Coverage: tests/test_workflow_run_store.py::test_v2_migration_preserves_runs_and_adds_hook_source.
+def _add_run_hook_source(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(workflow_runs)")}
+    if "hook_source" not in columns:
+        connection.execute("ALTER TABLE workflow_runs ADD COLUMN hook_source TEXT")
+
+
 # Each entry upgrades the database by one schema version; the stored version is how many have run.
-_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (_create_schema, _add_log_attempt)
+_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (_create_schema, _add_log_attempt, _add_run_hook_source)
 SCHEMA_VERSION = len(_MIGRATIONS)

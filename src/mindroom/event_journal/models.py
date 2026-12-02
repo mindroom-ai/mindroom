@@ -147,6 +147,11 @@ class AdmissionFacts:
 class DeliveryProjectionPendingError(RuntimeError):
     """An interactive source arrived before a visible delivery was projected."""
 
+    def __init__(self, message: str, *, room_id: str | None = None) -> None:
+        """Record which room is blocked, when known."""
+        super().__init__(message)
+        self.room_id = room_id
+
 
 # The delivery points that must survive a crash: one durable write's stage, as the reply rules name it.
 DeliveryStage = WriteStage
