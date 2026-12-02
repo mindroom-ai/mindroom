@@ -2,6 +2,19 @@ import AppKit
 import Combine
 import Foundation
 
+enum FullControlState: Equatable {
+    case off
+    case enabled(FullControlConsentRecord)
+    case pendingClear(FullControlConsentRecord)
+
+    var record: FullControlConsentRecord? {
+        switch self {
+        case .off: nil
+        case let .enabled(record), let .pendingClear(record): record
+        }
+    }
+}
+
 @MainActor
 final class DesktopControlStore: ObservableObject {
     typealias Request = (String, [String: Any], Duration) async throws -> [String: Any]
@@ -40,7 +53,7 @@ final class DesktopControlStore: ObservableObject {
     @Published var fileRoots: [String] = [] { didSet { configurationFieldChanged(\.fileRoots) } }
     @Published var shellEnabled = false { didSet { configurationFieldChanged(\.shellEnabled) } }
     @Published var controlMinutes = 15
-    @Published private(set) var fullControlPairing: String?
+    @Published private(set) var fullControlState: FullControlState = .off
     @Published private(set) var loginItemNeedsApproval = false
 
     @Published private(set) var applications = InstalledApplicationCatalog.applications()
@@ -48,9 +61,8 @@ final class DesktopControlStore: ObservableObject {
     private let request: Request
     private let consentStore: FullControlConsentStore
     private let loginItem: LoginItem
-    private var fullControlConsent: FullControlConsentRecord? {
-        didSet { fullControlPairing = fullControlConsent?.pairingIdentity }
-    }
+    // Persisted during an app-selection save, but not yet eligible to start or grant control.
+    private var activatingFullControl: FullControlConsentRecord?
     private var subscriptions = Set<AnyCancellable>()
     private var countdownTimer: Timer?
     @Published private var confirmedIdentity: String?
@@ -80,8 +92,7 @@ final class DesktopControlStore: ObservableObject {
         defaults.removeObject(forKey: "desktopFullControlPairing")
         defaults.removeObject(forKey: "desktopFullControlAddedLoginItem")
         if case let .loaded(record) = consentStore.load() {
-            fullControlConsent = record
-            fullControlPairing = record.pairingIdentity
+            fullControlState = .enabled(record)
         }
         helper.$status
             // The helper publishes on MainActor already. Rescheduling on RunLoop.main stalls
@@ -276,12 +287,13 @@ final class DesktopControlStore: ObservableObject {
         pendingSetup = nil
         perform(
             "configure", parameters: ["expected_revision": status.config.revision, "config": config],
-            then: pair
-        ) { [weak self] result in
-            self?.pendingSetup = expected
-            self?.verification = result["verification"] as? String ?? ""
-            self?.confirmationCommand = result["confirmation_command"] as? String ?? ""
-        }
+            then: pair,
+            completion: { [weak self] result in
+                self?.pendingSetup = expected
+                self?.verification = result["verification"] as? String ?? ""
+                self?.confirmationCommand = result["confirmation_command"] as? String ?? ""
+            }
+        )
     }
 
     func saveBrowserConfiguration() {
@@ -320,15 +332,19 @@ final class DesktopControlStore: ObservableObject {
         DesktopAccessCapability.allCases.contains { hasChanges(for: $0, comparedTo: saved) }
     }
 
-    func saveAllowedApplications(completion: @escaping (DesktopStatus) -> Void = { _ in }) {
+    func saveAllowedApplications(
+        onFailure: @escaping () -> Void = {}, completion: @escaping (DesktopStatus) -> Void = { _ in }
+    ) {
         guard status.hasSavedConnection, !needsPairing else {
             errorMessage = "Complete connection setup before saving app access."
             recovery = nil
+            onFailure()
             return
         }
         saveAccess(
             "set_allowed_apps",
             parameters: ["expected_revision": status.config.revision, "allowed_app_ids": selectedAppIDs.sorted()],
+            onFailure: onFailure,
             completion: completion
         )
     }
@@ -357,7 +373,8 @@ final class DesktopControlStore: ObservableObject {
 
     /// Stops a running bridge first, then continues only with a saved status that decodes; otherwise it reports an error.
     private func saveAccess(
-        _ action: String, parameters: [String: Any], completion: @escaping (DesktopStatus) -> Void
+        _ action: String, parameters: [String: Any],
+        onFailure: @escaping () -> Void = {}, completion: @escaping (DesktopStatus) -> Void
     ) {
         var saved: DesktopStatus?
         perform(
@@ -366,6 +383,7 @@ final class DesktopControlStore: ObservableObject {
                 saved = try Self.responseStatus(result)
                 return result
             },
+            onFailure: onFailure,
             completion: { _ in saved.map(completion) }
         )
     }
@@ -503,36 +521,79 @@ final class DesktopControlStore: ObservableObject {
     }
     /// Revoke also turns full control off, so it stays off.
     func revokeControl() {
-        let clearError = clearFullControlConsent()
         perform("revoke_control", urgent: true)
-        // perform clears old errors synchronously, then reports any more urgent bridge failure.
-        if let clearError { showConsentClearError(clearError) }
+        finishRevokingFullControl()
     }
 
-    var fullControl: Bool { fullControlConsent != nil }
+    var fullControl: Bool { fullControlState != .off }
+    var fullControlPairing: String? { fullControlState.record?.pairingIdentity }
+    var willGrantFullControl: Bool { activeFullControlConsent != nil }
+    var canRevokeControl: Bool { fullControl || status.authority.controlAvailable }
     var canPersistFullControl: Bool { consentStore.isAvailable }
+
+    private var activeFullControlConsent: FullControlConsentRecord? {
+        if case let .enabled(record) = fullControlState { return record }
+        return nil
+    }
 
     /// Turns full control on for the pairing its confirmation showed, saving the primary screen with the apps first
     /// when it is missing. A connection that changed since the confirmation is refused, never adopted.
     func turnOnFullControl(approved pairing: String) {
+        guard status.matchesPairingIdentity(pairing) else {
+            refuseChangedFullControlPairing()
+            return
+        }
         guard canPersistFullControl else {
             showConsentSaveError(FullControlConsentStoreError.unavailable)
             return
         }
-        guard !status.savedAppIDs.contains("primary-screen"), status.matchesPairingIdentity(pairing) else {
-            return beginFullControl(status, approved: pairing)
+        if case .pendingClear = fullControlState { return }
+        let needsScreen = !status.savedAppIDs.contains("primary-screen")
+        guard !isBusy, !needsScreen || !hasAccessChanges else { return }
+        let record = FullControlConsentRecord(
+            pairingIdentity: pairing, addedLoginItem: fullControlState.record?.addedLoginItem == true || !loginItem.isEnabled()
+        )
+        do { try consentStore.save(record) } catch {
+            showConsentSaveError(error)
+            return
         }
-        guard !hasAccessChanges else { return }
+        guard needsScreen else {
+            activateFullControl(status, record: record)
+            return
+        }
+        activatingFullControl = record
         selectedAppIDs.insert("primary-screen")
-        saveAllowedApplications(completion: { [weak self] saved in self?.beginFullControl(saved, approved: pairing) })
+        saveAllowedApplications(onFailure: { [weak self] in self?.rollbackFullControlActivation() }) { [weak self] saved in
+            guard let self, let record = self.activatingFullControl else { return }
+            guard self.fullControlApplies(to: saved, consent: record) else {
+                self.refuseChangedFullControlPairing()
+                self.rollbackFullControlActivation()
+                return
+            }
+            self.activatingFullControl = nil
+            self.activateFullControl(saved, record: record)
+        }
+    }
+
+    private func refuseChangedFullControlPairing() {
+        errorMessage = "The connection changed, so full control was not turned on. Review it and try again."
+        recovery = nil
+    }
+
+    private func rollbackFullControlActivation() {
+        guard activatingFullControl != nil else { return }
+        let originalError = errorMessage
+        if let clearError = clearFullControlConsent() {
+            showConsentClearError(originalError.map { "\($0) \(clearError)" } ?? clearError)
+        }
     }
 
     /// At launch, full control starts access by itself, so it survives app restarts and reboots.
     func refreshAtLaunch() {
         perform("status", completion: { [weak self] result in
-            guard let self, let consent = self.fullControlConsent, let saved = try? Self.responseStatus(result) else { return }
-            if self.fullControlApplies(to: saved) {
-                self.resumeFullControlAtLaunch(saved, consent: consent)
+            guard let self, let consent = self.activeFullControlConsent, let saved = try? Self.responseStatus(result) else { return }
+            if self.fullControlApplies(to: saved, consent: consent) {
+                self.applyFullControl(saved, consent: consent)
             } else if saved.helper.state != "stopped" {
                 self.turnOffFullControl()
             }
@@ -540,31 +601,13 @@ final class DesktopControlStore: ObservableObject {
     }
 
     /// Full control belongs to one pairing whose saved apps include the primary screen, which starts the GUI.
-    private func fullControlApplies(to status: DesktopStatus) -> Bool {
-        guard let consent = fullControlConsent else { return false }
-        return status.matchesPairingIdentity(consent.pairingIdentity) && status.savedAppIDs.contains("primary-screen")
+    private func fullControlApplies(to status: DesktopStatus, consent: FullControlConsentRecord) -> Bool {
+        status.matchesPairingIdentity(consent.pairingIdentity) && status.savedAppIDs.contains("primary-screen")
     }
 
-    /// Remembers full control for this pairing, keeps MindRoom opening at login, and starts access unless something
-    /// such as a missing macOS permission blocks it; the grant follows each time the bridge comes online.
-    private func beginFullControl(_ saved: DesktopStatus, approved pairing: String) {
-        guard saved.matchesPairingIdentity(pairing), saved.savedAppIDs.contains("primary-screen") else {
-            errorMessage = "The connection changed, so full control was not turned on. Review it and try again."
-            recovery = nil
-            return
-        }
-        let shouldAddLoginItem = !loginItem.isEnabled()
-        let record = FullControlConsentRecord(
-            pairingIdentity: pairing, addedLoginItem: fullControlConsent?.addedLoginItem == true || shouldAddLoginItem
-        )
-        do { try consentStore.save(record) } catch {
-            showConsentSaveError(error)
-            return
-        }
-        fullControlConsent = record
-        startOrGrantFullControl(saved)
-        if shouldAddLoginItem { try? loginItem.setEnabled(true) }
-        loginItemNeedsApproval = !loginItem.isEnabled()
+    private func activateFullControl(_ saved: DesktopStatus, record: FullControlConsentRecord) {
+        fullControlState = .enabled(record)
+        applyFullControl(saved, consent: record)
     }
 
     private func showConsentSaveError(_ error: Error) {
@@ -581,8 +624,14 @@ final class DesktopControlStore: ObservableObject {
         }
     }
 
-    private func resumeFullControlAtLaunch(_ saved: DesktopStatus, consent: FullControlConsentRecord) {
-        startOrGrantFullControl(saved)
+    private func applyFullControl(_ saved: DesktopStatus, consent: FullControlConsentRecord) {
+        if saved.isBridgeOnline {
+            grantFullControl()
+        } else if saved.startBlocker(isBusy: false, hasAccessChanges: false) == nil {
+            perform("start", urgent: true, shouldSend: { [weak self] in
+                self?.hasActiveFullControl(consent.pairingIdentity) == true
+            })
+        }
         if !loginItem.isEnabled() {
             if !consent.addedLoginItem {
                 // Record ownership before enabling a login item that revocation should remove later.
@@ -592,61 +641,80 @@ final class DesktopControlStore: ObservableObject {
                     showConsentSaveError(error)
                     return
                 }
-                fullControlConsent = updated
+                fullControlState = .enabled(updated)
             }
             try? loginItem.setEnabled(true)
         }
         loginItemNeedsApproval = !loginItem.isEnabled()
     }
 
-    private func startOrGrantFullControl(_ saved: DesktopStatus) {
-        if saved.isBridgeOnline {
-            grantFullControl()
-        } else if saved.startBlocker(isBusy: false, hasAccessChanges: false) == nil {
-            perform("start", urgent: true)
-        }
-    }
-
     /// The bridge keeps control only while it runs, so every start for this pairing is followed by a new grant.
     private func followFullControl(bridgeCameOnline: Bool) {
-        guard fullControl, status.helper.state != "stopped" else { return }
-        if !fullControlApplies(to: status) {
+        guard let consent = activeFullControlConsent, activatingFullControl == nil, status.helper.state != "stopped" else { return }
+        if !fullControlApplies(to: status, consent: consent) {
             turnOffFullControl()
         } else if bridgeCameOnline {
             grantFullControl()
         }
     }
 
+    private func hasActiveFullControl(_ pairing: String) -> Bool {
+        activeFullControlConsent?.pairingIdentity.utf8.elementsEqual(pairing.utf8) == true
+    }
+
     /// A withdrawal can overtake a grant still waiting in the helper, so a grant that lands after
     /// full control was turned off, or moved to another pairing, is revoked again.
     private func grantFullControl() {
-        guard let pairing = fullControlConsent?.pairingIdentity else { return }
+        guard let pairing = activeFullControlConsent?.pairingIdentity else { return }
         perform(
             "grant_control", parameters: ["until_revoked": true, "scope": "computer"], urgent: true,
+            shouldSend: { [weak self] in self?.hasActiveFullControl(pairing) == true },
             completion: { [weak self] _ in
-                guard let self else { return }
-                if self.fullControlConsent?.pairingIdentity.utf8.elementsEqual(pairing.utf8) != true { self.revokeQuietly() }
+                if let self, !self.hasActiveFullControl(pairing) { self.revokeQuietly() }
             }
         )
     }
 
     /// Turning it off forgets it and revokes, even while a grant is still on its way.
     func turnOffFullControl() {
-        if let clearError = clearFullControlConsent() { showConsentClearError(clearError) }
         revokeQuietly()
+        finishRevokingFullControl()
+    }
+
+    private func finishRevokingFullControl() {
+        let wasPending = fullControl && !willGrantFullControl
+        if let clearError = clearFullControlConsent() {
+            showConsentClearError(clearError)
+        } else if wasPending {
+            errorMessage = nil
+            recovery = nil
+        }
     }
 
     private func clearFullControlConsent() -> String? {
-        let previous = fullControlConsent
-        fullControlConsent = nil
+        let previous = activatingFullControl ?? fullControlState.record
+        // A staged record has not registered a login item yet.
+        let removeLoginItem = fullControlState.record?.addedLoginItem == true
+        if activatingFullControl != nil {
+            activatingFullControl = nil
+            discardAppSelectionChanges()
+        }
         loginItemNeedsApproval = false
-        if previous?.addedLoginItem == true { try? loginItem.setEnabled(false) }
-        do { try consentStore.clear() } catch FullControlConsentStoreError.unavailable {
-        } catch let FullControlConsentStoreError.storageFailure(status) {
-            return "Could not remove full control consent from Keychain (\(status))."
+        do {
+            try consentStore.clear()
+        } catch FullControlConsentStoreError.unavailable where !consentStore.isAvailable {
         } catch {
+            fullControlState = previous.map(FullControlState.pendingClear) ?? .off
+            if case let FullControlConsentStoreError.storageFailure(status) = error {
+                return "Could not remove full control consent from Keychain (\(status))."
+            }
+            if case FullControlConsentStoreError.unavailable = error {
+                return "Could not remove full control consent because Keychain access was denied."
+            }
             return "Could not remove full control consent from Keychain: \(error.localizedDescription)"
         }
+        fullControlState = .off
+        if removeLoginItem { try? loginItem.setEnabled(false) }
         return nil
     }
 
@@ -724,7 +792,9 @@ final class DesktopControlStore: ObservableObject {
         timeout: Duration = .seconds(35),
         urgent: Bool = false,
         stopFirst: Bool = false,
+        shouldSend: @escaping () -> Bool = { true },
         then continuation: (([String: Any]) async throws -> [String: Any])? = nil,
+        onFailure: @escaping () -> Void = {},
         completion: (([String: Any]) -> Void)? = nil
     ) {
         guard urgent || !isBusy else { return }
@@ -733,6 +803,11 @@ final class DesktopControlStore: ObservableObject {
         errorMessage = nil
         recovery = nil
         Task {
+            defer {
+                pendingOperationCount -= 1
+                isBusy = pendingOperationCount > 0
+            }
+            guard shouldSend() else { return }
             do {
                 if stopFirst {
                     _ = try await request("stop", [:], .seconds(120))
@@ -744,11 +819,11 @@ final class DesktopControlStore: ObservableObject {
                 errorMessage = error.message
                 errorCode = error.code
                 recovery = error.recovery
+                onFailure()
             } catch {
                 errorMessage = error.localizedDescription
+                onFailure()
             }
-            pendingOperationCount = max(0, pendingOperationCount - 1)
-            isBusy = pendingOperationCount > 0
         }
     }
 

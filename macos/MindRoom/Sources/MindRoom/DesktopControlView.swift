@@ -60,7 +60,8 @@ struct DesktopControlView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("""
-            Agents on the primary controller get your own authority over every app \
+            Agents receiving full control: \(primaryFullControlAgents).
+            They get your own authority over every app \
             on this Mac and the whole screen, including Terminal and browsers signed in as you, until you turn it off. \
             MindRoom opens at login and turns access on by itself, and the primary screen is added to your saved apps. \
             Revoke turns it off; Stop Access pauses it until you start access again or MindRoom next opens.
@@ -124,7 +125,7 @@ struct DesktopControlView: View {
                     .disabled(store.isBusy || store.status.helper.state == "stopped")
                 }
             }
-            if store.status.hasSavedConnection, !store.needsPairing { fullControlToggle }
+            if store.fullControl || (store.status.hasSavedConnection && !store.needsPairing) { fullControlToggle }
             if store.isBusy {
                 HStack { ProgressView().controlSize(.small); Text("Working… Complete any browser sign-in that opens.").font(.callout) }
             }
@@ -148,12 +149,15 @@ struct DesktopControlView: View {
                     fullControlApproval = store.status.pairingIdentity
                     isFullControlConfirmationPresented = true
                 }
-            )).disabled(store.isBusy || store.hasAccessChanges || !canPersist)
+            )).disabled(!store.fullControl && (store.isBusy || store.hasAccessChanges || !canPersist))
             Group {
-                if !canPersist {
+                if case .pendingClear = store.fullControlState {
+                    Text("Turn off Full Control again to remove its consent from Keychain before restarting MindRoom.")
+                        .font(.callout)
+                } else if !canPersist {
                     Text(DesktopControlStore.fullControlKeychainRequirement).font(.caption)
                 } else {
-                    Text(store.fullControl && store.loginItemNeedsApproval
+                    Text(store.willGrantFullControl && store.loginItemNeedsApproval
                          ? "Allow MindRoom in System Settings > General > Login Items so full control returns after a restart."
                          : "Lets your agent see and use every app and the screen whenever MindRoom runs, until you turn it off.")
                         .font(.callout)
@@ -167,7 +171,7 @@ struct DesktopControlView: View {
         case .setup: store.confirmationCommand.isEmpty ? "Connect Agent" : "Confirm in Chat"
         case .access: "Choose Access"
         case .permissions: "Allow Permissions"
-        case .session: store.fullControl ? "Start Full Control" : store.status.startActionTitle
+        case .session: store.willGrantFullControl ? "Start Full Control" : store.status.startActionTitle
         }
     }
 
@@ -183,7 +187,7 @@ struct DesktopControlView: View {
         case .access: return "Next: choose which apps, read-only folders, or shell commands your agent may use, and save."
         case .permissions: return "Next: allow macOS permissions for your selected apps."
         case .session:
-            if store.fullControl { return "Ready. Start full control when you want your agent to use every app and the screen." }
+            if store.willGrantFullControl { return "Ready. Start full control when you want your agent to use every app and the screen." }
             return store.status.hasSavedLocalAccess
                 ? "Ready. Start access when you want your agent to use what you saved."
                 : "Ready. Start observation when you want your agent to see your selected apps."
@@ -408,7 +412,7 @@ struct DesktopControlView: View {
             if let blocker = startBlocker, !store.status.canStopBridge {
                 Text(blocker.message)
                 if let destination = blocker.destination { Button("Review \(destination.title)") { show(destination) } }
-            } else if !store.status.canStopBridge, store.fullControl {
+            } else if !store.status.canStopBridge, store.willGrantFullControl {
                 Text("Start Full Control above to let your agent see and use every app and the screen with your authority until you turn it off.")
             } else if !store.status.canStopBridge {
                 Text(store.status.hasSavedLocalAccess
@@ -416,7 +420,7 @@ struct DesktopControlView: View {
                      : "Start Observe Only above to let your agent read the apps you selected. Control stays off until you grant it below.")
             }
             if let action = store.status.bridge.activeAction { LabeledContent("Active action", value: action) }
-            if store.status.needsGUIPermissions { appControlOptions }
+            if store.status.needsGUIPermissions || store.canRevokeControl { appControlOptions }
             browserOptions
             DisclosureGroup("Diagnostics") {
                 LabeledContent("Helper version", value: store.status.helper.version)
@@ -431,11 +435,11 @@ struct DesktopControlView: View {
                 Stepper("Control duration: \(store.controlMinutes) minutes", value: $store.controlMinutes, in: 1...60)
                 HStack {
                     Button("Grant Control…") { isGrantConfirmationPresented = true }
-                        .disabled(store.isBusy || store.status.bridge.state != "observe_only")
+                        .disabled(store.isBusy || !store.status.needsGUIPermissions || store.status.bridge.state != "observe_only")
                     Button("Revoke Now", role: .destructive) { store.revokeControl() }
-                        .disabled(!store.status.authority.controlAvailable)
+                        .disabled(!store.canRevokeControl)
                 }
-                Text(store.fullControl
+                Text(store.willGrantFullControl
                      ? "Full control covers every app and the screen without expiring. Revoke ends it and turns it off."
                      : "Control applies only to the saved apps and expires automatically. Revoke it at any time.")
                     .font(.callout).foregroundStyle(.secondary)
@@ -465,6 +469,11 @@ struct DesktopControlView: View {
             Text(title).font(.caption).foregroundStyle(.secondary)
             TextField(title, text: text).textFieldStyle(.roundedBorder)
         }
+    }
+
+    private var primaryFullControlAgents: String {
+        (store.status.effectiveControllers?.first?.allowedAgentNames ?? store.status.config.allowedAgentNames ?? [])
+            .joined(separator: ", ")
     }
 
     private var savedPairingSummary: String {

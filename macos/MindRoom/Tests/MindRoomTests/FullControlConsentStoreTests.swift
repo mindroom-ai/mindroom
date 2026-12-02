@@ -18,13 +18,17 @@ final class FullControlConsentStoreTests: XCTestCase {
         ]
     }
 
-    func testLoadQueriesTheAppAccessGroupInTheDataProtectionKeychain() throws {
+    func testLoadQueriesTheCachedAppAccessGroupInTheDataProtectionKeychain() throws {
         let data = try JSONEncoder().encode(consent)
         var query = baseQuery
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var resolutions = 0
         let store = KeychainFullControlConsentStore(client: KeychainSecItemClient(
-            resolveAccessGroup: { self.group }, copyMatching: { actual, result in
+            resolveAccessGroup: {
+                resolutions += 1
+                return self.group
+            }, copyMatching: { actual, result in
                 XCTAssertEqual(actual as NSDictionary, query as NSDictionary)
                 result?.pointee = data as CFData
                 return errSecSuccess
@@ -32,6 +36,7 @@ final class FullControlConsentStoreTests: XCTestCase {
         ))
         XCTAssertTrue(store.isAvailable)
         XCTAssertEqual(store.load(), .loaded(consent))
+        XCTAssertEqual(resolutions, 1)
     }
 
     func testLoadStatusAndInvalidRecordMapping() throws {
@@ -42,7 +47,7 @@ final class FullControlConsentStoreTests: XCTestCase {
         ]
         let cases: [(OSStatus, Data?, FullControlConsentLoadResult)] = [
             (errSecItemNotFound, nil, .notFound), (errSecMissingEntitlement, nil, .unavailable),
-            (errSecNotAvailable, nil, .unavailable), (errSecAuthFailed, nil, .failed(errSecAuthFailed)),
+            (errSecNotAvailable, nil, .failed(errSecNotAvailable)), (errSecAuthFailed, nil, .failed(errSecAuthFailed)),
             (errSecSuccess, nil, .corrupted),
         ] + invalidRecords.map { (errSecSuccess, $0, .corrupted) }
         for (status, data, expected) in cases {
@@ -94,7 +99,7 @@ final class FullControlConsentStoreTests: XCTestCase {
 
     func testSaveAndClearErrorsAreMappedAndClearIsIdempotent() throws {
         let cases: [(OSStatus, FullControlConsentStoreError?)] = [
-            (errSecSuccess, nil), (errSecItemNotFound, nil), (errSecNotAvailable, .unavailable),
+            (errSecSuccess, nil), (errSecItemNotFound, nil), (errSecNotAvailable, .storageFailure(errSecNotAvailable)),
             (errSecMissingEntitlement, .unavailable), (errSecAuthFailed, .storageFailure(errSecAuthFailed)),
         ]
         for (status, expected) in cases {

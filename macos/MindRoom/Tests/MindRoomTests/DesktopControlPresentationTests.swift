@@ -262,13 +262,15 @@ final class DesktopControlPresentationTests: XCTestCase {
         XCTAssertTrue(identity.hasSuffix("\"version\":1}"))
     }
 
-    func testPairingIdentityCanonicalizesAllControllersAndTheirAllowlists() throws {
+    func testPairingIdentityPreservesControllerOrderButCanonicalizesAllowlists() throws {
         let primary = controller(requesters: ["b", "a", "a"], agents: ["y", "x", "x"])
         let reordered = controller(requesters: ["a", "b"], agents: ["x", "y"])
         let secondary = controller(deviceID: "SECOND", agents: ["researcher"])
         let changed = controller(deviceID: "SECOND", agents: ["researcher", "assistant"])
         let identity = try XCTUnwrap(pairingStatus(controllers: [primary, secondary]).pairingIdentity)
-        XCTAssertTrue(pairingStatus(controllers: [secondary, reordered, reordered]).matchesPairingIdentity(identity))
+        XCTAssertTrue(pairingStatus(controllers: [reordered, secondary]).matchesPairingIdentity(identity))
+        XCTAssertFalse(pairingStatus(controllers: [secondary, reordered]).matchesPairingIdentity(identity))
+        XCTAssertFalse(pairingStatus(controllers: [primary, secondary, secondary]).matchesPairingIdentity(identity))
         XCTAssertFalse(pairingStatus(controllers: [primary, changed]).matchesPairingIdentity(identity))
     }
 

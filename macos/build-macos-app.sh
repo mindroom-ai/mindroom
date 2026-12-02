@@ -19,7 +19,7 @@ Options:
   -h, --help  Show this help text.
 
 Environment:
-  CODESIGN_IDENTITY  Codesign identity to use. Defaults to ad-hoc signing (-).
+  CODESIGN_IDENTITY  Codesign identity name or SHA-1 fingerprint. Defaults to ad-hoc signing (-).
   PROVISIONING_PROFILE
                      Optional macOS provisioning profile for Keychain-backed Full Control.
                      Requires a matching signing identity.
@@ -150,7 +150,7 @@ if [[ -n "$PROVISIONING_PROFILE" ]]; then
     trap 'rm -rf "$TEMP_DIR"' EXIT
     security cms -D -i "$PROVISIONING_PROFILE" -o "$TEMP_DIR/profile.plist"
     APP_ENTITLEMENTS="$TEMP_DIR/MindRoom.entitlements"
-    python3 - "$TEMP_DIR/profile.plist" "$INFO_PLIST" "$ENTITLEMENTS_PLIST" "$APP_ENTITLEMENTS" \
+    CODESIGN_IDENTITY=$(python3 - "$TEMP_DIR/profile.plist" "$INFO_PLIST" "$ENTITLEMENTS_PLIST" "$APP_ENTITLEMENTS" \
         "$CODESIGN_IDENTITY" "${APPLE_TEAM_ID:-}" "$NOTARIZE" <<'PY'
 import base64
 from datetime import datetime, timezone
@@ -160,6 +160,27 @@ import plistlib
 import re
 import subprocess
 import sys
+
+
+def resolve_identity(identity: str, listing: str) -> str:
+    entries = re.findall(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^\r\n]*)"[ \t]*\r?$', listing, re.M)
+    matches = [fingerprint.upper() for fingerprint, name in entries
+               if identity.upper() == fingerprint.upper() or identity == name]
+    if len(matches) != 1:
+        sys.exit(f"CODESIGN_IDENTITY must match exactly one valid private-key identity (found {len(matches)}).")
+    return matches[0]
+
+
+def signing_certificate(fingerprint: str, listing: bytes) -> bytes:
+    for block in listing.split(b"-----END CERTIFICATE-----")[:-1]:
+        header, marker, pem = block.partition(b"-----BEGIN CERTIFICATE-----")
+        hashes = re.findall(rb"^SHA-1 hash:[ \t]*([0-9A-Fa-f]{40})[ \t]*\r?$", header, re.M)
+        if marker and hashes and hashes[-1].decode().upper() == fingerprint:
+            der = base64.b64decode(b"".join(pem.split()), validate=True)
+            if hashlib.sha1(der, usedforsecurity=False).hexdigest().upper() == fingerprint:
+                return der
+    sys.exit("The certificate for the resolved signing identity was not found in the keychain search list.")
+
 
 profile_path, info_path, base_path, output_path, identity, expected_team, notarize = sys.argv[1:]
 profile = plistlib.loads(Path(profile_path).read_bytes())
@@ -180,10 +201,12 @@ if not isinstance(groups, list) or not (app_id in groups or f"{team}.*" in group
     sys.exit("The macOS provisioning profile does not authorize the app's Keychain access group.")
 if notarize == "1" and "ProvisionedDevices" in profile:
     sys.exit("Notarization requires a distribution profile, not a development profile.")
-pem = subprocess.check_output(["security", "find-certificate", "-a", "-c", identity, "-p"], timeout=15)
-certificates = re.findall(rb"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", pem, re.S)
-profile_hashes = {hashlib.sha256(cert).digest() for cert in profile.get("DeveloperCertificates", [])}
-if not any(hashlib.sha256(base64.b64decode(cert)).digest() in profile_hashes for cert in certificates):
+identities = subprocess.check_output(["security", "find-identity", "-v", "-p", "codesigning"], text=True, timeout=15)
+fingerprint = resolve_identity(identity, identities)
+certificates = subprocess.check_output(["security", "find-certificate", "-a", "-Z", "-p"], timeout=15)
+certificate = signing_certificate(fingerprint, certificates)
+profile_hashes = {hashlib.sha256(cert).digest() for cert in profile["DeveloperCertificates"]}
+if hashlib.sha256(certificate).digest() not in profile_hashes:
     sys.exit("The macOS provisioning profile does not include the signing certificate.")
 
 merged = plistlib.loads(Path(base_path).read_bytes())
@@ -193,7 +216,9 @@ merged.update({
     "keychain-access-groups": [app_id],
 })
 Path(output_path).write_bytes(plistlib.dumps(merged))
+print(fingerprint)
 PY
+    )
 fi
 
 codesign_args() {

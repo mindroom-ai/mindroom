@@ -214,17 +214,6 @@ private struct DesktopPairingIdentity: Encodable {
             Set(values.map { Array($0.utf8) }).sorted { $0.lexicographicallyPrecedes($1) }
                 .map { String(decoding: $0, as: UTF8.self) }
         }
-
-        private var sortFields: [[String]] { [[userID, deviceID, ed25519], allowedRequesterIDs, allowedAgentNames] }
-
-        static func < (lhs: Self, rhs: Self) -> Bool {
-            func precedes(_ left: String, _ right: String) -> Bool { left.utf8.lexicographicallyPrecedes(right.utf8) }
-            for (left, right) in zip(lhs.sortFields, rhs.sortFields) {
-                if left.lexicographicallyPrecedes(right, by: precedes) { return true }
-                if right.lexicographicallyPrecedes(left, by: precedes) { return false }
-            }
-            return false
-        }
     }
 
     let version = 1
@@ -270,12 +259,10 @@ extension DesktopStatus {
               let homeserver = pairing.homeserver, !homeserver.isEmpty,
               let userID = pairing.userID, !userID.isEmpty,
               let deviceID = pairing.deviceID, !deviceID.isEmpty else { return nil }
-        let sorted = controllers.map(DesktopPairingIdentity.Controller.init).sorted(by: <)
         let payload = DesktopPairingIdentity(
             session: .init(homeserver: homeserver, userID: userID, deviceID: deviceID),
-            controllers: sorted.enumerated().compactMap { index, controller in
-                index == 0 || sorted[index - 1] < controller ? controller : nil
-            }
+            // The helper grants control to the first controller, so ordering is part of consent.
+            controllers: controllers.map(DesktopPairingIdentity.Controller.init)
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]

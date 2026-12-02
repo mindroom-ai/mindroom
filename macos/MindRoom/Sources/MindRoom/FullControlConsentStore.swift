@@ -59,17 +59,23 @@ struct KeychainSecItemClient {
 }
 
 struct KeychainFullControlConsentStore: FullControlConsentStore {
-    var client = KeychainSecItemClient()
+    private let client: KeychainSecItemClient
+    private let accessGroup: String?
 
-    var isAvailable: Bool { client.resolveAccessGroup() != nil }
+    init(client: KeychainSecItemClient = KeychainSecItemClient()) {
+        self.client = client
+        accessGroup = client.resolveAccessGroup()
+    }
+
+    var isAvailable: Bool { accessGroup != nil }
 
     private var baseQuery: [String: Any]? {
-        guard let group = client.resolveAccessGroup() else { return nil }
+        guard let accessGroup else { return nil }
         return [
             kSecClass as String: kSecClassGenericPassword,
             // Never fall back to the legacy login Keychain, which does not enforce access groups.
             kSecUseDataProtectionKeychain as String: true,
-            kSecAttrAccessGroup as String: group,
+            kSecAttrAccessGroup as String: accessGroup,
             kSecAttrService as String: "chat.mindroom.menubar.full-control",
             kSecAttrAccount as String: "consent",
             kSecAttrSynchronizable as String: false,
@@ -83,7 +89,7 @@ struct KeychainFullControlConsentStore: FullControlConsentStore {
         var result: CFTypeRef?
         switch client.copyMatching(query as CFDictionary, &result) {
         case errSecItemNotFound: return .notFound
-        case errSecMissingEntitlement, errSecNotAvailable: return .unavailable
+        case errSecMissingEntitlement: return .unavailable
         case errSecSuccess:
             guard let data = result as? Data,
                   let record = try? JSONDecoder().decode(FullControlConsentRecord.self, from: data),
@@ -120,7 +126,7 @@ struct KeychainFullControlConsentStore: FullControlConsentStore {
     private func checkStorageStatus(_ status: OSStatus) throws {
         switch status {
         case errSecSuccess: break
-        case errSecMissingEntitlement, errSecNotAvailable: throw FullControlConsentStoreError.unavailable
+        case errSecMissingEntitlement: throw FullControlConsentStoreError.unavailable
         default: throw FullControlConsentStoreError.storageFailure(status)
         }
     }

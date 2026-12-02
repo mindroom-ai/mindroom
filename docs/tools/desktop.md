@@ -214,7 +214,7 @@ Leases are never saved or renewed automatically, so a restarted bridge is observ
 
 ### Full Control
 
-**Full control of this Mac** in the macOS app gives the paired agent control of every app and the `primary-screen` target with no expiry, until a person turns it off.
+**Full control of this Mac** in the macOS app gives the primary controller's allowed agents control of every app and the `primary-screen` target with no expiry, until a person turns it off.
 Consent is stored in macOS Keychain, bound to the signed and provisioned MindRoom release, not in an app preference or the bridge's setup.
 Unsigned builds and builds without the Keychain entitlement cannot enable Full Control.
 Each time access starts for that pairing, the app grants the running bridge control until revoked over the whole computer, and at launch the app starts access by itself.
@@ -222,7 +222,7 @@ While that grant is live, `list_apps` returns the saved apps, every running app 
 A list too long for one reply keeps `primary-screen` and the apps that fit, and sets `apps_truncated`; the bundle ID of any installed app is valid as `app` even when the list omits it.
 When the grant ends, the bridge is observe-only for the saved apps again, and an action that was still running returns its receipt without a new observation of an app that is no longer saved.
 **Revoke** in the macOS app or its menu ends it at once and clears consent, **Stop Access** ends it until access starts again, and turning the switch off does both.
-Changing any paired controller or its allowed agents or requesters, or removing `primary-screen` from the saved apps, clears consent.
+Changing which controller is primary, changing any paired controller or its allowed agents or requesters, or removing `primary-screen` from the saved apps clears consent.
 Full control does not enable folders, shell commands, or the browser extension, and `mindroom desktop run` does not offer it.
 Only a person at the computer can turn it on; no chat message, agent, or cloud setting can.
 
