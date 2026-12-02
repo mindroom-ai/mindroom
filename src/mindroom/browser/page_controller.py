@@ -177,8 +177,9 @@ async def navigate_tab(
     timeout_ms: int = DEFAULT_TIMEOUT_MS,
     settle_ms: int = DEFAULT_SETTLE_MAX_WAIT_MS,
 ) -> tuple[str, str]:
-    """Navigate one bound tab, settle post-navigation, and return its ``(title, url)``."""
+    """Navigate one bound tab, settle post-navigation, reset snapshot baseline, and return ``(title, url)``."""
     resolved_settle = normalize_settle_ms(settle_ms)
+    tab.snapshot_baseline = None
     async with browser_settle_scope(tab.page, max_wait_ms=resolved_settle):
         await goto_page(tab.page, target_url, timeout_ms=timeout_ms)
     return await tab.page.title(), tab.page.url
@@ -250,6 +251,7 @@ def remove_tab(state: TabRegistryState, target_id: str, *, fallback_active: bool
     """Remove one tab, clean up its staged uploads, and update active_target_id."""
     tab = state.tabs.pop(target_id, None)
     if tab is not None:
+        tab.cdp_session.schedule_close()
         for staging in tab.upload_staging:
             staging.cleanup()
         tab.upload_staging.clear()

@@ -198,6 +198,10 @@ class ExtensionCDPRelay:
                 self._emit_attached(session)
             return dict(session.target_info)
 
+    async def activate_tab(self, chrome_tab_id: int) -> None:
+        """Bring ``chrome_tab_id`` and its browser window to the foreground."""
+        await self._rpc("tabs.activate", {"tabId": chrome_tab_id})
+
     async def remove_tab(self, chrome_tab_id: int) -> None:
         """Close ``chrome_tab_id`` directly via Chrome Tabs API without attaching the debugger."""
         with suppress(ExtensionRPCError):
@@ -442,7 +446,7 @@ class ExtensionCDPRelay:
         async with self._attach_gate:
             rpc_params = {
                 "url": params.get("url") or "about:blank",
-                "active": not bool(params.get("background", False)),
+                "active": params.get("background") is False,
             }
             created = await self._rpc("tabs.create", rpc_params)
             raw_info = created.get("targetInfo") if isinstance(created, dict) else {}

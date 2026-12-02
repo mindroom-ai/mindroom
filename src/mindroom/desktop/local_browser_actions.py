@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
     from playwright.async_api import BrowserContext, Page
 
+_OPEN_ALLOWED_PARAMS = frozenset({"targetUrl", "observation", "focus", "settle_ms", "settleMs"})
 _NAVIGATE_ALLOWED_PARAMS = frozenset({"targetUrl", "targetId", "observation", "settle_ms", "settleMs"})
 _ACT_ALLOWED_PARAMS = frozenset({"request", "targetId", "observation", "settle_ms", "settleMs"})
 _SNAPSHOT_ALLOWED_PARAMS = frozenset(
@@ -94,12 +95,20 @@ class LocalBrowserActionHost(Protocol):
         """List open tabs for status/tabs responses."""
         ...
 
+    async def activate_tab(self, target_id: str, page: Page) -> None:
+        """Explicitly bring ``page`` (and its extension tab/window when applicable) to the front."""
+        ...
+
     async def close_unattached_tab(self, target_id: str | None) -> str | None:
         """Close an unattached extension tab without attaching the debugger, returning its targetId if closed."""
         ...
 
     async def primary_context(self) -> BrowserContext:
         """Return the primary browser context."""
+        ...
+
+    async def open_background_page(self, context: BrowserContext) -> Page:
+        """Open a new tab in the background without stealing active tab focus."""
         ...
 
     async def install_page_route(self, page: Page) -> None:
@@ -125,29 +134,64 @@ class LocalBrowserActionHost(Protocol):
         ...
 
 
+async def _capture_best_effort_observation(tab: pc.BrowserTabState) -> dict[str, Any] | None:
+    try:
+        return await pc.capture_observation_snapshot(tab, max_chars=MAX_RESULT_CHARS)
+    except Exception as exc:
+        return {"snapshotError": str(exc) or type(exc).__name__}
+
+
+def _apply_observation_payload(payload: dict[str, object], obs: dict[str, Any] | None) -> None:
+    if obs is None:
+        return
+    bounded = dict(obs)
+    for key in ("snapshot", "snapshotError"):
+        if isinstance(bounded.get(key), str):
+            bounded[key] = truncate_result_text(bounded[key], max_chars=MAX_RESULT_CHARS)
+    payload.update(bounded)
+
+
 async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
-    """Open a validated URL in a new bridge-owned tab."""
-    reject_unexpected_browser_params(parameters, frozenset({"targetUrl"}))
+    """Open a validated URL in a new bridge-owned tab (background by default unless ``focus=True``)."""
+    reject_unexpected_browser_params(parameters, _OPEN_ALLOWED_PARAMS)
+    focus = optional_browser_bool(parameters, "focus") is True
+    observation = _optional_observation(parameters)
+    settle_ms = _optional_settle_ms(parameters)
+    resolved_settle = pc.DEFAULT_SETTLE_MAX_WAIT_MS if settle_ms is None else settle_ms
     validated_url = await host.validate_url(required_browser_str(parameters, "targetUrl"))
     await host.ensure_started()
 
-    async def do_open() -> tuple[str, str, str]:
+    async def do_open() -> tuple[str, str, str, dict[str, Any] | None]:
         context = await host.primary_context()
-        page = await context.new_page()
+        page = await context.new_page() if focus else await host.open_background_page(context)
         host.owned_pages.add(page)
         target_id = host.registry.register(page, attach_dialog_handler=True)
         if host.mode in {"cdp", "extension"}:
             await host.install_page_route(page)
         host.registry.active_target_id = target_id
-        with suppress(Exception):
-            await page.bring_to_front()
-        await pc.goto_page(page, validated_url, timeout_ms=pc.DEFAULT_TIMEOUT_MS)
-        return target_id, await page.title(), page.url
+        if focus:
+            with suppress(Exception):
+                await host.activate_tab(target_id, page)
+        async with pc.browser_settle_scope(page, max_wait_ms=resolved_settle):
+            await pc.goto_page(page, validated_url, timeout_ms=pc.DEFAULT_TIMEOUT_MS)
+        title, url = await page.title(), page.url
+        tab = host.registry.tabs.get(target_id)
+        obs = (
+            await _capture_best_effort_observation(tab)
+            if tab is not None and pc.normalize_observation(observation) == "snapshot"
+            else None
+        )
+        return target_id, title, url, obs
 
-    target_id, title, url = await host.run_dispatched("open", do_open())
-    return BrowserProviderResult(
-        {**host.base_payload("open", running=True), "targetId": target_id, "title": title, "url": url},
-    )
+    target_id, title, url, obs = await host.run_dispatched("open", do_open())
+    payload: dict[str, object] = {
+        **host.base_payload("open", running=True),
+        "targetId": target_id,
+        "title": title,
+        "url": url,
+    }
+    _apply_observation_payload(payload, obs)
+    return BrowserProviderResult(payload)
 
 
 async def _run_focus(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
@@ -160,7 +204,7 @@ async def _run_focus(host: LocalBrowserActionHost, parameters: dict[str, object]
     )
 
     async def do_focus() -> tuple[str, str]:
-        await tab.page.bring_to_front()
+        await host.activate_tab(resolved_id, tab.page)
         host.registry.active_target_id = resolved_id
         return await tab.page.title(), tab.page.url
 
@@ -179,6 +223,7 @@ async def _run_close(host: LocalBrowserActionHost, parameters: dict[str, object]
     resolved_id, tab = await host.require_bound_tab(requested_id, action="close")
 
     async def do_close() -> None:
+        await tab.cdp_session.close(fast=True)
         await tab.page.close()
         host.owned_pages.discard(tab.page)
         host.registry.remove(resolved_id)
@@ -234,9 +279,7 @@ async def _run_navigate(host: LocalBrowserActionHost, parameters: dict[str, obje
         )
         host.registry.active_target_id = resolved_id
         obs = (
-            await pc.capture_observation_snapshot(tab, max_chars=MAX_RESULT_CHARS)
-            if observation == "snapshot"
-            else None
+            await _capture_best_effort_observation(tab) if pc.normalize_observation(observation) == "snapshot" else None
         )
         return title, url, obs
 
@@ -247,10 +290,7 @@ async def _run_navigate(host: LocalBrowserActionHost, parameters: dict[str, obje
         "title": title,
         "url": url,
     }
-    if obs is not None:
-        if isinstance(obs.get("snapshot"), str):
-            obs = {**obs, "snapshot": truncate_result_text(obs["snapshot"], max_chars=MAX_RESULT_CHARS)}
-        payload.update(obs)
+    _apply_observation_payload(payload, obs)
     return BrowserProviderResult(payload)
 
 
@@ -274,7 +314,7 @@ async def _run_snapshot(host: LocalBrowserActionHost, parameters: dict[str, obje
             compact=optional_browser_bool(parameters, "compact"),
             depth=optional_browser_positive_int(parameters, "depth"),
             selector=optional_browser_str(parameters, "selector"),
-            diff=optional_browser_bool(parameters, "diff") or False,
+            diff=bool(optional_browser_bool(parameters, "diff")),
         ),
     )
     if "snapshot" in snapshot_payload and isinstance(snapshot_payload["snapshot"], str):
@@ -512,9 +552,7 @@ def _build_act_payload(
         extra = {**extra, "result": bounded_result}
         if truncated:
             payload["result_truncated"] = True
-    if "snapshot" in extra and isinstance(extra["snapshot"], str):
-        extra = {**extra, "snapshot": truncate_result_text(extra["snapshot"], max_chars=MAX_RESULT_CHARS)}
-    payload.update(extra)
+    _apply_observation_payload(payload, extra)
     return payload
 
 

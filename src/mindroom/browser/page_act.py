@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.browser.browser_settle import browser_settle_scope
 from mindroom.browser.cdp_targeting import (
@@ -11,6 +11,7 @@ from mindroom.browser.cdp_targeting import (
     dispatch_drag,
     dispatch_fill,
     dispatch_hover,
+    dispatch_scroll,
     dispatch_select,
     dispatch_type,
 )
@@ -24,7 +25,7 @@ from mindroom.browser.page_act_schema import (
     step_raw_refs,
     validate_act_request,
 )
-from mindroom.browser.page_forms import resilient_click, resilient_fill, resilient_select
+from mindroom.browser.page_forms import resilient_fill, resilient_select
 from mindroom.browser.page_snapshot import (
     DEFAULT_TIMEOUT_MS,
     BrowserTabState,
@@ -38,7 +39,7 @@ if TYPE_CHECKING:
 
     from mindroom.browser.cdp_targeting import ResolvedRef
 
-_SETTLING_ACT_KINDS = frozenset({"click", "fill", "type", "press", "select", "drag", "hover"})
+_SETTLING_ACT_KINDS = frozenset({"click", "fill", "type", "press", "select", "drag", "hover", "scroll"})
 
 
 async def evaluate_script(
@@ -51,7 +52,7 @@ async def evaluate_script(
     """Evaluate a JS expression or arrow function on the page or one selected element."""
     try:
         if target is not None and target.needs_cdp_targeting:
-            return await cdp_evaluate(tab.page, target, fn)
+            return await cdp_evaluate(tab.page, target, fn, warm_cdp=tab.cdp_session)
         return await tab.page.evaluate(fn) if selector is None else await tab.page.eval_on_selector(selector, fn)
     except Exception as exc:
         if is_playwright_error(exc) and "Illegal return statement" in str(exc):
@@ -85,18 +86,7 @@ async def _execute_single_act(
 async def _dispatch_click_act(tab: BrowserTabState, request: Mapping[str, Any]) -> dict[str, Any]:
     target = resolve_ref(tab, clean_str(request.get("ref")))
     assert target is not None
-    if target.needs_cdp_targeting:
-        await dispatch_click(tab.page, target, request)
-        return {}
-    assert target.selector is not None
-    click_kwargs: dict[str, Any] = {}
-    if request.get("doubleClick") is True:
-        click_kwargs["click_count"] = 2
-    if (button := clean_str(request.get("button"))) is not None:
-        click_kwargs["button"] = button
-    if isinstance(modifiers := request.get("modifiers"), list):
-        click_kwargs["modifiers"] = [str(m) for m in modifiers]
-    await resilient_click(tab.page, target.selector, click_kwargs=click_kwargs)
+    await dispatch_click(tab.page, target, request, warm_cdp=tab.cdp_session)
     return {}
 
 
@@ -107,13 +97,36 @@ async def _dispatch_type_act(tab: BrowserTabState, request: Mapping[str, Any]) -
     slowly = request.get("slowly") is True
     submit = request.get("submit") is True
     if target.needs_cdp_targeting:
-        await dispatch_type(tab.page, target, text=text, slowly=slowly, submit=submit)
+        await dispatch_type(tab.page, target, text=text, slowly=slowly, submit=submit, warm_cdp=tab.cdp_session)
         return {"text": text}
     assert target.selector is not None
     await resilient_fill(tab.page, target.selector, text, slowly=slowly)
     if submit:
         await tab.page.locator(target.selector).first.press("Enter")
     return {"text": text}
+
+
+async def _dispatch_wait_act(tab: BrowserTabState, request: Mapping[str, Any]) -> dict[str, Any]:
+    time_ms = request.get("timeMs")
+    text = clean_str(request.get("text"))
+    text_gone = clean_str(request.get("textGone"))
+    if isinstance(time_ms, int) and not isinstance(time_ms, bool) and time_ms >= 0:
+        await tab.page.wait_for_timeout(time_ms)
+    elif text is not None:
+        await tab.page.wait_for_selector(f"text={text}", state="visible", timeout=DEFAULT_TIMEOUT_MS)
+    elif text_gone is not None:
+        await tab.page.wait_for_selector(f"text={text_gone}", state="detached", timeout=DEFAULT_TIMEOUT_MS)
+    else:
+        await tab.page.wait_for_timeout(500)
+    return {}
+
+
+async def _dispatch_scroll_act(tab: BrowserTabState, request: Mapping[str, Any]) -> dict[str, Any]:
+    direction = cast("Literal['up', 'down', 'left', 'right']", clean_str(request.get("direction")))
+    raw_pages = request.get("pages")
+    pages = float(raw_pages) if raw_pages is not None else 1.0
+    target = resolve_ref(tab, clean_str(request.get("ref")))
+    return await dispatch_scroll(tab.page, target, direction=direction, pages=pages, warm_cdp=tab.cdp_session)
 
 
 async def _dispatch_fill_act(tab: BrowserTabState, request: Mapping[str, Any]) -> dict[str, Any]:
@@ -127,7 +140,7 @@ async def _dispatch_fill_act(tab: BrowserTabState, request: Mapping[str, Any]) -
         assert target is not None
         value = str(item.get("value", ""))
         if target.needs_cdp_targeting:
-            await dispatch_fill(tab.page, target, value)
+            await dispatch_fill(tab.page, target, value, warm_cdp=tab.cdp_session)
         else:
             assert target.selector is not None
             await resilient_fill(tab.page, target.selector, value)
@@ -154,14 +167,14 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911, PLR0912
     if kind == "hover":
         target = resolve_ref(tab, clean_str(request.get("ref")))
         assert target is not None
-        await dispatch_hover(tab.page, target)
+        await dispatch_hover(tab.page, target, warm_cdp=tab.cdp_session)
         return {}
     if kind == "drag":
         start = resolve_ref(tab, clean_str(request.get("startRef")))
         end = resolve_ref(tab, clean_str(request.get("endRef")))
         assert start is not None
         assert end is not None
-        await dispatch_drag(tab.page, start, end)
+        await dispatch_drag(tab.page, start, end, warm_cdp=tab.cdp_session)
         return {}
     if kind == "select":
         target = resolve_ref(tab, clean_str(request.get("ref")))
@@ -170,30 +183,21 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911, PLR0912
         assert isinstance(values, list)
         str_values = [str(v) for v in values]
         if target.needs_cdp_targeting:
-            await dispatch_select(tab.page, target, str_values)
+            await dispatch_select(tab.page, target, str_values, warm_cdp=tab.cdp_session)
         else:
             assert target.selector is not None
             await resilient_select(tab.page, target.selector, str_values)
         return {"values": values}
     if kind == "fill":
         return await _dispatch_fill_act(tab, request)
+    if kind == "scroll":
+        return await _dispatch_scroll_act(tab, request)
     if kind == "resize":
         width, height = request["width"], request["height"]
         await tab.page.set_viewport_size({"height": height, "width": width})
         return {"width": width, "height": height}
     if kind == "wait":
-        time_ms = request.get("timeMs")
-        text = clean_str(request.get("text"))
-        text_gone = clean_str(request.get("textGone"))
-        if isinstance(time_ms, int) and not isinstance(time_ms, bool) and time_ms >= 0:
-            await tab.page.wait_for_timeout(time_ms)
-        elif text is not None:
-            await tab.page.wait_for_selector(f"text={text}", state="visible", timeout=DEFAULT_TIMEOUT_MS)
-        elif text_gone is not None:
-            await tab.page.wait_for_selector(f"text={text_gone}", state="detached", timeout=DEFAULT_TIMEOUT_MS)
-        else:
-            await tab.page.wait_for_timeout(500)
-        return {}
+        return await _dispatch_wait_act(tab, request)
     if kind == "evaluate":
         fn = clean_str(request.get("fn"))
         assert fn is not None
@@ -202,6 +206,7 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911, PLR0912
             "result": await evaluate_script(tab, fn, target.selector if target is not None else None, target=target),
         }
     assert kind == "close"
+    await tab.cdp_session.close(fast=True)
     await tab.page.close()
     on_close()
     return {}

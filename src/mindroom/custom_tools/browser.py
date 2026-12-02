@@ -128,17 +128,19 @@ _STOPPED_PROFILE_READ_ERROR = (
 
 _ACT_REQUEST_DESCRIPTION = (
     'For action=act only: {"kind":"click","ref":"e1"} or '
-    '{"kind":"batch","steps":[...],"observation":"snapshot"}. '
+    '{"kind":"batch","steps":[...]} or {"kind":"scroll","direction":"down"}. '
     "Kinds: click{ref,doubleClick?,button?,modifiers?}; type{ref,text,submit?,slowly?}; press{key}; hover{ref}; "
-    "drag{startRef,endRef}; select{ref,values}; fill{fields:[{ref|selector,value}]}; resize{width,height}; "
+    "drag{startRef,endRef}; select{ref,values}; fill{fields:[{ref|selector,value}]}; "
+    "scroll{direction:'up'|'down'|'left'|'right',pages?,ref?}; resize{width,height}; "
     'wait{timeMs?|text?|textGone?}; evaluate{fn:"JS expr or arrow (()=>... or el=>...), no bare return",ref?}; '
-    "batch{steps:[<=10 of click|fill|type|press|select|wait|hover],observation?}; "
-    "close{}. Optional observation:'none'|'snapshot'. Refs from browser_read(action='snapshot')."
+    "batch{steps:[<=10 of click|fill|type|press|select|scroll|wait|hover],observation?}; "
+    "close{}. Interactive actions return an incremental snapshot by default (pass observation:'none' to omit; "
+    "evaluate defaults to 'none'). Refs from browser_read(action='snapshot')."
 )
 _OMITTED_READ_PROPERTIES = frozenset({"node", "frame", "labels", "refs", "mode"})
 _DESKTOP_ONLY_READ_PROPERTIES = frozenset({"target", "returnAttachment", "element"})
 _OMITTED_CONTROL_PROPERTIES = frozenset({"node", "inputRef", "element"})
-_DESKTOP_ONLY_CONTROL_PROPERTIES = frozenset({"target"})
+_DESKTOP_ONLY_CONTROL_PROPERTIES = frozenset({"target", "focus"})
 
 
 def _browser_read_description(*, offers_desktop: bool) -> str:
@@ -166,21 +168,23 @@ def _browser_control_description(*, offers_desktop: bool) -> str:
     target_note = (
         "target=host (worker browser; first call auto-shows Computer panel if chat_ui is present, "
         "open_panel(panel='computer') only reopens it). "
-        "target=desktop supports full page control with stable targeting (profile/cdp) or start/stop/open in extension mode."
+        "target=desktop controls the user's browser with full stable targeting (extension, profile, or cdp; "
+        "tabs open in the background unless focus=true)."
         if offers_desktop
         else "First call auto-shows the Computer panel if chat_ui is present "
         "(open_panel(panel='computer') only reopens it)."
     )
     return (
         f"Drive {subject}: start/stop profiles, open URLs or local HTML, focus/close tabs, navigate, "
-        "act (click/type/fill/press/select/drag/wait/evaluate/batch), save PDF, upload files, arm dialogs. "
+        "act (click/type/fill/press/select/drag/scroll/wait/evaluate/batch), save PDF, upload files, arm dialogs. "
         "Use browser_read for status/tabs/snapshot/screenshot/console/help.\n"
         'Examples: {"action":"open","targetUrl":"https://example.org"} | '
         f'{{"action":"open",{host_target}"paths":["page.html"]}} (omit targetUrl, incl. about:blank) | '
         f'{{"action":"act",{host_target}"request":{{"kind":"click","ref":"e1"}}}} | '
-        f'{{"action":"act",{host_target}"observation":"snapshot","request":{{"kind":"batch","steps":[...]}}}}.\n'
-        "Efficiency: use batch (<=10 steps) and observation='snapshot' on act/navigate to cut round trips; "
-        "do not reload the current URL or repeat unchanged actions; stop on the first authoritative signal and verify mutations visibly.\n"
+        f'{{"action":"act",{host_target}"request":{{"kind":"batch","steps":[...]}}}}.\n'
+        "Efficiency: use batch (<=10 steps); open/navigate return full snapshots and interactive act calls return incremental snapshot diffs by default "
+        "(pass observation='none' to omit); do not reload the current URL or repeat unchanged actions; "
+        "stop on the first authoritative signal and verify mutations visibly.\n"
         "Safety (4 tiers): (1) read/navigate freely; (2) prepare drafts/forms; "
         "(3) confirm before irreversible sends, purchases, deletes, or permission changes; "
         "(4) confirm BEFORE typing credentials, secrets, or payment info because typing can transmit immediately. "
@@ -203,7 +207,7 @@ _HOST_CONTROL_PARAM_DESCRIPTIONS: dict[str, str] = {
     "profile": "Profile name (default mindroom).",
     "targetId": "Tab ID (required for focus; defaults to active tab).",
     "timeoutMs": "Upload/dialog timeout (ms).",
-    "observation": "Post-action observation for act/navigate ('none' or 'snapshot' for updated refs after settling).",
+    "observation": "Post-action observation for open/navigate/act ('snapshot' by default for updated refs after settling, 'none' to omit; evaluate defaults to 'none').",
 }
 
 _BROWSER_ACTION_TABLE: tuple[tuple[str, str], ...] = (
@@ -212,26 +216,34 @@ _BROWSER_ACTION_TABLE: tuple[tuple[str, str], ...] = (
     ("stop", "Stop the selected browser profile."),
     ("profiles", "List known browser profiles."),
     ("tabs", "List tabs for the selected browser profile without launching it."),
-    ("open", "Open targetUrl, or one HTML file from paths (host only), in a new tab."),
-    ("focus", "Focus targetId (desktop requires stable targeting)."),
-    ("close", "Close targetId or the active tab (desktop requires stable targeting)."),
-    ("snapshot", "Capture a model-friendly page snapshot and element refs."),
+    (
+        "open",
+        "Open targetUrl, or one HTML file from paths (host only), in a new tab (background by default on desktop "
+        "unless focus=true); returns an initial snapshot unless observation='none'.",
+    ),
+    ("focus", "Focus targetId and bring its tab to the foreground."),
+    ("close", "Close targetId or the active tab."),
+    (
+        "snapshot",
+        "Capture a model-friendly page snapshot and element refs (returns full element list by default; pass diff=true for a compact incremental diff).",
+    ),
     ("screenshot", "Capture a screenshot; host retains it while desktop removes its transient scratch file."),
     (
         "navigate",
-        "Navigate targetId or the active tab to targetUrl; optional observation='snapshot' (desktop requires stable targeting).",
+        "Navigate targetId or the active tab to targetUrl; returns a snapshot unless observation='none'.",
     ),
     ("console", "Read collected console entries."),
-    ("pdf", "Save the selected page as a PDF (desktop requires stable targeting)."),
+    ("pdf", "Save the selected page as a PDF."),
     (
         "upload",
         "Upload browser artifacts, agent workspace files, or att_* attachments (host), or files inside allowed "
-        "desktop folders (desktop with stable targeting), through a selector or ref.",
+        "desktop folders (desktop), through a selector or ref.",
     ),
-    ("dialog", "Arm how the next browser dialog should be handled (desktop requires stable targeting)."),
+    ("dialog", "Arm how the next browser dialog should be handled."),
     (
         "act",
-        "Run request.kind (including batch <=10 steps) on targetId or the active tab; optional observation='snapshot' (desktop requires stable targeting).",
+        "Run request.kind (including scroll and batch <=10 steps) on targetId or the active tab; returns an incremental "
+        "snapshot by default (pass observation='none' to omit; evaluate defaults to 'none').",
     ),
     ("help", "Return this browser action and request-kind table."),
     ("actions", "Alias for help."),
@@ -411,6 +423,7 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
     prompt_text: str | None,
     request: dict[str, Any] | None,
     observation: str | None = None,
+    focus: bool | None = None,
     allow_private_networks: bool,
 ) -> dict[str, object]:
     """Validate and normalize desktop browser parameters for stable-targeted or extension bridges."""
@@ -457,19 +470,25 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
         if normalized_url is None:
             msg = "targetUrl required for action=open"
             raise ValueError(msg)
-        return {
+        parameters: dict[str, object] = {
             "targetUrl": _validate_desktop_browser_url(
                 normalized_url,
                 allow_private_networks=allow_private_networks,
                 stable_targeting=stable_targeting,
             ),
         }
+        if stable_targeting is True:
+            if observation is not None:
+                parameters["observation"] = pc.normalize_observation(observation)
+            if focus is True:
+                parameters["focus"] = True
+        return parameters
     if action == "navigate":
         normalized_url = _clean_str(target_url)
         if normalized_url is None:
             msg = "targetUrl required for action=navigate"
             raise ValueError(msg)
-        parameters: dict[str, object] = {
+        parameters = {
             "targetUrl": _validate_desktop_browser_url(
                 normalized_url,
                 allow_private_networks=allow_private_networks,
@@ -896,15 +915,15 @@ class BrowserTools(Toolkit):
             target: host (worker browser) or desktop (user's browser).
             node: Unsupported compatibility field.
             profile: Host-target profile (default mindroom).
-            targetId: Tab ID (defaults to active tab; omit for all-tab console; desktop requires stable targeting).
-            limit: Snapshot item limit (desktop requires stable targeting).
+            targetId: Tab ID (defaults to active tab; omit for all-tab console).
+            limit: Snapshot item limit.
             maxChars: Snapshot text char limit (0: unlimited on host; desktop keeps its cap).
-            mode: Snapshot mode (desktop requires stable targeting).
-            snapshotFormat: Snapshot format (ai/aria; desktop requires stable targeting).
-            refs: Snapshot refs mode (desktop requires stable targeting).
-            interactive: Interactive-only snapshot filter (desktop requires stable targeting).
-            compact: Compact snapshot output (desktop requires stable targeting).
-            diff: Return compact incremental snapshot diff against previous snapshot (default False; desktop requires stable targeting).
+            mode: Snapshot mode.
+            snapshotFormat: Snapshot format (ai/aria).
+            refs: Snapshot refs mode.
+            interactive: Interactive-only snapshot filter.
+            compact: Compact snapshot output.
+            diff: Return compact incremental snapshot diff against previous snapshot (default False for full element list; pass True for a compact diff).
             depth: Snapshot depth.
             selector: Snapshot root CSS selector.
             frame: Host-target frame selector.
@@ -970,25 +989,27 @@ class BrowserTools(Toolkit):
         promptText: str | None = None,
         request: dict[str, Any] | None = None,
         observation: Literal["none", "snapshot"] | None = None,
+        focus: bool | None = None,
     ) -> str | ToolValue:
         """Drive a live Chromium browser.
 
         Args:
             action: Control action; page interactions use action='act' with request.kind.
-            target: host (worker browser) or desktop (user's browser: full page control with stable targeting; start, stop, open only in extension mode).
+            target: host (worker browser) or desktop (user's browser with full stable targeting across extension, profile, and cdp modes).
             node: Unsupported compatibility field.
             profile: Host-target profile (default mindroom).
             targetUrl: URL for open/navigate (omit when using paths).
-            targetId: Tab ID (required for focus; defaults to active tab; desktop requires stable targeting).
+            targetId: Tab ID (required for focus; defaults to active tab).
             paths: upload (requires ref): workspace/artifact paths or att_* IDs on host (./att_* for literal name), or allowed desktop folder paths on desktop. open (host): 1 local HTML file instead of targetUrl (no local files; relative links don't resolve).
             ref: Element ref or CSS selector (required for upload).
             inputRef: Upload input selector/ref.
             element: CSS selector for element upload.
-            timeoutMs: Upload/dialog timeout in ms (desktop requires stable targeting).
+            timeoutMs: Upload/dialog timeout in ms.
             accept: Accept next dialog.
             promptText: Dialog prompt text.
             request: Action payload for action='act'.
-            observation: Post-action observation for act/navigate ('none' or 'snapshot' for updated refs after settling; desktop requires stable targeting).
+            observation: Post-action observation for open/navigate/act ('snapshot' by default for updated refs after settling, 'none' to omit; evaluate defaults to 'none').
+            focus: Desktop action='open' only: bring the newly opened tab and window to the foreground (default False; tabs open in the background).
 
         Returns:
             JSON-encoded result payload.
@@ -1014,6 +1035,7 @@ class BrowserTools(Toolkit):
             promptText=promptText,
             request=request,
             observation=observation,
+            focus=focus,
         )
 
     async def _dispatch(  # noqa: C901, PLR0915
@@ -1051,6 +1073,7 @@ class BrowserTools(Toolkit):
         promptText: str | None = None,
         request: dict[str, Any] | None = None,
         observation: Literal["none", "snapshot"] | None = None,
+        focus: bool | None = None,
     ) -> str | ToolValue:
         if action in _REFERENCE_ACTIONS:
             return json.dumps(_browser_help_payload(action), sort_keys=True)
@@ -1060,10 +1083,13 @@ class BrowserTools(Toolkit):
         if saveOnly and action != "screenshot":
             msg = "saveOnly is only supported for action=screenshot."
             raise ValueError(msg)
+        if focus is not None and action != "open":
+            msg = "focus is only supported for action=open."
+            raise ValueError(msg)
         if observation is not None:
             pc.normalize_observation(observation)
-            if action not in {"act", "navigate"}:
-                msg = "observation is only supported for action=act and action=navigate."
+            if action not in {"act", "navigate", "open"}:
+                msg = "observation is only supported for action=act, action=navigate, and action=open."
                 raise ValueError(msg)
 
         if self._resolve_target(target=target, node=node) == "desktop":
@@ -1111,9 +1137,13 @@ class BrowserTools(Toolkit):
                 prompt_text=promptText,
                 request=request,
                 observation=observation,
+                focus=focus,
             )
         if returnAttachment:
             msg = "returnAttachment requires target=desktop."
+            raise ValueError(msg)
+        if focus is not None:
+            msg = "focus requires target=desktop."
             raise ValueError(msg)
         profile_name = _clean_str(profile) or _DEFAULT_PROFILE
 
@@ -1146,7 +1176,7 @@ class BrowserTools(Toolkit):
                         raise ValueError(msg)
                     page_html = await asyncio.to_thread(self._read_page_file, paths[0])
                     # The page shows as about:blank, so the result names the file it holds.
-                    opened = await self._open_tab(profile_name, html=page_html)
+                    opened = await self._open_tab(profile_name, html=page_html, observation=observation)
                     return json.dumps({**opened, "path": paths[0]}, sort_keys=True)
                 if target_url is None:
                     msg = "targetUrl required for action=open"
@@ -1157,7 +1187,10 @@ class BrowserTools(Toolkit):
                     allow_private_networks=self._allow_private_networks,
                     allow_loopback=self._worker_display is not None,
                 )
-                return json.dumps(await self._open_tab(profile_name, target_url), sort_keys=True)
+                return json.dumps(
+                    await self._open_tab(profile_name, target_url, observation=observation),
+                    sort_keys=True,
+                )
             if action == "focus":
                 target_id = _clean_str(targetId)
                 if target_id is None:
@@ -1357,6 +1390,7 @@ class BrowserTools(Toolkit):
         prompt_text: str | None,
         request: dict[str, Any] | None,
         observation: str | None = None,
+        focus: bool | None = None,
     ) -> str | ToolValue:
         if self._desktop_target is None and self._credentials_manager is None:
             msg = (
@@ -1385,7 +1419,12 @@ class BrowserTools(Toolkit):
             )
         )
         needs_loopback_probe = normalized_target_url is not None and is_loopback_url_target(normalized_target_url)
-        probe_stable = needs_stable or needs_loopback_probe or (action == "snapshot" and interactive is False)
+        probe_stable = (
+            needs_stable
+            or needs_loopback_probe
+            or (action == "snapshot" and interactive is False)
+            or (action == "open" and (observation is not None or focus is True))
+        )
         # Validate arguments and URLs before any Matrix round trip (including capability probes).
         precheck_stable = True if probe_stable else known_stable
         parameters = await run_browser_tool_url_check(
@@ -1417,6 +1456,7 @@ class BrowserTools(Toolkit):
             prompt_text=prompt_text,
             request=request,
             observation=observation,
+            focus=focus,
             allow_private_networks=self._allow_private_networks,
         )
         if probe_stable:
@@ -1458,6 +1498,7 @@ class BrowserTools(Toolkit):
                     prompt_text=prompt_text,
                     request=request,
                     observation=observation,
+                    focus=focus,
                     allow_private_networks=self._allow_private_networks,
                 )
         now_ms = round(time.time() * 1000)
@@ -1651,19 +1692,21 @@ class BrowserTools(Toolkit):
         target_url: str | None = None,
         *,
         html: str | None = None,
+        observation: str | None = None,
     ) -> dict[str, Any]:
         state = await self._ensure_profile(profile_name)
         page = await state.context.new_page()
         target_id = self._register_tab(state, page)
         # The new tab is current before it loads, so a later call without targetId reaches it even if loading fails.
         await self._activate_tab(state, target_id, page)
-        if html is not None:
-            # Content on about:blank, unlike a file:// page, cannot load or navigate to other local files.
-            await page.set_content(html, wait_until="domcontentloaded", timeout=pc.DEFAULT_TIMEOUT_MS)
-        else:
-            assert target_url is not None
-            await _goto(page, target_url)
-        return {
+        async with pc.browser_settle_scope(page, max_wait_ms=pc.DEFAULT_SETTLE_MAX_WAIT_MS):
+            if html is not None:
+                # Content on about:blank, unlike a file:// page, cannot load or navigate to other local files.
+                await page.set_content(html, wait_until="domcontentloaded", timeout=pc.DEFAULT_TIMEOUT_MS)
+            else:
+                assert target_url is not None
+                await _goto(page, target_url)
+        payload: dict[str, Any] = {
             "action": "open",
             "profile": profile_name,
             "status": "ok",
@@ -1671,6 +1714,25 @@ class BrowserTools(Toolkit):
             "title": await page.title(),
             "url": page.url,
         }
+        if (tab := state.tabs.get(target_id)) is not None:
+            await self._attach_observation_snapshot(payload, tab, observation)
+        return payload
+
+    @staticmethod
+    async def _attach_observation_snapshot(
+        payload: dict[str, Any],
+        tab: pc.BrowserTabState,
+        observation: str | None,
+    ) -> None:
+        if pc.normalize_observation(observation) != "snapshot":
+            return
+        try:
+            obs = await pc.capture_observation_snapshot(tab)
+        except Exception as exc:
+            payload["snapshotError"] = str(exc) or type(exc).__name__
+        else:
+            if obs is not None:
+                payload.update(obs)
 
     async def _focus_tab(self, profile_name: str, target_id: str) -> dict[str, Any]:
         state = await self._ensure_profile(profile_name)
@@ -1687,6 +1749,7 @@ class BrowserTools(Toolkit):
     async def _close_tab(self, profile_name: str, target_id: str | None) -> dict[str, Any]:
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
+        await tab.cdp_session.close(fast=True)
         await tab.page.close()
         pc.remove_tab(state, resolved_target_id)
         return {
@@ -1716,11 +1779,7 @@ class BrowserTools(Toolkit):
             "title": title,
             "url": url,
         }
-        if (
-            pc.normalize_observation(observation) == "snapshot"
-            and (obs := await pc.capture_observation_snapshot(tab)) is not None
-        ):
-            payload.update(obs)
+        await self._attach_observation_snapshot(payload, tab, observation)
         return payload
 
     async def _console(self, profile_name: str, target_id: str | None, level: str | None) -> dict[str, Any]:
@@ -2110,6 +2169,9 @@ class BrowserTools(Toolkit):
         if state is None:
             return
         state.cleanup_required = True
+        warm_sessions = [tab.cdp_session for tab in state.tabs.values()]
+        if warm_sessions:
+            await asyncio.gather(*(session.close(fast=True) for session in warm_sessions), return_exceptions=True)
         try:
             await state.context.close()
         finally:

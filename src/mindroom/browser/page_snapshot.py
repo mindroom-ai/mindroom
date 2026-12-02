@@ -20,6 +20,7 @@ from mindroom.browser.browser_snapshot_models import (
     redact_secrets,
 )
 from mindroom.browser.browser_state_diff import SnapshotBaseline, compute_snapshot_diff
+from mindroom.browser.cdp_session import WarmCDPSession
 from mindroom.browser.cdp_targeting import ResolvedRef, cdp_screenshot, cdp_set_input_files
 
 if TYPE_CHECKING:
@@ -87,7 +88,12 @@ class BrowserTabState:
     upload_staging: list[TemporaryDirectory[str]] = field(default_factory=list)
     upload_staged_bytes: int = 0
     dialog_listener_attached: bool = False
+    cdp_session: WarmCDPSession = field(init=False, repr=False, compare=False)
     _armed_dialog_handler: Callable[[Dialog], Any] | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Initialize the tab's lazy warm CDP session holder."""
+        self.cdp_session = WarmCDPSession(self.page)
 
 
 def clean_str(value: object) -> str | None:
@@ -341,6 +347,7 @@ async def capture_snapshot(
         depth=resolved_depth,
         interactive_only=interactive_only,
         selector=selector,
+        warm_cdp=tab.cdp_session,
     )
     frame_refs: dict[str, weakref.ref[Frame]] = {}
     if cdp_snap is not None:
@@ -451,7 +458,7 @@ async def capture_screenshot(
         image_bytes = await tab.page.screenshot(type=resolved_type, full_page=full_page)
         display_target: str | None = None
     elif target.needs_cdp_targeting:
-        image_bytes = await cdp_screenshot(tab.page, target, image_type=resolved_type)
+        image_bytes = await cdp_screenshot(tab.page, target, image_type=resolved_type, warm_cdp=tab.cdp_session)
         display_target = target.display_target
     elif target.selector is None:
         msg = f"ref {target.ref!r} is not targetable (missing DOM node and CSS selector)"
@@ -524,7 +531,7 @@ async def attach_staged_upload(
     """Apply staged paths to a file input and retain staging until tab/session teardown."""
     try:
         if target is not None and target.needs_cdp_targeting:
-            await cdp_set_input_files(tab.page, target, staged_paths)
+            await cdp_set_input_files(tab.page, target, staged_paths, warm_cdp=tab.cdp_session)
         else:
             resolved_selector = target.selector if target is not None else selector
             if not resolved_selector:
