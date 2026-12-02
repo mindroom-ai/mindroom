@@ -38,6 +38,7 @@ from mindroom.contacts.store import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import ensure_managed_room_power_levels, get_room_membership, invite_to_room
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -47,6 +48,9 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 logger = get_logger(__name__)
+
+# The invite carries no remote turn policy. Apply local ingress denials to the reason it brings here.
+_INBOUND_REQUEST_RESTRICTIONS = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
 
 
 def is_contact_invite(config: Config, runtime_paths: RuntimePaths, agent_name: str, inviter: str) -> bool:
@@ -99,6 +103,11 @@ def _store_request(book: ContactBook, *, record: ContactRecord, agent_name: str)
     """
     for stored in book.contacts:
         if stored.room_id == record.room_id and stored.agent_side(agent_name) is not None:
+            if stored.requester == record.requester and stored.status == "pending" and stored.notice_event_id is None:
+                # An old invite whose notice never landed still starts at this deployment's ingress floor.
+                stored.turn_restrictions = TurnRestrictions.combine(
+                    (stored.resolved_turn_restrictions(), _INBOUND_REQUEST_RESTRICTIONS),
+                ).to_dict()
             # A room whose request was answered or withdrawn is no new request.
             return (stored.model_copy(deep=True), False) if stored.status in {"pending", "active"} else "settled_room"
     for stored in book.contacts:
@@ -171,6 +180,7 @@ async def store_contact_invite(
         origin_thread_id=None,
         room_id=room_id,
         requested_at=datetime.now(UTC),
+        turn_restrictions=_INBOUND_REQUEST_RESTRICTIONS.to_dict(),
     )
     store = partial(_store_request, record=record, agent_name=agent_name)
     stored = await run_blocking_until_complete(update_contacts, runtime_paths, store)

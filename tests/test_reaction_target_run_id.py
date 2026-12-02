@@ -11,7 +11,7 @@ import pytest
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import AI_RUN_METADATA_KEY
+from mindroom.constants import AI_RUN_METADATA_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.conversation_resolver import ConversationResolver, ConversationResolverDeps
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.event_journal import EventClass, EventKind
@@ -24,6 +24,7 @@ from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.relation_lookup import RelationLookup
 from mindroom.reaction_dispatch import ReactionDispatcher, ReactionDispatcherDeps
+from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.turns.facts import IngressFacts
 from tests.bot_helpers import _hook_plugin
 from tests.conftest import bind_runtime_paths, test_runtime_paths
@@ -137,6 +138,7 @@ async def test_reaction_hook_resolves_run_id_without_matrix_reads(
     @hook(EVENT_REACTION_RECEIVED)
     async def record(context: ReactionReceivedContext) -> None:
         seen.append((context.thread_id, context.target_run_id))
+        await context.send_message(_ROOM, "Noted the reaction")
 
     registry = HookRegistryState(HookRegistry.from_plugins([_hook_plugin("reactions", [record])]))
     dispatcher = ReactionDispatcher(
@@ -163,15 +165,21 @@ async def test_reaction_hook_resolves_run_id_without_matrix_reads(
     )
     assert isinstance(reaction, nio.ReactionEvent)
     # The independent, pre-existing thread lookup can contact Matrix; only the run-ID lookup must not.
-    with patch.object(
-        resolver,
-        "resolve_related_event_thread_id_dispatch_snapshot_best_effort",
-        return_value=_THREAD,
+    sender = AsyncMock(return_value="$hook")
+    with (
+        patch.object(resolver, "resolve_related_event_thread_id_dispatch_snapshot_best_effort", return_value=_THREAD),
+        patch.object(dispatcher.deps.hook_context, "send_message", sender),
     ):
         await dispatcher._emit_reaction_hooks(
             nio.MatrixRoom(_ROOM, _OWNER),
             reaction,
-            IngressFacts(reaction.sender, "message", reaction.sender),
+            IngressFacts(
+                reaction.sender,
+                "message",
+                reaction.sender,
+                restrictions=TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})),
+            ),
         )
     assert seen == [(_THREAD, "initial-run")]
+    assert sender.await_args.args[4][TURN_RESTRICTIONS_KEY] == {"denied": [SLACK_WRITE_CAPABILITY]}
     assert not client.mock_calls

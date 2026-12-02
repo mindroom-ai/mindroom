@@ -15,6 +15,7 @@ from mindroom.approval.manager import ApprovalManager, ToolApprovalTransportErro
 from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.approval.response import continuation_target, plan_approval_calls, publish_generation
 from mindroom.approval.transport import ApprovalMatrixTransport, _offload_oversized_full_arguments
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools.contacts import ContactsTools
 from mindroom.entity_resolution import current_entity_id
 from mindroom.event_journal import (
@@ -35,8 +36,9 @@ from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker, RecoveryOutcome
 from mindroom.matrix.large_messages import content_fits_normal_event
 from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from tests.approval_continuation_helpers import approval_continuation
-from tests.conftest import approval_manager_for_test, handle_card_response_for_test, test_runtime_paths
+from tests.conftest import approval_manager_for_test, handle_card_response_for_test, message_origin, test_runtime_paths
 from tests.contacts.test_tools import CAROL, _setup
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
@@ -46,6 +48,10 @@ _ROOM = "!room:example.org"
 _CARD_TYPE = "io.mindroom.tool_approval"
 _CODE = "code@@mindroom_code:example.org"
 _BOOKS = "router@@mindroom_router:example.org"
+_WATCH_RESTRICTIONS = TurnRestrictions(
+    frozenset({AUTOMATION_WRITE_CAPABILITY}),
+    GitHubPRScope("watch", OWNER, "mind_alice", _ROOM, "$thread", "a" * 64),
+)
 
 
 def _bot(name: str, *, device: str | None = None) -> MagicMock:
@@ -160,6 +166,7 @@ async def test_team_turn_card_is_sent_by_team_account(tmp_path: Path) -> None:
     prepared_for: list[str] = []
 
     async def prepare(_room_id: str, _thread_id: str | None, content: dict, sender_entity: str) -> dict:
+        assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
         prepared_for.append(sender_entity)
         return content
 
@@ -184,6 +191,7 @@ async def test_team_turn_card_is_sent_by_team_account(tmp_path: Path) -> None:
         agent_name="member",
         thread_id=None,
         grant_operation=None,
+        turn_restrictions=_WATCH_RESTRICTIONS,
     )
 
     assert card is not None
@@ -548,6 +556,7 @@ async def test_contacts_request_card_preserves_only_a_resolved_display_label(
         entity_name=agent,
         room_id=_ROOM,
         requester_id=OWNER,
+        origin=replace(message_origin(sender_id=OWNER), restrictions=_WATCH_RESTRICTIONS),
         calls=plan.calls,
         state="waiting",
         runtime_generation="gen-test",
@@ -582,9 +591,12 @@ async def test_contacts_request_card_preserves_only_a_resolved_display_label(
         assert settled is not None
         assert settled.calls[0].decision is ApprovalDecision.APPROVED
         assert settled.calls[0].binds_arguments(args)
-        resolved = bot.client.room_send.await_args.kwargs["content"]["m.new_content"]
+        edit = bot.client.room_send.await_args.kwargs["content"]
+        resolved = edit["m.new_content"]
         assert resolved["status"] == "approved"
+        assert edit[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
         for content in (pending.payload, initial, resolved):
+            assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
             assert content["arguments"] == {**args, "reason": "Say hi \u27e6secret-1\u27e7"}
             if named_target:
                 assert content["argument_labels"] == {"target": "Bob's Mind"}
@@ -614,6 +626,7 @@ async def _pause_with_card(owner: PrincipalStore, manager: ApprovalManager) -> N
         entity_name="code",
         room_id=_ROOM,
         thread_id=None,
+        origin=replace(message_origin(), restrictions=_WATCH_RESTRICTIONS),
         calls=(call,),
         state="waiting",
         runtime_generation="runtime-a",
@@ -721,6 +734,7 @@ async def test_a_configured_owner_that_cannot_start_ends_its_paused_turn_with_a_
         assert [(client, content["body"]) for client, content in sent[1:]] == [
             (bots["other"].client, "Requesting agent 'code' could not start and is unavailable."),
         ]
+        assert sent[1][1][TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
     finally:
         await recovery.close()
         await manager.shutdown()
@@ -738,7 +752,7 @@ def _notice_transport(journal: EventJournalStore, bots: dict[str, MagicMock], *p
     )
 
 
-_PAUSED = SimpleNamespace(approval_id="approval-1", room_id=_ROOM, thread_id=None, response_event_id="$reply")
+_PAUSED = approval_continuation(approval_id="approval-1", room_id=_ROOM, thread_id=None, response_event_id="$reply")
 _GONE = "Requesting agent 'gone' is no longer available."
 
 

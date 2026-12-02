@@ -30,8 +30,10 @@ from mindroom.custom_tools.todo_state import (
     parse_todo_item,
     read_json,
     require_string,
+    todo_turn_restrictions_fields,
 )
 from mindroom.logging_config import get_logger
+from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -59,7 +61,7 @@ type _ThreadActivityQuery = Callable[
     Awaitable[ThreadHumanActivity | None],
 ]
 type _TodoPokeSender = Callable[
-    [str, str, str, str | None, str | None, Mapping[str, Any]],
+    [str, str, str, str | None, str | None, Mapping[str, Any], TurnRestrictions],
     Awaitable[str | None],
 ]
 type _StateWarningKey = tuple[str, str]
@@ -137,6 +139,7 @@ class _TodoPokeScope:
     room_id: str
     thread_id: str | None
     actionable_items: tuple[TodoItemSnapshot, ...]
+    turn_restrictions: TurnRestrictions
     latest_actionable_update: datetime
     fingerprint: str
     snapshot: _TodoThreadSnapshot
@@ -329,6 +332,7 @@ def _serialized_items(actionable_items: tuple[TodoItemSnapshot, ...]) -> list[di
             "depends_on": sorted(item.depends_on),
             "assigned_agent": item.assigned_agent,
             "updated_at": item.updated_at.isoformat(),
+            **todo_turn_restrictions_fields(item.turn_restrictions),
         }
         for item in sorted(actionable_items, key=lambda item: item.item_id)
     ]
@@ -418,6 +422,7 @@ def _poke_scopes(
                     room_id=snapshot.room_id,
                     thread_id=snapshot.thread_id,
                     actionable_items=actionable_items,
+                    turn_restrictions=TurnRestrictions.combine(item.turn_restrictions for item in actionable_items),
                     latest_actionable_update=max(item.updated_at for item in actionable_items),
                     fingerprint=_fingerprint(actionable_items),
                     snapshot=snapshot,
@@ -744,6 +749,7 @@ async def _deliver_pokes(
                 scope.thread_id,
                 scope.requester_id,
                 _build_poke_metadata(scope),
+                scope.turn_restrictions,
             )
         except TodoPokeDeliveryUnavailableError:
             logger.debug(

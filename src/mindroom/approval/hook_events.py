@@ -23,12 +23,14 @@ from mindroom.hooks import (
     emit,
 )
 from mindroom.logging_config import get_logger
+from mindroom.turn_restrictions import turn_restrictions_from_trusted_content
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from mindroom.event_journal.approval_signals import ApprovalSignals, ShownCard
     from mindroom.runtime_protocols import OrchestratorRuntime
+    from mindroom.turn_restrictions import TurnRestrictions
 
 logger = get_logger(__name__)
 
@@ -46,7 +48,9 @@ class ApprovalHookEvents:
     runtime: OrchestratorRuntime
     _signals: ApprovalSignals | None = field(default=None, init=False, repr=False)
     _stops: tuple[Callable[[], None], ...] = field(default=(), init=False, repr=False)
-    _pending: asyncio.Queue[tuple[str, ApprovalRequestInfo | ApprovalDecisionInfo, dict[str, str | None]]] = field(
+    _pending: asyncio.Queue[
+        tuple[str, ApprovalRequestInfo | ApprovalDecisionInfo, dict[str, str | None], TurnRestrictions]
+    ] = field(
         default_factory=lambda: asyncio.Queue(maxsize=_MAX_PENDING_EMISSIONS),
         init=False,
         repr=False,
@@ -91,7 +95,8 @@ class ApprovalHookEvents:
         approval_id = card.delivery_id
         try:
             payload = _decision_info(card, card_event_id) if isinstance(card, DecidedCard) else _request_info(card)
-            self._pending.put_nowait((event_name, payload, _scope(card)))
+            restrictions = turn_restrictions_from_trusted_content(card.payload).derived()
+            self._pending.put_nowait((event_name, payload, _scope(card), restrictions))
         except asyncio.QueueFull:
             logger.warning("approval_hook_emission_dropped", event_name=event_name, approval_id=approval_id)
             return
@@ -109,7 +114,7 @@ class ApprovalHookEvents:
 
     async def _run(self) -> None:
         while not self._closed:
-            event_name, payload, scope = await self._pending.get()
+            event_name, payload, scope, restrictions = await self._pending.get()
             approval_id = payload.approval_id
             try:
                 bindings = self.runtime.service_hook_bindings()
@@ -121,10 +126,12 @@ class ApprovalHookEvents:
                     runtime_paths=self.runtime.runtime_paths,
                     correlation_id=f"{event_name}:{approval_id}",
                 )
+                base.update(scope)
+                base["_turn_restrictions"] = restrictions
                 context = (
-                    ApprovalRequestedContext(**base, approval=payload, **scope)
+                    ApprovalRequestedContext(**base, approval=payload)
                     if isinstance(payload, ApprovalRequestInfo)
-                    else ApprovalDecidedContext(**base, decision=payload, **scope)
+                    else ApprovalDecidedContext(**base, decision=payload)
                 )
                 await emit(bindings.registry, event_name, context, should_continue=lambda: not self._closed)
             except asyncio.CancelledError:

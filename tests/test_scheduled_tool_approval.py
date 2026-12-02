@@ -25,7 +25,7 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import TURN_RESTRICTIONS_KEY, resolve_runtime_paths
 from mindroom.custom_tools.scheduler import SchedulerTools
 from mindroom.custom_tools.serper import SerperTools
 from mindroom.custom_tools.thread_model import ThreadModelTools
@@ -81,6 +81,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit, configure_toolkit_functions
+from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY, UNRESTRICTED, TurnRestrictions
 from tests.agent_tool_helpers import detached_policy
 from tests.approval_card_helpers import card_is_terminal, pending_card
 from tests.approval_continuation_helpers import approval_continuation
@@ -136,6 +137,7 @@ _SCHEDULED_CARD = "$scheduled-approval:" + _TASK
 _RECEIPT = "scheduled-receipt:" + _TASK
 _ARGUMENTS: dict[str, object] = {"channel": "U123", "text": "Good morning!"}
 _OTHER_ARGUMENTS: dict[str, object] = {"channel": "U999", "text": "Other"}
+_RESTRICTIONS = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
 
 
 def _manager(journal: EventJournalStore, tmp_path: Path, sent: list[MatrixDelivery]) -> ApprovalManager:
@@ -176,12 +178,14 @@ async def _schedule(
     execute_at: datetime | None = None,
     any_arguments_offered: bool = False,
     approver: str = _REQUESTER,
+    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> bool:
     return await manager.request_scheduled_call_approval(
         _binding(execute_at=execute_at),
         approver_user_id=approver,
         scheduled_for_text="9:00 AM EDT",
         any_arguments_offered=any_arguments_offered,
+        turn_restrictions=turn_restrictions,
     )
 
 
@@ -327,7 +331,7 @@ async def test_scheduling_card_shows_the_stored_call_and_send_time(
     manager = _manager(journal, tmp_path, sent)
     execute_at = datetime(2030, 1, 2, 14, 0, tzinfo=UTC)
     try:
-        assert await _schedule(manager, execute_at=execute_at)
+        assert await _schedule(manager, execute_at=execute_at, turn_restrictions=_RESTRICTIONS)
         [card] = sent
         assert card.stage is DeliveryStage.INITIAL
         assert card.thread_id == _THREAD
@@ -336,6 +340,7 @@ async def test_scheduling_card_shows_the_stored_call_and_send_time(
         assert card.payload["approval_target"] == "scheduled_call"
         assert card.payload["scheduled_task_id"] == _TASK
         assert card.payload["scheduled_for"] == "2030-01-02T14:00:00+00:00"
+        assert card.payload[TURN_RESTRICTIONS_KEY] == {"denied": [SLACK_WRITE_CAPABILITY]}
         assert card.payload["expires_at"] == "2030-01-02T14:00:00+00:00"
         assert card.payload["body"] == "🔒 Approval required: post_slack_message (scheduled for 9:00 AM EDT)"
         assert "auto_approve_options" not in card.payload
@@ -1270,6 +1275,7 @@ async def test_schedule_tool_call_stores_the_call_and_keeps_its_arguments_out_of
     context = replace(
         _tool_context(config),
         target=MessageTarget.resolve(room_id="!room:localhost", thread_id="$thread", reply_to_event_id="$answered"),
+        turn_restrictions=_RESTRICTIONS,
     )
     request = AsyncMock(return_value=True)
     task_runtime = scheduled_task_runtime(runtime_paths_for(config), scheduling_bot(context.client), config=config)
@@ -1318,6 +1324,7 @@ async def test_schedule_tool_call_stores_the_call_and_keeps_its_arguments_out_of
     assert kwargs["approver_user_id"] == "@user:localhost"
     assert kwargs["scheduled_for_text"] == "2030-01-02 14:00 UTC"
     assert kwargs["any_arguments_offered"] is True
+    assert kwargs["turn_restrictions"] == _RESTRICTIONS
     start.assert_called_once()
     assert record.owner_id == context.client.user_id
     assert start.call_args.kwargs["owner_id"] == context.client.user_id
@@ -2176,7 +2183,8 @@ async def test_live_function_runs_once_under_the_runs_tool_call_policy(
 ) -> None:
     """The stored call runs once through the live function and the run's policy, off the event loop, in this turn."""
     journal = journal_database()
-    manager = _manager(journal, tmp_path, [])
+    sent: list[MatrixDelivery] = []
+    manager = _manager(journal, tmp_path, sent)
     runs: list[dict[str, object]] = []
     hooked: list[tuple[str, str | None]] = []
 
@@ -2188,9 +2196,15 @@ async def test_live_function_runs_once_under_the_runs_tool_call_policy(
     try:
         await _armed(manager)
 
-        result = await _run(manager, agent)
+        result = await _run(
+            manager,
+            agent,
+            context=replace(_turn_context(_code_config()), turn_restrictions=_RESTRICTIONS),
+        )
 
         assert result == "sent"
+        [receipt] = [delivery for delivery in sent if delivery.delivery_id == _RECEIPT]
+        assert receipt.payload[TURN_RESTRICTIONS_KEY] == {"denied": [SLACK_WRITE_CAPABILITY]}
         assert [{key: run[key] for key in ("channel", "text")} for run in runs] == [_ARGUMENTS]
         assert runs[0]["thread"] != threading.get_ident()
         assert hooked == [("run_scheduled_call", "call-1"), ("post_slack_message", f"scheduled-{_TASK}")]

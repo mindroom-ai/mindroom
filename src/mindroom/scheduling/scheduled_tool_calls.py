@@ -217,7 +217,12 @@ async def run_scheduled_call(  # noqa: PLR0911 - one refusal per broken conditio
     if isinstance(prepared, str):
         return _refused(task_id, prepared)
     function, arguments_text, approver_id = prepared
-    claimed = await manager.claim_scheduled_call(call, arguments_json=arguments_text, approver_user_id=approver_id)
+    claimed = await manager.claim_scheduled_call(
+        call,
+        arguments_json=arguments_text,
+        approver_user_id=approver_id,
+        turn_restrictions=context.turn_restrictions,
+    )
     if claimed is None:
         return _refused(task_id, _RUNTIME_NOT_READY)
     if isinstance(claimed, str):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -20,6 +21,7 @@ from mindroom.thread_summary.state import THREAD_SUMMARY_MAX_LENGTH
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
+from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY, TurnRestrictions
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
@@ -108,9 +110,10 @@ async def test_thread_summary_tool_requires_runtime_context() -> None:
 
 @pytest.mark.asyncio
 async def test_set_thread_summary_defaults_to_context_room_and_thread() -> None:
-    """The tool should default to the current room and resolved thread context."""
+    """The tool uses the current room, resolved thread, and turn restrictions."""
     tool = ThreadSummaryTools()
-    context = _make_context(thread_id="$ctx-thread:localhost")
+    restrictions = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    context = replace(_make_context(thread_id="$ctx-thread:localhost"), turn_restrictions=restrictions)
 
     with (
         patch(
@@ -158,6 +161,7 @@ async def test_set_thread_summary_defaults_to_context_room_and_thread() -> None:
         entity_name=context.agent_name,
         membership_index=context.require_agent_reply_memberships(),
         pin=True,
+        turn_restrictions=restrictions,
     )
 
 
@@ -193,6 +197,7 @@ async def test_set_thread_summary_returns_helper_summary() -> None:
         entity_name=context.agent_name,
         membership_index=context.require_agent_reply_memberships(),
         pin=True,
+        turn_restrictions=context.turn_restrictions,
     )
 
 
@@ -256,6 +261,7 @@ async def test_set_thread_summary_normalizes_explicit_thread_id() -> None:
         entity_name=context.agent_name,
         membership_index=context.require_agent_reply_memberships(),
         pin=True,
+        turn_restrictions=context.turn_restrictions,
     )
 
 

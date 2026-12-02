@@ -16,6 +16,7 @@ from mindroom.thread_summary.automatic import maybe_generate_thread_summary
 from mindroom.thread_summary.schedule import should_queue_thread_summary as should_queue_thread_summary_check
 from mindroom.timing import timed
 from mindroom.tool_system.events import strip_visible_tool_markers
+from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -43,6 +44,7 @@ class ResponseOutcome:
     response_target: MessageTarget | None = None
     thread_summary_message_count_hint: int | None = None
     thread_summary_entity_name: str | None = None
+    turn_restrictions: TurnRestrictions = UNRESTRICTED
 
     @property
     def session_id(self) -> str | None:
@@ -328,5 +330,6 @@ async def apply_post_response_effects(
             DeliveredResponse(
                 event_id=response_event_id,
                 body=_delivered_body(final_delivery_outcome),
+                turn_restrictions=outcome.turn_restrictions.derived(),
             ),
         )

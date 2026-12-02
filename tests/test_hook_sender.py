@@ -20,6 +20,7 @@ from mindroom.constants import (
     MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY,
     ORIGINAL_SENDER_KEY,
     SOURCE_KIND_KEY,
+    TURN_RESTRICTIONS_KEY,
 )
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -57,6 +58,12 @@ from mindroom.response_payload_preparation import DispatchPayloadInputs
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, ResponseAction
 from mindroom.turn_record import TurnRecord
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from mindroom.turns.dispatch import TurnDispatcher
 from tests.access_schema_support import (
     refresh_memberships,
@@ -343,6 +350,37 @@ async def test_hook_context_send_message_supports_multiple_hook_sends(tmp_path: 
             False,
         ),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", ["absent", "null", "scoped"])
+async def test_hook_send_combines_restrictions_and_drops_caller_or_envelope_scope(tmp_path: Path, caller: str) -> None:
+    """Even ordinary hook sends keep all denials without mutating caller metadata or relaying authority."""
+    sender = AsyncMock(return_value="$sent")
+    context = _message_received_context(tmp_path, message_sender=sender)
+    envelope = context.envelope
+    scope = GitHubPRScope("source", envelope.requester_id, "code", envelope.room_id, "$thread", "1" * 64)
+    trusted = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    context = replace(
+        context,
+        envelope=replace(envelope, origin=replace(envelope.origin, restrictions=trusted)),
+        _turn_restrictions=TurnRestrictions(frozenset({"example:write"})),
+    )
+    extra: dict[str, object] = {"custom": True}
+    expected = {AUTOMATION_WRITE_CAPABILITY, "example:write"}
+    if caller != "absent":
+        expected.add(SLACK_WRITE_CAPABILITY)
+        extra[TURN_RESTRICTIONS_KEY] = (
+            None if caller == "null" else TurnRestrictions(frozenset(expected), scope).to_dict()
+        )
+    original = extra.copy()
+
+    assert await context.send_message(envelope.room_id, "follow-up", extra_content=extra) == "$sent"
+
+    sent = sender.await_args.args[4]
+    assert sent[TURN_RESTRICTIONS_KEY] == {"denied": sorted(expected)}
+    assert sent["custom"] is True
+    assert extra == original
 
 
 @pytest.mark.asyncio

@@ -26,9 +26,16 @@ from mindroom.custom_tools.todo_poke import (
     scan_todo_pokes,
     todo_poke_policy,
 )
+from mindroom.custom_tools.todo_state import parse_todo_item
 from mindroom.entity_resolution import current_entity_id
 from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.matrix.message_builder import markdown_to_html
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.conftest import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
@@ -135,6 +142,7 @@ def _deps(
         thread_id: str | None,
         requester_id: str | None,
         metadata: Mapping[str, Any],
+        _turn_restrictions: TurnRestrictions,
     ) -> str | None:
         sent.append((room_id, body, thread_id))
         if sent_requesters is not None:
@@ -267,6 +275,7 @@ async def test_scan_routes_room_io_through_assigned_candidates(tmp_path: Path) -
         thread_id: str | None,
         _requester_id: str | None,
         _metadata: Mapping[str, Any],
+        _turn_restrictions: TurnRestrictions,
     ) -> str:
         send_calls.append((agent_name, room_id, body, thread_id))
         return "$event"
@@ -319,6 +328,7 @@ async def test_scan_skips_only_room_without_joined_candidate(tmp_path: Path) -> 
         _thread_id: str | None,
         _requester_id: str | None,
         _metadata: Mapping[str, Any],
+        _turn_restrictions: TurnRestrictions,
     ) -> str:
         send_calls.append((agent_name, room_id))
         return "$event"
@@ -361,6 +371,7 @@ async def test_unavailable_delivery_does_not_consume_attempt_or_cooldown(tmp_pat
         _thread_id: str | None,
         _requester_id: str | None,
         _metadata: Mapping[str, Any],
+        _turn_restrictions: TurnRestrictions,
     ) -> str:
         sender_calls.append(agent_name)
         if agent_name == "code":
@@ -1001,6 +1012,52 @@ async def test_fingerprint_includes_hidden_items_and_cooldown_precedes_repoke(tm
 
 
 @pytest.mark.asyncio
+async def test_existing_poke_fingerprint_still_matches_until_actionable_denials_change(tmp_path: Path) -> None:
+    """Policy-only changes to actionable items repoke, preserving pre-policy dedup for unrestricted work."""
+    items = [
+        _item("first"),
+        _item("second"),
+        {**_item("waiting", status="waiting"), "turn_restrictions": {"denied": ["unrelated:write"]}},
+    ]
+    _write_thread(tmp_path, "scope", items=items)
+    old_hash = "2317b80a9b36dc60ce25fa5495142560998745ec98686420847438ababb6be03"
+    state = {
+        "scopes": {
+            '["code","!room:localhost","$thread"]': {
+                "last_poked_at": (_NOW - timedelta(hours=1)).timestamp(),
+                "last_delivered_at": (_NOW - timedelta(hours=1)).timestamp(),
+                "last_fingerprint": old_hash,
+            },
+        },
+    }
+    (tmp_path / "poke_state.json").write_text(json.dumps(state), encoding="utf-8")
+    deps, _, _ = _deps(tmp_path)
+    sender = AsyncMock(return_value="$poke")
+    deps = replace(deps, sender=sender)
+    policy = TodoPokePolicy(quiet_seconds=0)
+
+    assert await scan_todo_pokes(policy, deps) == 0
+    sender.assert_not_awaited()
+    items[0]["turn_restrictions"] = TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        GitHubPRScope("watch", _AGENT_REQUESTER, "code", "!room:localhost", "$thread", "0" * 64),
+    ).to_dict()
+    items[1]["turn_restrictions"] = {"denied": [SLACK_WRITE_CAPABILITY]}
+    _write_thread(tmp_path, "scope", items=items)
+    assert await scan_todo_pokes(policy, deps) == 1
+    sender.assert_awaited_once()
+    assert sender.await_args.args[-1] == TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
+    )
+
+
+def test_present_null_todo_restrictions_fail_closed() -> None:
+    """A populated but null restrictions field is not legacy unrestricted work."""
+    item = parse_todo_item({**_item("bad-policy"), "turn_restrictions": None})
+    assert item.turn_restrictions == TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
+
+
+@pytest.mark.asyncio
 async def test_delivery_outcome_time_owns_cooldown(tmp_path: Path) -> None:
     """Slow room state and send I/O must not make the cooldown expire early."""
     todo_root = tmp_path / "todo"
@@ -1022,9 +1079,10 @@ async def test_delivery_outcome_time_owns_cooldown(tmp_path: Path) -> None:
         thread_id: str | None,
         requester_id: str | None,
         metadata: Mapping[str, Any],
+        turn_restrictions: TurnRestrictions,
     ) -> str | None:
         current_time[0] += timedelta(minutes=20)
-        return await base_deps.sender(agent_name, room_id, body, thread_id, requester_id, metadata)
+        return await base_deps.sender(agent_name, room_id, body, thread_id, requester_id, metadata, turn_restrictions)
 
     deps = replace(
         base_deps,

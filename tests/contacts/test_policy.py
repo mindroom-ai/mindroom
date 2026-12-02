@@ -6,11 +6,12 @@ import asyncio
 import json
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.contacts.parties import remote_party
 from mindroom.contacts.policy import (
     _CONTACT_RULES_QUESTION_ID,
@@ -34,6 +35,7 @@ from mindroom.hooks import (
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY, TurnRestrictions
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     install_model_providers,
@@ -298,14 +300,22 @@ async def test_no_hooks_no_judge_sends(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_hook_that_leaves_the_text_alone_sends_it_unrewritten(tmp_path: Path) -> None:
-    """A hook that only looks at the message does not mark it as rewritten."""
+    """A hook may send an audit message with the turn's denials without rewriting the checked message."""
     config, paths = _config(tmp_path)
+    sender = AsyncMock(return_value="$audit")
 
     @hook(EVENT_CONTACT_BEFORE_SEND)
     async def looker(ctx: ContactBeforeSendContext) -> None:
-        del ctx
+        await ctx.send_message("!audit:localhost", "Checked a contact message")
 
-    assert await _check(_tool_context(config, paths, looker)) == ContactVerdict("send", "Dinner at eight?")
+    context = _tool_context(config, paths, looker)
+    context = replace(
+        context,
+        hooks=replace(context.hooks, message_sender=sender),
+        turn_restrictions=TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})),
+    )
+    assert await _check(context) == ContactVerdict("send", "Dinner at eight?")
+    assert sender.await_args.args[4][TURN_RESTRICTIONS_KEY] == {"denied": [SLACK_WRITE_CAPABILITY]}
 
 
 @pytest.mark.asyncio

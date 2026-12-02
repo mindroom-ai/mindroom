@@ -26,8 +26,10 @@ from mindroom.custom_tools.todo_state import (
     locked_update_json,
     no_write,
     read_json,
+    read_todo_turn_restrictions,
     state_root,
     todo_item,
+    todo_turn_restrictions_fields,
     todos_path,
 )
 from mindroom.custom_tools.todo_template_render import render_trusted_template, render_workspace_template
@@ -40,6 +42,7 @@ from mindroom.path_confinement import (
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.skills import workspace_entry_names
+from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -258,17 +261,24 @@ def _would_create_cycle(items_by_id: dict[str, dict[str, Any]], item_id: str, ne
     return False
 
 
-def _newly_unblocked(items: list[dict[str, Any]], changed_id: str) -> list[dict[str, Any]]:
+def _terminal_transition_message(
+    items: list[dict[str, Any]],
+    completed_id: str,
+    restrictions: TurnRestrictions,
+) -> str:
+    """Propagate denials to direct dependents and report the ones now actionable."""
     items_by_id = {item["id"]: item for item in items}
-    unblocked: list[dict[str, Any]] = []
+    unblocked: list[str] = []
     for item in items:
-        if item["status"] != "open":
+        if completed_id not in item.get("depends_on", []):
             continue
-        if changed_id not in item.get("depends_on", []):
-            continue
+        # Inherit denials even if still blocked, without changing who requested the dependent.
+        if restrictions.is_restricted:
+            combined = TurnRestrictions.combine((read_todo_turn_restrictions(item), restrictions))
+            item.update(todo_turn_restrictions_fields(combined))
         if is_actionable(item, items_by_id):
-            unblocked.append(item)
-    return unblocked
+            unblocked.append(f"`{item['id']}` {item['title']}")
+    return "\nNow unblocked: " + ", ".join(unblocked) if unblocked else ""
 
 
 def _templates_dir() -> Path:
@@ -871,7 +881,9 @@ class TodoTools(Toolkit):
         assignee_error = _assignee_error(assigned_agent, _configured_agent_names())
         if assignee_error is not None:
             return assignee_error
-        requester_id = _runtime_context().requester_id
+        ctx = _runtime_context()
+        requester_id = ctx.requester_id
+        turn_restrictions = ctx.turn_restrictions.derived()
 
         def create_plan(data: dict[str, Any]) -> list[dict[str, Any]]:
             _ensure_thread_state(data, room_id, thread_id)
@@ -887,6 +899,7 @@ class TodoTools(Toolkit):
                     assigned_agent=assigned_agent,
                     requester_id=requester_id,
                     now=now,
+                    turn_restrictions=turn_restrictions,
                 )
                 data["items"].append(item)
                 created.append(item)
@@ -936,7 +949,9 @@ class TodoTools(Toolkit):
         assignee_error = _assignee_error(resolved_agent, _configured_agent_names())
         if assignee_error is not None:
             return assignee_error
-        requester_id = _runtime_context().requester_id
+        ctx = _runtime_context()
+        requester_id = ctx.requester_id
+        turn_restrictions = ctx.turn_restrictions.derived()
 
         def create_item(data: dict[str, Any]) -> dict[str, Any] | NoWriteResult:
             _ensure_thread_state(data, room_id, thread_id)
@@ -955,6 +970,7 @@ class TodoTools(Toolkit):
                 requester_id=requester_id,
                 now=now,
                 status=status,
+                turn_restrictions=turn_restrictions,
             )
             data["items"].append(item)
             data["updated_at"] = now
@@ -1057,7 +1073,9 @@ class TodoTools(Toolkit):
             return "Title cannot be empty."
         if not path.exists():
             return f"Todo `{todo_id}` not found."
-        requester_id = _runtime_context().requester_id
+        ctx = _runtime_context()
+        requester_id = ctx.requester_id
+        turn_restrictions = ctx.turn_restrictions.derived()
 
         def do_update(data: dict[str, Any]) -> str | NoWriteResult:  # noqa: C901, PLR0911, PLR0912
             _ensure_thread_state(data, room_id, thread_id)
@@ -1094,8 +1112,12 @@ class TodoTools(Toolkit):
                 fields["assigned_agent"] = new_agent
             if not fields:
                 return no_write("No fields to update.")
-            if item.get("requester_id") == requester_id and all(
-                item.get(key) == value for key, value in fields.items()
+            existing_restrictions = read_todo_turn_restrictions(item)
+            next_restrictions = TurnRestrictions.combine((existing_restrictions, turn_restrictions))
+            if (
+                item.get("requester_id") == requester_id
+                and existing_restrictions == next_restrictions
+                and all(item.get(key) == value for key, value in fields.items())
             ):
                 return no_write("No changes.")
 
@@ -1103,17 +1125,15 @@ class TodoTools(Toolkit):
             now = _now_iso()
             status_changed = bool(status) and item["status"] != status
             item.update(fields, requester_id=requester_id, updated_at=now)
+            item.update(todo_turn_restrictions_fields(next_restrictions))
             if status_changed:
                 item["completed_at"] = now if status == "done" else None
             data["updated_at"] = now
-            unblocked_message = ""
-            if status_changed and status in TERMINAL_STATUSES:
-                unblocked = _newly_unblocked(data["items"], todo_id)
-                if unblocked:
-                    names = ", ".join(
-                        f"`{unblocked_item['id']}` {unblocked_item['title']}" for unblocked_item in unblocked
-                    )
-                    unblocked_message = f"\nNow unblocked: {names}"
+            unblocked_message = (
+                _terminal_transition_message(data["items"], todo_id, next_restrictions)
+                if status_changed and status in TERMINAL_STATUSES
+                else ""
+            )
             changes = ", ".join(
                 f"title='{value}'" if key == "title" else f"{'assigned' if key == 'assigned_agent' else key}={value}"
                 for key, value in fields.items()
@@ -1161,7 +1181,9 @@ class TodoTools(Toolkit):
             assignee_error = _assignee_error(assignee, configured_agents)
             if assignee_error is not None:
                 return assignee_error
-        requester_id = _runtime_context().requester_id
+        ctx = _runtime_context()
+        requester_id = ctx.requester_id
+        turn_restrictions = ctx.turn_restrictions.derived()
 
         def apply_template(data: dict[str, Any]) -> list[dict[str, Any]]:
             _ensure_thread_state(data, room_id, thread_id)
@@ -1177,6 +1199,7 @@ class TodoTools(Toolkit):
                     assigned_agent=assignee,
                     requester_id=requester_id,
                     now=now,
+                    turn_restrictions=turn_restrictions,
                 )
                 for new_id, template_todo, assignee in zip(new_ids, rendered_template["todos"], assignees, strict=True)
             ]

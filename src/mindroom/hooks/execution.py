@@ -22,6 +22,7 @@ from mindroom.matrix.guarded_rooms import detached_room_guard_context
 from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
 from mindroom.timing import elapsed_ms_since
 from mindroom.tool_system.tool_environment import ToolEnvironment
+from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions
 from mindroom.workflow_runs.limits import validate_max_cost_usd
 
 from .context import (
@@ -223,7 +224,7 @@ def _bind_hook_context(
     context: HookContext,
 ) -> HookContext:
     """Return the copy of ``context`` one hook receives, under that hook's plugin name, settings, and logger."""
-    replacement_kwargs: dict[str, object] = {
+    replacement_kwargs: dict[str, Any] = {
         "plugin_name": hook.plugin_name,
         "settings": deepcopy(hook.settings),
         "logger": _context_logger(hook),
@@ -439,6 +440,7 @@ def judgment_observation(
     thread_id: str | None = None,
     turn_id: str | None = None,
     parent_turn_id: str | None = None,
+    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> AbstractContextManager[None]:
     """Observe judgments in this scope without waiting for plugin hooks or sharing request authority."""
     event = EVENT_JUDGMENT_COMPLETED
@@ -466,8 +468,9 @@ def judgment_observation(
             thread_id=thread_id,
             turn_id=turn_id,
             parent_turn_id=parent_turn_id,
+            _turn_restrictions=turn_restrictions.derived(),
         )
-        # Carry restrictions only. emit owns the depth increment and cap.
+        # Keep the room guards in the detached task. emit owns the depth increment and cap.
         detached = detached_room_guard_context()
         detached.run(_EMIT_DEPTH.set, _EMIT_DEPTH.get())
         task = create_background_task(
@@ -489,6 +492,7 @@ def bot_judgment_observation(
     room_id: str,
     thread_id: str | None,
     turn_id: str | None = None,
+    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> AbstractContextManager[None]:
     """Observe a bot's judgments before it has installed a tool runtime context."""
     if not support.registry.has_hooks(EVENT_JUDGMENT_COMPLETED):
@@ -503,6 +507,7 @@ def bot_judgment_observation(
         room_id=room_id,
         thread_id=thread_id,
         turn_id=turn_id,
+        turn_restrictions=turn_restrictions,
     )
 
 
@@ -784,7 +789,8 @@ async def _emit_serial_transform(
     current_draft = context.draft
     for hook in await _eligible_hooks(registry, event_name, context):
         hook_draft = deepcopy(current_draft) if copy_on_write else current_draft
-        hook_context = cast("_TransformContext", _bind_hook_context(registry, hook, replace(context, draft=hook_draft)))
+        context_with_draft = replace(context, draft=cast("Any", hook_draft))
+        hook_context = cast("_TransformContext", _bind_hook_context(registry, hook, context_with_draft))
         try:
             invocation = await _invoke_hook(hook, hook_context)
         except asyncio.CancelledError:

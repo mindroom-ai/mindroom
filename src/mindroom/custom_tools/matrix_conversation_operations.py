@@ -317,6 +317,7 @@ class MatrixMessageOperations:
                     known_latest_thread_event_id=known_latest_thread_event_id,
                     transaction_id=f"{intent.transaction_id}-title" if intent is not None else None,
                     already_normalized=True,
+                    turn_restrictions=context.turn_restrictions,
                 )
         except Exception as exc:
             error_detail = (
@@ -540,12 +541,14 @@ class MatrixMessageOperations:
             return contact_verdict
         if contact_verdict is not None:
             reaction = contact_verdict.text
+        content = build_reaction_content(event_id, reaction)
+        content.update(turn_restrictions_extra_content(context.turn_restrictions, derived=True))
         with _policy_approved(contact_verdict):
             response = await send_room_event_result(
                 context.client,
                 room_id,
                 "m.reaction",
-                build_reaction_content(event_id, reaction),
+                content,
                 operation="matrix_message_react",
             )
         if isinstance(response, nio.RoomSendResponse):

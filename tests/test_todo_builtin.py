@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import uuid
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -28,6 +29,13 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    UNRESTRICTED,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
@@ -459,6 +467,61 @@ def test_normalized_noop_update_keeps_timestamps(tmp_path: Path) -> None:
             == "No changes."
         )
     assert _read_todos(config) == before
+
+
+def test_todo_update_can_only_add_denials(tmp_path: Path) -> None:
+    """Even an otherwise unchanged update can add denials; later unrestricted writes cannot erase them."""
+    config = _config(tmp_path)
+    tool = _todo(config)
+    ctx = _tool_context(config)
+    automation = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    slack = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    with tool_runtime_context(replace(ctx, turn_restrictions=automation)):
+        tool.todo(action="add", title="Review")
+    item_id = _read_todos(config)["items"][0]["id"]
+
+    with tool_runtime_context(replace(ctx, turn_restrictions=slack)):
+        assert tool.todo(action="update", todo_id=item_id, title="Review").startswith("Updated")
+        after = _read_todos(config)
+        assert tool.todo(action="update", todo_id=item_id, title="Review") == "No changes."
+    assert _read_todos(config) == after
+    with tool_runtime_context(ctx):
+        tool.todo(action="update", todo_id=item_id, title="Review again")
+    item = _read_todos(config)["items"][0]
+    assert item["title"] == "Review again"
+    assert item["turn_restrictions"] == {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]}
+
+
+@pytest.mark.parametrize("status", ["done", "cancelled"])
+def test_terminal_todo_propagates_denials_to_all_direct_dependents(tmp_path: Path, status: str) -> None:
+    """Completing a restricted prerequisite propagates its denials even to waiting and still-blocked work."""
+    config = _config(tmp_path)
+    tool = _todo(config)
+    ctx = _tool_context(config)
+    automation = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    slack = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    with tool_runtime_context(replace(ctx, turn_restrictions=automation)):
+        tool.todo(action="add", title="Prerequisite")
+    first_id = _read_todos(config)["items"][0]["id"]
+
+    with tool_runtime_context(replace(ctx, turn_restrictions=slack, requester_id="@alice:localhost")):
+        tool.todo(action="add", title="Another prerequisite")
+        other_id = _read_todos(config)["items"][1]["id"]
+        tool.todo(action="add", title="Ready afterward", depends_on=first_id)
+        tool.todo(action="add", title="Still blocked", depends_on=f"{first_id},{other_id}")
+        tool.todo(action="add", title="Waiting", depends_on=first_id, status="waiting")
+    before = _read_todos(config)["items"]
+
+    with tool_runtime_context(ctx):
+        result = tool.todo(action="update", todo_id=first_id, status=status)
+    assert result.endswith(f"Now unblocked: `{before[2]['id']}` Ready afterward")
+    items = _read_todos(config)["items"]
+    assert items[1] == before[1]
+    for original, dependent in zip(before[2:], items[2:], strict=True):
+        assert dependent == {
+            **original,
+            "turn_restrictions": {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]},
+        }
 
 
 def test_update_todo_assignee_rules(tmp_path: Path) -> None:
@@ -1484,12 +1547,19 @@ def test_workspace_template_is_not_read_through_a_replaced_workspace(tmp_path: P
     assert not _todos_path(config, room_id="!room:localhost", thread_id="$thread-root").exists()
 
 
-def test_every_creation_path_stores_one_item_shape(tmp_path: Path) -> None:
+@pytest.mark.parametrize("restricted", [False, True], ids=["unrestricted", "scoped-pr-turn"])
+def test_every_creation_path_stores_one_item_shape(tmp_path: Path, restricted: bool) -> None:
     """Plan, add, and template items persist the same keys, in the same file encoding, so readers see one shape."""
     config = _config(tmp_path)
     tool = _todo(config)
 
-    with tool_runtime_context(_tool_context(config)):
+    restrictions = UNRESTRICTED
+    if restricted:
+        restrictions = TurnRestrictions(
+            frozenset({AUTOMATION_WRITE_CAPABILITY}),
+            GitHubPRScope("watch", "@user:localhost", "code", "!room:localhost", "$thread-root", "0" * 64),
+        )
+    with tool_runtime_context(replace(_tool_context(config), turn_restrictions=restrictions)):
         tool.todo(action="plan", tasks="[high] Design API")
         tool.todo(action="add", title="Write tests", priority="low")
         tool.todo(
@@ -1505,6 +1575,8 @@ def test_every_creation_path_stores_one_item_shape(tmp_path: Path) -> None:
     items = cast("list[dict[str, object]]", state["items"])
     assert len(items) > 2
     for item in items:
+        if restricted:
+            assert item.pop("turn_restrictions") == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
         assert set(item) == {
             "id",
             "title",

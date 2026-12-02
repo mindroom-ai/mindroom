@@ -15,7 +15,7 @@ import yaml
 
 from mindroom.agents import create_agent
 from mindroom.config.resolution import agent_policy, agent_tool_facts
-from mindroom.constants import SKIP_MENTIONS_KEY
+from mindroom.constants import SKIP_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.contacts import flow
 from mindroom.contacts.store import ContactParty, ContactRecord, contact_room_ids, read_contacts, update_contacts
 from mindroom.custom_tools.contacts import ContactsTools
@@ -28,6 +28,13 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    UNRESTRICTED,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     make_conversation_reader_mock,
@@ -142,6 +149,8 @@ def _context(
     requester_id: str,
     runtime: _Runtime | None = None,
     origin: MessageTarget = _ORIGIN,
+    *,
+    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> ToolRuntimeContext:
     return make_test_tool_runtime_context(
         agent_name=agent_name,
@@ -153,6 +162,7 @@ def _context(
         relations=make_relation_lookup(),
         conversation_reader=make_conversation_reader_mock(),
         orchestrator=None if runtime is None else runtime.orchestrator,
+        turn_restrictions=turn_restrictions,
     )
 
 
@@ -173,11 +183,12 @@ async def _request(
     requester_id: str = OWNER,
     target: str = "mind_bob",
     origin: MessageTarget = _ORIGIN,
+    turn_restrictions: TurnRestrictions = UNRESTRICTED,
     **options: Any,  # noqa: ANN401
 ) -> ContactRecord:
     fields: dict[str, Any] = {"reason": "Plan the dinner", "rules": None, "tools": None, "party": "agent"}
     _actor, record, _asked = await flow.request_contact(
-        _context(config, paths, agent_name, requester_id, runtime, origin),
+        _context(config, paths, agent_name, requester_id, runtime, origin, turn_restrictions=turn_restrictions),
         agent_name,
         target=target,
         **(fields | options),
@@ -261,6 +272,7 @@ async def test_request_records_pending_and_posts_notice_with_txn_id(tmp_path: Pa
     assert send.await_args.kwargs == {"transaction_id": f"contact-request-{record.id}"}
     assert content["msgtype"] == "m.notice"
     assert content[SKIP_MENTIONS_KEY] is True
+    assert TURN_RESTRICTIONS_KEY not in content
     # The notice asks for a reply, so MindRoom Chat lists it as a conversation and marks its room unread.
     assert content["io.mindroom.conversation"] is True
     assert "m.relates_to" not in content
@@ -353,18 +365,30 @@ async def test_a_person_without_a_personal_agent_here_is_refused_before_anything
 async def test_repeat_request_returns_existing_and_reposts_missing_notice(tmp_path: Path) -> None:
     """A pending or active pair is returned from either side; a notice that never landed is posted again.
 
-    The requester's retry also moves the answer to the thread it asked again from.
+    The requester's retry moves the answer to the thread it asked again from, but cannot drop denials.
     """
     config, paths = _setup(tmp_path)
     runtime = _runtime()
+    first_policy = TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        GitHubPRScope("github", OWNER, "mind_alice", ORIGIN_ROOM, ORIGIN_THREAD, "0" * 64),
+    )
     with _delivered(None), pytest.raises(ValueError, match=r"could not be posted"):
-        await _request(config, paths, runtime)
+        await _request(config, paths, runtime, turn_restrictions=first_policy)
     (missing,) = _stored(paths)
     assert missing.notice_event_id is None
+    assert missing.turn_restrictions == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
 
     retry_origin = MessageTarget.resolve(room_id="!retry:example.org", thread_id="$retry", reply_to_event_id="$again")
     with _delivered("$late") as send:
-        again = await _request(config, paths, runtime, reason="Another reason", origin=retry_origin)
+        again = await _request(
+            config,
+            paths,
+            runtime,
+            reason="Another reason",
+            origin=retry_origin,
+            turn_restrictions=TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})),
+        )
         reverse = await _request(
             config,
             paths,
@@ -379,9 +403,12 @@ async def test_repeat_request_returns_existing_and_reposts_missing_notice(tmp_pa
     assert (again.origin_room_id, again.origin_thread_id) == ("!retry:example.org", "$retry")
     assert [record.reason for record in _stored(paths)] == ["Another reason"]
     assert _stored(paths) == [again]
-    assert "Another reason" in str(send.await_args)
+    assert again.turn_restrictions == {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]}
     assert reverse.id == missing.id
     send.assert_awaited_once()
+    content = send.await_args.args[2]
+    assert "Reason: Another reason" in content["body"]
+    assert content[TURN_RESTRICTIONS_KEY] == again.turn_restrictions
     assert send.await_args.kwargs == {"transaction_id": f"contact-request-{missing.id}"}
 
     _activate(paths, missing.id)

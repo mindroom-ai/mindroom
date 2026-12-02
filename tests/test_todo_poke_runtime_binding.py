@@ -25,6 +25,7 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     SOURCE_KIND_KEY,
     TODO_POKE_CONTENT_KEY,
+    TURN_RESTRICTIONS_KEY,
 )
 from mindroom.custom_tools.todo_poke import (
     ThreadHumanActivity,
@@ -50,6 +51,7 @@ from mindroom.scheduling.tasks import ScheduledWorkflow
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, SNOOZED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE
 from mindroom.turn_policy import TurnPolicy
 from mindroom.turn_record import TurnRecord
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from tests.authorization_helpers import make_test_turn_policy_deps
 from tests.conftest import bind_runtime_paths, make_conversation_reader_mock, runtime_paths_for, test_runtime_paths
 from tests.identity_helpers import entity_ids
@@ -474,6 +476,10 @@ async def test_poke_applies_assignee_access_policy_to_human_requester(tmp_path: 
         "items": [{"id": "t1", "title": "Review audit", "priority": "medium"}],
         "total_count": 1,
     }
+    turn_restrictions = TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        GitHubPRScope("watch", "@alice:localhost", "secret", "!room:localhost", None, "0" * 64),
+    )
     with patch("mindroom.matrix.client_delivery.send_message_result", new=send_message_result):
         for requester_id in ("@alice:localhost", "@mallory:localhost", None):
             await coordinator._send_poke(
@@ -483,6 +489,7 @@ async def test_poke_applies_assignee_access_policy_to_human_requester(tmp_path: 
                 None,
                 requester_id,
                 poke_metadata,
+                turn_restrictions,
             )
 
     config.defaults.enable_streaming = False
@@ -529,8 +536,10 @@ async def test_poke_applies_assignee_access_policy_to_human_requester(tmp_path: 
         mindroom_user_id(config, runtime_paths),
     ]
     assert [content[TODO_POKE_CONTENT_KEY] for content in sent_contents] == [poke_metadata] * 3
+    assert all(content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]} for content in sent_contents)
     authorized_facts = validator.classify(authorized_event, room_id=room.room_id)
     assert authorized_facts.lane_requester_id == "@alice:localhost"
+    assert authorized_facts.restrictions == turn_restrictions.derived()
     assert await validator.precheck_event(room, authorized_event, authorized_facts)
     # A human who may not address the assignee gets no turn from the poke.
     assert not await validator.precheck_event(
@@ -540,6 +549,7 @@ async def test_poke_applies_assignee_access_policy_to_human_requester(tmp_path: 
     )
     internal_facts = validator.classify(internal_event, room_id=room.room_id)
     assert internal_facts.lane_requester_id == secret_id
+    assert internal_facts.restrictions == turn_restrictions.derived()
     assert await validator.precheck_event(room, internal_event, internal_facts)
     turn_store.record_turn.assert_awaited_once_with(
         TurnRecord.create([unauthorized_event.event_id]),

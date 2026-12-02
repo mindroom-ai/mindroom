@@ -62,6 +62,7 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     set_thread_tags_if_empty,
 )
+from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, turn_restrictions_from_trusted_content
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Sequence
@@ -332,6 +333,7 @@ async def _apply_initial_tags(
     room_id: str,
     thread_id: str,
     tags: Sequence[str],
+    turn_restrictions: TurnRestrictions,
 ) -> None:
     """Best-effort apply generated tags only when no manual or concurrent tags exist."""
     set_by = client.user_id
@@ -344,6 +346,7 @@ async def _apply_initial_tags(
             thread_id,
             tags,
             set_by=set_by,
+            turn_restrictions=turn_restrictions,
         )
     except ThreadTagsPermissionError as exc:
         # A room setting, not a fault: warn once per room; automatic tags are best-effort on Pass 2.
@@ -417,6 +420,7 @@ async def _deliver_generated_summary(
     authorize_human: Callable[[str], bool],
     projected_state: SummaryState,
     is_enrichment_pass: bool,
+    turn_restrictions: TurnRestrictions,
 ) -> bool:
     """Apply initial tags, then independently deliver the generated summary.
 
@@ -446,7 +450,7 @@ async def _deliver_generated_summary(
         return False
 
     if is_enrichment_pass and generated.tags:
-        await _apply_initial_tags(client, room_id, thread_id, generated.tags)
+        await _apply_initial_tags(client, room_id, thread_id, generated.tags, turn_restrictions)
     # Pass 2 always finalizes title stability regardless of best-effort tag-write outcome.
     initial_enrichment_complete: bool | None = True if is_enrichment_pass else None
 
@@ -461,6 +465,7 @@ async def _deliver_generated_summary(
             conversation_reader,
             initial_enrichment_complete=initial_enrichment_complete,
             generated_at=generated_at,
+            turn_restrictions=turn_restrictions,
         )
     except Exception:
         logger.exception("Thread summary send failed", room_id=room_id, thread_id=thread_id)
@@ -714,6 +719,7 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
     entity_name: str,
     membership_index: AgentReplyMembershipIndex,
     retitle: bool = False,
+    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> None:
     """Generate an early summary, then one final title check with one-shot initial tags, then stop.
 
@@ -829,6 +835,11 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
             return
 
         # Both passes post, even when keeping the title, to record the new count or finalize initial enrichment.
+        inherited = TurnRestrictions.combine(
+            turn_restrictions_from_trusted_content(message.content)
+            for message in state.ordinary_messages
+            if message.sender in trusted_sender_ids
+        )
         finalized = await _deliver_generated_summary(
             client,
             room_id,
@@ -841,6 +852,9 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
             authorize_human=authorize_human,
             projected_state=state,
             is_enrichment_pass=is_enrichment_pass,
+            turn_restrictions=TurnRestrictions.combine(
+                (turn_restrictions, inherited, delivered_response.turn_restrictions if delivered_response else None),
+            ).derived(),
         )
         if finalized:
             baselines.mark_finalized(room_id, thread_id)

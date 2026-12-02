@@ -119,6 +119,7 @@ class ReactionDispatcher:
             agent_name=self.deps.agent_name,
             target_entity_name=target_entity_name,
             _turn_rerunner=rerunner,
+            _turn_restrictions=facts.restrictions,
         )
         # The registry live after the lookup: a plugin reload during it replaces the hooks that run.
         await emit(self.deps.hook_context.registry, EVENT_REACTION_RECEIVED, context)

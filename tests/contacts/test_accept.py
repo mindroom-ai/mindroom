@@ -16,7 +16,7 @@ import structlog
 import yaml
 
 from mindroom.bot_room_lifecycle import BotRoomLifecycle, BotRoomLifecycleDeps
-from mindroom.constants import ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY
+from mindroom.constants import ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.contacts import flow
 from mindroom.contacts.store import _contacts_path, contact_room_ids, update_contacts
 from mindroom.contacts.turns import _ContactAdmission, contact_admission, contact_room
@@ -28,6 +28,12 @@ from mindroom.matrix.personal_room_store import personal_room_record_path
 from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    UNRESTRICTED,
+    TurnRestrictions,
+)
 from tests.conftest import TEST_PASSWORD, make_matrix_client_mock
 from tests.contacts.test_tools import (
     BOB_ROOM,
@@ -111,9 +117,11 @@ async def _accept(
     requester_id: str = CO_OWNER,
     rules: str | None = None,
     tools: list[str] | None = None,
+    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> ContactRecord:
+    context = _context(config, paths, agent_name, requester_id, runtime, turn_restrictions=turn_restrictions)
     return await flow.accept_contact(
-        flow.tool_actor(_context(config, paths, agent_name, requester_id, runtime), agent_name),
+        flow.tool_actor(context, agent_name),
         contact_id,
         rules=rules,
         tools=tools,
@@ -319,7 +327,8 @@ async def test_accept_kicks_off_requesting_agent_as_its_owner(tmp_path: Path) ->
     """
     config, paths = _setup(tmp_path)
     runtime = _runtime()
-    record = await _pending(config, paths, runtime)
+    request_policy = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    record = await _pending(config, paths, runtime, turn_restrictions=request_policy)
     log_contexts = []
 
     async def send(*_args: object, **_kwargs: object) -> str:
@@ -328,7 +337,13 @@ async def test_accept_kicks_off_requesting_agent_as_its_owner(tmp_path: Path) ->
 
     runtime.sent("mind_alice").side_effect = send
     with _matrix(), bound_log_context(room_id=BOB_ROOM, thread_id="$accepting"):
-        await _accept(config, paths, runtime, record.id)
+        await _accept(
+            config,
+            paths,
+            runtime,
+            record.id,
+            turn_restrictions=TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})),
+        )
 
     assert log_contexts == [{"room_id": ORIGIN_ROOM, "thread_id": ORIGIN_THREAD}]
     runtime.sent("mind_alice").assert_awaited_once_with(
@@ -336,7 +351,10 @@ async def test_accept_kicks_off_requesting_agent_as_its_owner(tmp_path: Path) ->
         "@mind_alice mind_bob accepted your contact request. Continue the task in the contact room: Plan the dinner",
         ORIGIN_THREAD,
         f"native:contacts:{record.id}",
-        {ORIGINAL_SENDER_KEY: OWNER},
+        {
+            ORIGINAL_SENDER_KEY: OWNER,
+            TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]},
+        },
         trigger_dispatch=True,
         mentions=[current_entity_id("mind_alice", paths).full_id],
     )
@@ -366,12 +384,21 @@ async def test_a_person_requester_hears_from_the_accepting_agent_only_in_a_room_
     config, paths = _setup(tmp_path)
     runtime = _runtime()
     to_bob = await _pending(config, paths, runtime, party="me")
-    to_carol = await _pending(config, paths, runtime, party="me", target="mind_carol")
+    request_policy = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    to_carol = await _pending(config, paths, runtime, party="me", target="mind_carol", turn_restrictions=request_policy)
     runtime.bots["mind_carol"].current_joined_room_ids.return_value = frozenset({ORIGIN_ROOM})
 
     with _matrix() as matrix, _delivered() as send:
         await _accept(config, paths, runtime, to_bob.id)
-        await _accept(config, paths, runtime, to_carol.id, agent_name="mind_carol", requester_id=CAROL)
+        await _accept(
+            config,
+            paths,
+            runtime,
+            to_carol.id,
+            agent_name="mind_carol",
+            requester_id=CAROL,
+            turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})),
+        )
 
     first = matrix.create.await_args_list[0]
     assert first.args == (runtime.clients["mind_bob"], f"{OWNER} ↔ Bob's Mind")
@@ -385,6 +412,7 @@ async def test_a_person_requester_hears_from_the_accepting_agent_only_in_a_room_
     assert content["formatted_body"] == f"<p>{body}</p>\n"
     assert content["m.relates_to"]["event_id"] == ORIGIN_THREAD
     assert (content["m.mentions"], content[SKIP_MENTIONS_KEY]) == ({}, True)
+    assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]}
 
 
 @pytest.mark.asyncio

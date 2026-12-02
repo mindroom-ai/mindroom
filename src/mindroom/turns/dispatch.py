@@ -642,6 +642,7 @@ class TurnDispatcher:
                     entity_name=self.deps.agent_name,
                     membership_index=self.deps.runtime.agent_reply_memberships,
                     delivered_response=None,
+                    turn_restrictions=turn.facts.restrictions,
                 ),
                 name=f"passive_thread_summary_{room_id}_{thread_id}",
                 owner=self.deps.runtime,
@@ -651,7 +652,8 @@ class TurnDispatcher:
         """Return a routed turn with its steward's prompt, the route's text or its long-text file's, or None while unread."""
         if not turn.facts.routed_event_ids:
             return turn
-        content, body = turn.event.source["content"], turn.event.body
+        content = turn.event.source["content"]
+        body: str | None = turn.event.body
         if prompt_file := content.get(ROUTE_PROMPT_FILE_KEY):
             content = await self.deps.normalizer.long_text_content(prompt_file)
             body = content.get("body")
@@ -917,7 +919,7 @@ class TurnDispatcher:
         # 2. Detach notices from PendingEvents and clear dispatcher cleanup so gate
         #    cancellation cannot release notices owned by the live response_task.
         if own_notices:
-            response_task.add_done_callback(lambda _task, held=own_notices: _release_notices(held))
+            response_task.add_done_callback(lambda _task: _release_notices(own_notices))
         detach_notices()
         started_wait = asyncio.ensure_future(response_started.wait())
         try:
@@ -972,6 +974,7 @@ class TurnDispatcher:
                 correlation_id=route_event.event_id,
                 room_id=turn.room.room_id,
                 thread_id=prepared.dispatch.target.resolved_thread_id,
+                turn_restrictions=turn.facts.restrictions,
             ):
                 return await execute_router_relay(
                     self.deps,

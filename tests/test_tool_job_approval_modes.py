@@ -51,6 +51,7 @@ from mindroom.tool_jobs.control import (
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import (
+    JOB_TURN_RESTRICTIONS_KEY,
     PRE_EXECUTION_APPROVAL_KEY,
     BackgroundJob,
     BackgroundOutcome,
@@ -67,6 +68,7 @@ from mindroom.tool_system.tool_function import (
     ToolFunction,
     ToolGate,
 )
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 from tests.conftest import FakeApprovalTransport
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
@@ -250,6 +252,7 @@ class _Cards:
     calls: list[tuple[str, str]] = field(default_factory=list)
     # The reply event each card names as the one whose call started its job.
     reply_events: list[str | None] = field(default_factory=list)
+    turn_restrictions: list[TurnRestrictions] = field(default_factory=list)
     transport: FakeApprovalTransport = field(default_factory=FakeApprovalTransport)
 
     async def request_background_approval(
@@ -259,6 +262,7 @@ class _Cards:
         owner_kind: str,
         tool_name: str,
         arguments: dict[str, object],
+        turn_restrictions: TurnRestrictions,
         entity_name: str | None = None,
         grant_operation: ApprovalOperation | None = None,
         response_event_id: str | None = None,
@@ -273,6 +277,7 @@ class _Cards:
         self.toolkits.append(origin.toolkit_name)
         self.grants.append((entity_name, grant_operation))
         self.explicit_confirmations.append(explicit_confirmation)
+        self.turn_restrictions.append(turn_restrictions)
         self.posted.set()
         return await asyncio.shield(self.decision)
 
@@ -1365,6 +1370,7 @@ async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
         for tool in tools
     ]
     owner = job_owner()
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
     decided: list[tuple[bool, str | None]] = []
 
     async def operation() -> BackgroundOutcome:
@@ -1383,7 +1389,14 @@ async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
         return BackgroundOutcome("completed", "ok")
 
     try:
-        _, claim = await runtime.start("job-1", tool_name="t", depth=0, adapter={}, owner=owner, operation=operation)
+        _, claim = await runtime.start(
+            "job-1",
+            tool_name="t",
+            depth=0,
+            adapter={JOB_TURN_RESTRICTIONS_KEY: restrictions.to_dict()},
+            owner=owner,
+            operation=operation,
+        )
         await runtime.wait("job-1", owner=owner, depth=0, claim=claim)
     finally:
         await runtime.shutdown()
@@ -1394,3 +1407,24 @@ async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
         ("parent", None),
     ]
     assert cards.explicit_confirmations == [False, False, True]
+    assert cards.turn_restrictions == [restrictions] * 3
+
+
+@pytest.mark.asyncio
+async def test_a_missing_job_cannot_ask_for_approval(tmp_path: Path) -> None:
+    """Refuse without entering the approval wait when there is no retained job to supply its policy."""
+    runtime = MagicMock(spec=ToolJobRuntime)
+    runtime.retained_job.return_value = None
+    result = await ask_job_approvals(
+        runtime,
+        "gone",
+        (ToolExecution(tool_call_id="call", tool_name="t", tool_args={}),),
+        (ApprovalCall(tool_call_id="call", tool_name="t", invoking_agent="child", expires_at_ns=1),),
+        owner=job_owner(),
+        config=Config(),
+        runtime_paths=_runtime_paths(tmp_path),
+        response_event_id=None,
+    )
+    assert result == ((False, "The background job is no longer available."),)
+    runtime.retained_job.assert_called_once_with("gone")
+    runtime.set_awaiting_approval.assert_not_awaited()

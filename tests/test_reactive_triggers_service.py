@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field
 from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import nio
@@ -608,6 +608,97 @@ async def test_thread_tag_live_observer_transitions_edits_and_rearming(tmp_path:
     assert due[2].trigger_id == "tr_added_repeat"
     assert due[2].dedupe_key == "$tag_add_5"
     assert store.get_thread_checkpoint("tr_removed_repeat").tag_present is True  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["live", "restore"])
+@pytest.mark.parametrize("transition", ["added", "removed"])
+@pytest.mark.parametrize("authorship", ["human", "managed", "unknown"])
+async def test_watch_thread_relay_keeps_authenticated_denials(
+    tmp_path: Path,
+    mode: str,
+    transition: Literal["added", "removed"],
+    authorship: str,
+) -> None:
+    """Firing denials come from the authenticated tag or write receipt, never its set_by claim."""
+    config, runtime_paths = _make_config(tmp_path)
+    accounts = MatrixState.load(runtime_paths=runtime_paths)
+    accounts.add_account("agent_research", "renamed_research", "pw", domain="localhost")
+    save_matrix_state(accounts, runtime_paths)
+    bot = _make_fake_bot()
+    store = ReactiveTriggerStore(runtime_paths)
+    service = ReactiveTriggerService(
+        runtime_paths=runtime_paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": bot},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    rule = _thread_tag_rule("tr_denials", transition=transition)
+    present = transition == "added"
+    store.create_trigger(
+        rule,
+        initial_checkpoint=ThreadCheckpoint(tag_present=not present, state_event_id="$initial", updated_at=time.time()),
+    )
+    restrictions = TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        GitHubPRScope(
+            "github",
+            _OWNER,
+            "research",
+            _ROOM_A,
+            _THREAD_A,
+            "0" * 64,
+        ),
+    )
+    source = _tag_state_source(
+        present=present,
+        event_id="$changed",
+        sender=_OWNER if authorship == "human" else "@renamed_research:localhost",
+    )
+    if authorship == "unknown":
+        del source["sender"]
+    if present:
+        source["content"][TURN_RESTRICTIONS_KEY] = restrictions.to_dict()
+    else:
+        assert source["content"] == {}
+
+    if mode == "live" and not present and authorship == "managed":
+        async with service.track_tag_removal(_ROOM_A, restrictions) as on_removed:
+            observing = asyncio.create_task(service.observe_state_event(_ROOM_A, source))
+            await asyncio.sleep(0)
+            assert not observing.done()
+            on_removed("$changed")
+        await observing
+    elif mode == "live":
+        await service.observe_state_event(_ROOM_A, source)
+    else:
+        events = [_member_state_source()]
+        if present or authorship != "unknown":
+            events.append(source)
+        bot.client.room_get_state = AsyncMock(return_value=nio.RoomGetStateResponse(events, _ROOM_A))
+        await service.restore_room(bot, _ROOM_A)
+
+    expected = (
+        (AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY)
+        if not present and (authorship == "unknown" or (mode == "restore" and authorship == "managed"))
+        else (AUTOMATION_WRITE_CAPABILITY,)
+        if authorship == "managed"
+        else ()
+    )
+    [firing] = store.list_due_firings()
+    assert firing.event.denied_capabilities == expected
+    sent = _build_dispatch_content(
+        rule=rule,
+        firing=firing,
+        triage_reason=None,
+        thread_event_id=_THREAD_A,
+        latest_thread_event_id=_THREAD_A,
+        per_fire_root=False,
+        config=config,
+        runtime_paths=runtime_paths,
+    )
+    assert sent.get(TURN_RESTRICTIONS_KEY) == (None if not expected else {"denied": list(expected)})
 
 
 @pytest.mark.asyncio

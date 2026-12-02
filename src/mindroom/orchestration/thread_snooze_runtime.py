@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -10,7 +11,7 @@ import nio
 
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.logging_config import get_logger
-from mindroom.requester_identity import is_human_requester_id
+from mindroom.requester_identity import is_human_requester_id, is_persisted_managed_entity_id
 from mindroom.room_settings import seed_room_settings
 from mindroom.room_steward import room_poster, room_steward
 from mindroom.thread_snooze import (
@@ -29,10 +30,9 @@ from mindroom.thread_tags import (
     ThreadTagsPermissionError,
     get_thread_tag_content,
     get_thread_tags,
-    parse_thread_tag_record,
     remove_thread_tag,
-    snooze_until,
 )
+from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -42,6 +42,8 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.reactive_triggers.service import ReactiveTriggerService
+    from mindroom.thread_tags import ThreadTagRecord
 
 
 logger = get_logger(__name__)
@@ -55,6 +57,7 @@ class ThreadSnoozeRuntimeCoordinator:
     runtime_paths: RuntimePaths
     config_provider: Callable[[], Config]
     bots: Callable[[], Mapping[str, AgentBot]]
+    reactive_triggers: ReactiveTriggerService | None = None
     _runtime: ThreadSnoozeRuntime = field(init=False)
     _loop: SupervisedLoop = field(init=False)
     _restored_rooms: set[str] = field(default_factory=set, init=False)
@@ -81,10 +84,19 @@ class ThreadSnoozeRuntimeCoordinator:
         await asyncio.gather(*retries, return_exceptions=True)
         await self._loop.stop()
 
-    def snoozed(self, room_id: str, thread_root_id: str, *, until: datetime, note: str | None, set_by: str) -> None:
+    def snoozed(
+        self,
+        room_id: str,
+        thread_root_id: str,
+        *,
+        until: datetime,
+        note: str | None,
+        set_by: str,
+        turn_restrictions: TurnRestrictions = UNRESTRICTED,
+    ) -> None:
         """Index a snooze this runtime just wrote, mentioning its setter on wake when that is a person."""
         mention = None if self._is_bot(set_by) else set_by
-        self._runtime.track(Snooze(room_id, thread_root_id, until, note, mention))
+        self._runtime.track(Snooze(room_id, thread_root_id, until, note, mention, turn_restrictions.derived()))
 
     def unsnoozed(self, room_id: str, thread_root_id: str) -> None:
         """Drop a snooze this runtime just removed."""
@@ -106,6 +118,7 @@ class ThreadSnoozeRuntimeCoordinator:
             source,
             is_bot=self._is_bot,
             is_mindroom_account=self._is_mindroom_account,
+            is_managed_sender=self._is_persisted_managed_sender,
         )
 
     def _apply_state_event(self, room_id: str, parsed: tuple[str, Snooze | None]) -> None:
@@ -179,6 +192,9 @@ class ThreadSnoozeRuntimeCoordinator:
         """Return whether MindRoom runs this account: an agent, team, the router, or the internal user."""
         return self._is_bot(user_id) and user_id not in self.config_provider().bot_accounts
 
+    def _is_persisted_managed_sender(self, user_id: str) -> bool:
+        return is_persisted_managed_entity_id(user_id, self.config_provider(), self.runtime_paths)
+
     def _joined_bots(self, room_id: str) -> Iterator[tuple[AgentBot, nio.AsyncClient]]:
         """Yield the bots joined to a room with their clients, the steward first and the rest by name; none of them posts."""
         bots = self.bots()
@@ -205,36 +221,56 @@ class ThreadSnoozeRuntimeCoordinator:
             logger.warning("thread_snooze_tag_unread", room_id=room_id, thread_root_id=thread_root_id, exc_info=True)
             raise SnoozeUnavailableError(str(exc)) from exc
 
-    async def current_until(self, room_id: str, thread_root_id: str) -> datetime | None:
-        """Return the wake time now in room state, or None when the snooze is gone or no bot is joined."""
-        content = await self._read_tag(room_id, thread_root_id, SNOOZED_THREAD_TAG)
-        if content is None:
+    def _snooze_from_record(self, room_id: str, record: ThreadTagRecord | None) -> Snooze | None:
+        if record is None or record.state_event is None:
             return None
-        return snooze_until(parse_thread_tag_record(SNOOZED_THREAD_TAG, content))
+        parsed = self._parse_state_event(room_id, record.state_event)
+        return None if parsed is None else parsed[1]
+
+    async def current_snooze(self, room_id: str, thread_root_id: str) -> Snooze | None:
+        """Read current snooze state with its Matrix sender, not just the state event's content."""
+        joined = next(self._joined_bots(room_id), None)
+        if joined is None:
+            self._restored_rooms.discard(room_id)
+            return None
+        try:
+            state = await get_thread_tags(joined[1], room_id, thread_root_id)
+        except Exception as exc:
+            logger.warning("thread_snooze_tag_unread", room_id=room_id, thread_root_id=thread_root_id, exc_info=True)
+            raise SnoozeUnavailableError(str(exc)) from exc
+        return self._snooze_from_record(room_id, None if state is None else state.tags.get(SNOOZED_THREAD_TAG))
 
     async def is_resolved(self, room_id: str, thread_root_id: str) -> bool:
         """Return whether the thread carries the resolved tag."""
         return await self._read_tag(room_id, thread_root_id, RESOLVED_THREAD_TAG) is not None
 
-    async def clear(self, room_id: str, thread_root_id: str, until: datetime) -> SnoozeClear:
-        """Remove the snooze waking at ``until`` through the first joined bot allowed to, leaving any other snooze.
+    async def clear(self, snooze: Snooze) -> SnoozeClear:
+        """Remove this exact snooze through the first joined bot allowed to, leaving any replacement.
 
         Matrix has no compare-and-swap, so the snooze is read again right before its removal, which narrows the
         window in which a person's replacement snooze could be erased.
         """
+        room_id, thread_root_id = snooze.room_id, snooze.thread_root_id
         for bot, client in self._joined_bots(room_id):
             try:
                 state = await get_thread_tags(client, room_id, thread_root_id)
                 record = None if state is None else state.tags.get(SNOOZED_THREAD_TAG)
-                if snooze_until(record) != until:
+                if self._snooze_from_record(room_id, record) != snooze:
                     return "changed"
-                state = await remove_thread_tag(
-                    client,
-                    room_id,
-                    thread_root_id,
-                    SNOOZED_THREAD_TAG,
-                    expected_record=record,
+                tracker = (
+                    self.reactive_triggers.track_tag_removal(room_id, snooze.turn_restrictions)
+                    if self.reactive_triggers is not None
+                    else nullcontext()
                 )
+                async with tracker as on_removed:
+                    state = await remove_thread_tag(
+                        client,
+                        room_id,
+                        thread_root_id,
+                        SNOOZED_THREAD_TAG,
+                        expected_record=record,
+                        on_removed=on_removed,
+                    )
             except ThreadTagsPermissionError:
                 logger.info("thread_snooze_clear_denied", agent=bot.agent_name, room_id=room_id)
                 continue
@@ -262,7 +298,10 @@ class ThreadSnoozeRuntimeCoordinator:
                 wake_message_body(snooze.note),
                 snooze.thread_root_id,
                 "thread_snooze",
-                {THREAD_SNOOZE_CONTENT_KEY: {"event": "ended", "until": snooze.until.isoformat()}},
+                {
+                    THREAD_SNOOZE_CONTENT_KEY: {"event": "ended", "until": snooze.until.isoformat()},
+                    **turn_restrictions_extra_content(snooze.turn_restrictions, derived=True),
+                },
                 trigger_dispatch=False,
                 mentions=[snooze.mention] if snooze.mention is not None else [],
                 wake_mentioned=False,

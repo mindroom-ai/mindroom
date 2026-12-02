@@ -7,6 +7,7 @@ import json
 from dataclasses import asdict, replace
 from functools import partial
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import httpx
@@ -18,6 +19,7 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.judgment import LLMJudgmentConfig, OpenAIDecisionsJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.hooks import execution
 from mindroom.hooks.context import HookBindings, JudgmentCompletedContext
 from mindroom.hooks.execution import judgment_observation
@@ -42,6 +44,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
 from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY, TurnRestrictions
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     install_model_providers,
@@ -397,6 +400,31 @@ async def test_capacity_and_cancellation(
     [attempt] = cancelled.provider_calls
     assert attempt.outcome == "interrupted"
     assert attempt.tokens is None
+
+
+@pytest.mark.asyncio
+async def test_detached_judgment_hook_send_inherits_tool_turn_denials(
+    tmp_path: Path,
+    observations: tuple[HookBindings, asyncio.Queue[JudgmentCompletedContext]],
+) -> None:
+    """Restrictions survive detaching from the original tool scope."""
+    bindings, events = observations
+    sender = AsyncMock(return_value="$audit")
+    context = replace(
+        _tool_context(tmp_path, replace(bindings, message_sender=sender)),
+        turn_restrictions=TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})),
+    )
+    client = JudgmentClient(
+        api_key="fake",
+        wire=OPENAI_DECISIONS,
+        transport=httpx.MockTransport(lambda _: _reply({"type": "predicate", "probability": 0.9})),
+    )
+    with tool_runtime_context(context):
+        await _boolean_evaluator(client)(build_judgment_request(_QUESTION, _MESSAGES, instructions=""))
+
+    completed = await asyncio.wait_for(events.get(), 1)
+    assert await completed.send_message(_ROOM, "Audit") == "$audit"
+    assert sender.await_args.args[4][TURN_RESTRICTIONS_KEY] == {"denied": [SLACK_WRITE_CAPABILITY]}
 
 
 @pytest.mark.asyncio

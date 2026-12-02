@@ -28,6 +28,7 @@ from mindroom.matrix.large_messages import (
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content, build_thread_relation
 from mindroom.matrix.room_history_reads import find_outbox_delivery_event_id_via_room_messages
 from mindroom.matrix_identifiers import storable_text
+from mindroom.turn_restrictions import turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -160,6 +161,7 @@ class ApprovalMatrixTransport:
             extra_content={
                 "msgtype": "m.notice",
                 _UNAVAILABLE_NOTICE_APPROVAL_ID_KEY: continuation.approval_id,
+                **turn_restrictions_extra_content(continuation.origin.restrictions, derived=True),
             },
         )
 

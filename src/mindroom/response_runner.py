@@ -665,6 +665,7 @@ class ResponseRunner:
                         room_id=request.room_id,
                         thread_id=request.thread_id,
                         turn_id=request.turn_id,
+                        turn_restrictions=request.response_envelope.origin.restrictions,
                     ),
                     guarded_room(request.room_id) if request.contact is not None else nullcontext(),
                 ):
@@ -1961,7 +1962,7 @@ class ResponseRunner:
         request = admitted
         route_refreshed = request.can_refresh_route
         if route_refreshed:
-            refreshed = await self._run_cancellable_preparation(
+            refreshed: ResponseRequest | SourceFate = await self._run_cancellable_preparation(
                 request,
                 response_kind=response_kind,
                 coroutine=self._refresh_claimed_route(request),
@@ -2329,6 +2330,7 @@ class ResponseRunner:
                 response_target=turn.runtime.tool_context.target,
                 thread_summary_message_count_hint=self.locked.thread_summary_message_count_hint(request),
                 thread_summary_entity_name=self.deps.agent_name,
+                turn_restrictions=turn.runtime.tool_context.turn_restrictions,
             )
 
         async with self._turn_dispatch_scope(turn, progress=progress) as dispatched:

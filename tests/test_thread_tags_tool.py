@@ -183,6 +183,7 @@ async def test_tag_thread_defaults_to_context_thread_id(repeat_room_id: bool) ->
         "$ctx-thread:localhost",
         "topic",
         set_by=context.requester_id,
+        turn_restrictions=context.turn_restrictions,
         note=None,
         data=None,
     )
@@ -215,6 +216,7 @@ async def test_tag_thread_preserves_bridge_actor_across_general_tool_identity() 
         "$thread:localhost",
         "topic",
         set_by=alias,
+        turn_restrictions=context.turn_restrictions,
         note=None,
         data=None,
     )
@@ -254,6 +256,7 @@ async def test_tag_thread_explicit_thread_id_overrides_same_room_context() -> No
         "$explicit-thread:localhost",
         "topic",
         set_by=context.requester_id,
+        turn_restrictions=context.turn_restrictions,
         note=None,
         data=None,
     )
@@ -297,6 +300,7 @@ async def test_untag_thread_defaults_to_context_thread_id(repeat_room_id: bool) 
         "$ctx-thread:localhost",
         "topic",
         requester_user_id=context.requester_id,
+        on_removed=None,
     )
 
 
@@ -327,6 +331,7 @@ async def test_untag_thread_coerces_free_form_tag_input() -> None:
         "$ctx-thread:localhost",
         "follow-up",
         requester_user_id=context.requester_id,
+        on_removed=None,
     )
 
 
@@ -359,6 +364,7 @@ async def test_untag_thread_preserves_long_canonical_tag_beside_prefix_sibling()
         "$ctx-thread:localhost",
         long_tag,
         requester_user_id=context.requester_id,
+        on_removed=None,
     )
 
 
@@ -396,6 +402,7 @@ async def test_untag_thread_explicit_thread_id_overrides_same_room_context() -> 
         "$explicit-thread:localhost",
         "topic",
         requester_user_id=context.requester_id,
+        on_removed=None,
     )
 
 
@@ -607,6 +614,7 @@ async def test_tag_thread_normalizes_explicit_thread_id_before_write() -> None:
         "$thread-root:localhost",
         "blocked",
         set_by=context.requester_id,
+        turn_restrictions=context.turn_restrictions,
         note=None,
         data={"blocked_by": ["$other:localhost"]},
     )
@@ -1526,6 +1534,7 @@ async def test_untag_thread_canonical_skips_normalization() -> None:
         "$orphaned-root:localhost",
         "topic",
         requester_user_id=context.requester_id,
+        on_removed=None,
     )
 
 
@@ -1647,6 +1656,7 @@ async def test_tag_thread_coerces_free_form_tag_input() -> None:
         "$ctx-thread:localhost",
         "follow-up",
         set_by=context.requester_id,
+        turn_restrictions=context.turn_restrictions,
         note=None,
         data=None,
     )
@@ -1679,6 +1689,7 @@ async def test_tag_thread_preserves_long_canonical_tag() -> None:
         "$ctx-thread:localhost",
         long_tag,
         set_by=context.requester_id,
+        turn_restrictions=context.turn_restrictions,
         note=None,
         data=None,
     )

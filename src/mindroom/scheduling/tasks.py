@@ -1239,6 +1239,7 @@ async def schedule_approved_tool_call(
             approver_user_id=approver_id,
             scheduled_for_text=_format_local_time(send_at, timezone),
             any_arguments_offered=any_arguments_offered,
+            turn_restrictions=context.turn_restrictions,
         )
         if not card_reserved:
             msg = "Could not post an approvable approval card for this call; nothing was scheduled."

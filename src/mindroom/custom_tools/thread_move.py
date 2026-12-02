@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -35,6 +36,7 @@ from mindroom.matrix.media import is_matrix_media_msgtype
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.message_builder import build_thread_relation
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
+from mindroom.requester_identity import is_persisted_managed_entity_id
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError, get_thread_tags, set_thread_tag
 from mindroom.thread_utils import history_mentioned_user_ids
 from mindroom.tool_system.authoring import Toolkit
@@ -46,7 +48,7 @@ from mindroom.turn_restrictions import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Sequence
 
     import nio
 
@@ -310,7 +312,16 @@ async def _copy_tags(
         return []
     records = state.tags if state is not None else {}
     copied: list[str] = []
-    for tag in sorted(records):
+    for tag, record in sorted(records.items()):
+        source = record.state_event or {}
+        sender, content = source.get("sender"), source.get("content")
+        inherited = (
+            turn_restrictions_from_trusted_content(content)
+            if isinstance(sender, str)
+            and isinstance(content, Mapping)
+            and is_persisted_managed_entity_id(sender, context.current_config, context.runtime_paths)
+            else None
+        )
         try:
             await set_thread_tag(
                 context.client,
@@ -318,8 +329,9 @@ async def _copy_tags(
                 new_root_id,
                 tag,
                 set_by=context.requester_id,
-                note=records[tag].note,
-                data=records[tag].data,
+                note=record.note,
+                data=record.data,
+                turn_restrictions=TurnRestrictions.combine((context.turn_restrictions, inherited)).derived(),
             )
         except ThreadTagsError as exc:
             warnings.append(f"Could not copy tag {tag}: {exc}")
@@ -352,6 +364,7 @@ async def _mark_source_moved(
             prepared.root_id,
             RESOLVED_THREAD_TAG,
             set_by=context.requester_id,
+            turn_restrictions=context.turn_restrictions,
         )
     except ThreadTagsError as exc:
         warnings.append(f"Could not mark the original thread resolved: {exc}")

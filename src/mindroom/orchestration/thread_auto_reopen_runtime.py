@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,7 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     remove_thread_tag,
 )
+from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -28,6 +30,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.reactive_triggers.service import ReactiveTriggerService
     from mindroom.thread_tags import ThreadTagRecord
 
 logger = get_logger(__name__)
@@ -46,6 +49,7 @@ class ThreadAutoReopenCoordinator:
     config_provider: Callable[[], Config]
     bots: Callable[[], Mapping[str, AgentBot]]
     retry_delays: tuple[float, ...] = (1.0, 3.0)
+    reactive_triggers: ReactiveTriggerService | None = None
     _seen_events: dict[tuple[str, str], None] = field(default_factory=dict, init=False)
     _pending_ts: dict[_ThreadKey, int] = field(default_factory=dict, init=False)
     _in_flight: dict[_ThreadKey, asyncio.Task[None]] = field(default_factory=dict, init=False)
@@ -133,7 +137,20 @@ class ThreadAutoReopenCoordinator:
             if room is None or not room.power_levels.can_user_send_state(client.user_id, THREAD_TAGS_EVENT_TYPE):
                 continue
             try:
-                state = await remove_thread_tag(client, room_id, root, RESOLVED_THREAD_TAG, expected_record=record)
+                tracker = (
+                    self.reactive_triggers.track_tag_removal(room_id, UNRESTRICTED)
+                    if self.reactive_triggers is not None
+                    else nullcontext()
+                )
+                async with tracker as on_removed:
+                    state = await remove_thread_tag(
+                        client,
+                        room_id,
+                        root,
+                        RESOLVED_THREAD_TAG,
+                        expected_record=record,
+                        on_removed=on_removed,
+                    )
             except ThreadTagsPermissionError:
                 log.info("thread_auto_reopen_clear_denied", agent=bot.agent_name)
                 continue

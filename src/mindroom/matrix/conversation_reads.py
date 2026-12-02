@@ -27,6 +27,7 @@ from mindroom.matrix.thread_diagnostics import (
     THREAD_HISTORY_SOURCE_DIAGNOSTIC,
 )
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
+from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterator, Sequence
@@ -112,7 +113,7 @@ def projected_thread_history(
     and a conversation that never had one look identical from here.
     """
     messages = projected_visible_messages(page)
-    diagnostics = (
+    diagnostics: dict[str, str | bool] | None = (
         {
             THREAD_HISTORY_SOURCE_DIAGNOSTIC: THREAD_HISTORY_SOURCE_DEGRADED,
             THREAD_HISTORY_DEGRADED_DIAGNOSTIC: True,
@@ -152,6 +153,7 @@ class DeliveredResponse:
 
     event_id: str
     body: str
+    turn_restrictions: TurnRestrictions = UNRESTRICTED
 
 
 def with_delivered_response(

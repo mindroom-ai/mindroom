@@ -177,6 +177,20 @@ def parse_turn_restrictions(raw: object, *, allow_none: bool = False) -> TurnRes
         return MALFORMED_TURN_RESTRICTIONS
 
 
+def parse_present_turn_restrictions(
+    mapping: Mapping[str, object],
+    key: str = TURN_RESTRICTIONS_KEY,
+    *,
+    derived: bool = False,
+) -> TurnRestrictions:
+    """Read optional metadata, failing closed if its key is present with a null value."""
+    if key not in mapping:
+        return UNRESTRICTED
+    raw = mapping[key]
+    restrictions = parse_turn_restrictions(raw if raw is not None else "null")
+    return restrictions.derived() if derived else restrictions
+
+
 def from_legacy_hook_source(hook_source: object) -> TurnRestrictions:
     """LEGACY_COMPAT: Decode pre-upgrade watch provenance without granting a PR exception."""
     if not isinstance(hook_source, str):
@@ -216,5 +230,5 @@ def turn_restrictions_extra_content(restrictions: TurnRestrictions, *, derived: 
 def turn_restrictions_from_trusted_content(trusted_content: Mapping[str, object]) -> TurnRestrictions:
     """Read policy metadata only after the caller has authenticated its sender."""
     if TURN_RESTRICTIONS_KEY in trusted_content:
-        return parse_turn_restrictions(trusted_content[TURN_RESTRICTIONS_KEY])
+        return parse_present_turn_restrictions(trusted_content)
     return from_legacy_hook_source(trusted_content.get(HOOK_SOURCE_KEY))

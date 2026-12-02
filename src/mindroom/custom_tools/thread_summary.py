@@ -101,6 +101,7 @@ class ThreadSummaryTools(Toolkit):
                 entity_name=context.agent_name,
                 membership_index=context.require_agent_reply_memberships(),
                 pin=pin,
+                turn_restrictions=context.turn_restrictions,
             )
         except ThreadSummaryWriteError as exc:
             return self._payload(

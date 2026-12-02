@@ -236,6 +236,7 @@ class ThreadTagsTools(Toolkit):
                 normalized_thread_id,
                 normalized_tag,
                 set_by=context.requester_id,
+                turn_restrictions=context.turn_restrictions,
                 note=note,
                 data=data,
             )
@@ -305,13 +306,15 @@ class ThreadTagsTools(Toolkit):
             target_thread_id = thread_target.canonical_thread_id
 
         try:
-            state = await remove_thread_tag(
-                context.client,
-                resolved_room_id,
-                target_thread_id,
-                normalized_tag,
-                requester_user_id=context.requester_id,
-            )
+            async with context._track_tag_removal(resolved_room_id) as on_removed:
+                state = await remove_thread_tag(
+                    context.client,
+                    resolved_room_id,
+                    target_thread_id,
+                    normalized_tag,
+                    requester_user_id=context.requester_id,
+                    on_removed=on_removed,
+                )
         except ThreadTagsError as exc:
             return self._payload(
                 "error",

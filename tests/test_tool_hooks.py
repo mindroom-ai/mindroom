@@ -24,7 +24,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DebugConfig, ModelConfig
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, TOOL_TRACE_CONTENT_KEY
+from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, TOOL_TRACE_CONTENT_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.hooks import (
     BUILTIN_EVENT_NAMES,
     EVENT_MESSAGE_RECEIVED,
@@ -740,14 +740,17 @@ async def test_a_refused_start_keeps_a_synchronous_tool_from_running() -> None:
 
 @pytest.mark.asyncio
 async def test_tool_hook_bridge_allows_call_and_populates_contexts(tmp_path: Path) -> None:
-    """The bridge should pass through allowed calls and emit before/after contexts."""
+    """The bridge passes allowed calls and exposes the turn's denials to both hooks' sends."""
     before_seen: list[tuple[str, dict[str, object], str, str | None, str | None, str | None, str | None]] = []
     after_seen: list[
         tuple[object | None, BaseException | None, bool, str | None, str | None, str | None, str | None]
     ] = []
+    sender = AsyncMock(return_value="$hook")
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
 
     @hook(EVENT_TOOL_BEFORE_CALL)
     async def before(ctx: ToolBeforeCallContext) -> None:
+        await ctx.send_message("!room:localhost", "before")
         before_seen.append(
             (
                 ctx.tool_name,
@@ -762,6 +765,7 @@ async def test_tool_hook_bridge_allows_call_and_populates_contexts(tmp_path: Pat
 
     @hook(EVENT_TOOL_AFTER_CALL)
     async def after(ctx: ToolAfterCallContext) -> None:
+        await ctx.send_message("!room:localhost", "after")
         after_seen.append(
             (
                 ctx.result,
@@ -780,10 +784,15 @@ async def test_tool_hook_bridge_allows_call_and_populates_contexts(tmp_path: Pat
     async def next_func(**kwargs: object) -> dict[str, object]:
         return {"echo": kwargs["path"]}
 
-    with tool_runtime_context(_tool_runtime_context(tmp_path, hook_registry=registry)):
+    context = replace(
+        _tool_runtime_context(tmp_path, hook_registry=registry, hook_message_sender=sender),
+        turn_restrictions=restrictions,
+    )
+    with tool_runtime_context(context):
         result = await bridge("read_file", next_func, {"path": "notes.txt"})
 
     assert result == {"echo": "notes.txt"}
+    assert [sent.args[4][TURN_RESTRICTIONS_KEY] for sent in sender.await_args_list] == [restrictions.to_dict()] * 2
     assert before_seen == [
         (
             "read_file",
@@ -2239,7 +2248,7 @@ async def test_emit_custom_event_carries_the_turn_correlation_id(
 async def test_emit_custom_event_preserves_message_received_depth_and_bound_room_state_accessors(
     tmp_path: Path,
 ) -> None:
-    """Tool-emitted custom events should preserve chain depth and use bound room-state helpers."""
+    """Tool-emitted custom events preserve chain depth and denials and use bound room-state helpers."""
     custom_event_name = "demo:tool_custom_event"
     sent: list[dict[str, object] | None] = []
     seen: list[tuple[dict[str, object] | None, bool]] = []
@@ -2283,6 +2292,7 @@ async def test_emit_custom_event_preserves_message_received_depth_and_bound_room
     registry_state = HookRegistryState(registry)
     runtime_context = replace(
         _tool_runtime_context(tmp_path, message_received_depth=1),
+        turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})),
         hooks=HookBindings(
             registry=registry,
             registry_state=registry_state,
@@ -2308,6 +2318,7 @@ async def test_emit_custom_event_preserves_message_received_depth_and_bound_room
         {
             "com.mindroom.original_sender": "@user:localhost",
             HOOK_MESSAGE_RECEIVED_DEPTH_KEY: 2,
+            TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY]},
         },
     ]
 

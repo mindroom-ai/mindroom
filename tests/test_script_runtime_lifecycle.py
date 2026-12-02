@@ -3930,6 +3930,7 @@ async def test_live_resolver_rebuilds_exact_context_and_worker_authority(
         correlation_id="run-1:call-1",
     )
     approvals.request_background_approval.assert_awaited_once()
+    assert approvals.request_background_approval.await_args.kwargs["turn_restrictions"] == context.turn_restrictions
     await runtime.shutdown()
 
 

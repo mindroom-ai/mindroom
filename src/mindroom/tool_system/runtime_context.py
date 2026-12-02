@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -43,7 +43,7 @@ from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
-    from contextlib import AbstractContextManager
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
     from pathlib import Path
 
     import nio
@@ -156,6 +156,11 @@ class ToolRuntimeContext:
         combined = TurnRestrictions.combine((self.turn_restrictions, restrictions))
         return self if combined == self.turn_restrictions else replace(self, turn_restrictions=combined)
 
+    def _track_tag_removal(self, room_id: str) -> AbstractAsyncContextManager[Callable[[str], None] | None]:
+        if self.orchestrator is None:
+            return nullcontext()
+        return self.orchestrator.reactive_triggers.track_tag_removal(room_id, self.turn_restrictions)
+
     def judgment_observation(
         self,
         *,
@@ -175,6 +180,7 @@ class ToolRuntimeContext:
             thread_id=thread_id,
             turn_id=self.turn_id,
             parent_turn_id=self.parent_turn_id,
+            turn_restrictions=self.turn_restrictions,
         )
 
     @property
@@ -761,6 +767,7 @@ def scope_hook_context_kwargs(
         ),
         "turn_id": context.turn_id,
         "parent_turn_id": context.parent_turn_id,
+        "_turn_restrictions": context.turn_restrictions,
         "agent_name": scope.scope_id if scope.kind == "team" else context.agent_name,
         "scope": scope,
         "session_id": session_id,
@@ -897,6 +904,7 @@ async def emit_custom_event(
         ),
         turn_id=context.turn_id,
         parent_turn_id=context.parent_turn_id,
+        _turn_restrictions=context.turn_restrictions,
         payload=payload,
         source_plugin=plugin_name,
         room_id=context.room_id,

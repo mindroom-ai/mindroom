@@ -64,13 +64,15 @@ class ThreadResolutionTools(Toolkit):
     async def _end_snooze(context: ToolRuntimeContext, thread_id: str) -> None:
         """Drop the snooze of a thread that was just resolved; the resolve stands if that fails."""
         try:
-            state = await remove_thread_tag(
-                context.client,
-                context.room_id,
-                thread_id,
-                SNOOZED_THREAD_TAG,
-                requester_user_id=context.requester_id,
-            )
+            async with context._track_tag_removal(context.room_id) as on_removed:
+                state = await remove_thread_tag(
+                    context.client,
+                    context.room_id,
+                    thread_id,
+                    SNOOZED_THREAD_TAG,
+                    requester_user_id=context.requester_id,
+                    on_removed=on_removed,
+                )
         except ThreadTagsError as exc:
             logger.warning(
                 "thread_resolution_snooze_not_removed",
@@ -109,6 +111,7 @@ class ThreadResolutionTools(Toolkit):
                     thread_id,
                     RESOLVED_THREAD_TAG,
                     set_by=context.requester_id,
+                    turn_restrictions=context.turn_restrictions,
                 )
             except ThreadTagsError as exc:
                 return self._payload("error", action="resolve", thread_id=thread_id, message=str(exc))
@@ -123,13 +126,15 @@ class ThreadResolutionTools(Toolkit):
                 resolved=True,
             )
         try:
-            state = await remove_thread_tag(
-                context.client,
-                context.room_id,
-                thread_id,
-                RESOLVED_THREAD_TAG,
-                requester_user_id=context.requester_id,
-            )
+            async with context._track_tag_removal(context.room_id) as on_removed:
+                state = await remove_thread_tag(
+                    context.client,
+                    context.room_id,
+                    thread_id,
+                    RESOLVED_THREAD_TAG,
+                    requester_user_id=context.requester_id,
+                    on_removed=on_removed,
+                )
         except ThreadTagsError as exc:
             return self._payload("error", action="reopen", thread_id=thread_id, message=str(exc))
         is_resolved = RESOLVED_THREAD_TAG in state.tags

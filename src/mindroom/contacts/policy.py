@@ -122,7 +122,7 @@ async def check_contact_message(
             text=text,
         )
         if hooked.verdict != "send":
-            action = "revise" if hooked.verdict == "revise" else "deny"
+            action: Literal["revise", "deny"] = "revise" if hooked.verdict == "revise" else "deny"
             return ContactVerdict(action, text, hooked.feedback or _HOOK_GAVE_NO_REASON)
         final_text = hooked.text
         if not final_text.strip():
@@ -200,6 +200,7 @@ async def _run_hooks(
         ),
         turn_id=context.turn_id,
         parent_turn_id=context.parent_turn_id,
+        _turn_restrictions=context.turn_restrictions,
         agent_name=record.party(side).id,
         room_id=room_id,
         thread_id=thread_id,

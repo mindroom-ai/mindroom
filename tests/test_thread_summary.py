@@ -7,7 +7,7 @@ import contextlib
 import importlib.util
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -34,6 +34,7 @@ from mindroom.constants import (
     SKILL_REVIEW_NOTICE_CONTENT_KEY,
     SUPPRESS_PUSH_KEY,
     THREAD_SUMMARY_CONTENT_KEY,
+    TURN_RESTRICTIONS_KEY,
     UI_ACTION_CONTENT_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     resolve_runtime_paths,
@@ -95,6 +96,7 @@ from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch
 from mindroom.turn_record import SourceDisposition, TurnRecord
+from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY, UNRESTRICTED, TurnRestrictions
 from mindroom.turns.dispatch import TurnDispatchDeps, TurnDispatcher, _PreparedTextDispatch
 from mindroom.turns.facts import IngressFacts
 from tests.conftest import (
@@ -2500,7 +2502,11 @@ class TestMaybeGenerateThreadSummary:
         model = self._summarizer(_ThreadEnrichment(title="🔧 Other", tags=["bug"], keep_current=True))
         self._history(_make_due_second_summary_history())
 
-        await self._maybe_generate(_mock_config(first_threshold=1))
+        restrictions = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+        await self._maybe_generate(
+            _mock_config(first_threshold=1),
+            delivered_response=replace(_DELIVERED_AND_ECHOED, turn_restrictions=restrictions),
+        )
 
         assert model.requests[0].output_schema is _ThreadEnrichment
         (sent,) = _sent_summaries(self.client)
@@ -2508,6 +2514,9 @@ class TestMaybeGenerateThreadSummary:
         assert sent["message_count"] == 12
         assert sent["initial_enrichment_complete"] is True
         assert self.room_state.tags(_THREAD) == ["bug"]
+        (tag_content,) = self.room_state.events.values()
+        assert tag_content[TURN_RESTRICTIONS_KEY] == restrictions.to_dict()
+        assert self.client.room_send.await_args.kwargs["content"][TURN_RESTRICTIONS_KEY] == restrictions.to_dict()
 
     async def test_kept_provisional_title_is_posted_again_so_the_next_refresh_tags(self) -> None:
         """The first reply keeping its prompt title posts it unchanged, so its count schedules the tagging refresh."""
@@ -3519,7 +3528,7 @@ class TestSetManualThreadSummary:
         self.client.room_send.return_value = nio.RoomSendResponse(event_id="$summary1", room_id=_ROOM)
         self.conversation_reader = make_conversation_reader_mock()
 
-    async def _set(self, summary: str) -> object:
+    async def _set(self, summary: str, *, turn_restrictions: TurnRestrictions = UNRESTRICTED) -> object:
         return await set_manual_thread_summary(
             self.client,
             _ROOM,
@@ -3530,6 +3539,7 @@ class TestSetManualThreadSummary:
             conversation_reader=self.conversation_reader,
             entity_name="router",
             membership_index=AgentReplyMembershipIndex(),
+            turn_restrictions=turn_restrictions,
         )
 
     async def test_sets_summary_and_updates_baseline(self, thread_summary_baselines: _ThreadSummaryBaselines) -> None:
@@ -3541,7 +3551,10 @@ class TestSetManualThreadSummary:
         ]
         serve_conversation_reader(self.conversation_reader, seeded_history)
 
-        result = await self._set("  # **Fix** [ISSUE-116](http://example.com)  ")
+        result = await self._set(
+            "  # **Fix** [ISSUE-116](http://example.com)  ",
+            turn_restrictions=TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})),
+        )
 
         assert result.event_id == "$summary1"
         assert result.summary == "Fix ISSUE-116"
@@ -3549,6 +3562,7 @@ class TestSetManualThreadSummary:
         assert result.message_count == 4
         content = self.client.room_send.call_args.kwargs["content"]
         assert content["body"] == "Fix ISSUE-116"
+        assert content[TURN_RESTRICTIONS_KEY] == {"denied": [SLACK_WRITE_CAPABILITY]}
         assert content[THREAD_SUMMARY_CONTENT_KEY]["message_count"] == 4
         assert content[THREAD_SUMMARY_CONTENT_KEY]["model"] == "manual"
         assert content[THREAD_SUMMARY_CONTENT_KEY]["pinned"] is True

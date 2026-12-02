@@ -9,7 +9,12 @@ from datetime import datetime  # noqa: TC003 - public approval payload annotatio
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Literal
 
-from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME
+from mindroom.constants import (
+    HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
+    ORIGINAL_SENDER_KEY,
+    ROUTER_AGENT_NAME,
+    TURN_RESTRICTIONS_KEY,
+)
 from mindroom.entity_resolution import mindroom_user_id
 from mindroom.logging_config import get_logger
 from mindroom.response_admission import ResponseAdmissionRefusedError
@@ -17,6 +22,12 @@ from mindroom.runtime_protocols import SupportsClientConfigOrchestrator  # noqa:
 from mindroom.tool_system.events import tool_args_chat_preview
 from mindroom.tool_system.plugin_identity import plugin_state_root
 from mindroom.tool_system.tool_environment import ToolEnvironment
+from mindroom.turn_restrictions import (
+    UNRESTRICTED,
+    TurnRestrictions,
+    parse_present_turn_restrictions,
+    turn_restrictions_extra_content,
+)
 
 from .registry import HookRegistry
 from .sender import send_hook_message
@@ -401,6 +412,7 @@ class HookContext:
 
     _hook_registry_state: HookRegistrySource | None = field(default=None, kw_only=True, repr=False, compare=False)
     _hook_registry_snapshot: HookRegistry | None = field(default=None, kw_only=True, repr=False, compare=False)
+    _turn_restrictions: TurnRestrictions = field(default=UNRESTRICTED, kw_only=True, repr=False, compare=False)
     event_name: str
     config: Config
     runtime_paths: RuntimePaths
@@ -471,6 +483,10 @@ class HookContext:
         if requester_id:
             resolved_extra_content.setdefault(ORIGINAL_SENDER_KEY, requester_id)
         resolved_extra_content[HOOK_MESSAGE_RECEIVED_DEPTH_KEY] = _message_received_depth_for_hook_send(self)
+        supplied = parse_present_turn_restrictions(resolved_extra_content, derived=True)
+        resolved_extra_content.pop(TURN_RESTRICTIONS_KEY, None)
+        restrictions = TurnRestrictions.combine((_turn_restrictions_for_hook_send(self), supplied))
+        resolved_extra_content.update(turn_restrictions_extra_content(restrictions, derived=True))
         return await self.message_sender(
             room_id,
             text,
@@ -1091,6 +1107,7 @@ def _check_env_name(name: str) -> None:
 def _requester_id_for_hook_send(context: HookContext, *, trigger_dispatch: bool) -> str | None:
     """Return the requester identity to preserve on hook-originated sends."""
     envelope = message_envelope_for_hook_context(context)
+    requester_id: str | None
     if envelope is not None:
         requester_id = envelope.requester_id
     elif isinstance(context, ScheduleFiredContext):
@@ -1116,6 +1133,13 @@ def _message_received_depth_for_hook_send(context: HookContext) -> int:
     if isinstance(context, CustomEventContext | CallHookContext):
         return context.message_received_depth + 1
     return 1
+
+
+def _turn_restrictions_for_hook_send(context: HookContext) -> TurnRestrictions:
+    """Preserve denials from the hook's inputs without carrying any exception into a new turn."""
+    envelope = message_envelope_for_hook_context(context)
+    inherited = envelope.origin.restrictions if envelope is not None else None
+    return TurnRestrictions.combine((context._turn_restrictions, inherited)).derived()
 
 
 def message_envelope_for_hook_context(context: HookContext) -> MessageEnvelope | None:

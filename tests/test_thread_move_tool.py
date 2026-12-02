@@ -39,6 +39,7 @@ from mindroom.matrix.client_delivery import (
 )
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.mentions import format_message_with_mentions
+from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagRecord, ThreadTagsError, ThreadTagsState
@@ -69,6 +70,7 @@ from tests.conftest import (
     test_runtime_paths,
 )
 from tests.identity_helpers import entity_ids
+from tests.matrix_state_helpers import save_matrix_state
 from tests.tool_position_helpers import _marked
 
 if TYPE_CHECKING:
@@ -686,12 +688,24 @@ async def test_moved_message_mentions_whom_its_original_did(tmp_path: Path, case
 async def test_move_thread_copies_tags_posts_notice_and_resolves_source(tmp_path: Path) -> None:
     """The copy keeps the thread's tags and the original points to it and is resolved."""
     move = _move(tmp_path)
+    mover_policy = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    move.context = replace(move.context, turn_restrictions=mover_policy)
+    runtime_paths = move.context.runtime_paths
+    state = MatrixState.load(runtime_paths=runtime_paths)
+    state.add_account("agent_general", "renamed_general", "pw", domain="localhost")
+    save_matrix_state(state, runtime_paths)
     record = ThreadTagRecord(
         set_by="@mindroom_general:localhost",
         set_at="2026-10-09T12:00:00Z",
         data={"level": "high"},
     )
-    tags = ThreadTagsState(room_id=SOURCE_ROOM_ID, thread_root_id=ROOT_ID, tags={"priority": record, "ideas": record})
+    record._state_event = {
+        "sender": "@renamed_general:localhost",
+        "content": {TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY]}},
+    }
+    forged = record.model_copy(deep=True)
+    forged._state_event = {**record._state_event, "sender": HUMAN_ID}
+    tags = ThreadTagsState(room_id=SOURCE_ROOM_ID, thread_root_id=ROOT_ID, tags={"priority": record, "ideas": forged})
     with _matrix(move, _thread(move), tags=tags) as mocks:
         payload = await _run()
 
@@ -703,6 +717,11 @@ async def test_move_thread_copies_tags_posts_notice_and_resolves_source(tmp_path
     ]
     assert {call.kwargs["set_by"] for call in mocks.set_tag.await_args_list} == {REQUESTER_ID}
     assert mocks.set_tag.await_args_list[0].kwargs["data"] == {"level": "high"}
+    assert [call.kwargs["turn_restrictions"].denied for call in mocks.set_tag.await_args_list] == [
+        mover_policy.denied,
+        frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
+        mover_policy.denied,
+    ]
     notice_call = mocks.send.await_args_list[-1]
     assert notice_call.args[:2] == (general, SOURCE_ROOM_ID)
     notice = notice_call.args[2]

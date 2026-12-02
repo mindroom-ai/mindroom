@@ -1764,7 +1764,9 @@ async def test_dispatch_reactive_trigger_reopen_on_fire_flows(
         thread_root_id: str,
         *,
         requester_user_id: str | None = None,
+        on_removed: None = None,
     ) -> bool:
+        assert on_removed is None
         assert requester_user_id == _OWNER
         events_order.append(f"reopen:{room_id}:{thread_root_id}")
         return True

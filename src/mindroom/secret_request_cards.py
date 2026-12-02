@@ -34,6 +34,7 @@ from mindroom.secret_requests import (
 from mindroom.tool_jobs.control import current_job_id, job_checkpoint
 from mindroom.tool_jobs.runtime import get_background_runtime
 from mindroom.tool_system.invocation import current_tool_call
+from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -77,6 +78,7 @@ class SecretRequestCard:
     # The event of the reply whose tool call asks and that call's id, both set when that reply shows an event.
     response_event_id: str | None = None
     tool_call_id: str | None = None
+    turn_restrictions: TurnRestrictions = UNRESTRICTED
 
     def message(
         self,
@@ -120,7 +122,11 @@ class SecretRequestCard:
             thread_event_id=thread_id,
             reply_to_event_id=reply_to_event_id,
             latest_thread_event_id=latest_thread_event_id,
-            extra_content={"msgtype": "m.notice", SECRET_REQUEST_CONTENT_KEY: metadata},
+            extra_content={
+                "msgtype": "m.notice",
+                SECRET_REQUEST_CONTENT_KEY: metadata,
+                **turn_restrictions_extra_content(self.turn_restrictions, derived=True),
+            },
         )
 
 
@@ -196,6 +202,7 @@ async def ask_with_card(
         card,
         response_event_id=current_reply_event_id(),
         tool_call_id=None if call is None else call.context.call_id,
+        turn_restrictions=TurnRestrictions.combine((card.turn_restrictions, context.turn_restrictions)).derived(),
     )
     thread_id = context.resolved_thread_id
     latest_thread_event_id = context.reply_to_event_id
@@ -323,8 +330,9 @@ async def _answer_in_flight(request: PendingSecretRequest) -> SecretRequestOutco
     if request.claimed and not request.outcome.done():
         released = asyncio.ensure_future(request.claim_released.wait())
         try:
+            in_flight: tuple[asyncio.Future[Any], ...] = (request.outcome, released)
             await asyncio.wait(
-                {request.outcome, released},
+                in_flight,
                 timeout=_SAVE_GRACE_SECONDS,
                 return_when=asyncio.FIRST_COMPLETED,
             )

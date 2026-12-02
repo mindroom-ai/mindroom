@@ -16,7 +16,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from structlog.testing import capture_logs
 
-from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE
+from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE, TURN_RESTRICTIONS_KEY
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.room_history_reads import (
     RoomThreadsPageError,
@@ -43,6 +43,7 @@ from mindroom.thread_tags import (
     set_thread_tags_if_empty,
     snooze_until,
 )
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -312,6 +313,17 @@ async def test_set_thread_tag_writes_state_and_returns_state() -> None:
         "resolved",
         set_by="@alice:localhost",
         note="Fixed in abc123",
+        turn_restrictions=TurnRestrictions(
+            frozenset({AUTOMATION_WRITE_CAPABILITY}),
+            GitHubPRScope(
+                "source",
+                "@alice:localhost",
+                "general",
+                "!room:localhost",
+                "$thread-root:localhost",
+                "0" * 64,
+            ),
+        ),
     )
 
     client.room_put_state.assert_awaited_once()
@@ -322,10 +334,17 @@ async def test_set_thread_tag_writes_state_and_returns_state() -> None:
     assert kwargs["content"]["set_by"] == "@alice:localhost"
     assert kwargs["content"]["note"] == "Fixed in abc123"
     assert kwargs["content"]["data"] == {}
+    assert kwargs["content"][TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
     assert state.thread_root_id == "$thread-root:localhost"
     assert list(state.tags) == ["resolved"]
     assert state.tags["resolved"].set_by == "@alice:localhost"
     assert state.tags["resolved"].note == "Fixed in abc123"
+    assert TURN_RESTRICTIONS_KEY not in state.tags["resolved"].model_dump()
+
+    receipts: list[str] = []
+    await remove_thread_tag(client, state.room_id, state.thread_root_id, "resolved", on_removed=receipts.append)
+    assert client.room_put_state.await_args.kwargs["content"] == {}
+    assert receipts == ["$state"]
 
 
 @pytest.mark.asyncio

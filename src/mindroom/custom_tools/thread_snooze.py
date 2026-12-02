@@ -111,6 +111,7 @@ class ThreadSnoozeTools(Toolkit):
                 thread_id,
                 SNOOZED_THREAD_TAG,
                 set_by=context.requester_id,
+                turn_restrictions=context.turn_restrictions,
                 note=note,
                 data={"until": wake_at.isoformat()},
             )
@@ -123,6 +124,7 @@ class ThreadSnoozeTools(Toolkit):
                 until=wake_at,
                 note=note,
                 set_by=context.requester_id,
+                turn_restrictions=context.turn_restrictions,
             )
         return self._payload(
             "ok",
@@ -137,13 +139,15 @@ class ThreadSnoozeTools(Toolkit):
         try:
             if await get_thread_tag_content(context.client, context.room_id, thread_id, SNOOZED_THREAD_TAG) is None:
                 return self._payload("error", action="unsnooze", thread_id=thread_id, message="Thread is not snoozed.")
-            state = await remove_thread_tag(
-                context.client,
-                context.room_id,
-                thread_id,
-                SNOOZED_THREAD_TAG,
-                requester_user_id=context.requester_id,
-            )
+            async with context._track_tag_removal(context.room_id) as on_removed:
+                state = await remove_thread_tag(
+                    context.client,
+                    context.room_id,
+                    thread_id,
+                    SNOOZED_THREAD_TAG,
+                    requester_user_id=context.requester_id,
+                    on_removed=on_removed,
+                )
         except ThreadTagsError as exc:
             return self._payload("error", action="unsnooze", thread_id=thread_id, message=str(exc))
         # A snooze written again meanwhile survives the removal and must keep waking.

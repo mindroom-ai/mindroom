@@ -5,14 +5,14 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX
 from mindroom.config.models import ModelConfig
-from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
+from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.history.conversation_text import utterances
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
 from mindroom.history.request_size import RequestSizer
@@ -39,6 +39,7 @@ from mindroom.native_compaction import (
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_origin import TurnIntent
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 from tests.agent_loop.helpers import echo, gated, run_loop, spec, toolkit
 from tests.fakes.scripted_model import ScriptedModel, tool_call
 from tests.history_helpers import _hook_runtime_context, _make_config, _plugin
@@ -197,6 +198,12 @@ async def test_anthropic_readable_checkpoint_emits_after_only_with_split_usage_a
 ) -> None:
     """Anthropic checkpoints emit compaction:after only, with split-iteration tokens and native_replay transcript."""
     config, runtime_context, observed = _setup(tmp_path)
+    sender = AsyncMock(return_value="$hook")
+    runtime_context = replace(
+        runtime_context,
+        hooks=replace(runtime_context.hooks, message_sender=sender),
+        turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})),
+    )
     split_metrics = MessageMetrics(
         tokens=TokenCounts(input_tokens=8_000, cache_read_tokens=3_000, cache_write_tokens=1_000, output_tokens=50),
         context=TokenCounts(input_tokens=900, cache_read_tokens=400, cache_write_tokens=100),
@@ -224,6 +231,8 @@ async def test_anthropic_readable_checkpoint_emits_after_only_with_split_usage_a
 
     assert [ctx.event_name for ctx in observed] == [EVENT_COMPACTION_AFTER]
     ctx = observed[0]
+    assert await ctx.send_message(ctx.room_id, "Compacted") == "$hook"
+    assert sender.await_args.args[4][TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
     assert (ctx.kind, ctx.mode, ctx.compaction_summary, ctx.token_count_after) == (
         "native",
         "auto",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,9 +15,10 @@ import pytest
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import EXACT_MENTIONS_KEY
+from mindroom.constants import EXACT_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.hooks.sender import build_hook_message_sender
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.state import MatrixState
 from mindroom.orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.thread_snooze import Snooze, SnoozeUnavailableError
@@ -28,6 +30,7 @@ from mindroom.thread_tags import (
     ThreadTagsState,
 )
 from mindroom.thread_utils import history_mentioned_user_ids
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
 from tests.conftest import (
     bind_runtime_paths,
     make_conversation_reader_mock,
@@ -36,6 +39,7 @@ from tests.conftest import (
     test_runtime_paths,
 )
 from tests.identity_helpers import entity_ids
+from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -101,15 +105,16 @@ def _snooze_source(
     }
 
 
-def _tag_state(*, until: datetime | None = UNTIL, resolved: bool = False) -> ThreadTagsState | None:
-    tags: dict[str, ThreadTagRecord] = {}
-    if until is not None:
-        tags["snoozed"] = ThreadTagRecord.model_validate(
-            {"set_by": PERSON, "set_at": "2026-11-13T08:00:00+00:00", "data": {"until": until.isoformat()}},
-        )
-    if resolved:
-        tags["resolved"] = ThreadTagRecord.model_validate({"set_by": PERSON, "set_at": "2026-11-13T08:00:00+00:00"})
-    return ThreadTagsState(room_id=ROOM, thread_root_id=ROOT, tags=tags) if tags else None
+def _snooze() -> Snooze:
+    return Snooze(ROOM, ROOT, UNTIL, "check CI", PERSON, sender=PERSON)
+
+
+def _tag_state(*, until: datetime = UNTIL) -> ThreadTagsState:
+    source = _snooze_source()
+    content = {**source["content"], "data": {"until": until.isoformat()}}
+    record = ThreadTagRecord.model_validate(content)
+    record._state_event = {**source, "content": content}
+    return ThreadTagsState(room_id=ROOM, thread_root_id=ROOT, tags={"snoozed": record})
 
 
 def _tracked(coordinator: ThreadSnoozeRuntimeCoordinator) -> dict[tuple[str, str], Snooze]:
@@ -137,7 +142,7 @@ async def test_restore_indexes_the_rooms_snoozes_and_reads_state_once(tmp_path: 
 
     assert router.client.room_get_state.await_count + code.client.room_get_state.await_count == 1
     assert _tracked(coordinator) == {
-        (ROOM, ROOT): Snooze(room_id=ROOM, thread_root_id=ROOT, until=UNTIL, note="check CI", mention=PERSON),
+        (ROOM, ROOT): _snooze(),
     }
 
 
@@ -319,14 +324,14 @@ async def test_snooze_that_became_malformed_does_not_stall_other_wakes(
     runtime = coordinator._runtime
     runtime._clock = lambda: UNTIL
 
-    async def read(_client: object, _room_id: str, thread_root_id: str, tag: str) -> dict[str, Any] | None:
-        if tag == "resolved":
-            return None
-        return content if thread_root_id == "$bad" else _snooze_source()["content"]  # type: ignore[return-value]
-
+    router.client.room_get_state = AsyncMock(
+        return_value=nio.RoomGetStateResponse(
+            events=[_snooze_source(root="$bad", content=content), _snooze_source()],
+            room_id=ROOM,
+        ),
+    )
     with (
-        patch(f"{_MODULE}.get_thread_tag_content", new=read),
-        patch(f"{_MODULE}.get_thread_tags", new=AsyncMock(return_value=_tag_state())),
+        patch(f"{_MODULE}.get_thread_tag_content", new=AsyncMock(return_value=None)),
         patch(
             f"{_MODULE}.remove_thread_tag",
             new=AsyncMock(return_value=ThreadTagsState(room_id=ROOM, thread_root_id=ROOT)),
@@ -393,7 +398,7 @@ async def test_snooze_due_while_every_bot_restarts_still_wakes_once(tmp_path: Pa
     await coordinator.restore_room(new_code, ROOM)
 
     with (
-        patch(f"{_MODULE}.get_thread_tag_content", new=AsyncMock(side_effect=[_snooze_source()["content"], None])),
+        patch(f"{_MODULE}.get_thread_tag_content", new=AsyncMock(return_value=None)),
         patch(f"{_MODULE}.get_thread_tags", new=AsyncMock(return_value=_tag_state())),
         patch(
             f"{_MODULE}.remove_thread_tag",
@@ -448,13 +453,15 @@ def test_tool_snooze_mentions_a_person_and_not_a_bot(tmp_path: Path) -> None:
     code_id = entity_ids(config, runtime_paths_for(config))["code"].full_id
     coordinator = _coordinator(config, {})
 
-    coordinator.snoozed(ROOM, ROOT, until=UNTIL, note="later", set_by=PERSON)
+    policy = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    coordinator.snoozed(ROOM, ROOT, until=UNTIL, note="later", set_by=PERSON, turn_restrictions=policy)
     assert _tracked(coordinator)[ROOM, ROOT] == Snooze(
         room_id=ROOM,
         thread_root_id=ROOT,
         until=UNTIL,
         note="later",
         mention=PERSON,
+        turn_restrictions=policy,
     )
 
     coordinator.snoozed(ROOM, ROOT, until=UNTIL, note=None, set_by=code_id)
@@ -465,28 +472,24 @@ def test_tool_snooze_mentions_a_person_and_not_a_bot(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_current_until_and_is_resolved_read_the_tags_through_a_joined_bot(tmp_path: Path) -> None:
+async def test_current_snooze_and_is_resolved_read_the_tags_through_a_joined_bot(tmp_path: Path) -> None:
     """Room state is read through the router first, skipping bots not joined to the room."""
     router, code = _bot(), _bot(ROOM)
     coordinator = _coordinator(_config(tmp_path), {"code": code, "router": router})
-    contents = {
-        "snoozed": _snooze_source()["content"],
-        "resolved": None,
-    }
+    code.client.room_get_state = AsyncMock(
+        return_value=nio.RoomGetStateResponse(events=[_snooze_source()], room_id=ROOM),
+    )
+    assert await coordinator.current_snooze(ROOM, ROOT) == _snooze()
+    code.client.room_get_state.assert_awaited_once_with(ROOM)
 
-    async def read(client: object, room_id: str, thread_root_id: str, tag: str) -> dict[str, Any] | None:
-        assert (client, room_id, thread_root_id) == (code.client, ROOM, ROOT)
-        return contents[tag]
-
-    with patch(f"{_MODULE}.get_thread_tag_content", new=read):
-        assert await coordinator.current_until(ROOM, ROOT) == UNTIL
+    code.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        events=[_snooze_source(content={})],
+        room_id=ROOM,
+    )
+    assert await coordinator.current_snooze(ROOM, ROOT) is None
+    with patch(f"{_MODULE}.get_thread_tag_content", new=AsyncMock(side_effect=[None, {"set_by": PERSON}])):
         assert await coordinator.is_resolved(ROOM, ROOT) is False
-        contents["snoozed"] = {"set_by": PERSON, "set_at": "2026-11-13T08:00:00+00:00", "data": {}}
-        contents["resolved"] = {"set_by": PERSON, "set_at": "2026-11-13T08:00:00+00:00"}
-        assert await coordinator.current_until(ROOM, ROOT) is None
         assert await coordinator.is_resolved(ROOM, ROOT) is True
-        contents["snoozed"] = None
-        assert await coordinator.current_until(ROOM, ROOT) is None
 
 
 @pytest.mark.asyncio
@@ -495,7 +498,7 @@ async def test_reads_without_a_joined_bot_find_no_snooze(tmp_path: Path) -> None
     coordinator = _coordinator(_config(tmp_path), {"router": _bot()})
 
     with patch(f"{_MODULE}.get_thread_tag_content", new=AsyncMock()) as read:
-        assert await coordinator.current_until(ROOM, ROOT) is None
+        assert await coordinator.current_snooze(ROOM, ROOT) is None
         assert await coordinator.is_resolved(ROOM, ROOT) is False
     read.assert_not_awaited()
 
@@ -525,16 +528,16 @@ async def test_a_non_matrix_exception_from_a_bot_call_is_unavailable(tmp_path: P
     coordinator = _coordinator(_config(tmp_path), {"router": _bot(ROOM)})
 
     with (
-        patch(f"{_MODULE}.get_thread_tag_content", new=AsyncMock(side_effect=ValueError("bad"))),
+        patch(f"{_MODULE}.get_thread_tags", new=AsyncMock(side_effect=ValueError("bad"))),
         pytest.raises(SnoozeUnavailableError),
     ):
-        await coordinator.current_until(ROOM, ROOT)
+        await coordinator.current_snooze(ROOM, ROOT)
     with (
         patch(f"{_MODULE}.get_thread_tags", new=AsyncMock(return_value=_tag_state())),
         patch(f"{_MODULE}.remove_thread_tag", new=AsyncMock(side_effect=KeyError("bad"))),
         pytest.raises(SnoozeUnavailableError),
     ):
-        await coordinator.clear(ROOM, ROOT, UNTIL)
+        await coordinator.clear(_snooze())
 
 
 @pytest.mark.asyncio
@@ -551,9 +554,11 @@ async def test_clear_tries_the_steward_first_then_another_joined_bot(tmp_path: P
         tag: str,
         *,
         expected_record: ThreadTagRecord,
+        on_removed: None,
     ) -> ThreadTagsState:
         assert (room_id, thread_root_id, tag) == (ROOM, ROOT, "snoozed")
-        assert expected_record == _tag_state().tags["snoozed"]  # type: ignore[union-attr]
+        assert expected_record == _tag_state().tags["snoozed"]
+        assert on_removed is None
         calls.append(client)
         if client is steward.client:
             msg = "power level"
@@ -564,7 +569,7 @@ async def test_clear_tries_the_steward_first_then_another_joined_bot(tmp_path: P
         patch(f"{_MODULE}.get_thread_tags", new=AsyncMock(return_value=_tag_state())),
         patch(f"{_MODULE}.remove_thread_tag", new=remove),
     ):
-        assert await coordinator.clear(ROOM, ROOT, UNTIL) == "cleared"
+        assert await coordinator.clear(_snooze()) == "cleared"
 
     assert calls == [steward.client, code.client]
 
@@ -579,9 +584,9 @@ async def test_clear_is_false_when_no_bot_may_write(tmp_path: Path) -> None:
         patch(f"{_MODULE}.get_thread_tags", new=AsyncMock(return_value=_tag_state())),
         patch(f"{_MODULE}.remove_thread_tag", new=AsyncMock(side_effect=ThreadTagsPermissionError("no"))) as remove,
     ):
-        assert await coordinator.clear(ROOM, ROOT, UNTIL) == "not_permitted"
+        assert await coordinator.clear(_snooze()) == "not_permitted"
         assert remove.await_count == 2
-        assert await coordinator.clear("!elsewhere:localhost", ROOT, UNTIL) == "not_permitted"
+        assert await coordinator.clear(replace(_snooze(), room_id="!elsewhere:localhost")) == "not_permitted"
         assert remove.await_count == 2
 
 
@@ -596,7 +601,7 @@ async def test_clear_raises_unavailable_on_other_tag_errors(tmp_path: Path) -> N
         patch(f"{_MODULE}.remove_thread_tag", new=AsyncMock(side_effect=ThreadTagsError("down"))) as remove,
         pytest.raises(SnoozeUnavailableError),
     ):
-        await coordinator.clear(ROOM, ROOT, UNTIL)
+        await coordinator.clear(_snooze())
     assert remove.await_count == 1
 
 
@@ -611,7 +616,7 @@ async def test_clear_leaves_a_snooze_that_changed_since_the_wake_read_it(tmp_pat
             patch(f"{_MODULE}.get_thread_tags", new=AsyncMock(return_value=state)),
             patch(f"{_MODULE}.remove_thread_tag", new=AsyncMock()) as remove,
         ):
-            assert await coordinator.clear(ROOM, ROOT, UNTIL) == "changed"
+            assert await coordinator.clear(_snooze()) == "changed"
         remove.assert_not_awaited()
 
     # Replaced between the re-read and the removal, which then keeps the new snooze.
@@ -619,7 +624,58 @@ async def test_clear_leaves_a_snooze_that_changed_since_the_wake_read_it(tmp_pat
         patch(f"{_MODULE}.get_thread_tags", new=AsyncMock(return_value=_tag_state())),
         patch(f"{_MODULE}.remove_thread_tag", new=AsyncMock(return_value=_tag_state(until=later))),
     ):
-        assert await coordinator.clear(ROOM, ROOT, UNTIL) == "changed"
+        assert await coordinator.clear(_snooze()) == "changed"
+
+
+@pytest.mark.asyncio
+async def test_same_deadline_replacement_wakes_with_latest_authenticated_snooze(tmp_path: Path) -> None:
+    """A replacement between wake and clear survives, then its own note and denials reach the wake."""
+    config = _config(tmp_path)
+    runtime_paths = runtime_paths_for(config)
+    accounts = MatrixState.load(runtime_paths=runtime_paths)
+    accounts.add_account("agent_code", "renamed_code", "pw", domain="localhost")
+    save_matrix_state(accounts, runtime_paths)
+    bot = _bot(ROOM)
+    bot.client.user_id = "@renamed_code:localhost"
+    coordinator = _coordinator(config, {"code": bot})
+    first = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    latest = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    old = _snooze_source(sender=bot.client.user_id)
+    old["content"][TURN_RESTRICTIONS_KEY] = first.to_dict()
+    replacement = {
+        **old,
+        "event_id": "$replacement",
+        "content": {**old["content"], "note": "new note", TURN_RESTRICTIONS_KEY: latest.to_dict()},
+    }
+    old_state = nio.RoomGetStateResponse(events=[old], room_id=ROOM)
+    new_state = nio.RoomGetStateResponse(events=[replacement], room_id=ROOM)
+    no_snooze = nio.RoomGetStateResponse(events=[], room_id=ROOM)
+    bot.client.room_get_state = AsyncMock(
+        side_effect=[old_state, old_state, new_state, new_state, new_state, new_state, no_snooze],
+    )
+    bot.client.room_put_state = AsyncMock(return_value=nio.RoomPutStateResponse(event_id="$clear", room_id=ROOM))
+    bot.client.room_get_state_event = AsyncMock(
+        return_value=nio.RoomGetStateEventResponse(
+            content={"users": {bot.client.user_id: 100}},
+            event_type="m.room.power_levels",
+            state_key="",
+            room_id=ROOM,
+        ),
+    )
+    await coordinator.restore_room(bot, ROOM)
+    assert _tracked(coordinator)[ROOM, ROOT].turn_restrictions == first
+    current_time = UNTIL
+    coordinator._runtime._clock = lambda: current_time
+    with patch(f"{_MODULE}.get_thread_tag_content", new=AsyncMock(return_value=None)):
+        await coordinator._runtime._wake_due()
+        bot.client.room_put_state.assert_not_awaited()
+        bot.hook_context.send_message.assert_not_awaited()
+        current_time += timedelta(minutes=1)
+        await coordinator._runtime._wake_due()
+    assert bot.client.room_put_state.await_args.kwargs["content"] == {}
+    send = bot.hook_context.send_message.await_args
+    assert send.args[1] == "⏰ Snooze ended: new note"
+    assert send.args[4][TURN_RESTRICTIONS_KEY] == latest.to_dict()
 
 
 @pytest.mark.asyncio
@@ -649,7 +705,7 @@ async def test_clear_counts_an_accepted_removal_whose_verification_read_fails(tm
     client.room_put_state = AsyncMock(return_value=nio.RoomPutStateResponse.from_dict({"event_id": "$x"}, ROOM))
     coordinator = _coordinator(_config(tmp_path), {"router": router})
 
-    assert await coordinator.clear(ROOM, ROOT, UNTIL) == "cleared"
+    assert await coordinator.clear(_snooze()) == "cleared"
     client.room_put_state.assert_awaited_once()
 
 

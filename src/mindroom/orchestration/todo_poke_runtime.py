@@ -33,6 +33,7 @@ from mindroom.matrix.client_room_admin import get_joined_rooms
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.scheduling.tasks import pending_schedule_thread_ids_from_state
 from mindroom.thread_workflow import suppressed_lifecycle_thread_ids
+from mindroom.turn_restrictions import UNRESTRICTED, turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.custom_tools.todo_poke import MessageCursor
     from mindroom.event_journal import ConversationCursor
+    from mindroom.turn_restrictions import TurnRestrictions
 
 
 logger = get_logger(__name__)
@@ -271,6 +273,7 @@ class TodoPokeRuntimeCoordinator:
         thread_id: str | None,
         requester_id: str | None,
         todo_poke_metadata: Mapping[str, Any] | None = None,
+        turn_restrictions: TurnRestrictions = UNRESTRICTED,
     ) -> str | None:
         """Send one assigned-agent todo poke that enters normal dispatch as its human requester or internally."""
         config = self.config_provider()
@@ -280,7 +283,7 @@ class TodoPokeRuntimeCoordinator:
 
         # A human original sender makes the assignee apply its access policy and tool authorization to that human.
         original_sender = requester_id if requester_id is not None else mindroom_user_id(config, self.runtime_paths)
-        extra_content: dict[str, Any] = {}
+        extra_content = turn_restrictions_extra_content(turn_restrictions, derived=True)
         if original_sender is not None:
             extra_content[ORIGINAL_SENDER_KEY] = original_sender
         if todo_poke_metadata is not None:

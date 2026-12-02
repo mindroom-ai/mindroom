@@ -11,12 +11,14 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
+from mindroom.turn_restrictions import UNRESTRICTED, parse_present_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.turn_restrictions import TurnRestrictions
 
 _T = TypeVar("_T")
 
@@ -49,6 +51,18 @@ class TodoItemSnapshot:
     assigned_agent: str
     requester_id: str | None
     updated_at: datetime
+    turn_restrictions: TurnRestrictions = UNRESTRICTED
+
+
+def read_todo_turn_restrictions(item: Mapping[str, object]) -> TurnRestrictions:
+    """Read stored todo denials without granting a turn-scoped exception."""
+    return parse_present_turn_restrictions(item, "turn_restrictions", derived=True)
+
+
+def todo_turn_restrictions_fields(restrictions: TurnRestrictions) -> dict[str, object]:
+    """Encode derived denials, preserving the shape of unrestricted items."""
+    payload = restrictions.derived().to_dict()
+    return {"turn_restrictions": payload} if payload is not None else {}
 
 
 def todo_item(
@@ -61,6 +75,7 @@ def todo_item(
     requester_id: str,
     now: str,
     status: str = "open",
+    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> dict[str, Any]:
     """Return one new todo item in its stored shape."""
     return {
@@ -74,6 +89,7 @@ def todo_item(
         "created_at": now,
         "updated_at": now,
         "completed_at": None,
+        **todo_turn_restrictions_fields(turn_restrictions),
     }
 
 
@@ -141,6 +157,7 @@ def parse_todo_item(raw_item: object) -> TodoItemSnapshot:
         assigned_agent=require_string(item_data, "assigned_agent", allow_empty=True),
         requester_id=requester_id,
         updated_at=_parse_updated_at(require_string(item_data, "updated_at")),
+        turn_restrictions=read_todo_turn_restrictions(item_data),
     )
 
 
