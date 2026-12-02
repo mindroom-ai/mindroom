@@ -737,6 +737,43 @@ async def test_timed_grants_keep_their_scope_receipts_and_revocation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("thread_id", ["$old\x00thread", "$" + "a" * 5_000], ids=["nul", "overlong"])
+async def test_startup_acknowledges_a_legacy_grant_revocation_with_an_unstorable_thread(
+    tmp_path: Path,
+    thread_id: str,
+) -> None:
+    """Recovery edits the originating card without rewriting the historical grant's scope."""
+    path = tmp_path / "journal.db"
+    grant_id = "00000000-0000-0000-0000-000000000013"
+    delivery_id = f"approval-grant-revoked:{grant_id}"
+    with closing(_legacy("13_timed_grants.sql")) as source, closing(sqlite3.connect(path)) as target:
+        source.backup(target)
+        with target:
+            target.execute("UPDATE approval_grant_cards SET thread_id = ? WHERE grant_id = ?", (thread_id, grant_id))
+            target.execute("UPDATE approval_grants SET thread_id = ? WHERE grant_id = ?", (thread_id, grant_id))
+            target.execute("DELETE FROM matrix_delivery_outbox WHERE delivery_id = ?", (delivery_id,))
+
+    store = EventJournalStore.open_sqlite(path)
+    sent: list[MatrixDelivery] = []
+    manager = _manager(tmp_path, store, sent)
+    try:
+        assert (await manager.recover_cards_on_startup()).complete
+
+        (edit,) = [delivery for delivery in sent if delivery.delivery_id == delivery_id]
+        assert (edit.thread_id, edit.edits_event_id) == (None, "$revoked-0-0")
+        cards = store.principal(_ROUTER)
+        acknowledged = await cards.load_matrix_delivery(delivery_id=delivery_id, stage=DeliveryStage.FINAL)
+        assert acknowledged is not None
+        assert acknowledged.acknowledged_event_id == f"${delivery_id}:final"
+        grant = await cards.approvals.approval_grant_for_card(room_id=_ROOM, card_event_id="$revoked-0-0")
+        assert grant is not None
+        assert grant.thread_id == thread_id
+    finally:
+        await manager.shutdown()
+        await store.close()
+
+
+@pytest.mark.asyncio
 async def test_expired_calls_stay_expired(recorded_journal: Callable[[str], _Journal]) -> None:
     """Calls the deadline sweep expired keep that decision."""
     journal = recorded_journal("14_expired_calls.sql")
