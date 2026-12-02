@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -45,7 +46,7 @@ from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.memory.functions import add_agent_memory, list_all_agent_memories
-from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
+from mindroom.response_admission import ResponseAdmissionGate, ResponseAdmissionRefusedError, admitted_response_decision
 from mindroom.response_turn import HandledAttempt
 from mindroom.script_runs.models import ScriptToolGrant
 from mindroom.script_runs.policy import resolve_script_launch_grants
@@ -76,8 +77,7 @@ from tests.journal_helpers import record_room_history_recovery
 from tests.test_event_journal_store import admit, edit, text
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine, Sequence
-    from contextlib import AbstractAsyncContextManager
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
     from pathlib import Path
 
     from mindroom.bot import AgentBot
@@ -125,14 +125,18 @@ class _Bot:
     # The runtime's real admission gate, which a runtime replacement holds closed.
     admission: ResponseAdmissionGate = field(default_factory=ResponseAdmissionGate)
 
-    def admission_fence(self) -> AbstractAsyncContextManager[None]:
-        """Admit work through the gate, waiting while it is closed."""
+    @asynccontextmanager
+    async def new_work_admission_fence(self) -> AsyncIterator[None]:
+        """Admit new work through the gate, waiting while it is closed."""
 
         async def reopened() -> bool:
             await self.admission.wait_until_open()
             return True
 
-        return admitted_response_decision(self.admission, reopened)
+        async with admitted_response_decision(self.admission, reopened):
+            if not self.accepting_work:
+                raise ResponseAdmissionRefusedError
+            yield
 
     def create_owned_task(self, coro: Coroutine[object, object, None], *, name: str) -> asyncio.Task[None]:
         """Run work in a task this bot owns, as the bot's stop finds them."""
