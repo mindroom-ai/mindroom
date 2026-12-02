@@ -955,8 +955,6 @@ visibility = [
 [[modules]]
 path = "mindroom.response_turn"
 depends_on = [
-    "mindroom.history.replay",
-    "mindroom.turn_origin",
     "mindroom.ai_run_metadata",
     "mindroom.ai_runtime",
     "mindroom.agent_cli.lifetime",
@@ -12767,7 +12765,6 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
-    "mindroom.response_turn",
     "mindroom.history.native_checkpoint",
     "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.history.idle_compaction",

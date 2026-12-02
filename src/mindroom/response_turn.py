@@ -44,14 +44,12 @@ from mindroom.constants import (
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
     MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
-    TURN_INTENT_RUN_METADATA_KEY,
 )
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.state import DelegationState
 from mindroom.error_handling import describe_reply_error, model_error_labels
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput, persist_interrupted_replay_snapshot
-from mindroom.history.replay import scope_visible_runs
 from mindroom.history.run_checkpoint import recover_stopped_run, wake_was_folded
 from mindroom.history.session_context import load_scrubbed_scope_session
 from mindroom.history.turn_recorder import TurnRecorder
@@ -66,7 +64,6 @@ from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply, StructuredStreamChunk
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
-from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -84,7 +81,6 @@ if TYPE_CHECKING:
     from mindroom.knowledge.search import AgentKnowledge
     from mindroom.llm.events import ReportedCall
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import PromptCacheTtl
     from mindroom.llm.request_context import RequestAttribution
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import RunMetrics
@@ -101,9 +97,6 @@ if TYPE_CHECKING:
     from mindroom.workers.models import WorkerSandboxConfig
 
 logger = get_logger(__name__)
-
-_AUTOMATION_CACHE_ORIGINS = (TurnIntent.SCHEDULED_FIRE, TurnIntent.EXTERNAL_TRIGGER, TurnIntent.HOOK_DISPATCH)
-_AUTOMATION_CACHE_RUN_INTENTS = tuple(intent.value for intent in (*_AUTOMATION_CACHE_ORIGINS, TurnIntent.JOB_FOLLOW_UP))
 
 __all__ = [
     "AttemptResolved",
@@ -369,8 +362,6 @@ class ResponseTurnContext:
     thread_id: str | None
     requester_id: str | None
     matrix_run_metadata: dict[str, Any] | None
-    # A newly claimed Matrix reply's intent; recovery retains provenance in metadata but does not opt in to a short TTL.
-    turn_intent: TurnIntent | None = None
     # The current message's author when it is not the requester: an entity's reply written for that human.
     current_sender_id: str | None = None
     # Interactive selections reply to the question but consume history through the selecting source.
@@ -446,33 +437,6 @@ class ResponseTurnContext:
     def outside_matrix(self) -> bool:
         """Whether the turn answers the OpenAI-compatible API or a headless run, which omit Matrix sender attribution."""
         return self.execution_identity is not None and self.execution_identity.channel in ("openai_compat", "headless")
-
-    def prompt_cache_ttl(self, scope: ScopeSessionContext | None) -> PromptCacheTtl | None:
-        """Shorten cache writes only for top-level turns in a wholly automated thread."""
-        intent = self.turn_intent
-        if (
-            self.delegation_depth
-            or scope is None
-            or self.thread_id is None
-            or intent not in (*_AUTOMATION_CACHE_ORIGINS, TurnIntent.JOB_FOLLOW_UP)
-        ):
-            return None
-        session = scope.session
-        # Compaction may have covered earlier human runs, so the surviving runs cannot prove a pure thread.
-        if session is not None and session.summary is not None:
-            return None
-        runs = scope_visible_runs(session) if session is not None else ()
-        # No runs is evidence of a pure thread only for a new root without other messages in the history read.
-        if not runs and (
-            intent is TurnIntent.JOB_FOLLOW_UP
-            or self.thread_id != self.reply_to_event_id
-            or self.thread_history is None
-            or any(message.event_id != self.reply_to_event_id for message in self.thread_history)
-        ):
-            return None
-        if all((run.metadata or {}).get(TURN_INTENT_RUN_METADATA_KEY) in _AUTOMATION_CACHE_RUN_INTENTS for run in runs):
-            return "5m"
-        return None
 
 
 def detached_turn_context(

@@ -1184,11 +1184,7 @@ async def _prepare_agent_run_context(
         note_prepared_history_timing(pipeline_timing, prepared_run.prepared_history)
 
     build = prepared_run.build
-    template = build.request_template
-    request_template = with_native_history(
-        replace(template, overrides=replace(template.overrides, prompt_cache_ttl=ctx.prompt_cache_ttl(scope_context))),
-        prepared_run.prepared_history.native_history,
-    )
+    request_template = with_native_history(build.request_template, prepared_run.prepared_history.native_history)
     run_extra_content = build_prepared_history_metadata_content(prepared_run.prepared_history)
     metadata = build_matrix_run_metadata(
         ctx.reply_to_event_id,

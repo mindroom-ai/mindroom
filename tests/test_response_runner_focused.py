@@ -2061,19 +2061,17 @@ async def test_restart_does_not_send_a_folded_wake_again(tmp_path: Path, fold: s
             turn_id=request.turn_id,
         ),
     )
-    with patch("mindroom.response_runner.current_span", return_value=handle):
-        ctx = runner._turn_context(
-            replayed,
-            runtime,
-            run_id="retried",
-            requester_id=request.user_id,
-            prompt=replayed.prompt,
-            thread_history=(),
-            media=None,
-            transient_enrichment_items=(),
-            matrix_message_available=False,
-        )
-    assert ctx.turn_intent is None  # Recovery never opts in to the short write TTL, even for a job follow-up.
+    ctx = runner._turn_context(
+        replayed,
+        runtime,
+        run_id="retried",
+        requester_id=request.user_id,
+        prompt=replayed.prompt,
+        thread_history=(),
+        media=None,
+        transient_enrichment_items=(),
+        matrix_message_available=False,
+    )
     if fold == "unread":
         assert ctx.prompt_meta.runtime_event == "wake"
         assert replayed.prompt == request.prompt
