@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -10,11 +12,13 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room
-from mindroom.constants import ATTACHMENT_IDS_KEY
+from mindroom.constants import ATTACHMENT_IDS_KEY, MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.matrix.typing import typing_indicator
 from mindroom.mid_turn import MidTurnMode
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.response_sources import ResponseSources
+from mindroom.turn_record import SourceDisposition
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
@@ -94,6 +98,8 @@ class ResponseRequest:
     response_envelope: MessageEnvelope
     sources: ResponseSources
     participation: ParticipationConfig | None = None
+    disposition: SourceDisposition | None = None
+    owner_run_fulfilled: bool = False
     # Runs once ``participation`` approves this reply, before it shows anything.
     on_participation_approved: Callable[[], Awaitable[None]] | None = None
     member_display_names: Mapping[str, str] = field(default_factory=dict)
@@ -161,6 +167,28 @@ class ResponseRequest:
         if self.sources.pending_event_ids[0] != self.response_envelope.source_event_id:
             message = "ResponseRequest first pending event must equal the envelope source event"
             raise ValueError(message)
+
+    @property
+    def requires_model_loop(self) -> bool:
+        """A saved workflow cannot answer this reply, even after its obligation is fulfilled."""
+        return self.disposition is SourceDisposition.GOAL
+
+    @property
+    def can_refresh_route(self) -> bool:
+        """A routed payload still needs to select its authorized revision under the lock."""
+        return self.payload_preparation is not None and bool(self.prompt_source_event_ids)
+
+    @property
+    def owner_run(self) -> OwnerRun | None:
+        """Start a new obligation for the selected authored revision or reuse this invocation's fulfillment."""
+        if not self.requires_model_loop:
+            return None
+        invocation = self.sources.delivery_id
+        if revisions := (self.matrix_run_metadata or {}).get(MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY):
+            # A routed edit can change the task without changing the reply's delivery identity.
+            digest = hashlib.sha256(json.dumps(revisions, sort_keys=True).encode()).hexdigest()
+            invocation = f"{invocation}:{digest}"
+        return OwnerRun(OwnerRunOption.GOAL, invocation, self.owner_run_fulfilled)
 
     @property
     def room_id(self) -> str:

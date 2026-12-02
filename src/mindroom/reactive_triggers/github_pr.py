@@ -21,6 +21,7 @@ from mindroom.external_triggers.policy import is_source_subscriber_allowed
 from mindroom.logging_config import get_logger
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.reactive_triggers import models as rm
+from mindroom.redaction import redact_sensitive_text
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -70,6 +71,18 @@ class _GitHubPRWatchError(ValueError):
 
 class _RateLimitedError(RuntimeError):
     """Internal signal that a credential bucket is rate-limited until ``args[0]``."""
+
+
+def _poll_error_code(exc: Exception) -> str:
+    if isinstance(exc, CredentialsUnreadableError):
+        return "credentials_unreadable"
+    if isinstance(exc, OAuthProviderError):
+        return "oauth_error"
+    if isinstance(exc, ghc.GitHubClientError):
+        return "github_api_error"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    return "network_error"
 
 
 class _SeededPRState(NamedTuple):
@@ -328,8 +341,8 @@ class GitHubPRPoller:
                 logger.warning("Unexpected github_pr poll error", trigger_id=rule.trigger_id, error=str(outcome))
             elif isinstance(outcome, BaseException):
                 raise outcome
-        enqueued_count = sum(outcome is True for outcome in outcomes)
-        if enqueued_count and self._on_enqueued is not None:
+        enqueued_count = outcomes.count("firing")
+        if (enqueued_count or "health_notice" in outcomes) and self._on_enqueued is not None:
             self._on_enqueued()
         return enqueued_count
 
@@ -340,7 +353,7 @@ class GitHubPRPoller:
         config: Config,
         http_client: httpx.AsyncClient,
         now: float,
-    ) -> bool:
+    ) -> Literal["firing", "health_notice"] | None:
         async with self._semaphore:
             assert isinstance(rule.source, rm.GitHubPRSourceSpec)
             source_spec = rule.source
@@ -353,28 +366,44 @@ class GitHubPRPoller:
             if access_error is not None:
                 if source_spec.webhook_source_id and checkpoint is not None:
                     await self._save_checkpoint(rule, checkpoint, now, next_poll_at=None)
-                return False
+                return None
             try:
-                return await self._run_poll(rule, source_spec, checkpoint, config, http_client, now)
+                fired = await self._run_poll(rule, source_spec, checkpoint, config, http_client, now)
             except _RateLimitedError as exc:
                 await self._save_checkpoint(rule, checkpoint, now, next_poll_at=float(exc.args[0]))
             except (CredentialsUnreadableError, OAuthProviderError, *_API_ERRORS) as exc:
+                code = _poll_error_code(exc)
+                message = redact_sensitive_text(str(exc), max_length=500)
                 logger.warning(
                     "GitHub PR poll failed",
                     trigger_id=rule.trigger_id,
                     repo=source_spec.repo,
-                    error=str(exc),
+                    error=message,
                 )
-                errors = (checkpoint.consecutive_errors if checkpoint is not None else 0) + 1
+                base = checkpoint or rm.GitHubPRCheckpoint(updated_at=now)
+                errors = base.consecutive_errors + 1
                 backoff = min(_MAX_BACKOFF_SECONDS, float(source_spec.poll_interval_seconds) * (2 ** min(errors, 5)))
-                await self._save_checkpoint(
-                    rule,
-                    checkpoint,
-                    now,
-                    consecutive_errors=errors,
-                    next_poll_at=now + backoff,
+                next_checkpoint = base.model_copy(
+                    update={
+                        "consecutive_errors": errors,
+                        "next_poll_at": now + backoff,
+                        "updated_at": now,
+                    },
                 )
-            return False
+                queued = await asyncio.to_thread(
+                    self._store.record_github_pr_error,
+                    rule.trigger_id,
+                    next_checkpoint,
+                    error_code=code,
+                    error_message=message,
+                    expected_rule_uid=rule.rule_uid,
+                    poll_started_at=base.next_poll_at if base.next_poll_at is not None else now,
+                )
+                if queued:
+                    return "health_notice"
+            else:
+                return "firing" if fired else None
+            return None
 
     async def _run_poll(
         self,
@@ -442,7 +471,7 @@ class GitHubPRPoller:
         poll_started_at = (
             checkpoint.next_poll_at if checkpoint is not None and checkpoint.next_poll_at is not None else now
         )
-        return await asyncio.to_thread(
+        enqueued = await asyncio.to_thread(
             self._store.update_github_pr_checkpoint_and_enqueue,
             rule.trigger_id,
             next_checkpoint,
@@ -451,6 +480,9 @@ class GitHubPRPoller:
             expected_rule_uid=rule.rule_uid,
             poll_started_at=poll_started_at,
         )
+        if checkpoint is not None and checkpoint.active_error_streak_id is not None and self._on_enqueued is not None:
+            self._on_enqueued()
+        return enqueued
 
     async def _save_checkpoint(
         self,

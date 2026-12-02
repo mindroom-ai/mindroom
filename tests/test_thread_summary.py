@@ -94,7 +94,7 @@ from mindroom.thread_tag_vocabulary import claim_vocabulary_check, load_tag_voca
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch
-from mindroom.turn_record import TurnRecord
+from mindroom.turn_record import SourceDisposition, TurnRecord
 from mindroom.turns.dispatch import TurnDispatchDeps, TurnDispatcher, _PreparedTextDispatch
 from mindroom.turns.facts import IngressFacts
 from tests.conftest import (
@@ -1043,6 +1043,7 @@ class TestMaybeGenerateThreadSummary:
             "ignored",
             "empty-route",
             "handed-off",
+            "fixed-reply",
             "room-mode",
             "default-off",
             "not-steward",
@@ -1091,7 +1092,7 @@ class TestMaybeGenerateThreadSummary:
         event = PreparedIngress(
             sender=human,
             event_id="$reply",
-            body="The train is faster",
+            body="/goal" if case == "fixed-reply" else "The train is faster",
             source={"type": "m.room.message", "content": content},
             server_timestamp=None
             if case == "room-mode"
@@ -1125,7 +1126,11 @@ class TestMaybeGenerateThreadSummary:
         source_thread_id = None if room_mode else _THREAD
         target = MessageTarget(_ROOM, source_thread_id, source_thread_id, event.event_id, "test")
         facts = IngressFacts(physical_sender=human, lane_requester_id=human, source_kind=MESSAGE_SOURCE_KIND)
-        record = TurnRecord.create([event.event_id])
+        record = TurnRecord.create(
+            [event.event_id],
+            source_event_prompts={event.event_id: event.body},
+            source_dispositions={event.event_id: SourceDisposition.GOAL_USAGE} if case == "fixed-reply" else None,
+        )
         prepared = _PreparedTextDispatch(
             turn=MagicMock(
                 spec=PreparedTurn,

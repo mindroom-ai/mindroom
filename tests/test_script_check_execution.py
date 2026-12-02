@@ -97,6 +97,7 @@ def _script_ctx(
     tool_approval: dict[str, Any] | None = None,
     hook_registry: HookRegistry | None = None,
     allow_local: bool = False,
+    worker_tools: list[str] | None = None,
 ) -> ToolRuntimeContext:
     env = {"MATRIX_HOMESERVER": "https://example.org", "MATRIX_SERVER_NAME": "example.org"}
     if allow_local:
@@ -115,6 +116,8 @@ def _script_ctx(
     }
     if tool_approval is not None:
         raw_cfg["tool_approval"] = tool_approval
+    if worker_tools is not None:
+        raw_cfg["agents"]["coder"]["worker_tools"] = worker_tools
     cfg = bind_runtime_paths(Config.model_validate(raw_cfg), paths)
     return make_test_tool_runtime_context(
         agent_name="coder",
@@ -271,6 +274,7 @@ async def _live_harness(
     tool_approval: dict[str, Any] | None = None,
     hook_registry: HookRegistry | None = None,
     runtime: ScriptCheckRuntime = "worker",
+    worker_tools: list[str] | None = None,
 ) -> AsyncIterator[SimpleNamespace]:
     if runtime == "monty":
         pytest.importorskip("pydantic_monty")
@@ -281,6 +285,7 @@ async def _live_harness(
         tool_approval=tool_approval,
         hook_registry=hook_registry,
         allow_local=runtime == "worker",
+        worker_tools=worker_tools,
     )
     send_log: list[dict[str, Any]] = []
     bot, memberships = _FakeBot(ctx, send_log=send_log), AgentReplyMembershipIndex()
@@ -489,6 +494,34 @@ async def test_policy_gateway_routes_and_manager_isolation(tmp_path: Path) -> No
     assert [r.run_id for r in await manager.list(ctx_pol)] == [plain_run.run_id]
     with pytest.raises(ScriptRunManagerError, match="not found"):
         await manager.cancel(ctx_pol, run_id=sc_run.run_id)
+
+
+@pytest.mark.asyncio
+async def test_watch_script_posts_sanitized_unexpected_keyword_failure(tmp_path: Path) -> None:
+    """A shell argument error queues a script failure notice without exposing the input value."""
+    secret = "sk-not-for-the-room"  # noqa: S105 - synthetic secret used to exercise redaction.
+    source = f'def check():\n    return tool("shell", "run_shell_command", args="echo ok", timeout={secret!r})\n'
+    trigger_id = "sc_invalid_shell_args"
+    async with _live_harness(
+        tmp_path,
+        tools=["triggers", "script", "shell"],
+        policy={"script_check_allowed_tools": ["shell"]},
+        runtime="monty",
+        worker_tools=[],  # Exercise shell argument validation without a worker service or command execution.
+    ) as h:
+        _create_live_rule(h, trigger_id, source, runtime="monty")
+        assert await h.service.poll_script_checks_once() == 0
+        (notice,) = h.trig_store.list_due_health_notices()
+        assert (notice.trigger_id, notice.error_code) == (trigger_id, "script_error")
+        detail = notice.error_message
+        assert detail is not None
+        assert "timeout" in detail
+        assert "unexpected keyword argument" in detail.lower()
+        assert "***redacted***" in detail
+        assert secret not in detail
+        assert await h.service.drain_due_health_notices_once() == 1
+        text = " ".join(detail.split())
+        assert h.send_log[-1]["content"]["body"] == f"⚠️ Trigger `{trigger_id}` failed (`script_error`): {text}"
 
 
 @_LINUX_ONLY

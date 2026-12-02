@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from mindroom.delegation.parent_updates import render_parent_handoff, undelivered_updates
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.tool_jobs.conversation import current_conversation, current_ended_jobs
-from mindroom.tool_jobs.runtime import describe_job, parent_channel
+from mindroom.tool_jobs.runtime import describe_job, job_visible_to_current_follow_up, parent_channel
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 
 if TYPE_CHECKING:
@@ -68,6 +68,8 @@ async def _unnoticed_notice(notices: JobNotices, *, split_blockers: bool = False
     if (current := current_conversation()) is not None:
         runtime, key = current
         for job in await runtime.active_parent_update_jobs(key):
+            if not job_visible_to_current_follow_up(job):
+                continue
             if updates := undelivered_updates(parent_channel(job)):
                 await runtime.acknowledge_parent_updates(job.job_id, updates[-1].seq)
                 subagent_id = job.adapter["child"]["subagent_id"]
@@ -94,7 +96,11 @@ def _continued_jobs() -> list[BackgroundJob]:
     if current is None or context is None or context.membership_turn_id is None:
         return []
     runtime, key = current
-    return [job for job in runtime.stopped_by_restart(key) if job.source_event_id == context.membership_turn_id]
+    return [
+        job
+        for job in runtime.stopped_by_restart(key)
+        if job.source_event_id == context.membership_turn_id and job_visible_to_current_follow_up(job)
+    ]
 
 
 def clear_turn_start_job_notes() -> None:

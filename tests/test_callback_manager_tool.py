@@ -27,12 +27,16 @@ from mindroom.custom_tools.callback_manager import CallbackManagerTools
 from mindroom.external_triggers.store import ExternalTriggerStore
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_state import reset_runtime_state, set_api_server_address
+from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     tool_runtime_context,
 )
+from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.worker_routing import resolve_unscoped_worker_key, resolve_worker_key, visible_workspace_roots
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions, default_capability_denial_message
 from mindroom.workers.backends._dedicated_worker_common import plan_scoped_workspace_mounts
+from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
@@ -129,15 +133,28 @@ def test_mint_callback_writes_one_bound_script(tmp_path: Path) -> None:
     assert "mrt_" not in store.store_path.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("hook_source", ["event_source:github:gh", "github_pr:poll", "slack-watch/w1"])
-def test_watch_turn_cannot_mint_callbacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook_source: str) -> None:
-    """Watch turns must refuse before creating a store record or touching the workspace."""
-    context = replace(_context(tmp_path), hook_source=hook_source)
+@pytest.mark.asyncio
+async def test_watch_turn_cannot_mint_callbacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Restricted turns are denied before creating a store record or touching the workspace."""
+    context = replace(
+        _context(tmp_path),
+        turn_restrictions=TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY})),
+    )
     store = Mock(wraps=ExternalTriggerStore)
     monkeypatch.setattr(callback_manager, "ExternalTriggerStore", store)
     with tool_runtime_context(context):
-        payload = _payload(CallbackManagerTools().mint_callback("Background check"))
-    assert (payload["status"], payload.get("message")) == ("error", "Ask me in a new message to create callbacks.")
+        result = await run_tool_call(
+            toolkit_offers(CallbackManagerTools(), "mint_callback"),
+            {"label": "Background check"},
+            ToolCallContext(run_id="run", session_id="session", user_id=context.requester_id),
+            middleware=(build_tool_hook_middleware(context.hooks, context.config, context.runtime_paths),),
+        )
+    assert result.status == "denied"
+    assert _payload(result.failure_text) == {
+        "status": "error",
+        "tool": "callback_manager",
+        "message": default_capability_denial_message(AUTOMATION_WRITE_CAPABILITY),
+    }
     store.assert_not_called()
     assert not _workspace(tmp_path).exists()
 

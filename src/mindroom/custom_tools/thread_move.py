@@ -39,6 +39,11 @@ from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError, get_threa
 from mindroom.thread_utils import history_mentioned_user_ids
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.events import is_visible_tool_marker_line
+from mindroom.turn_restrictions import (
+    TurnRestrictions,
+    turn_restrictions_extra_content,
+    turn_restrictions_from_trusted_content,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -74,6 +79,7 @@ def _plan_thread_copy(
     mover_id: str,
     display_names: Mapping[str, str],
     mentioned_user_ids: Callable[[dict[str, Any]], list[str]],
+    turn_restrictions: TurnRestrictions,
     carry_inline_media: bool = False,
 ) -> list[dict[str, Any]]:
     """Return the message contents, without thread relations, that recreate one thread in another room.
@@ -99,9 +105,13 @@ def _plan_thread_copy(
         if isinstance(trace, dict) and trace.get("version") == 3:
             # No read put this trace's calls back in the text, so nothing vouches for where it puts them.
             del content[TOOL_TRACE_CONTENT_KEY]
+        trusted_sender = entity_name_for_sender(message.sender) is not None
+        original = turn_restrictions_from_trusted_content(message.content) if trusted_sender else None
+        restrictions = TurnRestrictions.combine((turn_restrictions, original))
+        content.update(turn_restrictions_extra_content(restrictions, derived=True))
         named = message.sender == mover_id
         speaks_for = message.content.get(ORIGINAL_SENDER_KEY)
-        if entity_name_for_sender(message.sender) is not None and isinstance(speaks_for, str) and speaks_for:
+        if trusted_sender and isinstance(speaks_for, str) and speaks_for:
             # MindRoom's own posts on someone's behalf (voice transcripts,
             # handoffs, earlier move copies) keep who they speak for, because
             # prompts label them with that person. A human's own field is never copied,
@@ -261,6 +271,7 @@ async def _prepare_move(  # noqa: PLR0911
             context.current_config,
             context.runtime_paths,
         ),
+        turn_restrictions=context.turn_restrictions,
         carry_inline_media=carry_inline_media,
     )
     if not plan:
@@ -327,6 +338,7 @@ async def _mark_source_moved(
     notice = {
         "msgtype": "m.notice",
         "body": f"Moved to {link}",
+        **turn_restrictions_extra_content(context.turn_restrictions, derived=True),
         SKIP_MENTIONS_KEY: True,
         "m.mentions": {},
         "m.relates_to": build_thread_relation(prepared.root_id, latest_thread_event_id=prepared.last_event_id),

@@ -37,6 +37,7 @@ from mindroom.response_payload_preparation import (
 )
 from mindroom.response_sources import Owned, ResponseSources
 from mindroom.turn_policy import PreparedDispatch
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
 from tests.bot_helpers import _hook_plugin
 from tests.conftest import (
     unwrap_extracted_collaborator,
@@ -165,6 +166,38 @@ def _held(
     return message
 
 
+@pytest.mark.asyncio
+async def test_route_refresh_and_prepare_preserve_targets_and_union_denials(tmp_path: Path) -> None:
+    """A routed edit and replay restrictions must not replace the dispatch's independent target."""
+    preparer = _bot(tmp_path)._request_payload_preparer
+    locked_target = _target(thread_id="$locked")
+    dispatch_target = _target(thread_id="$dispatch")
+    preparation = _preparation(dispatch_target)
+    dispatch = preparation.dispatch
+    slack_denials = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    dispatch_envelope = replace(dispatch.envelope, origin=replace(dispatch.envelope.origin, restrictions=slack_denials))
+    request = _request(
+        locked_target,
+        replace(preparation, dispatch=replace(dispatch, envelope=dispatch_envelope)),
+        thread_history=[_held("$first", "edited route", revision="$edit")],
+        prompt_source_event_ids=("$first",),
+    )
+    envelope = request.response_envelope
+    automation_denials = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    origin = replace(envelope.origin, restrictions=automation_denials)
+    request = replace(request, response_envelope=replace(envelope, origin=origin))
+
+    refreshed = await preparer.refresh_route(request)
+    assert refreshed.prompt == "edited route"
+    assert refreshed.response_envelope.target == locked_target
+    prepared = await preparer.prepare(refreshed)
+    assert prepared.response_envelope.target == dispatch_target
+    assert prepared.response_envelope.origin.restrictions.denied == {
+        AUTOMATION_WRITE_CAPABILITY,
+        SLACK_WRITE_CAPABILITY,
+    }
+
+
 @pytest.mark.parametrize(
     ("held", "routed", "answered"),
     [
@@ -221,10 +254,11 @@ async def test_a_lone_routed_message_is_answered_as_its_sender_last_edited_it(
     target = _target(thread_id="$thread")
     build = AsyncMock(return_value=DispatchPayload(prompt="built"))
 
+    request = _request(target, _preparation(target), thread_history=held, prompt_source_event_ids=routed)
     with patch.object(bot._inbound_turn_normalizer, "build_dispatch_payload_with_attachments", new=build):
-        await bot._request_payload_preparer.prepare(
-            _request(target, _preparation(target), thread_history=held, prompt_source_event_ids=routed),
-        )
+        preparer = bot._request_payload_preparer
+        refreshed = await preparer.refresh_route(request) if routed else request
+        await preparer.prepare(refreshed)
 
     assert build.await_args.args[0].prompt == answered
 
@@ -257,15 +291,15 @@ async def test_a_lone_routed_message_is_answered_as_edited_only_past_the_edit_it
     build = AsyncMock(return_value=DispatchPayload(prompt="built"))
     held = [_held("$first", "the thread's text", revision=held_revision[1], edited_at=held_revision[0])]
 
+    request = _request(
+        target,
+        _preparation(target, routed_revision=selected),
+        thread_history=held,
+        prompt_source_event_ids=("$first",),
+    )
     with patch.object(bot._inbound_turn_normalizer, "build_dispatch_payload_with_attachments", new=build):
-        await bot._request_payload_preparer.prepare(
-            _request(
-                target,
-                _preparation(target, routed_revision=selected),
-                thread_history=held,
-                prompt_source_event_ids=("$first",),
-            ),
-        )
+        preparer = bot._request_payload_preparer
+        await preparer.prepare(await preparer.refresh_route(request))
 
     assert build.await_args.args[0].prompt == answered
 

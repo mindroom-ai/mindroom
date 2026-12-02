@@ -40,6 +40,7 @@ from mindroom.secret_request_cards import _job_awaits_requester
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_jobs.runtime import BackgroundOutcome, ToolJobRuntime
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.turn_record import FixedReply
 from mindroom.turns.facts import IngressFacts
 from mindroom.turns.interactive_selection import InteractiveSelections, InteractiveSelectionsDeps
 from mindroom.voice import ingress as voice_ingress_module
@@ -1043,14 +1044,14 @@ async def test_response_runner_active_run_from_placeholder_through_finalization(
     assert _threads_of(client.puts[-1]) == []
 
     before_team = len(client.puts)
-    team_req = _TeamResponseRequest(member_names=("general",), team_mode="coordinate", rejection_message="rejected")
+    team_req = _TeamResponseRequest(member_names=("general",), team_mode="coordinate")
 
     async def check_team(*_a: object, **_kw: object) -> None:
         await _wait_for_puts(client, before_team + 1)
         assert _threads_of(client.puts[-1]) == ["$root"]
 
-    with _patch_turn_prep(runner, req, _settle_team_rejection=check_team):
-        assert await runner._run_locked_turn(req, team=team_req, participation=None) == Owned()
+    with _patch_turn_prep(runner, req, _settle_fixed_reply=check_team):
+        assert await runner._run_locked_turn(req, team=team_req, fixed_reply=FixedReply("rejected")) == Owned()
     await _wait_workers_done(publisher)
     assert _threads_of(client.puts[-1]) == []
 

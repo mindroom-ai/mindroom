@@ -60,6 +60,7 @@ from tests.conftest import (
     make_relation_lookup,
     publish_test_plugins,
 )
+from tests.process_helpers import linux_pid_is_running
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
@@ -206,11 +207,6 @@ async def _call(
     async with aiohttp.ClientSession() as client, client.request(method, url, json=body, headers=headers) as response:
         text = await response.text()
         return response.status, json.loads(text) if text and response.content_type == "application/json" else text
-
-
-def _pid_alive(pid: int) -> bool:
-    status = Path(f"/proc/{pid}/status")
-    return status.exists() and "State:\tZ" not in status.read_text()
 
 
 async def _until(condition: Callable[[], bool], seconds: float = 10.0) -> None:
@@ -425,8 +421,8 @@ async def test_stop_ends_the_service_and_the_next_ensure_starts_it_again(tmp_pat
         # The stop waits for the processes that end on the TERM signal, not for its whole grace period.
         async with asyncio.timeout(3):
             assert (await _call("DELETE", runner.url(), headers=_AUTH))[0] == 204
-        await _until(lambda: not _pid_alive(int(record["child"])))
-        assert not _pid_alive(int(record["pid"]))
+        await _until(lambda: not linux_pid_is_running(int(record["child"])))
+        assert not linux_pid_is_running(int(record["pid"]))
         assert (runner.workspace / "child-term").exists()
         pid = record["pid"]
         _, state = await _call("POST", runner.url(), _body(), _AUTH)
@@ -445,8 +441,8 @@ async def test_a_service_that_ignores_the_stop_signal_is_killed(
         await _call("POST", runner.url("stubborn"), _body("stubborn.py"), _AUTH)
         record = runner.record()
         assert (await _call("DELETE", runner.url("stubborn"), headers=_AUTH))[0] == 204
-        assert not _pid_alive(int(record["pid"]))
-        await _until(lambda: not _pid_alive(int(record["child"])))
+        assert not linux_pid_is_running(int(record["pid"]))
+        await _until(lambda: not linux_pid_is_running(int(record["child"])))
 
 
 @pytest.mark.asyncio
@@ -464,7 +460,7 @@ async def test_each_ensure_resets_the_idle_timer(tmp_path: Path) -> None:
             services.touch("demo", "hello")
         await asyncio.sleep(0.05)
         assert services.instance("demo", "hello") is instance
-        assert _pid_alive(int(runner.record()["pid"]))
+        assert linux_pid_is_running(int(runner.record()["pid"]))
 
 
 @pytest.mark.asyncio
@@ -474,7 +470,7 @@ async def test_an_idle_service_stops_after_its_timeout(tmp_path: Path) -> None:
         # Long enough for the program to start on a busy machine.
         await _call("POST", runner.url(), _body(idle_timeout_seconds=2.0), _AUTH)
         pid = int(runner.record()["pid"])
-        await _until(lambda: not _pid_alive(pid), seconds=20)
+        await _until(lambda: not linux_pid_is_running(pid), seconds=20)
         assert worker_services(sandbox_runner_app.app).instance("demo", "hello") is None
 
 
@@ -500,7 +496,7 @@ async def test_a_changed_program_starts_again_on_the_next_ensure(tmp_path: Path)
         (runner.plugin_root / "hello.py").write_text(_HELLO + "\n# changed\n")
         _, state = await _call("POST", runner.url(), _body(), _AUTH)
         assert state["state"] == "running"
-        assert not _pid_alive(pid)
+        assert not linux_pid_is_running(pid)
         assert runner.record()["pid"] != pid
 
 
@@ -511,7 +507,7 @@ async def test_the_runner_stopping_ends_its_services(tmp_path: Path) -> None:
         async with sandbox_runner_app._lifespan(sandbox_runner_app.app):
             await _call("POST", runner.url(), _body(), _AUTH)
             pid = int(runner.record()["pid"])
-        assert not _pid_alive(pid)
+        assert not linux_pid_is_running(pid)
 
 
 @pytest.mark.asyncio

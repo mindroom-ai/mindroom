@@ -2067,6 +2067,7 @@ async def _consume_streaming_chunks(  # noqa: C901, PLR0912, PLR0915
                 if chunk.presentation_state is not None:
                     streaming.presentation_state = deepcopy(chunk.presentation_state)
             elif isinstance(chunk, TextDelta):
+                streaming._separate_next_text |= chunk.separate
                 if chunk.text:
                     text_chunk = chunk.text
                 else:

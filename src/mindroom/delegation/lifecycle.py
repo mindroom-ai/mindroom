@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
-from mindroom.agent_loop.model_loop import SendRequest
+from mindroom.agent_loop.model_loop import ContinueText, PassText, SendRequest, StopText
 from mindroom.ai_policy import team_ai_policy_scope
 from mindroom.ai_run_metadata import model_payload, prior_usage_by_run, prompt_input_tokens, turn_usage
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
@@ -81,7 +81,7 @@ if TYPE_CHECKING:
 
     import nio
 
-    from mindroom.agent_loop.model_loop import BeforeRequestHook, ContinueAfterTextHook, LoopState
+    from mindroom.agent_loop.model_loop import BeforeRequestHook, ContinueAfterTextHook, LoopState, TextContinuation
     from mindroom.agent_modes import AgentMode
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
@@ -92,6 +92,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.steering import SteeringChannel
     from mindroom.event_journal import ApprovalCall
     from mindroom.llm.events import RunEvent
+    from mindroom.llm.provider import TurnCompleted
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import ProviderCall
     from mindroom.session_storage.store import ConversationStore
@@ -221,6 +222,7 @@ def child_tool_runtime_context(
         persona=child.persona,
         turn_id=observation.turn_id,
         parent_turn_id=context.turn_id,
+        turn_restrictions=context.turn_restrictions.derived(),
         _delegated_child=not is_workflow_self_copy,
         tool_calls_shown=False,
         runtime_attachment_ids=(
@@ -490,14 +492,14 @@ def child_steering_before_request_hook() -> BeforeRequestHook:
 def child_steering_continue_hook() -> ContinueAfterTextHook:
     """Continue for pending steering, or atomically stop accepting it when the child is done."""
 
-    def continue_after_text(state: LoopState, can_request: bool) -> bool:
+    async def continue_after_text(state: LoopState, _turn: TurnCompleted) -> TextContinuation:
         observation = _CHILD_RUN.get()
         if observation is None or not observation.owns(state.record) or observation.steering is None:
-            return False
-        if not can_request:
+            return PassText()
+        if not state.can_request:
             observation.steering.seal()
-            return False
-        return not observation.steering.try_close_if_empty()
+            return StopText()
+        return StopText() if observation.steering.try_close_if_empty() else ContinueText()
 
     return continue_after_text
 

@@ -31,6 +31,7 @@ from mindroom.script_runs import manager
 from mindroom.thread_models import resolve_thread_model_override
 from mindroom.turn_model import TurnModel
 from mindroom.turn_plan import resolve_turn_plan
+from mindroom.turn_record import SourceDisposition
 from mindroom.workflow_runs.saved import save_source
 from tests.bot_helpers import _hook_plugin
 from tests.conftest import test_runtime_paths
@@ -411,9 +412,9 @@ async def test_entire_invalid_proposal_falls_through_and_args_are_snapshotted(tm
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "gate",
-    ["model", "mode", "media", "edit", "rerun", "contact", "quiet", "participation", "eligible"],
+    ["model", "mode", "media", "edit", "rerun", "contact", "quiet", "participation", "fulfilled_owner", "eligible"],
 )
-async def test_ineligible_turn_does_not_discover_or_accept_workflow(
+async def test_ineligible_turn_does_not_discover_or_accept_workflow(  # noqa: C901 - one gate per test parameter
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     gate: str,
@@ -454,6 +455,8 @@ async def test_ineligible_turn_does_not_discover_or_accept_workflow(
         request = replace(request, contact=(object(), "general"))  # type: ignore[arg-type]
     elif gate == "quiet":
         request = _silent_schedule(request)
+    elif gate == "fulfilled_owner":
+        request = replace(request, disposition=SourceDisposition.GOAL, owner_run_fulfilled=True)
     participation = ParticipationGate(instructions="Decide.") if gate == "participation" else None
     plan = await resolve_turn_plan(
         runtime,

@@ -28,6 +28,7 @@ from mindroom.constants import (
     STREAM_STATUS_ERROR,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
+    TURN_RESTRICTIONS_KEY,
 )
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
@@ -47,8 +48,10 @@ from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.media import Image
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind, send_message_outcome
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.mid_turn import MidTurnGate
 from mindroom.participation import ParticipationDecision
+from mindroom.reactive_triggers.matching import observed_room_message_denials
 from mindroom.reply_presentation import TEAM_PLACEHOLDER, decode_presentation, render_body
 from mindroom.response_lifecycle import ResponseLifecycle
 from mindroom.response_runner import ResponseRunner, _mid_turn_for_request
@@ -65,6 +68,7 @@ from mindroom.tool_system.events import ToolTraceEntry, tool_markers_in_text
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import RevisionSnapshotChangedError, TurnRecord
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.turn_store import SourcePreparation
 from tests.agent_tool_helpers import tool_policy
 from tests.bot_helpers import unique_room_send_responses
@@ -75,6 +79,7 @@ from tests.conftest import (
     patch_response_runner_module,
     unwrap_extracted_collaborator,
 )
+from tests.identity_helpers import entity_ids
 from tests.journal_membership_helpers import admit_room_membership
 from tests.response_runner_helpers import _bot, _envelope, _noop_typing, _plain_request, _target, streamed_answer
 
@@ -1958,8 +1963,13 @@ async def test_a_stop_after_the_answer_was_written_changes_nothing(tmp_path: Pat
 
 
 async def test_a_stop_after_a_restart_cancels_the_reply_the_old_instance_left(tmp_path: Path) -> None:
-    """With no span running it, a Stop cancels the reply at once: the note is owed and sent, the button redacted."""
+    """An owed Stop note after restart keeps the partial reply and its denials for a bot-inclusive watch."""
     old = await _streaming_bot(tmp_path)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
+    request = _plain_request(_target())
+    envelope = request.response_envelope
+    origin = replace(envelope.origin, restrictions=restrictions)
+    request = replace(request, response_envelope=replace(envelope, origin=origin))
 
     async def shown_with_button() -> rl.Reply:
         while (reply := await _reply(old)).stop_button_event_id is None or "Partial" not in _sent_bodies(old):  # noqa: ASYNC110
@@ -1967,7 +1977,7 @@ async def test_a_stop_after_a_restart_cancels_the_reply_the_old_instance_left(tm
         return reply
 
     with patch("mindroom.response_attempt.is_user_online", new=AsyncMock(return_value=True)):
-        response = await _blocked_stream(old)
+        response = await _blocked_stream(old, request=request)
         left = await asyncio.wait_for(shown_with_button(), timeout=5)
     assert left.event_id is not None
 
@@ -1990,6 +2000,25 @@ async def test_a_stop_after_a_restart_cancels_the_reply_the_old_instance_left(tm
         assert reply.stop_button_event_id is None
         assert reply.redaction_pending == ()
         assert _sent_bodies(restarted)[-1] == "Partial\n\n**[Response cancelled by user]**"
+        final = await restarted.journal_principal().load_matrix_delivery(
+            delivery_id="$event",
+            stage=DeliveryStage.FINAL,
+        )
+        assert final is not None
+        assert final.payload is not None
+        assert final.edits_event_id == left.event_id
+        replacement = visible_content_from_content(final.payload)
+        assert final.payload[TURN_RESTRICTIONS_KEY] == replacement[TURN_RESTRICTIONS_KEY] == restrictions.to_dict()
+        assert replacement["body"] == "Partial\n\n**[Response cancelled by user]**"
+        sender = entity_ids(restarted.config, restarted.runtime_paths)["general"].full_id
+        assert sender == restarted.client.user_id
+        # The actual matcher watch_room calls for include_bots=True, on the latest visible replacement.
+        assert observed_room_message_denials(
+            sender,
+            replacement,
+            config=restarted.config,
+            runtime_paths=restarted.runtime_paths,
+        ) == (AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY)
         assert [call.args[1] for call in restarted.client.room_redact.await_args_list] == [left.stop_button_event_id]
         assert not await restarted._reply_runtime.store.is_pending("$event")
     finally:

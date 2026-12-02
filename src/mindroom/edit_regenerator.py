@@ -24,6 +24,7 @@ from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import RevisionSnapshotChangedError, canonicalize_turn_record
 from mindroom.turn_store import SourcePreparation
 from mindroom.turns.dispatch import run_response_action
+from mindroom.turns.facts import source_disposition_for
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -231,8 +232,14 @@ class EditRegenerator:
         ):
             return None
 
+        dispositions = dict(registered.source_dispositions or {})
+        if revision != committed:
+            dispositions.pop(prompt_source, None)
+            if (disposition := source_disposition_for(facts, edited_content)) is not None:
+                dispositions[prompt_source] = disposition
         record = canonicalize_turn_record(
             registered,
+            source_dispositions=dispositions,
             source_event_prompts={**(registered.source_event_prompts or {}), prompt_source: edited_content},
             source_event_revisions={**(registered.source_event_revisions or {}), prompt_source: revision},
         )
@@ -347,6 +354,9 @@ class EditRegenerator:
                 edited_event_id=edited.source_event_id,
                 prompt=edited.content,
                 revision=revision,
+                disposition=(record.source_dispositions or {}).get(
+                    record.prompt_source_event_id(edited.source_event_id),
+                ),
             )
             await self.deps.turn_store.remove_stale_runs_for_edit(turn_record=record, requester_user_id=requester_id)
 
@@ -361,6 +371,7 @@ class EditRegenerator:
             thread_history=context.thread_history,
             member_display_names=room_member_display_names(room),
             prompt=prompt,
+            disposition=record.disposition_for(edited.live_source_event_ids),
             response_envelope=envelope,
             sources=ResponseSources(
                 pending_event_ids=(revision[1],),
@@ -440,13 +451,4 @@ class EditRegenerator:
             response_kind = "team" if self.deps.agent_name in self.deps.runtime.config.teams else "ai"
             return await runner.generate_response_for_empty_prompt(request, response_kind=response_kind)
         action = self.deps.turn_policy.effective_response_action(ResponseAction(kind="individual"))
-        if action.kind == "reject":
-            assert action.form_team is not None
-            assert action.rejection_message is not None
-            return await runner.deliver_team_rejection(
-                request,
-                member_names=[member.name for member in action.form_team.member_statuses],
-                team_mode=self.deps.runtime.config.teams[self.deps.agent_name].mode,
-                rejection_message=action.rejection_message,
-            )
         return await run_response_action(runner, request, action)

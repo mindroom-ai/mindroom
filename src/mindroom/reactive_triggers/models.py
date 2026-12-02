@@ -379,6 +379,8 @@ class TriggerEvent(BaseModel):
     data: dict[str, Any] = Field(default_factory=dict)
     # Server-owned proof of the YAML verifier used before the event was queued, not a payload field.
     verified_source_kind: Literal["github", "hmac", "ed25519"] | None = None
+    # Only denials cross the queue, never a GitHub scope from an observed message.
+    denied_capabilities: tuple[str, ...] = ()
 
     @field_validator("thread_key")
     @classmethod
@@ -418,6 +420,7 @@ class GitHubPRCheckpoint(BaseModel):
     seeded: bool = False
     next_poll_at: float | None = Field(default=None, allow_inf_nan=False)
     consecutive_errors: int = Field(default=0, ge=0)
+    active_error_streak_id: str | None = None
     state: dict[str, Any] = Field(default_factory=dict)
     updated_at: float = Field(allow_inf_nan=False)
 
@@ -435,8 +438,28 @@ class ScriptCheckCheckpoint(BaseModel):
     consecutive_errors: int = Field(default=0, ge=0)
     last_error_code: str | None = None
     last_error_message: str | None = None
+    active_error_streak_id: str | None = None
     last_run_at: float | None = Field(default=None, allow_inf_nan=False)
     updated_at: float = Field(allow_inf_nan=False)
+
+
+class TriggerHealthNoticeRecord(BaseModel):
+    """Durable failure and recovery notices for one polling error streak."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: int
+    trigger_id: str
+    rule_uid: str
+    streak_id: str
+    error_code: str
+    error_message: str | None
+    failure_sent_at: float | None
+    recovered_at: float | None
+    attempt_count: int
+    next_retry_at: float | None
+    created_at: float
+    updated_at: float
 
 
 class FiringRecord(BaseModel):

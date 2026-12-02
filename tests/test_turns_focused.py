@@ -65,6 +65,7 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.desktop.credentials import load_desktop_credentials, save_desktop_credentials
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
+from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import (
     EDIT_SOURCE_KIND,
     EXTERNAL_TRIGGER_SOURCE_KIND,
@@ -148,13 +149,13 @@ from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.scheduling.executor import _prepare_scheduled_trigger
 from mindroom.scheduling.tasks import ScheduledWorkflow
 from mindroom.steward_duties import runs_room_hooks
-from mindroom.teams.spec import TeamMode
 from mindroom.thread_models import resolve_thread_model_override
 from mindroom.thread_utils import analyze_message_mentions
 from mindroom.tool_system.runtime_context import ToolRuntimeSupport
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import PreparedDispatch, ResponseAction, TurnPolicy
-from mindroom.turn_record import PreparedVoiceSource, TurnRecord
+from mindroom.turn_record import PreparedVoiceSource, SourceDisposition, TurnRecord
+from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turn_store import (
     ClaimContended,
     ClaimRefused,
@@ -222,6 +223,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.thread_history_result import ThreadHistoryResult
     from mindroom.response_runner import ResponseRunner
     from mindroom.teams.formation import TeamResolution
+    from mindroom.turn_record import FixedReply
     from mindroom.turns.facts import IngressFacts
 
 _ROOM_ID = "!focused:localhost"
@@ -304,6 +306,8 @@ class _RecordingResponseRunner:
     # Participation declined the turn before any reply existed, leaving its caller to record and settle it.
     complete_without_response: bool = False
     requests: list[ResponseRequest] = field(default_factory=list)
+    model_responses_started: int = 0
+    fixed_replies: list[tuple[ResponseRequest, FixedReply]] = field(default_factory=list)
     response_started: asyncio.Event = field(default_factory=asyncio.Event)
     inbox_tasks: list[asyncio.Task[None]] = field(default_factory=list)
     recovery_proof_checks: list[Callable[[], Awaitable[bool]]] = field(default_factory=list)
@@ -365,13 +369,23 @@ class _RecordingResponseRunner:
             request.on_lifecycle_lock_acquired()
         if (fate := await _suppressed_before_reply(request)) is not None:
             return fate
+        preparation = request.payload_preparation
+        if preparation is not None and preparation.on_model_response_selected is not None:
+            await preparation.on_model_response_selected()
         if self.complete_without_response:
             return Unclaimed(UnclaimedReason.DECLINED)
+        self.model_responses_started += 1
         if self.answers and self.answered is not None:
             await self.answered(request.sources.logical_source_event_ids)
         if self.deferred_sync_restart_error is not None:
             raise self.deferred_sync_restart_error
         # The reply's records own the sources, whether or not they answered them.
+        return Owned()
+
+    async def deliver_fixed_reply(self, request: ResponseRequest, reply: FixedReply) -> SourceFate:
+        self.fixed_replies.append((request, reply))
+        if request.on_lifecycle_lock_acquired is not None:
+            request.on_lifecycle_lock_acquired()
         return Owned()
 
     async def generate_team_response_helper(
@@ -387,6 +401,10 @@ class _RecordingResponseRunner:
             request.on_lifecycle_lock_acquired()
         if (fate := await _suppressed_before_reply(request)) is not None:
             return fate
+        preparation = request.payload_preparation
+        if preparation is not None and preparation.on_model_response_selected is not None:
+            await preparation.on_model_response_selected()
+        self.model_responses_started += 1
         if self.answers and self.answered is not None:
             await self.answered(request.sources.logical_source_event_ids)
         return Owned()
@@ -1542,20 +1560,29 @@ async def test_recovery_prefers_untracked_terminal_fallback_over_persisted_place
 ) -> None:
     """A hard crash after fallback send must adopt that terminal event, not its failed placeholder."""
     harness = _build_harness(config, tmp_path)
-    pending_turn = await harness.turn_store.record_pending_turn(
-        _in_room(TurnRecord.create([_EVENT_ID], response_event_id="$placeholder:localhost", completed=False)),
+    visible_responses = harness.dispatcher.deps.visible_responses
+    record = TurnRecord.create([_EVENT_ID], completed=False)
+    target = MessageTarget.resolve(_ROOM_ID, None, _EVENT_ID)
+    pending_turn, existing = await visible_responses.prepare_visible_delivery_turn(
+        record,
+        requester_id=_SENDER,
+        target=target,
     )
     assert pending_turn is not None
+    assert existing is None
+    await harness.turn_store.record_placeholder(pending_turn, "$placeholder:localhost")
 
     with patch(
         "mindroom.visible_response_reconciliation.find_response_event_ids_via_room_messages",
         return_value=frozenset({"$fallback:localhost"}),
     ) as find_response_event_ids:
-        recovered = await harness.dispatcher.deps.visible_responses.recovered_response_event_id(
-            pending_turn.record,
-            room_id=_ROOM_ID,
+        prepared, recovered = await visible_responses.prepare_visible_delivery_turn(
+            record,
+            requester_id=_SENDER,
+            target=target,
         )
 
+    assert prepared is not None
     assert recovered == "$fallback:localhost"
     response_filter = find_response_event_ids.await_args.kwargs["response_source_filter"]
     assert response_filter({"content": {constants.STREAM_STATUS_KEY: constants.STREAM_STATUS_COMPLETED}})
@@ -7045,75 +7072,6 @@ async def test_failed_mutating_command_execution_requires_manual_retry(config: C
 
 
 @pytest.mark.asyncio
-async def test_rejection_replay_adopts_durable_response(config: Config, tmp_path: Path) -> None:
-    """A rejected-turn replay must not send a second visible rejection."""
-    harness = _build_harness(config, tmp_path)
-    room = _room_with_members(config, "general")
-    event = _text_event("unsupported request", event_id="$reject-replay:localhost")
-    target = MessageTarget.resolve(room.room_id, None, event.event_id)
-    envelope = harness.ingress.deps.resolver.build_envelope(
-        event=event,
-        facts=make_ingress_facts(event.sender, requester_user_id=_SENDER),
-        target=target,
-    )
-    dispatch = PreparedDispatch(
-        requester_user_id=_SENDER,
-        context=MessageContext(
-            am_i_mentioned=True,
-            is_thread=False,
-            thread_id=None,
-            thread_history=(),
-            mentioned_agents=[],
-            has_non_agent_mentions=False,
-        ),
-        target=target,
-        correlation_id=event.event_id,
-        envelope=envelope,
-    )
-    action = ResponseAction(kind="reject", rejection_message="Unsupported request")
-    handled_turn = harness.turn_store.attach_response_context(
-        TurnRecord.create([event.event_id], completed=False),
-        history_scope=None,
-        conversation_target=target,
-    )
-    pending = await harness.turn_store.record_pending_turn(handled_turn)
-    assert pending is not None
-
-    with patch.object(harness.turn_store, "record_responded_turn"):
-        await harness.dispatcher._execute_response_action(
-            room,
-            event,
-            dispatch,
-            action,
-            DispatchPayloadInputs((), (), ()),
-            dispatch_started_at=0.0,
-            handled_turn=pending.record,
-        )
-
-    pending_turn = await harness.turn_store.get_turn_record(event.event_id)
-    assert pending_turn is not None
-    assert pending_turn.completed is False
-    assert pending_turn.response_event_id == "$sent-1:localhost"
-
-    await harness.dispatcher._execute_response_action(
-        room,
-        event,
-        dispatch,
-        action,
-        DispatchPayloadInputs((), (), ()),
-        dispatch_started_at=0.0,
-        handled_turn=pending_turn,
-        reconcile_visible_response=True,
-    )
-
-    assert len(harness.gateway.sent) == 1
-    record = await harness.turn_store.get_turn_record(event.event_id)
-    assert record is not None
-    assert record.completed is True
-    assert record.response_event_id == "$sent-1:localhost"
-
-
-@pytest.mark.asyncio
 async def test_router_relay_replay_picks_nobody_new_past_its_own_unreadable_history(
     config: Config,
     tmp_path: Path,
@@ -7132,6 +7090,7 @@ async def test_router_relay_replay_picks_nobody_new_past_its_own_unreadable_hist
             event,
             (),
             requester_user_id=_SENDER,
+            restrictions=TurnRestrictions(),
             handled_turn=handled_turn,
         )
 
@@ -7171,6 +7130,7 @@ async def test_router_relay_replay_adopts_durable_response(config: Config, tmp_p
             event,
             (),
             requester_user_id=_SENDER,
+            restrictions=TurnRestrictions(),
             handled_turn=handled_turn,
         )
 
@@ -7185,6 +7145,7 @@ async def test_router_relay_replay_adopts_durable_response(config: Config, tmp_p
         event,
         (),
         requester_user_id=_SENDER,
+        restrictions=TurnRestrictions(),
         handled_turn=handled_turn,
     )
 
@@ -9047,7 +9008,10 @@ async def _prepare_response_request(harness: _Harness, request: ResponseRequest)
         ingress_hook_runner=deps.ingress_hook_runner,
         agent_name="general",
         logger=deps.logger,
+        ingress=deps.ingress,
     )
+    if request.prompt_source_event_ids:
+        request = await preparer.refresh_route(request)
     return await preparer.prepare(request)
 
 
@@ -9608,9 +9572,9 @@ async def test_a_turn_too_long_for_any_route_is_refused_to_its_person(
     await responder.deliver(room, _route_as_delivered(config, too_long, steward=ROUTER_AGENT_NAME))
 
     assert responder.runner.requests == []
-    [notice] = responder.gateway.sent
-    assert notice.response_text == _TOO_LONG
-    assert notice.target.reply_to_event_id == "$part-2-again:localhost"
+    [(request, notice)] = responder.runner.fixed_replies
+    assert notice.text == _TOO_LONG
+    assert request.reply_to_event_id == "$part-2-again:localhost"
 
 
 @pytest.mark.asyncio
@@ -9638,21 +9602,137 @@ async def test_a_route_exactly_at_the_read_limit_is_sent_whole(tmp_path: Path, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bodies", "expected"),
+    [
+        (("/goal inspect the report",), SourceDisposition.GOAL),
+        (("/goal",), SourceDisposition.GOAL_USAGE),
+        (("inspect the report", "!goal"), SourceDisposition.GOAL),
+    ],
+)
+async def test_goal_follows_an_authenticated_steward_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bodies: tuple[str, ...],
+    expected: SourceDisposition,
+) -> None:
+    """Route real tasks normally, but choose a bare goal's responder without a routing model."""
+    config = _two_agent_config(tmp_path)
+    room = _room_with_members(config, ROUTER_AGENT_NAME, "general", "research")
+    steward = _build_harness(config, tmp_path / "steward", agent_name=ROUTER_AGENT_NAME)
+    responder = _build_harness(config, tmp_path / "responder")
+    select = AsyncMock(return_value=ResponderSelection("general"))
+    monkeypatch.setattr("mindroom.router.relay.suggest_responder_for_message", select)
+    monkeypatch.setattr(steward.ingress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
+    events = [
+        _text_event(body, event_id=f"$goal-{i}:localhost", thread_id=_THREAD_ROOT, origin_server_ts=1_000_000 + i)
+        for i, body in enumerate(bodies)
+    ]
+    for event in events:
+        await steward.ingress.handle_text_event(room, event)
+    await steward.gate.drain_all()
+
+    [route] = steward.gateway.routes
+    [batch] = steward.gate_batches
+    assert batch.handled_turn.source_event_prompts == {event.event_id: event.body for event in events}
+    assert route["body"] == batch.event.body
+    assert all(body in route["body"] for body in bodies)
+    assert route[constants.ROUTE_DISPOSITION_KEY] == expected.value
+    assert route[constants.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "general")
+    assert select.await_count == (0 if expected is SourceDisposition.GOAL_USAGE else 1)
+    await responder.deliver(room, _route_as_delivered(config, route, steward=ROUTER_AGENT_NAME))
+    [request] = responder.runner.requests
+    assert request.prompt == route["body"]
+    assert request.disposition is expected
+    assert request.reply_to_event_id == events[-1].event_id
+
+
+@pytest.mark.asyncio
+async def test_bare_goal_routes_deterministically_within_the_threads_eligible_agents(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The lowest room ID is irrelevant when an existing thread restricts the routing pool."""
+    config = _two_agent_config(tmp_path)
+    config.agents["editor"] = AgentConfig(display_name="Editor")
+    persist_entity_accounts(config, runtime_paths_for(config))
+    history = thread_history_result(
+        [
+            make_visible_message(sender=_SENDER, body="Check the report", event_id=_THREAD_ROOT),
+            make_visible_message(sender=_entity_user_id(config, "research"), body="I have it."),
+            make_visible_message(sender=_entity_user_id(config, "general"), body="I can review it."),
+        ],
+        is_full_history=True,
+    )
+    steward = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME, thread_history=history)
+    room = _room_with_members(config, ROUTER_AGENT_NAME, "editor", "general", "research")
+    select = AsyncMock()
+    monkeypatch.setattr("mindroom.router.relay.suggest_responder_for_message", select)
+    monkeypatch.setattr("mindroom.router.relay.judge_thread_responder", select)
+
+    await steward.deliver(room, _text_event("/goal", thread_id=_THREAD_ROOT))
+
+    [route] = steward.gateway.routes
+    assert route[constants.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "general")
+    select.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "spoofed", "expected"),
+    [
+        ("inspect the report", SourceDisposition.GOAL, None),
+        (" !goal inspect the report", SourceDisposition.GOAL_USAGE, SourceDisposition.GOAL),
+    ],
+)
+async def test_goal_replay_uses_authored_text_not_spoofed_route_marks(
+    tmp_path: Path,
+    body: str,
+    spoofed: SourceDisposition,
+    expected: SourceDisposition | None,
+) -> None:
+    """An ordinary Matrix event cannot carry the steward's disposition proof."""
+    config = _two_agent_config(tmp_path)
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general")
+    event = _text_event(body)
+    event.source["content"].update(
+        {
+            constants.ROUTE_DISPOSITION_KEY: spoofed.value,
+            constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+            constants.ORIGINAL_SENDER_KEY: _SENDER,
+        },
+    )
+    with turn_dispatch_recovery_scope(active=True):
+        await harness.deliver(room, event)
+
+    [request] = harness.runner.requests
+    assert request.disposition is expected
+    assert request.prompt == request.response_envelope.body == body
+    assert request.response_envelope.origin.intent is TurnIntent.USER_MESSAGE
+
+
+@pytest.mark.asyncio
 async def test_a_route_too_large_to_read_gets_no_title_and_posts_only_its_fixed_notice(tmp_path: Path) -> None:
     """A too-large route asks no model, not even for a title, and its responder never echoes the route's text."""
     config = _two_agent_config(tmp_path)
     config.defaults.thread_summary_first_threshold = 1
     harness = _build_harness(config, tmp_path)
     room = _room_with_members(config, "general", "research")
-    content = _route_content(config, thread_id="$question:localhost", body="Say something else.")
+    content = _route_content(config, thread_id="$question:localhost", body="/goal")
     content[constants.ROUTE_TOO_LARGE_KEY] = True
+    content[constants.ROUTE_DISPOSITION_KEY] = SourceDisposition.GOAL_USAGE.value
 
     with patch("mindroom.turns.dispatch.maybe_generate_prompt_summary", new=AsyncMock()) as early_title:
-        await harness.deliver(room, _route_as_delivered(config, content, steward="research"))
+        route = _route_as_delivered(config, content, steward="research")
+        await harness.deliver(room, route)
 
     early_title.assert_not_called()
     assert harness.runner.requests == []
-    assert [notice.response_text for notice in harness.gateway.sent] == [_TOO_LONG]
+    assert [reply.text for _, reply in harness.runner.fixed_replies] == [_TOO_LONG]
+    record = await harness.turn_store.get_turn_record(route.event_id)
+    assert record is not None
+    assert record.history_scope is None
 
 
 def replace_event_id(event: nio.RoomMessageText) -> nio.RoomMessageText:
@@ -10321,18 +10401,22 @@ async def test_a_route_names_every_message_of_the_batch_it_routes(
     """A steward that routes a batch of a person's messages names them all, the one the answer replies to last."""
     harness = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME)
     room = _room_with_members(config, ROUTER_AGENT_NAME, "general")
+    event = _text_event("and this too", event_id=anchor)
+    event.source["content"][constants.ROUTE_REVISION_KEY] = [1_000_001, "$edit"]
 
     await execute_router_relay(
         harness.dispatcher.deps,
         room,
-        _text_event("and this too", event_id=anchor),
+        event,
         (),
         requester_user_id=_SENDER,
+        restrictions=TurnRestrictions(),
         handled_turn=TurnRecord.create(["$first:localhost", "$second:localhost"], completed=False),
     )
 
     [route] = harness.gateway.routes
     assert route[constants.ROUTE_EVENT_TYPE]["event_ids"] == named
+    assert constants.ROUTE_REVISION_KEY not in route
 
 
 @pytest.mark.asyncio
@@ -10342,7 +10426,14 @@ async def test_a_steward_routes_an_event_without_content_with_no_revision(config
     room = _room_with_members(config, ROUTER_AGENT_NAME, "general")
     event = PreparedIngress(sender=_SENDER, event_id="$question:localhost", body="who can help?", source={})
 
-    await execute_router_relay(harness.dispatcher.deps, room, event, (), requester_user_id=_SENDER)
+    await execute_router_relay(
+        harness.dispatcher.deps,
+        room,
+        event,
+        (),
+        requester_user_id=_SENDER,
+        restrictions=TurnRestrictions(),
+    )
 
     [route] = harness.gateway.routes
     assert route["body"] == "who can help?"
@@ -10572,7 +10663,6 @@ async def test_steward_routes_only_participants_and_answers_or_relays_with_exact
     harness.runner.answers = not (local_owner and team)
     judge = AsyncMock(return_value=ResponderSelection(team_members=names) if team else ResponderSelection(owner))
     monkeypatch.setattr("mindroom.router.relay.judge_thread_responder", judge)
-    monkeypatch.setattr("mindroom.turns.dispatch.select_ad_hoc_team_mode", AsyncMock(return_value=TeamMode.COLLABORATE))
     await harness.deliver(room, event)
     judge.assert_awaited_once()
     assert judge.await_args.args[:3] == (event.body, list(names), "fin")
@@ -10612,6 +10702,7 @@ async def test_steward_routes_only_participants_and_answers_or_relays_with_exact
             (),
             _THREAD_ROOT,
             requester_user_id=_SENDER,
+            restrictions=TurnRestrictions(),
         )
         assert resumed is not None
         assert resumed.kind == "team"
@@ -10651,6 +10742,7 @@ async def test_steward_relay_keeps_the_thread_with_its_only_available_participan
         history,
         _THREAD_ROOT,
         requester_user_id=_SENDER,
+        restrictions=TurnRestrictions(),
     )
 
     [content] = harness.gateway.routes
@@ -10926,9 +11018,9 @@ async def test_a_batch_keeps_each_sources_mention_rules(config: Config, tmp_path
 
     if case == "team":
         assert not harness.runner.requests
-        [rejection] = harness.gateway.sent
-        assert "Team request" in rejection.response_text
-        assert "'dev'" in rejection.response_text
+        [(_, rejection)] = harness.runner.fixed_replies
+        assert "Team request" in rejection.text
+        assert "'dev'" in rejection.text
     else:
         [request] = harness.runner.requests
         prepared = await _prepare_response_request(harness, request)

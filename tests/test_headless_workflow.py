@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from contextlib import asynccontextmanager, closing
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -15,15 +16,32 @@ import nio
 import pytest
 
 from mindroom import headless, logging_config
+from mindroom._headless_workflow import _Owner
+from mindroom.agent_loop.spec import RunContext
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import HeadlessConfigError, HeadlessRun, HeadlessWorkflowResult, run_workflow, validate_config
 from mindroom.providers import model_http_client
 from mindroom.runtime_resolution import resolve_agent_storage
+from mindroom.script_runs.broker import ScriptToolBroker
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
-from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES
+from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunRecord
 from mindroom.script_runs.store import ScriptRunStore
+from mindroom.script_runs.worker_client import ScriptWorkerClient
+from mindroom.session_storage.types import ConversationSession
 from mindroom.shell.supervisor import background_script_supervision_supported
+from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority, PreparedAgentToolCatalog
+from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import (
+    DetachedToolRuntime,
+    get_detached_requester_context,
+    tool_execution_scope,
+)
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.workflow_runs.engine import WorkflowEngine
+from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState
+from mindroom.workflow_runs.start import reserve_workflow
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
 from tests.providers.golden_support import Wire
 from tests.test_headless import _header_config, _Reply, _run_headers, _wire_reply
@@ -42,8 +60,6 @@ if TYPE_CHECKING:
 
     import httpx2
 
-    from mindroom.script_runs.models import ScriptRunRecord
-
 pytestmark = pytest.mark.skipif(not background_script_supervision_supported(), reason="Requires process supervision.")
 
 
@@ -52,6 +68,66 @@ def _roomless(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(nio.AsyncClient, "__init__", _forbidden)
     monkeypatch.setattr(logging_config, "_library_logging", False)
     monkeypatch.setenv("MINDROOM_SANDBOX_EXECUTION_MODE", "local")
+
+
+@pytest.mark.asyncio
+async def test_headless_attempt_recovery_rebinds_restrictions_for_cli_catalog(tmp_path: Path) -> None:
+    """A recovered detached attempt and the CLI catalog it prepares keep both saved and live denials."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    config = validate_config(_config("workflow"), agent="coder", storage=tmp_path, workflow=True)
+    requester, session_id = "@alice:localhost", "headless:" + "1" * 32
+    identity = ToolExecutionIdentity("headless", "coder", requester, None, None, None, session_id)
+    automation = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    slack = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    authority = replace(headless._requester_context(config, paths, identity), turn_restrictions=automation)
+    detached = DetachedToolRuntime(authority, identity, config_plugins(config, paths))
+    with closing(WorkflowRunStore(tmp_path / "workflow.sqlite3")) as store:
+        owner = _Owner(detached, store)
+        scripts = ScriptRunStore(paths)
+        broker = ScriptToolBroker(store=scripts, runtime_resolver=owner)
+        engine = WorkflowEngine(store, ScriptRunManager(scripts, broker, ScriptWorkerClient(), None, ""), broker)
+        engine.owner_access = owner.authorize
+        root = await reserve_workflow(WorkflowLimits(), engine, detached, "inline:root", {"source": "pass"})
+        attempt = scripts.create_run(
+            ScriptRunRecord(
+                run_id="script-1",
+                agent_name=root.agent_name,
+                owner_user_id=root.owner_user_id,
+                room_id=root.room_id,
+                source_digest=root.source_digest,
+                grants=(),
+                token_hash="digest",  # noqa: S106
+                execution_identity=root.execution_identity,
+                workflow_run_id=root.run_id,
+                local_unsafe=True,
+                turn_restrictions=root.turn_restrictions,
+            ),
+        )
+        root = store.update_run(root.run_id, root.epoch, state=WorkflowRunState.RUNNING, script_run_id=attempt.run_id)
+        owner.run_id = root.run_id
+        assert engine.authorize(root) is detached
+        owner.context = replace(detached, authority=replace(authority, turn_restrictions=slack))
+        rebound = owner.resolve(ScriptRunStore(paths).get_run(attempt.run_id), correlation_id="call")
+        expected = TurnRestrictions(automation.denied | slack.denied)
+        assert rebound.turn_restrictions == expected
+        assert rebound.correlation_id == "call"
+        admitted = engine.authorize(root)
+        assert isinstance(admitted, DetachedToolRuntime)
+        assert admitted.turn_restrictions == expected
+
+        catalog = PreparedAgentToolCatalog(
+            run=RunContext(
+                run_id="run",
+                user_id=requester,
+                session=ConversationSession(session_id=session_id, kind="agent", owner_id="coder"),
+            ),
+            authority=HeadlessToolAuthority(rebound.authority, identity),
+            store=None,
+            middleware=(),
+            max_tool_calls_per_turn=None,
+        )
+        with tool_execution_scope(owner.context), catalog.tool_scope():
+            assert get_detached_requester_context() == rebound.authority
 
 
 @pytest.mark.asyncio

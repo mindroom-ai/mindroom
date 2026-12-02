@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
@@ -10,15 +11,37 @@ import nio  # type: ignore[import-untyped]
 import pytest
 
 from mindroom import constants
-from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.coalescing.batch import PendingEvent, build_prepared_turn, requester_coalescing_key
+from mindroom.config.triggers import GitHubEventSourceConfig
+from mindroom.conversation_resolver import MessageContext
+from mindroom.custom_tools.triggers import TriggersTools
+from mindroom.dispatch_handoff import PreparedIngress
+from mindroom.dispatch_source import (
+    REACTIVE_TRIGGER_SOURCE_KIND,
+    SCHEDULED_SOURCE_KIND,
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+)
 from mindroom.journal_dispatch import _route_as_message
+from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.media import is_matrix_media_dispatch_event
 from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
+from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnMode
 from mindroom.router.relay import execute_router_relay
 from mindroom.router.route_event import ParsedRoute, build_route_content, parse_route_payload
 from mindroom.routing_judgment import ResponderSelection
-from mindroom.turn_record import PreparedVoiceSource
+from mindroom.tool_system.tool_function import check_turn_restrictions
+from mindroom.turn_policy import PreparedDispatch
+from mindroom.turn_record import PreparedVoiceSource, SourceDisposition
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+    github_allowed_repos_digest,
+)
+from mindroom.turns.dispatch import _PreparedTextDispatch
+from tests.agent_tool_helpers import toolkit_offers
 from tests.conftest import parsed_route
 from tests.test_routing_regression import _router_readiness_event, _selective_router_recovery_runtime
 from tests.test_turns_focused import _thread_upload_event
@@ -42,7 +65,10 @@ def test_route_wire_round_trip_matches_the_existing_json() -> None:
         body="Réponds à ceci",
         prompt_is_structured=True,
         extra_content={constants.MID_TURN_MODE_KEY: "steer"},
-        source_content={constants.ROUTE_REVISION_KEY: [42, "$edit"]},
+        source_content={
+            constants.ROUTE_REVISION_KEY: [42, "$edit"],
+            constants.ROUTE_DISPOSITION_KEY: SourceDisposition.GOAL_USAGE.value,
+        },
         voice_transcripts={"$voice": "Bonjour"},
         max_bytes=MXC_TEXT_MAX_BYTES,
     )
@@ -126,7 +152,7 @@ def test_malformed_route_payload_keeps_its_validation_error(
         "non-watch",
     ],
 )
-async def test_steward_writer_context_survives_journal_normalization(  # noqa: PLR0915 - scenarios share one writer and decoder
+async def test_steward_writer_context_survives_journal_normalization(  # noqa: C901, PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     case: str,
@@ -166,7 +192,11 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: P
         hook = "my_hook" if case == "non-watch" else "event_source:github:gh"
         event.source["content"][constants.HOOK_SOURCE_KEY] = hook
         extra[constants.HOOK_SOURCE_KEY] = "github_pr:spoofed"
-        expected.update({constants.HOOK_SOURCE_KEY: hook} if case == "watch" else {})
+        if case == "watch":
+            expected[constants.TURN_RESTRICTIONS_KEY] = {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+        elif case == "untrusted":
+            event.source["content"][constants.TURN_RESTRICTIONS_KEY] = {"denied": [SLACK_WRITE_CAPABILITY]}
+        extra[constants.TURN_RESTRICTIONS_KEY] = {"denied": [SLACK_WRITE_CAPABILITY]}
     elif case in {"voice", "raw-voice"}:
         flag = constants.VOICE_TRANSCRIPT_KEY if case == "voice" else constants.VOICE_RAW_AUDIO_FALLBACK_KEY
         extra[flag] = expected[flag] = True
@@ -199,6 +229,7 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: P
         None if case == "schedule" else "$root",
         body,
         requester_user_id="@user:localhost",
+        restrictions=steward.ingress_validator.classify(event, room_id=room.room_id).restrictions,
         extra_content=extra,
         media_events=media,
         prompt_is_structured=case == "edited-steer",
@@ -213,8 +244,9 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: P
     assert message.body == (constants.ROUTE_TOO_LARGE_NOTICE if case == "too-large" else body)
     normalized = message.source["content"]
     assert {key: normalized.get(key) for key in expected} == expected
-    assert (constants.HOOK_SOURCE_KEY in wire) is (case == "watch")
-    assert (constants.HOOK_SOURCE_KEY in normalized) is (case == "watch")
+    assert constants.HOOK_SOURCE_KEY not in wire
+    assert constants.HOOK_SOURCE_KEY not in normalized
+    assert (constants.TURN_RESTRICTIONS_KEY in wire) is (case == "watch")
     assert normalized[constants.ROUTE_PROMPT_STRUCTURED_KEY] is (case == "edited-steer")
     assert normalized[constants.ORIGINAL_SENDER_KEY] == "@user:localhost"
     assert message.source[constants.ROUTE_HAS_MEDIA_KEY] is (case == "attachment")
@@ -228,3 +260,162 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: P
     assert {key: normalized[key] for key in wire if key not in {"body", constants.ROUTE_EVENT_TYPE}} == {
         key: value for key, value in wire.items() if key not in {"body", constants.ROUTE_EVENT_TYPE}
     }
+
+
+def test_legacy_hidden_watch_route_converts_to_denials_without_a_scope() -> None:
+    """A route already in a journal can still carry only the old watch hook field."""
+    content = {
+        constants.ROUTE_EVENT_TYPE: {"entity": _ENTITY, "event_ids": ["$text"]},
+        constants.HOOK_SOURCE_KEY: "event_source:github:gh",
+    }
+    normalized = _route_as_message(parsed_route(content, sender=_OTHER)).source["content"]
+    assert normalized[constants.TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+    assert constants.HOOK_SOURCE_KEY not in normalized
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflicting_scope", [False, True])
+async def test_steward_relays_the_batch_policy_not_the_primary_events_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    conflicting_scope: bool,
+) -> None:
+    """An unrestricted primary cannot erase an earlier denial, and conflicting scopes cannot grant an exception."""
+    steward, responder, peer, room = _selective_router_recovery_runtime(tmp_path)
+    peer._first_sync_done = True
+    client = steward.client
+    assert isinstance(client, AsyncMock)
+    client.room_send.return_value = nio.RoomSendResponse("$route", room.room_id)
+    monkeypatch.setattr(
+        "mindroom.router.relay.suggest_responder_for_message",
+        AsyncMock(return_value=ResponderSelection("healthy")),
+    )
+    requester = "@user:localhost"
+    scope = GitHubPRScope("github", requester, "healthy", room.room_id, "$root", "1" * 64)
+    earlier_policy = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}), scope)
+    primary_policy = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), replace(scope, source_id="other"))
+    managed = responder.matrix_id.full_id
+
+    events = [
+        PreparedIngress(
+            sender,
+            event_id,
+            "Please route this",
+            {
+                "sender": sender,
+                "event_id": event_id,
+                "content": {
+                    constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+                    constants.ORIGINAL_SENDER_KEY: requester,
+                    constants.TURN_RESTRICTIONS_KEY: policy.to_dict(),
+                },
+            },
+        )
+        for sender, event_id, policy in (
+            (managed, "$earlier", earlier_policy),
+            (managed if conflicting_scope else requester, "$primary", primary_policy),
+        )
+    ]
+    turn = build_prepared_turn(
+        requester_coalescing_key(room.room_id, "$root", requester),
+        [
+            PendingEvent(event, room, steward._ingress_validator.classify(event, room_id=room.room_id))
+            for event in events
+        ],
+        queues_other_run=lambda _: False,
+    )
+    assert turn.event.event_id == "$primary"
+    expected = earlier_policy.derived() if conflicting_scope else earlier_policy
+    target = MessageTarget.resolve(room.room_id, "$root", "$primary")
+    envelope = steward._conversation_resolver.build_envelope(event=turn.event, facts=turn.facts, target=target)
+    assert envelope.origin.restrictions == expected
+    prepared = _PreparedTextDispatch(
+        turn,
+        turn.handled_turn,
+        PreparedDispatch(requester, MessageContext(False, True, "$root", [], [], False), target, "$primary", envelope),
+        0.0,
+    )
+    await steward._turn_dispatcher._execute_route_plan(prepared, {constants.TURN_RESTRICTIONS_KEY: {"denied": []}})
+
+    wire = client.room_send.await_args.kwargs["content"]
+    assert wire[constants.TURN_RESTRICTIONS_KEY] == expected.to_dict()
+    route = _route_as_message(parsed_route(wire, sender=client.user_id))
+    assert responder._ingress_validator.classify(route, room_id=room.room_id).origin.restrictions == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("room_mode", [False, True], ids=["thread-mode", "room-mode"])
+@pytest.mark.parametrize("relayed", [False, True], ids=["direct", "router-relayed"])
+async def test_room_timeline_github_exception_stays_bound_to_wake(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    room_mode: bool,
+    relayed: bool,
+) -> None:
+    """Only a response in the wake's implicit thread may set up a CI watch."""
+    steward, responder, _, room = _selective_router_recovery_runtime(tmp_path)
+    requester = "@user:localhost"
+    repos = ["org/repo"]
+    webhook_env_name = "TEST_GITHUB_SECRET"
+    responder.config.agents["healthy"].thread_mode = "room" if room_mode else "thread"
+    responder.config.triggers.enabled = responder.config.triggers.reactive_enabled = True
+    responder.config.triggers.event_sources["gh"] = GitHubEventSourceConfig(
+        secret_env=webhook_env_name,
+        allowed_repos=repos,
+        subscribers=[requester],
+    )
+    scope = GitHubPRScope("gh", requester, "healthy", room.room_id, None, github_allowed_repos_digest(repos))
+    wake = _router_readiness_event("$wake")
+    wake.sender = wake.source["sender"] = responder.matrix_id.full_id
+    wake.source["content"].update(
+        {
+            constants.SOURCE_KIND_KEY: REACTIVE_TRIGGER_SOURCE_KIND,
+            constants.ORIGINAL_SENDER_KEY: requester,
+            constants.TURN_RESTRICTIONS_KEY: TurnRestrictions(
+                frozenset({AUTOMATION_WRITE_CAPABILITY}),
+                scope,
+            ).to_dict(),
+        },
+    )
+    event = wake
+    if relayed:
+        client = steward.client
+        assert isinstance(client, AsyncMock)
+        client.room_send.return_value = nio.RoomSendResponse("$route", room.room_id)
+        monkeypatch.setattr(
+            "mindroom.router.relay.suggest_responder_for_message",
+            AsyncMock(return_value=ResponderSelection("healthy")),
+        )
+        facts = steward.ingress_validator.classify(wake, room_id=room.room_id)
+        await execute_router_relay(
+            steward._turn_dispatcher.deps,
+            room,
+            wake,
+            (),
+            requester_user_id=requester,
+            restrictions=facts.restrictions,
+        )
+        event = _route_as_message(parsed_route(client.room_send.await_args.kwargs["content"], sender=client.user_id))
+
+    resolver = responder._conversation_resolver
+    target = resolver.build_message_target(
+        room_id=room.room_id,
+        thread_id=EventInfo.from_event(event.source).thread_id,
+        reply_to_event_id=event.event_id,
+        event_source=event.source,
+    )
+    facts = responder.ingress_validator.classify(event, room_id=room.room_id)
+    assert facts.restrictions.github_pr_scope == replace(scope, thread_id=wake.event_id)
+    assert target.resolved_thread_id == (None if room_mode else wake.event_id)
+    envelope = resolver.build_envelope(event=event, facts=facts, target=target)
+    context = responder.tool_runtime_support.build_context(target, user_id=requester, source_envelope=envelope)
+    assert context is not None
+    refusal = check_turn_restrictions(
+        context.turn_restrictions,
+        function=toolkit_offers(TriggersTools(), "triggers_write"),
+        arguments={"action": "watch_pr", "repo": repos[0], "number": 1},
+        runtime_context=context,
+    )
+    assert (refusal is None) is not room_mode

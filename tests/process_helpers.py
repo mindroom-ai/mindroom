@@ -6,15 +6,24 @@ import asyncio
 from pathlib import Path
 
 
+def linux_pid_is_running(pid: int) -> bool:
+    """Return whether a Linux PID is present and not a zombie or dead."""
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    # The comm field can contain spaces and parentheses.
+    _, separator, rest = stat_text.rpartition(")")
+    fields = rest.split()
+    if not separator or not fields:
+        return False
+    return fields[0] not in {"Z", "X"}
+
+
 async def assert_linux_pid_not_running(pid: int) -> None:
     """Wait until a Linux process exits, allowing an unreaped zombie."""
-    stat_path = Path(f"/proc/{pid}/stat")
     for _ in range(40):
-        try:
-            state = stat_path.read_text(encoding="utf-8").split()[2]
-        except (FileNotFoundError, ProcessLookupError):
-            return
-        if state == "Z":
+        if not linux_pid_is_running(pid):
             return
         await asyncio.sleep(0.05)
     message = f"Process {pid} is still running"

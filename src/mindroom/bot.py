@@ -159,6 +159,7 @@ if TYPE_CHECKING:
     from mindroom.room_settings import RoomSetting
     from mindroom.runtime_protocols import OrchestratorRuntime
     from mindroom.tool_jobs.conversation_key import ConversationKey
+    from mindroom.turn_restrictions import TurnRestrictions
 
     from .delivery_gateway import ResponseIdentity
     from .dispatch_callback_outcome import TurnDispatchOutcome
@@ -658,9 +659,21 @@ class AgentBot:
         self._ingress_hook_runner = IngressHookRunner(
             hook_context=self._hook_context_support,
         )
+        self._ingress_validator = IngressValidator(
+            IngressValidatorDeps(
+                runtime=self._runtime_view,
+                runtime_paths=self.runtime_paths,
+                agent_name=self.agent_name,
+                matrix_id=runtime_matrix_id,
+                turn_store=self._turn_store,
+                turn_policy=self._turn_policy,
+                settle_ignored_sources=self._journal_dispatcher.settle_intentionally_ignored_turn_sources,
+            ),
+        )
         self._request_payload_preparer = ResponsePayloadPreparer(
             normalizer=self._inbound_turn_normalizer,
             ingress_hook_runner=self._ingress_hook_runner,
+            ingress=self._ingress_validator,
             agent_name=self.agent_name,
             logger=self.logger,
         )
@@ -712,17 +725,6 @@ class AgentBot:
                 receipt_order=self._journal_dispatcher.receipt_order,
                 timestamp_formatter=format_local_timestamp,
                 store=principal,
-            ),
-        )
-        self._ingress_validator = IngressValidator(
-            IngressValidatorDeps(
-                runtime=self._runtime_view,
-                runtime_paths=self.runtime_paths,
-                agent_name=self.agent_name,
-                matrix_id=runtime_matrix_id,
-                turn_store=self._turn_store,
-                turn_policy=self._turn_policy,
-                settle_ignored_sources=self._journal_dispatcher.settle_intentionally_ignored_turn_sources,
             ),
         )
         self._visible_voice_echo = VisibleVoiceEchoLifecycle(
@@ -1201,7 +1203,7 @@ class AgentBot:
         follow_up_id: str,
         *,
         subagent_update: bool = False,
-        hook_source: str | None = None,
+        turn_restrictions: TurnRestrictions | None = None,
     ) -> None:
         """Admit a follow-up for ended jobs or subagent blockers, and wake the journal worker."""
         now_ms = int(time.time() * 1000)
@@ -1212,7 +1214,7 @@ class AgentBot:
                 sender_id=self.matrix_id.full_id,
                 now_ms=now_ms,
                 subagent_update=subagent_update,
-                hook_source=hook_source,
+                turn_restrictions=turn_restrictions,
             ),
         )
         self._journal_dispatcher.wake()

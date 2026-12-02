@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import LoopHooks, LoopState
+    from mindroom.agent_loop.model_loop import ContinueAfterTextHook, LoopHooks, LoopState
     from mindroom.agent_loop.run import Persist
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.config.main import Config
@@ -237,6 +237,7 @@ class ResumeRunner:
     turn_recorder: TurnRecorder | None = None
     steering: bool = False
     """Whether the resumed run owns its reply, as a top-level approval's does; a delegated child's does not."""
+    continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
     checkpoints: bool = False
     """Whether the resume saves checkpoints: a paused reply's approval settles from the paused row, so its does not."""
     on_usage_updated: Callable[[AnyRunRecord, Sequence[Message]], None] | None = None
@@ -269,6 +270,7 @@ class ResumeRunner:
                 prompt_id=None,
                 turn_recorder=self.turn_recorder,
                 checkpoints=self.checkpoints,
+                continue_after_text=self.continue_after_text,
                 on_usage_updated=_note_usage if on_usage is not None else None,
                 pruned_tool_output_version=offered_tool_output_version(self.build.spec),
             ),

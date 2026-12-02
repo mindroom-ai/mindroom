@@ -298,8 +298,16 @@ class FakeAccessibilityBackend:
             allow_xpc_panel=self.allow_xpc_panel,
         )
 
-    def prepare_typing(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:
+    def prepare_typing(
+        self,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        *,
+        allow_value_change: bool = False,
+    ) -> KeyboardTarget:
         """Record element-targeted typing preparation and return a focus-checked KeyboardTarget."""
+        del allow_value_change
         self.calls.append(("prepare_typing", (app_id, state_id, element_index)))
 
         def guard() -> None:
@@ -330,6 +338,19 @@ class FakeAccessibilityBackend:
             allow_xpc_panel=self.allow_xpc_panel,
         )
 
+    def paste_selected_text(
+        self,
+        app_id: str,
+        state_id: str,
+        text: str,
+        *,
+        target: KeyboardTarget,
+        is_interrupted: Callable[[], bool] | None,
+    ) -> bool:
+        """Report that the test backend must use clipboard paste."""
+        del app_id, state_id, text, target, is_interrupted
+        return False
+
     def perform_menu_shortcut(
         self,
         app_id: str,
@@ -338,17 +359,27 @@ class FakeAccessibilityBackend:
         *,
         target: KeyboardTarget | None = None,
         is_xpc_panel: bool = False,
+        allow_activation: bool = True,
     ) -> bool:
         """Record menu shortcut dispatch and optionally run the target guard."""
+        del allow_activation
         self.calls.append(("perform_menu_shortcut", (app_id, state_id, tuple(keys))))
         self.menu_shortcut_xpc_flags.append(is_xpc_panel)
         if self.menu_shortcut_result and target is not None:
             target()
         return self.menu_shortcut_result
 
-    def set_value(self, app_id: str, state_id: str, element_index: int, value: str) -> None:
+    def set_value(
+        self,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        value: str,
+        *,
+        allow_value_change: bool = False,
+    ) -> None:
         """Record semantic values, including the empty string used to clear a field."""
-        self.calls.append(("set_value", (app_id, state_id, element_index, value)))
+        self.calls.append(("set_value", (app_id, state_id, element_index, value, allow_value_change)))
 
 
 def _provider() -> tuple[PyAutoGuiDesktopProvider, FakePyAutoGui, FakeAccessibilityBackend]:
@@ -412,7 +443,7 @@ def test_pointer_in_screen_corner_does_not_stop_input() -> None:
 
     assert accessibility.calls == [
         ("launch_app", "com.example.Editor"),
-        ("set_value", ("com.example.Editor", "state-1", 3, "draft")),
+        ("set_value", ("com.example.Editor", "state-1", 3, "draft", False)),
     ]
 
 
@@ -477,9 +508,15 @@ def test_set_value_accepts_empty_string_to_clear_semantic_field() -> None:
     """Semantic fields can be cleared without unsafe select-all keyboard shortcuts."""
     provider, _, accessibility = _provider()
 
-    provider.set_value(app_id="com.example.Editor", state_id="state-1", element_index=3, value="")
+    provider.set_value(
+        app_id="com.example.Editor",
+        state_id="state-1",
+        element_index=3,
+        value="",
+        allow_value_change=True,
+    )
 
-    assert accessibility.calls == [("set_value", ("com.example.Editor", "state-1", 3, ""))]
+    assert accessibility.calls == [("set_value", ("com.example.Editor", "state-1", 3, "", True))]
 
 
 def test_macos_type_text_routes_apps_to_background_and_primary_screen_to_hid(
@@ -887,6 +924,8 @@ def test_macos_background_input_resolves_missing_window_id_and_refuses_unresolva
         "mindroom.desktop.macos_input.macos_skylight.set_integer_field",
         lambda _event, field, value: stamped.append((field, value)) or True,
     )
+    quartz.kCGEventFlagsChanged = 12
+    quartz.CGEventSetType = lambda event, kind: event.update(kind=kind)
     quartz.CGEventCreateKeyboardEvent = lambda _source, keycode, down: {"keycode": keycode, "down": down}
     quartz.CGEventKeyboardSetUnicodeString = lambda event, _length, text: event.update(text=text)
 
@@ -934,7 +973,8 @@ def test_element_targeted_typing_checks_focus_before_keyboard_input(monkeypatch:
     provider, pointer, accessibility = _provider()
     guarded = []
 
-    def prepare(app: str, state: str, index: int) -> object:
+    def prepare(app: str, state: str, index: int, *, allow_value_change: bool) -> object:
+        assert not allow_value_change
         assert (app, state, index) == ("com.example.Editor", "state-1", 4)
         return lambda: guarded.append("focus")
 
@@ -1027,7 +1067,12 @@ def test_untargeted_typing_refuses_control_characters_before_any_input(control: 
 def test_element_targeted_typing_may_contain_line_breaks(monkeypatch: pytest.MonkeyPatch) -> None:
     """An exact, focus-checked text field can take multi-line text."""
     provider, pyautogui, accessibility = _provider()
-    monkeypatch.setattr(accessibility, "prepare_typing", lambda _app, _state, _index: lambda: None, raising=False)
+    monkeypatch.setattr(
+        accessibility,
+        "prepare_typing",
+        lambda _app, _state, _index, **_kw: lambda: None,
+        raising=False,
+    )
 
     provider.type_text(app_id="com.example.Editor", state_id="state-1", text="one\ntwo", element_index=4)
 

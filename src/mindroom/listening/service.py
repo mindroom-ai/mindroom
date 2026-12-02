@@ -30,7 +30,7 @@ from mindroom.constants import tracking_dir
 from mindroom.contacts.turns import contact_room
 from mindroom.event_journal import ConversationCursor
 from mindroom.listening.markers import ListeningMarkers
-from mindroom.listening.turn import heard_within_window, run_silent_turn
+from mindroom.listening.turn import HeardMessage, heard_within_window, run_silent_turn
 from mindroom.llm.errors import ContextWindowExceeded, InvalidRequest, ModelSafeguardRefusal, ProviderError
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
@@ -317,7 +317,7 @@ class ListeningService:
         # More after the page, or a message the page stops at, may be newer than any heard on it.
         busy = page.more or page.stopped_at is not None or len(kept) < len(messages)
         if self._due(heard, busy, now_ms, quiet_ms):
-            end = max((_cursor(heard[-1]), *(_cursor(message) for message in settled[-1:])), key=_position)
+            end = max((_cursor(heard[-1].message), *(_cursor(message) for message in settled[-1:])), key=_position)
             await self._admit_turn(bot, agent_name, listen, room_id, config, marker, heard, end, clock)
 
     async def _admit_turn(
@@ -328,7 +328,7 @@ class ListeningService:
         room_id: str,
         config: Config,
         marker: ConversationCursor,
-        heard: Sequence[ResolvedVisibleMessage],
+        heard: Sequence[HeardMessage],
         page_end: ConversationCursor,
         clock: Callable[[], float],
     ) -> None:
@@ -366,7 +366,7 @@ class ListeningService:
         room_id: str,
         config: Config,
         marker: ConversationCursor,
-        heard: Sequence[ResolvedVisibleMessage],
+        heard: Sequence[HeardMessage],
         page_end: ConversationCursor,
         clock: Callable[[], float],
     ) -> None:
@@ -404,7 +404,7 @@ class ListeningService:
             else:
                 await self._turn_failed(agent_name, room_id, failures, batch)
             raise
-        end = page_end if len(batch) == len(heard) else _cursor(batch[-1])
+        end = page_end if len(batch) == len(heard) else _cursor(batch[-1].message)
         self._failures.pop((agent_name, room_id), None)
         if failures.batch is not None and failures.until is not None and _position(end) < _position(failures.until):
             # The rest of the batch that failed is heard at the halved size too, so it is not tried whole again.
@@ -416,12 +416,12 @@ class ListeningService:
         agent_name: str,
         room_id: str,
         failures: _Failures,
-        batch: Sequence[ResolvedVisibleMessage],
+        batch: Sequence[HeardMessage],
     ) -> None:
         """Count a failed turn over ``batch``; the third in a row halves the next batch, or skips a lone message."""
         failures.count += 1
         if failures.until is None:
-            failures.until = _cursor(batch[-1])
+            failures.until = _cursor(batch[-1].message)
         self._failures[agent_name, room_id] = failures
         if failures.count < _FAILURES_PER_BATCH:
             return
@@ -439,9 +439,9 @@ class ListeningService:
             "Listening skipped a message whose silent turn failed 3 times in a row; it is never heard",
             agent=agent_name,
             room_id=room_id,
-            event_id=batch[0].event_id,
+            event_id=batch[0].message.event_id,
         )
-        await self._mark(agent_name, room_id, _cursor(batch[0]))
+        await self._mark(agent_name, room_id, _cursor(batch[0].message))
 
     def _joined(self, agent_name: str, room_id: str, joined_rooms: Mapping[str, object]) -> bool:
         """Return whether the agent is in the room, reporting once that a listened room waits until it joins.
@@ -480,7 +480,7 @@ class ListeningService:
         messages: list[ResolvedVisibleMessage],
         config: Config,
         waited_out_ms: int,
-    ) -> tuple[list[ResolvedVisibleMessage], list[ResolvedVisibleMessage]]:
+    ) -> tuple[list[HeardMessage], list[ResolvedVisibleMessage]]:
         """Return the messages the agent hears, each shown as the one who said it, and the page's messages they span.
 
         Like a reply, a message is judged by whom it speaks for, as ingress classifies it: the person a trusted relay
@@ -494,7 +494,7 @@ class ListeningService:
         waits no longer: a pending sender is left out, and an unfinished reply is heard as it stands.
         """
         observed_room = bot.client.rooms.get(room_id) if bot.client is not None else None
-        heard: list[ResolvedVisibleMessage] = []
+        heard: list[HeardMessage] = []
         for index, message in enumerate(messages):
             if message.sender == bot.matrix_id.full_id:
                 continue
@@ -526,20 +526,20 @@ class ListeningService:
                 return heard, messages[:index]
             # An entity's reply written for someone stays its author's; a relayed message is its original sender's.
             speaker = facts.physical_sender if facts.acts_for_requester else facts.run_requester_id
-            heard.append(replace_visible_message(message, sender=speaker))
+            heard.append(HeardMessage(replace_visible_message(message, sender=speaker), facts.restrictions.derived()))
         self._membership_pending.discard((agent_name, room_id))
         return heard, messages
 
-    def _due(self, heard: Sequence[ResolvedVisibleMessage], busy: bool, now_ms: int, quiet_ms: int) -> bool:
+    def _due(self, heard: Sequence[HeardMessage], busy: bool, now_ms: int, quiet_ms: int) -> bool:
         """Return whether a silent turn over ``heard`` is due at ``now_ms``.
 
         It is once nothing the agent hears has been said in the room for ``quiet_ms``, so what it does not hear, such as
         a chatty bot or its own messages, never holds a turn back. A ``busy`` page, which more may follow, is not quiet
         yet. A turn is due anyway once the oldest heard message has waited ``_MAX_WAIT_QUIET_WINDOWS`` quiet windows.
         """
-        if heard[0].timestamp <= now_ms - _MAX_WAIT_QUIET_WINDOWS * quiet_ms:
+        if heard[0].message.timestamp <= now_ms - _MAX_WAIT_QUIET_WINDOWS * quiet_ms:
             return True
-        return not busy and heard[-1].timestamp <= now_ms - quiet_ms
+        return not busy and heard[-1].message.timestamp <= now_ms - quiet_ms
 
     def _at_cap(self, agent_name: str, room_id: str, listen: ListenConfig, now: float) -> bool:
         """Return whether the agent's hourly cap holds its turns back at ``now``, reporting it once per room."""

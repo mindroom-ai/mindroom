@@ -56,6 +56,7 @@ from mindroom.script_runs.reasons import (
 from mindroom.script_runs.recovery import run_matches_recovery_signature, script_process_authority
 from mindroom.script_runs.store import ScriptRunNotFoundError, ScriptRunStore, ScriptRunStoreError
 from mindroom.script_runs.worker_client import ScriptWorkerClient
+from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
 from mindroom.tool_system.worker_routing import (
     parse_tool_execution_identity_payload,
     worker_log_id,
@@ -284,7 +285,7 @@ class _LiveScriptRuntimeResolver:
         if context is None:
             msg = f"Agent runtime '{run.agent_name}' is restarting."
             raise _ScriptRuntimeUnavailableError(msg)
-        return context.with_run_watch_provenance(run.run_id, run.hook_source)
+        return with_derived_turn_restrictions(context, run.turn_restrictions)
 
     def resolve_worker_authority(
         self,

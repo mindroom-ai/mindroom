@@ -34,6 +34,12 @@ from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notic
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, format_job_handle, register_background_runtime
 from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.access_schema_support import with_responder_access
 from tests.delegation_helpers import ScriptedAgents, _runtime_paths, turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
@@ -175,6 +181,29 @@ async def test_inline_handoff_is_explicit(tmp_path: Path, *, failure: bool) -> N
 
 
 @pytest.mark.asyncio
+async def test_delegated_tool_context_inherits_denials_only(tmp_path: Path) -> None:
+    """An in-process delegate cannot exercise the caller's same-thread PR exception."""
+    paths = _runtime_paths(tmp_path)
+    config, owner, child = _prepared_child(paths)
+    context = turn_tool_context(config, paths, owner)
+    scope = GitHubPRScope("github", context.requester_id, context.agent_name, context.room_id, "$root", "1" * 64)
+    denied = frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY})
+    parent = replace(context, turn_restrictions=TurnRestrictions(denied, scope))
+    await start_child_turn(
+        child,
+        parent_run_id=None,
+        config=config,
+        runtime_paths=paths,
+        caller_execution_identity=owner,
+    )
+    with tool_runtime_context(parent):
+        async with child_run_context(child, config=config, runtime_paths=paths):
+            rebound = child_tool_runtime_context(parent, child, config=config)
+            assert rebound.turn_restrictions == TurnRestrictions(denied)
+    assert parent.turn_restrictions.github_pr_scope == scope
+
+
+@pytest.mark.asyncio
 async def test_foreground_blocker_then_bounded_idle_wakes(  # noqa: PLR0915
     tmp_path: Path,
 ) -> None:
@@ -261,7 +290,10 @@ async def test_foreground_blocker_then_bounded_idle_wakes(  # noqa: PLR0915
                 await coordinator._admit_follow_ups(runtime)
                 await coordinator._admit_follow_ups(runtime)
                 assert bot.admit_job_follow_up.await_count == min(wake + 1, MAX_BLOCKER_WAKES_PER_TURN)
-            assert bot.admit_job_follow_up.await_args.kwargs == {"subagent_update": True}
+            assert bot.admit_job_follow_up.await_args.kwargs == {
+                "subagent_update": True,
+                "turn_restrictions": TurnRestrictions(),
+            }
     finally:
         finish.set()
         await runtime.shutdown()

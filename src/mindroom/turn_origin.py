@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 
 from mindroom.dispatch_source import (
@@ -15,6 +15,7 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     is_automation_source_kind,
 )
+from mindroom.turn_restrictions import TurnRestrictions
 
 
 class SenderKind(StrEnum):
@@ -64,6 +65,7 @@ class TurnOrigin:
     # Whether the sender's message runs for a requester other than itself, so the sender stays its author.
     acts_for_requester: bool = False
     automation_origin: str | None = None
+    restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
 
     @property
     def may_dispatch_without_mention(self) -> bool:
@@ -138,6 +140,7 @@ def classify_turn_origin(
     acts_for_requester: bool = False,
     routed: bool = False,
     automation_origin: str | None = None,
+    restrictions: TurnRestrictions | None = None,
 ) -> TurnOrigin:
     """Return the canonical origin policy for one inbound turn; `routed` marks one a room's steward routed."""
     sender_kind = SenderKind.MANAGED_ENTITY if sender_entity_name is not None else SenderKind.USER
@@ -168,6 +171,7 @@ def classify_turn_origin(
             if automation_origin is not None
             else (source_kind if is_automation_source_kind(source_kind) else None)
         ),
+        restrictions=restrictions if restrictions is not None else TurnRestrictions(),
     )
 
 

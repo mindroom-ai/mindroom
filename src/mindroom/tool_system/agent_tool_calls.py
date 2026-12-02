@@ -42,8 +42,10 @@ from mindroom.tool_system.tool_function import (
     POLICY_CONFIRMATION_APPROVAL_TYPE,
     ToolGate,
     ToolOutcome,
+    check_turn_restrictions,
     close_toolkits,
     connect_toolkits,
+    turn_restrictions_refusal,
 )
 from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from mindroom.workers.named import named_workers_refusal
@@ -374,6 +376,8 @@ class PreparedAgentToolCatalog:
         bindings: dict[ToolKey, PreparedAgentToolBinding] = {}
         instructions = (toolkit.guidance,) if toolkit.guidance else ()
         for function in functions:
+            if function.direct_only:
+                continue
             if namespace is None and function.registered_toolkit == "agent":
                 msg = "The agent toolkit namespace is reserved for generated functions"
                 raise ValueError(msg)
@@ -625,6 +629,22 @@ def _admit_call(
     limit = catalog.max_tool_calls_per_turn
     if limit is not None and catalog._call_count >= limit:
         return _failure(binding, call_id, arguments, "Tool call limit reached")
+    authority = catalog.authority
+    restrictions = (
+        authority.context.turn_restrictions
+        if isinstance(authority, HeadlessToolAuthority)
+        else authority.turn_restrictions
+    )
+    denial = check_turn_restrictions(
+        restrictions,
+        function=binding.function,
+        arguments=arguments,
+        runtime_context=catalog.runtime_context,
+    )
+    if denial is not None:
+        catalog._call_count += 1
+        outcome = turn_restrictions_refusal(binding.function, denial)
+        return _failure(binding, call_id, arguments, outcome.content)
     # A call that resumes from its decision runs now, so only a fresh call plans its execution.
     execution = binding.function.planned_execution(call_id, arguments) if requirement is None else None
     if execution is not None and execution.is_paused:

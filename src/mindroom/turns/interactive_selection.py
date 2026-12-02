@@ -360,6 +360,7 @@ class InteractiveSelections:
                     response_target,
                     requester_id=facts.run_requester_id,
                 ),
+                turn_restrictions=facts.restrictions,
             )
             if not ack_event_id:
                 self.deps.logger.error(

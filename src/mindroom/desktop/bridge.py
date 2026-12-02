@@ -2022,6 +2022,7 @@ class DesktopBridge:
         completed_steps = 0
         had_side_effect = False
         mutated_window_ids: set[int | None] = set()
+        edited_targets: set[tuple[str | None, int | None]] = set()
         follow_up_pinned_window_id = initial_pinned_window_id
         if self._is_controller_interrupted(controller_key):
             return self._batch_interrupted_response(
@@ -2051,6 +2052,8 @@ class DesktopBridge:
                         error=pre_error,
                         pinned_window_id=follow_up_pinned_window_id,
                     )
+                # Both components were validated against the caller's observation before step 0.
+                target = (step.state_id, cast("int | None", step.parameters.get("element_index")))
                 step_failure = await self._run_batch_step(
                     provider,
                     command,
@@ -2061,6 +2064,7 @@ class DesktopBridge:
                     had_side_effect=had_side_effect,
                     total_steps=total_steps,
                     prior_mutated=step.window_id in mutated_window_ids,
+                    allow_value_change=target in edited_targets,
                     pinned_window_id=follow_up_pinned_window_id,
                     deadline_monotonic=self._poll_deadline_monotonic(command, mode=mode),
                 )
@@ -2071,6 +2075,8 @@ class DesktopBridge:
                     had_side_effect = True
                     mutated_window_ids.add(step.window_id)
                     follow_up_pinned_window_id = step.pinned_window_id
+                if target[1] is not None and step.action in {"set_value", "type_text", "paste"}:
+                    edited_targets.add(target)
                 if self._is_controller_interrupted(controller_key):
                     return self._batch_interrupted_response(
                         command,
@@ -2106,6 +2112,7 @@ class DesktopBridge:
         had_side_effect: bool,
         total_steps: int,
         prior_mutated: bool,
+        allow_value_change: bool,
         pinned_window_id: int | None,
         deadline_monotonic: float | None = None,
     ) -> _Execution | DesktopResponse | None:
@@ -2119,6 +2126,7 @@ class DesktopBridge:
                 state_id=step.state_id,
                 allow_window_fallback=step.allow_window_fallback,
                 prior_mutated=prior_mutated,
+                allow_value_change=allow_value_change,
                 sleep=self.sleep,
                 is_interrupted=self._user_interrupted_event.is_set,
                 monotonic_clock=self.monotonic_clock,

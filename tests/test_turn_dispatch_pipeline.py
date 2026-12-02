@@ -34,7 +34,6 @@ from mindroom.constants import (
 )
 from mindroom.conversation_resolver import MessageContext
 from mindroom.delivery_gateway import (
-    DeliveryGateway,
     SendTextRequest,
 )
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -49,7 +48,6 @@ from mindroom.event_journal import ConversationPage
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.hooks import MessageEnvelope
 from mindroom.inbound_turn_normalizer import DispatchPayload, _VoiceNormalizationResult
-from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
 from mindroom.matrix.conversation_reads import ConversationReader
@@ -100,7 +98,6 @@ from tests.conftest import (
     wrap_extracted_collaborators,
 )
 from tests.identity_helpers import entity_ids
-from tests.test_turn_store import _in_room
 from tests.threading_helpers import seed_hydrated_conversation, seed_thread_history
 from tests.turn_dispatch_helpers import dispatch_test_turn, nothing_else_queued
 
@@ -110,6 +107,7 @@ if TYPE_CHECKING:
 
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
+    from mindroom.turn_restrictions import TurnRestrictions
 
 
 @pytest.fixture
@@ -177,181 +175,6 @@ def _waiting_event_ids(conversation: _Conversation) -> set[str]:
 
 class TestAgentBot(AgentBotTestBase):
     """Turns through a test bot's ingress, dispatch, and delivery collaborators."""
-
-    @pytest.mark.asyncio
-    async def test_execute_dispatch_action_sends_visible_rejection_for_unsupported_team_request(
-        self,
-        mock_agent_user: AgentMatrixUser,
-        tmp_path: Path,
-    ) -> None:
-        """Rejected team requests should send one actionable reply instead of silently skipping."""
-        config = _runtime_bound_config(
-            Config(
-                agents={
-                    "calculator": AgentConfig(display_name="CalculatorAgent", rooms=["!room:localhost"]),
-                },
-            ),
-            tmp_path,
-        )
-        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
-        room = MagicMock(spec=nio.MatrixRoom)
-        room.room_id = "!room:localhost"
-        event = MagicMock()
-        event.event_id = "$event"
-        dispatch = PreparedDispatch(
-            requester_user_id="@user:localhost",
-            context=MessageContext(
-                am_i_mentioned=True,
-                is_thread=False,
-                thread_id=None,
-                thread_history=[],
-                mentioned_agents=[bot.matrix_id],
-                has_non_agent_mentions=False,
-            ),
-            target=(
-                dispatch_target := MessageTarget.resolve(
-                    room_id=room.room_id,
-                    thread_id=None,
-                    reply_to_event_id=event.event_id,
-                    thread_start_root_event_id=event.event_id,
-                )
-            ),
-            correlation_id="$event",
-            envelope=_hook_envelope(body="help me", source_event_id="$event", target=dispatch_target),
-        )
-        action = ResponseAction(
-            kind="reject",
-            rejection_message="Team request includes private agent 'mind'; private agents are only supported in explicit Matrix ad hoc teams with requester identity",
-        )
-        turn_store = unwrap_extracted_collaborator(bot._turn_store)
-        handled_turn = await turn_store.record_pending_turn(
-            _in_room(TurnRecord.create([event.event_id], completed=False), room.room_id),
-        )
-        assert handled_turn is not None
-        dispatcher = bot._turn_dispatcher
-        claim = await turn_store.claim(handled_turn.record)
-        assert isinstance(claim, TurnClaim)
-        send_started = asyncio.Event()
-        release_send = asyncio.Event()
-
-        bot.client = AsyncMock(spec=nio.AsyncClient)
-
-        async def send_rejection(_request: SendTextRequest) -> str:
-            send_started.set()
-            await release_send.wait()
-            return "$reply"
-
-        with patch.object(DeliveryGateway, "send_text", new=AsyncMock(side_effect=send_rejection)) as send_text:
-            response_task = bot._response_runner.inbox.track_inbox_response(
-                dispatcher._execute_response_action(
-                    room,
-                    event,
-                    dispatch,
-                    action,
-                    DispatchPayloadInputs((), (), ()),
-                    dispatch_started_at=0.0,
-                    handled_turn=handled_turn.record,
-                ),
-                name="inbox_response:$event",
-                room_id=room.room_id,
-                recovery_proof_ready=lambda: True,
-                claim=claim,
-            )
-            await send_started.wait()
-            assert turn_store.has_live_turn_claim(event.event_id), "the response owns its turn while it delivers"
-            release_send.set()
-            await response_task
-            await asyncio.sleep(0)
-            assert not turn_store.has_live_turn_claim(event.event_id)
-
-        send_text.assert_awaited_once()
-        delivered_request = send_text.await_args.args[0]
-        assert delivered_request.response_text.endswith(
-            "private agents are only supported in explicit Matrix ad hoc teams with requester identity",
-        )
-        answered = await turn_store.get_turn_record("$event")
-        assert answered is not None
-        assert answered.completed
-        assert answered.response_event_id == "$reply"
-
-    @pytest.mark.asyncio
-    async def test_execute_dispatch_action_does_not_mark_reject_handled_when_rejection_send_fails(
-        self,
-        mock_agent_user: AgentMatrixUser,
-        tmp_path: Path,
-    ) -> None:
-        """Reject actions must not mark the source handled when no rejection reply was delivered."""
-        config = _runtime_bound_config(
-            Config(
-                agents={
-                    "calculator": AgentConfig(display_name="CalculatorAgent", rooms=["!room:localhost"]),
-                },
-            ),
-            tmp_path,
-        )
-        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
-        room = MagicMock(spec=nio.MatrixRoom)
-        room.room_id = "!room:localhost"
-        event = MagicMock()
-        event.event_id = "$event"
-        dispatch = PreparedDispatch(
-            requester_user_id="@user:localhost",
-            context=MessageContext(
-                am_i_mentioned=True,
-                is_thread=False,
-                thread_id=None,
-                thread_history=[],
-                mentioned_agents=[bot.matrix_id],
-                has_non_agent_mentions=False,
-            ),
-            target=(
-                dispatch_target := MessageTarget.resolve(
-                    room_id=room.room_id,
-                    thread_id=None,
-                    reply_to_event_id=event.event_id,
-                )
-            ),
-            correlation_id="$event",
-            envelope=_hook_envelope(body="help me", source_event_id="$event", target=dispatch_target),
-        )
-        action = ResponseAction(
-            kind="reject",
-            rejection_message="Rejected request",
-        )
-        handled_turn = await unwrap_extracted_collaborator(bot._turn_store).record_pending_turn(
-            _in_room(TurnRecord.create([event.event_id], completed=False), room.room_id),
-        )
-        assert handled_turn is not None
-        bot.client = AsyncMock(spec=nio.AsyncClient)
-        bot.client.device_id = "DEVICE"
-        bot.client.olm = None
-        cached_room = MagicMock()
-        cached_room.encrypted = False
-        bot.client.rooms = {room.room_id: cached_room}
-
-        with (
-            patch(
-                "mindroom.delivery_gateway.send_message_outcome",
-                new=AsyncMock(
-                    return_value=MatrixDeliveryFailure(
-                        MatrixDeliveryFailureKind.SEND_EXCEPTION,
-                        "test delivery failure",
-                    ),
-                ),
-            ),
-            pytest.raises(ValueError, match="requires a visible Matrix response event ID"),
-        ):
-            await bot._turn_dispatcher._execute_response_action(
-                room,
-                event,
-                dispatch,
-                action,
-                DispatchPayloadInputs((), (), ()),
-                dispatch_started_at=0.0,
-                handled_turn=handled_turn.record,
-            )
-
-        await assert_no_turn_answered(bot)
 
     @pytest.mark.asyncio
     async def test_extract_dispatch_context_uses_bounded_full_thread_history(
@@ -950,6 +773,7 @@ class TestAgentBot(AgentBotTestBase):
             message: str | None = None,
             *,
             requester_user_id: str,
+            restrictions: TurnRestrictions,
             extra_content: dict[str, Any] | None = None,
             media_events: list[object] | None = None,
             handled_turn: TurnRecord | None = None,
@@ -959,6 +783,7 @@ class TestAgentBot(AgentBotTestBase):
             assert message is None
             assert mid_turn_mode is MidTurnMode.AUTO
             assert requester_user_id == "@user:localhost"
+            assert not restrictions.is_restricted
             assert extra_content is None
             assert media_events is None
             assert handled_turn is not None
@@ -1048,7 +873,11 @@ class TestAgentBot(AgentBotTestBase):
         )
         replace_turn_deps(
             bot,
-            turn_policy=MagicMock(spec=TurnPolicy, plan_turn=AsyncMock(return_value=DispatchPlan(kind="route"))),
+            turn_policy=MagicMock(
+                spec=TurnPolicy,
+                plan_turn=AsyncMock(return_value=DispatchPlan(kind="route")),
+                effective_response_action=lambda action: action,
+            ),
         )
 
         with (
@@ -2161,13 +1990,7 @@ class TestAgentBot(AgentBotTestBase):
             response_runner=bot._response_runner,
         )
 
-        with (
-            patch.object(ResponsePayloadPreparer, "_log_dispatch_latency"),
-            patch(
-                "mindroom.turns.dispatch.select_ad_hoc_team_mode",
-                new=AsyncMock(return_value=TeamMode.COORDINATE),
-            ),
-        ):
+        with patch.object(ResponsePayloadPreparer, "_log_dispatch_latency"):
             await bot._turn_dispatcher._execute_response_action(
                 room,
                 event,
@@ -2185,7 +2008,7 @@ class TestAgentBot(AgentBotTestBase):
         await assert_no_turn_answered(bot)
 
     @pytest.mark.asyncio
-    async def test_execute_dispatch_action_team_explicit_members_uses_ai_team_mode(
+    async def test_execute_dispatch_action_defers_ad_hoc_team_mode_to_the_runner(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
@@ -2250,11 +2073,7 @@ class TestAgentBot(AgentBotTestBase):
             response_runner=bot._response_runner,
         )
 
-        mock_select_team_mode = AsyncMock(return_value=TeamMode.COORDINATE)
-        with (
-            patch.object(ResponsePayloadPreparer, "_log_dispatch_latency"),
-            patch("mindroom.turns.dispatch.select_ad_hoc_team_mode", new=mock_select_team_mode),
-        ):
+        with patch.object(ResponsePayloadPreparer, "_log_dispatch_latency"):
             await bot._turn_dispatcher._execute_response_action(
                 room,
                 event,
@@ -2266,19 +2085,13 @@ class TestAgentBot(AgentBotTestBase):
             )
 
         assert action.form_team is not None
-        mock_select_team_mode.assert_awaited_once_with(
-            event.body,
-            action.form_team.eligible_member_names,
-            bot._turn_ingress.deps.runtime.config,
-            bot._turn_ingress.deps.runtime_paths,
-            fallback_mode=action.form_team.mode,
-        )
         assert mock_generate_team_response.await_count == 1
-        assert mock_generate_team_response.await_args.kwargs["team_mode"] == "coordinate"
+        assert mock_generate_team_response.await_args.kwargs["team_mode"] == action.form_team.mode
         assert mock_generate_team_response.await_args.kwargs["member_names"] == (bot.agent_name,)
         # Enrichment hooks see the member names team formation resolved.
         [team_request] = team_requests
         assert team_request.payload_preparation is not None
+        assert team_request.payload_preparation.select_team_mode
         assert team_request.payload_preparation.target_member_names == (bot.agent_name,)
         assert bot.matrix_id.username != bot.agent_name
 
@@ -2342,11 +2155,7 @@ class TestAgentBot(AgentBotTestBase):
             response_runner=bot._response_runner,
         )
 
-        mock_select_team_mode = AsyncMock(return_value=TeamMode.COLLABORATE)
-        with (
-            patch.object(ResponsePayloadPreparer, "_log_dispatch_latency"),
-            patch("mindroom.turns.dispatch.select_ad_hoc_team_mode", new=mock_select_team_mode),
-        ):
+        with patch.object(ResponsePayloadPreparer, "_log_dispatch_latency"):
             await bot._turn_dispatcher._execute_response_action(
                 room,
                 event,
@@ -2357,7 +2166,9 @@ class TestAgentBot(AgentBotTestBase):
                 handled_turn=TurnRecord.create([event.event_id]),
             )
 
-        mock_select_team_mode.assert_not_called()
+        request = mock_generate_team_response.await_args.args[0]
+        assert request.payload_preparation is not None
+        assert not request.payload_preparation.select_team_mode
         assert mock_generate_team_response.await_args.kwargs["team_mode"] == "coordinate"
 
     @pytest.mark.asyncio

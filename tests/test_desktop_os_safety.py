@@ -2122,6 +2122,7 @@ def test_provider_paste_aborts_on_escape_and_restores_clipboard(monkeypatch: pyt
             window=WINDOW,
         ),
         perform_menu_shortcut=_fail_if_sent,
+        paste_selected_text=lambda *_args, **_kwargs: False,
     )
     provider = PyAutoGuiDesktopProvider(
         allowed_app_ids=frozenset({APP_ID}),
@@ -2465,6 +2466,7 @@ async def test_bridge_stop_keeps_escape_monitor_and_sleep_assertion_armed_until_
             text: str,
             element_index: int | None = None,
             allow_window_fallback: bool = False,
+            allow_value_change: bool = False,
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             loop.call_soon_threadsafe(worker_entered.set)
@@ -2475,6 +2477,7 @@ async def test_bridge_stop_keeps_escape_monitor_and_sleep_assertion_armed_until_
                 text=text,
                 element_index=element_index,
                 allow_window_fallback=allow_window_fallback,
+                allow_value_change=allow_value_change,
                 is_interrupted=is_interrupted,
             )
 

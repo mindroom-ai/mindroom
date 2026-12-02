@@ -17,6 +17,7 @@ from mindroom.config.main import Config
 from mindroom.constants import (
     COPIED_MENTIONS_KEY,
     EXACT_MENTIONS_KEY,
+    HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
     ROUTER_AGENT_NAME,
     SKIP_MENTIONS_KEY,
@@ -26,6 +27,7 @@ from mindroom.constants import (
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
     TOOL_TRACE_CONTENT_KEY,
+    TURN_RESTRICTIONS_KEY,
     WAKE_MENTIONED_KEY,
 )
 from mindroom.custom_tools.thread_move import ThreadMoveTools, _plan_thread_copy
@@ -51,6 +53,12 @@ from mindroom.tool_system.events import (
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     bind_runtime_paths,
@@ -96,6 +104,7 @@ def _plan(
         mover_id=CODE_ID,
         display_names=display_names if display_names is not None else {HUMAN_ID: "Dominic"},
         mentioned_user_ids=lambda _content: list(mentioned_user_ids or []),
+        turn_restrictions=TurnRestrictions(),
     )
 
 
@@ -715,6 +724,50 @@ def _real_sends(move: _Move) -> tuple[AsyncMock, AsyncMock]:
     room_send = AsyncMock(side_effect=lambda **_kwargs: nio.RoomSendResponse(next(event_ids), TARGET_ROOM_ID))
     move.context.client.room_send = room_send
     return room_send, AsyncMock(wraps=send_message_result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied_by_caller", [frozenset(), frozenset({SLACK_WRITE_CAPABILITY})])
+async def test_move_thread_combines_only_trusted_original_restrictions(
+    tmp_path: Path,
+    denied_by_caller: frozenset[str],
+) -> None:
+    """Each actual copy keeps the caller's and trusted original's denials, but never their exceptions."""
+    move = _move(tmp_path)
+    calling = TurnRestrictions(denied_by_caller)
+    move.context = replace(move.context, turn_restrictions=calling)
+    scope = GitHubPRScope("github", REQUESTER_ID, "code", SOURCE_ROOM_ID, ROOT_ID, "1" * 64)
+    original = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    history = [
+        _message(
+            REQUESTER_ID,
+            {
+                "body": "Human",
+                "msgtype": "m.text",
+                TURN_RESTRICTIONS_KEY: original.to_dict(),
+                HOOK_SOURCE_KEY: "slack-watch/forged",
+                ORIGINAL_SENDER_KEY: move.ids["code"],
+            },
+            ROOT_ID,
+        ),
+        _message(
+            move.ids["code"],
+            {"body": "Managed", "msgtype": "m.text", TURN_RESTRICTIONS_KEY: original.to_dict()},
+            "$code:localhost",
+        ),
+    ]
+    room_send, send = _real_sends(move)
+    with _matrix(move, history, send=send):
+        result = await _run()
+
+    assert result["status"] == "ok"
+    human, managed, notice = (call.kwargs["content"] for call in room_send.await_args_list)
+    assert human[ORIGINAL_SENDER_KEY] == REQUESTER_ID
+    assert HOOK_SOURCE_KEY not in human
+    for fresh in (human, notice):
+        assert fresh.get(TURN_RESTRICTIONS_KEY) == calling.to_dict()
+        assert (TURN_RESTRICTIONS_KEY in fresh) == calling.is_restricted
+    assert managed[TURN_RESTRICTIONS_KEY] == {"denied": sorted(denied_by_caller | {AUTOMATION_WRITE_CAPABILITY})}
 
 
 @pytest.mark.asyncio

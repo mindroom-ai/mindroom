@@ -169,6 +169,19 @@ def _without_leading_mentions(text: str, names: tuple[str, ...]) -> str:
     return rest if rest.startswith(("!", "/")) else text
 
 
+def command_input(message: str, mention_names: tuple[str, ...]) -> str:
+    """Normalize an authored command or modifier candidate without recognizing it."""
+    return _without_leading_mentions(message.strip().removeprefix(VOICE_PREFIX).lstrip(), mention_names)
+
+
+def goal_has_task(text: str) -> bool | None:
+    """Return whether a normalized `/goal` or `!goal` has a task, or None for other text."""
+    parts = text.split(maxsplit=1)
+    if not parts or parts[0].lower() not in {"/goal", "!goal"}:
+        return None
+    return len(parts) == 2
+
+
 class _CommandParser:
     """Parser for user commands in messages."""
 
@@ -217,7 +230,9 @@ class _CommandParser:
             Parsed command or None if no command found
 
         """
-        raw_text = _without_leading_mentions(message.strip().removeprefix(VOICE_PREFIX), mention_names)
+        raw_text = command_input(message, mention_names)
+        if goal_has_task(raw_text) is not None:
+            return None  # A turn modifier, not a command.
         # `/cmd` parses like `!cmd`, but only a known command: other `/` text (paths, `/s`) is conversation.
         is_slash = raw_text.startswith("/")
         message = f"!{raw_text[1:]}" if is_slash else raw_text
@@ -295,7 +310,7 @@ class _CommandParser:
         )
 
 
-def get_command_help(topic: str | None = None) -> str:  # noqa: C901, PLR0911
+def get_command_help(topic: str | None = None) -> str:  # noqa: C901, PLR0911, PLR0912
     """Get help text for commands.
 
     Args:
@@ -510,12 +525,24 @@ How it works:
 - Other people in the thread still approve their own calls
 - `/auto_approve off` does not stop auto-approval started from an approval card; stop that on the card"""
 
-    # General help - dynamically generated from COMMAND_DOCS
+    if topic is not None and topic.lower() == "goal":
+        return """**Goal Mode**
+
+Usage: `/goal <task>` or `!goal <task>`
+
+The agent sees your message with `/goal` or `!goal` intact. It keeps working until it calls `complete_goal`,
+you interrupt it, or a normal run limit stops it. Normal tool approvals still apply.
+Use a mention as you would for any other message. Only messages you write can start a goal.
+Send `/goal` alone for usage guidance, then edit it to add your task."""
+
     commands_text = "\n".join(_get_command_entries(format_code=True))
 
     return f"""**Available Commands**
 
 {commands_text}
+
+**Turn modifier:**
+- `/goal <task>` - Keep working on this task until the goal is complete
 
 **Scheduling:**
 - Ask any agent in natural language to create or edit one-time or recurring schedules (via the `scheduler` tool)

@@ -47,7 +47,7 @@ from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.cold_cache import ColdCacheConfig
-from mindroom.config.judgment import TypeSafeJudgmentConfig
+from mindroom.config.judgment import LLMJudgmentConfig, TypeSafeJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
@@ -2688,8 +2688,10 @@ async def test_replayed_source_adopts_journal_owned_approval_continuation(tmp_pa
 
 @pytest.mark.asyncio
 async def test_approval_resume_queued_behind_follow_up_does_not_signal_human_input(tmp_path: Path) -> None:
-    """An internal resume must serialize without interrupting the active human turn."""
+    """An internal resume does not queue itself as human input but still installs its judge once active."""
     bot = _bot(tmp_path)
+    bot.config.judgments["default"] = LLMJudgmentConfig(provider="llm", model="default")
+    bot.config.defaults.mid_turn = MidTurnConfig()
     runner = unwrap_extracted_collaborator(bot._response_runner)
     target = _target(thread_id="$thread", reply_to_event_id="$follow-up")
     await _admit_approval_source(runner.deps.replies.store)
@@ -2721,7 +2723,12 @@ async def test_approval_resume_queued_behind_follow_up_does_not_signal_human_inp
     queued_signal = lifecycle._conversation_for(target)
     resume_entered = asyncio.Event()
     begin_response_turn_notice = lifecycle._begin_response_turn_notice
-    run_approval_continuation = AsyncMock(return_value=False)
+
+    async def observe_resume(*_args: object, **_kwargs: object) -> bool:
+        assert lifecycle.visible_progress_callback(target) is not None
+        return False
+
+    run_approval_continuation = AsyncMock(side_effect=observe_resume)
 
     def observe_response_turn_start(*, response_envelope: MessageEnvelope, **kwargs: Any) -> str | None:  # noqa: ANN401
         notice = begin_response_turn_notice(response_envelope=response_envelope, **kwargs)

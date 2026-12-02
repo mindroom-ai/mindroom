@@ -3,35 +3,48 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import nio
 import pytest
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.attachments.storage import register_local_attachment
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig
+from mindroom.config.models import ModelConfig, ToolConfigEntry
 from mindroom.config.triggers import GitHubEventSourceConfig, TriggersConfig
 from mindroom.constants import (
     AGENT_AUTHORED_KEY,
+    HOOK_SOURCE_KEY,
+    PER_FIRE_THREAD_ROOT_KEY,
+    SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
     STREAM_STATUS_KEY,
     STREAM_STATUS_STREAMING,
+    TURN_RESTRICTIONS_KEY,
 )
+from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.event_journal import ConversationCursor, RefreshRequest, RoomPage, VisibleMessage
+from mindroom.event_journal.identity import journal_principal_id
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.conversation_reads import ConversationReader
+from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
+from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.state import MatrixState
+from mindroom.message_target import MessageTarget
 from mindroom.orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.reactive_triggers import (
@@ -43,6 +56,8 @@ from mindroom.reactive_triggers import (
     ReactiveTriggerStore,
     RoomCursor,
     RoomMessageSourceSpec,
+    ScriptCheckCheckpoint,
+    ScriptCheckSourceSpec,
     ThreadCheckpoint,
     ThreadTagSourceSpec,
     TriageOutcome,
@@ -50,6 +65,7 @@ from mindroom.reactive_triggers import (
     TriggerEvent,
     TriggerTargetSpec,
 )
+from mindroom.reactive_triggers.matching import REACTIVE_TRIGGER_DEDUPE_KEY
 from mindroom.reactive_triggers.service import (
     _MAX_MESSAGES_PER_POLL,
     _REFETCH_WAIT_SECONDS,
@@ -58,20 +74,37 @@ from mindroom.reactive_triggers.service import (
     ReactiveTriggerService,
 )
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
+from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+    github_allowed_repos_digest,
+    turn_restrictions_extra_content,
+    turn_restrictions_from_trusted_content,
+)
+from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     bind_runtime_paths,
     loop_runs_while_blocked,
+    make_matrix_client_mock,
+    make_relation_lookup,
     orchestrator_runtime_paths,
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
+    from mindroom.event_journal import EventJournalStore
+    from mindroom.matrix.conversation_hydration import ConversationHydrator
 
 _OWNER = "@alice:localhost"
 _OTHER = "@bob:localhost"
@@ -89,6 +122,7 @@ def _make_config(
     enabled: bool = True,
     reactive_enabled: bool = True,
     agent_users: list[str] | None = None,
+    agent_tools: list[str] | None = None,
     bot_accounts: list[str] | None = None,
     max_fires_per_hour: int = 60,
     event_sources: dict[str, Any] | None = None,
@@ -111,6 +145,7 @@ def _make_config(
                 "research": AgentConfig(
                     display_name="Research",
                     access={"users": agent_users if agent_users is not None else [_OWNER, _OTHER]},
+                    tools=[ToolConfigEntry(name=name) for name in agent_tools or ()],
                 ),
             },
             models={
@@ -1178,6 +1213,331 @@ async def test_drain_retry_reuses_claimed_triage_and_delivers_on_retry(tmp_path:
     assert f_done is not None
     assert f_done.status == "delivered"
     assert f_done.matrix_event_id == "$delivered_retry"
+
+
+def _seed_script_health_notice(
+    tmp_path: Path,
+    *,
+    new_thread: bool = False,
+    detail: str = "  worker\n is   offline ",
+) -> tuple[ReactiveTriggerService, SimpleNamespace, ReactiveTriggerRecord]:
+    config, runtime_paths = _make_config(tmp_path, agent_tools=["triggers", "script"])
+    store = ReactiveTriggerStore(runtime_paths)
+    bot = _make_fake_bot()
+    service = ReactiveTriggerService(
+        runtime_paths=runtime_paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": cast("AgentBot", bot)},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    now = time.time()
+    src = "def check():\n    return None\n"
+    rule = ReactiveTriggerRecord(
+        trigger_id="tr_health",
+        owner_user_id=_OWNER,
+        source=ScriptCheckSourceSpec(
+            agent="research",
+            room_id=_ROOM_A,
+            source_digest=hashlib.sha256(src.encode()).hexdigest(),
+        ),
+        target=TriggerTargetSpec(
+            agent="research",
+            room_id=_ROOM_B,
+            thread_id=None if new_thread else _THREAD_B,
+            new_thread=new_thread,
+            thread_key="group" if new_thread else None,
+            reopen_on_fire=True,
+            prompt="Investigate changes",
+        ),
+        once=True,
+        cooldown_seconds=3600,
+        created_at=now,
+        updated_at=now,
+    )
+    checkpoint = ScriptCheckCheckpoint(source_utf8=src, updated_at=now)
+    store.create_trigger(rule, initial_script_check_checkpoint=checkpoint)
+    store.record_script_check_error(
+        rule.trigger_id,
+        checkpoint.model_copy(
+            update={"consecutive_errors": 1, "last_error_code": "placement_unavailable", "last_error_message": detail},
+        ),
+        error_code="placement_unavailable",
+        error_message=detail,
+        expected_rule_uid=rule.rule_uid,
+        expected_revision=checkpoint.revision,
+    )
+    return service, bot, rule
+
+
+def _record_script_health_recovery(store: ReactiveTriggerStore, rule: ReactiveTriggerRecord) -> None:
+    checkpoint = store.get_script_check_checkpoint(rule.trigger_id)
+    assert checkpoint is not None
+    store.update_script_check_checkpoint_and_enqueue(
+        rule.trigger_id,
+        checkpoint.model_copy(
+            update={
+                "consecutive_errors": 0,
+                "last_error_code": None,
+                "last_error_message": None,
+                "updated_at": time.time(),
+            },
+        ),
+        expected_rule_uid=rule.rule_uid,
+        expected_revision=checkpoint.revision,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_thread", [False, True], ids=["fixed-thread", "room-timeline"])
+async def test_drain_script_health_notices_posts_passive_failure_before_recovery(
+    tmp_path: Path,
+    new_thread: bool,
+) -> None:
+    """Notices report failure before recovery without waking the target or altering the once rule."""
+    service, bot, rule = _seed_script_health_notice(tmp_path, new_thread=new_thread)
+    store = service.store
+    assert store is not None
+    if new_thread:
+        assert store.save_thread_key_binding(rule.trigger_id, "group", "$existing_thread")
+    else:
+        _record_script_health_recovery(store, rule)
+    (notice,) = store.list_due_health_notices()
+
+    with (
+        patch(
+            "mindroom.reactive_triggers.dispatch.send_matrix_message",
+            new=AsyncMock(return_value=DeliveredMatrixEvent(event_id="$health_notice", content_sent={})),
+        ) as send,
+        patch("mindroom.reactive_triggers.dispatch.reopen_thread_if_resolved", new_callable=AsyncMock) as reopen,
+        patch.object(bot.conversation_reader, "latest_thread_event_id", return_value="$thread_tip") as latest,
+    ):
+        if new_thread:
+            assert await service.drain_due_health_notices_once() == 1
+            assert store.list_due_health_notices() == []
+            _record_script_health_recovery(store, rule)
+        assert await service.drain_due_health_notices_once() == (1 if new_thread else 2)
+        assert await service.drain_due_health_notices_once() == 0
+
+    reopen.assert_not_awaited()
+    if new_thread:
+        latest.assert_not_awaited()
+        assert store.get_thread_key_binding(rule.trigger_id, "group") == "$existing_thread"
+    else:
+        assert latest.await_count == 2
+    assert send.await_count == 2
+    for call, health, body in zip(
+        send.await_args_list,
+        (
+            {
+                "status": "failed",
+                "trigger_id": rule.trigger_id,
+                "error_code": "placement_unavailable",
+                "detail": "worker is offline",
+            },
+            {"status": "recovered", "trigger_id": rule.trigger_id},
+        ),
+        (
+            "⚠️ Trigger `tr_health` failed (`placement_unavailable`): worker is offline",
+            "✅ Trigger `tr_health` recovered.",
+        ),
+        strict=True,
+    ):
+        _, room_id, content = call.args
+        assert room_id == _ROOM_B
+        assert content["body"] == body
+        assert "<code>tr_health</code>" in content["formatted_body"]
+        assert content["msgtype"] == "m.notice"
+        assert content[SKIP_MENTIONS_KEY] is True
+        assert content["m.mentions"] == {}
+        assert content[REACTIVE_TRIGGER_ID_KEY] == rule.trigger_id
+        assert content[SOURCE_KIND_KEY] == "trigger_health"
+        assert content["io.mindroom.trigger_health"] == health
+        assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+        assert HOOK_SOURCE_KEY not in content
+        assert PER_FIRE_THREAD_ROOT_KEY not in content
+        if new_thread:
+            assert "m.relates_to" not in content
+        else:
+            assert content["m.relates_to"]["rel_type"] == "m.thread"
+            assert content["m.relates_to"]["event_id"] == _THREAD_B
+            assert content["m.relates_to"]["m.in_reply_to"] == {"event_id": "$thread_tip"}
+        digest = hashlib.sha256(f"{rule.rule_uid}:{notice.streak_id}:{health['status']}".encode()).hexdigest()[:32]
+        assert call.kwargs["transaction_id"] == f"rt_health_{digest}"
+    assert store.get_trigger(rule.trigger_id) == rule
+    assert store.list_firings(trigger_id=rule.trigger_id) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_leaves", [False, True], ids=["retry-delivered", "owner-left-source"])
+async def test_drain_script_health_notices_rechecks_source_on_retry(tmp_path: Path, owner_leaves: bool) -> None:
+    """A send retries with the same transaction ID, but revoked source membership drops both notices."""
+    service, bot, rule = _seed_script_health_notice(tmp_path, detail=" \n ")
+    store = service.store
+    assert store is not None
+    delivered = DeliveredMatrixEvent(event_id="$health_notice", content_sent={})
+    send = AsyncMock(side_effect=[None, delivered, delivered])
+    list_due = store.list_due_health_notices
+    with patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send):
+        assert await service.drain_due_health_notices_once() == 0
+        (deferred,) = list_due(now=time.time() + 3600)
+        assert deferred.attempt_count == 1
+        assert deferred.failure_sent_at is None
+        assert deferred.next_retry_at is not None
+        content = send.await_args_list[0].args[2]
+        assert content["body"] == "⚠️ Trigger `tr_health` failed (`placement_unavailable`)."
+        assert content[SOURCE_KIND_KEY] == "trigger_health"
+        assert content["io.mindroom.trigger_health"] == {
+            "status": "failed",
+            "trigger_id": rule.trigger_id,
+            "error_code": "placement_unavailable",
+        }
+
+        _record_script_health_recovery(store, rule)
+        if owner_leaves:
+            bot.client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
+                [_member_state_source(membership="leave" if room_id == _ROOM_A else "join")],
+                room_id,
+            )
+        retry_due_at = max(deferred.next_retry_at, time.time())
+        with patch.object(store, "list_due_health_notices", new=partial(list_due, now=retry_due_at)):
+            assert await service.drain_due_health_notices_once() == (0 if owner_leaves else 2)
+
+    if owner_leaves:
+        assert send.await_count == 1
+    else:
+        assert send.await_count == 3
+        assert send.await_args_list[0].kwargs["transaction_id"] == send.await_args_list[1].kwargs["transaction_id"]
+        assert send.await_args_list[2].args[2]["body"] == "✅ Trigger `tr_health` recovered."
+    assert list_due(now=time.time() + 3600) == []
+
+
+@pytest.mark.asyncio
+async def test_backed_off_recovery_blocks_next_failure_for_same_trigger(tmp_path: Path) -> None:
+    """Recovery from one streak must reach the room before a newer failure."""
+    service, _, rule = _seed_script_health_notice(tmp_path)
+    store = service.store
+    assert store is not None
+    delivered = DeliveredMatrixEvent(event_id="$health_notice", content_sent={})
+    send = AsyncMock(side_effect=[delivered, None, delivered, delivered])
+    list_due = store.list_due_health_notices
+    now = time.time()
+    with (
+        patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send),
+        patch.object(store, "list_due_health_notices", side_effect=lambda: list_due(now=now)),
+    ):
+        assert await service.drain_due_health_notices_once() == 1
+        _record_script_health_recovery(store, rule)
+        assert await service.drain_due_health_notices_once() == 0
+        (recovery,) = list_due(now=now + 3600)
+        assert recovery.next_retry_at is not None
+        checkpoint = store.get_script_check_checkpoint(rule.trigger_id)
+        assert checkpoint is not None
+        assert store.record_script_check_error(
+            rule.trigger_id,
+            checkpoint,
+            error_code="timeout",
+            error_message=None,
+            expected_rule_uid=rule.rule_uid,
+            expected_revision=checkpoint.revision,
+        )
+
+        assert await service.drain_due_health_notices_once() == 0
+        assert send.await_count == 2
+        now = recovery.next_retry_at
+        assert await service.drain_due_health_notices_once() == 1
+        assert send.await_args_list[-1].args[2]["body"] == "✅ Trigger `tr_health` recovered."
+        assert await service.drain_due_health_notices_once() == 1
+        assert send.await_args_list[-1].args[2]["body"] == "⚠️ Trigger `tr_health` failed (`timeout`)."
+        assert await service.drain_due_health_notices_once() == 0
+
+
+@pytest.mark.asyncio
+async def test_health_notice_survives_matrix_outage_past_backoff_cap(tmp_path: Path) -> None:
+    """Retry through a prolonged outage, then deliver both the failure and its recovery."""
+    service, _, rule = _seed_script_health_notice(tmp_path)
+    store = service.store
+    assert store is not None
+    (failure,) = store.list_due_health_notices()
+    delivered = DeliveredMatrixEvent(event_id="$health_notice", content_sent={})
+    delays = (5, 10, 20, 40, 80, 160, 300, 300)
+    send = AsyncMock(side_effect=[None] * len(delays) + [delivered, delivered])
+    list_due = store.list_due_health_notices
+    now = time.time()
+    with (
+        patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send),
+        patch.object(store, "list_due_health_notices", side_effect=lambda: list_due(now=now)),
+    ):
+        for attempt, delay in enumerate(delays, start=1):
+            assert await service.drain_due_health_notices_once() == 0
+            (pending,) = list_due(now=now + 3600)
+            assert pending.id == failure.id
+            assert pending.attempt_count == attempt
+            assert pending.failure_sent_at is None
+            now = pending.updated_at + delay
+            assert pending.next_retry_at == now
+
+        assert await service.drain_due_health_notices_once() == 1
+        assert "failed" in send.await_args_list[-1].args[2]["body"]
+        assert list_due() == []
+        _record_script_health_recovery(store, rule)
+        assert await service.drain_due_health_notices_once() == 1
+        assert send.await_args_list[-1].args[2]["body"] == "✅ Trigger `tr_health` recovered."
+        assert list_due() == []
+
+
+def test_prune_discards_dormant_health_notice_when_trigger_expires(tmp_path: Path) -> None:
+    """A delivered failure awaiting recovery is not a drain candidate; pruning cleans it up."""
+    service, _, rule = _seed_script_health_notice(tmp_path)
+    store = service.store
+    assert store is not None
+    expires_at = rule.updated_at + 60
+    assert store.update_trigger(rule.model_copy(update={"expires_at": expires_at})) is not None
+    (notice,) = store.list_due_health_notices()
+
+    assert store.prune_old_firings(now=expires_at - 1) == 0
+    assert store.mark_health_notice_failure_sent(notice.id, now=expires_at - 1)
+    assert store.list_due_health_notices(now=expires_at) == []
+    assert store.prune_old_firings(now=expires_at) == 0
+    assert not store.delete_health_notice(notice.id)
+
+
+@pytest.mark.asyncio
+async def test_explicit_disable_cancels_once_consumed_retry_and_recovery_notice(tmp_path: Path) -> None:
+    """Manually disabling a consumed watch stops its claimed retry and discards its pending notice."""
+    service, _, rule = _seed_script_health_notice(tmp_path)
+    store = service.store
+    assert store is not None
+    _record_script_health_recovery(store, rule)
+    now = time.time()
+    event = TriggerEvent(
+        source_type="script_check",
+        source_id=rule.trigger_id,
+        kind="script_check.match",
+        event_id="tick-recovered",
+        timestamp=now,
+    )
+    assert store.enqueue_firing(rule.trigger_id, event.event_id, event)
+    (firing,) = store.list_due_firings()
+    assert store.claim_firing(firing.id, now=now) == "claimed"
+    assert store.mark_delivery_retry(firing.id, "transient", now=now - 60) == "retrying"
+    consumed = store.get_trigger(rule.trigger_id)
+    assert consumed is not None
+    assert consumed.disabled_reason == "once_consumed"
+    (notice,) = store.list_due_health_notices()
+    assert notice.recovered_at is not None
+
+    disabled = store.set_enabled(rule.trigger_id, False)
+    assert disabled is not None
+    assert disabled.disabled_reason == "manual"
+    assert store.list_due_health_notices() == []
+
+    with patch("mindroom.reactive_triggers.service.dispatch_reactive_trigger", new_callable=AsyncMock) as dispatch:
+        await service.drain_due_firings_once()
+    dispatch.assert_not_awaited()
+    skipped = store.get_firing(firing.id)
+    assert skipped is not None
+    assert (skipped.status, skipped.error_message) == ("skipped", "disabled_or_expired")
 
 
 @pytest.mark.asyncio
@@ -2688,8 +3048,8 @@ async def test_include_bots_polling_and_dispatch_allow_other_mindroom_bot_and_bl
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_include_bots_polling_requires_persisted_account_and_rejects_synthetic_id(tmp_path: Path) -> None:
-    """Polling with include_bots=True accepts a bot's renamed persisted account and rejects its unconfigured synthetic ID."""
+async def test_include_bots_derives_only_trusted_managed_message_restrictions(tmp_path: Path) -> None:
+    """Only a managed sender carries restrictions through watch_room; a derived wake loses PR scope."""
     config = bind_runtime_paths(
         Config(
             agents={
@@ -2706,6 +3066,18 @@ async def test_include_bots_polling_requires_persisted_account_and_rejects_synth
     state.add_account("agent_helper", "renamed_helper", "pw", domain="localhost")
     save_matrix_state(state, runtime_paths)
 
+    restrictions = TurnRestrictions(
+        denied=frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        github_pr_scope=GitHubPRScope(
+            source_id="gh",
+            requester_id=_OWNER,
+            agent_name="helper",
+            room_id=_ROOM_A,
+            thread_id=_THREAD_A,
+            allowed_repos_digest=github_allowed_repos_digest(["org/repo"]),
+        ),
+    )
+    wire = turn_restrictions_extra_content(restrictions)
     store = ReactiveTriggerStore(runtime_paths)
     page = RoomPage(
         messages=(
@@ -2714,18 +3086,33 @@ async def test_include_bots_polling_requires_persisted_account_and_rejects_synth
                 sender="@renamed_helper:localhost",
                 body="persisted bot message",
                 created_ts=20_100,
-                content_extra={AGENT_AUTHORED_KEY: True},
+                content_extra={AGENT_AUTHORED_KEY: True, **wire},
             ),
             _visible_message(
                 "$m_synthetic_spoof",
                 sender="@mindroom_helper:localhost",
                 body="unconfigured synthetic account",
                 created_ts=20_200,
+                content_extra=wire,
+            ),
+            _visible_message(
+                "$m_legacy_helper",
+                sender="@renamed_helper:localhost",
+                body="managed output queued before the upgrade",
+                created_ts=20_300,
+                content_extra={HOOK_SOURCE_KEY: "slack-watch/w1"},
+            ),
+            _visible_message(
+                "$m_human",
+                sender=_OWNER,
+                body="human cannot supply trusted restrictions",
+                created_ts=20_400,
+                content_extra=wire,
             ),
         ),
         refresh_pending=(),
         more=False,
-        last_cursor=ConversationCursor(created_ts=20_200, logical_event_id="$m_synthetic_spoof"),
+        last_cursor=ConversationCursor(created_ts=20_400, logical_event_id="$m_human"),
         stopped_at=None,
     )
     research_bot = _make_fake_bot(
@@ -2757,4 +3144,232 @@ async def test_include_bots_polling_requires_persisted_account_and_rejects_synth
         await service.poll_room_messages_once()
 
     due = store.list_due_firings()
-    assert [firing.dedupe_key for firing in due] == ["$m_persisted_helper"]
+    assert {firing.dedupe_key: set(firing.event.denied_capabilities) for firing in due} == {
+        "$m_persisted_helper": {AUTOMATION_WRITE_CAPABILITY},
+        "$m_legacy_helper": {AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY},
+        "$m_human": set(),
+    }
+    send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$wake", content_sent={}))
+    with (
+        patch("mindroom.reactive_triggers.dispatch.read_room_state", new=AsyncMock(return_value=snapshot)),
+        patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send),
+    ):
+        await service.drain_due_firings_once()
+    by_key = {call.args[2][REACTIVE_TRIGGER_DEDUPE_KEY]: call.args[2] for call in send.await_args_list}
+    assert turn_restrictions_from_trusted_content(by_key["$m_persisted_helper"]) == restrictions.derived()
+    assert turn_restrictions_from_trusted_content(by_key["$m_legacy_helper"]) == TurnRestrictions(
+        denied=frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
+    )
+    assert TURN_RESTRICTIONS_KEY not in by_key["$m_human"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_watch_room_inherits_denials_from_attachment_only_matrix_message(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
+    """Both media send paths leave denials on the real events that a bot-inclusive room watch sees."""
+    config, runtime_paths = _make_config(tmp_path, agent_users=[_OWNER], event_sources={})
+    config.agents["helper"] = AgentConfig(display_name="Helper")
+    ids = entity_ids(config, runtime_paths)
+    helper_id, research_id = ids["helper"].full_id, ids["research"].full_id
+    helper = make_matrix_client_mock(user_id=helper_id)
+    helper.upload.return_value = (nio.UploadResponse("mxc://localhost/upload"), None)
+    helper.room_send.side_effect = [nio.RoomSendResponse(event_id, _ROOM_A) for event_id in ("$upload", "$retained")]
+    file = tmp_path / "report.txt"
+    file.write_text("Report", encoding="utf-8")
+    record = register_local_attachment(tmp_path, file, kind="file", attachment_id="att_report")
+    assert record is not None
+    retained = RuntimeEncryptedMediaAttachment(
+        attachment_id="att_retained",
+        filename="diagram.png",
+        url="mxc://localhost/retained",
+        key="key",
+        iv="iv",
+        sha256="hash",
+        mime_type="image/png",
+        size=123,
+    )
+    scope = GitHubPRScope("github", _OWNER, "helper", _ROOM_A, _THREAD_A, "1" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}), scope)
+    hydrator = cast("ConversationHydrator", _FakeHydrator())
+    reader = ConversationReader(
+        store=journal_store.principal(journal_principal_id("helper", helper_id)),
+        hydrator=hydrator,
+    )
+    context = make_test_tool_runtime_context(
+        agent_name="helper",
+        requester_id=_OWNER,
+        target=MessageTarget.resolve(room_id=_ROOM_A, thread_id=_THREAD_A, reply_to_event_id=None),
+        client=helper,
+        config=config,
+        runtime_paths=runtime_paths,
+        conversation_reader=reader,
+        relations=make_relation_lookup(),
+        storage_path=tmp_path,
+        attachment_ids=(record.attachment_id,),
+        turn_restrictions=restrictions,
+    )
+    register_tool_runtime_media_attachment(context, retained)
+    with tool_runtime_context(context):
+        result = json.loads(
+            await MatrixMessageTools().matrix_message(
+                action="send",
+                attachments=[record.attachment_id, retained.attachment_id],
+            ),
+        )
+    assert result["status"] == "ok", result
+    assert result["attachment_event_ids"] == ["$upload", "$retained"]
+    helper.upload.assert_awaited_once()
+
+    principal = journal_store.principal(journal_principal_id("research", research_id))
+    for ts, (event_id, sent) in enumerate(
+        zip(result["attachment_event_ids"], helper.room_send.await_args_list, strict=True),
+        start=20_000,
+    ):
+        content = sent.kwargs["content"]
+        assert content[TURN_RESTRICTIONS_KEY] == restrictions.derived().to_dict()
+        views = ingestion_timeline_views(
+            room_id=_ROOM_A,
+            source={
+                "type": "m.room.message",
+                "event_id": event_id,
+                "sender": helper_id,
+                "content": content,
+                "origin_server_ts": ts,
+            },
+            self_sender=research_id,
+            provenance=nio.TimelineEventProvenance.LIVE,
+            sender_is_managed=lambda sender: sender == helper_id,
+        )
+        assert views is not None
+        assert views[1] is not None
+        await principal.admit(*views)
+
+    watcher = _make_fake_bot(joined_rooms=[_ROOM_A])
+    watcher.conversation_reader = ConversationReader(store=principal, hydrator=hydrator)
+    watcher.client = make_matrix_client_mock(user_id=research_id)
+    watcher.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [_member_state_source(user_id) for user_id in (_OWNER, helper_id, research_id)],
+        _ROOM_A,
+    )
+    watcher.client.room_send.side_effect = [nio.RoomSendResponse(f"$wake{i}", _ROOM_A) for i in range(2)]
+    store = ReactiveTriggerStore(runtime_paths)
+    store.create_trigger(
+        _room_message_rule(target_room_id=_ROOM_A, target_thread_id=None, include_bots=True),
+        initial_cursor=RoomCursor(created_ts=10_000, logical_event_id="$init"),
+    )
+    service = ReactiveTriggerService(
+        runtime_paths=runtime_paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": watcher},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    await service.poll_room_messages_once()
+    await service.drain_due_firings_once()
+    sent = [call.kwargs["content"] for call in watcher.client.room_send.await_args_list]
+    assert {content[REACTIVE_TRIGGER_DEDUPE_KEY]: content[TURN_RESTRICTIONS_KEY] for content in sent} == dict.fromkeys(
+        result["attachment_event_ids"],
+        restrictions.derived().to_dict(),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_watch_room_inherits_denials_from_captioned_matrix_voice_message(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
+    """A captioned voice note with no companion text carries denials through a bot-inclusive watch."""
+    from mindroom.custom_tools.matrix_voice_message import MatrixVoiceMessageTools  # noqa: PLC0415
+    from mindroom.matrix.voice_message import PreparedVoiceAudio  # noqa: PLC0415
+
+    config, runtime_paths = _make_config(tmp_path, agent_users=[_OWNER], event_sources={})
+    config.agents["helper"] = AgentConfig(display_name="Helper")
+    ids = entity_ids(config, runtime_paths)
+    helper_id, research_id = ids["helper"].full_id, ids["research"].full_id
+    helper = make_matrix_client_mock(user_id=helper_id)
+    helper.upload.return_value = (nio.UploadResponse("mxc://localhost/voice"), None)
+    helper.room_send.return_value = nio.RoomSendResponse("$voice", _ROOM_A)
+    scope = GitHubPRScope("github", _OWNER, "helper", _ROOM_A, None, "1" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}), scope)
+    hydrator = cast("ConversationHydrator", _FakeHydrator())
+    context = make_test_tool_runtime_context(
+        agent_name="helper",
+        requester_id=_OWNER,
+        target=MessageTarget.resolve(room_id=_ROOM_A, thread_id=None, reply_to_event_id=None),
+        client=helper,
+        config=config,
+        runtime_paths=runtime_paths,
+        conversation_reader=ConversationReader(
+            store=journal_store.principal(journal_principal_id("helper", helper_id)),
+            hydrator=hydrator,
+        ),
+        relations=make_relation_lookup(),
+        turn_restrictions=restrictions,
+    )
+    tool = MatrixVoiceMessageTools(api_key="sk-test", model="tts-test", base_url="https://voice.example")
+    prepared = PreparedVoiceAudio(audio_bytes=b"opus", mimetype="audio/ogg", duration_ms=1200, waveform=[512])
+    with (
+        tool_runtime_context(context),
+        patch.object(tool, "_speech_audio", new=AsyncMock(return_value=b"speech")),
+        patch("mindroom.custom_tools.matrix_voice_message.prepare_voice_audio_bytes", return_value=prepared),
+    ):
+        result = json.loads(await tool.matrix_voice_message("Read this aloud", caption="Voice reply"))
+    assert result["status"] == "ok", result
+    assert result["companion_event_id"] is None
+    helper.room_send.assert_awaited_once()
+    sent = helper.room_send.await_args.kwargs
+    content = sent["content"]
+    assert content["msgtype"] == "m.audio"
+    assert content["body"] == "Voice reply"
+    assert content["org.matrix.msc3245.voice"] == {}
+    assert content["org.matrix.msc1767.audio"] == {"duration": 1200, "waveform": [512]}
+    assert content[TURN_RESTRICTIONS_KEY] == restrictions.derived().to_dict()
+
+    principal = journal_store.principal(journal_principal_id("research", research_id))
+    views = ingestion_timeline_views(
+        room_id=_ROOM_A,
+        source={
+            "type": sent["message_type"],
+            "event_id": result["event_id"],
+            "sender": helper_id,
+            "content": content,
+            "origin_server_ts": 20_000,
+        },
+        self_sender=research_id,
+        provenance=nio.TimelineEventProvenance.LIVE,
+        sender_is_managed=lambda sender: sender == helper_id,
+    )
+    assert views is not None
+    assert views[1] is not None
+    await principal.admit(*views)
+
+    watcher = _make_fake_bot(joined_rooms=[_ROOM_A])
+    watcher.conversation_reader = ConversationReader(store=principal, hydrator=hydrator)
+    watcher.client = make_matrix_client_mock(user_id=research_id)
+    watcher.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [_member_state_source(user_id) for user_id in (_OWNER, helper_id, research_id)],
+        _ROOM_A,
+    )
+    watcher.client.room_send.return_value = nio.RoomSendResponse("$wake", _ROOM_A)
+    store = ReactiveTriggerStore(runtime_paths)
+    store.create_trigger(
+        _room_message_rule(target_room_id=_ROOM_A, target_thread_id=None, include_bots=True),
+        initial_cursor=RoomCursor(created_ts=10_000, logical_event_id="$init"),
+    )
+    service = ReactiveTriggerService(
+        runtime_paths=runtime_paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": watcher},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    await service.poll_room_messages_once()
+    await service.drain_due_firings_once()
+    watcher.client.room_send.assert_awaited_once()
+    wake = watcher.client.room_send.await_args.kwargs["content"]
+    assert wake[REACTIVE_TRIGGER_DEDUPE_KEY] == result["event_id"]
+    assert wake[TURN_RESTRICTIONS_KEY] == restrictions.derived().to_dict()

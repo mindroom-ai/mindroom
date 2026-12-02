@@ -4931,6 +4931,25 @@ async def test_tool_markers_strip_to_clean_wire_body_without_blank_lines(
 
 
 @pytest.mark.asyncio
+async def test_prose_boundary_is_preserved_in_streamed_and_collected_replies(tmp_path: Path) -> None:
+    """A model-request boundary starts one new paragraph even if its first delta is only newlines."""
+    config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
+    streaming = StreamingResponse(
+        target=MessageTarget.resolve("!room:localhost", None, "$src"),
+        config=config,
+        runtime_paths=runtime_paths_for(config),
+        **reply_hooks(),
+    )
+    chunks = (TextDelta("First."), TextDelta("\r\n", separate=True), TextDelta("Sec"), TextDelta("ond."))
+    await _consume_streaming_chunks_for_test(_sending_client_mock(), _aiter(*chunks), streaming)
+    collected, _ = await collect_streamed_response_content(
+        _aiter(*chunks),
+        presentation=CollectedStreamPresentation(show_tool_calls=False),
+    )
+    assert streaming.accumulated_text == collected == "First.\n\nSecond."
+
+
+@pytest.mark.asyncio
 async def test_tool_marker_edge_cases_hidden_progress_replacement_and_teams(tmp_path: Path) -> None:
     """Cover hidden leading progress, calls-only replies, replacement inline mentions, and teams."""
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))

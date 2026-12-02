@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
     from mindroom.message_target import MessageTarget
+    from mindroom.turn_record import SourceDisposition
 
 # Ends the saved owner of a command that addressed MindRoom itself, which `router.access` gates on every replay.
 _UNTARGETED = " untargeted"
@@ -99,6 +100,7 @@ class PreparedDispatch:
     source_thread_id: str | None = None
     scheduled_history_budget: ScheduledHistoryBudget | None = None
     scheduled_model: str | None = None
+    source_disposition: SourceDisposition | None = None
 
     def __post_init__(self) -> None:
         """Require the prepared envelope and dispatch target to describe the same delivery."""
@@ -173,19 +175,17 @@ class TurnPolicy:
             observed_room=observed_room,
         )
 
-    def _adaptive_thread_participation(
+    def _is_ambient_multi_human_thread(
         self,
         context: MessageContext,
         requester_user_id: str,
         *,
         room_id: str,
         explicit_team: bool,
-    ) -> ParticipationConfig | None:
-        """Resolve this agent's participation for proven untagged multi-human context."""
-        participation = agent_participation(self.deps.runtime.config, self.deps.agent_name)
-        if (
-            participation is not None
-            and not explicit_team
+    ) -> bool:
+        """Recognize proven untagged multi-human context, independently of this agent's settings."""
+        return (
+            not explicit_team
             and context.is_thread
             and not context.planning_thread_history_unavailable
             and not context.mentioned_agents
@@ -198,9 +198,7 @@ class TurnPolicy:
                 current_sender_id=requester_user_id,
                 room_id=room_id,
             )
-        ):
-            return participation
-        return None
+        )
 
     def _is_participating_thread_agent(self, context: MessageContext, *, room_id: str) -> bool:
         """Only individual agents that have already replied in ``room_id`` may judge continuation."""
@@ -229,13 +227,17 @@ class TurnPolicy:
         requester_user_id: str,
     ) -> ParticipationConfig | None:
         """Select an authorized existing agent for a proven multi-human thread."""
-        participation = self._adaptive_thread_participation(
-            context,
-            requester_user_id,
-            room_id=room.room_id,
-            explicit_team=self._context_team_mentions(context, requester_user_id, room_id=room.room_id) is not None,
-        )
-        if participation is None or not self._is_participating_thread_agent(context, room_id=room.room_id):
+        participation = agent_participation(self.deps.runtime.config, self.deps.agent_name)
+        if (
+            participation is None
+            or not self._is_ambient_multi_human_thread(
+                context,
+                requester_user_id,
+                room_id=room.room_id,
+                explicit_team=self._context_team_mentions(context, requester_user_id, room_id=room.room_id) is not None,
+            )
+            or not self._is_participating_thread_agent(context, room_id=room.room_id)
+        ):
             return None
         candidates = self._classify_candidates(room, requester_user_id)
         available = self._filter_materializable_responders(candidates.allowed, self._responder_availability())
@@ -946,12 +948,38 @@ class TurnPolicy:
         """Select participation for ambient turns, including coalesced active follow-ups."""
         if not dispatch.envelope.origin.may_answer_interactive_prompt:
             return None
-        participation = self._adaptive_thread_participation(
+        config = self.deps.runtime.config
+        participation = agent_participation(config, self.deps.agent_name)
+        fixed_reply = dispatch.source_disposition is not None and dispatch.source_disposition.fixed_reply is not None
+        if (participation is None and not fixed_reply) or not self._is_ambient_multi_human_thread(
             dispatch.context,
             dispatch.requester_user_id,
             room_id=dispatch.target.room_id,
             explicit_team=explicit_team,
-        )
+        ):
+            return None
+        if fixed_reply:
+            paths = self.deps.runtime_paths
+            registry = entity_identity_registry(config, paths)
+            participants = set(
+                get_agents_in_thread(
+                    dispatch.context.planning_thread_history,
+                    config,
+                    paths,
+                    room_id=dispatch.target.room_id,
+                ),
+            )
+            owner = self._select_response_owner(
+                [
+                    responder
+                    for responder in available_responders
+                    if responder in participants
+                    and agent_participation(config, registry.entity_name_or_username(responder)) is not None
+                ],
+            )
+            if owner is not None:
+                # A fixed usage reply needs no judge, but only one reply may own a later edit.
+                return ResponseAction(kind="individual" if owner == self.deps.matrix_id else "skip")
         if participation is None:
             return None
         if (

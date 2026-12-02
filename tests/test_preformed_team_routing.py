@@ -23,6 +23,7 @@ from mindroom.constants import STREAM_STATUS_KEY
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.message_target import MessageTarget
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
 from mindroom.routing_judgment import ResponderSelection
@@ -44,6 +45,7 @@ from tests.conftest import (
     test_runtime_paths,
 )
 from tests.identity_helpers import entity_ids
+from tests.reply_span_helpers import seed_finished_reply
 from tests.response_attempt_helpers import install_direct_response_admission
 
 if TYPE_CHECKING:
@@ -413,6 +415,15 @@ async def test_preformed_team_rejection_edits_existing_message(config_with_team:
     bot.client = _make_matrix_client_mock()
     install_runtime_journal_support(bot)
     bot.orchestrator.unavailable.add("a2")
+    room_id = "!room:localhost"
+    await seed_finished_reply(
+        bot.journal_principal(),
+        "$existing_response",
+        sources=ResponseSources(pending_event_ids=("$evt1",), logical_source_event_ids=("$evt1",)),
+        room_id=room_id,
+        thread_id=None,
+        entity_name=bot.agent_name,
+    )
 
     with patch(
         "mindroom.delivery_gateway.send_message_outcome",
@@ -426,16 +437,17 @@ async def test_preformed_team_rejection_edits_existing_message(config_with_team:
         await bot._edit_regenerator._run_regeneration(
             ResponseRequest(
                 sources=ResponseSources(
-                    pending_event_ids=("$evt1",),
+                    pending_event_ids=("$edit",),
                     logical_source_event_ids=("$evt1",),
                 ),
                 prompt="@t1 please retry",
                 thread_history=[],
                 existing_event_id="$existing_response",
+                edit_regeneration=True,
                 user_id="@user:localhost",
                 response_envelope=request_envelope(
-                    room_id="!room:localhost",
-                    reply_to_event_id="$evt1",
+                    reply_to_event_id="$edit",
+                    target=MessageTarget.resolve(room_id, None, "$evt1"),
                     prompt="@t1 please retry",
                     user_id="@user:localhost",
                     agent_name=bot.agent_name,
@@ -445,6 +457,7 @@ async def test_preformed_team_rejection_edits_existing_message(config_with_team:
 
     # The outbox sends the finished replace event, so the edit target and its
     # text are read out of the envelope rather than off the call.
+    mock_edit.assert_awaited_once()
     envelope = mock_edit.await_args.args[2]
     assert envelope["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$existing_response"}
     assert (

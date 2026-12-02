@@ -667,6 +667,7 @@ _TABLES = (
         prompt TEXT,
         selected_rev_ts BIGINT,
         selected_rev_id TEXT,
+        disposition TEXT,
         -- NULL means no proof of who sent this source, never "the requester".
         sender TEXT,
         timestamp_ms DOUBLE PRECISION,

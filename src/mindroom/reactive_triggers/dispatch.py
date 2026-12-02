@@ -1,4 +1,4 @@
-"""Owner-scoped Matrix wake-agent dispatch for reactive triggers."""
+"""Owner-scoped Matrix delivery of reactive trigger firings and health notices."""
 
 from __future__ import annotations
 
@@ -12,15 +12,23 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
 from mindroom.config.triggers import GitHubEventSourceConfig
-from mindroom.constants import HOOK_SOURCE_KEY, ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SOURCE_KIND_KEY
+from mindroom.constants import (
+    HOOK_SOURCE_KEY,
+    ORIGINAL_SENDER_KEY,
+    PER_FIRE_THREAD_ROOT_KEY,
+    SKIP_MENTIONS_KEY,
+    SOURCE_KIND_KEY,
+    TRIGGER_HEALTH_KEY,
+    TRIGGER_HEALTH_SOURCE_KIND,
+)
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.entity_resolution import configured_routable_entity_names_for_room
 from mindroom.event_sources import (
     EventSourceContext,
     event_source_hook_source,
-    github_event_source_hook_source,
     github_pr_hook_source,
 )
+from mindroom.external_triggers.policy import is_source_subscriber_allowed
 from mindroom.hooks.sender import send_matrix_message
 from mindroom.logging_config import get_logger
 from mindroom.matrix.mentions import format_entity_mention
@@ -45,10 +53,20 @@ from mindroom.requester_identity import (
     is_human_requester_id,
     is_persisted_managed_entity_id,
     managed_entity_user_ids,
+    resolve_human_requester_alias,
 )
 from mindroom.thread_tags import reopen_thread_if_resolved
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+    github_allowed_repos_digest,
+    turn_restrictions_extra_content,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import nio
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -56,17 +74,24 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_sources import EventSourceRegistry
-    from mindroom.reactive_triggers.models import FiringRecord, ReactiveTriggerRecord, TriggerEvent
+    from mindroom.reactive_triggers.models import (
+        FiringRecord,
+        ReactiveTriggerRecord,
+        TriggerEvent,
+        TriggerHealthNoticeRecord,
+    )
 
 logger = get_logger(__name__)
 
 _MAX_DISPATCH_TEXT_CHARS = 8_000
 _MAX_DISPATCH_DATA_CHARS = 8_000
+_HealthNoticeKind = Literal["failed", "recovered"]
+_POLL_OUTPUT_RESTRICTIONS = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
 
 
 @dataclass(frozen=True, slots=True)
 class DispatchResult:
-    """Outcome of attempting one Matrix wake-agent delivery."""
+    """Outcome of attempting one reactive trigger Matrix delivery."""
 
     status: Literal["delivered", "retry", "skipped"]
     matrix_event_id: str | None = None
@@ -77,6 +102,12 @@ def build_reactive_trigger_transaction_id(firing: FiringRecord) -> str:
     """Build a deterministic Matrix transaction ID for crash-safe firing delivery deduplication."""
     digest = hashlib.sha256(f"{firing.id}:{firing.rule_uid}:{firing.dedupe_key}".encode()).hexdigest()[:32]
     return f"rt_{digest}"
+
+
+def _build_reactive_trigger_health_notice_transaction_id(rule_uid: str, streak_id: str, kind: _HealthNoticeKind) -> str:
+    """Deduplicate each failure and recovery independently across delivery retries."""
+    digest = hashlib.sha256(f"{rule_uid}:{streak_id}:{kind}".encode()).hexdigest()[:32]
+    return f"rt_health_{digest}"
 
 
 def build_reactive_trigger_body(
@@ -168,6 +199,7 @@ async def check_reactive_source_access(
             runtime_paths=runtime_paths,
             memberships=memberships,
             known_room_states=known_room_states,
+            require_placement=source.requires_placement,
         )
 
     if isinstance(source, (RoomMessageSourceSpec, ThreadTagSourceSpec)):
@@ -193,13 +225,14 @@ async def _check_script_check_source_access(
     runtime_paths: RuntimePaths,
     memberships: AgentReplyMembershipIndex,
     known_room_states: Mapping[str, RoomStateSnapshot] | None,
+    require_placement: bool,
 ) -> DispatchResult | None:
     if failure := check_script_check_access(
         config,
         runtime_paths,
         source.agent,
         owner_user_id=rule.owner_user_id,
-        require_placement=source.requires_placement,
+        require_placement=require_placement,
     ):
         return DispatchResult(status="skipped", reason=failure.code)
     room_state = await _resolve_source_room_state(
@@ -439,6 +472,7 @@ async def dispatch_reactive_trigger(
     runtime_paths: RuntimePaths,
     memberships: AgentReplyMembershipIndex,
     event_sources: EventSourceRegistry | None = None,
+    config_provider: Callable[[], Config] | None = None,
 ) -> DispatchResult:
     """Verify owner-scoped policy/auth/membership/source access and post one Matrix wake-agent message."""
     rejection = await _check_dispatch_preconditions(
@@ -467,27 +501,8 @@ async def dispatch_reactive_trigger(
     thread_event_id, thread_key = resolved_thread
     per_fire_root = rule.target.new_thread and thread_event_id is None
 
-    latest_thread_event_id: str | None = None
-    if thread_event_id is not None:
-        latest_thread_event_id = (
-            await target_bot.conversation_reader.latest_thread_event_id(
-                room_id=rule.target.room_id,
-                thread_id=thread_event_id,
-            )
-            or thread_event_id
-        )
+    latest_thread_event_id = await _latest_thread_event_id(target_bot, rule.target.room_id, thread_event_id)
 
-    content = _build_dispatch_content(
-        rule=rule,
-        firing=firing,
-        triage_reason=triage_reason,
-        thread_event_id=thread_event_id,
-        latest_thread_event_id=latest_thread_event_id,
-        per_fire_root=per_fire_root,
-        config=config,
-        runtime_paths=runtime_paths,
-        event_sources=event_sources,
-    )
     if rule.target.reopen_on_fire and thread_event_id is not None:
         try:
             await reopen_thread_if_resolved(
@@ -504,6 +519,18 @@ async def dispatch_reactive_trigger(
                 thread_id=thread_event_id,
                 exc_info=True,
             )
+
+    content = _build_dispatch_content(
+        rule=rule,
+        firing=firing,
+        triage_reason=triage_reason,
+        thread_event_id=thread_event_id,
+        latest_thread_event_id=latest_thread_event_id,
+        per_fire_root=per_fire_root,
+        config=config_provider() if config_provider is not None else config,
+        runtime_paths=runtime_paths,
+        event_sources=event_sources,
+    )
 
     transaction_id = build_reactive_trigger_transaction_id(firing)
     delivered = await send_matrix_message(
@@ -526,6 +553,101 @@ async def dispatch_reactive_trigger(
         )
 
     return DispatchResult(status="delivered", matrix_event_id=delivered.event_id)
+
+
+async def dispatch_reactive_trigger_health_notice(
+    *,
+    rule: ReactiveTriggerRecord,
+    notice: TriggerHealthNoticeRecord,
+    kind: _HealthNoticeKind,
+    target_bot: AgentBot | None,
+    source_bot: AgentBot | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    memberships: AgentReplyMembershipIndex,
+) -> DispatchResult:
+    """Post a passive health notice after rechecking owner access to the target and source."""
+    room_states: dict[str, RoomStateSnapshot] = {}
+    rejection = await check_reactive_target_access(
+        rule=rule,
+        target_bot=target_bot,
+        config=config,
+        runtime_paths=runtime_paths,
+        memberships=memberships,
+        room_states=room_states,
+    )
+    if rejection is not None:
+        return rejection
+    assert target_bot is not None
+    assert target_bot.client is not None
+
+    source = rule.source
+    if isinstance(source, ScriptCheckSourceSpec):
+        rejection = await _check_script_check_source_access(
+            rule=rule,
+            source=source,
+            source_bot=source_bot if source_bot is not None else target_bot,
+            config=config,
+            runtime_paths=runtime_paths,
+            memberships=memberships,
+            known_room_states=room_states,
+            require_placement=False,
+        )
+        if rejection is not None:
+            return rejection
+    elif isinstance(source, GitHubPRSourceSpec):
+        reason = check_github_pr_source_access(
+            owner_user_id=rule.owner_user_id,
+            source_spec=source,
+            config=config,
+            runtime_paths=runtime_paths,
+        )
+        if reason is not None:
+            return DispatchResult(status="skipped", reason=reason)
+    else:
+        return DispatchResult(status="skipped", reason="unsupported_health_notice_source")
+
+    body = f"✅ Trigger `{rule.trigger_id}` recovered."
+    health = {"status": kind, "trigger_id": rule.trigger_id}
+    if kind == "failed":
+        body = f"⚠️ Trigger `{rule.trigger_id}` failed (`{notice.error_code}`)"
+        detail = " ".join((notice.error_message or "").split())
+        body += f": {detail}" if detail else "."
+        health["error_code"] = notice.error_code
+        if detail:
+            health["detail"] = detail
+    thread_id = None if rule.target.new_thread else rule.target.thread_id
+    content = build_message_content(
+        body=body,
+        formatted_body=markdown_to_html(body),
+        thread_event_id=thread_id,
+        latest_thread_event_id=await _latest_thread_event_id(target_bot, rule.target.room_id, thread_id),
+        extra_content={
+            "msgtype": "m.notice",
+            SKIP_MENTIONS_KEY: True,
+            "m.mentions": {},
+            REACTIVE_TRIGGER_ID_KEY: rule.trigger_id,
+            SOURCE_KIND_KEY: TRIGGER_HEALTH_SOURCE_KIND,
+            TRIGGER_HEALTH_KEY: health,
+            # Error details may come from external responses. Keep denials if the passive notice is read later.
+            **turn_restrictions_extra_content(_POLL_OUTPUT_RESTRICTIONS),
+        },
+    )
+    delivered = await send_matrix_message(
+        target_bot.client,
+        rule.target.room_id,
+        content,
+        transaction_id=_build_reactive_trigger_health_notice_transaction_id(rule.rule_uid, notice.streak_id, kind),
+    )
+    if delivered is None:
+        return DispatchResult(status="retry", reason="matrix_send_failed")
+    return DispatchResult(status="delivered", matrix_event_id=delivered.event_id)
+
+
+async def _latest_thread_event_id(bot: AgentBot, room_id: str, thread_id: str | None) -> str | None:
+    if thread_id is None:
+        return None
+    return await bot.conversation_reader.latest_thread_event_id(room_id=room_id, thread_id=thread_id) or thread_id
 
 
 async def check_reactive_target_access(
@@ -670,19 +792,38 @@ def _build_dispatch_content(
         REACTIVE_TRIGGER_ID_KEY: rule.trigger_id,
         REACTIVE_TRIGGER_DEDUPE_KEY: firing.dedupe_key,
     }
+    restrictions = TurnRestrictions()
     if isinstance(rule.source, ExternalEventSourceSpec):
         source_id = rule.source.source_id
+        extra_content[HOOK_SOURCE_KEY] = event_source_hook_source(source_id)
+        registered = event_sources.get(source_id) if event_sources is not None else None
+        denied = {AUTOMATION_WRITE_CAPABILITY, *firing.event.denied_capabilities}
+        if registered is not None:
+            denied.update(registered.denied_capabilities)
+        scope = None
+        source = config.triggers.event_sources.get(source_id)
         if (
             rule.source.source_origin == "yaml"
             and firing.event.verified_source_kind == "github"
-            and isinstance(config.triggers.event_sources.get(source_id), GitHubEventSourceConfig)
-            and (event_sources is None or event_sources.get(source_id) is None)
+            and registered is None
+            and isinstance(source, GitHubEventSourceConfig)
+            and is_source_subscriber_allowed(source, rule.owner_user_id, config, runtime_paths)
         ):
-            extra_content[HOOK_SOURCE_KEY] = github_event_source_hook_source(source_id)
-        else:
-            extra_content[HOOK_SOURCE_KEY] = event_source_hook_source(source_id)
+            scope = GitHubPRScope(
+                source_id=source_id,
+                requester_id=resolve_human_requester_alias(rule.owner_user_id, config, runtime_paths),
+                agent_name=rule.target.agent,
+                room_id=rule.target.room_id,
+                thread_id=thread_event_id,
+                allowed_repos_digest=github_allowed_repos_digest(source.allowed_repos),
+            )
+        restrictions = TurnRestrictions(denied=frozenset(denied), github_pr_scope=scope)
     elif isinstance(rule.source, GitHubPRSourceSpec):
         extra_content[HOOK_SOURCE_KEY] = github_pr_hook_source(rule.source.webhook_source_id)
+        restrictions = _POLL_OUTPUT_RESTRICTIONS
+    elif isinstance(rule.source, RoomMessageSourceSpec):
+        restrictions = TurnRestrictions(denied=frozenset(firing.event.denied_capabilities))
+    extra_content.update(turn_restrictions_extra_content(restrictions))
     if per_fire_root:
         extra_content[PER_FIRE_THREAD_ROOT_KEY] = True
 

@@ -50,6 +50,7 @@ from mindroom.tool_system.worker_routing import (
     parse_tool_execution_identity_payload,
     serialize_tool_execution_identity,
 )
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.engine import SupersededAttemptError
@@ -285,6 +286,8 @@ async def test_inherited_attempt_is_refused_before_anything_recovers(stack: Work
 @pytest.mark.asyncio
 async def test_restart_keeps_the_job_running_and_delivers_one_report(stack: WorkflowStack) -> None:
     """An orderly restart: the run gets its next attempt, reuses what finished, and its one job delivers the report."""
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    stack.context = replace(stack.context, turn_restrictions=restrictions)
     handle = await _started(stack)
     assert await stack.result("@0", "tool", _A) == "appended"
     first = stack.attempt.run_id
@@ -297,6 +300,8 @@ async def test_restart_keeps_the_job_running_and_delivers_one_report(stack: Work
     assert stack.script_store.get_run(first).cancellation_reason == RUNTIME_SHUTDOWN
     run = stack.store.get_run(stack.run_id)
     assert (run.state, run.attempt, run.idle_resumes) == (WorkflowRunState.RUNNING, 2, 1)
+    assert not stack.context.turn_restrictions.is_restricted
+    assert run.turn_restrictions == stack.attempt.turn_restrictions == restrictions
     assert (await stack.submit("@0", "tool", _A)).cached
     assert await stack.result("@1", "tool", _B) == "appended"
     assert stack.store.get_run(stack.run_id).idle_resumes == 0

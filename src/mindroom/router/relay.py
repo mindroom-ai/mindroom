@@ -15,7 +15,9 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
+    ROUTE_DISPOSITION_KEY,
     SOURCE_KIND_KEY,
+    TURN_RESTRICTIONS_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
 )
 from mindroom.dispatch_handoff import PreparedIngress
@@ -27,7 +29,6 @@ from mindroom.dispatch_source import (
     source_kind_from_content,
 )
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.event_sources import is_event_source_watch_turn
 from mindroom.logging_config import bound_log_context
 from mindroom.matrix.media import is_matrix_media_dispatch_event
 from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
@@ -45,6 +46,7 @@ from mindroom.thread_utils import (
 from mindroom.turn_origin import original_sender_for_router_relay
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import TurnRecord, canonicalize_turn_record
+from mindroom.turn_restrictions import turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -62,6 +64,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
     from mindroom.turn_policy import TurnPolicy
+    from mindroom.turn_restrictions import TurnRestrictions
     from mindroom.turn_store import TurnStore
     from mindroom.visible_response_reconciliation import VisibleResponseReconciler
 
@@ -112,6 +115,8 @@ async def _select_responder(
     thread_id: str | None,
     message: str | None,
     requester_user_id: str,
+    *,
+    fixed_reply: bool,
 ) -> ResponderSelection:
     """Return the solo responder or thread team selected to answer one turn."""
     if not responder_candidates:
@@ -127,30 +132,31 @@ async def _select_responder(
             room_id=room.room_id,
         ):
             eligible = set(responder_candidates)
-            registry = entity_identity_registry(config, paths)
             participants = get_agents_in_thread(thread_history, config, paths, room_id=room.room_id)
-            names = [registry.entity_name_or_username(agent) for agent in participants if agent in eligible]
-            if len(participants) >= 2 and len(names) == 1:
-                return ResponderSelection(names[0])
-            if len(names) >= 2:
-                last_responder = get_last_thread_responder(
-                    thread_history,
-                    config,
-                    paths,
-                    room_id=room.room_id,
-                    eligible_agent_names=names,
-                )
-                return await judge_thread_responder(
-                    message or event.body,
-                    names,
-                    last_responder,
-                    config,
-                    paths,
-                    thread_history,
-                    room_id=room.room_id,
-                    thread_id=thread_id,
-                )
-        if len(responder_candidates) > 1:
+            thread_candidates = [agent for agent in participants if agent in eligible]
+            if len(participants) >= 2 and thread_candidates:
+                responder_candidates = thread_candidates
+                if len(thread_candidates) >= 2 and not fixed_reply:
+                    registry = entity_identity_registry(config, paths)
+                    names = [registry.entity_name_or_username(agent) for agent in thread_candidates]
+                    last_responder = get_last_thread_responder(
+                        thread_history,
+                        config,
+                        paths,
+                        room_id=room.room_id,
+                        eligible_agent_names=names,
+                    )
+                    return await judge_thread_responder(
+                        message or event.body,
+                        names,
+                        last_responder,
+                        config,
+                        paths,
+                        thread_history,
+                        room_id=room.room_id,
+                        thread_id=thread_id,
+                    )
+        if not fixed_reply and len(responder_candidates) > 1:
             deps.logger.info("Handling AI routing", event_id=event.event_id)
             selection = await suggest_responder_for_message(
                 message or event.body,
@@ -266,6 +272,7 @@ def _router_handoff_extra_content(
     extra_content: dict[str, Any] | None,
     requester_user_id: str,
     thread_event_id: str | None,
+    restrictions: TurnRestrictions,
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
 ) -> dict[str, Any]:
     """Return router relay metadata normalized through the handoff origin policy."""
@@ -274,6 +281,8 @@ def _router_handoff_extra_content(
     routed_extra_content.pop(PER_FIRE_THREAD_ROOT_KEY, None)
     routed_extra_content.pop(AUTOMATION_ORIGIN_KEY, None)
     routed_extra_content.pop(HOOK_SOURCE_KEY, None)
+    routed_extra_content.pop(TURN_RESTRICTIONS_KEY, None)
+    routed_extra_content.update(turn_restrictions_extra_content(restrictions))
     routed_extra_content.pop(MID_TURN_MODE_KEY, None)
     if mid_turn_mode is not MidTurnMode.AUTO:
         routed_extra_content[MID_TURN_MODE_KEY] = mid_turn_mode.value
@@ -290,14 +299,13 @@ def _router_handoff_extra_content(
         ),
     )
     routed_extra_content.pop(ORIGINAL_SENDER_KEY, None)
+    routed_extra_content.pop(ROUTE_DISPOSITION_KEY, None)
     if handoff_original_sender is not None:
         routed_extra_content[SOURCE_KIND_KEY] = TRUSTED_INTERNAL_RELAY_SOURCE_KIND
         routed_extra_content[ORIGINAL_SENDER_KEY] = handoff_original_sender
     event_content = event.source.get("content") if isinstance(event.source, dict) else None
     if not deps.ingress.sender_is_trusted_for_ingress_metadata(event.sender) or not isinstance(event_content, dict):
         return routed_extra_content
-    if isinstance(hook_source := event_content.get(HOOK_SOURCE_KEY), str) and is_event_source_watch_turn(hook_source):
-        routed_extra_content[HOOK_SOURCE_KEY] = hook_source
     if content_owns_per_fire_thread_root(event_content):
         routed_extra_content[PER_FIRE_THREAD_ROOT_KEY] = True
         if thread_event_id is not None:
@@ -364,6 +372,7 @@ async def execute_router_relay(  # noqa: PLR0911
     message: str | None = None,
     *,
     requester_user_id: str,
+    restrictions: TurnRestrictions,
     extra_content: dict[str, Any] | None = None,
     media_events: list[MediaDispatchEvent] | None = None,
     handled_turn: TurnRecord | None = None,
@@ -372,6 +381,7 @@ async def execute_router_relay(  # noqa: PLR0911
 ) -> ResponseAction | None:
     """Route as the room's steward, returning a response action only when the steward answers locally."""
     source_turn = handled_turn or TurnRecord.create([event.event_id])
+    disposition = source_turn.disposition_for()
     replayed = await _earlier_attempt_outcome(deps, room, event.event_id)
     if replayed is not None:
         return replayed if replayed is not False else None
@@ -392,6 +402,7 @@ async def execute_router_relay(  # noqa: PLR0911
         thread_id,
         message,
         requester_user_id,
+        fixed_reply=disposition is not None and disposition.fixed_reply is not None,
     )
     selected_team = _selected_team(deps, selection.team_members, responder_pool) if selection.team_members else None
     if selected_team is not None:
@@ -426,6 +437,7 @@ async def execute_router_relay(  # noqa: PLR0911
         extra_content=extra_content,
         requester_user_id=requester_user_id,
         thread_event_id=thread_event_id,
+        restrictions=restrictions,
         mid_turn_mode=mid_turn_mode,
     )
     has_media = await _router_handoff_with_attachments(
@@ -453,6 +465,8 @@ async def execute_router_relay(  # noqa: PLR0911
     entity = entity_identity_registry(deps.runtime.config, deps.runtime_paths).current_id(suggested_entity).full_id
     # Every message of the routed batch, the one the answer replies to last.
     event_ids = [*(i for i in turn.source_event_ids if i != event.event_id), event.event_id]
+    if (disposition := turn.disposition_for()) is not None:
+        routed_extra_content[ROUTE_DISPOSITION_KEY] = disposition.value
     transcripts = await _voice_transcripts(deps, event_ids)
     content = build_route_content(
         entity=entity,
@@ -465,7 +479,8 @@ async def execute_router_relay(  # noqa: PLR0911
         body=message or event.body,
         prompt_is_structured=prompt_is_structured,
         extra_content=routed_extra_content,
-        source_content=event.source.get("content", {}),
+        # A batch prompt is not the revision of any one of its sources.
+        source_content=event.source.get("content", {}) if len(event_ids) == 1 else {},
         voice_transcripts=transcripts,
         max_bytes=MXC_TEXT_MAX_BYTES,
     )

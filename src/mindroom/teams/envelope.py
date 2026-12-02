@@ -44,6 +44,7 @@ from mindroom.logging_config import get_logger
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks, offered_tool_output_version
 from mindroom.media_inputs import MediaInputs
 from mindroom.metadata_merge import deep_merge_metadata
+from mindroom.owner_run_options import resolve_owner_run, restore_owner_run
 from mindroom.response_turn import (
     AttemptResolved,
     CompletedAttempt,
@@ -89,6 +90,7 @@ from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 
+    from mindroom.agent_loop.model_loop import ContinueAfterTextHook
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.request_messages import TurnMessages
@@ -224,6 +226,7 @@ async def prepare_materialized_team_execution(
         requester_id=ctx.requester_id,
         correlation_id=ctx.correlation_id,
         extra_metadata=deep_merge_metadata(without_run_usage(ctx.matrix_run_metadata), run_extra_content),
+        owner_run=ctx.owner_run,
     )
     return PreparedTeamExecution(
         turn=prepared_execution.turn,
@@ -252,6 +255,7 @@ def _leader_run(
     turn_recorder: TurnRecorder | None,
     wait_for_connectivity: bool = False,
     on_usage_updated: TeamUsageHook | None = None,
+    continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
 ) -> LeaderRun:
     """Return how the leader of one prepared turn runs; a fold lands in the scope only when this request replays it."""
     history = prepared.prepared_history
@@ -272,6 +276,7 @@ def _leader_run(
                 history_inputs=history.resolved_inputs,
                 allow_tool_output_pruning=history.allow_tool_output_pruning,
                 pruned_tool_output_version=history.pruned_tool_output_version,
+                continue_after_text=continue_after_text,
             ),
         ),
         request_template=with_native_history(
@@ -454,6 +459,8 @@ class _TeamTurn:
         # Heard before the team is built, so a failure from here on names this model.
         if on_model_resolved is not None:
             on_model_resolved(runtime_model.model_name)
+        owner = continuation_state.owner_run
+        owner_effects = resolve_owner_run(owner)
         built = build_team_spec(
             members=members,
             mode=self.spec.mode,
@@ -465,9 +472,15 @@ class _TeamTurn:
             configured_team_name=self.configured_team_name,
             timezone=self.timezone,
             system_enrichment=render_system_enrichment_block(self.ctx.system_enrichment_items),
+            owner_enrichment=render_system_enrichment_block(owner_effects.enrichment),
+            owner_tool_offers=owner_effects.owner_tool_offers,
         )
         prepared = await prepare_materialized_team_execution(
-            replace(self.ctx, prompt_meta=EMPTY_META) if run.record.prompt_folded else self.ctx,
+            replace(
+                self.ctx,
+                prompt_meta=EMPTY_META if run.record.prompt_folded else self.ctx.prompt_meta,
+                owner_run=owner,
+            ),
             scope_context=run.scope,
             built=built,
             message=continuation_state.active_prompt,
@@ -544,6 +557,7 @@ class _TeamTurn:
             wait_for_connectivity=not self.ctx.outside_matrix
             and (self.ctx.execution_identity is None or self.ctx.execution_identity.channel == "matrix"),
             on_usage_updated=on_usage_updated,
+            continue_after_text=owner_effects.continue_after_text,
         )
         request_context = self.request_log_context(
             prompt=continuation_state.active_prompt,
@@ -742,6 +756,7 @@ class _TeamTurn:
             attempt_run_id=attempt.run_id,
             usage=team_usage(record),
             tool_executions=tuple(tool_executions),
+            owner_run=restore_owner_run(record),
             completed_tools=tuple(attempt.presentation.tool_tracker.completed_tools),
             build_run_metadata=self.run_metadata_builder(attempt, record.status, prior_usage),
         )
@@ -805,6 +820,7 @@ class _TeamTurn:
             current_event_id=self.ctx.reply_to_event_id,
             run_id=self.ctx.run_id,
             continuation_model_prompt_tail="",
+            owner_run=self.ctx.owner_run,
         )
 
 

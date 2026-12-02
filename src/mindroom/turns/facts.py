@@ -2,23 +2,35 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from mindroom.commands.parsing import command_parser
+from mindroom.commands.parsing import command_input, command_parser, goal_has_task
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_source import (
+    EDIT_SOURCE_KIND,
+    IMAGE_SOURCE_KIND,
+    MEDIA_SOURCE_KIND,
     MESSAGE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
     is_visible_router_voice_echo_content,
 )
-from mindroom.turn_origin import TurnOrigin, classify_turn_origin
+from mindroom.turn_origin import TurnIntent, TurnOrigin, classify_turn_origin
+from mindroom.turn_record import SourceDisposition
+from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from mindroom.commands.parsing import Command
 
 _USER_RELAY_SOURCE_KINDS: frozenset[str] = frozenset({TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND})
+_AUTHORED_SOURCE_KINDS = {
+    MESSAGE_SOURCE_KIND,
+    EDIT_SOURCE_KIND,
+    VOICE_SOURCE_KIND,
+    IMAGE_SOURCE_KIND,
+    MEDIA_SOURCE_KIND,
+}
 
 # Who a turn runs as, plus the sender that stays its speaker when it wrote for that requester.
 type RunIdentity = tuple[str, str | None]
@@ -61,6 +73,8 @@ class IngressFacts:
     aimed_at_owner: bool = False
     # Whether contact admission refused the event; only an active contact's agents can take turns in its room.
     contact_refused: bool = False
+    physical_sender_is_human: bool = False
+    restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
 
     @property
     def routed_event_id(self) -> str | None:
@@ -115,6 +129,18 @@ class IngressFacts:
         return bool(self.routed_event_ids) or self.sender_entity_name == ROUTER_AGENT_NAME
 
     @property
+    def human_route(self) -> bool:
+        """Only a journal-authenticated hidden handoff can carry authored proof."""
+        return (
+            bool(self.routed_event_ids)
+            and self.sender_is_managed
+            and self.original_sender_is_human
+            and not self.acts_for_requester
+            and self.automation_origin is None
+            and self.origin.intent is TurnIntent.ROUTER_HANDOFF
+        )
+
+    @property
     def router_relay(self) -> bool:
         """Return whether a route relays a human's or a configured bot account's message."""
         return (
@@ -137,6 +163,7 @@ class IngressFacts:
             acts_for_requester=self.acts_for_requester,
             routed=self._routed,
             automation_origin=self.automation_origin,
+            restrictions=self.restrictions,
         )
 
 
@@ -168,3 +195,25 @@ def command_for(facts: IngressFacts, command_text: str, source_count: int = 1) -
     if source_count != 1 or facts.source_kind != MESSAGE_SOURCE_KIND or facts.aimed_at_owner:
         return None
     return command_parser.parse(command_text, facts.mention_names)
+
+
+def _recognize_source_disposition(text: str) -> SourceDisposition | None:
+    """Recognize a normalized modifier candidate without rewriting the source prompt."""
+    has_task = goal_has_task(text)
+    if has_task is None:
+        return None
+    return SourceDisposition.GOAL if has_task else SourceDisposition.GOAL_USAGE
+
+
+def source_disposition_for(facts: IngressFacts, text: str) -> SourceDisposition | None:
+    """Classify only a conversational revision the physical human sender authored."""
+    if (
+        not facts.physical_sender_is_human
+        or facts.sender_is_managed
+        or facts.acts_for_requester
+        or facts.aimed_at_owner
+        or facts.source_kind not in _AUTHORED_SOURCE_KINDS
+        or facts.origin.intent is not TurnIntent.USER_MESSAGE
+    ):
+        return None
+    return _recognize_source_disposition(command_input(text, facts.mention_names))

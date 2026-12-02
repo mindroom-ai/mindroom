@@ -37,10 +37,18 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, STREAM_STATUS_KEY, TOOL_TRACE_CONTENT_KEY
+from mindroom.config.participation import ParticipationConfig
+from mindroom.constants import (
+    CONTINUED_RUNS_METADATA_KEY,
+    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+    STREAM_STATUS_KEY,
+    TOOL_TRACE_CONTENT_KEY,
+    TURN_RESTRICTIONS_KEY,
+)
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import DeliveryStage, EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Owed, Suppressed, Suppression
+from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run, persist_interrupted_replay_snapshot
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, STOPPED_BY_USER_NOTE, is_recovered_run
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
@@ -58,19 +66,23 @@ from mindroom.hooks import (
     SessionHookContext,
     hook,
 )
+from mindroom.ingress_validation import IngressValidator
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.reply_presentation import TEAM_PLACEHOLDER, Presentation, decode_presentation, render_body
 from mindroom.response_sources import Owned, SourceFate
 from mindroom.streaming import RESTART_INTERRUPTED_RESPONSE_NOTE, _flush_phase_boundary_if_needed
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.events import tool_markers_in_text
+from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from mindroom.turn_policy import ResponseAction
-from mindroom.turn_record import TurnRecord
+from mindroom.turn_record import SourceDisposition, TurnRecord
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 from tests.access_schema_support import with_current_room_member_access
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.bot_helpers import make_test_agent_bot
@@ -78,6 +90,7 @@ from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     TEST_PASSWORD,
     bind_runtime_paths,
+    drain_coalescing,
     initialize_approval_store_for_test,
     install_model_providers,
     install_runtime_journal_support,
@@ -90,6 +103,7 @@ from tests.conftest import (
     wrap_extracted_collaborators,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
+from tests.journal_helpers import admit_dispatch_event
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _plain_request, _target
 from tests.scripted_agent_helpers import registered_toolkit, stored_runs
@@ -104,9 +118,11 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import MatrixDelivery
     from mindroom.history.types import HistoryScope
+    from mindroom.ingress_validation import _InboundEvent
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_runner import ResponseRunner
+    from mindroom.turns.facts import IngressFacts
 
 pytestmark = pytest.mark.asyncio
 
@@ -329,17 +345,18 @@ def _config(tmp_path: Path) -> Config:
     )
 
 
-def _new_bot(tmp_path: Path) -> AgentBot:
+def _new_bot(tmp_path: Path, *, agent_name: str = "general", direct_response_admission: bool = True) -> AgentBot:
     config = _config(tmp_path)
     agent_user = AgentMatrixUser(
-        agent_name="general",
+        agent_name=agent_name,
         password=TEST_PASSWORD,
-        display_name="General",
-        user_id="@mindroom_general:localhost",
+        display_name=config.agents[agent_name].display_name,
+        user_id=f"@mindroom_{agent_name}:localhost",
     )
     bot = make_test_agent_bot(agent_user, config, runtime_paths_for(config), rooms=[_ROOM])
-    install_direct_response_admission(bot)
-    bot.client = make_matrix_client_mock(user_id="@mindroom_general:localhost")
+    if direct_response_admission:
+        install_direct_response_admission(bot)
+    bot.client = make_matrix_client_mock(user_id=agent_user.user_id)
     install_runtime_journal_support(bot)
     wrap_extracted_collaborators(bot)
     return bot
@@ -402,35 +419,38 @@ async def _turn(
     scripts: Mapping[str, Sequence[Sequence[ScriptStep]]],
     show_tool_calls: bool = True,
     tools: Sequence[str | ToolConfigEntry] = (),
+    seed_source: bool = True,
+    agent_name: str = "general",
 ) -> _Turn:
-    """Build one bot whose models play ``scripts``, with ``$event`` admitted and its turn pending, as ingress leaves it.
+    """Build a bot whose models play ``scripts``, optionally with ``$event`` already admitted and pending.
 
     ``streaming`` sets the requester's presence, which decides the driver as it does in production.
     """
-    bot = _new_bot(tmp_path)
-    bot.config.agents["general"].show_tool_calls = show_tool_calls
-    bot.config.agents["general"].tools = list(tools)
+    bot = _new_bot(tmp_path, agent_name=agent_name, direct_response_admission=seed_source)
+    bot.config.agents[agent_name].show_tool_calls = show_tool_calls
+    bot.config.agents[agent_name].tools = list(tools)
     # Startup makes this bot instance the owner of its replies, so a Stop finds its spans live.
     await bot._reply_runtime.start()
-    await bot.journal_principal().admit(
-        InboundEvent(
-            event_id=_SOURCE,
-            room_id=_ROOM,
-            thread_id=None,
-            kind=EventKind.MESSAGE,
-            event_class=EventClass.ACTIONABLE,
-            sender=_REQUESTER,
-            origin_server_ts=1,
-            source={},
-        ),
-    )
-    await bot._turn_store.record_pending_turn(
-        bot._turn_store.attach_response_context(
-            TurnRecord.create([_SOURCE], requester_id=_REQUESTER),
-            history_scope=bot._turn_store.response_history_scope(ResponseAction(kind="individual")),
-            conversation_target=_target(),
-        ),
-    )
+    if seed_source:
+        await bot.journal_principal().admit(
+            InboundEvent(
+                event_id=_SOURCE,
+                room_id=_ROOM,
+                thread_id=None,
+                kind=EventKind.MESSAGE,
+                event_class=EventClass.ACTIONABLE,
+                sender=_REQUESTER,
+                origin_server_ts=1,
+                source={},
+            ),
+        )
+        await bot._turn_store.record_pending_turn(
+            bot._turn_store.attach_response_context(
+                TurnRecord.create([_SOURCE], requester_id=_REQUESTER),
+                history_scope=bot._turn_store.response_history_scope(ResponseAction(kind="individual")),
+                conversation_target=_target(),
+            ),
+        )
     # Send a progress edit for every chunk: the throttle has no idle timer, so with any interval a chunk that lands
     # just after an edit finished would wait for a later chunk that a blocked model never sends.
     progress = bot.config.defaults.streaming
@@ -454,6 +474,33 @@ async def _turn(
         hooks=hooks,
         models=models,
     )
+
+
+async def _dispatch_room_message(
+    turn: _Turn,
+    event_id: str,
+    timestamp: int,
+    content: dict[str, object],
+    *,
+    sender: str = _REQUESTER,
+    event_class: EventClass = EventClass.ACTIONABLE,
+) -> None:
+    """Admit a real Matrix message or edit and let the dispatcher hand it off to its turn owner."""
+    bot = turn.bot
+    assert bot.client is not None
+    event = nio.Event.parse_event(
+        {
+            "type": "m.room.message",
+            "sender": sender,
+            "room_id": _ROOM,
+            "event_id": event_id,
+            "origin_server_ts": timestamp,
+            "content": content,
+        },
+    )
+    dispatcher = bot._journal_dispatcher
+    await admit_dispatch_event(dispatcher, bot.client.rooms[_ROOM], event, EventKind.MESSAGE, event_class)
+    await dispatcher.drain_once()
 
 
 def _team_scope(turn: _Turn) -> HistoryScope:
@@ -1582,6 +1629,181 @@ async def test_a_process_shutdown_mid_stream_leaves_the_reply_for_replay(
     assert run.content is None
     assert _messages(run) == [("user", _MODEL_PROMPT), ("assistant", None)]
     assert await turn.pending()
+
+
+@pytest.mark.parametrize("adaptive", [False, True], ids=["solo", "adaptive-multi-human"])
+async def test_editing_the_original_bare_goal_regenerates_its_usage_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    adaptive: bool,
+) -> None:
+    """Only one agent answers a bare goal, without a model, and only its reply regenerates on edit."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        scripts={"default": [calls(tool_call("complete_goal", "finish")), answer("Report summarized.")]},
+    )
+    other = None
+    thread: dict[str, object] = {}
+    if adaptive:
+        other = await _turn(
+            tmp_path / "writer",
+            monkeypatch,
+            streaming=False,
+            seed_source=False,
+            scripts={"writer-model": []},
+            agent_name="writer",
+        )
+        thread = {"m.relates_to": {"rel_type": "m.thread", "event_id": "$root"}}
+        other_human = "@second:localhost"
+        for observer in (turn, other):
+            observer.bot.config.agents["writer"].rooms = [_ROOM]
+            observer.bot.config.defaults.participation = ParticipationConfig()
+            room = observer.bot.client.rooms[_ROOM]
+            for member in (_REQUESTER, other_human, turn.bot.matrix_id.full_id, other.bot.matrix_id.full_id):
+                room.add_member(member, member, None)
+            for index, (sender, body) in enumerate(
+                [
+                    (other_human, "We have a report."),
+                    (turn.bot.matrix_id.full_id, "I found it."),
+                    (other.bot.matrix_id.full_id, "I read it."),
+                ],
+            ):
+                await _dispatch_room_message(
+                    observer,
+                    "$root" if index == 0 else f"$prior-{index}",
+                    index + 1,
+                    {"msgtype": "m.text", "body": body, **(thread if index else {})},
+                    sender=sender,
+                    event_class=EventClass.CONTEXT_ONLY,
+                )
+    observers = (turn,) if other is None else (turn, other)
+    for observer in observers:
+        await _dispatch_room_message(observer, _SOURCE, 4, {"msgtype": "m.text", "body": "/goal", **thread})
+        await drain_coalescing(observer.bot)
+    assert [body for observer in observers for body in observer.homeserver.bodies] == ["Usage: /goal <task>."]
+
+    original = await turn.reply()
+    assert original.event_id is not None
+    assert original.state is rl.ReplyState.COMPLETED
+    assert "Usage: /goal <task>." in turn.homeserver.bodies
+    assert turn.models["default"].requests == []
+    record = await turn.bot._turn_store.get_turn_record(_SOURCE)
+    assert record is not None
+    assert record.disposition_for() is SourceDisposition.GOAL_USAGE
+
+    task = "/goal summarize the report"
+    for observer in observers:
+        await _dispatch_room_message(
+            observer,
+            "$goal-edit",
+            5,
+            {
+                "msgtype": "m.text",
+                "body": f"* {task}",
+                "m.new_content": {"msgtype": "m.text", "body": task},
+                "m.relates_to": {"rel_type": "m.replace", "event_id": _SOURCE},
+            },
+        )
+        await drain_coalescing(observer.bot)
+        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=observer.bot._runtime_view)
+
+    edited = await turn.reply()
+    assert edited.event_id == original.event_id
+    assert edited.state is rl.ReplyState.COMPLETED
+    assert "Report summarized." in turn.homeserver.bodies[-1]
+    assert turn.homeserver.writes[-1]["m.relates_to"]["event_id"] == original.event_id
+    assert "complete_goal" in {tool.name for tool in turn.models["default"].requests[0].tools}
+    revision = await turn.bot._turn_store.get_turn_record(_SOURCE)
+    assert revision is not None
+    assert revision.disposition_for() is SourceDisposition.GOAL
+    if other is not None:
+        assert other.homeserver.writes == []
+        assert other.models["writer-model"].requests == []
+        assert await other.bot.journal_principal().replies.for_sources((_SOURCE,)) is None
+
+
+@pytest.mark.parametrize("completed", [False, True], ids=["before-first-request", "after-receipt"])
+async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    completed: bool,
+) -> None:
+    """Restart restores the authored goal, but its stored native receipt prevents reopening it."""
+    reached = asyncio.Event()
+    policy = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    classify = IngressValidator.classify
+
+    def admit_aggregate(validator: IngressValidator, event: _InboundEvent, **kwargs: str) -> IngressFacts:
+        facts = classify(validator, event, **kwargs)
+        # Model a coalesced input that contributed denials on the first attempt but is absent on source replay.
+        return replace(facts, restrictions=policy) if event.event_id == _SOURCE else facts
+
+    async def check_recovered_policy() -> None:
+        assert require_tool_runtime_context().turn_restrictions == policy
+
+    script = [calls(tool_call("complete_goal", "finish")), [Await(check_recovered_policy), *answer("Done.")]]
+    if completed:
+        script.insert(1, [_blocks(reached)])
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, seed_source=False, scripts={"default": script})
+    task = "/goal Check the report"
+    model = turn.models["default"]
+    owner = OwnerRun(OwnerRunOption.GOAL, _SOURCE, fulfilled=True)
+
+    async def block_preparation(*_args: object, **_kwargs: object) -> None:
+        reached.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as startup:
+        startup.setattr(IngressValidator, "classify", admit_aggregate)
+        if not completed:
+            startup.setattr("mindroom.ai._prepare_agent_run_context", block_preparation)
+        await _dispatch_room_message(turn, _SOURCE, 2, {"msgtype": "m.text", "body": task})
+        await asyncio.wait_for(reached.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        turn.runner.inbox.begin_process_shutdown()
+        assert await turn.runner.inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
+
+    assert await turn.pending()
+    before = await turn.reply()
+    assert decode_presentation(before.presentation).turn_restrictions == policy
+    record = await turn.bot._turn_store.get_turn_record(_SOURCE)
+    assert record is not None
+    assert record.conversation_target is not None
+    assert record.disposition_for() is SourceDisposition.GOAL
+    session_id = record.conversation_target.session_id
+    attempts = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
+    assert [restore_owner_run(run) for run in attempts] == ([owner] if completed else [])
+    assert len(model.requests) == (2 if completed else 0)
+
+    replacement = _new_bot(tmp_path, direct_response_admission=False)
+    replacement.client = turn.bot.client
+    replacement._journal_dispatcher.room_for_id = turn.bot._journal_dispatcher.room_for_id
+    await replacement._reply_runtime.start()
+    await replacement._journal_dispatcher.drain_once()
+    await drain_coalescing(replacement)
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=replacement._runtime_view)
+
+    resumed = model.requests[2 if completed else 0 :]
+    assert len(resumed) == (1 if completed else 2)
+    first = resumed[0]
+    assert ("complete_goal" in {tool.name for tool in first.tools}) is not completed
+    assert (GOAL_INSTRUCTIONS in system_text(first.messages)) is not completed
+    assert any(task in message.get_content_string() for message in first.messages if message.role == "user")
+    *earlier, replay = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
+    assert len(earlier) == int(completed)
+    assert restore_owner_run(replay) == owner
+    assert (replay.metadata or {}).get(CONTINUED_RUNS_METADATA_KEY, []) == [run.run_id for run in earlier]
+    after = await turn.reply()
+    assert after.event_id == before.event_id
+    assert after.state is rl.ReplyState.COMPLETED
+    assert "Done." in turn.homeserver.bodies[-1]
+    final = turn.homeserver.writes[-1]
+    assert final[TURN_RESTRICTIONS_KEY] == final["m.new_content"][TURN_RESTRICTIONS_KEY] == policy.to_dict()
+    assert not await turn.pending()
 
 
 @pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "whole"])

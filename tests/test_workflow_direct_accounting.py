@@ -41,6 +41,7 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
@@ -141,9 +142,17 @@ def _planner(
     return plans, terminal
 
 
-async def _start(turn: _Turn, stack: WorkflowStack, *, hook_source: str | None = None) -> asyncio.Task[SourceFate]:
+async def _start(
+    turn: _Turn,
+    stack: WorkflowStack,
+    *,
+    restrictions: TurnRestrictions | None = None,
+) -> asyncio.Task[SourceFate]:
     request = _plain_request(_target())
-    request = replace(request, response_envelope=replace(request.response_envelope, hook_source=hook_source))
+    if restrictions is not None:
+        envelope = request.response_envelope
+        envelope = replace(envelope, origin=replace(envelope.origin, restrictions=restrictions))
+        request = replace(request, response_envelope=envelope)
     task = asyncio.create_task(turn.runner.generate_response(request))
 
     def running() -> bool:
@@ -156,31 +165,31 @@ async def _start(turn: _Turn, stack: WorkflowStack, *, hook_source: str | None =
     return task
 
 
-async def test_reply_owned_watch_workflow_persists_provenance_for_its_child(
+async def test_reply_owned_watch_workflow_persists_restrictions_for_its_child(
     direct: tuple[_Turn, WorkflowStack],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A planned workflow derives its watch restriction from the reply, not a job or an in-memory caller."""
     turn, stack = direct
     _planner(turn)
-    hook_source = "github_pr:poll"
-    observations: list[tuple[str | None, str | None]] = []
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    observations: list[TurnRestrictions] = []
 
     async def observe() -> None:
         context = get_tool_runtime_context()
         assert context is not None
-        observations.append((context.hook_source, context.parent_turn_id))
+        observations.append(context.turn_restrictions)
 
     stack.child_script([Await(observe), *answer("Done.")], agent="general")
     stack.script_agents(monkeypatch, provider=pipeline_provider)
-    task = await _start(turn, stack, hook_source=hook_source)
+    task = await _start(turn, stack, restrictions=restrictions)
     try:
         with closing(WorkflowRunStore(stack.store.database_path)) as reopened:
             run = reopened.get_run(stack.run_id)
         assert run.job_id is None
-        assert run.hook_source == stack.attempt.hook_source == hook_source
+        assert run.turn_restrictions == stack.attempt.turn_restrictions == restrictions
         assert await stack.result("@0", "agent", {"prompt": "Check CI."}) == "Done."
-        assert observations == [(hook_source, f"run:{run.run_id}")]
+        assert observations == [restrictions]
     finally:
         await stack.finish_attempt("Finished.")
         await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)

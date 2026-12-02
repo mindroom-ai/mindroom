@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
-from mindroom.constants import ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SKIP_MENTIONS_KEY, SOURCE_KIND_KEY
+from mindroom.constants import (
+    ORIGINAL_SENDER_KEY,
+    PER_FIRE_THREAD_ROOT_KEY,
+    SKIP_MENTIONS_KEY,
+    SOURCE_KIND_KEY,
+    TRIGGER_HEALTH_KEY,
+    TRIGGER_HEALTH_SOURCE_KIND,
+)
 from mindroom.dispatch_source import EXTERNAL_TRIGGER_SOURCE_KIND
 from mindroom.external_triggers.models import HEARTBEAT_TRIGGER_KIND
 from mindroom.hooks.sender import send_matrix_message
@@ -124,7 +131,10 @@ async def post_external_trigger_notice(
     client: nio.AsyncClient,
     snapshot: TriggerDeliverySnapshot,
     text: str,
+    status: Literal["failed", "recovered"],
     conversation_reader: ConversationReader,
+    error_code: str | None = None,
+    detail: str | None = None,
     transaction_id: str | None = None,
 ) -> str | None:
     """Post a heartbeat status notice without dispatching a turn or mentioning an agent."""
@@ -135,6 +145,11 @@ async def post_external_trigger_notice(
         if thread_event_id is not None
         else None
     )
+    health = {"status": status, "trigger_id": snapshot.trigger_id}
+    if error_code:
+        health["error_code"] = error_code
+    if detail:
+        health["detail"] = detail
     content = build_message_content(
         body=text,
         thread_event_id=thread_event_id,
@@ -145,6 +160,8 @@ async def post_external_trigger_notice(
             "m.mentions": {},
             _EXTERNAL_TRIGGER_ID_KEY: snapshot.trigger_id,
             _EXTERNAL_TRIGGER_KIND_KEY: HEARTBEAT_TRIGGER_KIND,
+            SOURCE_KIND_KEY: TRIGGER_HEALTH_SOURCE_KIND,
+            TRIGGER_HEALTH_KEY: health,
         },
     )
     # Reopening would emit a tag transition that can wake an agent through a reactive trigger.

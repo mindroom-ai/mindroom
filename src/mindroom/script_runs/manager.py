@@ -20,7 +20,6 @@ from mindroom.background_tasks import run_blocking_until_complete, run_coroutine
 from mindroom.config.resolution import agent_policy
 from mindroom.config.tool_aliases import TOOL_ALIASES
 from mindroom.constants import subprocess_path_with_prepends
-from mindroom.event_sources import is_event_source_watch_turn
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
 from mindroom.origins import configured_public_url
@@ -72,7 +71,6 @@ from mindroom.shell.supervisor import (
     ensure_shell_supervisor,
 )
 from mindroom.tool_system.placement import sandbox_proxy_config
-from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.tool_system.sandbox_proxy import runner_config_snapshot
 from mindroom.tool_system.worker_routing import (
     build_agent_toolkit_worker_target,
@@ -445,7 +443,6 @@ class ScriptRunManager:
 
         # Workflow attempts and script_check ticks resolve live tools per call instead of capturing launch grants.
         launch_grants = () if managed_run else await self._resolve_launch_grants(context, effective_limits)
-        hook_source = context.hook_source if isinstance(context, ToolRuntimeContext) else None
         token, token_hash = mint_script_capability()
         run = ScriptRunRecord(
             run_id=resolved_run_id,
@@ -466,7 +463,7 @@ class ScriptRunManager:
             local_unsafe=worker_spec is None,
             max_tool_calls_per_minute=effective_limits.max_tool_calls_per_minute,
             max_runtime_seconds=resolved_max_runtime,
-            hook_source=hook_source if is_event_source_watch_turn(hook_source) else None,
+            turn_restrictions=context.turn_restrictions.derived(),
         )
         await self._admit_launch()
         try:

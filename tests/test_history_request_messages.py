@@ -31,8 +31,15 @@ from mindroom.history.request_messages import (
 from mindroom.history.storage import new_scope_session
 from mindroom.history.summary_message import compaction_summary_message, mark_summary_follows
 from mindroom.history.types import HistoryScope, ScopeSummary
+from mindroom.hooks.enrichment import continuation_notice_message
 from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.messages import (
+    Message,
+    MessageMeta,
+    ModelProvenance,
+    included_in_summary_input,
+    is_continuation_notice,
+)
 from mindroom.llm.runs import AnyRunRecord, RunRecord, RunStatus, TeamRunRecord
 from mindroom.media_delivery import VIEWED_IMAGE_ID_PREFIX
 from mindroom.media_inputs import MediaInputs
@@ -929,6 +936,30 @@ def test_a_resume_leaves_out_the_queued_notice_of_the_reply_that_paused() -> Non
     resumed = build_resume_request(paused=paused.messages, summary=None, history=[])
 
     assert _contents(resumed) == ["Be precise.", "multiply", None, "6"]
+
+
+def test_continuation_notice_replays_between_answers_without_using_a_history_slot() -> None:
+    prompt = Message(role="user", content="Write status updates")
+    first = Message(role="assistant", content="Read the draft")
+    notice = Message.from_dict(continuation_notice_message("Continue working").to_dict())
+    second = Message(role="assistant", content="Made the corrections")
+    trailing = continuation_notice_message("One more update")
+    run = replace(_agent_run("earlier"), messages=[prompt, first, notice, second, trailing])
+
+    for limit, expected in [(2, [first, notice, second]), (1, [second]), (0, [])]:
+        replayed = scope_history_messages(
+            [run],
+            scope=_AGENT,
+            num_history_runs=None,
+            num_history_messages=limit,
+            max_tool_calls_from_history=None,
+        )
+        assert [message.id for message in replayed] == [message.id for message in expected]
+    assert is_continuation_notice(notice)
+    assert not included_in_summary_input(notice)
+    assert stored_turn_input([prompt, notice]).prompt_text == "Write status updates"
+    paused = [prompt, first, notice, _tool_call("write")]
+    assert build_resume_request(paused=paused, summary=None, history=[]) == paused
 
 
 def test_resumed_request_moves_the_stored_system_message_first() -> None:

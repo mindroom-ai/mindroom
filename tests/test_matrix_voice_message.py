@@ -233,6 +233,7 @@ async def test_matrix_voice_message_generates_speech_and_sends_to_context_thread
         waveform=[512] * 30,
         thread_id="$thread-root",
         latest_thread_event_id="$latest",
+        extra_content={},
     )
 
     payload = _payload(result)
