@@ -1409,17 +1409,7 @@ def test_heartbeat_monitor_and_signed_deliveries_share_activity(
         f"mindroom-heartbeat-quiet:{armed.uid}:{second_recovery}",
         f"mindroom-heartbeat-recovered:{armed.uid}:availability",
     ]
-    armed_at = datetime.fromtimestamp(armed.updated_at, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-    last_seen = datetime.fromtimestamp(last_ping, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-    second_seen = datetime.fromtimestamp(second_recovery, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-    assert _heartbeat_notice_bodies(send) == [
-        f"⚠️ Trigger `campground` has gone quiet: no heartbeat received since armed at {armed_at}.",
-        "✅ Trigger `campground` recovered: heartbeat received.",
-        f"⚠️ Trigger `campground` has gone quiet: no heartbeat since {last_seen}.",
-        "✅ Trigger `campground` recovered: heartbeat received.",
-        f"⚠️ Trigger `campground` has gone quiet: no heartbeat since {second_seen}.",
-        "✅ Trigger `campground` recovered: delivery received.",
-    ]
+    _assert_heartbeat_notices(send, armed_at=armed.updated_at, last_ping=last_ping, second_recovery=second_recovery)
 
 
 @pytest.mark.usefixtures("enforce_turn_authorization")
@@ -1514,10 +1504,9 @@ def heartbeat_target(trigger_api: TriggerApiContext, monkeypatch: pytest.MonkeyP
     return bot
 
 
-def _heartbeat_notice_bodies(send: AsyncMock) -> list[str]:
-    bodies = []
-    for call in send.await_args_list:
-        notice = call.args[2]
+def _assert_heartbeat_notices(send: AsyncMock, *, armed_at: int, last_ping: int, second_recovery: int) -> None:
+    notices = [call.args[2] for call in send.await_args_list]
+    for notice in notices:
         assert notice["msgtype"] == "m.notice"
         assert notice[constants.SKIP_MENTIONS_KEY] is True
         assert notice["m.mentions"] == {}
@@ -1525,9 +1514,29 @@ def _heartbeat_notice_bodies(send: AsyncMock) -> list[str]:
         assert notice["io.mindroom.external_trigger.kind"] == HEARTBEAT_TRIGGER_KIND
         assert notice["m.relates_to"]["event_id"] == "$thread-root"
         assert notice["m.relates_to"]["m.in_reply_to"]["event_id"] == "$latest"
-        assert constants.SOURCE_KIND_KEY not in notice
-        bodies.append(notice["body"])
-    return bodies
+        assert notice[constants.SOURCE_KIND_KEY] == "trigger_health"
+
+    first_armed = datetime.fromtimestamp(armed_at, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    last_seen = datetime.fromtimestamp(last_ping, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    second_seen = datetime.fromtimestamp(second_recovery, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    assert [notice["body"] for notice in notices] == [
+        f"⚠️ Trigger `campground` has gone quiet: no heartbeat received since armed at {first_armed}.",
+        "✅ Trigger `campground` recovered: heartbeat received.",
+        f"⚠️ Trigger `campground` has gone quiet: no heartbeat since {last_seen}.",
+        "✅ Trigger `campground` recovered: heartbeat received.",
+        f"⚠️ Trigger `campground` has gone quiet: no heartbeat since {second_seen}.",
+        "✅ Trigger `campground` recovered: delivery received.",
+    ]
+    quiet = {"status": "failed", "trigger_id": "campground", "error_code": "heartbeat_missed"}
+    recovered = {"status": "recovered", "trigger_id": "campground"}
+    assert [notice["io.mindroom.trigger_health"] for notice in notices] == [
+        {**quiet, "detail": f"No heartbeat received since armed at {first_armed}."},
+        {**recovered, "detail": "Heartbeat received."},
+        {**quiet, "detail": f"No heartbeat since {last_seen}."},
+        {**recovered, "detail": "Heartbeat received."},
+        {**quiet, "detail": f"No heartbeat since {second_seen}."},
+        {**recovered, "detail": "Delivery received."},
+    ]
 
 
 def test_thread_key_groups_new_thread_deliveries_into_one_matrix_thread(
