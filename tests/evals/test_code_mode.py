@@ -814,7 +814,8 @@ class _WireProvider(PlainRequestSizing):
         names = {tool.name for tool in request.tools}
         assert self.name in names
         if self.arm in ("mindroom_monty_only", "mindroom_minimal"):
-            assert names == {self.name}
+            expected = {"code_mode", "read_tool_output"} if self.arm == "mindroom_monty_only" else {self.name}
+            assert names == expected
             assert not request.deferred_tools.names
         if self.arm == "mindroom_direct":
             assert sum(name.startswith("ops_") for name in names) == 22
