@@ -22,9 +22,14 @@ def _worker_computer_seccomp_profile_json() -> str:
     return profile
 
 
+def docker_worker_default_security_options() -> list[str]:
+    """Return the baseline security options for dedicated Docker workers."""
+    return ["no-new-privileges:true"]
+
+
 def docker_worker_security_options() -> list[str]:
     """Return Docker security options for the explicitly selected Computer pool policy."""
-    return ["no-new-privileges:true", f"seccomp={_worker_computer_seccomp_profile_json()}"]
+    return [*docker_worker_default_security_options(), f"seccomp={_worker_computer_seccomp_profile_json()}"]
 
 
 def docker_worker_security_policy_signature() -> tuple[str, str]:

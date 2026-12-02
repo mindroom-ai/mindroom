@@ -11622,14 +11622,15 @@ If the sandbox cannot start, the browser call fails instead of running unsandbox
 ### Docker
 
 `MINDROOM_DOCKER_WORKER_SECURITY_POLICY` accepts `runtime_default` (the default) or `computer`.
-`computer` drops all Linux capabilities, sets `no-new-privileges`, and applies a packaged seccomp profile that adds only the namespace and `chroot` operations Chromium's sandbox needs to Docker's default policy.
-It applies to every dedicated Docker worker, whether or not Computer is enabled or the agent uses a browser.
+All dedicated Docker workers drop all Linux capabilities (`cap_drop=ALL`), set `no-new-privileges`, and use a runtime-scoped bridge with direct container-to-container traffic disabled.
+`computer` additionally applies a packaged seccomp profile that adds only the namespace and `chroot` operations Chromium's sandbox needs to Docker's default policy.
+The selected profile applies to the whole Docker worker pool, whether or not an agent uses a browser.
 Changing the policy replaces existing workers.
 
 Configuration fails with `MINDROOM_WORKER_COMPUTER_ENABLED=true requires MINDROOM_DOCKER_WORKER_SECURITY_POLICY=computer.` when Computer is enabled under `runtime_default`.
-Computer workers must also run as a non-root user.
-`MINDROOM_DOCKER_WORKER_USER=root` or UID 0, including a runtime that itself runs as root and passes its UID to workers, fails configuration, and a worker that starts as root refuses requests.
-An empty `MINDROOM_DOCKER_WORKER_USER` uses the image's default user.
+Dedicated workers must run as a non-root user under either policy.
+`MINDROOM_DOCKER_WORKER_USER=root` or UID 0, including an inherited UID 0 from the primary, fails configuration.
+An empty `MINDROOM_DOCKER_WORKER_USER` uses the image's default user; the dedicated runner refuses to start if that user is root.
 
 With gVisor as the worker runtime (`MINDROOM_DOCKER_WORKER_RUNTIME=runsc`), Computer needs gVisor 20261005 or later, because gVisor 20260406 crashes Chromium's page loads.
 By default, gVisor does not apply the `computer` seccomp profile inside its sandbox.
@@ -19602,7 +19603,7 @@ A user service can use a connected account only in a personal scope, and its pla
 `restrict_to_rules` is not a network boundary: under `passthrough` a worker can reach the same server by IP address through a tunnel the broker does not intercept, which carries no credential, so the real boundary stays the token's own permissions on the upstream side.
 The risks the broker cannot prevent (code in the primary process, write access to the config, agents with the `egress_credentials` tool acting with their scope's full keys and allowed accounts, hosts that echo requests, wildcard rules on shared hosting domains, keys that can create other keys, and shared workspaces on `user` and `user_agent` agents that are not `private`) are listed in [What the broker cannot protect against](https://docs.mindroom.chat/deployment/egress-broker/#what-the-broker-cannot-protect-against).
 
-The egress broker listener (when `MINDROOM_EGRESS_BROKER_PORT` is set) is a worker-reachable primary runtime surface: workers must reach it to make brokered requests, so it must be accessible from the worker network (Docker `docker0` interface or the Kubernetes broker Service).
+The egress broker listener (when `MINDROOM_EGRESS_BROKER_PORT` is set) is a worker-reachable primary runtime surface: workers must reach it to make brokered requests, so it must be accessible from the worker network (the runtime's Docker worker bridge or the Kubernetes broker Service).
 The hosted `static_runner` sidecar shares the primary pod's network instead, so there the broker binds only loopback (`127.0.0.1`) and is reachable from no other pod.
 The broker port must not be published beyond the worker network, because a leaked token could otherwise be used from arbitrary network locations until it expires; expired tokens get 407.
 Firewall rules and network policies confine the broker port to worker-originated connections only.
@@ -26170,7 +26171,12 @@ Unsupported resources or oversized results produce a tool error.
   Shared `static_runner` sidecars and the Compose runner keep a writable image.
 - Kubernetes worker containers drop all capabilities, disable privilege escalation, and use the pod's `RuntimeDefault` seccomp profile.
   Runtimes that block Chromium's namespace sandbox need the profile described in [Worker Computer](https://docs.mindroom.chat/tools/worker-computer/#browser-and-container-sandboxing).
-- Dedicated Docker workers can use the hardened `MINDROOM_DOCKER_WORKER_SECURITY_POLICY=computer`, which Worker Computer requires; see [Browser and container sandboxing](https://docs.mindroom.chat/tools/worker-computer/#browser-and-container-sandboxing).
+- All dedicated Docker workers drop all Linux capabilities (`cap_drop=ALL`) and set `no-new-privileges`.
+  They share one bridge per runtime with direct container-to-container traffic disabled; the primary still uses published ports.
+  If your host firewall only allows workers through `docker0`, update it to allow the [stable worker bridge interface](https://docs.mindroom.chat/deployment/egress-broker/#docker-workers) instead.
+  Worker Computer additionally requires `MINDROOM_DOCKER_WORKER_SECURITY_POLICY=computer`; see [Browser and container sandboxing](https://docs.mindroom.chat/tools/worker-computer/#browser-and-container-sandboxing).
+- Dedicated runners refuse to start as root on POSIX. Run the primary as a non-root user that owns its storage so the default worker UID can access bind-mounted files, including credentials in `0700` directories.
+  `MINDROOM_DOCKER_WORKER_USER` can override the worker user; set it explicitly empty to use the image's non-root default. This does not change ownership of existing host files.
 - Dedicated Docker workers share the host kernel, so a kernel bug can let worker code escape its container.
   To keep worker code off the host kernel, install a sandboxed runtime for the Docker daemon and set `MINDROOM_DOCKER_WORKER_RUNTIME` to it, such as `runsc` for gVisor or `io.containerd.kata.v2` for Kata Containers, which runs each worker in its own virtual machine and needs KVM.
   With gVisor 20261005 or earlier, do not register `runsc` with `--oci-seccomp`, because workers then cannot start threads and fail to start.
@@ -26216,7 +26222,7 @@ To deploy that backend without Helm, see [Worker settings](https://docs.mindroom
 | `MINDROOM_DOCKER_WORKER_NAME_PREFIX` | Prefix for worker container names, which use it lowercased, with each run of characters other than letters, digits, and `-` replaced by one `-`, and cut to 38 characters; a longer prefix logs a warning | `mindroom-worker` |
 | `MINDROOM_DOCKER_WORKER_PUBLISH_HOST` | Host interface for published worker ports | `127.0.0.1` |
 | `MINDROOM_DOCKER_WORKER_ENDPOINT_HOST` | Hostname the primary runtime uses to reach published worker ports | Value of `MINDROOM_DOCKER_WORKER_PUBLISH_HOST` |
-| `MINDROOM_DOCKER_WORKER_USER` | Container user, or empty for the image default | Current host uid:gid on POSIX, image default otherwise |
+| `MINDROOM_DOCKER_WORKER_USER` | Non-root container user, or empty for the image default (which must be non-root) | Current host uid:gid on POSIX, image default otherwise |
 | `MINDROOM_DOCKER_WORKER_ENV_JSON` | JSON object of extra environment variables for each worker container | `{}` |
 | `MINDROOM_DOCKER_WORKER_LABELS_JSON` | JSON object of extra Docker labels for each worker container | `{}` |
 
@@ -26683,7 +26689,7 @@ The broker reads the list for each request, so a change to `config.yaml` applies
 
 > [!WARNING]
 > Under `unmatched_hosts: passthrough`, a listed range opens every port on every address in it to every agent with the [`egress_credentials` tool](#agent-tool), including the primary's own address in that range.
-> With Docker workers, a range that covers the `docker0` gateway (typically `172.17.0.1`) then reaches every port of the primary host, which the `docker0` firewall rule otherwise keeps closed.
+> With Docker workers, a range that covers the `docker0` gateway (typically `172.17.0.1`) then reaches ports of the primary host that the worker-bridge firewall rule otherwise keeps closed.
 > On Kubernetes, a range that covers the pod or Service network lets workers reach whatever the primary pod can, which their NetworkPolicy otherwise blocks.
 > Under `unmatched_hosts: deny`, a listed range opens only the hosts and ports the services' rules name.
 > List only the networks agents need, as narrowly as you can.
@@ -27159,7 +27165,7 @@ It can also give the `url` of the page where the user gets or creates the key an
 
 ### Docker workers
 
-Set the environment variables on the primary runtime and open the broker port on `docker0` only so workers can reach it while the host network cannot:
+Set the environment variables on the primary runtime and allow the broker port only from the runtime's worker bridge:
 
 ```bash
 export MINDROOM_EGRESS_BROKER_PORT=8768
@@ -27168,12 +27174,10 @@ export MINDROOM_EGRESS_BROKER_URL=http://host.docker.internal:8768
 export MINDROOM_EGRESS_BROKER_TOKEN_TTL_SECONDS=604800
 ```
 
-On the firewall, allow TCP 8768 from `docker0` to the primary, or workers cannot reach the broker and brokered calls time out:
-
-```bash
-# NixOS example
-networking.firewall.interfaces.docker0.allowedTCPPorts = [ 8768 ];
-```
+On Linux, find the worker network (`<worker-prefix>-net-<runtime-namespace>`) in `docker network ls` after the first worker starts.
+Run `docker network inspect` on that network and read `Options["com.docker.network.bridge.name"]` to find its host interface.
+The `mr-<12-hex>` interface name is derived from the network name, so it stays stable across clean restarts and network recreation.
+Allow TCP 8768 only from that interface, not `docker0`.
 
 The broker port must not be published beyond the worker network.
 Do not add it to a published ports list in `docker run -p` or Docker Compose `ports:`, because that would let any code on the host network use a leaked token until it expires.
@@ -27306,7 +27310,7 @@ Each of these is a choice you make, so make it on purpose.
 
 ## Troubleshooting
 
-**Workers time out when calling brokered services.** Check that the broker port is open on the interface workers reach it through (`docker0` for Docker workers, the broker Service for Kubernetes workers).
+**Workers time out when calling brokered services.** Check that the broker port is open to the runtime's worker bridge for Docker workers, or reachable through the broker Service for Kubernetes workers.
 Verify with `curl -v -x "$HTTPS_PROXY" https://example.com` from the `shell` tool call of an agent with the [`egress_credentials` tool](#agent-tool), whose environment carries the broker URL and token.
 A shell opened with `docker exec` does not have that per-call environment.
 
