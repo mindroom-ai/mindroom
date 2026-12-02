@@ -605,7 +605,6 @@ Variables, functions, imports, and a pre-initialized `state` dict persist across
 The namespace resets when the turn finishes or pauses for approval and is never written to disk or storage.
 Pass `reset_state=True` to start a call with a fresh namespace and an empty `state` dict.
 If a cell fails or its snapshot cannot be saved, the previous namespace is retained even with `reset_state=True`, and completed tool calls are not undone.
-An ordinary script error includes a note that the cell's variables and imports were not saved.
 If a cell completes but its snapshot exceeds 2 MiB, it still returns its output normally with a note that the previous namespace was retained.
 Media returned by successful inner tool calls (images, audio, video, and files) is attached natively to the `code_mode` result in deterministic call order, deduplicated and capped at 8 items (10 MiB per item, 20 MiB total, retaining the newest items).
 

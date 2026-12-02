@@ -14,7 +14,8 @@ from functools import partial
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
-from pydantic import StrictBool  # noqa: TC002 - the tool's runtime schema uses this annotation.
+from pydantic import StrictBool
+from pydantic import ValidationError as PydanticValidationError
 
 from mindroom import monty_runtime
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
@@ -28,7 +29,6 @@ from mindroom.desktop.client import DesktopRequestError
 from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPToolCallError
 from mindroom.redaction import redact_sensitive_text
-from mindroom.server_fetch_url import ServerFetchUrlError
 from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallMedia,
     AgentToolCallStep,
@@ -49,7 +49,7 @@ from mindroom.tool_system.runtime_context import (
     get_tool_runtime_context,
 )
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
-from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, BoundToolRun, CallerSafeToolError, ToolOutcome
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, BoundToolRun, ToolOutcome
 from mindroom.tool_system.tool_hooks import mask_given_secret_text
 
 if TYPE_CHECKING:
@@ -366,15 +366,16 @@ async def _guest_failure(event: AgentToolCallStep, catalog: PreparedAgentToolCat
     error = outcome.error if outcome is not None else None
     if isinstance(error, MCPToolCallError):
         text, limit = str(error), 2000  # Leave room for the input schema MCP may append.
-    elif isinstance(error, DesktopRequestError):
-        text, limit = error.guest_message, 500
-    elif isinstance(error, (CallerSafeToolError, ServerFetchUrlError)):
+    elif isinstance(error, (DesktopRequestError, ValueError)) and not isinstance(
+        error,
+        (PydanticValidationError, UnicodeError),
+    ):
         text, limit = str(error), 500
     elif error is None and event.call.is_error and event.call.result:
         # Mask before truncation, including when the reported call only holds a preview.
         text, limit = (outcome.failure_text if outcome is not None else event.call.result), 500
     else:
-        return None  # Arbitrary host exceptions are not guest-visible.
+        return None
     if not text.strip():
         return None
     masked = await mask_given_secret_text(text, catalog.effective_execution_identity, catalog.runtime_paths)

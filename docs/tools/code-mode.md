@@ -188,7 +188,6 @@ Each snippet can make up to 64 tool calls within the remaining turn budget, with
 The guest catalog excludes the `shell` and `filesystem` toolkits, approval-gated tools, and tools that wait for human input.
 Variables, functions, imports, and the pre-initialized `state` dict carry over between calls within the turn.
 Pass `reset_state=True` to start a call with a fresh namespace.
-A script error notes that the cell's changes to the namespace were not saved.
 Media returned by successful inner tool calls attaches natively to the `code_mode` result.
 Nested calls leave summaries in history, not their arguments or raw results.
 

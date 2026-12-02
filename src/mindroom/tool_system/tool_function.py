@@ -31,10 +31,6 @@ def normalize_output_path_argument(raw_path: object) -> object | None:
     return None if isinstance(raw_path, str) and not raw_path.strip() else raw_path
 
 
-class CallerSafeToolError(ValueError):
-    """A tool error whose message is explicitly safe to show to sandboxed callers."""
-
-
 class ToolGate(StrEnum):
     """Why a call of a function waits before it runs; a function without a gate runs each call at once."""
 

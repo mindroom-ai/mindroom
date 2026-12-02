@@ -18089,7 +18089,6 @@ depends_on = [
     "mindroom.mcp.errors",
     "mindroom.monty_runtime",
     "mindroom.redaction",
-    "mindroom.server_fetch_url",
     "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.call_record",

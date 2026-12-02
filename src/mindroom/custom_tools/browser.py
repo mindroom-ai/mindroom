@@ -62,7 +62,9 @@ from mindroom.server_fetch_url import is_loopback_url_target, validate_server_fe
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.media_attachments import finalize_tool_media
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
-from mindroom.tool_system.tool_function import CallerSafeToolError, ToolValue
+from mindroom.tool_system.tool_function import (
+    ToolValue,  # noqa: TC001 - The schema reads the tool's annotations at runtime.
+)
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget  # noqa: TC001 - runtime constructor reflection
 from mindroom.worker_computer.browser_bundle import COMPUTER_BROWSER_EXECUTABLE
 
@@ -118,14 +120,6 @@ _ALL_ACTIONS = tuple(sorted(_READ_ACTIONS | _CONTROL_ACTIONS))
 
 # Actions that only return reference data and never use a browser.
 _REFERENCE_ACTIONS = frozenset({"actions", "help"})
-# Only stable bridge policy refusals may be forwarded; provider errors can contain raw local diagnostics.
-_CALLER_SAFE_DESKTOP_REFUSALS = frozenset(
-    {
-        "Desktop control is disabled; this bridge is observe-only.",
-        "Local desktop control lease has expired.",
-        "Playwright browser extension support is disabled on this desktop bridge.",
-    },
-)
 _STOPPED_PROFILE_READ_ERROR = (
     "Browser profile {profile_name!r} is not running. "
     'Open a page with browser_control(action="open", targetUrl=...) first.'
@@ -312,7 +306,7 @@ def _profile_dir(profiles_root: Path, profile_name: str) -> Path:
     # The slug has no separators, so refusing a leading dot also refuses "." and "..".
     if profile_slug.startswith("."):
         msg = f"Browser profile names must not start with a dot: {profile_name!r}"
-        raise CallerSafeToolError(msg)
+        raise ValueError(msg)
     profile_dir = profiles_root.resolve() / profile_slug
     profile_dir.mkdir(parents=True, exist_ok=True)
     profile_dir.chmod(0o700)
@@ -442,13 +436,13 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 "requires stable targeting (profile or cdp mode). Supported extension actions: "
                 f"{', '.join(sorted(SUPPORTED_BROWSER_ACTIONS))}."
             )
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         if normalized_target_id is not None:
             msg = (
                 "Browser target=desktop does not support targetId in extension mode because MCP tab indices can change; "
                 "enable stable targeting (profile or cdp mode) on the desktop bridge."
             )
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         ext_unsupported = {
             "compact": compact,
             "diff": diff,
@@ -463,20 +457,20 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
         provided = sorted(name for name, value in ext_unsupported.items() if value is not None and value is not False)
         if provided:
             msg = f"Browser target=desktop does not support in extension mode: {', '.join(provided)}."
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
 
     if timeout_ms is not None and action not in {"upload", "dialog"}:
         msg = "Browser target=desktop does not support: timeoutMs."
-        raise CallerSafeToolError(msg)
+        raise ValueError(msg)
     if timeout_ms is not None and (isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0):
         msg = "timeoutMs must be a positive integer."
-        raise CallerSafeToolError(msg)
+        raise ValueError(msg)
 
     if action == "open":
         normalized_url = _clean_str(target_url)
         if normalized_url is None:
             msg = "targetUrl required for action=open"
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         parameters: dict[str, object] = {
             "targetUrl": _validate_desktop_browser_url(
                 normalized_url,
@@ -494,7 +488,7 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
         normalized_url = _clean_str(target_url)
         if normalized_url is None:
             msg = "targetUrl required for action=navigate"
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         parameters = {
             "targetUrl": _validate_desktop_browser_url(
                 normalized_url,
@@ -510,7 +504,7 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
     if action == "focus":
         if normalized_target_id is None:
             msg = "targetId required for action=focus"
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         return {"targetId": normalized_target_id}
     if action in {"close", "pdf"}:
         return {"targetId": normalized_target_id} if normalized_target_id is not None else {}
@@ -527,13 +521,13 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
     if action == "upload":
         if not paths or any(not isinstance(item, str) or not item.strip() for item in paths):
             msg = "paths required for action=upload"
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         normalized_ref = _clean_str(ref)
         normalized_input_ref = _clean_str(input_ref)
         normalized_element = _clean_str(element)
         if normalized_ref is None and normalized_input_ref is None and normalized_element is None:
             msg = "upload requires ref (snapshot ref or CSS selector)"
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         parameters = {"paths": [item.strip() for item in paths]}
         for key, value in (
             ("ref", normalized_ref),
@@ -549,14 +543,14 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
     if action == "act":
         if not isinstance(request, dict):
             msg = "request required for action=act"
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         kind = _clean_str(request.get("kind"))
         if kind is None:
             msg = "request.kind required"
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         if kind not in pc.ACT_REQUEST_KINDS:
             msg = f"Unsupported act kind: {kind}"
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         req_obs = request.get("observation")
         if (
             observation is not None
@@ -564,7 +558,7 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
             and pc.normalize_observation(observation) != pc.normalize_observation(req_obs)
         ):
             msg = "Conflicting observation values in act parameters and request."
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         if req_obs is not None:
             pc.normalize_observation(req_obs)
         parameters = {"request": dict(request)}
@@ -623,7 +617,7 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
         return parameters
     if normalized_target_id is not None:
         msg = f"Browser target=desktop does not support targetId for action={action}."
-        raise CallerSafeToolError(msg)
+        raise ValueError(msg)
     return {}
 
 
@@ -950,7 +944,7 @@ class BrowserTools(Toolkit):
         if action not in _READ_ACTIONS:
             hint = f" Use browser_control(action={action!r}) instead." if action in _CONTROL_ACTIONS else ""
             msg = f"Unsupported browser_read action: {action}.{hint}"
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         return await self._dispatch(
             action=action,
             target=target,
@@ -1025,7 +1019,7 @@ class BrowserTools(Toolkit):
         if action not in _CONTROL_ACTIONS:
             hint = f" Use browser_read(action={action!r}) instead." if action in _READ_ACTIONS else ""
             msg = f"Unsupported browser_control action: {action}.{hint}"
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         return await self._dispatch(
             action=action,
             target=target,
@@ -1086,26 +1080,26 @@ class BrowserTools(Toolkit):
             return json.dumps(_browser_help_payload(action), sort_keys=True)
         if returnAttachment and action != "screenshot":
             msg = "returnAttachment is only supported for action=screenshot."
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         if saveOnly and action != "screenshot":
             msg = "saveOnly is only supported for action=screenshot."
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         if focus is not None and action != "open":
             msg = "focus is only supported for action=open."
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         if observation is not None:
             pc.normalize_observation(observation)
             if action not in {"act", "navigate", "open"}:
                 msg = "observation is only supported for action=act, action=navigate, and action=open."
-                raise CallerSafeToolError(msg)
+                raise ValueError(msg)
 
         if self._resolve_target(target=target, node=node) == "desktop":
             if saveOnly:
                 msg = "saveOnly requires target=host because desktop captures do not retain a local artifact path."
-                raise CallerSafeToolError(msg)
+                raise ValueError(msg)
             if action == "open" and paths:
                 msg = "Opening a file requires target=host."
-                raise CallerSafeToolError(msg)
+                raise ValueError(msg)
             always_unsupported = {
                 "frame": frame,
                 "labels": labels,
@@ -1116,7 +1110,7 @@ class BrowserTools(Toolkit):
             )
             if provided_unsupported:
                 msg = f"Browser target=desktop does not support: {', '.join(provided_unsupported)}."
-                raise CallerSafeToolError(msg)
+                raise ValueError(msg)
             return await self._desktop_browser(
                 action=action,
                 target_url=targetUrl,
@@ -1148,10 +1142,10 @@ class BrowserTools(Toolkit):
             )
         if returnAttachment:
             msg = "returnAttachment requires target=desktop."
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         if focus is not None:
             msg = "focus requires target=desktop."
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         profile_name = _clean_str(profile) or _DEFAULT_PROFILE
 
         async def host_call() -> str | ToolValue:  # noqa: C901, PLR0911, PLR0912, PLR0915
@@ -1177,17 +1171,17 @@ class BrowserTools(Toolkit):
                             "action=open takes targetUrl or one HTML file in paths, not both; "
                             "omit targetUrl (including about:blank) when opening a local HTML file."
                         )
-                        raise CallerSafeToolError(msg)
+                        raise ValueError(msg)
                     if len(paths) != 1:
                         msg = "action=open takes targetUrl or one HTML file in paths."
-                        raise CallerSafeToolError(msg)
+                        raise ValueError(msg)
                     page_html = await asyncio.to_thread(self._read_page_file, paths[0])
                     # The page shows as about:blank, so the result names the file it holds.
                     opened = await self._open_tab(profile_name, html=page_html, observation=observation)
                     return json.dumps({**opened, "path": paths[0]}, sort_keys=True)
                 if target_url is None:
                     msg = "targetUrl required for action=open"
-                    raise CallerSafeToolError(msg)
+                    raise ValueError(msg)
                 target_url = await run_browser_tool_url_check(
                     validate_server_fetch_url,
                     target_url,
@@ -1202,7 +1196,7 @@ class BrowserTools(Toolkit):
                 target_id = _clean_str(targetId)
                 if target_id is None:
                     msg = "targetId required for action=focus"
-                    raise CallerSafeToolError(msg)
+                    raise ValueError(msg)
                 return json.dumps(await self._focus_tab(profile_name, target_id), sort_keys=True)
             if action == "close":
                 return json.dumps(await self._close_tab(profile_name, _clean_str(targetId)), sort_keys=True)
@@ -1242,7 +1236,7 @@ class BrowserTools(Toolkit):
                 target_url = _clean_str(targetUrl)
                 if target_url is None:
                     msg = "targetUrl required for action=navigate"
-                    raise CallerSafeToolError(msg)
+                    raise ValueError(msg)
                 target_url = await run_browser_tool_url_check(
                     validate_server_fetch_url,
                     target_url,
@@ -1267,7 +1261,7 @@ class BrowserTools(Toolkit):
             if action == "upload":
                 if not paths:
                     msg = "paths required for action=upload"
-                    raise CallerSafeToolError(msg)
+                    raise ValueError(msg)
                 return json.dumps(
                     await self._upload(
                         profile_name=profile_name,
@@ -1294,7 +1288,7 @@ class BrowserTools(Toolkit):
             if action == "act":
                 if request is None:
                     msg = "request required for action=act"
-                    raise CallerSafeToolError(msg)
+                    raise ValueError(msg)
                 return json.dumps(
                     await self._act(
                         profile_name=profile_name,
@@ -1305,18 +1299,18 @@ class BrowserTools(Toolkit):
                     sort_keys=True,
                 )
             msg = f"Unhandled action: {action}"
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
 
         return await _host_call_within_time_limit(action, host_call())
 
     def _resolve_target(self, *, target: str | None, node: str | None) -> str:
         if node is not None:
             msg = "node parameter is not supported in MindRoom."
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         resolved = target or self._default_target
         if self._worker_workspace is not None and resolved != "host":
             msg = "Worker browser does not support desktop routing."
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         return resolved
 
     @staticmethod
@@ -1366,7 +1360,7 @@ class BrowserTools(Toolkit):
             "Browser target=desktop requires a paired Desktop device (`/desktop setup`) "
             "or configured Matrix desktop device identity."
         )
-        raise CallerSafeToolError(msg)
+        raise ValueError(msg)
 
     async def _desktop_browser(
         self,
@@ -1404,11 +1398,11 @@ class BrowserTools(Toolkit):
                 "Browser target=desktop requires a paired Desktop device (`/desktop setup`) "
                 "or configured Matrix desktop device identity."
             )
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         context = get_tool_runtime_context()
         if context is None:
             msg = "Browser target=desktop requires a live Matrix runtime context."
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         credential_scope = desktop_credential_scope(context, self._worker_target)
         assert credential_scope is not None
         requester_id, agent_name = credential_scope
@@ -1529,8 +1523,7 @@ class BrowserTools(Toolkit):
             error_message = response.error or "Desktop Playwright browser request failed."
             if "stable page identity is unavailable" in error_message:
                 self._desktop_stable_targeting[device_key] = (False, time.monotonic())
-            error_type = CallerSafeToolError if error_message in _CALLER_SAFE_DESKTOP_REFUSALS else ValueError
-            raise error_type(error_message)
+            raise ValueError(error_message)
         result_payload = dict(response.result)
         if isinstance(result_payload.get("stable_targeting"), bool):
             self._desktop_stable_targeting[device_key] = (
@@ -1822,7 +1815,7 @@ class BrowserTools(Toolkit):
         target = pc.resolve_ref(tab, ref_or_selector)
         if target is None:
             msg = "upload requires ref (snapshot ref or CSS selector)"
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         selector = (
             target.display_target
             if target.needs_cdp_targeting
@@ -1905,7 +1898,7 @@ class BrowserTools(Toolkit):
     ) -> tuple[str, _BrowserTabState]:
         state = await self._running_profile(profile_name, action_label=action_label)
         if state is None:
-            raise CallerSafeToolError(_STOPPED_PROFILE_READ_ERROR.format(profile_name=profile_name))
+            raise ValueError(_STOPPED_PROFILE_READ_ERROR.format(profile_name=profile_name))
         return self._resolve_read_tab(state, target_id, profile_name=profile_name)
 
     async def _screenshot(
@@ -2194,7 +2187,7 @@ class BrowserTools(Toolkit):
                 f"No open tab in browser profile {profile_name!r}. "
                 'Open a page with browser_control(action="open") or browser_control(action="start") first.'
             )
-            raise CallerSafeToolError(msg)
+            raise ValueError(msg)
         return tab.target_id, tab
 
     async def _resolve_tab(

@@ -19,7 +19,7 @@ from mindroom.desktop.client import (
     desktop_response_router,
 )
 from mindroom.desktop.protocol import DESKTOP_RESPONSE_EVENT_TYPE, DesktopCommand, DesktopResponse
-from mindroom.matrix.olm_to_device import OlmToDeviceError, PinnedMatrixDevice
+from mindroom.matrix.olm_to_device import PinnedMatrixDevice
 
 TARGET = PinnedMatrixDevice("@desktop:example.org", "DESKTOP", "fingerprint")
 
@@ -228,30 +228,6 @@ async def test_shell_start_timeout_never_advises_running_the_command_again(monke
     assert "do not run the command again" in message
     assert "request_status with request_id='request-1'" in message
     assert exc_info.value.action_outcome == "unknown"
-
-
-@pytest.mark.asyncio
-async def test_delivery_failure_keeps_transport_details_out_of_guest_message(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Trusted diagnostics are unchanged, but sandboxed callers only see recovery guidance."""
-    client = FakeClient()
-    router = DesktopResponseRouter(client)
-    detail = "private Matrix transport diagnostic"
-    send = AsyncMock(side_effect=OlmToDeviceError(detail))
-    monkeypatch.setattr("mindroom.desktop.client.send_encrypted_to_device", send)
-
-    with pytest.raises(DesktopRequestError) as caught:
-        await router.request(TARGET, _command(action="browser_control"), timeout_seconds=1)
-
-    error = caught.value
-    assert str(error) == (
-        f"Desktop delivery failed: {detail}. The action outcome is unknown; do not repeat automatically. "
-        "Query request_status with request_id='request-1'."
-    )
-    assert error.guest_message == (
-        "Desktop delivery failed. The action outcome is unknown; do not repeat automatically. "
-        "Query request_status with request_id='request-1'."
-    )
-    assert error.action_outcome == "unknown"
 
 
 @pytest.mark.asyncio
