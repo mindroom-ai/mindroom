@@ -23,7 +23,13 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{
+        github.repository == 'mindroom-ai/mindroom'
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        && fromJSON('["self-hosted", "linux", "x64", "aws-4vcpu"]')
+        || 'ubuntu-latest'
+      }}
 
     steps:
       - uses: actions/checkout@v5

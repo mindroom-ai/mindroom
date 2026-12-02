@@ -12,6 +12,7 @@ from mindroom.browser.page_snapshot import (
     BrowserTabState,
     capture_snapshot,
     clean_str,
+    dialog_interrupt_payload,
     is_playwright_error,
     resolve_ref,
     within_seconds,
@@ -174,8 +175,13 @@ async def capture_observation_snapshot(
     if callable(is_closed) and is_closed():
         return None
     call = capture_snapshot(tab, max_chars=max_chars, diff=diff)
-    payload = await (within_seconds(timeout_seconds, call) if timeout_seconds is not None else call)
-    return {
+    try:
+        payload = await (within_seconds(timeout_seconds, call) if timeout_seconds is not None else call)
+    except Exception:
+        if tab.active_dialog is None:
+            raise
+        payload = await capture_snapshot(tab, max_chars=max_chars, diff=diff)
+    obs: dict[str, Any] = {
         "snapshot": str(payload.get("snapshot", "")),
         "refCount": int(payload.get("count", 0)),
         "url": str(payload.get("url", "")),
@@ -183,6 +189,27 @@ async def capture_observation_snapshot(
         "diff": bool(payload.get("diff", False)),
         "revision": int(payload.get("revision", 1)),
     }
+    if "dialog" in payload:
+        obs["dialog"] = payload["dialog"]
+    return obs
+
+
+async def capture_post_action_observation(
+    tab: BrowserTabState,
+    *,
+    observation: str | None = "snapshot",
+    max_chars: int | None = None,
+) -> dict[str, Any]:
+    """Capture optional post-action snapshot and dialog interrupt metadata without raising on snapshot errors."""
+    want_snapshot = normalize_observation(observation) == "snapshot"
+    interrupt = dialog_interrupt_payload(tab)
+    if not want_snapshot and not interrupt:
+        return {}
+    try:
+        obs = await capture_observation_snapshot(tab, max_chars=max_chars)
+    except Exception as exc:
+        obs = {"snapshotError": str(exc) or type(exc).__name__}
+    return {**(obs or {}), **(dialog_interrupt_payload(tab) or interrupt)}
 
 
 async def best_effort_snapshot(tab: BrowserTabState, *, max_chars: int | None = None) -> dict[str, Any] | None:
@@ -408,6 +435,7 @@ __all__ = [
     "BrowserRefError",
     "best_effort_snapshot",
     "capture_observation_snapshot",
+    "capture_post_action_observation",
     "first_missing_snapshot_ref",
     "is_stale_ref_error",
     "normalize_observation",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
@@ -13,8 +14,13 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom import ai
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot_runtime_view import BotRuntimeState
+from mindroom.coalescing.batch import active_follow_up_coalescing_key, pending_event_addressing
+from mindroom.coalescing.gate import CoalescingGate, ReadyPendingEvent
+from mindroom.config.access import ResponderAccessConfig
+from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.contacts.flow import ContactActor, announce_acceptance
 from mindroom.contacts.parties import remote_party
@@ -39,7 +45,7 @@ from mindroom.conversation_resolver import MessageContext
 from mindroom.custom_tools import chat_ui, computer_announcement
 from mindroom.delivery_gateway import ResponseIdentity
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
+from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.final_delivery import Failed, FailureCause, Suppressed, Suppression
@@ -65,6 +71,7 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.participation import ParticipationDecision, ParticipationGate
+from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import ResponseRequest, response_typing_indicator
 from mindroom.response_lifecycle import answer_suppression
@@ -84,6 +91,7 @@ from tests.conftest import (
     install_model_providers,
     install_runtime_journal_support,
     make_matrix_client_mock,
+    make_pending_event,
     make_visible_message,
     message_origin,
     patch_response_runner_module,
@@ -110,6 +118,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.contacts.store import ContactStatus
     from mindroom.final_delivery import FinalDeliveryOutcome
+    from mindroom.hooks import EnrichmentItem
     from mindroom.response_turn import ResponseTurnContext
 
 CAROL = "@carol:localhost"
@@ -140,6 +149,7 @@ def _setup(
     """Personal agents of Alice, Bob, and Carol with contacts and skill learning; ``sleep`` always needs approval."""
     data: dict[str, Any] = {
         **BASE,
+        "defaults": {**BASE["defaults"], "thread_summary_first_threshold": sys.maxsize},
         "memory": {"backend": memory_backend},
         "plugins": list(plugins),
         "tool_approval": {"rules": [{"match": "sleep", "action": "require_approval"}]},
@@ -642,6 +652,88 @@ def _bot(config: Config, paths: RuntimePaths) -> AgentBot:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("alias", ["hidden", "unknown"])
+async def test_contact_counterparty_cannot_split_a_batch_by_naming_the_owners_private_agent(
+    tmp_path: Path,
+    alias: str,
+) -> None:
+    """Busy contact threads do not surface a team request using the agent owner's grants."""
+    config, paths = _setup(tmp_path)
+    _contact(paths, _record(requester=DAVE_PERSON))
+    for name in ("dev", "hidden"):
+        config.agents[name] = AgentConfig(display_name=name.title(), access=ResponderAccessConfig(users=[CO_OWNER]))
+    persist_entity_accounts(config, paths)
+    bot = _bot(config, paths)
+    room = nio.MatrixRoom(CONTACT_ROOM, bot.matrix_id.full_id)
+    for user_id in (DAVE, CO_OWNER, bot.matrix_id.full_id):
+        room.add_member(user_id, None, None)
+    room.members_synced = True
+    idle = asyncio.Event()
+    dispatch = AsyncMock()
+
+    async def wait_until_idle(_room_id: str, _thread_id: str | None) -> None:
+        await idle.wait()
+
+    gate = CoalescingGate(
+        dispatch_turn=dispatch,
+        debounce_seconds=lambda: 0.0,
+        is_shutting_down=lambda: False,
+        wait_for_thread_response_idle=wait_until_idle,
+    )
+    try:
+        for index, (body, addressing) in enumerate((("@mind_bob, follow-up", False), (f"@dev @{alias}", None))):
+            event = nio.RoomMessageText.from_dict(
+                {
+                    "content": {
+                        "body": body,
+                        "msgtype": "m.text",
+                        "m.relates_to": {"rel_type": "m.thread", "event_id": THREAD_ID},
+                    },
+                    "type": "m.room.message",
+                    "sender": DAVE,
+                    "event_id": f"$event-{index}",
+                    "origin_server_ts": index + 1,
+                },
+            )
+            facts = bot._ingress_validator.classify(event, room_id=room.room_id)
+            assert facts.run_requester_id == CO_OWNER
+            actual = bot._turn_ingress._mentions_another_participant(room, event.source, facts)
+            assert actual is addressing
+            assert not await bot._turn_dispatcher._for_another_participant(room, event.event_id, event.source, facts)
+            pending = make_pending_event(
+                event,
+                room,
+                source_kind=MESSAGE_SOURCE_KIND,
+                active_follow_up=True,
+                facts=facts,
+            )
+            pending.event = replace(pending.event, for_another_participant=actual)
+            assert pending_event_addressing(pending) is False
+            await gate.admit(
+                active_follow_up_coalescing_key(room.room_id, THREAD_ID),
+                ready_result=ReadyPendingEvent(pending_event=pending),
+            )
+    finally:
+        idle.set()
+        await gate.drain_all()
+
+    [call] = dispatch.await_args_list
+    [turn] = call.args
+    assert turn.handled_turn.source_event_ids == ("$event-0", "$event-1")
+    prepared = await bot._turn_dispatcher._prepare_dispatch(turn)
+    assert prepared is not None
+    policy = bot._turn_policy
+    assert policy._context_team_mentions(prepared.context, CO_OWNER, room_id=room.room_id) is None
+    # Outside the contact room, the same requester really could ask for both agents.
+    assert (policy._context_team_mentions(prepared.context, CO_OWNER, room_id=OTHER_ROOM) is not None) is (
+        alias == "hidden"
+    )
+    plan = await policy.plan_turn(room, prepared, has_active_response_for_target=lambda _: True)
+    assert (plan.kind, _action(plan)) == ("respond", "individual")
+
+
+@pytest.mark.asyncio
 async def test_voice_policy_notice_skips_contact_room_ingress(tmp_path: Path) -> None:
     """A contact room must not receive a policy refusal when speech is blocked."""
     contact_config, paths = _setup(tmp_path)
@@ -714,6 +806,33 @@ def _request(room_id: str) -> ResponseRequest:
         ),
         sources=ResponseSources(pending_event_ids=(EVENT_ID,), logical_source_event_ids=(EVENT_ID,)),
     )
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+def test_contact_counterparty_cannot_enrich_a_reply_with_the_owners_private_agent(tmp_path: Path) -> None:
+    """The request runs as Bob, but Alice in his contact room cannot disclose Bob's other agent."""
+    config, paths = _setup(tmp_path)
+    _contact(paths)
+    config.agents["bob_private"] = AgentConfig(
+        display_name="Bob's private agent",
+        access=ResponderAccessConfig(users=[CO_OWNER]),
+    )
+    persist_entity_accounts(config, paths)
+    envelope = replace(_request(CONTACT_ROOM).response_envelope, body="Ask @bob_private")
+    absent = [current_entity_id("bob_private", paths)]
+    index = AgentReplyMembershipIndex()
+
+    def notes(message: MessageEnvelope) -> tuple[EnrichmentItem, ...]:
+        return absent_mentioned_entities_items(
+            absent,
+            envelope=message,
+            config=config,
+            runtime_paths=paths,
+            membership_index=index,
+        )
+
+    assert notes(envelope) == ()
+    assert notes(replace(envelope, origin=message_origin(sender_id=CO_OWNER, requester_id=CO_OWNER)))
 
 
 @dataclass
@@ -987,6 +1106,7 @@ async def test_acceptance_kickoff_gives_only_its_room_to_the_dispatched_model(
     for member in (OWNER, CO_OWNER, _agent(paths, "mind_alice"), _agent(paths, "mind_bob")):
         room.add_member(member, member, None)
 
+    bot.client.rooms[OTHER_ROOM] = room
     await announce_acceptance(ContactActor(OWNER, None, config, paths, lambda _name: bot), record, "mind_alice")
 
     [kickoff] = bot.client.room_send.await_args_list
@@ -1009,7 +1129,6 @@ async def test_acceptance_kickoff_gives_only_its_room_to_the_dispatched_model(
             "type": "m.room.message",
         },
     )
-    bot.client.rooms[OTHER_ROOM] = room
     await admit_dispatch_event(bot._journal_dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
     await bot._journal_dispatcher.drain_once()
     await drain_coalescing(bot)

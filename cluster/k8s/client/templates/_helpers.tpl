@@ -419,11 +419,13 @@ server {
     try_files /index.html =404;
   }
 
+  # All three build-file regexes leave the provisioning namespace to serverSnippet or the fallback.
+  #
   # The bundled Element Call ships its own assets/ directory, so strip only the
   # route prefix before public/element-call/. Its hashed assets never change.
   # Without "always", add_header skips 404s, so a missing build file never gets
   # the immutable header.
-  location ~ ^/(?:.+/)?(public/element-call/assets/.+)$ {
+  location ~ ^/(?!v1/local-mindroom/)(?:.+/)?(public/element-call/assets/.+)$ {
     root /usr/share/nginx/html;
     try_files /$1 =404;
     add_header Cache-Control "public, max-age=31536000, immutable";
@@ -432,7 +434,7 @@ server {
 
   # Stable Element Call names such as index.html must revalidate so a client
   # upgrade cannot leave them pointing at removed hashed assets.
-  location ~ ^/(?:.+/)?(public/element-call/.+)$ {
+  location ~ ^/(?!v1/local-mindroom/)(?:.+/)?(public/element-call/.+)$ {
     root /usr/share/nginx/html;
     try_files /$1 =404;
     add_header Cache-Control "no-cache";
@@ -441,7 +443,7 @@ server {
 
   # Build files are referenced relative to the current route, so strip any
   # route prefix before the assets/ or public/ segment.
-  location ~ ^/(?:.+/)?(?<client_build_dir>assets|public)/(.+)$ {
+  location ~ ^/(?!v1/local-mindroom/)(?:.+/)?(?<client_build_dir>assets|public)/(.+)$ {
     root /usr/share/nginx/html;
     try_files /$1/$2 =404;
     add_header Cache-Control $client_build_cache_control;
@@ -454,6 +456,11 @@ server {
     add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
 {{ include "mindroom-client.frameHeaders" "self" | indent 4 }}
     try_files $uri $uri/ /index.html;
+
+    # Do not serve the SPA shell for provisioning routes when no serverSnippet proxy handles them.
+    location ^~ /v1/local-mindroom/ {
+      return 404;
+    }
   }
 {{- else }}
 

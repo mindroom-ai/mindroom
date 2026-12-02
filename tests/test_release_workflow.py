@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -128,6 +129,31 @@ def test_macos_helper_builds_in_a_job_without_secrets(release_workflow: str) -> 
     assert not any("build-desktop-helper" in step.get("run", "") for step in app_steps)
     assert download["with"]["name"] == upload["with"]["name"]
     assert app["env"]["SKIP_DESKTOP_HELPER_BUILD"] == "1"
+
+
+@pytest.mark.parametrize("profile", [None, "", " \n\t", "Zg==!"], ids=["unset", "empty", "whitespace", "invalid"])
+def test_macos_release_requires_profile(release_workflow: str, tmp_path: Path, profile: str | None) -> None:
+    """Fail before building the notarized app if no usable profile is configured."""
+    steps = yaml.safe_load(release_workflow)["jobs"]["build_macos_app"]["steps"]
+    step = next(step for step in steps if step.get("name") == "Build notarized macOS DMG")
+    key = "MACOS_PROVISIONING_PROFILE_BASE64"
+    assert step["env"][key] == "${{ secrets.MACOS_PROVISIONING_PROFILE_BASE64 }}"
+    prebuild, build, _ = step["run"].partition("NOTARIZE=1 macos/build-macos-app.sh --dmg")
+    assert build
+    shell_env = {"PATH": os.environ["PATH"], "SPARKLE_PUBLIC_ED_KEY": "test", "RUNNER_TEMP": str(tmp_path)}
+    if profile is not None:
+        shell_env[key] = profile
+    result = subprocess.run(
+        ["bash", "-ec", prebuild],
+        cwd=tmp_path,
+        env=shell_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert key in result.stderr
+    assert "::warning::" not in result.stdout + result.stderr
 
 
 def test_release_publishers_restore_no_actions_cache(release_workflow: str) -> None:

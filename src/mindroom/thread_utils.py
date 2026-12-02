@@ -12,7 +12,6 @@ from mindroom.constants import (
     EXACT_MENTIONS_KEY,
     NON_TURN_META_NOTICE_CONTENT_KEYS,
     ROUTER_AGENT_NAME,
-    SKIP_MENTIONS_KEY,
     TEAM_MEMBERS_CONTENT_KEY,
     THREAD_SUMMARY_CONTENT_KEY,
     TODO_POKE_CONTENT_KEY,
@@ -20,11 +19,12 @@ from mindroom.constants import (
     VOICE_TRANSCRIPT_KEY,
     WAKE_MENTIONED_KEY,
 )
+from mindroom.contacts.turns import contact_room
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND, source_kind_from_content
 from mindroom.entity_resolution import entity_identity_registry, persisted_owner_matrix_id
 from mindroom.matrix.mentions import resolve_mentioned_user_ids_from_text
 from mindroom.matrix.room_membership import room_membership_is_complete
-from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.matrix.visible_body import skips_mentions, visible_content_from_content
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
 
 if TYPE_CHECKING:
@@ -67,15 +67,32 @@ class AgentResponseDecision:
     sender_visible_thread_agents: tuple[MatrixID, ...] = ()
 
 
-def should_skip_mentions(content: dict[str, Any] | None) -> bool:
-    """Return whether mentions in this message content should be ignored."""
-    if not isinstance(content, dict):
-        return False
-    if content.get(SKIP_MENTIONS_KEY):
-        return True
+@dataclass(frozen=True, slots=True)
+class RoomMentionAnalysis:
+    """Separate mentions that target this room from configured entities proven absent."""
 
-    new_content = content.get("m.new_content")
-    return isinstance(new_content, dict) and bool(new_content.get(SKIP_MENTIONS_KEY))
+    mentioned_agents: list[MatrixID]
+    unjoined_mentioned_agents: list[MatrixID]
+    raw_mentioned_agents: list[MatrixID]
+    am_i_mentioned: bool
+    has_non_agent_mentions: bool
+
+    @classmethod
+    def empty(cls) -> RoomMentionAnalysis:
+        """Return the facts for a message whose mentions are skipped."""
+        return cls([], [], [], False, False)
+
+
+def merge_mention_analyses(facts: Iterable[RoomMentionAnalysis]) -> RoomMentionAnalysis:
+    """Union mention facts in source order, keeping each target only once."""
+    analyses = tuple(facts)
+    return RoomMentionAnalysis(
+        list(dict.fromkeys(agent for fact in analyses for agent in fact.mentioned_agents)),
+        list(dict.fromkeys(agent for fact in analyses for agent in fact.unjoined_mentioned_agents)),
+        list(dict.fromkeys(agent for fact in analyses for agent in fact.raw_mentioned_agents)),
+        any(fact.am_i_mentioned for fact in analyses),
+        any(fact.has_non_agent_mentions for fact in analyses),
+    )
 
 
 def _extract_mentioned_user_ids(
@@ -100,7 +117,7 @@ def history_mentioned_user_ids(
     runtime_paths: RuntimePaths,
 ) -> list[str]:
     """Return the user IDs a thread message counts as mentioning when a later message reads the thread's history."""
-    if not should_skip_mentions(content):
+    if not skips_mentions(content):
         return _extract_mentioned_user_ids(content, config, runtime_paths)
     # A skip-marked message mentions nobody, but a thread-move copy keeps whom its original mentioned.
     copied = content.get(COPIED_MENTIONS_KEY)
@@ -120,48 +137,59 @@ def _listed_or_found_user_ids(
     content marks it exact. Otherwise, when that field is absent or empty, falls
     back to Matrix HTML pills and finally raw visible-body mention tokens.
     """
+    explicit = explicit_mentioned_user_ids(content)
+    if explicit is not None:
+        return explicit
+    body = content.get("body")
+    return resolve_mentioned_user_ids_from_text(body, config, runtime_paths) if isinstance(body, str) else []
+
+
+def explicit_mentioned_user_ids(content: Mapping[str, object]) -> list[str] | None:
+    """Read Matrix mention metadata or HTML pills from visible content, never from plain text."""
     mentions = content.get("m.mentions")
     raw_user_ids = cast("dict[str, object]", mentions).get("user_ids") if isinstance(mentions, dict) else None
     user_ids = raw_user_ids if isinstance(raw_user_ids, list) else []
     if user_ids or content.get(EXACT_MENTIONS_KEY) is True:
         return [user_id for user_id in user_ids[:_MAX_MENTIONED_USER_IDS] if isinstance(user_id, str)]
-
     formatted_body = content.get("formatted_body")
-    if isinstance(formatted_body, str):
-        pill_user_ids = _MATRIX_PILL_RE.findall(formatted_body)
-        if pill_user_ids:
-            return pill_user_ids[:_MAX_MENTIONED_USER_IDS]
-
-    body = content.get("body")
-    if isinstance(body, str):
-        return resolve_mentioned_user_ids_from_text(body, config, runtime_paths)
-    return []
+    if isinstance(formatted_body, str) and (pills := _MATRIX_PILL_RE.findall(formatted_body)):
+        return pills[:_MAX_MENTIONED_USER_IDS]
+    return None
 
 
-def check_agent_mentioned(
+def _split_room_mentioned_agents(
+    raw_mentioned_agents: Sequence[MatrixID],
+    room: nio.MatrixRoom,
+) -> tuple[list[MatrixID], list[MatrixID]]:
+    """Partition mentions in message order, treating unknown membership as joined."""
+    if not raw_mentioned_agents or not room_membership_is_complete(room):
+        return list(raw_mentioned_agents), []
+    joined = authorization.cached_joined_member_ids(room)
+    live: list[MatrixID] = []
+    unjoined: list[MatrixID] = []
+    for agent in raw_mentioned_agents:
+        (live if agent.full_id in joined else unjoined).append(agent)
+    return live, unjoined
+
+
+def analyze_message_mentions(
     event_source: dict,
     agent_id: MatrixID | None,
     config: Config,
     runtime_paths: RuntimePaths,
     *,
     room: nio.MatrixRoom,
-) -> tuple[list[MatrixID], bool, bool]:
-    """Check if an agent is mentioned in a message.
-
-    Returns (mentioned_agents, am_i_mentioned, has_non_agent_mentions).
-    ``has_non_agent_mentions`` is True when the message explicitly tags a
-    joined participant who is *not* a configured agent and not in
-    ``config.bot_accounts``. While the member cache is unsynced (the
-    authoritative refresh failed) every such mention counts, so a lost
-    membership fetch degrades to silence rather than an interjection.
-    The owner account answers nobody, so a tag of it counts wherever it is.
-    """
+    trust_skip_mentions: bool = False,
+) -> RoomMentionAnalysis:
+    """Resolve managed and human room mentions, failing closed on incomplete membership."""
     raw_content = event_source.get("content", {})
+    if trust_skip_mentions and skips_mentions(raw_content):
+        return RoomMentionAnalysis.empty()
     content = visible_content_from_content(raw_content) if isinstance(raw_content, dict) else {}
     all_mentioned_ids = _extract_mentioned_user_ids(content, config, runtime_paths)
     registry = entity_identity_registry(config, runtime_paths)
-    mentioned_agents = _agents_from_user_ids(all_mentioned_ids, registry)
-    am_i_mentioned = agent_id in mentioned_agents
+    raw = _agents_from_user_ids(all_mentioned_ids, registry)
+    live, unjoined = _split_room_mentioned_agents(raw, room)
     non_agent_mentions = [
         uid
         for uid in all_mentioned_ids
@@ -175,7 +203,28 @@ def check_agent_mentioned(
         )
     )
 
-    return mentioned_agents, am_i_mentioned, has_non_agent_mentions
+    return RoomMentionAnalysis(live, unjoined, raw, agent_id in raw, has_non_agent_mentions)
+
+
+def unjoined_mentions_in_sources(
+    sources: Iterable[ResolvedVisibleMessage],
+    room: nio.MatrixRoom,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> list[MatrixID]:
+    """Collect absent mentions from readable sources without trusting a user's skip marker."""
+    registry = entity_identity_registry(config, runtime_paths)
+    return merge_mention_analyses(
+        analyze_message_mentions(
+            {"content": source.content},
+            None,
+            config,
+            runtime_paths,
+            room=room,
+            trust_skip_mentions=registry.current_entity_name_for_user_id(source.sender) is not None,
+        )
+        for source in sources
+    ).unjoined_mentioned_agents
 
 
 def mentions_owner_alone(content: Mapping[str, Any], config: Config, runtime_paths: RuntimePaths) -> bool:
@@ -185,6 +234,48 @@ def mentions_owner_alone(content: Mapping[str, Any], config: Config, runtime_pat
     return persisted_owner_matrix_id(runtime_paths) in user_ids and not _agents_from_user_ids(user_ids, registry)
 
 
+def explicit_team_request_members(
+    group: Sequence[MatrixID],
+    live: Collection[MatrixID],
+    requester_user_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+    *,
+    room_id: str,
+    answering_agent: MatrixID,
+) -> list[MatrixID] | None:
+    """Return two or more distinct, visible agents named in a single message."""
+    if len(group) < 2:
+        return None
+    registry = entity_identity_registry(config, runtime_paths)
+    agents = [
+        agent
+        for agent in dict.fromkeys(group)
+        if registry.current_entity_name_for_user_id(agent.full_id, include_router=False) in config.agents
+    ]
+    # A contact turn runs as the owner. Its counterparty must not learn which off-room agents the owner can address.
+    if len(agents) < 2 or contact_room(
+        config,
+        runtime_paths,
+        room_id,
+        registry.entity_name_or_username(answering_agent),
+    ):
+        return None
+    visible = set(live).union(
+        authorization.filter_responders_by_sender_permissions(
+            [agent for agent in agents if agent not in live],
+            requester_user_id,
+            config,
+            runtime_paths,
+            membership_index,
+            room_id=None,
+        ),
+    )
+    members = [agent for agent in agents if agent in visible]
+    return members if len(members) >= 2 else None
+
+
 def mentions_another_participant(
     event_source: dict,
     agent_id: MatrixID,
@@ -192,18 +283,40 @@ def mentions_another_participant(
     runtime_paths: RuntimePaths,
     *,
     room: nio.MatrixRoom,
+    requester_user_id: str | None = None,
+    membership_index: AgentReplyMembershipIndex | None = None,
+    trust_skip_mentions: bool = False,
 ) -> bool | None:
-    """Return whom a message mentions: ``None`` nobody, ``False`` this agent, ``True`` only other agents or people."""
-    mentioned_agents, am_i_mentioned, has_non_agent_mentions = check_agent_mentioned(
+    """Return ``False`` for self, ``True`` for other participants or a visible team request, else ``None``."""
+    analysis = analyze_message_mentions(
         event_source,
         agent_id,
         config,
         runtime_paths,
         room=room,
+        trust_skip_mentions=trust_skip_mentions,
     )
-    if am_i_mentioned:
+    if analysis.am_i_mentioned:
         return False
-    return True if mentioned_agents or has_non_agent_mentions else None
+    if analysis.mentioned_agents or analysis.has_non_agent_mentions:
+        return True
+    if (
+        requester_user_id is not None
+        and membership_index is not None
+        and explicit_team_request_members(
+            analysis.raw_mentioned_agents,
+            (),
+            requester_user_id,
+            config,
+            runtime_paths,
+            membership_index,
+            room_id=room.room_id,
+            answering_agent=agent_id,
+        )
+        is not None
+    ):
+        return True
+    return None
 
 
 def _local_thread_history(
@@ -504,8 +617,8 @@ def decide_agent_response(
     if am_i_mentioned:
         return AgentResponseDecision(True)
 
-    # Never respond if another managed entity or joined unmanaged participant is explicitly mentioned.
-    if mentioned_agents or has_non_agent_mentions:
+    # Never respond if another joined entity or participant is explicitly mentioned.
+    if _split_room_mentioned_agents(mentioned_agents or (), room)[0] or has_non_agent_mentions:
         return AgentResponseDecision(False, "other_explicit_mention")
 
     # Non-thread messages: auto-respond if we're the only visible responder in the room.

@@ -134,15 +134,8 @@ class LocalBrowserActionHost(Protocol):
         ...
 
 
-async def _capture_best_effort_observation(tab: pc.BrowserTabState) -> dict[str, Any] | None:
-    try:
-        return await pc.capture_observation_snapshot(tab, max_chars=MAX_RESULT_CHARS)
-    except Exception as exc:
-        return {"snapshotError": str(exc) or type(exc).__name__}
-
-
 def _apply_observation_payload(payload: dict[str, object], obs: dict[str, Any] | None) -> None:
-    if obs is None:
+    if not obs:
         return
     bounded = dict(obs)
     for key in ("snapshot", "snapshotError"):
@@ -161,7 +154,7 @@ async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object])
     validated_url = await host.validate_url(required_browser_str(parameters, "targetUrl"))
     await host.ensure_started()
 
-    async def do_open() -> tuple[str, str, str, dict[str, Any] | None]:
+    async def do_open() -> tuple[str, str, str, dict[str, Any]]:
         context = await host.primary_context()
         page = await context.new_page() if focus else await host.open_background_page(context)
         host.owned_pages.add(page)
@@ -172,15 +165,13 @@ async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object])
         if focus:
             with suppress(Exception):
                 await host.activate_tab(target_id, page)
-        async with pc.browser_settle_scope(page, max_wait_ms=resolved_settle):
-            await pc.goto_page(page, validated_url, timeout_ms=pc.DEFAULT_TIMEOUT_MS)
-        title, url = await page.title(), page.url
-        tab = host.registry.tabs.get(target_id)
-        obs = (
-            await _capture_best_effort_observation(tab)
-            if tab is not None and pc.normalize_observation(observation) == "snapshot"
-            else None
+        tab = host.registry.tabs[target_id]
+        title, url = await pc.load_tab_interruptible(
+            tab,
+            pc.goto_page(page, validated_url, timeout_ms=pc.DEFAULT_TIMEOUT_MS),
+            settle_ms=resolved_settle,
         )
+        obs = await pc.capture_post_action_observation(tab, observation=observation, max_chars=MAX_RESULT_CHARS)
         return target_id, title, url, obs
 
     target_id, title, url, obs = await host.run_dispatched("open", do_open())
@@ -206,7 +197,7 @@ async def _run_focus(host: LocalBrowserActionHost, parameters: dict[str, object]
     async def do_focus() -> tuple[str, str]:
         await host.activate_tab(resolved_id, tab.page)
         host.registry.active_target_id = resolved_id
-        return await tab.page.title(), tab.page.url
+        return (pc.cached_tab_title(tab) if tab.active_dialog is not None else await tab.page.title()), tab.page.url
 
     title, url = await host.run_dispatched("focus", do_focus())
     return BrowserProviderResult(
@@ -223,8 +214,7 @@ async def _run_close(host: LocalBrowserActionHost, parameters: dict[str, object]
     resolved_id, tab = await host.require_bound_tab(requested_id, action="close")
 
     async def do_close() -> None:
-        await tab.cdp_session.close(fast=True)
-        await tab.page.close()
+        await pc.close_tab_page(tab)
         host.owned_pages.discard(tab.page)
         host.registry.remove(resolved_id)
 
@@ -270,7 +260,7 @@ async def _run_navigate(host: LocalBrowserActionHost, parameters: dict[str, obje
     validated_url = await host.validate_url(required_browser_str(parameters, "targetUrl"))
     resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="navigate")
 
-    async def do_navigate() -> tuple[str, str, dict[str, Any] | None]:
+    async def do_navigate() -> tuple[str, str, dict[str, Any]]:
         title, url = await pc.navigate_tab(
             tab,
             validated_url,
@@ -278,9 +268,7 @@ async def _run_navigate(host: LocalBrowserActionHost, parameters: dict[str, obje
             settle_ms=resolved_settle,
         )
         host.registry.active_target_id = resolved_id
-        obs = (
-            await _capture_best_effort_observation(tab) if pc.normalize_observation(observation) == "snapshot" else None
-        )
+        obs = await pc.capture_post_action_observation(tab, observation=observation, max_chars=MAX_RESULT_CHARS)
         return title, url, obs
 
     title, url, obs = await host.run_dispatched("navigate", do_navigate())
@@ -412,22 +400,26 @@ async def _run_dialog(host: LocalBrowserActionHost, parameters: dict[str, object
     prompt_text = optional_browser_str(parameters, "promptText")
     timeout_ms = optional_browser_positive_int(parameters, "timeoutMs")
     resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="dialog")
-    pc.arm_dialog(
-        tab,
-        accept=accept,
-        prompt_text=prompt_text,
-        attach_once_if_unattached=host.mode in {"cdp", "extension"},
-    )
-    return BrowserProviderResult(
-        {
-            **host.base_payload("dialog", running=True),
-            "accept": accept,
-            "armed": True,
-            "promptText": prompt_text,
-            "targetId": resolved_id,
-            "timeoutMs": timeout_ms,
-        },
-    )
+    payload: dict[str, object] = {
+        **host.base_payload("dialog", running=True),
+        "accept": accept,
+        "armed": True,
+        "promptText": prompt_text,
+        "targetId": resolved_id,
+        "timeoutMs": timeout_ms,
+    }
+    if tab.active_dialog is not None:
+
+        async def do_resolve() -> tuple[pc.ActiveDialog, dict[str, Any]]:
+            resolved = await pc.resolve_dialog_and_settle(tab, accept=accept, prompt_text=prompt_text)
+            return resolved, await pc.capture_post_action_observation(tab, max_chars=MAX_RESULT_CHARS)
+
+        resolved, obs = await host.run_dispatched("dialog", do_resolve())
+        payload.update(armed=False, dialogType=resolved.dialog_type, resolved=True)
+        _apply_observation_payload(payload, obs)
+        return BrowserProviderResult(payload)
+    pc.arm_dialog(tab, accept=accept, prompt_text=prompt_text)
+    return BrowserProviderResult(payload)
 
 
 async def _run_pdf(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:

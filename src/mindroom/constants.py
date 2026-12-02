@@ -1220,6 +1220,7 @@ RECEIVED_DELEGATIONS_KEY = "mindroom_received_delegations"
 DIRECT_CHILD_RUNS_KEY = "mindroom_direct_child_runs"
 # The id a turn's carried cost is kept under when it was stored as one sum, without the ids above.
 LEGACY_COST_ID = "legacy"
+ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY = "absent_mentioned_entities"
 MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY = "matrix_message_target"
 MATRIX_RESPONSE_EVENT_ID_METADATA_KEY = "matrix_response_event_id"
 # The recovered runs a turn's replay continued, which its answer's message is linked to as well.

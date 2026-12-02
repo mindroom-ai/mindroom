@@ -74,13 +74,14 @@ def check_agent_mentioned(
     room = nio.MatrixRoom("!test:localhost", "@mindroom_router:localhost")
     for user_id in joined_user_ids:
         room.add_member(user_id, None, None)
-    return mindroom.thread_utils.check_agent_mentioned(
+    analysis = mindroom.thread_utils.analyze_message_mentions(
         event_source,
         agent_id,
         config,
         runtime_paths_for(config),
         room=room,
     )
+    return analysis.mentioned_agents, analysis.am_i_mentioned, analysis.has_non_agent_mentions
 
 
 def _message(

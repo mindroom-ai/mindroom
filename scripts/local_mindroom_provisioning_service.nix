@@ -80,7 +80,7 @@ in
 
     corsOrigins = lib.mkOption {
       type = lib.types.listOf lib.types.str;
-      default = [ "https://chat.mindroom.chat" ];
+      default = [ "https://chat.mindroom.chat" "capacitor://localhost" ];
       description = "CORS origins allowed to call provisioning endpoints from browser UI.";
     };
 

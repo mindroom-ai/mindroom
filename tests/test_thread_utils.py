@@ -22,7 +22,7 @@ from mindroom.constants import (
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.thread_utils import (
-    check_agent_mentioned,
+    analyze_message_mentions,
     get_agents_in_thread,
     get_last_thread_responder,
     has_multiple_non_agent_users_in_thread,
@@ -190,7 +190,7 @@ def test_mention_check_builds_registry_once_and_caps_mentioned_ids(
     else:
         content["formatted_body"] = "".join(f'<a href="https://matrix.to/#/{uid}">x</a>' for uid in user_ids)
 
-    mentioned_agents, _, _ = check_agent_mentioned(
+    mentions = analyze_message_mentions(
         {"content": content},
         None,
         config,
@@ -199,7 +199,7 @@ def test_mention_check_builds_registry_once_and_caps_mentioned_ids(
     )
 
     assert builds == 1
-    assert mentioned_agents == []
+    assert mentions.mentioned_agents == []
 
 
 def test_participation_and_last_responder_use_only_real_managed_replies(tmp_path: Path) -> None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import nio
 import pytest
@@ -22,7 +22,7 @@ from mindroom.matrix.mentions import (
     resolve_mentioned_user_ids_from_text,
 )
 from mindroom.matrix.state import MatrixState
-from mindroom.thread_utils import check_agent_mentioned
+from mindroom.thread_utils import RoomMentionAnalysis, analyze_message_mentions
 from mindroom.tool_system.events import _TOOL_TRACE_KEY, ToolTraceEntry
 from tests.cpu_budget_helpers import cpu_budget
 from tests.identity_helpers import entity_ids, persist_actual_entity_accounts
@@ -107,7 +107,7 @@ def _parse_mentions_in_text(
     return parse_mentions_in_text(text, config, _runtime_paths_for(config))
 
 
-def _format_message_with_mentions(config: Config, text: str, **kwargs: object) -> dict[str, object]:
+def _format_message_with_mentions(config: Config, text: str, **kwargs: Any) -> dict[str, object]:  # noqa: ANN401
     return format_message_with_mentions(config, _runtime_paths_for(config), text, **kwargs)
 
 
@@ -123,6 +123,20 @@ class TestMentionParsing:
 
         assert processed == "Hey @actual_calculator:localhost can you help with this?"
         assert mentions == ["@actual_calculator:localhost"]
+
+    def test_parse_keeps_an_unallowed_full_id_literal(self) -> None:
+        """A literal MXID does not reveal the configured display name of an absent agent."""
+        config = _make_config(_default_runtime_paths())
+        user_id = "@actual_calculator:localhost"
+        processed, mentions, markdown = mentions_module.parse_mentions_in_text(
+            user_id,
+            config,
+            _runtime_paths_for(config),
+            allowed_entity_names=(),
+        )
+        assert processed == user_id
+        assert mentions == [user_id]
+        assert markdown == f"[{user_id}](https://matrix.to/#/{user_id})"
 
     def test_parse_without_at_skips_regex_scanners(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Plain text without @ cannot contain mentions, so skip regex scanner work."""
@@ -622,6 +636,29 @@ class TestMentionParsing:
         assert "actual_calculator" not in content["formatted_body"]
         assert '<code>users: {"@alice:example.org": 100}</code>' in content["formatted_body"].replace("&quot;", '"')
 
+    def test_room_scoping_and_inline_code_mention_rules_apply_together(self) -> None:
+        """Only an allowed alias outside protected code expands, including a whole single-backtick mention."""
+        config = _make_config(_default_runtime_paths())
+        literal = "skip @actual_calculator:localhost and @calculator"
+        text = f"`{literal}`; leave `@code` and @code alone; ask `@calculator`."
+        content = _format_message_with_mentions(config, text, allowed_entity_names={"calculator"})
+
+        assert content["body"] == text.replace("ask `@calculator`", "ask @actual_calculator:localhost")
+        assert content["m.mentions"] == {"user_ids": ["@actual_calculator:localhost"]}
+        assert f"<code>{literal}</code>" in content["formatted_body"]
+        assert "<code>@code</code>" in content["formatted_body"]
+        assert "@actual_code:localhost" not in content["formatted_body"]
+        markdown = mentions_module.visible_markdown(
+            config,
+            _runtime_paths_for(config),
+            text,
+            allowed_entity_names={"calculator"},
+        )
+        assert f"`{literal}`" in markdown
+        assert "`@code`" in markdown
+        assert "https://matrix.to/#/@actual_calculator:localhost" in markdown
+        assert "@actual_code:localhost" not in markdown
+
     @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
     def test_inline_code_spans_cross_single_but_not_blank_lines(self, newline: str) -> None:
         """A blank line ends the paragraph and a single line ending does not."""
@@ -1018,7 +1055,7 @@ def test_owner_mention_counts_as_non_agent_mention() -> None:
     room.add_member(owner_id, None, None)
     room.members_synced = True
 
-    facts = check_agent_mentioned(
+    facts = analyze_message_mentions(
         {"content": {"body": "hi", "m.mentions": {"user_ids": [owner_id]}}},
         None,
         config,
@@ -1026,4 +1063,4 @@ def test_owner_mention_counts_as_non_agent_mention() -> None:
         room=room,
     )
 
-    assert facts == ([], False, True)
+    assert facts == RoomMentionAnalysis([], [], [], False, True)

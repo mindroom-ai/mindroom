@@ -12,7 +12,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -2183,3 +2183,214 @@ async def test_chromium_warm_cdp_reused_across_snapshot_and_click_and_closed_cle
             assert tab.cdp_session._closed is True
     finally:
         server.close()
+
+
+@pytest.mark.asyncio
+async def test_capture_snapshot_short_circuits_on_active_dialog_redacts_secrets_and_preserves_baseline(  # noqa: PLR0915
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """capture_snapshot short-circuits before CDP/DOM when active_dialog is set, redacts secrets, and keeps baseline."""
+    from mindroom.browser.browser_state_diff import SnapshotBaseline  # noqa: PLC0415
+    from mindroom.browser.page_snapshot import record_active_dialog  # noqa: PLC0415
+
+    cdp_called = False
+
+    async def _fail_cdp(*_args: Any, **_kwargs: Any) -> Any:  # noqa: ANN401
+        nonlocal cdp_called
+        cdp_called = True
+        msg = "CDP must not be called while a JS dialog is open"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr("mindroom.browser.page_snapshot.capture_cdp_ax_snapshot", _fail_cdp)
+    fake_page = SimpleNamespace(
+        url="https://shop.example/checkout",
+        evaluate=AsyncMock(side_effect=AssertionError("DOM must not run")),
+    )
+    tab = BrowserTabState(target_id="tab-dlg", page=cast("Any", fake_page))
+    baseline = SnapshotBaseline(
+        "https://shop.example/checkout",
+        "https://shop.example",
+        "Checkout",
+        (),
+        3,
+        5,
+        ("ai", True, None, 200, 12),
+    )
+    tab.snapshot_baseline = baseline
+
+    # 1. Alert with secrets in message -> redacted in both text and dialog payload; 1 ref (accept).
+    alert_dlg: Any = SimpleNamespace(
+        type="alert",
+        message="Auth Bearer supersecrettoken123 AWS AKIAIOSFODNN7EXAMPLE key sk-proj-abcdefghijklmno",
+        default_value="",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
+    record_active_dialog(tab, alert_dlg)
+    alert_snap = await capture_snapshot(tab)
+    assert cdp_called is False
+    assert tab.snapshot_baseline is baseline
+    assert alert_snap["revision"] == 3
+    assert alert_snap["diff"] is False
+    assert alert_snap["refCount"] == 1
+    assert "supersecrettoken123" not in alert_snap["snapshot"]
+    assert "AKIAIOSFODNN7EXAMPLE" not in alert_snap["snapshot"]
+    assert "sk-proj-abcdefghijklmno" not in alert_snap["snapshot"]
+    assert "supersecrettoken123" not in alert_snap["dialog"]["message"]
+    assert "Active JavaScript dialog (alert):" in alert_snap["snapshot"]
+    assert "[e1] button: OK (accept alert)" in alert_snap["snapshot"]
+    e1 = tab.ref_targets["e1"]
+    assert e1.dialog_action == "accept"
+    assert e1.is_targetable is True
+    assert e1.has_cdp_target is False
+    assert e1.needs_cdp_targeting is False
+
+    # 2. Confirm and beforeunload -> 2 refs (accept, dismiss).
+    for dlg_type in ("confirm", "beforeunload"):
+        record_active_dialog(
+            tab,
+            cast(
+                "Any",
+                SimpleNamespace(
+                    type=dlg_type,
+                    message="Leave?",
+                    default_value="",
+                    accept=AsyncMock(),
+                    dismiss=AsyncMock(),
+                ),
+            ),
+        )
+        snap = await capture_snapshot(tab)
+        assert snap["refCount"] == 2
+        assert f"[e1] button: OK (accept {dlg_type})" in snap["snapshot"]
+        assert f"[e2] button: Cancel (dismiss {dlg_type})" in snap["snapshot"]
+        assert tab.ref_targets["e1"].dialog_action == "accept"
+        assert tab.ref_targets["e2"].dialog_action == "dismiss"
+
+    # 3. Prompt with secret default_value -> redacted; staged prompt text reflected in AI & ARIA formats.
+    prompt_dlg: Any = SimpleNamespace(
+        type="prompt",
+        message="API key?",
+        default_value="sk-live-secret1234567890",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
+    active_prompt = record_active_dialog(tab, prompt_dlg)
+    prompt_snap = await capture_snapshot(tab)
+    assert prompt_snap["refCount"] == 3
+    assert "sk-live-secret1234567890" not in prompt_snap["snapshot"]
+    assert "sk-live-secret1234567890" not in prompt_snap["dialog"]["defaultValue"]
+    assert '[e1] textbox: Prompt input = "[REDACTED]"' in prompt_snap["snapshot"]
+    assert "[e2] button: OK (accept prompt)" in prompt_snap["snapshot"]
+    assert "[e3] button: Cancel (dismiss prompt)" in prompt_snap["snapshot"]
+    assert tab.ref_targets["e1"].dialog_action == "prompt_input"
+
+    active_prompt.staged_prompt_text = "alice"
+    staged_aria = await capture_snapshot(tab, snapshot_format="aria")
+    assert staged_aria["dialog"]["type"] == "prompt"
+    assert staged_aria["elements"][0]["value"] == "alice"
+
+    active_prompt.staged_prompt_text = "Bearer tok_staged_987654 sk-staged-secret123456"
+    staged_secret_ai = await capture_snapshot(tab)
+    staged_secret_aria = await capture_snapshot(tab, snapshot_format="aria")
+    for secret in ("tok_staged_987654", "sk-staged-secret123456"):
+        assert secret not in staged_secret_ai["snapshot"]
+        assert secret not in staged_secret_aria["elements"][0]["value"]
+    assert '[e1] textbox: Prompt input = "Bearer [REDACTED] [REDACTED]"' in staged_secret_ai["snapshot"]
+    assert staged_secret_aria["elements"][0]["value"] == "Bearer [REDACTED] [REDACTED]"
+    assert tab.snapshot_baseline is baseline
+
+
+@pytest.mark.asyncio
+async def test_mid_snapshot_dialog_returns_live_dialog_snapshot_instead_of_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timer-driven dialog opening mid-snapshot falls back to the live dialog snapshot instead of snapshotError."""
+    from mindroom.browser.page_act_schema import (  # noqa: PLC0415
+        capture_observation_snapshot,
+        capture_post_action_observation,
+    )
+    from mindroom.browser.page_snapshot import record_active_dialog  # noqa: PLC0415
+
+    fake_page = SimpleNamespace(url="https://example.test/mid", is_closed=lambda: False)
+    tab = BrowserTabState(target_id="tab-mid", page=cast("Any", fake_page))
+    mid_dialog: Any = SimpleNamespace(
+        type="alert",
+        message="Opened mid-snapshot",
+        default_value="",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
+
+    async def _cdp_raises_after_dialog(*_args: Any, **_kwargs: Any) -> Any:  # noqa: ANN401
+        record_active_dialog(tab, mid_dialog)
+        msg = "renderer frozen by dialog"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr("mindroom.browser.page_snapshot.capture_cdp_ax_snapshot", _cdp_raises_after_dialog)
+    snap = await capture_snapshot(tab)
+    assert snap["dialog"]["message"] == "Opened mid-snapshot"
+    assert "[e1] button: OK (accept alert)" in snap["snapshot"]
+
+    # Timeout path in capture_observation_snapshot / capture_post_action_observation also yields dialog snapshot.
+    tab.active_dialog = None
+    tab.dialog_opened_event.clear()
+
+    async def _cdp_hangs_after_dialog(*_args: Any, **_kwargs: Any) -> Any:  # noqa: ANN401
+        record_active_dialog(tab, mid_dialog)
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr("mindroom.browser.page_snapshot.capture_cdp_ax_snapshot", _cdp_hangs_after_dialog)
+    obs = await capture_observation_snapshot(tab, timeout_seconds=0.05)
+    assert obs is not None
+    assert "snapshotError" not in obs
+    assert obs["dialog"]["message"] == "Opened mid-snapshot"
+    assert "[e1] button: OK (accept alert)" in obs["snapshot"]
+
+    tab.active_dialog = None
+    tab.dialog_opened_event.clear()
+    monkeypatch.setattr("mindroom.browser.page_snapshot.capture_cdp_ax_snapshot", _cdp_raises_after_dialog)
+    post_obs = await capture_post_action_observation(tab, observation="snapshot")
+    assert "snapshotError" not in post_obs
+    assert post_obs["interruptedByDialog"] is True
+    assert post_obs["dialog"]["message"] == "Opened mid-snapshot"
+    assert "[e1] button: OK (accept alert)" in post_obs["snapshot"]
+
+
+@pytest.mark.asyncio
+async def test_drain_interrupted_task_only_reattaches_to_dialog_active_at_start() -> None:
+    """_drain_interrupted_task re-attaches only to a dialog already active at start, never a newer one."""
+    from mindroom.browser.page_snapshot import _drain_interrupted_task, record_active_dialog  # noqa: PLC0415
+
+    fake_page = SimpleNamespace(url="https://example.test/drain", is_closed=lambda: False)
+    tab = BrowserTabState(target_id="tab-drain", page=cast("Any", fake_page))
+
+    # 1. Dialog already active when drain starts -> re-attaches without cancelling.
+    existing_dlg: Any = SimpleNamespace(type="alert", message="Chained", default_value="")
+    existing_active = record_active_dialog(tab, existing_dlg)
+    blocker_1 = asyncio.Event()
+    task_1 = asyncio.create_task(blocker_1.wait())
+    await _drain_interrupted_task(task_1, tab=tab, timeout_s=0.2)
+    assert existing_active.interrupted_task is task_1
+    assert not task_1.cancelled()
+    blocker_1.set()
+    await task_1
+
+    # 2. Newer dialog opens during drain window -> task is cancelled, never hijacked onto the newer dialog.
+    tab.active_dialog = None
+    tab.dialog_opened_event.clear()
+    blocker_2 = asyncio.Event()
+    task_2 = asyncio.create_task(blocker_2.wait())
+    newer_dlg: Any = SimpleNamespace(type="alert", message="Later unrelated", default_value="")
+
+    async def _open_newer_soon() -> None:
+        await asyncio.sleep(0.02)
+        record_active_dialog(tab, newer_dlg)
+
+    opener = asyncio.create_task(_open_newer_soon())
+    await _drain_interrupted_task(task_2, tab=tab, timeout_s=0.5)
+    await opener
+    assert task_2.cancelled()
+    assert tab.active_dialog is not None
+    assert tab.active_dialog.dialog is newer_dlg
+    assert tab.active_dialog.interrupted_task is None

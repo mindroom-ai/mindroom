@@ -263,9 +263,8 @@ async def test_a_service_s_port_lies_outside_the_range_the_kernel_numbers_other_
         assert state["port"] not in _kernel_port_range()
 
 
-def _service_port_listener() -> socket.socket:
-    """Listen on an available port from this test worker's service range."""
-    ports = worker_services_module._SERVICE_PORTS
+def _service_port_listener(ports: range) -> socket.socket:
+    """Listen on an available port from the given range."""
     for port in random.sample(ports, len(ports)):
         with suppress(OSError):
             return socket.create_server(("127.0.0.1", port))
@@ -279,8 +278,9 @@ async def test_a_service_whose_first_candidate_port_another_server_holds_runs_on
 ) -> None:
     """The probe passes over the first candidate port, which another process listens on."""
     _local_port_range(monkeypatch, tmp_path, 32768, 60999)
+    ports = range(15000, 16000)  # Outside the service range other xdist workers use.
     async with _runner(tmp_path) as runner:
-        with _service_port_listener() as other, _service_port_listener() as freed:
+        with _service_port_listener(ports) as other, _service_port_listener(ports) as freed:
             taken, free = other.getsockname()[1], freed.getsockname()[1]
             freed.close()
             monkeypatch.setattr(worker_services_module, "_SERVICE_PORTS", [taken, free])
@@ -367,8 +367,9 @@ async def test_without_a_free_port_outside_the_kernel_s_range_a_service_gets_one
 def test_kernel_assigned_port_skips_a_reserved_port(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The fallback holds a rejected port open so the kernel has to pick a different one."""
     _local_port_range(monkeypatch, tmp_path, 1024, 65535)
-    with _service_port_listener() as listener:
+    with _service_port_listener(worker_services_module._SERVICE_PORTS) as listener:
         reserved = listener.getsockname()[1]
+    monkeypatch.setattr(worker_services_module, "_SERVICE_PORTS", [reserved])
 
     bind = socket.socket.bind
 

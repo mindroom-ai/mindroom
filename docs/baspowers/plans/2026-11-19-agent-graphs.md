@@ -96,7 +96,7 @@ Backend, new:
 | `src/mindroom/workflow_runs/replay.py` | Pure replay rules: digest, decision, dirty lanes, stale nodes. |
 | `src/mindroom/workflow_runs/engine.py` | `WorkflowEngine`: reserve, attempts, node dispatch and settlement, concurrency, waiting, finish, cancel, resume. |
 | `src/mindroom/workflow_runs/recovery.py` | Startup: retire inherited attempts, reconcile handles, start next attempts. |
-| `src/mindroom/workflow_runs/faults.py` | `hold(name)`: a no-op unless `MINDROOM_WORKFLOW_FAULT_DIR` is set, for the barriers of the live crash tests. |
+| `src/mindroom/script_runs/faults.py` | `hold(name)`: a no-op unless `MINDROOM_WORKFLOW_FAULT_DIR` is set, for the barriers of the live crash tests. |
 | `src/mindroom/workflow_runs/agent_nodes.py` | One agent turn as a delegation job; launch path. |
 | `src/mindroom/workflow_runs/structured.py` | Schema check, prompt suffix, JSON extraction, validation. |
 | `src/mindroom/workflow_runs/questions.py` | `ask` nodes: card, answer, rejection, `!answer`. |

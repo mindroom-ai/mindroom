@@ -145,15 +145,19 @@ class ExtensionCDPRelay:
         ]
         return self.ws_url
 
-    async def stop(self) -> None:
-        """Detach attached tabs best-effort, close any WebSocket, and stop the HTTP server."""
+    async def stop(self, *, close_agent_tabs: bool = False) -> None:
+        """Detach attached tabs best-effort (optionally closing unmarked agent tabs), close WS, and stop HTTP."""
         if self._stopped:
             return
         self._stopped = True
         self._clear_unsubs()
         if self._peer.connected:
             with suppress(Exception):
-                await self._peer.request("tabs.detachAll", {}, timeout_seconds=_DETACH_ALL_STOP_TIMEOUT_SECONDS)
+                await self._peer.request(
+                    "tabs.detachAll",
+                    {"closeAgentTabs": close_agent_tabs},
+                    timeout_seconds=_DETACH_ALL_STOP_TIMEOUT_SECONDS,
+                )
         self._pending_events.clear()
         tasks = [*self._background_tasks, *([self._event_drain_task] if self._event_drain_task else ())]
         self._event_drain_task = None

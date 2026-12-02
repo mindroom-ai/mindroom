@@ -16,6 +16,8 @@ from mindroom.authorization import (
     is_sender_allowed_for_agent_reply_in_room,
     is_sender_allowed_for_entity_replies_in_room,
     is_sender_allowed_for_responder,
+    responder_candidate_entities_from_cached_room,
+    responder_candidate_entities_with_membership_refresh,
 )
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.main import Config
@@ -26,7 +28,7 @@ from tests.access_schema_support import (
     membership_index,
     unresolved_membership_index,
 )
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.conftest import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for, test_runtime_paths
 from tests.identity_helpers import entity_ids
 
 if TYPE_CHECKING:
@@ -126,6 +128,18 @@ async def test_current_room_member_can_use_responder(tmp_path: Path) -> None:
 
     assert _allowed(sender_id, config, memberships, room_id="!talent:example.com")
     assert not _allowed(sender_id, config, memberships, room_id="!other:example.com")
+
+    # The sender has a current-room grant, but the responder listed for that room has not joined.
+    paths = runtime_paths_for(config)
+    room = nio.MatrixRoom("!talent:example.com", sender_id)
+    room.add_member(sender_id, None, None)
+    room.members_synced = True
+    client = make_matrix_client_mock(user_id=sender_id)
+    assert responder_candidate_entities_from_cached_room(room, sender_id, config, paths, memberships) == []
+    assert (
+        await responder_candidate_entities_with_membership_refresh(client, room, sender_id, config, paths, memberships)
+        == []
+    )
 
 
 @pytest.mark.asyncio

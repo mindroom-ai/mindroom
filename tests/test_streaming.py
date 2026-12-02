@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import MagicMock, patch
 
+import nio
 import pytest
 
 from mindroom import interactive
@@ -67,10 +68,11 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.identity_helpers import persist_entity_accounts
 from tests.streaming_helpers import FakeReplyRecords, reply_hooks
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Sequence
     from contextlib import AbstractAsyncContextManager
 
     from mindroom.streaming import ProgressEditPublisher
@@ -606,6 +608,35 @@ async def test_hidden_tool_calls_publish_no_trace_to_progress_callback(config: C
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("room_cached", [False, True])
+async def test_streaming_mentions_fail_closed_without_a_complete_roster(config: Config, *, room_cached: bool) -> None:
+    """A progress write must not expand absent aliases after sliding-sync invalidation or without a room."""
+    config.agents["hidden"] = AgentConfig(display_name="Hidden Agent")
+    paths = runtime_paths_for(config)
+    persist_entity_accounts(config, paths)
+    target = MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True)
+    client = make_matrix_client_mock(user_id="@mindroom_helper:localhost")
+    client.rooms = {}
+    if room_cached:
+        room = nio.MatrixRoom(target.room_id, client.user_id)
+        room.add_member(client.user_id, None, None)
+        client.rooms[target.room_id] = room
+    gateway = _FakeGateway()
+    stream = StreamingResponse(
+        target=target,
+        config=config,
+        runtime_paths=paths,
+        accumulated_text="@helper can ask @hidden now.",
+        **gateway.hooks(),
+    )
+    assert await stream._send_or_edit_message(client)
+    [op] = gateway.ops
+    assert "@hidden" in op.content["body"]
+    assert "@mindroom_hidden:localhost" not in op.content["formatted_body"]
+    assert op.content.get("m.mentions", {}).get("user_ids", []) == ([client.user_id] if room_cached else [])
+
+
+@pytest.mark.asyncio
 async def test_nonterminal_delivery_formats_off_event_loop_thread(config: Config) -> None:
     """Markdown and mention formatting should not block the stream owner's event loop."""
     delivered_content: dict[str, Any] = {}
@@ -641,6 +672,7 @@ async def test_nonterminal_delivery_formats_off_event_loop_thread(config: Config
         extra_content: dict[str, object] | None = None,
         *,
         markdown_renderer: Callable[[str], str] | None = None,
+        allowed_entity_names: Collection[str] | None = None,
     ) -> dict[str, Any]:
         format_thread_ids.append(threading.get_ident())
         return original_format(
@@ -653,6 +685,7 @@ async def test_nonterminal_delivery_formats_off_event_loop_thread(config: Config
             tool_trace=tool_trace,
             extra_content=extra_content,
             markdown_renderer=markdown_renderer,
+            allowed_entity_names=allowed_entity_names,
         )
 
     with patch("mindroom.streaming.format_message_with_mentions", new=recording_format):

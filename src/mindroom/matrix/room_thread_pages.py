@@ -13,7 +13,11 @@ from nio.responses import Response, RoomThreadsError, RoomThreadsResponse, verif
 from nio.schemas import Schemas
 
 from mindroom.constants import CALL_CONTENT_KEY, CONVERSATION_CONTENT_KEY, ROOM_THREAD_MODE_EVENT_TYPE
-from mindroom.matrix.client_visible_messages import decrypt_bundled_replacement, has_redaction_marker
+from mindroom.matrix.client_visible_messages import (
+    RawRoomEventResponse,
+    decrypt_bundled_replacement,
+    has_redaction_marker,
+)
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.state_failures import StateFailure, state_failure
@@ -177,27 +181,11 @@ async def raw_room_messages_page(
     return await _send_thread_page(client, _RawRoomMessagesResponse, method, path, room_id)
 
 
-@dataclass
-class _RawRoomEventResponse(Response):
-    """A point read that does not let nio replace Megolm events during response handling."""
-
-    event: nio.Event | BadEventType
-
-    @classmethod
-    @verify(Schemas.room_event, nio.RoomGetEventError, pass_arguments=False)
-    def from_dict(cls, parsed_dict: dict[str, Any], room_id: str) -> _RawRoomEventResponse | nio.RoomGetEventError:
-        """Keep the original wire event and any bundled relations."""
-        event = nio.Event.parse_event(parsed_dict)
-        if isinstance(event, nio.MegolmEvent):
-            event.room_id = room_id
-        return cls(event)
-
-
 async def _raw_room_event(client: nio.AsyncClient, room_id: str, event_id: str) -> nio.Event | BadEventType | None:
     """Fetch an event with current redactions, edits, and reply metadata; skip missing or ignored events."""
     method, path = nio.Api.room_get_event(client.access_token, room_id, event_id)
     try:
-        response = await _send_thread_page(client, _RawRoomEventResponse, method, path, room_id)
+        response = await _send_thread_page(client, RawRoomEventResponse, method, path, room_id)
     except RoomThreadsPageError as exc:
         if exc.errcode in ("M_NOT_FOUND", "M_SENDER_IGNORED"):
             return None

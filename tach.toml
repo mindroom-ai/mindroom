@@ -3805,14 +3805,6 @@ expose = [
 ]
 
 [[modules]]
-path = "mindroom.workflow_runs.faults"
-depends_on = []
-
-[[interfaces]]
-from = ["mindroom.workflow_runs.faults"]
-expose = ["capture", "hold"]
-
-[[modules]]
 path = "mindroom.workflow_runs.recovery"
 depends_on = [
     "mindroom.workflow_runs.models",
@@ -3970,7 +3962,6 @@ depends_on = [
     "mindroom.workers.models",
     "mindroom.workers.named",
     "mindroom.workflow_runs.agent_nodes",
-    "mindroom.workflow_runs.faults",
     "mindroom.workflow_runs.graph",
     "mindroom.workflow_runs.interactions",
     "mindroom.workflow_runs.limits",
@@ -3979,6 +3970,7 @@ depends_on = [
     "mindroom.workflow_runs.replay",
     "mindroom.workflow_runs.saved",
     "mindroom.workflow_runs.store",
+    "mindroom.script_runs.faults",
     "mindroom.script_runs.models",
     "mindroom.script_runs.store",
     "mindroom.script_runs.broker",
@@ -4088,8 +4080,8 @@ depends_on = [
     "mindroom.live_frames.subagents",
     "mindroom.live_frames.workflow",
     "mindroom.matrix.event_types",
+    "mindroom.script_runs.faults",
     "mindroom.workflow_runs.answers",
-    "mindroom.workflow_runs.faults",
     "mindroom.workflow_runs.graph",
     "mindroom.workflow_runs.interactions",
     "mindroom.workflow_runs.limits",
@@ -4381,6 +4373,8 @@ visibility = ["mindroom.custom_tools.matrix_user", "mindroom.custom_tools.matrix
 [[modules]]
 path = "mindroom.custom_tools.matrix_user_writes"
 depends_on = [
+    "mindroom.entity_resolution",
+    "mindroom.matrix.room_membership",
     "mindroom.constants",
     "mindroom.custom_tools.attachments",
     "mindroom.custom_tools.matrix_helpers",
@@ -4631,6 +4625,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.edit_regenerator"
 depends_on = [
+    "mindroom.thread_utils",
+    "mindroom.reply_turn.enrichment",
     "mindroom.entity_resolution",
     "mindroom.hooks",
     "mindroom.matrix.client_visible_messages",
@@ -5626,6 +5622,9 @@ depends_on = [
 [[modules]]
 path = "mindroom.reply_turn.enrichment"
 depends_on = [
+    "mindroom.contacts.turns",
+    "mindroom.authorization",
+    "mindroom.managed_room_notice",
     "mindroom.constants",
     "mindroom.entity_resolution",
     "mindroom.history.interrupted_replay",
@@ -5639,11 +5638,17 @@ depends_on = [
     "mindroom.user_turn_time",
     "mindroom.dispatch_source",
 ]
-visibility = ["mindroom.response_runner", "mindroom.approval.continuation_runner"]
+visibility = [
+    "mindroom.response_runner",
+    "mindroom.approval.continuation_runner",
+    "mindroom.response_payload_preparation",
+    "mindroom.edit_regenerator",
+]
 
 [[interfaces]]
 from = ["mindroom.reply_turn.enrichment"]
 expose = [
+    "absent_mentioned_entities_items",
     "interrupted_attempt_model_prompt",
     "matrix_message_target_item",
     "merge_fork_parent_display_names",
@@ -6729,6 +6734,7 @@ visibility = [
 [[modules]]
 path = "mindroom.ingress_validation"
 depends_on = [
+    "mindroom.matrix.visible_body",
     "mindroom.constants",
     "mindroom.contacts.turns",
     "mindroom.entity_resolution",
@@ -7428,6 +7434,7 @@ depends_on = [
     "mindroom.tool_system.events",
 ]
 visibility = [
+    "mindroom.response_payload_preparation",
     "mindroom.api.openai_request_parsing",
     "mindroom.approval.continuation_runner",
     "mindroom.custom_tools.matrix_conversation_operations",
@@ -7456,6 +7463,8 @@ depends_on = [
     "mindroom.constants",
 ]
 visibility = [
+    "mindroom.ingress_validation",
+    "mindroom.dispatch_handoff",
     "mindroom.approval.inbound",
     "mindroom.custom_tools.matrix_user_reads",
     "mindroom.matrix.client_visible_messages",
@@ -7982,7 +7991,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.conversation_resolver"
 depends_on = [
-    "mindroom.constants",
     "mindroom.entity_resolution",
     "mindroom.hooks",
     "mindroom.matrix.thread_history_result",
@@ -9625,6 +9633,7 @@ visibility = ["mindroom.streaming"]
 [[modules]]
 path = "mindroom.streaming"
 depends_on = [
+    "mindroom.matrix.room_membership",
     "mindroom.ai_run_metadata",
     "mindroom.constants",
     "mindroom.tool_system.context_bound_streams",
@@ -9639,6 +9648,7 @@ depends_on = [
     "mindroom.matrix.large_messages",
     "mindroom.matrix.mentions",
     "mindroom.matrix.message_builder",
+    "mindroom.matrix.utf16",
     "mindroom.live_frames.frames",
     "mindroom.live_frames.publisher",
     "mindroom.live_frames.transport",
@@ -9807,7 +9817,9 @@ visibility = ["mindroom.turns.ingress"]
 [[modules]]
 path = "mindroom.response_payload_preparation"
 depends_on = [
-    "mindroom.constants",
+    "mindroom.matrix.client_visible_messages",
+    "mindroom.thread_utils",
+    "mindroom.reply_turn.enrichment",
     "mindroom.inbound_turn_normalizer",
     "mindroom.matrix.thread_history_result",
     "mindroom.reply_turn.request",
@@ -9856,7 +9868,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.matrix.room_membership"
-depends_on = ["mindroom.matrix.joined_members", "mindroom.logging_config"]
+depends_on = ["mindroom.entity_resolution", "mindroom.matrix.joined_members", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.matrix.thread_fork_access"
@@ -10940,6 +10952,7 @@ from = ["mindroom.matrix.voice_message"]
 
 [[interfaces]]
 expose = [
+    "RawRoomEventResponse",
     "ResolvedVisibleMessage",
     "bundled_replacement_candidates",
     "decrypt_bundled_replacement",
@@ -10948,6 +10961,7 @@ expose = [
     "has_redaction_marker",
     "is_visible_room_message",
     "message_preview",
+    "latest_visible_sources",
     "replace_visible_message",
     "resolve_visible_event_source",
     "resolve_latest_visible_messages",
@@ -12527,7 +12541,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.live_frames.frames"
-depends_on = ["mindroom.redaction"]
+depends_on = ["mindroom.matrix.utf16", "mindroom.redaction"]
 
 [[modules]]
 path = "mindroom.live_frames.publisher"
@@ -12555,7 +12569,7 @@ path = "mindroom.live_frames.workflow"
 depends_on = [
     "mindroom.live_frames.subagents",
     "mindroom.matrix.event_types",
-    "mindroom.workflow_runs.faults",
+    "mindroom.script_runs.faults",
     "mindroom.workflow_runs.graph",
     "mindroom.workflow_runs.models",
     "mindroom.live_frames.frames",
@@ -18327,11 +18341,16 @@ depends_on = [
     "mindroom.matrix.inline_media",
     "mindroom.matrix.media",
     "mindroom.matrix.message_builder",
+    "mindroom.matrix.utf16",
     "mindroom.matrix_identifiers",
     "mindroom.tool_system.events",
-    "mindroom.live_frames.frames",
     "mindroom.logging_config",
 ]
+
+[[modules]]
+path = "mindroom.matrix.utf16"
+depends_on = []
+visibility = ["mindroom.live_frames.frames", "mindroom.matrix.large_messages", "mindroom.streaming"]
 
 [[modules]]
 path = "mindroom.matrix.legacy_media_edits"
@@ -18356,6 +18375,7 @@ depends_on = ["mindroom.matrix.room_membership"]
 [[modules]]
 path = "mindroom.matrix.mentions"
 depends_on = [
+    "mindroom.matrix.room_membership",
     "mindroom.entity_resolution",
     "mindroom.matrix.identity",
     "mindroom.matrix.message_builder",
@@ -18892,6 +18912,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.dispatch_handoff"
 depends_on = [
+    "mindroom.matrix.visible_body",
     "mindroom.attachments.storage",
     "mindroom.constants",
     "mindroom.matrix.media",
@@ -19172,6 +19193,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.failure_text",
     "mindroom.runtime_resolution",
+    "mindroom.script_runs.faults",
     "mindroom.script_runs.launch_contract",
     "mindroom.script_runs.models",
     "mindroom.script_runs.policy",
@@ -19188,8 +19210,21 @@ depends_on = [
     "mindroom.tool_system.toolkits",
     "mindroom.tool_system.worker_proxy_client",
     "mindroom.tool_system.worker_routing",
-    "mindroom.workflow_runs.faults",
 ]
+
+[[modules]]
+path = "mindroom.script_runs.faults"
+depends_on = []
+visibility = [
+    "mindroom.live_frames.workflow",
+    "mindroom.script_runs.broker",
+    "mindroom.workflow_runs.nodes",
+    "mindroom.workflow_runs.view",
+]
+
+[[interfaces]]
+from = ["mindroom.script_runs.faults"]
+expose = ["capture", "hold"]
 
 [[modules]]
 path = "mindroom.script_runs.manager"
@@ -19332,6 +19367,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.thread_utils"
 depends_on = [
+    "mindroom.contacts.turns",
     "mindroom.dispatch_source",
     "mindroom.authorization",
     "mindroom.constants",

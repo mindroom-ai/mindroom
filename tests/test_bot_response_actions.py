@@ -42,6 +42,7 @@ from tests.bot_helpers import (
     _runtime_bound_config,
     make_mock_agent_user,
     make_test_agent_bot,
+    resolve_response_action_for_test,
 )
 from tests.conftest import (
     TEST_PASSWORD,
@@ -110,7 +111,8 @@ class TestAgentBot(AgentBotTestBase):
         bot.client = make_matrix_client_mock(user_id=bot.matrix_id.full_id)
 
         with patch("mindroom.turn_policy.decide_team_formation", return_value=TeamResolution.none()) as mock_decide:
-            await bot._turn_policy._resolve_response_action(
+            await resolve_response_action_for_test(
+                bot._turn_policy,
                 _policy_dispatch(bot, room, context, "@alice:localhost", "help me"),
                 room,
                 has_active_response_for_target=bot._response_runner.lifecycle_coordinator.has_active_response_for_target,
@@ -170,7 +172,8 @@ class TestAgentBot(AgentBotTestBase):
                 return_value=AgentResponseDecision(True),
             ) as mock_decide_agent_response,
         ):
-            action = await bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                bot._turn_policy,
                 _policy_dispatch(bot, room, context, "@user:localhost", "help me"),
                 room,
                 has_active_response_for_target=bot._response_runner.lifecycle_coordinator.has_active_response_for_target,
@@ -232,7 +235,8 @@ class TestAgentBot(AgentBotTestBase):
             "mindroom.turn_policy.decide_agent_response",
             return_value=AgentResponseDecision(True),
         ) as mock_decide_agent_response:
-            action = await bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                bot._turn_policy,
                 _policy_dispatch(bot, room, context, "@alice:localhost", "calculator and general, help"),
                 room,
                 has_active_response_for_target=bot._response_runner.lifecycle_coordinator.has_active_response_for_target,
@@ -292,7 +296,8 @@ class TestAgentBot(AgentBotTestBase):
             "mindroom.turn_policy.decide_agent_response",
             return_value=AgentResponseDecision(True),
         ) as mock_decide_agent_response:
-            action = await bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                bot._turn_policy,
                 _policy_dispatch(bot, room, context, "@user:localhost", "general and research, help"),
                 room,
                 has_active_response_for_target=bot._response_runner.lifecycle_coordinator.has_active_response_for_target,
@@ -350,7 +355,8 @@ class TestAgentBot(AgentBotTestBase):
             "mindroom.turn_policy.decide_agent_response",
             return_value=AgentResponseDecision(True),
         ) as mock_decide_agent_response:
-            action = await bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                bot._turn_policy,
                 _policy_dispatch(bot, room, context, "@user:localhost", "alpha and calculator, help"),
                 room,
                 has_active_response_for_target=bot._response_runner.lifecycle_coordinator.has_active_response_for_target,
@@ -411,7 +417,8 @@ class TestAgentBot(AgentBotTestBase):
             "mindroom.turn_policy.decide_agent_response",
             return_value=AgentResponseDecision(True),
         ) as mock_decide_agent_response:
-            action = await bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                bot._turn_policy,
                 _policy_dispatch(bot, room, context, "@alice:localhost", "calculator and general, help"),
                 room,
                 has_active_response_for_target=bot._response_runner.lifecycle_coordinator.has_active_response_for_target,
@@ -461,7 +468,8 @@ class TestAgentBot(AgentBotTestBase):
         )
 
         with patch("mindroom.turn_policy.decide_team_formation", new=MagicMock(return_value=TeamResolution.none())):
-            action = await bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                bot._turn_policy,
                 _policy_dispatch(bot, room, context, "@bob:localhost", "can someone help?"),
                 room,
                 has_active_response_for_target=bot._response_runner.lifecycle_coordinator.has_active_response_for_target,
@@ -506,7 +514,8 @@ class TestAgentBot(AgentBotTestBase):
             has_non_agent_mentions=False,
         )
 
-        action = await bot._turn_policy._resolve_response_action(
+        action = await resolve_response_action_for_test(
+            bot._turn_policy,
             _policy_dispatch(bot, room, context, "@bob:localhost", "calculator, help"),
             room,
             has_active_response_for_target=bot._response_runner.lifecycle_coordinator.has_active_response_for_target,
@@ -551,7 +560,8 @@ class TestAgentBot(AgentBotTestBase):
             has_non_agent_mentions=False,
         )
 
-        action = await bot._turn_policy._resolve_response_action(
+        action = await resolve_response_action_for_test(
+            bot._turn_policy,
             _policy_dispatch(
                 bot,
                 room,
@@ -619,7 +629,8 @@ class TestAgentBot(AgentBotTestBase):
             has_non_agent_mentions=False,
         )
 
-        action = await bot._turn_policy._resolve_response_action(
+        action = await resolve_response_action_for_test(
+            bot._turn_policy,
             _policy_dispatch(bot, room, context, "@bob:localhost", "ops, help"),
             room,
             has_active_response_for_target=bot._response_runner.lifecycle_coordinator.has_active_response_for_target,
@@ -695,7 +706,8 @@ class TestAgentBot(AgentBotTestBase):
                 return_value=AgentResponseDecision(True),
             ) as mock_decide_agent_response,
         ):
-            action = await bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                bot._turn_policy,
                 _policy_dispatch(bot, room, context, "@user:localhost", "alpha and calculator, help"),
                 room,
                 has_active_response_for_target=bot._response_runner.lifecycle_coordinator.has_active_response_for_target,
@@ -773,7 +785,8 @@ class TestAgentBot(AgentBotTestBase):
                 return_value=AgentResponseDecision(True),
             ) as mock_decide_agent_response,
         ):
-            action = await bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                bot._turn_policy,
                 _policy_dispatch(bot, room, context, "@user:localhost", "alpha and calculator, help"),
                 room,
                 has_active_response_for_target=bot._response_runner.lifecycle_coordinator.has_active_response_for_target,
@@ -834,7 +847,8 @@ class TestAgentBot(AgentBotTestBase):
             "mindroom.turn_policy.decide_agent_response",
             return_value=AgentResponseDecision(True),
         ) as mock_decide_agent_response:
-            action = await bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                bot._turn_policy,
                 _policy_dispatch(bot, room, context, "@user:localhost", "alpha and calculator, help"),
                 room,
                 has_active_response_for_target=bot._response_runner.lifecycle_coordinator.has_active_response_for_target,
@@ -894,7 +908,8 @@ class TestAgentBot(AgentBotTestBase):
                 return_value=AgentResponseDecision(False),
             ) as mock_decide_agent_response,
         ):
-            action = await bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                bot._turn_policy,
                 _policy_dispatch(bot, room, context, "@user:localhost", "help me"),
                 room,
                 has_active_response_for_target=bot._response_runner.lifecycle_coordinator.has_active_response_for_target,
@@ -982,7 +997,8 @@ class TestAgentBot(AgentBotTestBase):
                 return_value=AgentResponseDecision(False),
             ) as mock_decide_agent_response,
         ):
-            action = await bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                bot._turn_policy,
                 PreparedDispatch(
                     requester_user_id="@user:localhost",
                     context=context,
@@ -1060,7 +1076,8 @@ class TestAgentBot(AgentBotTestBase):
         )
 
         with patch("mindroom.turn_policy.decide_team_formation", new=MagicMock(return_value=TeamResolution.none())):
-            action = await bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                bot._turn_policy,
                 PreparedDispatch(
                     requester_user_id="@user:localhost",
                     context=context,
@@ -1122,7 +1139,8 @@ class TestAgentBot(AgentBotTestBase):
             origin=message_origin(sender_id="@user:localhost", requester_id="@user:localhost", source_kind="live"),
         )
 
-        action = await bot._turn_policy._resolve_response_action(
+        action = await resolve_response_action_for_test(
+            bot._turn_policy,
             PreparedDispatch(
                 requester_user_id="@user:localhost",
                 context=context,
@@ -1200,7 +1218,8 @@ class TestAgentBot(AgentBotTestBase):
                 return_value=AgentResponseDecision(False),
             ) as mock_decide_agent_response,
         ):
-            action = await bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                bot._turn_policy,
                 PreparedDispatch(
                     requester_user_id="@user:localhost",
                     context=context,
@@ -1292,7 +1311,7 @@ class TestAgentBot(AgentBotTestBase):
             envelope=envelope,
         )
 
-        plan = await bot._turn_policy._plan_routing(room, dispatch)
+        plan = await bot._turn_policy._plan_routing(room, dispatch, has_explicit_team_request=False)
 
         assert plan is not None
         assert plan.kind == "route"
@@ -1391,7 +1410,8 @@ class TestAgentBot(AgentBotTestBase):
                 return_value=AgentResponseDecision(False),
             ) as mock_decide_agent_response,
         ):
-            action = await bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                bot._turn_policy,
                 _policy_dispatch(bot, room, context, "@bas:localhost", "I fixed two issues"),
                 room,
                 has_active_response_for_target=bot._response_runner.lifecycle_coordinator.has_active_response_for_target,
@@ -1455,7 +1475,8 @@ class TestAgentBot(AgentBotTestBase):
             requires_model_history_refresh=True,
         )
 
-        action = await bot._turn_policy._resolve_response_action(
+        action = await resolve_response_action_for_test(
+            bot._turn_policy,
             _policy_dispatch(bot, room, context, "@bas:localhost", "Follow-up"),
             room,
             has_active_response_for_target=bot._response_runner.lifecycle_coordinator.has_active_response_for_target,
@@ -1522,7 +1543,8 @@ class TestAgentBot(AgentBotTestBase):
             "mindroom.turn_policy.decide_agent_response",
             return_value=AgentResponseDecision(True),
         ) as mock_decide_agent_response:
-            action = await bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                bot._turn_policy,
                 _policy_dispatch(bot, room, context, "@bas:localhost", "Follow-up"),
                 room,
                 has_active_response_for_target=bot._response_runner.lifecycle_coordinator.has_active_response_for_target,
@@ -1588,7 +1610,8 @@ class TestAgentBot(AgentBotTestBase):
             "mindroom.turn_policy.decide_agent_response",
             return_value=AgentResponseDecision(True),
         ) as mock_decide_agent_response:
-            action = await bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                bot._turn_policy,
                 _policy_dispatch(bot, room, context, "@bas:localhost", "Follow-up"),
                 room,
                 has_active_response_for_target=bot._response_runner.lifecycle_coordinator.has_active_response_for_target,
@@ -1672,6 +1695,6 @@ class TestAgentBot(AgentBotTestBase):
             envelope=_hook_envelope(body="Follow-up", source_event_id=event.event_id, target=dispatch_target),
         )
 
-        plan = await bot._turn_policy._plan_routing(room, dispatch)
+        plan = await bot._turn_policy._plan_routing(room, dispatch, has_explicit_team_request=False)
 
         assert plan == DispatchPlan(kind="ignore")

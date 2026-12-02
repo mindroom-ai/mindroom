@@ -166,18 +166,25 @@ jobs:
             echo "SPARKLE_PUBLIC_ED_KEY repository variable is required to enable Sparkle updates." >&2
             exit 1
           fi
-          if [[ -n "$MACOS_PROVISIONING_PROFILE_BASE64" ]]; then
-            export PROVISIONING_PROFILE="$RUNNER_TEMP/mindroom.provisionprofile"
-            python3 - <<'PY'
+          if [[ -z "${MACOS_PROVISIONING_PROFILE_BASE64:-}" ]]; then
+            echo "MACOS_PROVISIONING_PROFILE_BASE64 repository secret is required for macOS Full Control." >&2
+            exit 1
+          fi
+          export PROVISIONING_PROFILE="$RUNNER_TEMP/mindroom.provisionprofile"
+          python3 - <<'PY'
           import base64
           import os
           from pathlib import Path
 
-          Path(os.environ["PROVISIONING_PROFILE"]).write_bytes(base64.b64decode(os.environ["MACOS_PROVISIONING_PROFILE_BASE64"]))
+          encoded_profile = "".join(os.environ["MACOS_PROVISIONING_PROFILE_BASE64"].split())
+          try:
+              profile = base64.b64decode(encoded_profile, validate=True)
+          except ValueError:
+              raise SystemExit("MACOS_PROVISIONING_PROFILE_BASE64 must be valid base64.") from None
+          if not profile:
+              raise SystemExit("MACOS_PROVISIONING_PROFILE_BASE64 decoded to an empty provisioning profile.")
+          Path(os.environ["PROVISIONING_PROFILE"]).write_bytes(profile)
           PY
-          else
-            echo "::warning::MACOS_PROVISIONING_PROFILE_BASE64 is not set; MindRoom.app will build without Data Protection Keychain entitlements and Full Control will fail closed."
-          fi
           NOTARIZE=1 macos/build-macos-app.sh --dmg
           ditto -c -k --keepParent dist/macos/MindRoom.app dist/macos/MindRoom.zip
       # Notarizing MindRoom.dmg notarizes every nested Mach-O binary by CDHash,

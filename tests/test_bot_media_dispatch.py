@@ -97,6 +97,7 @@ def _assert_ready_voice_claim_handoff(ready_event: ReadyPendingEvent | None, lan
 
 def _synced_room(own_user_id: str) -> nio.MatrixRoom:
     room = nio.MatrixRoom("!test:localhost", own_user_id)
+    room.add_member(own_user_id, None, None)
     room.members_synced = True
     return room
 
@@ -712,8 +713,7 @@ class TestAgentBot(AgentBotTestBase):
         install_generate_response_mock(bot, generate_response)
         _replace_turn_policy_deps(bot, resolver=bot._conversation_resolver)
 
-        room = MagicMock()
-        room.room_id = "!test:localhost"
+        room = _synced_room(bot.matrix_id.full_id)
 
         event = _room_image_event(sender="@user:localhost", event_id="$img_event_history", body="photo.png")
         event.source = {
@@ -1558,8 +1558,7 @@ class TestAgentBot(AgentBotTestBase):
         generate_response = AsyncMock(return_value="$response")
         install_generate_response_mock(bot, generate_response)
 
-        room = MagicMock()
-        room.room_id = "!test:localhost"
+        room = _synced_room(bot.matrix_id.full_id)
 
         event = _room_file_event(sender="@user:localhost", event_id="$file_event", body="report.pdf")
         event.url = "mxc://localhost/report"

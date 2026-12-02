@@ -15,6 +15,7 @@ from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.thread_utils import RoomMentionAnalysis
 from tests.bot_helpers import make_test_agent_bot
 from tests.conftest import (
     TEST_PASSWORD,
@@ -332,7 +333,7 @@ class TestDMIntegration:
                 "fetch_thread_history",
                 return_value=thread_history_result([], is_full_history=True),
             ),
-            patch("mindroom.conversation_resolver.check_agent_mentioned", return_value=([], False, False)),
+            patch("mindroom.conversation_resolver.analyze_message_mentions", return_value=RoomMentionAnalysis.empty()),
             patch("mindroom.matrix.event_info.EventInfo.from_event") as mock_thread_info,
         ):
             # Mock thread info to return no thread
@@ -422,7 +423,7 @@ class TestDMIntegration:
                 "fetch_thread_history",
                 return_value=thread_history_result([], is_full_history=True),
             ),
-            patch("mindroom.conversation_resolver.check_agent_mentioned", return_value=([], False, False)),
+            patch("mindroom.conversation_resolver.analyze_message_mentions", return_value=RoomMentionAnalysis.empty()),
             patch("mindroom.matrix.event_info.EventInfo.from_event") as mock_thread_info,
         ):
             # Mock thread info to return no thread

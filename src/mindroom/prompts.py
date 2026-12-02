@@ -86,7 +86,9 @@ _MATRIX_CONVERSATION_GUIDE = (
     "Your own prior replies are normal assistant messages. "
     "Grouped `<messages>` or `<queued_messages>` are one turn — reply once."
 )
-_MATRIX_MENTION_GUIDE = "Mention users by full Matrix ID (e.g. `@alice:example.org`), never just the localpart."
+_MATRIX_MENTION_GUIDE = (
+    "Mention users by full Matrix ID unbackticked (e.g. @alice:example.org), never just the localpart."
+)
 
 # The agent's identity in a Matrix chatroom.
 AGENT_IDENTITY_CONTEXT_TEMPLATE = f"""## Your Identity

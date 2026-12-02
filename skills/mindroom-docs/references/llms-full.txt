@@ -3453,15 +3453,16 @@ Private agents, and agents that can reach a private agent through `delegate_to`,
 
 MindRoom forms a team without any `teams:` entry when:
 
-1. **Several agents are tagged in one message**, for example `@code @research analyze this`.
+1. **At least two distinct agents are tagged in one message**, for example `@code @research analyze this`.
 2. **An untagged follow-up in a single-person thread** where multiple eligible agents have participated, if the room steward selects a team rather than one responder.
 3. **An untagged message in the main timeline of a DM room** that contains several agents.
 
-Tagging exactly one agent gets a reply from that agent alone.
+Tagging exactly one joined agent asks that agent alone to reply.
 Earlier mentions alone do not count as participation, and the steward can choose to continue the last ad hoc team without adding other participants.
 Threads where two or more people have posted never form a team from earlier thread context; tag the agents again in the current message (see [Multi-Human Thread Protection](https://docs.mindroom.chat/configuration/threads/#multi-human-thread-protection)).
 
-If any tagged agent cannot take part, for example because it is not in the room or not available to you, MindRoom replies with the reason instead of forming a partial team, such as `Team request includes agent 'code' that is not available to you in this room.`
+An off-room agent counts toward an explicit request only if you can address it outside this room.
+If any agent in the request cannot take part, for example because it is not in the room or not available to you, MindRoom replies with the reason instead of forming a partial team, such as `Team request includes agent 'code' that is not available to you in this room.`
 For untagged messages in a thread or a DM room, unavailable agents are left out, and if only one eligible participant remains it answers alone.
 
 The configured [router judgment](https://docs.mindroom.chat/configuration/judgments/#where-judgments-are-used), or `router.model` if no judgment is configured, tries to pick `coordinate` for distinct subtasks and `collaborate` for shared work or multiple perspectives.
@@ -3470,7 +3471,7 @@ Ad hoc teams take their history and compaction settings from `defaults`; see [Te
 
 # Routing
 
-Routing picks which agent or team answers a message that mentions no one.
+Routing picks which agent or team answers a message when no joined participant or explicit team request already determines who should answer.
 No account needs inviting for it: agents work in any room they are in, and the agent a person talks to posts its own approval cards, voice transcripts and command replies.
 Configure routing under `router:` to choose its model, whose messages are routed, and an optional [judgment backend](https://docs.mindroom.chat/configuration/judgments/#judgment-backends) for responder selection.
 
@@ -3510,9 +3511,9 @@ The MindRoom account stays in the rooms it already joined.
 
 ## How Routing Works
 
-When a message mentions no agent or team, MindRoom first finds the responders the sender may address in that room.
+When a message is not addressed to a joined participant and does not explicitly request an [ad hoc team](https://docs.mindroom.chat/configuration/teams/#ad-hoc-teams), MindRoom finds the responders the sender may address in that room.
 
-- In configured rooms, candidates are the agents and teams that list the room in `rooms`.
+- In configured rooms, candidates are the joined agents and teams that list the room in `rooms`.
 - In any other room, candidates are the MindRoom agents and teams currently joined to the room.
 - Either way, candidates the sender is not allowed to address are removed.
 
@@ -3534,7 +3535,7 @@ A short follow-up usually stays with the last responder; a joint reply is reserv
 If judgment fails or abstains, the most recent eligible responder (including a team) answers, or the last candidate in participation order when there is no prior responder.
 Tag an agent to choose it directly, or tag multiple agents to explicitly form a team.
 If no candidate fits the message, nobody answers; mention an agent or team to get an answer.
-Mentioning an agent or team with `@name` always bypasses routing, but the entity still answers only if it is in the room, listed for that room in its `rooms` when the room is configured, and allowed by its `access`.
+Mentioning a joined agent or team with `@name` bypasses routing, but the entity still answers only if it is listed for that room in its `rooms` when the room is configured and allowed by its `access`.
 An entity invited into a configured room that does not list it posts a note when it joins, and repeats that note instead of answering when it alone is mentioned there: the room's agents are managed in the MindRoom configuration, so talk to the entity in a new room it is invited to.
 A request that mentions several entities gets the same explanation when every entity it cannot use is such an invited, unlisted entity.
 The note speaks only to people the entity's `access` admits and names the room's agents they can ask instead.
@@ -3651,7 +3652,7 @@ rooms:
     reply_mode: mentions
 ```
 
-A message that mentions an agent or team is answered the same way in both modes, and mentions count as described in [Multi-Human Thread Protection](#multi-human-thread-protection).
+A message that mentions a joined agent or team is answered the same way in both modes, and mentions count as described in [Multi-Human Thread Protection](#multi-human-thread-protection).
 Editing a message that got no answer to add a mention does not get one; send a new message that mentions the agent or team. A message still waiting behind a reply in progress is read with its latest edit, so an edit there that adds a mention does count.
 Scheduled tasks, hooks, and external triggers are not affected, and a direct-message room follows its reply mode like any other room.
 With `thread_mode: room`, every message is room-level, so each one needs a mention in a `mentions` room.
@@ -3734,8 +3735,9 @@ The rules are:
 
 MindRoom reads a message's mentions from `m.mentions.user_ids`, or when that is empty from HTML mention pills in `formatted_body`, or otherwise from plain `@name` text in the body, so bridged messages without mention metadata still count.
 A hook or tool send with [`mentions`](https://docs.mindroom.chat/hooks/#sending-messages) mentions only the users listed there, and one with `wake_mentioned=False` mentions none of the agents it names.
-Mentions of users who are not in the room or only invited do not suppress normal responses.
-Mentioning a configured agent that has not joined the room still counts as an explicit mention for the other agents.
+Mentioning someone who has not joined the room, even if invited, does not suppress normal replies or start a conversation in `mentions` mode.
+An agent you can address outside the room may still count toward an explicit [ad hoc team request](https://docs.mindroom.chat/configuration/teams/#ad-hoc-teams); a command explicitly addressed to an absent agent is not run by another agent.
+If another agent answers, it receives a note when the message mentions an absent agent or team you can use.
 
 A thread MindRoom cannot read in full, because it holds more than 2,000 messages or 16 MiB of stored content or because reading it failed, is not continued from an untagged message when the room has more than one possible responder, unless an agent is still answering there; mention the agent or team to continue it.
 In a `mentions` room such a thread needs a mention even when the room has one possible responder.
@@ -3808,7 +3810,7 @@ Each decision logs `Participation judged` with `judge=decisions` when the judgme
 
 When another human message arrives while an agent is responding, MindRoom normally sends the agent a wrap-up notice after its current tool batch, asking it to stop making new tool calls and summarize its progress.
 A "thanks" or "is this still running?" can therefore cut a long task short.
-These messages send the agent no wrap-up notice and get no ⏳ reaction from it: one that mentions only other agents or people who have joined the room (unless it asks for a team the agent answers for), and one outside any thread that a `mentions` room leaves unanswered, because it mentions no agent or team (see [Reply Mode](#reply-mode)).
+These messages send the agent no wrap-up notice and get no ⏳ reaction from it: one that mentions only other agents or people who have joined the room (unless it asks for a team the agent answers for), and one outside any thread that a `mentions` room leaves unanswered, because it mentions no joined agent or team (see [Reply Mode](#reply-mode)).
 A person's edit of a text message still waiting in the coalescing queue decides it again, though a ⏳ already on it stays; an edited media caption, or a message not yet queued, is not decided again.
 A running agent hears of a voice message only once it is transcribed, so a voice message for someone else sends no notice and gets no ⏳.
 Set `defaults.mid_turn` or `agents.<name>.mid_turn` to let a judge decide whether the queued messages can wait until the task finishes.
@@ -13969,6 +13971,7 @@ On both targets, `snapshot()` returns `ai` or `aria` format with a full element 
 `open`, `navigate`, and interactive `act` calls default to `observation="snapshot"`, settling the page and returning `snapshot`, `refCount`, `url`, `title`, `diff`, and `revision` in the same tool response — full snapshots on `open` and `navigate`, and compact incremental diffs on `act` (pass `observation="none"` to omit; `evaluate` and `close` default to `observation="none"`, and `evaluate` still accepts explicit `observation="snapshot"`).
 On `target="desktop"`, `open` creates new tabs in the background by default without stealing active tab or window focus; pass `focus=True` on `open` (or call `action="focus"`) to bring a tab to the foreground.
 When a ref-based `act` fails because a ref is stale, missing, or detached, MindRoom refreshes the page snapshot and attaches the current refs directly to the error so the agent can recover on the next call.
+When a JavaScript dialog (`alert`, `confirm`, `prompt`, or `beforeunload`) opens, MindRoom returns immediately with the dialog details and synthetic snapshot refs so you can answer it via `act()` (`click`, `fill`/`type`, or `press` `Enter`/`Escape`) or `browser_control(action="dialog")` (which also still pre-arms the next dialog when none is open).
 Form interactions automatically handle controlled inputs, `contenteditable` editors, visually hidden checkboxes and radios, and open `<select>` menus.
 A host-target call that has not finished after 120 seconds fails with an error and the reply continues, but work it already sent to the page, such as a running script or a pending upload, may keep going.
 After such a failure, check the tab with `tabs()`: close it with `close()` if it is marked unresponsive, and otherwise take a new `snapshot()` before acting on it again.

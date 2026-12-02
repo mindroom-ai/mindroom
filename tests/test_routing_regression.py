@@ -48,7 +48,7 @@ from tests.access_schema_support import with_current_room_member_access
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
 )
-from tests.bot_helpers import _room_send_response, make_test_agent_bot
+from tests.bot_helpers import _room_send_response, make_test_agent_bot, resolve_response_action_for_test
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     TEST_PASSWORD,
@@ -1589,7 +1589,8 @@ class TestRoutingRegression:
                 return_value=AgentResponseDecision(True),
             ) as mock_decide_agent_response,
         ):
-            action = await alpha_bot._turn_policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                alpha_bot._turn_policy,
                 _policy_dispatch(
                     agent_name=alpha_bot.agent_name,
                     room_id=room.room_id,
@@ -1660,7 +1661,8 @@ class TestRoutingRegression:
             has_non_agent_mentions=False,
         )
 
-        action = await bot._turn_policy._resolve_response_action(
+        action = await resolve_response_action_for_test(
+            bot._turn_policy,
             _policy_dispatch(
                 agent_name=bot.agent_name,
                 room_id=room.room_id,
@@ -2124,8 +2126,10 @@ class TestRoutingRegression:
         research_bot.client.room_send.return_value = mock_send_response
 
         # Create room
-        mock_room = MagicMock()
-        mock_room.room_id = test_room_id
+        mock_room = nio.MatrixRoom(test_room_id, research_bot.matrix_id.full_id)
+        mock_room.add_member(research_bot.matrix_id.full_id, None, None)
+        mock_room.add_member(router_bot.matrix_id.full_id, None, None)
+        mock_room.members_synced = True
 
         # Simulate router message from router agent mentioning research
         # The router sends its messages

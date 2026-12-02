@@ -10,6 +10,7 @@ import json
 import sqlite3
 import sys
 import threading
+from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -992,20 +993,30 @@ async def test_waiter_returns_when_the_pass_that_ended_its_run_timed_out_at_the_
 @pytest.mark.asyncio
 async def test_store_writes_wait_for_the_database_lock_off_the_event_loop(stack: WorkflowStack) -> None:
     """Another writer holding the database delays a log line and a node, and never the loop that serves every run."""
-    other_writer = sqlite3.connect(stack.store.database_path, isolation_level=None, check_same_thread=False)
-    other_writer.execute("BEGIN IMMEDIATE")
-    release = threading.Timer(0.5, other_writer.execute, ("COMMIT",))
-    release.start()
+    loop = asyncio.get_running_loop()
+    started, release_lock = asyncio.Event(), threading.Event()
+
+    def hold_lock() -> None:
+        with closing(sqlite3.connect(stack.store.database_path, isolation_level=None)) as other_writer:
+            other_writer.execute("BEGIN IMMEDIATE")
+            loop.call_soon_threadsafe(started.set)
+            assert release_lock.wait(timeout=5.0), "The event loop did not release the database write lock"
+            other_writer.execute("COMMIT")
+
     ticks = 0
 
     async def tick() -> None:
         nonlocal ticks
-        while True:
+        await started.wait()
+        for _ in range(10):
             await asyncio.sleep(0.01)
             ticks += 1
+        release_lock.set()
 
+    writer = asyncio.create_task(asyncio.to_thread(hold_lock))
     ticker = asyncio.create_task(tick())
     try:
+        await asyncio.wait_for(started.wait(), timeout=5)
         await asyncio.gather(
             nodes_module.append_log(stack.engine, stack.attempt, "The tide is in."),
             *(stack.submit("@0", "tool", _APPEND) for _ in range(2)),
@@ -1013,9 +1024,9 @@ async def test_store_writes_wait_for_the_database_lock_off_the_event_loop(stack:
         ticks_while_waiting = ticks
         assert await stack.result("@0", "tool", _APPEND) == "appended"
     finally:
+        release_lock.set()
         ticker.cancel()
-        release.join()
-        other_writer.close()
+        await writer
 
     assert ticks_while_waiting >= 10
     assert (stack.store.log(stack.run_id), stack.counting_tool.lines) == (["The tide is in."], ["a"])

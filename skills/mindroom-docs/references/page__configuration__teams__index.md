@@ -60,15 +60,16 @@ Private agents, and agents that can reach a private agent through `delegate_to`,
 
 MindRoom forms a team without any `teams:` entry when:
 
-1. **Several agents are tagged in one message**, for example `@code @research analyze this`.
+1. **At least two distinct agents are tagged in one message**, for example `@code @research analyze this`.
 2. **An untagged follow-up in a single-person thread** where multiple eligible agents have participated, if the room steward selects a team rather than one responder.
 3. **An untagged message in the main timeline of a DM room** that contains several agents.
 
-Tagging exactly one agent gets a reply from that agent alone.
+Tagging exactly one joined agent asks that agent alone to reply.
 Earlier mentions alone do not count as participation, and the steward can choose to continue the last ad hoc team without adding other participants.
 Threads where two or more people have posted never form a team from earlier thread context; tag the agents again in the current message (see [Multi-Human Thread Protection](https://docs.mindroom.chat/configuration/threads/#multi-human-thread-protection)).
 
-If any tagged agent cannot take part, for example because it is not in the room or not available to you, MindRoom replies with the reason instead of forming a partial team, such as `Team request includes agent 'code' that is not available to you in this room.`
+An off-room agent counts toward an explicit request only if you can address it outside this room.
+If any agent in the request cannot take part, for example because it is not in the room or not available to you, MindRoom replies with the reason instead of forming a partial team, such as `Team request includes agent 'code' that is not available to you in this room.`
 For untagged messages in a thread or a DM room, unavailable agents are left out, and if only one eligible participant remains it answers alone.
 
 The configured [router judgment](https://docs.mindroom.chat/configuration/judgments/#where-judgments-are-used), or `router.model` if no judgment is configured, tries to pick `coordinate` for distinct subtasks and `collaborate` for shared work or multiple perspectives.

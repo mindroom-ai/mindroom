@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import errno
 import json
 import os
 import signal
@@ -24,7 +25,7 @@ from mindroom.terminal.session import TerminalLaunch
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 
 _TOKEN = "runner-token"  # noqa: S105
 _SHELL_REQUEST = {"protocol": WORKER_PROTOCOL_VERSION, "tool_name": "shell", "function_name": "run_shell_command"}
@@ -182,8 +183,24 @@ async def _exited(process: asyncio.subprocess.Process) -> None:
 
 
 @pytest.fixture
-def install_fake_sshd(monkeypatch: pytest.MonkeyPatch) -> Callable[..., _FakeSshd]:
+def unused_ssh_port() -> Iterator[int]:
+    """Keep the runner's idle probe port bound but not listening for the whole test."""
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        yield reserved.getsockname()[1]
+
+
+@pytest.fixture
+def install_fake_sshd(monkeypatch: pytest.MonkeyPatch, unused_ssh_port: int) -> Callable[..., _FakeSshd]:
     """Spawn a stand-in whose reserved port only it can open; ownership is incidental in these tests."""
+    real_stop = worker_ssh._stop
+
+    async def stop(state: worker_ssh._WorkerSsh) -> None:
+        await real_stop(state)
+        # The fake's port can now belong to another test. Probe our idle port before the next spawn.
+        monkeypatch.setattr(worker_ssh, "WORKER_SSH_PORT", unused_ssh_port)
+
+    monkeypatch.setattr(worker_ssh, "_stop", stop)
     if sys.platform != "linux":
 
         def listens(port: int, _pid: int) -> bool:
@@ -217,7 +234,12 @@ def keys(tmp_path: Path) -> Path:
 
 
 @pytest_asyncio.fixture
-async def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keys: Path) -> AsyncIterator[httpx.AsyncClient]:
+async def client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    keys: Path,
+    unused_ssh_port: int,
+) -> AsyncIterator[httpx.AsyncClient]:
     """Call the runner of the dedicated worker at ``tmp_path/worker``, whose shell launch is ``_LAUNCH``."""
     assert keys.is_file()
     app = sandbox_runner_app.app
@@ -230,6 +252,21 @@ async def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keys: Path) ->
         },
     )
     sandbox_runner.initialize_sandbox_runner_app(app, paths, runner_token=_TOKEN)
+    monkeypatch.setattr(worker_ssh, "WORKER_SSH_PORT", unused_ssh_port)
+    if sys.platform == "darwin":
+        real_port_accepts = worker_ssh._port_accepts
+
+        async def port_accepts() -> bool:
+            if unused_ssh_port != worker_ssh.WORKER_SSH_PORT:
+                return await real_port_accepts()
+            # Darwin can leave a connect to a bound, non-listening socket pending instead of refusing it.
+            try:
+                return await asyncio.wait_for(real_port_accepts(), 0.25)
+            except TimeoutError:
+                return False
+
+        monkeypatch.setattr(worker_ssh, "_port_accepts", port_accepts)
+
     monkeypatch.setattr(session, "LAUNCH_PATH", tmp_path / "mindroom-ssh" / "launch.json")
     launch = TerminalLaunch(argv=("bash", "--noprofile", "--norc", "-i"), env=dict(_LAUNCH["env"]), cwd=_LAUNCH["cwd"])
     monkeypatch.setattr(worker_ssh, "prepare_terminal_launch", lambda _app, _payload, _cwd: launch)
@@ -466,6 +503,7 @@ async def test_shutdown_stops_the_sshd_of_a_start_cancelled_right_after_spawning
 async def test_start_does_not_expose_sshd_stderr_when_it_exits_at_once(
     client: httpx.AsyncClient,
     install_fake_sshd: Callable[..., _FakeSshd],
+    unused_ssh_port: int,
 ) -> None:
     """When sshd refuses its files, the start fails without exposing stderr or waiting for the port."""
     exits = (
@@ -478,8 +516,19 @@ async def test_start_does_not_expose_sshd_stderr_when_it_exits_at_once(
 
     assert response.status_code == 503
     assert response.json() == {"detail": "The worker's SSH server did not start."}
-    # The next connect tries again.
-    await client.post("/api/sandbox-runner/ssh/start", json=_BODY)
+    first_port = fake.port
+    assert first_port is not None
+    assert worker_ssh.WORKER_SSH_PORT == unused_ssh_port != first_port
+    # The next connect tries again even if the first fake's port has been taken.
+    with socket.socket() as unrelated:
+        try:
+            unrelated.bind(("127.0.0.1", first_port))
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
+        else:
+            unrelated.listen()
+        await client.post("/api/sandbox-runner/ssh/start", json=_BODY)
     assert len(fake.argvs) == 2
 
 
