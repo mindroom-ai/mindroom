@@ -251,6 +251,8 @@ def _entity_room_sites(
 
     summary_model = config.room_thread_summary_models.get(owner) or config.defaults.thread_summary_model or "default"
     yield _Site(f"{site_prefix}.thread_summary", "summary", summary_model, owner=owner)
+    if config.voice.enabled:
+        yield _speech(f"{site_prefix}.voice.stt", config.voice.stt, owner=owner)
 
 
 def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]:
@@ -443,8 +445,8 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
         yield _Site("reranker", "rerank", _Target(model, rerank.provider, rerank.tags, host))
 
 
-def _speech(site: str, service: SpeechServiceConfig) -> _Site:
-    return _Site(site, "speech", _Target(service.model, service.provider, service.tags, service.host))
+def _speech(site: str, service: SpeechServiceConfig, *, owner: str | None = None) -> _Site:
+    return _Site(site, "speech", _Target(service.model, service.provider, service.tags, service.host), owner=owner)
 
 
 def _voice_sites(config: Config) -> Iterator[_Site]:

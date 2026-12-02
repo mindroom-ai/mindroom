@@ -13,8 +13,8 @@ import nio
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.ai_policy import AIPolicyError
-from mindroom.authorization import ensure_room_membership_synced
+from mindroom.ai_policy import AIPolicyError, reset_reported_blocks
+from mindroom.authorization import classify_responder_candidates_from_cached_room, ensure_room_membership_synced
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.voice import VoiceConfig, VoiceSTTConfig, _VoiceLLMConfig
@@ -30,7 +30,11 @@ from mindroom.llm.media import Audio
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.voice import handler as voice_handler
-from tests.access_schema_support import with_current_room_member_access
+from tests.access_schema_support import (
+    unresolved_membership_index,
+    with_current_room_member_access,
+    with_responder_access,
+)
 from tests.authorization_helpers import isolated_membership_index
 from tests.conftest import bind_runtime_paths, install_model_providers, runtime_paths_for, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
@@ -493,19 +497,23 @@ class TestVoiceHandler:
         assert mock_process.await_args.kwargs["available_team_names"] == []
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("enforce_turn_authorization")
     @pytest.mark.parametrize(
-        ("entities", "blocked"),
+        ("entities", "blocked", "pending_grant"),
         [
-            pytest.param(("private", "helper"), "models.default", id="mixed-room"),
-            pytest.param(("helper",), None, id="unrestricted-room"),
-            pytest.param(("private",), "voice.stt", id="cloud-stt"),
-            pytest.param(("team",), "models.default", id="restricted-team"),
+            pytest.param(("private", "helper"), "models.default", False, id="mixed-room"),
+            pytest.param(("helper",), None, False, id="unrestricted-room"),
+            pytest.param(("private",), "voice.stt", False, id="cloud-stt"),
+            pytest.param(("team",), "models.default", False, id="restricted-team"),
+            pytest.param(("private",), "voice.stt", True, id="pending-grant-cloud-stt"),
+            pytest.param(("private",), "models.default", True, id="pending-grant-cloud-normalizer"),
         ],
     )
     async def test_inbound_voice_uses_available_entities_ai_policy(
         self,
         entities: tuple[str, ...],
         blocked: str | None,
+        pending_grant: bool,
     ) -> None:
         """Run local STT, but never send audio or text to a destination outside the room's zone."""
         sender = "@alice:example.com"
@@ -517,7 +525,8 @@ class TestVoiceHandler:
         config = _runtime_bound_config(
             Config.model_validate(
                 {
-                    "administrators": [sender],
+                    "administrators": [] if pending_grant else [sender],
+                    "rooms": {"grant": {}},
                     "agents": {
                         "helper": {"display_name": "Helper"},
                         "private": {"display_name": "Private", "allow_ai_tags": ["local"]},
@@ -527,12 +536,23 @@ class TestVoiceHandler:
                 },
             ),
         )
-        domain = config.get_domain(runtime_paths_for(config))
+        paths = runtime_paths_for(config)
+        domain = config.get_domain(paths)
         room = _matrix_room("!voice:localhost", members=(sender, *(f"@actual_{name}:{domain}" for name in entities)))
+        if pending_grant:
+            with_responder_access(config, "private", members_of_rooms=["grant"])
+        memberships = unresolved_membership_index(config)
+        if pending_grant:
+            permissions = classify_responder_candidates_from_cached_room(room, sender, config, paths, memberships)
+            assert not permissions.allowed
+            assert [candidate.full_id for candidate in permissions.pending] == [f"@actual_private:{domain}"]
         event = MagicMock(spec=nio.RoomMessageAudio, sender=sender)
         audio = Audio(content=b"audio", mime_type="audio/ogg")
-        stt_client, requests = _recording_stt_client("raw transcript")
+        args = (AsyncMock(), room, event, config, paths, memberships, audio)
+        raw_transcript = "@private raw transcript" if pending_grant else "raw transcript"
+        stt_client, requests = _recording_stt_client(raw_transcript)
         normalizer = ScriptedModel([answer("Normalized transcript.")])
+        reset_reported_blocks()
         with (
             patch("mindroom.voice.handler.httpx.AsyncClient", side_effect=stt_client),
             patch("mindroom.providers.registry._build_adapter", return_value=normalizer),
@@ -540,10 +560,10 @@ class TestVoiceHandler:
         ):
             if blocked == "voice.stt":
                 with pytest.raises(AIPolicyError, match=r"voice\.stt.*speech"):
-                    await _handle_voice_message(AsyncMock(), room, event, config, audio=audio)
+                    await voice_handler._handle_voice_message(*args)
             else:
-                transcript = "raw transcript" if blocked else "Normalized transcript."
-                result = await _handle_voice_message(AsyncMock(), room, event, config, audio=audio)
+                transcript = raw_transcript.removeprefix("@") if blocked else "Normalized transcript."
+                result = await voice_handler._handle_voice_message(*args)
                 assert result == f"{VOICE_PREFIX}{transcript}"
 
         assert len(requests) == (0 if blocked == "voice.stt" else 1)
@@ -910,6 +930,7 @@ class TestVoiceHandler:
                     config,
                     runtime_paths=runtime_paths_for(config),
                     thread_id=None,
+                    membership_index=isolated_membership_index(),
                 ),
                 timeout=2.0,
             )

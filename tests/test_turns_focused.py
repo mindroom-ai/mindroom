@@ -106,6 +106,7 @@ from mindroom.inbound_turn_normalizer import (
     InboundTurnNormalizer,
     InboundTurnNormalizerDeps,
     TextNormalizationRequest,
+    VoiceNormalizationRequest,
     _VoiceNormalizationResult,
 )
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
@@ -3651,11 +3652,70 @@ async def test_voice_policy_notice_retries_without_dispatching_audio(
     assert all(request.transaction_id == first.transaction_id for request in repeats)
     assert first.response_text == "Audio wasn't processed because voice.stt is blocked by AI policy (speech)."
     assert first.extra_content == {"msgtype": "m.notice"}
-    if not room_zone:
-        download.assert_not_awaited()
+    download.assert_not_awaited()
     assert not harness.gate_batches
     assert await harness.turn_store.prepared_voice_for_source(event.event_id) is None
     assert forbid_outbound_network == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("raw_fallback", [False, True], ids=["normalize", "raw-fallback"])
+async def test_room_voice_policy_blocks_before_download_or_attachment_registration(
+    voice_config: Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_fallback: bool,
+) -> None:
+    """The room's zone gates both inbound preparation paths before they handle the audio bytes."""
+    voice_config.ai_policy = None
+    voice_config.agents["general"].allow_ai_tags = ["local"]
+    with_responder_access(voice_config, "general", users=[_SENDER])
+    harness = _build_harness(voice_config, tmp_path)
+    room = _room_with_members(voice_config, "general")
+    event = mentioned_voice_event(room, mention=_entity_user_id(voice_config, "general"))
+    download = AsyncMock(return_value=Audio(content=b"audio", mime_type="audio/ogg"))
+    register = AsyncMock(return_value=None)
+    monkeypatch.setattr(voice_handler, "_download_audio", download)
+    monkeypatch.setattr(voice_handler, "register_audio_attachment", register)
+    normalizer = harness.voice.deps.readiness.normalizer
+    prepare = normalizer.prepare_raw_voice_fallback_event if raw_fallback else normalizer.prepare_voice_event
+
+    with pytest.raises(AIPolicyError, match=r"voice\.stt"):
+        await prepare(VoiceNormalizationRequest(room=room, event=event, thread_id=None))
+
+    download.assert_not_awaited()
+    register.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_voice_checkpoint_rechecks_room_zone_on_restart(voice_config: Config, tmp_path: Path) -> None:
+    """An enabled STT destination allowed when checkpointed can be blocked on replay."""
+    voice_config.ai_policy = None
+    with_responder_access(voice_config, "general", users=[_SENDER])
+    harness = _build_harness(voice_config, tmp_path)
+    room = _room_with_members(voice_config, "general")
+    event = mentioned_voice_event(room, mention=_entity_user_id(voice_config, "general"))
+    checkpoint = PreparedVoiceSource.from_content(
+        "A saved transcript",
+        {"msgtype": "m.text", "body": "A saved transcript", constants.VOICE_TRANSCRIPT_KEY: True},
+    )
+    assert await harness.turn_store.record_prepared_voice(room.room_id, event.event_id, checkpoint) == checkpoint
+    args = {
+        "room": room,
+        "event": event,
+        "target": MessageTarget.resolve(room.room_id, None, event.event_id),
+        "coalescing_thread_id": None,
+        "dispatch_timing": None,
+    }
+    assert (await harness.voice.deps.readiness.prepare(**args)).body == checkpoint.body
+
+    voice_config.agents["general"].allow_ai_tags = ["local"]
+    restarted = _build_harness(voice_config, tmp_path)
+    assert await restarted.turn_store.prepared_voice_for_source(event.event_id) == checkpoint
+    with pytest.raises(AIPolicyError, match=r"voice\.stt"):
+        await restarted.voice.deps.readiness.prepare(**args)
 
 
 @pytest.mark.asyncio
