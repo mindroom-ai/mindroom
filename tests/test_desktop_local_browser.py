@@ -33,6 +33,7 @@ from mindroom.browser.fetch_guard import (
     continue_or_abort_browser_websocket,
     validate_browser_websocket_url,
 )
+from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputDeniedError, BrowserInputGuard
 from mindroom.browser.page_snapshot import (
     ResolvedRef,
     friendly_playwright_browser_error_message,
@@ -2311,6 +2312,32 @@ async def test_local_browser_cdp_allow_loopback_guards_http_and_websocket(
     await cdp_loopback.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("focus", [False, True])
+async def test_open_refused_before_creation_keeps_existing_tab(tmp_path: Path, focus: bool) -> None:
+    """Ending one command's grant does not discard a running browser session."""
+    provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    page = _FakePage()
+    context = _FakeContext([page])
+    provider._context = context
+    target_id = provider.registry.register(page)
+
+    def expired() -> None:
+        msg = "Control lease expired."
+        raise BrowserInputDeniedError(msg)
+
+    token = BROWSER_INPUT_GUARD.set(BrowserInputGuard(expired, lambda: False, lambda _task: None))
+    try:
+        with pytest.raises(BrowserInputDeniedError, match="Control lease expired"):
+            await provider.open_tab(focus=focus)
+    finally:
+        BROWSER_INPUT_GUARD.reset(token)
+
+    assert context.pages == [page]
+    _, tab = await provider.require_bound_tab(target_id, action="snapshot", require_explicit=True)
+    assert tab.page is page
+
+
 def _install_fake_extension_page_identity(
     monkeypatch: pytest.MonkeyPatch,
     context: _FakeContext,
@@ -2324,6 +2351,42 @@ def _install_fake_extension_page_identity(
 
     monkeypatch.setattr(context, "new_cdp_session", new_cdp_session, raising=False)
     relay.tab_for_page_identity = lambda target: int(target)
+
+
+@pytest.mark.asyncio
+async def test_extension_popup_records_dialog_before_identity_is_verified(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new Page can have a live dialog before the relay has proved its identity."""
+    provider = LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path)
+    opener = _FakePage()
+    context = _FakeContext([opener])
+    provider._browser = _FakeBrowser([context])
+    assert provider._extension is not None
+    provider._extension.relay = relay = SimpleNamespace(peer=SimpleNamespace(connected=True))
+    _install_fake_extension_page_identity(monkeypatch, context, relay)
+    popup = _FakePage(opener_page=opener)
+    dialog = SimpleNamespace(
+        type="prompt",
+        message="Fixture dialog",
+        default_value="",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
+    await provider.sync_contexts()
+    context.add_external_page(popup)
+    popup.emit("dialog", dialog)  # No yield to the async identity lookup after the Page event.
+    assert [tab.page for tab in provider.registry.tabs.values()] == [opener]
+
+    await asyncio.gather(*provider._background_tasks)
+    tab = next(tab for tab in provider.registry.tabs.values() if tab.page is popup)
+    assert tab.active_dialog is not None
+    assert tab.active_dialog.dialog is dialog
+    popup.emit("dialogclosed", dialog)
+    assert tab.active_dialog is None
+    dialog.accept.assert_not_awaited()
+    dialog.dismiss.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -67,7 +67,7 @@ from mindroom.tool_system.declarations import ToolManagedInitArg
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
-from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.toolkit_builder import build_agent_toolkit
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
@@ -1217,8 +1217,9 @@ async def test_desktop_fresh_toolkits_share_browser_preflight_but_require_explic
         arguments = {"kind": "batch", "steps": [{"kind": "press", "key": "Enter"}]}
         if advertised is True:
             payload = await other.browser_control(action="act", targetId="b", request=arguments)
-            assert isinstance(payload, str)
-            assert json.loads(payload) == {
+            assert isinstance(payload, ToolOutcome)
+            assert payload.is_error
+            assert json.loads(payload.content) == {
                 "interrupted_by_user": True,
                 "requires_requery": True,
                 "action_outcome": "unknown",

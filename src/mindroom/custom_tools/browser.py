@@ -62,9 +62,7 @@ from mindroom.server_fetch_url import is_loopback_url_target, validate_server_fe
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.media_attachments import finalize_tool_media
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
-from mindroom.tool_system.tool_function import (
-    ToolValue,  # noqa: TC001 - The schema reads the tool's annotations at runtime.
-)
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget  # noqa: TC001 - runtime constructor reflection
 from mindroom.worker_computer.browser_bundle import COMPUTER_BROWSER_EXECUTABLE
 
@@ -1509,7 +1507,11 @@ class BrowserTools(Toolkit):
         if not response.ok:
             error_message = response.error or "Desktop Playwright browser request failed."
             if response.result.get("interrupted_by_user") is True:
-                return json.dumps({**response.result, "error": error_message}, sort_keys=True, ensure_ascii=False)
+                return ToolOutcome(
+                    content=json.dumps({**response.result, "error": error_message}, sort_keys=True, ensure_ascii=False),
+                    is_error=True,
+                    counts_as_tool_failure=False,
+                )
             raise ValueError(error_message)
         result_payload = dict(response.result)
         if response.screenshot is None:

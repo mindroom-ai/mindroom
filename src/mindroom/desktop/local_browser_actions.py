@@ -68,11 +68,6 @@ class LocalBrowserActionHost(Protocol):
     upload_lock: asyncio.Lock
 
     @property
-    def mode(self) -> str:
-        """Browser mode ('extension', 'profile', or 'cdp')."""
-        ...
-
-    @property
     def running(self) -> bool:
         """Whether the local browser session is live."""
         ...

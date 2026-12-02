@@ -337,7 +337,7 @@ class DesktopBridge:
     _observations: DesktopObservations = field(init=False)
     _escape_monitor: EscapeInterruptMonitor = field(init=False, repr=False)
     _controllers: dict[str, DesktopControllerPolicy] = field(default_factory=dict, init=False)
-    _in_flight: set[tuple[str, str]] = field(default_factory=set, init=False)
+    _in_flight: dict[tuple[str, str], str] = field(default_factory=dict, init=False)
     _execution_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _shell_start_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _delivery_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
@@ -347,7 +347,6 @@ class DesktopBridge:
     _capacity_available: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _stopped: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _accepting: bool = field(default=True, init=False)
-    _active_actions: dict[tuple[str, str], str] = field(default_factory=dict, init=False)
     _control_grants: dict[str, _ControlGrant] = field(default_factory=dict, init=False)
     _control_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _user_interrupted_event: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
@@ -621,9 +620,7 @@ class DesktopBridge:
         assert command is not None
         controller_key = entry.controller_key
         in_flight_key = (controller_key, command.request_id)
-        self._in_flight.add(in_flight_key)
-        if command.action != "run_shell":
-            self._active_actions[in_flight_key] = command.action
+        self._in_flight[in_flight_key] = command.action
         started_at = self.monotonic_clock()
         try:
             response = await self._process(command, entry.command_fingerprint, controller_key)
@@ -647,8 +644,7 @@ class DesktopBridge:
                 ok=response.ok,
             )
         finally:
-            self._in_flight.discard(in_flight_key)
-            self._active_actions.pop(in_flight_key, None)
+            self._in_flight.pop(in_flight_key, None)
 
     async def deliver_pending(self) -> bool:
         """Retry exact recorded results without running desktop work again."""
@@ -729,7 +725,7 @@ class DesktopBridge:
             "gui_mode": status["gui_mode"] if self._accepting else "stopped",
             "lease_expires_at_ms": expires_at_ms,
             "lease_remaining_seconds": remaining,
-            "active_action": next(iter(self._active_actions.values()), None),
+            "active_action": next((action for action in self._in_flight.values() if action != "run_shell"), None),
             "shell": shell_status(self.shell),
             "controllers": {key: self._controller_local_status(key) for key in self._controllers},
         }

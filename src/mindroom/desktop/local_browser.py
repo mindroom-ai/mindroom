@@ -21,6 +21,7 @@ from mindroom.browser.input_authority import (
     BrowserInputDeniedError,
     check_browser_input,
     dispatch_browser_input,
+    mark_browser_dispatch,
 )
 from mindroom.browser.profile_locks import clear_stale_singleton_locks
 from mindroom.desktop.browser_contract import (
@@ -140,11 +141,6 @@ class LocalPlaywrightDesktopBrowser:
         self.upload_lock = asyncio.Lock()
         self._closed = False
         self._stopping = False
-
-    @property
-    def mode(self) -> LocalBrowserMode:
-        """Return whether this provider runs in extension, profile, or CDP mode."""
-        return self._mode
 
     @property
     def stable_targeting(self) -> bool:
@@ -549,8 +545,15 @@ class LocalPlaywrightDesktopBrowser:
                 if not page.is_closed():
                     self._handle_cdp_new_page(page)
         elif first and (relay := self._extension.relay) is not None:
-            context.on("page", lambda page: self._spawn_background_task(self._handle_extension_page(page, relay)))
-            await asyncio.gather(*(self._handle_extension_page(page, relay) for page in context.pages))
+            extension = self._extension
+
+            def observe(page: Page) -> Coroutine[Any, Any, None]:
+                if extension.relay is relay:
+                    self.registry.observe_page(page)
+                return self._handle_extension_page(page, relay)
+
+            context.on("page", lambda page: self._spawn_background_task(observe(page)))
+            await asyncio.gather(*(observe(page) for page in context.pages))
 
     async def sync_contexts(self) -> None:
         """Attach listeners and register any newly opened pages across live contexts."""
@@ -619,17 +622,17 @@ class LocalPlaywrightDesktopBrowser:
             if bcid is not None:
                 params["browserContextId"] = bcid
             async with expect_event("page", timeout=5_000) as page_info:
-                check_browser_input()
+                mark_browser_dispatch()
                 attempted = True
-                created = await dispatch_browser_input(cdp.send, "Target.createTarget", params)
+                created = await cdp.send("Target.createTarget", params)
                 created_target_id = pc.clean_str(created.get("targetId"))
             return cast("Page", await page_info.value)
-        except Exception:
+        except Exception as exc:
             if cdp is not None and created_target_id is not None:
                 with suppress(Exception):
                     await cdp.send("Target.closeTarget", {"targetId": created_target_id})
-            if attempted:
-                raise  # The target may have been created. Do not silently open a second tab.
+            if attempted or isinstance(exc, BrowserInputDeniedError):
+                raise  # Never replay a possible creation or retry an explicit refusal.
             return await dispatch_browser_input(context.new_page)
         finally:
             if cdp is not None:
@@ -639,6 +642,8 @@ class LocalPlaywrightDesktopBrowser:
         """Create a blank tab, install its guards, then make it available for input."""
         async with self._lifecycle_lock:
             await self._ensure_started_locked()
+            guard = BROWSER_INPUT_GUARD.get()
+            dispatches = guard.dispatches if guard is not None else 0
             try:
                 context = await self.primary_context()
                 relay = self._extension.relay if self._extension is not None else None
@@ -656,9 +661,9 @@ class LocalPlaywrightDesktopBrowser:
                 self.registry.active_target_id = target_id
                 tab = self.registry.tabs[target_id]
             except BaseException:
-                # The browser may have created the blank page without returning its handle.
-                # Retire the session rather than letting an incompletely initialized page take input.
-                await self._discard_session()
+                if guard is None or guard.dispatches != dispatches:
+                    # Creation may have happened without returning a handle. Retire incomplete setup, not a dry refusal.
+                    await self._discard_session()
                 raise
             self._pin_extension_input(tab)
             return tab

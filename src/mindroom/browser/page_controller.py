@@ -108,6 +108,11 @@ def _on_page_dialog_closed(tab: BrowserTabState, dialog: Dialog) -> None:
     clear_active_dialog(tab, expected_dialog=dialog)
 
 
+def _observe_dialogs(tab: BrowserTabState) -> None:
+    tab.page.on("dialog", lambda dialog: _on_page_dialog(tab, dialog))
+    tab.page.on("dialogclosed", lambda dialog: _on_page_dialog_closed(tab, dialog))
+
+
 class TabRegistryState(Protocol):
     """Minimal state shape shared by profile states and desktop tab registries."""
 
@@ -124,6 +129,19 @@ class BrowserTabRegistry:
     fallback_active_on_close: bool = True
     fallback_to_any_tab: bool = True
     retired_target_ids: set[str] = field(default_factory=set)
+    _unbound_pages: dict[Page, BrowserTabState] = field(default_factory=dict, init=False)
+
+    def observe_page(self, page: Page) -> None:
+        """Listen for dialogs without assigning an address or taking ownership of the page."""
+        if page.is_closed() or page in self._unbound_pages or any(tab.page is page for tab in self.tabs.values()):
+            return
+        tab = self._unbound_pages[page] = BrowserTabState(target_id="", page=page, owns_tab=False)
+        _observe_dialogs(tab)
+
+        def on_close(_: Page) -> None:
+            self._unbound_pages.pop(page, None)
+
+        page.once("close", on_close)
 
     def register(
         self,
@@ -134,7 +152,7 @@ class BrowserTabRegistry:
         target_id: str | None = None,
     ) -> str:
         """Register one page with an immutable target ID, returning the existing ID if already tracked."""
-        return register_tab(
+        registered_id = register_tab(
             self,
             page,
             on_download=on_download,
@@ -142,7 +160,10 @@ class BrowserTabRegistry:
             attach_dialog_handler=attach_dialog_handler,
             retired_target_ids=self.retired_target_ids,
             target_id=target_id,
+            observed=self._unbound_pages.get(page),
         )
+        self._unbound_pages.pop(page, None)
+        return registered_id
 
     def remove(self, target_id: str) -> None:
         """Remove one tab, retire its target ID, and clean up any staged upload directories."""
@@ -176,6 +197,7 @@ class BrowserTabRegistry:
         """Remove all tabs and release all staged upload directories."""
         for target_id in tuple(self.tabs):
             self.remove(target_id)
+        self._unbound_pages.clear()
         self.active_target_id = None
 
 
@@ -258,6 +280,7 @@ def register_tab(
     attach_dialog_handler: bool = True,
     retired_target_ids: set[str] | None = None,
     target_id: str | None = None,
+    observed: BrowserTabState | None = None,
 ) -> str:
     """Register one page with an immutable collision-safe target ID, returning the existing ID if already tracked."""
     for tab in state.tabs.values():
@@ -273,12 +296,16 @@ def register_tab(
             raise ValueError(msg)
         resolved_target_id = target_id
     target_id = resolved_target_id
-    tab = BrowserTabState(target_id=target_id, page=page, owns_tab=attach_dialog_handler)
+    if observed is None:
+        tab = BrowserTabState(target_id=target_id, page=page, owns_tab=attach_dialog_handler)
+        _observe_dialogs(tab)
+    else:
+        tab = observed
+        tab.target_id = target_id
+        tab.owns_tab = attach_dialog_handler
     state.tabs[target_id] = tab
     page.on("console", lambda message: record_console(tab, message))
     page.on("pageerror", lambda error: record_page_error(tab, error))
-    page.on("dialog", lambda dialog: _on_page_dialog(tab, dialog))
-    page.on("dialogclosed", lambda dialog: _on_page_dialog_closed(tab, dialog))
 
     def on_close(_: object) -> None:
         if retired_target_ids is not None:

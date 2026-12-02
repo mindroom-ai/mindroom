@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 
+from mindroom.config.models import ToolConfigEntry
+from mindroom.desktop.protocol import DesktopResponse
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.models import ScriptRunState
@@ -46,6 +49,46 @@ def _node(stack: WorkflowStack, key: str) -> WorkflowNode:
     node = stack.store.get_node(stack.run_id, key)
     assert node is not None
     return node
+
+
+@pytest.mark.asyncio
+async def test_foreach_desktop_browser_interruption_is_not_a_completed_node(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A workflow lane with a possibly applied browser action is indeterminate, not a success."""
+    stack.context.config.agents["watcher"].tools.append(
+        ToolConfigEntry(
+            name="browser",
+            overrides={
+                "default_target": "desktop",
+                "device_user_id": "@desktop:example.org",
+                "device_id": "DESKTOP",
+                "device_ed25519": "fixture-fingerprint",
+            },
+        ),
+    )
+    request = AsyncMock(
+        return_value=DesktopResponse(
+            "request",
+            "session",
+            False,
+            error="Interrupted by Esc.",
+            result={"interrupted_by_user": True, "requires_requery": True, "action_outcome": "unknown"},
+        ),
+    )
+    monkeypatch.setattr("mindroom.desktop.client.DesktopResponseRouter.request", request)
+    stack.show()  # Supply a weak-referenceable mocked Matrix client for the per-client router.
+    await stack.start()
+    await stack.submit("@0", "group", _FOREACH, {"members": ["/0:browser"]})
+
+    with pytest.raises(NodeFailed, match="Interrupted by Esc") as failure:
+        await stack.result("/0:browser@0", "tool", tool_args("browser", "browser_control", action="start"))
+
+    assert failure.value.kind == "indeterminate"
+    assert '"action_outcome": "unknown"' in str(failure.value)
+    assert '"requires_requery": true' in str(failure.value)
+    request.assert_awaited_once()
 
 
 @pytest.mark.asyncio

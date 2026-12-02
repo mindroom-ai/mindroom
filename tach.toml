@@ -18916,7 +18916,6 @@ depends_on = [
 ]
 visibility = [
     "mindroom.custom_tools.browser",
-    "mindroom.desktop.bridge",
     "mindroom.desktop.local_browser",
     "mindroom.desktop.local_browser_actions",
 ]
