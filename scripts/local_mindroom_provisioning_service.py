@@ -52,7 +52,7 @@ lifetime after expiry or completion, so old codes and replayed polls still
 report expired or already claimed, and are then pruned. Each account keeps at
 most 20 paired installs, revoked ones included; pairing another at the limit
 removes one, preferring a revoked install and otherwise the one seen least
-recently.
+recently. Namespaces stay claimed after a connection is revoked or removed.
 
 Last seen: paired installs authenticate with their client credentials. Agent
 registration, Google OAuth client fetches, and
@@ -96,9 +96,10 @@ re-pairing requires editing the state database again. The value must be exactly
 that will not match the connection's original pairing namespace. An exempt
 connection skips only the namespace suffix check — usernames must still be
 valid Matrix localparts starting with ``mindroom_``. Exemption trusts that
-connection with the entire ``mindroom_*`` username space, including usernames
-shaped like other connections' namespaced agents, so exempt only installs you
-fully control.
+connection to register anywhere in the ``mindroom_*`` username space, so exempt
+only installs you fully control. The OpenID-authenticated ownership check is
+narrower: only an active namespaced connection confers ownership of names in
+its claimed namespace, and the bare ``mindroom_router`` is never reported.
 """
 
 from __future__ import annotations
@@ -136,7 +137,7 @@ DEFAULT_PAIR_CODE_TTL_SECONDS = 10 * 60
 DEFAULT_PAIR_POLL_INTERVAL_SECONDS = 3
 APPROVED_CLAIM_GRACE_SECONDS = 60
 DEFAULT_STATE_PATH = "/var/lib/mindroom-local-provisioning/state.sqlite3"
-DEFAULT_CORS_ORIGINS = "https://chat.mindroom.chat"
+DEFAULT_CORS_ORIGINS = "https://chat.mindroom.chat,capacitor://localhost"
 DEFAULT_LISTEN_HOST = "127.0.0.1"
 DEFAULT_LISTEN_PORT = 8776
 DEFAULT_FORWARDED_ALLOW_IPS = ("127.0.0.1", "::1")
@@ -263,7 +264,7 @@ class LocalConnection:
 
 @dataclass(slots=True)
 class ProvisioningState:
-    """In-memory mutable runtime state for one app instance, with its pair sessions and connections mirrored in ``db``."""
+    """Runtime state for one app instance, with sessions, connections, and namespace claims mirrored in ``db``."""
 
     db: sqlite3.Connection
     lock: asyncio.Lock
@@ -271,6 +272,7 @@ class ProvisioningState:
     pair_session_by_hash: dict[str, str]
     pair_session_by_device_secret_hash: dict[str, str]
     connections: dict[str, LocalConnection]
+    claimed_namespaces: dict[str, str]
     rate_limit_buckets: dict[str, list[float]]
     last_rate_limit_cleanup: float
 
@@ -291,6 +293,18 @@ class ConnectionsResponse(BaseModel):
     """List of user-owned local connections."""
 
     connections: list[LocalConnectionOut]
+
+
+class CheckAgentsRequest(BaseModel):
+    """Localparts to check against the authenticated user's paired installs."""
+
+    usernames: list[str] = Field(..., max_length=64)
+
+
+class CheckAgentsResponse(BaseModel):
+    """Owned localparts in request order, normalized to lowercase and deduplicated."""
+
+    owned_usernames: list[str]
 
 
 class RevokeConnectionResponse(BaseModel):
@@ -395,6 +409,7 @@ def _new_runtime_state(db: sqlite3.Connection) -> ProvisioningState:
         pair_session_by_hash={},
         pair_session_by_device_secret_hash={},
         connections={},
+        claimed_namespaces={},
         rate_limit_buckets={},
         last_rate_limit_cleanup=0.0,
     )
@@ -414,11 +429,11 @@ def _derive_namespace(seed: str) -> str:
 
 
 def _generate_connection_namespace(state: ProvisioningState) -> str:
-    """Generate a namespace that is unique within persisted provisioning state."""
+    """Generate a namespace that has never been claimed."""
     existing = {connection.namespace for connection in state.connections.values()}
     while True:
         candidate = "".join(secrets.choice(NAMESPACE_ALPHABET) for _ in range(NAMESPACE_LENGTH))
-        if candidate not in existing:
+        if candidate not in existing and candidate not in state.claimed_namespaces:
             return candidate
 
 
@@ -556,7 +571,7 @@ def _load_service_config_from_env() -> ServiceConfig:
     raw_origins = os.getenv("MINDROOM_PROVISIONING_CORS_ORIGINS", DEFAULT_CORS_ORIGINS)
     cors_origins = [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
     if not cors_origins:
-        cors_origins = [DEFAULT_CORS_ORIGINS]
+        cors_origins = DEFAULT_CORS_ORIGINS.split(",")
 
     google_oauth_client_id = os.getenv("MINDROOM_GOOGLE_OAUTH_CLIENT_ID", "").strip() or None
     google_oauth_client_secret = _read_secret(
@@ -774,6 +789,22 @@ def _load_state_unlocked(state: ProvisioningState, state_path: Path) -> None:
     for row in db.execute("SELECT * FROM connections"):
         connection = _connection_from_row(dict(row))
         state.connections[connection.id] = connection
+
+    # LEGACY_COMPAT: SQLite state predating the namespace claim ledger
+    # Legacy format: a provisioning database with connection rows but no claimed_namespaces table.
+    # Last legacy release: unversioned service state; this change adds the append-only ledger.
+    # Handling: claim each non-empty loaded namespace before startup can evict its connection.
+    # Coverage: tests/test_local_mindroom_provisioning_service.py::test_loading_state_over_the_per_user_cap_trims_and_persists_it.
+    db.execute("CREATE TABLE IF NOT EXISTS claimed_namespaces (namespace TEXT PRIMARY KEY, user_id TEXT NOT NULL)")
+    db.executemany(
+        "INSERT OR IGNORE INTO claimed_namespaces (namespace, user_id) VALUES (?, ?)",
+        (
+            (connection.namespace, connection.user_id)
+            for connection in state.connections.values()
+            if connection.namespace
+        ),
+    )
+    state.claimed_namespaces = dict(db.execute("SELECT namespace, user_id FROM claimed_namespaces"))
 
     connections_by_user: dict[str, list[LocalConnection]] = {}
     for connection in state.connections.values():
@@ -1123,6 +1154,11 @@ def _create_connection_unlocked(
     )
     state.connections[connection.id] = connection
     _save_connection(state.db, connection)
+    state.db.execute(
+        "INSERT INTO claimed_namespaces (namespace, user_id) VALUES (?, ?)",
+        (connection.namespace, user_id),
+    )
+    state.claimed_namespaces[connection.namespace] = user_id
     return connection, client_secret
 
 
@@ -1289,6 +1325,7 @@ async def poll_device_pair(
 
 @router.get("/v1/local-mindroom/connections", response_model=ConnectionsResponse)
 async def list_connections(
+    response: Response,
     user_id: Annotated[str, Depends(_verify_openid_user)],
     state: Annotated[ProvisioningState, Depends(_runtime_state_from_request)],
 ) -> ConnectionsResponse:
@@ -1296,7 +1333,39 @@ async def list_connections(
     async with state.lock:
         _enforce_rate_limit_unlocked(state, key=f"connections:list:{user_id}", limit=60, window_seconds=60)
         connections = [_serialize_connection(c) for c in state.connections.values() if c.user_id == user_id]
+    response.headers["Cache-Control"] = "private, no-store"
     return ConnectionsResponse(connections=connections)
+
+
+@router.post("/v1/local-mindroom/check-agents", response_model=CheckAgentsResponse)
+async def check_agents(
+    payload: CheckAgentsRequest,
+    response: Response,
+    user_id: Annotated[str, Depends(_verify_openid_user)],
+    state: Annotated[ProvisioningState, Depends(_runtime_state_from_request)],
+) -> CheckAgentsResponse:
+    """Report which requested agent localparts the authenticated Matrix user owns."""
+    owned_usernames: list[str] = []
+    async with state.lock:
+        _enforce_rate_limit_unlocked(state, key=f"agents:check:{user_id}", limit=60, window_seconds=60)
+        active = [c for c in state.connections.values() if c.user_id == user_id and c.revoked_at is None]
+        namespaces = {c.namespace for c in active if c.namespace}
+        exempt = any(c.namespace == "" for c in active)
+        for lower in dict.fromkeys(username.lower() for username in payload.usernames if isinstance(username, str)):
+            if not MATRIX_LOCALPART_RE.match(lower) or not lower.startswith(MANAGED_AGENT_USERNAME_PREFIX):
+                continue
+            rest = lower[len(MANAGED_AGENT_USERNAME_PREFIX) :]
+            if not rest or rest == "router":
+                continue
+            if any(_is_managed_agent_username_for_namespace(lower, ns) for ns in namespaces):
+                owned_usernames.append(lower)
+            elif exempt:
+                _, separator, tail = rest.rpartition("_")
+                if not separator or tail not in state.claimed_namespaces:
+                    owned_usernames.append(lower)
+
+    response.headers["Cache-Control"] = "private, no-store"
+    return CheckAgentsResponse(owned_usernames=owned_usernames)
 
 
 @router.delete("/v1/local-mindroom/connections/{connection_id}", response_model=RevokeConnectionResponse)
