@@ -1396,6 +1396,16 @@ def revise_pending(transaction: Transaction, principal_id: str, event_id: str, c
         )
 
 
+def record_follow_up_hook_source(transaction: Transaction, principal_id: str, event_id: str, hook_source: str) -> None:
+    """Persist tightened watch provenance without replacing the rest of a pending follow-up's source."""
+    stored = load(transaction, principal_id, event_id)
+    if stored is not None and stored.kind is EventKind.JOB_FOLLOW_UP:
+        transaction.execute(
+            "UPDATE journal_events SET source_json = ? WHERE principal_id = ? AND event_id = ? AND state = 'pending'",
+            (json.dumps({**stored.source, "hook_source": hook_source}), principal_id, event_id),
+        )
+
+
 def is_pending(transaction: Transaction, principal_id: str, event_id: str) -> bool:
     """Return whether one event still owes semantic work."""
     row = transaction.fetchone(

@@ -97,6 +97,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.event_journal import JournalEvent, PrincipalStore
+    from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_turn import ResponseTurnContext, TurnRunState
@@ -1087,11 +1088,7 @@ async def test_an_open_reply_holds_its_ended_jobs_until_it_ends(  # noqa: PLR091
                 assert await principal.replies.load("missing-reply") is None
                 orphan = next(job for job in await runtime.ended_jobs(key) if job.job_id == "orphan")
                 await coordinator._admit_follow_ups(runtime)
-                admitting.admit_job_follow_up.assert_awaited_once_with(
-                    key,
-                    _follow_up_event_id(key, (orphan,), 1),
-                    hook_source=None,
-                )
+                admitting.admit_job_follow_up.assert_awaited_once_with(key, _follow_up_event_id(key, (orphan,), 1))
                 collected = await runtime.wait("orphan", owner=owner, depth=0, timeout=0)
                 await runtime.acknowledge_wait("orphan", collected.claim)
 
@@ -1288,6 +1285,45 @@ async def test_a_follow_up_a_restart_cut_short_answers_again(tmp_path: Path, *, 
         with patch.object(runner, "_generate_job_follow_up", return_value=Owned()) as generate:
             await runner._run_job_follow_up(event)
         assert generate.await_args.args[0].response_envelope.hook_source == hook_source
+    finally:
+        await runtime.shutdown()
+
+
+async def test_follow_up_replay_keeps_tighter_provenance_from_a_collected_late_job(tmp_path: Path) -> None:
+    """A job finishing after admission can tighten a follow-up even after its first reply collects the job."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    key = _runner_key(bot)
+    owner = _runner_owner(key)
+    principal = bot.journal_principal()
+    source_id = "job-follow-up:1"
+    runtime = await _runner_runtime(bot, tmp_path)
+
+    async def generate(request: ResponseRequest) -> Owned:
+        stored = await principal.load_event(source_id)
+        assert stored is not None
+        assert stored.source == {"requester_id": key.requester_id, "hook_source": "github_pr:poll"}
+        assert request.response_envelope.hook_source == "github_pr:poll"
+        return Owned()
+
+    try:
+        await bot.admit_job_follow_up(key, source_id, hook_source="event_source:gh")
+        context = replace(job_context(tmp_path, owner), hook_source="event_source:hmac")
+        with tool_runtime_context(context):
+            await _ended(runtime, "late", BackgroundOutcome("completed", "done"), owner=owner)
+        event = await principal.load_event(source_id)
+        assert event is not None
+        with patch.object(runner, "_generate_job_follow_up", side_effect=generate) as attempt:
+            await runner._run_job_follow_up(event)
+            _, span = await _claim_reply(principal, key, source_id)
+            collected = await runtime.wait("late", owner=owner, depth=0, timeout=0)
+            await runtime.acknowledge_wait("late", collected.claim)
+            await _end_span_for_replay(principal, span)
+            assert await runtime.ended_jobs(key) == ()
+            replay = await principal.load_event(source_id)
+            assert replay is not None
+            await runner._run_job_follow_up(replay)
+            assert attempt.await_count == 2
     finally:
         await runtime.shutdown()
 

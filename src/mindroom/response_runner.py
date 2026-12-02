@@ -949,9 +949,11 @@ class ResponseRunner:
             # The child can finish before the queued turn runs; then the normal collect prompt applies.
             blocker = bool(active) and (blocker or not ended)
             jobs_hook = follow_up_watch_hook_source((*active, *ended))
-        # Replay can still answer after the jobs that prompted this follow-up were collected.
         journal_hook = event.source.get("hook_source")
         hook_source = combine_watch_hook_sources((journal_hook if isinstance(journal_hook, str) else None, jobs_hook))
+        # Persist restrictions from late jobs before the turn can collect them and then be replayed.
+        if hook_source is not None and hook_source != journal_hook:
+            await self.deps.replies.store.record_follow_up_hook_source(event.event_id, hook_source)
         request = self._job_follow_up_request(key, event.event_id, blocker=blocker, hook_source=hook_source)
         fate = await self._generate_job_follow_up(request)
         if isinstance(fate, Unclaimed):
