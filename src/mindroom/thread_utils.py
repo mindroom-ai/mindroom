@@ -19,6 +19,7 @@ from mindroom.constants import (
     VOICE_TRANSCRIPT_KEY,
     WAKE_MENTIONED_KEY,
 )
+from mindroom.contacts.turns import contact_room
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND, source_kind_from_content
 from mindroom.entity_resolution import entity_identity_registry, persisted_owner_matrix_id
 from mindroom.matrix.mentions import resolve_mentioned_user_ids_from_text
@@ -240,6 +241,9 @@ def explicit_team_request_members(
     config: Config,
     runtime_paths: RuntimePaths,
     membership_index: AgentReplyMembershipIndex,
+    *,
+    room_id: str,
+    answering_agent: MatrixID,
 ) -> list[MatrixID] | None:
     """Return two or more distinct, visible agents named in a single message."""
     if len(group) < 2:
@@ -250,7 +254,13 @@ def explicit_team_request_members(
         for agent in dict.fromkeys(group)
         if registry.current_entity_name_for_user_id(agent.full_id, include_router=False) in config.agents
     ]
-    if len(agents) < 2:
+    # A contact turn runs as the owner. Its counterparty must not learn which off-room agents the owner can address.
+    if len(agents) < 2 or contact_room(
+        config,
+        runtime_paths,
+        room_id,
+        registry.entity_name_or_username(answering_agent),
+    ):
         return None
     visible = set(live).union(
         authorization.filter_responders_by_sender_permissions(
@@ -300,6 +310,8 @@ def mentions_another_participant(
             config,
             runtime_paths,
             membership_index,
+            room_id=room.room_id,
+            answering_agent=agent_id,
         )
         is not None
     ):

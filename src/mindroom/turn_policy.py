@@ -233,7 +233,7 @@ class TurnPolicy:
             context,
             requester_user_id,
             room_id=room.room_id,
-            explicit_team=self._context_team_mentions(context, requester_user_id) is not None,
+            explicit_team=self._context_team_mentions(context, requester_user_id, room_id=room.room_id) is not None,
         )
         if participation is None or not self._is_participating_thread_agent(context, room_id=room.room_id):
             return None
@@ -483,6 +483,7 @@ class TurnPolicy:
         mentioned_agents: Sequence[MatrixID],
         mention_groups: Sequence[Sequence[MatrixID]],
         requester_user_id: str,
+        room_id: str,
     ) -> list[MatrixID] | None:
         """Only a single source with two visible agent tags can ask for a team."""
         config, paths = self.deps.runtime.config, self.deps.runtime_paths
@@ -495,15 +496,24 @@ class TurnPolicy:
                 config,
                 paths,
                 self.deps.agent_reply_memberships,
+                room_id=room_id,
+                answering_agent=self.deps.matrix_id,
             ):
                 return members
         return None
 
-    def _context_team_mentions(self, context: MessageContext, requester_id: str) -> list[MatrixID] | None:
+    def _context_team_mentions(
+        self,
+        context: MessageContext,
+        requester_id: str,
+        *,
+        room_id: str,
+    ) -> list[MatrixID] | None:
         return self._explicit_team_mentions(
             mentioned_agents=context.mentioned_agents,
             mention_groups=context.mention_groups,
             requester_user_id=requester_id,
+            room_id=room_id,
         )
 
     async def _decide_team_for_sender(
@@ -732,7 +742,11 @@ class TurnPolicy:
             else:
                 self.deps.logger.debug("Skipping response: room reply mode requires a mention to start a conversation")
             return DispatchPlan(kind="ignore")
-        explicit_members = self._context_team_mentions(dispatch.context, dispatch.requester_user_id)
+        explicit_members = self._context_team_mentions(
+            dispatch.context,
+            dispatch.requester_user_id,
+            room_id=room.room_id,
+        )
         # A steward that may not answer this requester only routes their message.
         if not is_router and self.can_reply_to_sender_in_room(dispatch.requester_user_id, room.room_id):
             action = await self._resolve_response_action(
@@ -829,6 +843,7 @@ class TurnPolicy:
             mentioned_agents=analysis.mentioned_agents,
             mention_groups=(analysis.raw_mentioned_agents,),
             requester_user_id=envelope.requester_id,
+            room_id=room.room_id,
         )
         if explicit_members is not None:
             return not self._surfaces_requested_team(room, envelope, explicit_members)

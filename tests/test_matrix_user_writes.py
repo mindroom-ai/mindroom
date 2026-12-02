@@ -228,6 +228,7 @@ async def test_user_writes_expand_aliases_only_for_members_in_the_bots_synced_ro
     persist_entity_accounts(config, paths, usernames={AGENT: AGENT})
     room = nio.MatrixRoom(ROOM, agent_id)
     room.add_member(agent_id, None, None)
+    room.members_synced = True
     homeserver.answers[OWN_EVENT_PATH] = text_message("$own", "Before", sender=OWNER)
     message = f"@{AGENT} can ask @hidden"
     tool = owner_toolkit(config, paths)
@@ -243,6 +244,7 @@ async def test_user_writes_expand_aliases_only_for_members_in_the_bots_synced_ro
             == "ok"
         )
 
+    assert f"{ROOM_PATH}/joined_members" not in homeserver.paths()
     sent, edit = _sent(homeserver)
     for content in (sent, edit["m.new_content"]):
         assert "@hidden" in content["body"]

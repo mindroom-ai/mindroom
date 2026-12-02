@@ -14,6 +14,7 @@ from structlog.testing import capture_logs
 from mindroom.api.config_lifecycle import ApiSnapshot
 from mindroom.api.connection_agents import AgentToolContext, resolve_connection_agent, resolve_connection_user
 from mindroom.attachments.storage import load_attachment
+from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.mcp_gateway import tools as gateway
@@ -26,6 +27,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.tool_function import ToolGate
 from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
+from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_user_helpers import (
     AGENT,
     OWNER,
@@ -38,6 +40,7 @@ from tests.matrix_user_helpers import (
     FakeHomeserver,
     error_result,
     joined_room,
+    matrix_error,
     ok_result,
     owner_config,
     owner_runtime_paths,
@@ -46,6 +49,7 @@ from tests.matrix_user_helpers import (
     room_event,
     search_answer,
     sync_answer,
+    text_message,
 )
 from tests.tool_approval_helpers import gated_functions
 from tests.tool_position_helpers import _SHELL, _marked
@@ -523,6 +527,57 @@ async def test_without_a_rule_that_requires_approval_a_write_runs_at_once(
     assert [request.path for request in homeserver.requests if request.method == "POST"] == [
         f"/_matrix/client/v3/rooms/{ROOM}/leave",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("roster", ["joined", "forbidden", "malformed"])
+async def test_owner_only_room_mentions_use_the_owners_roster(config: Config, paths: RuntimePaths, roster: str) -> None:
+    """A send and edit expand only joined aliases, and a failed roster read must not stop the write."""
+    config.agents["research"] = AgentConfig(display_name="Research Agent")
+    config.agents["hidden"] = AgentConfig(display_name="Hidden Agent")
+    persist_entity_accounts(config, paths, usernames={AGENT: AGENT})
+    ids = entity_identity_registry(config, paths)
+    research = ids.current_id("research").full_id
+    room_id = "!owner-only:example.com"
+    destination = f"/_matrix/client/v3/rooms/{room_id}"
+    roster_path = f"{destination}/joined_members"
+    homeserver = FakeHomeserver(
+        {
+            roster_path: {
+                "joined": Answer({"joined": {OWNER: {}, research: {"display_name": "Research Agent"}}}),
+                "forbidden": matrix_error(403, "M_FORBIDDEN", "Owner cannot list the members"),
+                "malformed": Answer({"joined": {research: []}}),
+            }[roster],
+            f"{destination}/event/$own": text_message("$own", "Before", sender=OWNER),
+            f"{destination}/send/m.room.message/*": Answer({"event_id": "$sent"}),
+        },
+    )
+    text = "Ask @research, not @hidden"
+    with owner_turn(config, paths), homeserver.serving_the_toolkit():
+        turn = get_tool_runtime_context()
+        assert turn is not None
+        turn.client.rooms = {}
+        tool = owner_toolkit(config, paths)
+        sent = await tool.matrix_user_write(action="send", room_id=room_id, message=text)
+        edited = await tool.matrix_user_write(action="edit", room_id=room_id, event_id="$own", message=text)
+
+    assert json.loads(sent) == ok_result("send", room_id=room_id, event_id="$sent")
+    assert json.loads(edited) == ok_result("edit", room_id=room_id, event_id="$own")
+    assert [request.query["user_id"] for request in homeserver.requests if request.path == roster_path] == [
+        [OWNER],
+        [OWNER],
+    ]
+    sent_event, edit_event = [request.body for request in homeserver.requests if request.method == "PUT"]
+    for content in (sent_event, edit_event["m.new_content"]):
+        assert "@hidden" in content["body"]
+        assert ids.current_id("hidden").full_id not in content["formatted_body"]
+        assert "Hidden Agent" not in content["formatted_body"]
+        assert content.get("m.mentions", {}).get("user_ids", []) == ([research] if roster == "joined" else [])
+        if roster == "joined":
+            assert f"https://matrix.to/#/{research}" in content["formatted_body"]
+        else:
+            assert content["body"] == text
+            assert research not in content["formatted_body"]
 
 
 @pytest.mark.asyncio

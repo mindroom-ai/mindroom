@@ -4380,6 +4380,8 @@ visibility = ["mindroom.custom_tools.matrix_user", "mindroom.custom_tools.matrix
 [[modules]]
 path = "mindroom.custom_tools.matrix_user_writes"
 depends_on = [
+    "mindroom.entity_resolution",
+    "mindroom.matrix.room_membership",
     "mindroom.constants",
     "mindroom.custom_tools.attachments",
     "mindroom.custom_tools.matrix_helpers",
@@ -19310,6 +19312,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.thread_utils"
 depends_on = [
+    "mindroom.contacts.turns",
     "mindroom.dispatch_source",
     "mindroom.authorization",
     "mindroom.constants",
