@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
+import signal
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -31,7 +33,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ToolConfigEntry
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, resolve_runtime_paths
 from mindroom.custom_tools import code_mode
-from mindroom.custom_tools.code_mode import _MAX_STATE_BYTES, _SESSION, CodeModeTools, _decode_state, _StateError
+from mindroom.custom_tools.code_mode import _SESSION, CodeModeTools
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.lifecycle import child_run_context, child_tool_runtime_context, start_child_turn
@@ -83,8 +85,10 @@ from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
     from pathlib import Path
+
+    import pydantic_monty
 
     from mindroom.hooks import ToolBeforeCallContext
     from mindroom.llm.events import RunEvent
@@ -1044,26 +1048,19 @@ async def test_unknown_guest_function_names_recover_with_hints(
 
 
 @pytest.mark.asyncio
-async def test_name_error_explains_fresh_namespace_without_repeating_import_hint(
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [("cached", "NameError: name 'cached' is not defined"), ("json.loads('42')", "Did you forget to import 'json'?")],
+)
+async def test_name_error_keeps_montys_message_without_appending_hints(
     authority: DetachedRequesterContext,
+    source: str,
+    message: str,
 ) -> None:
-    """Locals and imports disappear between scripts, but Monty already explains missing stdlib imports."""
-    model = ScriptedModel(
-        [
-            calls(tool_call("code_mode", "first", code="import json\ncached = 42")),
-            calls(tool_call("code_mode", "second", code="cached")),
-            calls(tool_call("code_mode", "third", code="json.loads('42')")),
-            answer("done"),
-        ],
-    )
-    _, record = await _run(model, authority)
-    local_error = _result(record, 1, error=True)
-    assert "NameError: name 'cached' is not defined" in local_error
-    assert "each code_mode call runs in a fresh namespace" in local_error
-    assert "state['key']" in local_error
-    import_error = _result(record, 2, error=True)
-    assert "Did you forget to import 'json'?" in import_error
-    assert "fresh namespace" not in import_error
+    """Ordinary missing variables and imports get only Monty's own diagnostic."""
+    result = await _script_result(source, authority, error=True)
+    assert message in result
+    assert "Hint:" not in result
 
 
 @pytest.mark.asyncio
@@ -1200,9 +1197,7 @@ data.total(scores=[42])
             error=True,
         )
     assert "NameError: name 'data' is not defined" in result
-    assert "each code_mode call runs in a fresh namespace" in result
-    assert "state['key']" in result
-    assert "'data' is a toolkit" not in result
+    assert "Hint:" not in result
     assert "unavailable failed x3" in result.splitlines()[-1]
     assert "data.should_not_run" not in result
 
@@ -2332,17 +2327,19 @@ async def test_media_discarded_on_inner_failures_and_worker_crash_but_kept_on_sc
     assert _follow_up_image_ids(model, 3) == ["good-img"]
     assert "code_mode" not in record.failing_tools
 
-    original_drive, feed_count = monty_runtime.drive_monty, 0
+    original_drive = monty_runtime.drive_monty
 
-    async def crash_after_script(snapshot: object, reply: object, *, unsupported: Exception) -> object:
-        nonlocal feed_count
-        feed_count += 1
-        if feed_count == 2:
-            err = "worker died"
-            raise monty_runtime.MontyExecutionError(err, worker_failed=True)
-        return await original_drive(snapshot, reply, unsupported=unsupported)
+    async def crash_during_script(
+        snapshot: pydantic_monty.AsyncSnapshot,
+        reply: Callable[[pydantic_monty.AsyncFunctionSnapshot], Awaitable[pydantic_monty.ExternalResult]],
+        *,
+        unsupported: Exception,
+    ) -> object:
+        await original_drive(snapshot, reply, unsupported=unsupported)
+        msg = "worker died"
+        raise monty_runtime.MontyExecutionError(msg, worker_failed=True)
 
-    monkeypatch.setattr(monty_runtime, "drive_monty", crash_after_script)
+    monkeypatch.setattr(monty_runtime, "drive_monty", crash_during_script)
     crash_model = _script("tool('media.good')\n'ok'")
     _, crash_record = await _run(crash_model, authority, media_tk)
     crash_out = _result(crash_record, error=True)
@@ -2353,155 +2350,233 @@ async def test_media_discarded_on_inner_failures_and_worker_crash_but_kept_on_sc
 
 
 @pytest.mark.asyncio
-async def test_state_persists_resets_and_clears_across_calls_in_one_run(authority: DetachedRequesterContext) -> None:
-    """State persists across calls in one run, tracks bool/int deltas, handles unbinding, and supports reset_state."""
-    unbind = "assert state == {'n': 2, 'f': True} and type(state['f']) is bool\ntry:\n    1 / 0\nexcept ZeroDivisionError as state:\n    pass\n'unbound'"
+async def test_repl_persists_python_namespace_and_resets_in_one_run(authority: DetachedRequesterContext) -> None:
+    """Native snapshots retain functions, imports, aliases, cycles, and non-JSON values."""
+    seed = """\
+assert state == {}
+import json
+import re
+cached = 'total: [40, 2]'
+def total():
+    return sum(json.loads(re.search(r'\\[.*\\]', cached).group()))
+def divide():
+    return 1 / 0
+state['data'] = ({1, 2}, (3, 4), float('nan'))
+state['cycle'] = state
+"""
+    reuse = """\
+assert state['cycle'] is state
+values, pair, nan = state['data']
+assert values == {1, 2} and pair == (3, 4) and nan != nan
+state['total'] = total()
+state['total']
+"""
+    reset = """\
+assert state == {}
+for read in (lambda: cached, lambda: total, lambda: json, lambda: re):
+    try:
+        read()
+    except NameError:
+        pass
+    else:
+        raise AssertionError('old namespace survived reset')
+state['fresh'] = True
+'reset'
+"""
     model = ScriptedModel(
         [
-            _cm("c0", "assert state == {}\nstate['n'] = 1\nstate['f'] = 1\nstate['drop'] = 'x'\n's0'"),
-            _cm(
-                "c1",
-                "assert state == {'n': 1, 'f': 1, 'drop': 'x'}\nstate['n'] += 1\nstate['f'] = True\nstate.pop('drop')\n's1'",
-            ),
-            _cm("c2", unbind),
-            _cm("c3", "assert state == {}\nstate['pre'] = 1\n'seeded'"),
-            _cm("c4", "assert state == {}\nstate['post'] = 2\n'reset'", reset_state=True),
-            _cm("c5", "assert state == {'post': 2}\n'ok'"),
-            _cm("c6", "1", reset_state=1),
-            _cm("c7", "assert state == {'post': 2}\n'still-ok'"),
+            _cm("seed", seed),
+            _cm("reuse", reuse),
+            _cm("traceback", "assert state['total'] == 42\ndivide()"),
+            _cm("reset", reset, reset_state=True),
+            _cm("bad-flag", "1", reset_state=1),
+            _cm("check", "assert state == {'fresh': True}\n'ok'"),
             answer("done"),
         ],
     )
     _, record = await _run(model, authority)
-    for idx, expected in (
-        (0, "s0"),
-        (1, "s1"),
-        (2, "unbound"),
-        (3, "seeded"),
-        (4, "reset"),
-        (5, "ok"),
-        (7, "still-ok"),
-    ):
-        assert f"Result: {expected}" in _result(record, idx)
-    assert "Input should be a valid boolean" in _result(record, 6, error=True)
+    assert "Result: 42" in _result(record, 1)
+    error = _result(record, 2, error=True)
+    assert 'File "main.py", line 2, in <module>' in error
+    assert 'File "main.py", line 8, in divide' in error
+    assert "<python-input-" not in error
+    assert "ZeroDivisionError" in error
+    assert "Result: reset" in _result(record, 3)
+    assert "Input should be a valid boolean" in _result(record, 4, error=True)
+    assert "Result: ok" in _result(record, 5)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "bad_code",
+    ("code", "reset", "error_name"),
     [
-        pytest.param("state = [1, 2]", id="non-dict"),
-        pytest.param("state = {(1, 2): 'a'}", id="non-json-key"),
-        pytest.param("state['s'] = {1, 2}", id="non-json-set"),
-        pytest.param("state['x'] = float('nan')", id="nan"),
-        pytest.param("state['self'] = state", id="cycle"),
-        pytest.param("d = 1\nfor _ in range(32):\n    d = {'a': d}\nstate['d'] = d", id="depth-33"),
-        pytest.param("state['big'] = 'x' * 70000", id="oversized"),
-        pytest.param("dict = list\njson = 123\nstate = [1, 2]", id="shadowed-dict-invalid"),
-        pytest.param("state['changed'] = True\n1 / 0", id="script-error"),
+        ("broken =", True, "SyntaxError"),
+        ("state['n'] = n = 2\n1 / 0", False, "ZeroDivisionError"),
+        ("assert state == {}\nn = 2\n1 / 0", True, "ZeroDivisionError"),
+        ("n = 2\nwhile True:\n    pass", True, "TimeoutError"),
+        ("n = 'x' * (70 * 1024**2)", True, "MemoryError"),
     ],
 )
-async def test_invalid_state_and_script_errors_roll_back_without_counting_as_tool_failure(
-    authority: DetachedRequesterContext,
-    bad_code: str,
-) -> None:
-    """Invalid state and script failures keep stdout/media, roll back state, and never trip the circuit breaker."""
-
-    def pic() -> ToolValue:
-        return ToolValue(content="pic", images=(Image(id="kept-img", content=b"png", mime_type="image/png"),))
-
-    model = ScriptedModel(
-        [
-            _cm("seed", "state['seed'] = 'ok'\n'seeded'"),
-            _cm("bad", f"print('kept-stdout')\ntool('media.pic')\n{bad_code}"),
-            _cm("check", "assert state == {'seed': 'ok'}\n'rolled-back'"),
-            answer("done"),
-        ],
-    )
-    _, record = await _run(model, authority, adapt_toolkit(Toolkit(name="media", tools=[pic]), key="media"))
-    bad_out = _result(record, 1, error=True)
-    assert "kept-stdout" in bad_out
-    assert bad_out.endswith("Media attached: 1 image.")
-    assert _follow_up_image_ids(model, 2) == ["kept-img"]
-    assert "Result: rolled-back" in _result(record, 2)
-    assert record.failing_tools == {}
-
-
-@pytest.mark.asyncio
-async def test_state_valid_boundaries_shadowing_and_host_decode_defense(authority: DetachedRequesterContext) -> None:
-    """Depth 32 and shadowed builtins (id, type, len, dict, Exception, json) persist cleanly; host decode defends."""
-    shadow_code = (
-        "id = 'abc'\ntype = 'image'\nlen = 1\ndict = 1\nlist = 1\nset = 1\n"
-        "Exception = 1\nNameError = 1\nValueError = 1\njson = 123\n"
-        "d = 1\nfor _ in range(31):\n    d = {'a': d}\n"
-        "state['deep'] = d\nstate['ok'] = [1, 'v', True, None]\n"
-        "state['tuple'] = (1, 2)\nstate['int_key'] = {1: 'a'}\n'saved'"
-    )
-    verify_code = (
-        "assert state['ok'] == [1, 'v', True, None]\n"
-        "assert state['tuple'] == [1, 2]\n"
-        "assert state['int_key'] == {'1': 'a'}\n"
-        "assert 'deep' in state\n'ok'"
-    )
-    model = ScriptedModel([_cm("shadow", shadow_code), _cm("verify", verify_code), answer("done")])
-    _, record = await _run(model, authority)
-    assert "Result: ok" in _result(record, 1)
-
-    deep33 = json.dumps({"a": 1})
-    for _ in range(32):
-        deep33 = f'{{"a":{deep33}}}'
-    for payload in (123, b"x" * (_MAX_STATE_BYTES + 1), b"{bad", b"[1,2]", b'{"x":NaN}', deep33.encode()):
-        with pytest.raises(_StateError):
-            _decode_state(payload)
-
-
-@pytest.mark.asyncio
-async def test_reset_state_is_atomic_on_failures_and_clears_on_success(
+async def test_failed_cells_preserve_prior_namespace(
     authority: DetachedRequesterContext,
     monkeypatch: pytest.MonkeyPatch,
+    code: str,
+    reset: bool,
+    error_name: str,
 ) -> None:
-    """Failed reset_state=True calls leave prior committed state intact; succeeding ones replace or clear it."""
+    """A failed execution does not commit any guest changes, even when resetting."""
     monkeypatch.setattr(code_mode, "_COMPUTE_TIMEOUT_SECONDS", 0.5)
     model = ScriptedModel(
         [
-            _cm("seed", "state['seed'] = 'keep'\nstate['n'] = 1\n'seeded'"),
-            _cm("fail-err", "assert state == {}\nstate['tmp'] = 1\n1 / 0", reset_state=True),
-            _cm("check-after-err", "assert state == {'seed': 'keep', 'n': 1}\n'intact-err'"),
-            _cm("fail-timeout", "assert state == {}\nstate['tmp'] = 2\nwhile True:\n    pass", reset_state=True),
-            _cm("check-after-timeout", "assert state == {'seed': 'keep', 'n': 1}\n'intact-timeout'"),
-            _cm("fail-nondict", "state = [1, 2]", reset_state=True),
-            _cm("check-after-nondict", "assert state == {'seed': 'keep', 'n': 1}\n'intact-nondict'"),
-            _cm("fail-nan", "state['x'] = float('nan')", reset_state=True),
-            _cm("check-after-nan", "assert state == {'seed': 'keep', 'n': 1}\n'intact-nan'"),
-            _cm("replace", "assert state == {}\nstate['fresh'] = 2\n'replaced'", reset_state=True),
-            _cm("check-replaced", "assert state == {'fresh': 2}\n'verified-replaced'"),
-            _cm("clear", "assert state == {}\n'cleared'", reset_state=True),
-            _cm("check-cleared", "assert state == {}\n'verified-cleared'"),
+            _cm("seed", "state['n'] = n = 1"),
+            _cm("fail", code, reset_state=reset),
+            _cm("check", "assert state == {'n': 1}\nn"),
             answer("done"),
         ],
     )
     async with asyncio.timeout(15):
         _, record = await _run(model, authority)
-    assert "ZeroDivisionError" in _result(record, 1, error=True)
-    assert "Result: intact-err" in _result(record, 2)
-    assert "TimeoutError" in _result(record, 3, error=True)
-    assert "Result: intact-timeout" in _result(record, 4)
-    assert "dict" in _result(record, 5, error=True)
-    assert "Result: intact-nondict" in _result(record, 6)
-    assert "JSON" in _result(record, 7, error=True)
-    assert "Result: intact-nan" in _result(record, 8)
-    assert "Result: replaced" in _result(record, 9)
-    assert "Result: verified-replaced" in _result(record, 10)
-    assert "Result: cleared" in _result(record, 11)
-    assert "Result: verified-cleared" in _result(record, 12)
+    assert error_name in _result(record, 1, error=True)
+    assert "Result: 1" in _result(record, 2)
     assert record.failing_tools == {}
 
 
 @pytest.mark.asyncio
-async def test_state_resets_across_approval_pause_resume_and_never_persists(
+@pytest.mark.parametrize("failure", ["too large", "value error", "non-bytes", "worker crash"])
+async def test_completed_cell_with_unsaved_namespace_keeps_outputs_and_previous_snapshot(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """A failed save preserves the completed cell's outputs, but only worker failure counts against the breaker."""
+    monty = pytest.importorskip("pydantic_monty")
+    original_dump = monty.AsyncMontySession.dump
+    dumps = 0
+
+    async def dump(session: pydantic_monty.AsyncMontySession) -> object:
+        nonlocal dumps
+        dumps += 1
+        if dumps == 2:
+            if failure == "value error":
+                msg = "private dump error"
+                raise ValueError(msg)
+            if failure == "non-bytes":
+                return "private dump payload"
+            if failure == "worker crash":
+                assert session.worker_pid is not None
+                os.kill(session.worker_pid, signal.SIGKILL)
+        return await original_dump(session)
+
+    monkeypatch.setattr(monty.AsyncMontySession, "dump", dump)
+
+    def pic() -> ToolValue:
+        return ToolValue(content="pic", images=(Image(id="kept-img", content=b"png", mime_type="image/png"),))
+
+    source = "assert state == {}\nprint('kept stdout')\ntool('media.pic')\ncached = 'x' * (2500 * 1024)\n42"
+    model = ScriptedModel(
+        [
+            _cm("seed", "cached = 'keep'\nstate['seed'] = 1"),
+            _cm("unsaved", source, reset_state=True),
+            _cm("check", "assert state == {'seed': 1}\ncached"),
+            answer("done"),
+        ],
+    )
+    _, record = await _run(model, authority, adapt_toolkit(Toolkit(name="media", tools=[pic]), key="media"))
+    crashed = failure == "worker crash"
+    result = _result(record, 1, error=crashed)
+    if crashed:
+        assert "The cell ran, but its namespace snapshot could not be saved." in result
+        assert "previous namespace was retained; completed tool calls were not undone" in result
+    elif failure == "too large":
+        assert "Note: Namespace snapshot exceeded the 2 MiB limit and was not saved" in result
+        assert "previous namespace was retained" in result
+        assert "function locals" in result
+        assert "top-level variables" in result
+    else:
+        assert "Note: Namespace snapshot could not be saved; the previous namespace was retained." in result
+    if not crashed:
+        assert record.failing_tools == {}
+    assert "reset_state=True" not in result
+    assert "private dump" not in result
+    assert "kept stdout\nResult: 42" in result
+    assert "media.pic ok x1" in result
+    assert result.endswith("Media attached: 1 image.")
+    assert _follow_up_image_ids(model, 2) == ["kept-img"]
+    assert "Result: keep" in _result(record, 2)
+    assert record.tools is not None
+    assert record.tools[1].counts_as_tool_failure is crashed
+
+
+@pytest.mark.asyncio
+async def test_filtering_large_tool_result_succeeds_without_saving_namespace(
     authority: DetachedRequesterContext,
 ) -> None:
-    """Resuming a paused run starts with empty state and never persists guest state into RunRecord or session_state."""
+    """Filtering a tool response down to a small result succeeds even if the raw response stays in a global."""
+
+    def fetch() -> dict[str, str]:
+        return {"body": "x" * 2_500_000}
+
+    model = ScriptedModel(
+        [
+            _cm("seed", "count = 41"),
+            _cm("filter", "payload = tool('data.fetch')\ncount += 1\nlen(payload['body'])"),
+            _cm("check", "count"),
+            answer("done"),
+        ],
+    )
+    data = adapt_toolkit(Toolkit(name="data", tools=[fetch]), key="data")
+    _, record = await _run(model, authority, data)
+    result = _result(record, 1)
+    assert result.startswith("Result: 2500000\n")
+    assert (
+        "Note: Namespace snapshot exceeded the 2 MiB limit and was not saved; the previous namespace was retained."
+        in result
+    )
+    assert "data.fetch ok x1" in result
+    assert "Result: 41" in _result(record, 2)
+    assert record.failing_tools == {}
+
+
+@pytest.mark.asyncio
+async def test_failed_snapshot_load_does_not_run_against_an_empty_namespace(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Monty's malformed-snapshot error is a worker failure, not a guest error or permission to start over."""
+    monty = pytest.importorskip("pydantic_monty")
+    original_load = monty.AsyncMontySession.load_session
+    snapshots: list[bytes] = []
+
+    async def load(session: pydantic_monty.AsyncMontySession, snapshot: bytes) -> None:
+        snapshots.append(snapshot)
+        await original_load(session, b"invalid snapshot" if len(snapshots) == 1 else snapshot)
+
+    monkeypatch.setattr(monty.AsyncMontySession, "load_session", load)
+    model = ScriptedModel(
+        [
+            _cm("seed", "cached = 41"),
+            _cm("fail-load", "print('unreachable')\n1"),
+            _cm("restore", "cached + 1"),
+            answer("done"),
+        ],
+    )
+    _, record = await _run(model, authority)
+    result = _result(record, 1, error=True)
+    assert "could not restore its namespace. The cell did not run" in result
+    assert "unreachable" not in result
+    assert "invalid snapshot" not in result
+    assert record.tools is not None
+    assert record.tools[1].counts_as_tool_failure
+    assert "Result: 42" in _result(record, 2)
+    assert len(snapshots) == 2
+    assert snapshots[0] is snapshots[1]
+
+
+@pytest.mark.asyncio
+async def test_namespace_resets_across_approval_pause_resume_and_never_persists(
+    authority: DetachedRequesterContext,
+) -> None:
+    """Approval resumes with an empty namespace and never persists a snapshot in RunRecord or session_state."""
     secret_leg1, secret_leg2 = "in-memory-leg1-98765", "in-memory-leg2-98765"
 
     def fetch_secret(leg: int) -> str:
@@ -2511,13 +2586,15 @@ async def test_state_resets_across_approval_pause_resume_and_never_persists(
         return f"approved:{label}"
 
     session = ConversationSession(session_id="session-1", kind="agent", owner_id="code")
+    verify = "assert state['secret'] == cached + '-nested'"
     model = ScriptedModel(
         [
-            _cm("pre0", "state['secret'] = tool('vault.fetch_secret', leg=1)\n'pre0'"),
-            _cm("pre1", f"assert list(state) == ['secret'] and len(state['secret']) == {len(secret_leg1)}\n'pre1'"),
+            _cm("pre0", "cached = tool('vault.fetch_secret', leg=1)\nstate['secret'] = cached + '-nested'\n'pre0'"),
+            _cm("pre1", f"{verify}\n'pre1'"),
             calls(tool_call("approve_me", "gate-1", label="ship")),
-            _cm("post0", "assert state == {}\nstate['secret'] = tool('vault.fetch_secret', leg=2)\n'post0'"),
-            _cm("post1", f"assert list(state) == ['secret'] and len(state['secret']) == {len(secret_leg2)}\n'post1'"),
+            _cm("post-reset", "assert state == {}\ncached"),
+            _cm("post0", "cached = tool('vault.fetch_secret', leg=2)\nstate['secret'] = cached + '-nested'\n'post0'"),
+            _cm("post1", f"{verify}\n'post1'"),
             answer("done"),
         ],
     )
@@ -2573,6 +2650,8 @@ async def test_state_resets_across_approval_pause_resume_and_never_persists(
     assert finished.status is RunStatus.completed
     by_id = {entry.tool_call_id: entry for entry in finished.tools or ()}
     assert by_id["gate-1"].result == "approved:ship"
+    assert by_id["post-reset"].is_error
+    assert "NameError: name 'cached' is not defined" in str(by_id["post-reset"].result)
     assert not by_id["post0"].is_error
     assert "Result: post0" in str(by_id["post0"].result)
     assert not by_id["post1"].is_error
@@ -2584,81 +2663,76 @@ async def test_state_resets_across_approval_pause_resume_and_never_persists(
 
 
 @pytest.mark.asyncio
-async def test_parallel_code_mode_calls_merge_disjoint_keys_and_guard_reset_epoch(
+@pytest.mark.parametrize("reset", [False, True])
+async def test_parallel_code_mode_cells_serialize_before_checking_out_workers(
     authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+    reset: bool,
 ) -> None:
-    """Parallel calls merge disjoint keys, enforce merged byte cap, and drop stale pre-reset commits."""
-    merge_ev, size_ev = [asyncio.Event(), asyncio.Event()], [asyncio.Event(), asyncio.Event()]
-    stale_ready, reset_done = asyncio.Event(), asyncio.Event()
+    """A sibling waits without a worker, then sees the preceding cell's namespace or resets it."""
+    first_started, sibling_ready = asyncio.Event(), asyncio.Event()
+    active = False
+    original_checkout = monty_runtime.monty_checkout
 
-    async def barrier(group: str, slot: int) -> str:
-        if group == "merge":
-            merge_ev[slot].set()
-            await merge_ev[1 - slot].wait()
-        elif group == "size":
-            size_ev[slot].set()
-            await size_ev[1 - slot].wait()
-        elif group == "epoch":
-            stale_ready.set()
-            await reset_done.wait()
-        return "go"
+    @asynccontextmanager
+    async def track_checkout(
+        label: str,
+        seconds: float,
+        memory_bytes: int,
+        *,
+        wall_timeout: float | None,
+    ) -> AsyncIterator[pydantic_monty.AsyncMontySession]:
+        nonlocal active
+        assert not active
+        active = True
+        try:
+            async with original_checkout(label, seconds, memory_bytes, wall_timeout=wall_timeout) as session:
+                yield session
+        finally:
+            active = False
 
-    async def coordinate_reset(call: ToolCall, call_next: ToolNext) -> object:
-        if call.context.call_id == "reset-call":
-            await stale_ready.wait()
-            try:
-                return await call_next(call.arguments)
-            finally:
-                reset_done.set()
+    monkeypatch.setattr(monty_runtime, "monty_checkout", track_checkout)
+
+    async def pause() -> None:
+        first_started.set()
+        await sibling_ready.wait()
+
+    async def coordinate(call: ToolCall, call_next: ToolNext) -> object:
+        if call.context.call_id == "second":
+            await first_started.wait()
+            sibling_ready.set()
         return await call_next(call.arguments)
 
+    second = "assert state == {}\nn = 99" if reset else "assert state == {'first': 1}\nn += 1"
     model = ScriptedModel(
         [
-            _cm("seed", "state['seed'] = 0\n's'"),
             calls(
-                tool_call("code_mode", "pa", code="tool('sync.barrier', group='merge', slot=0)\nstate['a'] = 1\n'a'"),
-                tool_call("code_mode", "pb", code="tool('sync.barrier', group='merge', slot=1)\nstate['b'] = 2\n'b'"),
+                tool_call("code_mode", "first", code="n = 41\nstate['first'] = 1\ntool('sync.pause')\n'first'"),
+                tool_call("code_mode", "second", code=f"{second}\nstate['second'] = n\nn", reset_state=reset),
             ),
-            _cm("check-merge", "assert state == {'seed': 0, 'a': 1, 'b': 2}\n'merged'"),
-            calls(
-                tool_call(
-                    "code_mode",
-                    "ba",
-                    code="tool('sync.barrier', group='size', slot=0)\nstate['a'] = 'a' * 40000",
-                ),
-                tool_call(
-                    "code_mode",
-                    "bb",
-                    code="tool('sync.barrier', group='size', slot=1)\nstate['b'] = 'b' * 40000",
-                ),
-            ),
-            _cm("seed-epoch", "state['old'] = 1\n'old'", reset_state=True),
-            calls(
-                tool_call(
-                    "code_mode",
-                    "stale",
-                    code="tool('sync.barrier', group='epoch', slot=0)\nstate['stale'] = 42",
-                ),
-                tool_call("code_mode", "reset-call", code="assert state == {}\nstate['fresh'] = 99", reset_state=True),
-            ),
-            _cm("check-epoch", "assert state == {'fresh': 99}\n'guarded'"),
+            _cm("check", "assert state['second'] == n\nlen(state)"),
             answer("done"),
         ],
     )
-    sync_tk = adapt_toolkit(Toolkit(name="sync", tools=[barrier]), key="sync")
-    _, record = await _run(model, authority, sync_tk, hooks=LoopHooks(tool_middleware=(coordinate_reset,)))
-    assert "Result: merged" in _result(record, 3)
-    assert sorted(bool(record.tools[i].is_error) for i in (4, 5)) == [False, True]
-    assert record.failing_tools == {}
-    assert "Result: guarded" in _result(record, 9)
+    sync_tk = adapt_toolkit(Toolkit(name="sync", tools=[pause]), key="sync")
+    async with asyncio.timeout(15):
+        _, record = await _run(model, authority, sync_tk, hooks=LoopHooks(tool_middleware=(coordinate,)))
+    assert "Result: first" in _result(record, 0)
+    assert f"Result: {99 if reset else 42}" in _result(record, 1)
+    assert f"Result: {1 if reset else 2}" in _result(record, 2)
+    assert not active
 
 
 @pytest.mark.asyncio
-async def test_state_isolation_across_runs_cached_toolkit_team_members_and_subagents(
+async def test_namespace_isolation_across_runs_cached_toolkit_team_members_and_subagents(
     authority: DetachedRequesterContext,
 ) -> None:
-    """State never leaks across separate runs sharing a cached CodeModeTools, team members, or subagents."""
+    """A cached toolkit, team membership, and nesting never share a bound run's namespace."""
     shared = adapt_toolkit(CodeModeTools(), key="code_mode")
+    fresh = (
+        "assert state == {}\ntry:\n    owner\nexcept NameError:\n    pass\n"
+        "else:\n    raise AssertionError('namespace leaked')\n"
+    )
 
     async def run_shared(
         model: ScriptedModel,
@@ -2684,14 +2758,14 @@ async def test_state_isolation_across_runs_cached_toolkit_team_members_and_subag
         assert rec.status is RunStatus.completed
         return rec
 
-    assert "Result: r1" in _result(await run_shared(_script("assert state == {}\nstate['run'] = 1\n'r1'")))
-    assert "Result: r2" in _result(await run_shared(_script("assert state == {}\nstate['run'] = 2\n'r2'")))
+    assert "Result: r1" in _result(await run_shared(_script(f"{fresh}owner = 'r1'\nstate['run'] = 1\nowner")))
+    assert "Result: r2" in _result(await run_shared(_script(f"{fresh}owner = 'r2'\nowner")))
     m1 = await run_shared(
-        _script("assert state == {}\nstate['m'] = 'a'\n'ma'"),
+        _script(f"{fresh}owner = 'ma'\nstate['member'] = owner\nowner"),
         hooks=LoopHooks(tool_middleware=(_as_member("code", "m-a"),)),
     )
     m2 = await run_shared(
-        _script("assert state == {}\nstate['m'] = 'b'\n'mb'"),
+        _script(f"{fresh}owner = 'mb'\nowner"),
         hooks=LoopHooks(tool_middleware=(_as_member("leader", "m-b"),)),
         agent="leader",
     )
@@ -2700,7 +2774,7 @@ async def test_state_isolation_across_runs_cached_toolkit_team_members_and_subag
 
     async def run_child() -> str:
         child_rec = await run_shared(
-            _script("assert state == {}\nstate['scope'] = 'child'\n'child-ok'"),
+            _script(f"{fresh}owner = 'child-ok'\nstate['scope'] = owner\nowner"),
             agent="leader",
         )
         assert "Result: child-ok" in _result(child_rec)
@@ -2708,20 +2782,20 @@ async def test_state_isolation_across_runs_cached_toolkit_team_members_and_subag
 
     parent_model = ScriptedModel(
         [
-            _cm("p0", "state['scope'] = 'parent'\nassert tool('sub.run_child') == 'child-done'\n'p0'"),
-            _cm("p1", "assert state == {'scope': 'parent'}\n'isolated'"),
+            _cm("p0", "owner = 'parent'\nstate['scope'] = owner"),
+            _cm("p1", "assert tool('sub.run_child') == 'child-done'\nassert state == {'scope': owner}\nowner"),
             answer("done"),
         ],
     )
     parent_rec = await run_shared(parent_model, adapt_toolkit(Toolkit(name="sub", tools=[run_child]), key="sub"))
-    assert "Result: isolated" in _result(parent_rec, 1)
+    assert "Result: parent" in _result(parent_rec, 1)
 
 
 @pytest.mark.asyncio
-async def test_state_and_media_do_not_leak_to_run_record_or_tool_calls_jsonl(
+async def test_namespace_and_media_do_not_leak_to_run_record_or_tool_calls_jsonl(
     authority: DetachedRequesterContext,
 ) -> None:
-    """State values and raw/failed media payloads stay out of tool_calls.jsonl and persisted RunRecord."""
+    """Guest variables and raw/failed media payloads stay out of tool_calls.jsonl and persisted RunRecord."""
     authority.config.debug.log_llm_requests = True
     private_value = "private-state-value-98765"
     ok_bytes, failed_bytes = b"OK-IMG-SECRET-BYTES", b"FAILED-IMG-SECRET-BYTES"
@@ -2737,9 +2811,9 @@ async def test_state_and_media_do_not_leak_to_run_record_or_tool_calls_jsonl(
         )
 
     store_code = (
-        f"{_REFUSAL}\nstate['k'] = tool('data.fetch')['content']\nrefusal(lambda: tool('data.fail_pic'), 'f')\n'ok'"
+        f"{_REFUSAL}\ncached = tool('data.fetch')['content']\nrefusal(lambda: tool('data.fail_pic'), 'f')\n'ok'"
     )
-    model = ScriptedModel([_cm("store", store_code), _cm("use", "len(state['k'])"), answer("done")])
+    model = ScriptedModel([_cm("store", store_code), _cm("use", "len(cached)"), answer("done")])
     policy = build_tool_hook_middleware(HookBindings(), authority.config, authority.runtime_paths)
     data = adapt_toolkit(Toolkit(name="data", tools=[fetch, fail_pic]), key="data")
     with recording_tool_calls(None):

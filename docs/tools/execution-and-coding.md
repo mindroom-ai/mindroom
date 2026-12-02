@@ -579,7 +579,7 @@ calculate("is_prime", 97)
 ## [`code_mode`]
 
 Add `code_mode` to an agent's `tools` to call its other authorized tools from one Python snippet. No `shell` toolkit is needed.
-Each `code_mode(code, reset_state=False)` call runs in a fresh Monty sandbox with no direct filesystem, network, environment, or subprocess access.
+Each `code_mode(code, reset_state=False)` call runs in a Monty sandbox with no direct filesystem, network, environment, or subprocess access.
 Discover callable tools with `list_tools()` or `search_tools(query)`.
 `describe_tool(toolkit)` returns a list of descriptors for that toolkit's callable tools; use `describe_tool(toolkit, function)` or `describe_tool("toolkit.function")` for a single descriptor.
 Each descriptor includes `parameters` and, when declared, `output_schema` and `returns`.
@@ -595,12 +595,17 @@ second = json.loads(tool("calculator.calculate", action="add", a=first["result"]
 second["result"]  # 43
 ```
 
-`batch([(toolkit, function, kwargs), ...], max_concurrent=8)` runs independent calls concurrently and returns one result or error per item, in input order.
+Concurrent `code_mode` calls within a turn run one at a time.
+Use `batch([(toolkit, function, kwargs), ...], max_concurrent=8)` to run independent tool calls concurrently and get one result or error per item, in input order.
 A failed `tool()` call raises `RuntimeError` in the script. The tool returns bounded printed output, the final expression's value if not `None`, and a call summary.
 Intermediate results and derived tool arguments stay out of the model context, reply recovery records, and `tool_calls.jsonl` unless the script prints them, returns them, or raises an uncaught exception containing them. Individual tools may still write to their own application logs.
 The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
 Each script has a maximum of 64 tool calls, subject to the remaining turn budget.
-An in-memory JSON-serializable `state` dict (up to 64 KiB, max depth 32) persists across `code_mode` calls within the current execution turn and resets when the turn finishes or pauses for approval (never written to disk or storage). Pass `reset_state=True` to start a call with an empty dict; failed, timed-out, or invalid scripts leave previously committed state untouched even when `reset_state=True`.
+Variables, functions, imports, and a pre-initialized `state` dict persist across `code_mode` calls within the turn, up to a 2 MiB in-memory namespace snapshot.
+The namespace resets when the turn finishes or pauses for approval and is never written to disk or storage.
+Pass `reset_state=True` to start a call with a fresh namespace and an empty `state` dict.
+If a cell fails or its snapshot cannot be saved, the previous namespace is retained even with `reset_state=True`, and completed tool calls are not undone.
+If a cell completes but its snapshot exceeds 2 MiB, it still returns its output normally with a note that the previous namespace was retained.
 Media returned by successful inner tool calls (images, audio, video, and files) is attached natively to the `code_mode` result in deterministic call order, deduplicated and capped at 8 items (10 MiB per item, 20 MiB total, retaining the newest items).
 
 ## [`python_sandbox`]

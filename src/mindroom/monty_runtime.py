@@ -358,10 +358,11 @@ async def monty_checkout(
         ):
             message = f"{type(detail).__name__}: {detail}"
             raise MontyExecutionError(message) from None
-        # Monty labels the single script feed as REPL input regardless of the checkout's script name.
-        message = exc.display(format="traceback").replace(
-            '\n  File "<python-input-0>", line ',
+        # Monty numbers REPL inputs, including functions defined in earlier cells.
+        message = re.sub(
+            r'\n  File "<python-input-\d+>", line ',
             '\n  File "main.py", line ',
+            exc.display(format="traceback"),
         )
         raise MontyExecutionError(message, summary=exc.display(format="type-msg")) from None
     except monty.MontyCrashedError as exc:
