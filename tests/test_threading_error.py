@@ -454,7 +454,11 @@ class TestThreadingBehavior(ThreadingBehaviorTestBase):
 
         bot.client = _make_client_mock(user_id="@mindroom_router:localhost")
 
-        room = _matrix_room(name="Test Room")
+        room = _matrix_room(
+            own_user_id=agent_user.user_id,
+            name="Test Room",
+            members=(agent_user.user_id, "@mindroom_general:localhost", "@user:localhost"),
+        )
 
         event = nio.RoomMessageText.from_dict(
             {

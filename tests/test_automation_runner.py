@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import aiohttp
+import nio
 import pytest
 import tiktoken
 
@@ -556,6 +557,11 @@ async def test_a_notice_echoing_an_agent_mention_is_posted_with_mentions_ignored
     """A notice can repeat text that names an agent, so the posted message tells agents to ignore its mentions."""
     config, paths, runner, bot = _setup(tmp_path)
     persist_entity_accounts(config, paths)
+    agent_id = entity_identity_registry(config, paths).current_id("mind").full_id
+    room = nio.MatrixRoom(ROOM, agent_id)
+    room.add_member(agent_id, None, None)
+    room.members_synced = True
+    bot.client.rooms = {ROOM: room}
     await _tick(runner, NOON)
 
     def unreadable(_ctx: AutomationContext) -> Ask | None:
@@ -576,7 +582,7 @@ async def test_a_notice_echoing_an_agent_mention_is_posted_with_mentions_ignored
         await _tick(runner, DAY_LATER)
 
     content = send.await_args.args[2]
-    assert content["m.mentions"] == {"user_ids": [entity_identity_registry(config, paths).current_id("mind").full_id]}
+    assert content["m.mentions"] == {"user_ids": [agent_id]}
     assert content[SKIP_MENTIONS_KEY] is True
 
 

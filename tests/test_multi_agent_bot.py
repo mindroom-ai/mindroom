@@ -40,6 +40,7 @@ from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import (
     AgentBotTestBase,
     _make_matrix_client_mock,
+    _matrix_room,
     _runtime_bound_config,
     _turn_store,
     _visible_message,
@@ -902,8 +903,8 @@ class TestAgentBot(AgentBotTestBase):
         # Each send creates its own event, as a homeserver does.
         unique_room_send_responses(bot.client)
 
-        mock_room = MagicMock()
-        mock_room.room_id = "!test:localhost"
+        room = _matrix_room("!test:localhost", mention_id, user_ids=(mention_id, "@user:localhost"))
+        bot.client.rooms[room.room_id] = room
 
         mock_event = MagicMock()
         mock_event.sender = "@user:localhost"
@@ -918,7 +919,7 @@ class TestAgentBot(AgentBotTestBase):
             },
         }
 
-        await bot._on_message(mock_room, mock_event)
+        await bot._on_message(room, mock_event)
         await drain_coalescing(bot)
 
         # Both delivery modes run the agent's turn stream once; a whole delivery collects it.
