@@ -170,11 +170,16 @@ class _TrustedUpstreamJwksCache:
         if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
             msg = "The JWKS endpoint did not return a valid JWK Set"
             raise jwt.PyJWKClientError(msg)
-        # PyJWKSet rejects empty lists, but a published empty set withdraws all signing keys.
-        if not payload["keys"]:
+        # PyJWT may not parse encryption algorithms, but an encryption-only set still withdraws signing keys.
+        signing_entries = [
+            entry
+            for entry in payload["keys"]
+            if not (isinstance(entry, dict) and isinstance(use := entry.get("use"), str) and use != "sig")
+        ]
+        if not signing_entries:
             return {}
 
-        jwk_set = jwt.PyJWKSet.from_dict(payload)
+        jwk_set = jwt.PyJWKSet.from_dict({"keys": signing_entries})
         keys: dict[str, PyJWK] = {}
         for key in jwk_set.keys:
             kid = key.key_id

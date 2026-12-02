@@ -165,7 +165,7 @@ def test_invalid_jwt_headers_do_not_fetch_jwks(
 
 
 def test_jwt_with_padded_base64url_segments_verifies(jwks_server: _JwksServer) -> None:
-    """Accept padded JWTs supported by PyJWT."""
+    """Match the installed PyJWT's handling of padded JWTs."""
     key = trusted_upstream_jwt_key()
     jwks_server.jwks = trusted_upstream_jwks(key)
     header, payload, _signature = trusted_upstream_jwt(key).split(".")
@@ -174,7 +174,19 @@ def test_jwt_with_padded_base64url_segments_verifies(jwks_server: _JwksServer) -
     token = b".".join((signing_input, urlsafe_b64encode(signature))).decode()
     assert "=" in token
 
-    assert asyncio.run(_verify(_client(f"{jwks_server.base_url}/jwks"), token))["sub"] == "user_123"
+    client = _client(f"{jwks_server.base_url}/jwks")
+    try:
+        jwt.decode(
+            token,
+            key.public_key(),
+            algorithms=["RS256"],
+            audience="mindroom-dashboard",
+            issuer="https://issuer.example",
+        )
+    except jwt.PyJWTError:
+        asyncio.run(_reject(client, token))
+    else:
+        assert asyncio.run(_verify(client, token))["sub"] == "user_123"
 
 
 @pytest.mark.asyncio
@@ -239,7 +251,7 @@ async def test_jwks_without_signing_keys_revokes_cached_key(
     assert (await _verify(client, cached))["sub"] == "user_123"
 
     if enc_only:
-        jwks["keys"][0].pop("alg")
+        jwks["keys"][0]["alg"] = "RSA-OAEP"
         jwks["keys"][0]["use"] = "enc"
     else:
         jwks["keys"] = []
