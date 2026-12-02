@@ -3611,19 +3611,24 @@ def voice_config(tmp_path: Path) -> Config:
 
 
 @pytest.mark.asyncio
-async def test_voice_policy_notice_retries_without_preparing_audio(
+@pytest.mark.parametrize("room_zone", [False, True], ids=["global-policy", "room-zone"])
+async def test_voice_policy_notice_retries_without_dispatching_audio(
     voice_config: Config,
     tmp_path: Path,
     forbid_outbound_network: list[str],
     monkeypatch: pytest.MonkeyPatch,
+    room_zone: bool,
 ) -> None:
     """A blocked event retries two failed notice sends, then settles without a turn or audio fallback."""
+    if room_zone:
+        voice_config.ai_policy = None
+        voice_config.agents["general"].allow_ai_tags = ["local"]
     harness = _build_harness(voice_config, tmp_path)
     room = _room_with_members(voice_config, "general")
     bot_id = _entity_user_id(voice_config, "general")
     event = mentioned_voice_event(room, mention=bot_id)
     send = AsyncMock(side_effect=[None, RuntimeError("Matrix reply lost"), "$notice:localhost"])
-    download = AsyncMock(return_value=None)
+    download = AsyncMock(return_value=Audio(content=b"audio", mime_type="audio/ogg"))
     retry = Mock()
     settle = AsyncMock()
     monkeypatch.setattr(harness.gateway, "send_text", send)
@@ -3646,7 +3651,8 @@ async def test_voice_policy_notice_retries_without_preparing_audio(
     assert all(request.transaction_id == first.transaction_id for request in repeats)
     assert first.response_text == "Audio wasn't processed because voice.stt is blocked by AI policy (speech)."
     assert first.extra_content == {"msgtype": "m.notice"}
-    download.assert_not_awaited()
+    if not room_zone:
+        download.assert_not_awaited()
     assert not harness.gate_batches
     assert await harness.turn_store.prepared_voice_for_source(event.event_id) is None
     assert forbid_outbound_network == []

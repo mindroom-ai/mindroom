@@ -11,7 +11,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import nio
 import pytest
+from structlog.testing import capture_logs
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.authorization import ensure_room_membership_synced
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
@@ -20,6 +22,7 @@ from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     MID_TURN_MODE_KEY,
     SUBMISSION_CONTENT_KEY,
+    VOICE_PREFIX,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
 )
 from mindroom.llm.errors import ProviderError
@@ -488,6 +491,65 @@ class TestVoiceHandler:
         assert mock_process.await_count == 1
         assert mock_process.await_args.kwargs["available_agent_names"] == ["openclaw"]
         assert mock_process.await_args.kwargs["available_team_names"] == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("entities", "blocked"),
+        [
+            pytest.param(("private", "helper"), "models.default", id="mixed-room"),
+            pytest.param(("helper",), None, id="unrestricted-room"),
+            pytest.param(("private",), "voice.stt", id="cloud-stt"),
+            pytest.param(("team",), "models.default", id="restricted-team"),
+        ],
+    )
+    async def test_inbound_voice_uses_available_entities_ai_policy(
+        self,
+        entities: tuple[str, ...],
+        blocked: str | None,
+    ) -> None:
+        """Run local STT, but never send audio or text to a destination outside the room's zone."""
+        sender = "@alice:example.com"
+        stt = (
+            VoiceSTTConfig(api_key="test-speech-key")
+            if blocked == "voice.stt"
+            else VoiceSTTConfig(provider="openai_compatible", host="http://localhost:10301", tags=["local"])
+        )
+        config = _runtime_bound_config(
+            Config.model_validate(
+                {
+                    "administrators": [sender],
+                    "agents": {
+                        "helper": {"display_name": "Helper"},
+                        "private": {"display_name": "Private", "allow_ai_tags": ["local"]},
+                    },
+                    "teams": {"team": {"display_name": "Team", "role": "Help", "agents": ["helper", "private"]}},
+                    "voice": VoiceConfig(enabled=True, stt=stt),
+                },
+            ),
+        )
+        domain = config.get_domain(runtime_paths_for(config))
+        room = _matrix_room("!voice:localhost", members=(sender, *(f"@actual_{name}:{domain}" for name in entities)))
+        event = MagicMock(spec=nio.RoomMessageAudio, sender=sender)
+        audio = Audio(content=b"audio", mime_type="audio/ogg")
+        stt_client, requests = _recording_stt_client("raw transcript")
+        normalizer = ScriptedModel([answer("Normalized transcript.")])
+        with (
+            patch("mindroom.voice.handler.httpx.AsyncClient", side_effect=stt_client),
+            patch("mindroom.providers.registry._build_adapter", return_value=normalizer),
+            capture_logs() as logs,
+        ):
+            if blocked == "voice.stt":
+                with pytest.raises(AIPolicyError, match=r"voice\.stt.*speech"):
+                    await _handle_voice_message(AsyncMock(), room, event, config, audio=audio)
+            else:
+                transcript = "raw transcript" if blocked else "Normalized transcript."
+                result = await _handle_voice_message(AsyncMock(), room, event, config, audio=audio)
+                assert result == f"{VOICE_PREFIX}{transcript}"
+
+        assert len(requests) == (0 if blocked == "voice.stt" else 1)
+        assert len(normalizer.requests) == (0 if blocked else 1)
+        blocked_destinations = [log["destination"] for log in logs if log["event"] == "ai_policy_blocked"]
+        assert blocked_destinations == ([blocked] if blocked else [])
 
     @pytest.mark.asyncio
     async def test_voice_handler_reuses_failed_boundary_membership_snapshot(self) -> None:

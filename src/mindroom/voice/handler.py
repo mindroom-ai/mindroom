@@ -8,14 +8,14 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
 from mindroom.agent_loop.helper import complete_prompt
-from mindroom.ai_policy import AIPolicyError, require_tags_allowed
+from mindroom.ai_policy import AIPolicyError, entity_ai_policy_scope, require_tags_allowed
 from mindroom.attachments.storage import register_audio_attachment
 from mindroom.authorization import responder_candidate_entities_from_cached_room
 from mindroom.config.voice import normalize_speech_base_url
@@ -48,6 +48,7 @@ from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.providers import registry as provider_registry
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     import nio
@@ -389,6 +390,19 @@ def _build_prepared_voice_message(
     )
 
 
+@contextmanager
+def _room_voice_ai_policy_scope(
+    config: Config,
+    available_agent_names: list[str],
+    available_team_names: list[str],
+) -> Iterator[None]:
+    """Intersect the trust zones of the responders available to this sender."""
+    with ExitStack() as stack:
+        for entity in (*available_agent_names, *available_team_names):
+            stack.enter_context(entity_ai_policy_scope(config, entity))
+        yield
+
+
 async def _handle_voice_message(
     client: nio.AsyncClient,
     room: nio.MatrixRoom,
@@ -422,19 +436,6 @@ async def _handle_voice_message(
             logger.error("Failed to download audio file")
             return None
 
-        # Transcribe the audio
-        transcription = await _transcribe_audio(
-            voice_audio.content,
-            config,
-            runtime_paths,
-            mime_type=voice_audio.mime_type,
-        )
-        if not transcription:
-            logger.warning("Failed to transcribe audio or empty transcription")
-            return None
-
-        logger.info("voice_transcription_received", transcription=transcription)
-
         available_agent_names, available_team_names = _get_available_entities_for_sender(
             room,
             event.sender,
@@ -443,14 +444,28 @@ async def _handle_voice_message(
             membership_index,
         )
 
-        # Normalize mentions and light ASR errors without inventing commands
-        formatted_message = await _process_transcription(
-            transcription,
-            config,
-            runtime_paths,
-            available_agent_names=available_agent_names,
-            available_team_names=available_team_names,
-        )
+        with _room_voice_ai_policy_scope(config, available_agent_names, available_team_names):
+            # Transcribe the audio
+            transcription = await _transcribe_audio(
+                voice_audio.content,
+                config,
+                runtime_paths,
+                mime_type=voice_audio.mime_type,
+            )
+            if not transcription:
+                logger.warning("Failed to transcribe audio or empty transcription")
+                return None
+
+            logger.info("voice_transcription_received", transcription=transcription)
+
+            # Normalize mentions and light ASR errors without inventing commands
+            formatted_message = await _process_transcription(
+                transcription,
+                config,
+                runtime_paths,
+                available_agent_names=available_agent_names,
+                available_team_names=available_team_names,
+            )
 
         logger.info("voice_message_formatted", formatted_message=formatted_message)
 
