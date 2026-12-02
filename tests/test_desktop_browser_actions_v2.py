@@ -261,13 +261,15 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
             {"selector": "#name", "value": "Grace Hopper"},
             {"selector": "#locked", "value": "cannot fill"},
         ]
+        replacement_ref = _ref_for_name(str(partial.payload["snapshot"]), "Replacement Action")
+        _set_tab_timeout(provider, target_id, 3_000)
         unknown = await provider.execute(
             "act",
             {
                 "targetId": target_id,
                 "request": {
                     "kind": "batch",
-                    "steps": [{"kind": "click", "ref": "#replacement"}, {"kind": "fill", "fields": fields}],
+                    "steps": [{"kind": "click", "ref": replacement_ref}, {"kind": "fill", "fields": fields}],
                 },
             },
         )
