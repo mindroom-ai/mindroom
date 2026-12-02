@@ -10,21 +10,14 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING
 
-from mindroom.agent_cli.cli_shell_window import standard_cli_eligible
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
-from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.config.resolution import room_activity
 from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
-from mindroom.delegation.personas import persona_allows
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import message_preview, trusted_visible_sender_ids
 from mindroom.matrix.conversation_reads import projected_visible_message
-from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.thread_summary.state import human_summary_authorizer, summary_state
-from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
-from mindroom.tool_system.agent_tools import resolve_agent_tools
-from mindroom.tool_system.runtime_context import current_plugins
+from mindroom.tool_system.agent_tools import room_turn_offers
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
@@ -50,53 +43,17 @@ _TITLE_LENGTH = 80
 _NAME_LENGTH = 40
 _READ_TOOL = "matrix_message"
 _FOOTER = f'Read one with {_READ_TOOL}(action="read", thread_id="...") if it bears on this request.'
-_NESTED_FOOTER = f"Read one via the {_READ_TOOL} tool if it bears on this request."
 
 
-def _read_footer(ctx: ResponseTurnContext, config: Config, runtime_paths: RuntimePaths) -> str | None:
-    """Point to a read route this turn can use, without which the note only costs tokens."""
-    narrowed = ctx.persona.tools if ctx.persona is not None else ctx.tool_names
-    agent = ctx.entity_label
-    tools = resolve_agent_tools(config, agent, current_plugins(config, runtime_paths).tools)
-    candidates = {entry.name: entry for entry in tools.candidates(depth=ctx.delegation_depth)}
-    read = candidates.get(_READ_TOOL)
-    if read is None or (narrowed is not None and not persona_allows(narrowed, _READ_TOOL, _READ_TOOL)):
-        return None
-    if read.defer != "code_mode" or ctx.eager_deferred_tools or narrowed is not None:
-        return _FOOTER
-    identity = ctx.execution_identity
-    target = resolve_agent_execution(agent, config, runtime_paths, identity).worker_target
-    functions, _ = tools.functions_for(read, runtime_paths, target)
-    # Neither nested route can dispatch a function that may need approval.
-    if _READ_TOOL not in (functions or ()) or tool_may_require_approval(config, _READ_TOOL, agent_name=agent):
-        return None
-    if (code_mode := candidates.get("code_mode")) is not None and (
-        ctx.supports_native_tool_approval or not tool_may_require_approval(config, "code_mode", agent_name=agent)
-    ):
-        functions, _ = tools.functions_for(code_mode, runtime_paths, target)
-        if "code_mode" in (functions or ()):
-            return _NESTED_FOOTER
-    shell = candidates.get("shell")
-    if (
-        shell is not None
-        and shell.defer != "code_mode"
-        and ctx.agent_cli_in_shell
-        and standard_cli_eligible(config, runtime_paths, agent, identity, worker_target=target)
-    ):
-        functions, _ = tools.functions_for(shell, runtime_paths, target)
-        # A job approval keeps the CLI window; an approval that pauses the reply does not.
-        approval_as_job = (
-            ctx.supports_native_tool_approval
-            and ctx.delegation_depth == 0
-            and not ctx.inline_tools
-            and background_tool_jobs_enabled(config, runtime_paths)
-            and not toolkit_is_background_excluded("shell", config, runtime_paths)
-        )
-        if SHELL_FUNCTION in (functions or ()) and (
-            approval_as_job or not tool_may_require_approval(config, SHELL_FUNCTION, agent_name=agent)
-        ):
-            return _NESTED_FOOTER
-    return None
+def _offers_read_tool(ctx: ResponseTurnContext, config: Config) -> bool:
+    """Return whether this turn directly offers the thread-read tool, without which the note only costs tokens."""
+    has_tool_subset = ctx.tool_names is not None or (ctx.persona is not None and ctx.persona.tools is not None)
+    return (ctx.tool_names is None or _READ_TOOL in ctx.tool_names) and room_turn_offers(
+        config,
+        ctx.entity_label,
+        _READ_TOOL,
+        include_code_mode_only=ctx.eager_deferred_tools or has_tool_subset,
+    )
 
 
 async def room_activity_context_message(
@@ -118,14 +75,11 @@ async def room_activity_context_message(
         or ctx.room_id is None
         or ctx.thread_id is None
         or client is None
-        or ctx.worker_sandbox is not None
+        or not _offers_read_tool(ctx, config)
     ):
         return None
     # The note is optional turn context, so failing to build it never costs the reply; a stop still stops it.
     try:
-        footer = _read_footer(ctx, config, runtime_paths)
-        if footer is None:
-            return None
         note = await _room_activity_note(
             reader,
             settings,
@@ -144,7 +98,6 @@ async def room_activity_context_message(
                 runtime.agent_reply_memberships,
             ),
             now_ms=int(time.time() * 1000),
-            footer=footer,
         )
     except Exception as error:
         logger.warning("Room activity note unavailable", room_id=ctx.room_id, error_type=type(error).__name__)
@@ -164,7 +117,6 @@ async def _room_activity_note(
     trusted_sender_ids: Collection[str],
     authorize_human: Callable[[str], bool],
     now_ms: int,
-    footer: str,
 ) -> str | None:
     """Return the note for a reply in ``thread_id``, or None when no other thread of the room had new messages."""
     window_start = now_ms - settings.window_minutes * _MINUTE_MS
@@ -203,7 +155,7 @@ async def _room_activity_note(
     since = (
         "since your last reply here" if last_reply > window_start else f"in the last {settings.window_minutes} minutes"
     )
-    return "\n".join([f"Other threads in this room with activity {since}:", *lines, footer])
+    return "\n".join([f"Other threads in this room with activity {since}:", *lines, _FOOTER])
 
 
 def _thread_line(
