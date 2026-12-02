@@ -405,6 +405,35 @@ def has_open_text_prompt(
     )
 
 
+def _oldest_open_text_prompt(
+    transaction: Transaction,
+    principal_id: str,
+    room_id: str,
+    thread_id: str | None,
+    membership_epoch: int,
+) -> Row | None:
+    return transaction.fetchone(
+        _OPEN_TEXT_PROMPTS
+        + " AND iq.principal_id = ? AND vm.membership_epoch = ? "
+        + _OLDEST_TEXT_PROMPT_FIRST
+        + "LIMIT 1",
+        (room_id, encode_thread_id(thread_id), principal_id, membership_epoch),
+    )
+
+
+def oldest_open_text_prompt_id(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    room_id: str,
+    thread_id: str | None,
+    membership_epoch: int,
+) -> str | None:
+    """Return the prompt a numeric answer would select in this membership."""
+    row = _oldest_open_text_prompt(transaction, principal_id, room_id, thread_id, membership_epoch)
+    return None if row is None else str(row["question_event_id"])
+
+
 def _snapshot_text_candidate(
     transaction: Transaction,
     principal_id: str,
@@ -414,7 +443,7 @@ def _snapshot_text_candidate(
     """Snapshot one numeric answer's oldest prompt, if any."""
     source = transaction.fetchone(
         """
-        SELECT room_id, thread_id, membership_epoch
+        SELECT membership_epoch
         FROM journal_events
         WHERE principal_id = ? AND event_id = ? AND state = ?
         """,
@@ -422,12 +451,12 @@ def _snapshot_text_candidate(
     )
     if source is None:
         return
-    question_row = transaction.fetchone(
-        _OPEN_TEXT_PROMPTS
-        + " AND iq.principal_id = ? AND vm.membership_epoch = ? "
-        + _OLDEST_TEXT_PROMPT_FIRST
-        + "LIMIT 1",
-        (source["room_id"], source["thread_id"], principal_id, source["membership_epoch"]),
+    question_row = _oldest_open_text_prompt(
+        transaction,
+        principal_id,
+        event.room_id,
+        event.thread_id,
+        int(source["membership_epoch"]),
     )
     if question_row is None or (selection := _selection_from_row(question_row, selection_key)) is None:
         return

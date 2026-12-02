@@ -279,10 +279,18 @@ async def test_ordinary_edit_does_not_delay_interactive_admission(
         ("reaction", "$thread-a", "$thread-a", False),
         ("reaction", "$thread-a", "$thread-a", True),
         ("text", "$thread-b", "$thread-a", False),
+        ("text", "$thread-a", "$thread-a", False),
         ("text", None, "$thread-a", False),
         ("text", "$thread-b", "$thread-b", False),
     ],
-    ids=["reaction-edit", "reaction-create", "other-thread", "main-timeline", "edit-thread-mismatch"],
+    ids=[
+        "reaction-edit",
+        "reaction-create",
+        "other-thread",
+        "same-thread-newer-edit",
+        "main-timeline",
+        "edit-thread-mismatch",
+    ],
 )
 async def test_unrelated_prompt_delivery_does_not_delay_selection(
     journal_database: Callable[[], EventJournalStore],
@@ -302,6 +310,7 @@ async def test_unrelated_prompt_delivery_does_not_delay_selection(
         "$other-prompt",
         sender=ACCOUNT_ID,
         thread_id=answer_thread_id,
+        ts=1_500,
         content=interactive_prompt("Other?", "other", source_event_id="$turn"),
     )
     await principal.enqueue_matrix_delivery(

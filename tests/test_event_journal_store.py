@@ -10059,6 +10059,7 @@ class TestHotQueriesAreIndexCovered:
                 membership_epoch=1,
                 target_event_id=target,
                 thread_id="$thread",
+                oldest_question_event_id="$prompt" if target is None else None,
             )
         [plan] = recorder.plans
         assert "membership_epoch=?" in plan, plan

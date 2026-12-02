@@ -957,13 +957,24 @@ def _snapshot_interactive_source(
     if candidate is None:
         return
     target_event_id, _key = candidate
+    membership_epoch = current_membership_epoch(transaction, principal_id, event.room_id)
+    oldest_question_event_id = None
+    if target_event_id is None:
+        oldest_question_event_id = interactive_questions.oldest_open_text_prompt_id(
+            transaction,
+            principal_id,
+            room_id=event.room_id,
+            thread_id=event.thread_id,
+            membership_epoch=membership_epoch,
+        )
     if outbox.has_attempted_unacknowledged_prompt_delivery(
         transaction,
         principal_id,
         room_id=event.room_id,
-        membership_epoch=current_membership_epoch(transaction, principal_id, event.room_id),
+        membership_epoch=membership_epoch,
         target_event_id=target_event_id,
         thread_id=event.thread_id,
+        oldest_question_event_id=oldest_question_event_id,
     ):
         if allow_unresolved_prompt_delivery:
             return  # Admit the event without binding it to a possibly stale revision.

@@ -850,6 +850,7 @@ def has_attempted_unacknowledged_prompt_delivery(
     membership_epoch: int,
     target_event_id: str | None = None,
     thread_id: str | None | object = _UNSET_THREAD,
+    oldest_question_event_id: str | None = None,
 ) -> bool:
     """Return whether unresolved delivery could affect a prompt target, thread, or the whole membership."""
     scope = ""
@@ -878,6 +879,10 @@ def has_attempted_unacknowledged_prompt_delivery(
           ), delivery.thread_id) = ?
         """
         scope_params = (encode_thread_id(cast("str | None", thread_id)),)
+        if oldest_question_event_id is not None:
+            # A numeric answer selects the oldest prompt. Its edits and pending creates can still change that choice.
+            scope += " AND (delivery.edits_event_id IS NULL OR delivery.edits_event_id = ?)"
+            scope_params += (oldest_question_event_id,)
     # Keep room_id as a filter on the question lookup. Otherwise SQLite prefers the
     # room/revision index and walks the room instead of seeking the question ID.
     row = transaction.fetchone(
