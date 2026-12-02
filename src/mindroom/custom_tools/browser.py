@@ -135,7 +135,8 @@ _ACT_REQUEST_DESCRIPTION = (
     'wait{timeMs?|text?|textGone?}; evaluate{fn:"JS expr or arrow (()=>... or el=>...), no bare return",ref?}; '
     "batch{steps:[<=10 of click|fill|type|press|select|scroll|wait|hover],observation?}; "
     "close{}. Interactive actions return an incremental snapshot by default (pass observation:'none' to omit; "
-    "evaluate defaults to 'none'). Refs from browser_read(action='snapshot')."
+    "evaluate defaults to 'none'). Refs from browser_read(action='snapshot'). "
+    "Use click, fill, or select for form controls; assigning .checked or .value in evaluate can leave application state unchanged."
 )
 _OMITTED_READ_PROPERTIES = frozenset({"node", "frame", "labels", "refs", "mode"})
 _DESKTOP_ONLY_READ_PROPERTIES = frozenset({"target", "returnAttachment", "element"})

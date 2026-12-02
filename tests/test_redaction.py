@@ -34,6 +34,29 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
+@pytest.mark.parametrize(
+    ("name", "prefix", "length"),
+    [
+        ("MINDROOM_AGENT_CLI_TOKEN", "mrcli_", 43),
+        ("MINDROOM_AGENT_CLI_WINDOW", "mrwin_", 32),
+    ],
+)
+def test_agent_cli_secrets_are_redacted_without_a_bound_turn(name: str, prefix: str, length: int) -> None:
+    """Mask env labels even for old values, and bare prefixed secrets even after a turn ends."""
+    capability = prefix + "a" * length
+    assert redact_sensitive_text(f"{name}=legacy-value") == f"{name}={REDACTED}"
+    assert redact_sensitive_data({name: "legacy-value"}) == {name: REDACTED}
+    assert redact_log_event(None, "info", {"event": "Tool ran", "output": capability})["output"] == REDACTED
+    assert redact_sensitive_text(f"T{capability}") == f"T{REDACTED}"
+    assert redact_sensitive_data(f"W{capability}.txt", token_placeholders={}) == "W⟦secret-1⟧.txt"
+
+
+def test_agent_cli_bearer_is_redacted_before_an_embedded_token_pattern() -> None:
+    """A token-like suffix must not leave the start of the CLI bearer visible."""
+    bearer = "mrcli_" + "A" * 20 + "_sk-" + "B" * 19
+    assert redact_sensitive_text(bearer) == REDACTED
+
+
 def test_redact_sensitive_data_redacts_nested_dicts_lists_and_header_variants() -> None:
     """Nested values and case-insensitive header spellings should be redacted."""
     payload = {
@@ -1525,7 +1548,7 @@ def test_review_copy_numbers_each_distinct_token() -> None:
         _fake_token("github_pat_", 40),
         _fake_token("AIza", 35),
         _fake_jwt(),
-        _minted_broker_token(),
+        pytest.param(_minted_broker_token(), id="broker-token"),
     ],
 )
 def test_review_copy_hides_known_token_formats(token: str) -> None:
@@ -1534,11 +1557,12 @@ def test_review_copy_hides_known_token_formats(token: str) -> None:
 
     redacted, placeholders = _review_copy({"command": command})
 
+    placeholder = "⟦secret-1 --⟧" if "--" in token else "⟦secret-1⟧"
     assert redacted == {
-        "command": 'export KEY=⟦secret-1⟧; curl -H "Authorization: Bearer ⟦secret-1⟧" '
-        "https://⟦secret-1⟧@api.example.com && make",
+        "command": f'export KEY={placeholder}; curl -H "Authorization: Bearer {placeholder}" '
+        f"https://{placeholder}@api.example.com && make",
     }
-    assert placeholders == {token: "⟦secret-1⟧"}
+    assert placeholders == {token: placeholder}
 
 
 def test_review_copy_marks_hidden_comment_syntax() -> None:

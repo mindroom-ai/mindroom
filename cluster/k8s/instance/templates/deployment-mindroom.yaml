@@ -246,6 +246,27 @@ spec:
           capabilities:
             drop:
               - ALL
+      # Kubelet waits for the TCP bind before starting the sandbox runner.
+      - name: api-socket-holder
+        restartPolicy: Always
+        image: {{ .Values.mindroom_image | default "ghcr.io/mindroom-ai/mindroom:latest" }}
+        imagePullPolicy: {{ .Values.mindroom_image_pull_policy | default "Always" }}
+        command: ["tini", "--", "/app/.venv/bin/python", "-P", "-s", "-m", "mindroom.api.api_socket_holder", "--listen-host", "0.0.0.0", "--listen-port", "8765", "--control-socket", "/run/mindroom-api/holder.sock"]
+        startupProbe:
+          exec: { command: ["/app/.venv/bin/python", "-P", "-s", "-m", "mindroom.api.api_socket_holder", "--probe", "/run/mindroom-api/holder.sock"] }
+          periodSeconds: 1
+          timeoutSeconds: 5
+          failureThreshold: 30
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+        resources:
+          requests: { cpu: 10m, memory: 32Mi, ephemeral-storage: 64Mi }
+          limits: { cpu: 100m, memory: 128Mi, ephemeral-storage: 128Mi }
+        volumeMounts:
+        - name: api-socket
+          mountPath: /run/mindroom-api
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
@@ -263,6 +284,8 @@ spec:
         - containerPort: 8765
           name: api
         env:
+        - name: MINDROOM_API_SOCKET_HOLDER
+          value: /run/mindroom-api/holder.sock
         - name: OPENAI_API_KEY_FILE
           value: "/etc/secrets/openai_key"
         - name: ANTHROPIC_API_KEY_FILE
@@ -402,6 +425,8 @@ spec:
         - name: HOME
           value: {{ .Values.storagePath }}
         volumeMounts:
+        - name: api-socket
+          mountPath: /run/mindroom-api
         - name: storage
           mountPath: {{ .Values.storagePath }}
         - name: config
@@ -457,3 +482,5 @@ spec:
             path: {{ . }}
           {{- end }}
 {{ include "mindroom.staticRunnerVolume" . | nindent 6 }}
+      - name: api-socket
+        emptyDir: { sizeLimit: 1Mi }

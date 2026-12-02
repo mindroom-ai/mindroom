@@ -379,7 +379,7 @@ def test_update_todo_validates_before_mutating_and_can_clear_dependencies(tmp_pa
 
 
 def test_update_todo_accepts_only_stored_statuses(tmp_path: Path) -> None:
-    """A status outside open, done, and cancelled is refused, and a stored status is written in lowercase."""
+    """Invalid statuses are refused, and a valid status is written in lowercase."""
     config = _config(tmp_path)
     tool = _todo(config)
 
@@ -390,10 +390,75 @@ def test_update_todo_accepts_only_stored_statuses(tmp_path: Path) -> None:
         cancelled_result = tool.todo(action="update", todo_id=item_id, status="Cancelled")
         listing = tool.todo(action="list", show_all=True)
 
-    assert invalid_result == "Invalid status 'paused'. Must be: open, done, cancelled."
+    assert invalid_result == "Invalid status 'paused'. Must be: open, waiting, done, cancelled."
     assert cancelled_result == f"Updated `{item_id}`: status=cancelled"
     assert _read_todos(config)["items"][0]["status"] == "cancelled"  # type: ignore[index]
     assert f"- cancelled `{item_id}` Only" in listing
+
+
+def test_add_rejects_non_initial_status_without_creating_state(tmp_path: Path) -> None:
+    """Only open and waiting are valid when adding an item."""
+    config = _config(tmp_path)
+    tool = _todo(config)
+    with tool_runtime_context(_tool_context(config)):
+        for status in ("done", "cancelled", "paused"):
+            assert tool.todo(action="add", title="Task", status=status) == (
+                f"Invalid status '{status}'. Must be: open, waiting."
+            )
+    assert not _todos_path(config, room_id="!room:localhost", thread_id="$thread-root").exists()
+
+
+def test_waiting_todos_and_their_dependents_are_listed_separately(tmp_path: Path) -> None:
+    """Waiting is nonactionable, even without a dependency, and reopening it does not unblock dependents."""
+    config = _config(tmp_path)
+    tool = _todo(config)
+    with tool_runtime_context(_tool_context(config)):
+        tool.todo(action="add", title="External review", status="Waiting", priority="high")
+        tool.todo(action="add", title="Other work")
+        items = _read_todos(config)["items"]
+        assert isinstance(items, list)
+        review_id, other_id = (item["id"] for item in items)
+        tool.todo(action="add", title="Ship", depends_on=review_id)
+        tool.todo(action="add", title="Notify", status="waiting", depends_on=review_id, priority="low")
+        actionable, waiting = tool.todo(action="list").split("**Waiting:**")
+        waiting, blocked = waiting.split("**Blocked:**")
+        assert f"`{other_id}` Other work" in actionable
+        assert f"- orange `{review_id}` External review [high] @code" in waiting
+        assert waiting.index("External review") < waiting.index("Notify")
+        assert "Notify" not in blocked
+        assert f"Ship waiting on `{review_id}`" in blocked
+
+        tool.todo(action="update", todo_id=review_id, status="open")
+        assert f"Ship waiting on `{review_id}`" in tool.todo(action="list")
+        assert tool.todo(action="update", todo_id=review_id, status="waiting") == (
+            f"Updated `{review_id}`: status=waiting"
+        )
+        assert "Now unblocked:" in tool.todo(action="update", todo_id=review_id, status="done")
+        assert "Ship waiting on" not in tool.todo(action="list")
+
+
+def test_normalized_noop_update_keeps_timestamps(tmp_path: Path) -> None:
+    """Repeating the same fields as the same requester must not look like changed work."""
+    config = _config(tmp_path)
+    tool = _todo(config)
+    with tool_runtime_context(_tool_context(config)):
+        tool.todo(action="add", title="External review", status="waiting", priority="high")
+        before = _read_todos(config)
+        items = before["items"]
+        assert isinstance(items, list)
+        assert (
+            tool.todo(
+                action="update",
+                todo_id=items[0]["id"],
+                title=" External review ",
+                status="Waiting",
+                priority="HIGH",
+                assigned_agent=" code ",
+                depends_on="",
+            )
+            == "No changes."
+        )
+    assert _read_todos(config) == before
 
 
 def test_update_todo_assignee_rules(tmp_path: Path) -> None:
@@ -1270,10 +1335,12 @@ def test_todo_write_records_requester_on_legacy_item(tmp_path: Path) -> None:
         tool.todo(action="add", title="Legacy code work")
     path = _todos_path(config, room_id="!room:localhost", thread_id="$thread-root")
     state = _read_todos(config)
-    for item in state["items"]:
+    before = state["items"]
+    assert isinstance(before, list)
+    for item in before:
         del item["requester_id"]
     path.write_text(json.dumps(state), encoding="utf-8")
-    secret_id, code_id = (item["id"] for item in state["items"])
+    secret_id, code_id = (item["id"] for item in before)
 
     with tool_runtime_context(_tool_context(config, requester_id="@attacker:localhost")):
         refused_update = tool.todo(action="update", todo_id=secret_id, priority="high")
@@ -1283,13 +1350,15 @@ def test_todo_write_records_requester_on_legacy_item(tmp_path: Path) -> None:
     assert _read_todos(config) == state
 
     with tool_runtime_context(_tool_context(config)):
-        tool.todo(action="update", todo_id=secret_id, priority="high")
+        tool.todo(action="update", todo_id=secret_id, priority="medium")
         tool.todo(action="update", todo_id=code_id, assigned_agent="secret")
     items = _read_todos(config)["items"]
+    assert isinstance(items, list)
     assert [(item["title"], item["assigned_agent"], item["requester_id"]) for item in items] == [
         ("Legacy secret work", "secret", "@user:localhost"),
         ("Legacy code work", "secret", "@user:localhost"),
     ]
+    assert items[0]["updated_at"] != before[0]["updated_at"]
 
 
 @pytest.mark.usefixtures("enforce_turn_authorization")
@@ -1490,7 +1559,7 @@ def test_a_failed_todo_write_keeps_the_stored_plan_and_leaves_no_temp_file(
         ({"action": "plan", "tasks": "Step 1", "show_all": True}, "`show_all`"),
         ({"action": "add"}, "`title` is required"),
         ({"action": "add", "title": "Task", "tasks": "extra"}, "`tasks`"),
-        ({"action": "add", "title": "Task", "status": "done"}, "`status`"),
+        ({"action": "list", "status": "open"}, "`status`"),
         ({"action": "add", "title": "Task", "dry_run": True}, "`dry_run`"),
         ({"action": "list", "title": "extra"}, "`title`"),
         ({"action": "list", "dry_run": True}, "`dry_run`"),

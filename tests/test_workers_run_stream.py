@@ -78,16 +78,17 @@ class _Stack:
     url: str
     token: str
     owner: LiveTurnTools
+    window: str
     registry: TurnToolRegistry
 
     @property
     def headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.token}", AGENT_CLI_WINDOW_HEADER: _WINDOW}
+        return {"Authorization": f"Bearer {self.token}", AGENT_CLI_WINDOW_HEADER: self.window}
 
     async def spawn(self, *argv: str, **popen: Any) -> asyncio.subprocess.Process:  # noqa: ANN401
         """Start `mindroom-agent workers run w ARGV` as a real process."""
         env = {key: value for key, value in os.environ.items() if key != RUN_ID_ENV}
-        env.update({AGENT_CLI_URL_ENV: self.url, AGENT_CLI_TOKEN_ENV: self.token, AGENT_CLI_WINDOW_ENV: _WINDOW})
+        env.update({AGENT_CLI_URL_ENV: self.url, AGENT_CLI_TOKEN_ENV: self.token, AGENT_CLI_WINDOW_ENV: self.window})
         popen = {"stdin": asyncio.subprocess.DEVNULL, "stdout": asyncio.subprocess.PIPE, **popen}
         popen.setdefault("stderr", asyncio.subprocess.PIPE)
         return await asyncio.create_subprocess_exec(
@@ -181,7 +182,7 @@ async def _stack(tmp_path: Path, mode: str = "forkserver") -> AsyncIterator[_Sta
             try:
                 async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
                     await entered.wait()
-                yield _Stack(url, token, owner, registry)
+                yield _Stack(url, token, owner, next(iter(owner._windows)), registry)
             except BaseException:
                 # Cancel Bash and its admitted calls instead of waiting for them to drain.
                 bash.cancel()
@@ -480,8 +481,11 @@ async def test_only_the_calls_own_reply_reads_its_stream_or_writes_its_stdin(tmp
         route = f"/api/agent-cli/calls/{operation['call_id']}"
         chunk = {"seq": 0, "b": base64.b64encode(b"hi\n").decode(), "eof": False}
         try:
-            for token in (other_token, "no-grant"):
-                refused = {"Authorization": f"Bearer {token}"}
+            for refused in (
+                {"Authorization": f"Bearer {other_token}"},
+                {"Authorization": f"Bearer {stack.token}"},
+                stack.headers | {AGENT_CLI_WINDOW_HEADER: _WINDOW},
+            ):
                 assert (await http.get(f"{route}/stream", headers=refused)).status_code == 401
                 assert (await http.post(f"{route}/stdin", headers=refused, json=chunk)).status_code == 401
             async with http.stream("GET", f"{route}/stream", headers=stack.headers) as response:
@@ -836,9 +840,10 @@ async def test_a_stream_that_was_asked_for_is_the_calls_one_reader_and_must_star
     async with _stack(tmp_path) as stack, httpx.AsyncClient(base_url=stack.url, timeout=60) as http:
         operation = stack.submit(f"echo $$ > {leader}; sleep 300", stream=True)
         assert (await http.post("/api/agent-cli/operations", headers=stack.headers, json=operation)).status_code == 200
-        never_read = stack.owner.stream_call(operation["call_id"])
+        call_id = str(operation["call_id"])
+        never_read = stack.owner.stream_call(call_id, window=stack.window)
         with pytest.raises(CliCallConflictError):
-            stack.owner.stream_call(operation["call_id"])
+            stack.owner.stream_call(call_id, window=stack.window)
         route = f"/api/agent-cli/calls/{operation['call_id']}/stream"
         assert (await http.get(route, headers=stack.headers)).status_code == 409
         pid = await _pid(leader)
@@ -927,12 +932,20 @@ async def test_a_refused_stdin_chunk_is_sent_again_or_ends_the_command(
     write_stdin = turn.LiveTurnTools.write_stdin
     writes = 0
 
-    async def refusing(self: LiveTurnTools, call_id: str, seq: int, data: str, *, eof: bool) -> bool:
+    async def refusing(
+        self: LiveTurnTools,
+        call_id: str,
+        seq: int,
+        data: str,
+        *,
+        eof: bool,
+        window: str | None,
+    ) -> bool:
         nonlocal writes
         writes += 1
         if writes == 3:
             raise HTTPException(status_code=status, detail="refused")
-        return await write_stdin(self, call_id, seq, data, eof=eof)
+        return await write_stdin(self, call_id, seq, data, eof=eof, window=window)
 
     monkeypatch.setattr(turn.LiveTurnTools, "write_stdin", refusing)
     sent = os.urandom(300_000)

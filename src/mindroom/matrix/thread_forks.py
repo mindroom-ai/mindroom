@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, TypeIs
 from mindroom.constants import FORK_CONTENT_KEY
 from mindroom.matrix.thread_diagnostics import THREAD_HISTORY_DEGRADED_DIAGNOSTIC, is_thread_history_degraded
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
+from mindroom.matrix_identifiers import storable_matrix_id
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -65,11 +66,20 @@ class CrossRoomForkHop:
 
 
 def _is_valid_room_id(value: object) -> TypeIs[str]:
-    return isinstance(value, str) and len(value) > 1 and value.startswith("!") and not any(c.isspace() for c in value)
+    room_id = storable_matrix_id(value)
+    return (
+        room_id is not None and len(room_id) > 1 and room_id.startswith("!") and not any(c.isspace() for c in room_id)
+    )
 
 
 def _is_valid_event_id(value: object) -> TypeIs[str]:
-    return isinstance(value, str) and len(value) > 1 and value.startswith("$") and not any(c.isspace() for c in value)
+    event_id = storable_matrix_id(value)
+    return (
+        event_id is not None
+        and len(event_id) > 1
+        and event_id.startswith("$")
+        and not any(c.isspace() for c in event_id)
+    )
 
 
 def thread_fork_reference(content: Mapping[str, Any]) -> _ThreadForkReference | None:

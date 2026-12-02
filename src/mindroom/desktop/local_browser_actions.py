@@ -560,7 +560,8 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
         )
     resolved_id, tab = await host.require_bound_tab(requested_target_id, action="act")
     try:
-        pc.validate_act_request(tab, request)
+        requested_kind = pc.validate_act_request(tab, request)
+        pc.resolve_act_options(request, observation=observation, settle_ms=settle_ms)
     except ValueError as exc:
         raise PlaywrightBrowserError(str(exc)) from exc
 
@@ -584,9 +585,15 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
     try:
         kind, extra = await host.run_dispatched("act", do_act())
     except PlaywrightActionOutcomeUnknownError as exc:
-        if isinstance(exc.__cause__, ValueError):
-            detail = truncate_result_text(str(exc.__cause__), max_chars=MAX_RESULT_CHARS)
-            raise PlaywrightBrowserError(detail) from exc.__cause__
+        cause = exc.__cause__
+        # Ref recovery after dispatch chains the original failure; a snapshot alone does not prove no input ran.
+        ref_error = cause if isinstance(cause, pc.BrowserRefError) else None
+        not_sent = isinstance(ref_error.__cause__ if ref_error else cause, pc.BrowserActionNotSentError)
+        if not_sent or requested_kind == "wait" or (ref_error is not None and ref_error.__cause__ is None):
+            detail = str(cause or exc) or str(exc)
+            if not_sent and requested_kind == "click":
+                detail = f"No click was sent. {detail}"
+            raise PlaywrightBrowserError(truncate_result_text(detail, max_chars=MAX_RESULT_CHARS)) from (cause or exc)
         raise
 
     return BrowserProviderResult(_build_act_payload(host, kind=kind, target_id=resolved_id, extra=extra))

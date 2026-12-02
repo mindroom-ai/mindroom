@@ -33,7 +33,7 @@ from mindroom.matrix.media import (
     parse_matrix_media_event_source,
 )
 from mindroom.matrix.transport_progress import is_transport_progress_revision, is_unfinished_reply
-from mindroom.matrix_identifiers import has_agent_username
+from mindroom.matrix_identifiers import has_agent_username, storable_matrix_id
 from mindroom.router.route_event import ROUTE_CONTENT_FORBIDDEN_KEYS, ROUTE_SOURCE_MARKS
 from mindroom.tool_system.events import tool_markers_in_text
 
@@ -277,8 +277,7 @@ def _projected_event(
         return None
     content = event.source.get("content")
     content = content if isinstance(content, dict) else {}
-    # nio's schema requires a redaction to name its target, so a redaction that
-    # reaches here always has one. Room version 11 moved `redacts` into
+    # _ingested_kind checked the redaction target. Room version 11 moved `redacts` into
     # content, but servers still serve the top-level key over the
     # client-server API, which is what nio parses.
     redacts = event.redacts if isinstance(event, nio.RedactionEvent) else None
@@ -303,8 +302,8 @@ def _ingested_kind(parsed: nio.Event, sender_is_managed: Callable[[str], bool]) 
     if parsed.decrypted and (isinstance(parsed, nio.RedactionEvent) or "state_key" in parsed.source):
         # Redactions and state are never encrypted, so a decrypted one is a sender's claim the homeserver never checked.
         return None
-    if isinstance(parsed, nio.RedactionEvent) and not parsed.redacts:
-        # Nio's schema accepts an empty target, which deletes nothing and which batch validation would reject.
+    if isinstance(parsed, nio.RedactionEvent) and storable_matrix_id(parsed.redacts) is None:
+        # Nio can parse a target that batch validation would reject.
         return None
     kind = _event_kind(parsed)
     if kind in _MANAGED_SENDER_KINDS and not sender_is_managed(parsed.sender):

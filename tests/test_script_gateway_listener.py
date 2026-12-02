@@ -75,8 +75,9 @@ class _CliOwner:
 class _CliRegistry:
     """Registry double that resolves only one grant."""
 
-    def resolve(self, authorization: str | None, *, now_ns: int) -> _CliOwner:
+    def resolve(self, authorization: str | None, *, now_ns: int, allow_gateway_only: bool) -> _CliOwner:
         assert now_ns > 0
+        assert allow_gateway_only
         if authorization != "Bearer grant":
             raise CliAuthenticationError
         return _CliOwner()

@@ -376,7 +376,6 @@ async def test_item10_server_cancel_in_flight_leaves_cancel_outcome_none(
 
     owner, token = await _make_owner(tmp_path, run_shell_command)
     app = _make_app(owner)
-    headers = {"Authorization": f"Bearer {token}", AGENT_CLI_WINDOW_HEADER: "outer-1"}
 
     try:
         async with response_cli_lifetime():
@@ -386,6 +385,7 @@ async def test_item10_server_cancel_in_flight_leaves_cancel_outcome_none(
             )
             async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
                 await outer_entered.wait()
+                headers = {"Authorization": f"Bearer {token}", AGENT_CLI_WINDOW_HEADER: next(iter(owner._windows))}
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
                     call_id = str(uuid4())
                     resp = await http.post(

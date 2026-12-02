@@ -13,7 +13,7 @@ import pytest
 from fastapi import FastAPI
 
 from mindroom.agent_cli.session import CliTurnOwner, TurnToolRegistry
-from mindroom.agent_cli.shell_contract import AGENT_CLI_WINDOW_HEADER
+from mindroom.agent_cli.shell_contract import AGENT_CLI_WINDOW_HEADER, AgentCliShellEnv
 from mindroom.api.agent_cli import bind_agent_cli_registry, router
 from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
 from mindroom.tool_system.authoring import Toolkit
@@ -56,41 +56,92 @@ async def test_real_api_auth_precedes_validation_and_hides_wrong_owner(
         unavailable = await client.post("/api/agent-cli/operations", json={})
         assert unavailable.status_code == 401
         headers = {"Authorization": f"Bearer {grant.raw_token}"}
-        listing = await client.post("/api/agent-cli/operations", headers=headers, json={"operation": "tools.list"})
-        assert listing.status_code == 200
-        assert listing.json()["items"][0]["toolkit"] == "calculator"
-        wrong = await client.get(f"/api/agent-cli/calls/{uuid4()}", headers=headers)
-        assert (wrong.status_code, wrong.json()) == (unavailable.status_code, unavailable.json())
-        malformed = await client.post(
-            "/api/agent-cli/operations",
-            headers=headers,
-            content='{"operation":"tools.list","operation":"tools.call"}',
-        )
-        assert malformed.status_code == 422
-        oversized = await client.post("/api/agent-cli/operations", headers=headers, content=b" " * 65537)
-        assert oversized.status_code == 413
-        identity = await client.post(
-            "/api/agent-cli/operations",
-            headers=headers,
-            json={"operation": "tools.list", "requester_id": "other"},
-        )
-        assert identity.status_code == 422
-        cursor = await client.post(
-            "/api/agent-cli/operations",
-            headers=headers,
-            json={"operation": "tools.list", "cursor": "99"},
-        )
-        assert (cursor.status_code, cursor.json()["detail"]) == (422, "Invalid discovery cursor")
-        bind_agent_cli_registry(app, None)
-        detached = await client.post("/api/agent-cli/operations", headers=headers, json={"operation": "tools.list"})
-        assert detached.status_code == 401
-        bind_agent_cli_registry(app, registry)
-        rebound = await client.post("/api/agent-cli/operations", headers=headers, json={"operation": "tools.list"})
-        assert rebound.status_code == 200
+        async with owner._window("bash") as window:
+            for payload in (
+                {"operation": "tools.list"},
+                {"operation": "tools.search", "query": "calculator"},
+                {"operation": "context.list"},
+                {"operation": "context.read", "name": "instructions"},
+            ):
+                for refused in (headers, headers | {AGENT_CLI_WINDOW_HEADER: "bash"}):
+                    result = await client.post("/api/agent-cli/operations", headers=refused, json=payload)
+                    assert result.status_code == 409
+            headers[AGENT_CLI_WINDOW_HEADER] = window
+            listing = await client.post("/api/agent-cli/operations", headers=headers, json={"operation": "tools.list"})
+            assert listing.status_code == 200
+            assert listing.json()["items"][0]["toolkit"] == "calculator"
+            wrong = await client.get(f"/api/agent-cli/calls/{uuid4()}", headers=headers)
+            assert (wrong.status_code, wrong.json()) == (unavailable.status_code, unavailable.json())
+            malformed = await client.post(
+                "/api/agent-cli/operations",
+                headers=headers,
+                content='{"operation":"tools.list","operation":"tools.call"}',
+            )
+            assert malformed.status_code == 422
+            oversized = await client.post("/api/agent-cli/operations", headers=headers, content=b" " * 65537)
+            assert oversized.status_code == 413
+            identity = await client.post(
+                "/api/agent-cli/operations",
+                headers=headers,
+                json={"operation": "tools.list", "requester_id": "other"},
+            )
+            assert identity.status_code == 422
+            cursor = await client.post(
+                "/api/agent-cli/operations",
+                headers=headers,
+                json={"operation": "tools.list", "cursor": "99"},
+            )
+            assert (cursor.status_code, cursor.json()["detail"]) == (422, "Invalid discovery cursor")
+            bind_agent_cli_registry(app, None)
+            detached = await client.post("/api/agent-cli/operations", headers=headers, json={"operation": "tools.list"})
+            assert detached.status_code == 401
+            bind_agent_cli_registry(app, registry)
+            rebound = await client.post("/api/agent-cli/operations", headers=headers, json={"operation": "tools.list"})
+            assert rebound.status_code == 200
+        closed = await client.post("/api/agent-cli/operations", headers=headers, json={"operation": "tools.list"})
+        assert closed.status_code == 409
         owner.revoke()
         denied = await client.post("/api/agent-cli/operations", headers=headers, json={"operation": "tools.list"})
         assert (denied.status_code, denied.json()) == (401, unavailable.json())
     await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gateway_only", [True, False], ids=["isolated-worker", "primary-shell"])
+async def test_cli_grant_is_scoped_to_its_listener(tmp_path: Path, *, gateway_only: bool) -> None:
+    catalog = await _catalog(tmp_path, [])
+    assert catalog.runtime_context is not None
+
+    async def authorize(key: object, arguments: object) -> None:
+        return None
+
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
+        catalog=catalog,
+        authorize=authorize,
+        output_file_policy=None,
+    )
+    registry = TurnToolRegistry()
+    registry.register(owner)
+    now = time.time_ns()
+    grant = owner.issue(now_ns=now, expires_at_ns=now + 10**12)
+    owner.shell_env = AgentCliShellEnv("http://test", grant.raw_token, gateway_only=gateway_only)
+    try:
+        async with owner._window("bash") as window:
+            headers = {"Authorization": f"Bearer {grant.raw_token}", AGENT_CLI_WINDOW_HEADER: window}
+            for gateway in (False, True):
+                app = FastAPI()
+                app.include_router(router)
+                bind_agent_cli_registry(app, registry, gateway=gateway)
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                    response = await client.post(
+                        "/api/agent-cli/operations",
+                        headers=headers,
+                        json={"operation": "tools.list"},
+                    )
+                    assert response.status_code == (200 if gateway or not gateway_only else 401)
+    finally:
+        await owner.close()
 
 
 @pytest.mark.asyncio
@@ -117,14 +168,14 @@ async def test_internal_factory_key_error_is_not_client_validation(tmp_path: Pat
     app = FastAPI()
     bind_agent_cli_registry(app, registry)
     app.include_router(router)
-    headers = {"Authorization": f"Bearer {grant.raw_token}", AGENT_CLI_WINDOW_HEADER: "bash"}
     async with (
         httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
             base_url="http://test",
         ) as client,
-        owner._window("bash"),
+        owner._window("bash") as window,
     ):
+        headers = {"Authorization": f"Bearer {grant.raw_token}", AGENT_CLI_WINDOW_HEADER: window}
         for toolkit, expected_status in (("missing", 422), ("broken", 500)):
             response = await client.post(
                 "/api/agent-cli/operations",
@@ -200,7 +251,8 @@ async def test_live_retry_disconnect_conflict_and_restart_are_owner_scoped(tmp_p
                 "detail": "This shell command's Bash call has ended; call mindroom-agent from a Bash call that is still running",
             },
         )
-        async with owner._window("parent-bash"):
+        async with owner._window("parent-bash") as window:
+            window_headers[AGENT_CLI_WINDOW_HEADER] = window
             lost = asyncio.create_task(
                 client.post("/api/agent-cli/operations", headers=window_headers | {"x-lose-reply": "1"}, json=payload),
             )

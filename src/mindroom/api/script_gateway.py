@@ -366,7 +366,7 @@ async def serve_script_gateway_listener(
     gateway_app.include_router(agent_cli_router)
     bind_script_tool_broker(gateway_app, broker)
     bind_workflow_engine(gateway_app, workflow_engine)
-    bind_agent_cli_registry(gateway_app, agent_cli_registry)
+    bind_agent_cli_registry(gateway_app, agent_cli_registry, gateway=True)
     async with serve_listener(
         gateway_app,
         name="script_gateway_listener",

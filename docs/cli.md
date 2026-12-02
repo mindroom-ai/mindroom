@@ -134,13 +134,16 @@ On a hosted install, the dashboard becomes available after pairing is approved.
 │                               sessions, tracking)                                      │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Dashboard ────────────────────────────────────────────────────────────────────────────╮
-│ --api         --no-api             Start the bundled dashboard/API server alongside    │
-│                                    the bot                                             │
-│                                    [default: api]                                      │
-│ --api-port                INTEGER  Port for the bundled dashboard/API server           │
-│                                    [default: 8765]                                     │
-│ --api-host                TEXT     Host for the bundled dashboard/API server           │
-│                                    [default: 0.0.0.0]                                  │
+│ --api                  --no-api             Start the bundled dashboard/API server     │
+│                                             alongside the bot                          │
+│                                             [default: api]                             │
+│ --api-port                         INTEGER  Port for the bundled dashboard/API server  │
+│                                             [default: 8765]                            │
+│ --api-host                         TEXT     Host for the bundled dashboard/API server  │
+│                                             [default: 0.0.0.0]                         │
+│ --api-socket-holder                PATH     Borrow the API TCP listeners from a socket │
+│                                             holder at this Unix control socket.        │
+│                                             [env var: MINDROOM_API_SOCKET_HOLDER]      │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Deployment ───────────────────────────────────────────────────────────────────────────╮
 │ --bootstrap-config-bundle                 PATH  Initialize the selected config         │
@@ -298,7 +301,7 @@ It also loads the configured plugins and fails on [automation](scheduling.md#aut
 ### config ai-policy
 
 Audit configured AI destinations without contacting providers or reading credentials.
-Use `--strict` to exit with status 1 if an active primary destination is blocked, or `--blocked-only` to show only blocked primaries and excluded fallbacks.
+Use `--strict` to exit with status 1 if the [offline audit](ai-policy.md#auditing-offline-mindroom-config-ai-policy) reports a `BLOCK` row, or `--blocked-only` to show only blocked primaries and excluded fallbacks.
 If `.env` sets your storage or control-state path, pass `--control-state-path` with the control-state directory so the audit can include persisted reactive trigger judgments.
 
 <!-- CODE:START -->
@@ -430,7 +433,7 @@ When the installed service would serve the dashboard without a credential, insta
 After editing `.env`, run `mindroom service restart`.
 
 On first run in a terminal, a plain `mindroom run` offers to install the service after pairing; answering yes starts the service instead of running MindRoom in that terminal, and a failed installation falls back to the terminal.
-The offer is skipped when a MindRoom service is already installed, when systemd is not running (for example in containers), with `--no-service`, and when `run` was given `--config`, `--storage-path`, `--no-api`, `--api-host`, or `--api-port`, because the service runs a plain `mindroom run`.
+The offer is skipped when a MindRoom service is already installed, when systemd is not running (for example in containers), with `--no-service`, and when `run` was given `--config`, `--storage-path`, `--no-api`, `--api-host`, `--api-port`, or `--api-socket-holder`, because the service runs a plain `mindroom run`.
 To install later, run `mindroom service install` or `mindroom run --service`.
 `mindroom run --service` installs without asking, replaces an installed service, refuses those options, and exits with an error when the service cannot be installed.
 

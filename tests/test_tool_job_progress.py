@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.tool_jobs.runtime import BackgroundOutcome, job_summary
+from mindroom.egress_broker.tokens import TokenSigner, WorkerClaims
+from mindroom.tool_jobs.runtime import BackgroundOutcome, format_job_handle, job_summary
+from mindroom.tool_system.events import _format_tool_result_preview
 from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
 from tests.tool_job_helpers import job_owner, tool_job_runtime, wait_for_status
 
@@ -125,6 +127,51 @@ async def test_progress_keeps_only_its_latest_characters(tmp_path: Path) -> None
         await runtime.start("job-1", tool_name="make", depth=0, adapter={}, owner=owner, operation=operation)
         summary = await _until_progress(runtime, owner, text[-2000:])
         assert str(summary["progress"]).endswith("tail")
+    finally:
+        finish.set()
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_running_job_masks_a_broker_proxy_url_before_capping_progress(tmp_path: Path) -> None:
+    """Neither the job handle nor its Matrix preview keeps a credential that crossed the progress cut."""
+    runtime = await tool_job_runtime(tmp_path)
+    owner = job_owner()
+    finish = asyncio.Event()
+    reported = asyncio.Event()
+    claims = WorkerClaims(
+        worker_key="worker-alice",
+        worker_scope="user",
+        routing_agent_name="parent",
+        tenant_id=None,
+        account_id=None,
+        channel="matrix",
+        agent_name="parent",
+        requester_id="@alice:test",
+    )
+    token = TokenSigner(b"k" * 32).mint(claims, now=1000)
+    tail = "\n" + "building... " * 150 + "waiting"
+    text = f"Proxy: http://{token}:mindroom@127.0.0.1:8080{tail}"
+    token_start = text.index(token)
+    assert token_start + len("mrb1.") < len(text) - 2000 < token_start + token.rindex(".")
+    expected = f"Proxy: http://***@127.0.0.1:8080{tail}"
+
+    async def operation() -> BackgroundOutcome:
+        report_tool_progress(text)
+        asyncio.get_running_loop().call_soon(reported.set)
+        await finish.wait()
+        return BackgroundOutcome("completed", "done")
+
+    try:
+        await runtime.start("job-1", tool_name="shell", depth=0, adapter={}, owner=owner, operation=operation)
+        await asyncio.wait_for(reported.wait(), timeout=5)
+        [job] = await runtime.list_jobs(owner=owner, depth=0)
+        assert job.progress == job_summary(job)["progress"] == expected
+        handle = format_job_handle(job)
+        assert json.loads(handle)["progress"] == expected
+        preview, truncated = _format_tool_result_preview(handle)
+        assert not truncated
+        assert json.loads(preview)["progress"] == expected
     finally:
         finish.set()
         await runtime.shutdown()

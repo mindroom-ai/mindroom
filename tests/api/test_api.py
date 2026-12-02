@@ -3775,7 +3775,7 @@ def test_cookie_mutations_require_browser_origin(
     expected: int,
 ) -> None:
     """Only a validated bearer credential can bypass the browser mutation guard."""
-    api_key_client.cookies.set("mindroom_api_key", "test-key")
+    assert api_key_client.post("/api/auth/session", json={"api_key": "test-key"}).status_code == 200
     response = api_key_client.post("/api/config/load", headers=headers)
     assert response.status_code == expected, response.text
 
@@ -3798,8 +3798,13 @@ def test_cookie_mutations_use_configured_public_origin(
     app_state = config_lifecycle.app_state(api_key_client.app)
     auth_state = auth._app_auth_state(api_key_client.app, main._app_runtime_paths(api_key_client.app))
     app_state.api_auth_state = replace(auth_state, settings=replace(auth_state.settings, public_url=public_url))
-    api_key_client.cookies.set("__Host-mindroom_api_key", "test-key")
-    response = api_key_client.post("/api/config/load", headers={"Origin": origin})
+    session = api_key_client.post("/api/auth/session", json={"api_key": "test-key"})
+    assert session.status_code == 200
+    token = session.cookies["__Host-mindroom_api_key"]
+    response = api_key_client.post(
+        "/api/config/load",
+        headers={"Origin": origin, "Cookie": f"__Host-mindroom_api_key={token}"},
+    )
     assert response.status_code == expected, response.text
 
 
@@ -3816,12 +3821,61 @@ def test_api_key_cookie_auth_allows_protected_requests(base_url: str, name: str,
 
     [set_cookie] = response.headers.get_list("set-cookie")
     attributes = [part.strip().lower() for part in set_cookie.split(";")]
-    assert attributes[0] == f"{name.lower()}=test-key"
-    assert {"httponly", "path=/", "samesite=lax"} <= set(attributes)
+    token = client.cookies[name]
+    assert "test-key" not in token
+    assert attributes[0] == f"{name.lower()}={token}"
+    assert {"httponly", "path=/", "samesite=lax", "max-age=43200"} <= set(attributes)
     assert ("secure" in attributes) is secure
     assert not any(attribute.startswith("domain") for attribute in attributes)
-    assert client.cookies.get(name) == "test-key"
     assert client.post("/api/config/load").status_code == 200
+
+
+def test_standalone_session_and_bearer_credentials_are_not_interchangeable(api_key_client: TestClient) -> None:
+    """Only an issued session works in a cookie; only the API key works as a bearer token."""
+    login_with_api_key(api_key_client)
+    token = api_key_client.cookies["mindroom_api_key"]
+    assert api_key_client.post("/api/config/load", headers={"Cookie": "mindroom_api_key=test-key"}).status_code == 401
+    # Even the presence of a valid session cookie does not rescue an invalid bearer token.
+    assert api_key_client.post("/api/config/load", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+    assert api_key_client.post("/api/config/load", headers={"Authorization": f"bearer {token}"}).status_code == 401
+    assert api_key_client.post("/api/config/load", headers={"Authorization": "Bearer test-key"}).status_code == 200
+
+
+def test_standalone_session_expires_on_server(api_key_client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keeping the cookie past its declared lifetime does not extend the signed expiry."""
+    now = 1_000_000.0
+    monkeypatch.setattr(auth, "time", SimpleNamespace(time=lambda: now))
+    login_with_api_key(api_key_client)
+    token = api_key_client.cookies["mindroom_api_key"]
+    headers = {"Cookie": f"mindroom_api_key={token}"}
+    now += 43_199
+    assert api_key_client.post("/api/config/load", headers=headers).status_code == 200
+    now += 1
+    assert api_key_client.post("/api/config/load", headers=headers).status_code == 401
+    _, _, signature = token.partition(".")
+    headers["Cookie"] = f"mindroom_api_key={int(now) + 1}.{signature}"
+    assert api_key_client.post("/api/config/load", headers=headers).status_code == 401
+
+
+@pytest.mark.parametrize("rotate", ["api_key", "signing_key"])
+def test_standalone_session_rejects_a_rotated_key(
+    api_key_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    rotate: str,
+) -> None:
+    """Both API key rotation and a fresh primary process invalidate previously issued sessions."""
+    login_with_api_key(api_key_client)
+    assert api_key_client.post("/api/config/load").status_code == 200
+    if rotate == "api_key":
+        app_state = config_lifecycle.app_state(api_key_client.app)
+        auth_state = auth._app_auth_state(api_key_client.app, main._app_runtime_paths(api_key_client.app))
+        app_state.api_auth_state = replace(
+            auth_state,
+            settings=replace(auth_state.settings, mindroom_api_key="new-key"),
+        )
+    else:
+        monkeypatch.setattr(auth, "_STANDALONE_SESSION_SIGNING_KEY", b"r" * 32)
+    assert api_key_client.post("/api/config/load").status_code == 401
 
 
 def test_api_key_cookie_follows_https_public_url_behind_proxy(api_key_client: TestClient) -> None:
@@ -3833,22 +3887,24 @@ def test_api_key_cookie_follows_https_public_url_behind_proxy(api_key_client: Te
     headers = {"Origin": public_url}
 
     response = api_key_client.post("/api/auth/session", json={"api_key": "test-key"}, headers=headers)
+    assert response.status_code == 200
+    token = response.cookies["__Host-mindroom_api_key"]
     [set_cookie] = response.headers.get_list("set-cookie")
-    assert set_cookie.startswith("__Host-mindroom_api_key=test-key;")
+    assert set_cookie.startswith(f"__Host-mindroom_api_key={token};")
     assert "secure" in set_cookie.lower()
-    cookie = "__Host-mindroom_api_key=test-key"
+    cookie = f"__Host-mindroom_api_key={token}"
     assert api_key_client.post("/api/config/load", headers={**headers, "Cookie": cookie}).status_code == 200
-    cookie = "mindroom_api_key=test-key"
+    cookie = f"mindroom_api_key={token}"
     assert api_key_client.post("/api/config/load", headers={**headers, "Cookie": cookie}).status_code == 401
 
 
 @pytest.mark.parametrize(
     ("cookie", "expected"),
     [
-        ("mindroom_api_key=wrong; __Host-mindroom_api_key=test-key", 200),
-        ("__Host-mindroom_api_key=test-key; mindroom_api_key=wrong", 200),
-        ("mindroom_api_key=test-key; __Host-mindroom_api_key=wrong", 401),
-        ("mindroom_api_key=test-key", 401),
+        ("mindroom_api_key=wrong; __Host-mindroom_api_key={token}", 200),
+        ("__Host-mindroom_api_key={token}; mindroom_api_key=wrong", 200),
+        ("mindroom_api_key={token}; __Host-mindroom_api_key=wrong", 401),
+        ("mindroom_api_key={token}", 401),
     ],
 )
 def test_api_key_cookie_over_https_reads_only_prefixed_name(
@@ -3857,9 +3913,14 @@ def test_api_key_cookie_over_https_reads_only_prefixed_name(
     expected: int,
 ) -> None:
     """Over HTTPS an unprefixed cookie of the same name never authenticates or overrides the prefixed one."""
+    session = api_key_client.post("https://localhost/api/auth/session", json={"api_key": "test-key"})
+    assert session.status_code == 200
     response = api_key_client.post(
         "https://localhost/api/config/load",
-        headers={"Origin": "https://localhost", "Cookie": cookie},
+        headers={
+            "Origin": "https://localhost",
+            "Cookie": cookie.format(token=session.cookies["__Host-mindroom_api_key"]),
+        },
     )
     assert response.status_code == expected, response.text
 

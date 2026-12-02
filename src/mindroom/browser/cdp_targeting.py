@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 
@@ -16,6 +16,7 @@ from mindroom.browser.cdp_session import (
 )
 from mindroom.browser.page_forms import (
     DOM_POINTER_HELPERS_JS,
+    BrowserActionNotSentError,
     dispatch_mouse_click,
     raise_pointer_probe_error,
     resilient_click,
@@ -437,8 +438,13 @@ async def _run_with_target_cdp[T](
     if target.is_oopif:
         if (frame := _find_live_oopif_frame(page, target)) is None:
             msg = f"Target iframe for ref {target.ref!r} is no longer attached"
-            raise RuntimeError(msg)
-        async with _open_cdp_session(page, frame, label=f"ref {target.ref!r}") as cdp:
+            raise BrowserActionNotSentError(msg)
+        async with AsyncExitStack() as stack:
+            try:
+                cdp = await stack.enter_async_context(_open_cdp_session(page, frame, label=f"ref {target.ref!r}"))
+            except Exception as exc:
+                msg = f"Target iframe for ref {target.ref!r} could not be attached: {exc}"
+                raise BrowserActionNotSentError(msg) from exc
             return await operation(cdp, frame)
     return await _run_with_main_cdp(page, warm_cdp, lambda cdp: operation(cdp, None), retry_on_detach=retry_on_detach)
 
@@ -944,18 +950,28 @@ async def _cdp_click(
     assert target.backend_dom_node_id is not None
     backend_node_id = target.backend_dom_node_id
     is_plain_left = button == "left" and click_count == 1 and not modifiers
-    if target.is_oopif:
 
-        async def _run_oopif_click(oopif_cdp: CDPSession, oopif_frame: Frame | None) -> None:
-            coords = await _probe_click_target(
+    async def probe(cdp: CDPSession, frame: Frame | None = None) -> tuple[float, float] | None:
+        try:
+            return await _probe_click_target(
                 page,
-                oopif_cdp,
+                cdp,
                 target,
                 backend_node_id,
-                oopif_frame,
+                frame,
                 is_plain_left=is_plain_left,
                 warm_cdp=warm_cdp,
             )
+        except TimeoutError:
+            raise  # Let the warm session invalidate itself before surfacing the timeout.
+        except Exception as exc:
+            # This probe (including the main-frame hit test) runs before both mouse and JS clicks.
+            raise BrowserActionNotSentError(str(exc)) from exc
+
+    if target.is_oopif:
+
+        async def _run_oopif_click(oopif_cdp: CDPSession, oopif_frame: Frame | None) -> None:
+            coords = await probe(oopif_cdp, oopif_frame)
             if coords is None:
                 async with _resolved_object_id(oopif_cdp, backend_node_id) as obj_id:
                     await _call_cdp_function(oopif_cdp, obj_id, _JS_CLICK_FALLBACK_JS, user_gesture=True)
@@ -974,7 +990,7 @@ async def _cdp_click(
     coords = await _run_with_main_cdp(
         page,
         warm_cdp,
-        lambda cdp: _probe_click_target(page, cdp, target, backend_node_id, None, is_plain_left=is_plain_left),
+        probe,
         retry_on_detach=True,
     )
     if coords is None:

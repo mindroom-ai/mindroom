@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import secrets
 from contextlib import asynccontextmanager, nullcontext, suppress
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field, replace
@@ -66,7 +67,12 @@ from mindroom.tool_system.agent_tool_calls import (
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.invocation import client_tool_result, tool_outcome
-from mindroom.tool_system.progress import structured_result_requested, structured_tool_result
+from mindroom.tool_system.progress import (
+    shown_progress,
+    structured_result_requested,
+    structured_tool_result,
+    tool_progress_reporter,
+)
 from mindroom.tool_system.runtime_context import CallOutputStream, call_progress_sink_scope
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
@@ -130,6 +136,7 @@ class _Call:
 
     arguments_json: str
     receipt: ToolCallReceipt
+    window_secret: str = field(repr=False)
     raw_result: bool = False
     raw_bytes: bytes | None = None
     raw_size: int = 0
@@ -149,6 +156,12 @@ class _Call:
         event = self.changed
         self.changed = asyncio.Event()
         event.set()
+
+
+@dataclass(frozen=True, slots=True)
+class _OpenWindow:
+    parent_bash_call_id: str
+    context: Context
 
 
 def _page(items: list[dict[str, object]], cursor: str | None, limit: int) -> dict[str, object]:
@@ -250,7 +263,7 @@ class LiveTurnTools(TurnToolBridge):
         # Each admitted task belongs to the Bash window whose command made the call.
         self._active: dict[asyncio.Task[None], str] = {}
         # Open Bash windows, which may overlap, and the context their admitted calls run in.
-        self._windows: dict[str, Context] = {}
+        self._windows: dict[str, _OpenWindow] = {}
         self._binding_retired = False
         # Retired attempt catalogs that open shell windows still call through, closed with this owner.
         self._retired_catalogs: list[PreparedAgentToolCatalog] = []
@@ -258,6 +271,15 @@ class LiveTurnTools(TurnToolBridge):
         self._close_task: asyncio.Task[None] | None = None
         self.close_for_shutdown = False
         self._response_task: asyncio.Task | None = None
+
+    @property
+    def gateway_only(self) -> bool:
+        """Whether this owner's shell reaches CLI routes via the isolated gateway listener."""
+        return self.shell_env is not None and self.shell_env.gateway_only
+
+    def window_parent(self, window: str) -> str | None:
+        """Return the logical parent call ID of an open window without exposing its secret."""
+        return entry.parent_bash_call_id if (entry := self._windows.get(window)) is not None else None
 
     def bind_response_task(self, task: asyncio.Task | None) -> None:
         """Retain the real response task before the run creates unmarked children."""
@@ -287,15 +309,10 @@ class LiveTurnTools(TurnToolBridge):
         *,
         window: str | None,
     ) -> dict[str, object]:
-        """Metadata reads are pure; new describes and calls require the caller's open Bash window."""
+        """Require the caller's open Bash window for reads and new operations."""
         self._check_live()
-        if (
-            self._binding_retired
-            and not self._windows
-            and isinstance(operation, ToolListOperation | ToolSearchOperation)
-        ):
-            msg = "Agent tool catalog is being rebuilt; retry shortly"
-            raise CliOperationError(msg)
+        if isinstance(operation, ToolListOperation | ToolSearchOperation | ContextListOperation | ContextReadOperation):
+            self._require_bash_window(window)
         if isinstance(operation, ToolListOperation):
             return _page(self.catalog.metadata(), operation.cursor, operation.limit)
         if isinstance(operation, ToolSearchOperation):
@@ -364,7 +381,9 @@ class LiveTurnTools(TurnToolBridge):
                 toolkit=operation.toolkit,
                 function=operation.function,
                 status="queued",
+                parent_bash_call_id=self._windows[window].parent_bash_call_id,
             ),
+            window_secret=window,
             raw_result=operation.raw_result,
         )
         if operation.stream:
@@ -463,9 +482,11 @@ class LiveTurnTools(TurnToolBridge):
         return call.receipt.model_dump(mode="json")
 
     def _check_result_window(self, call: _Call, window: str | None) -> None:
-        if call.raw_result and (
-            window is None or window not in self._windows or call.receipt.parent_bash_call_id != window
-        ):
+        if call.raw_result:
+            self._check_open_call_window(call, window)
+
+    def _check_open_call_window(self, call: _Call, window: str | None) -> None:
+        if window is None or call.window_secret != window or window not in self._windows:
             msg = "Agent CLI authority is unavailable"
             raise CliAuthenticationError(msg)
 
@@ -537,19 +558,20 @@ class LiveTurnTools(TurnToolBridge):
             return "never_ran"
         return "stopped" if call.stream is not None and call.stream.stopped else None
 
-    def _streamed_call(self, call_id: str) -> tuple[_Call, CallOutputStream]:
-        call = self._owned_call(call_id, None, usable=lambda entry: entry.stream is not None)
+    def _streamed_call(self, call_id: str, window: str | None) -> tuple[_Call, CallOutputStream]:
+        call = self._owned_call(call_id, window, usable=lambda entry: entry.stream is not None)
+        self._check_open_call_window(call, window)
         assert call.stream is not None
         return call, call.stream
 
-    def stream_call(self, call_id: str) -> AsyncGenerator[dict[str, object]]:
+    def stream_call(self, call_id: str, *, window: str | None) -> AsyncGenerator[dict[str, object]]:
         """Return the frames of one streamed call for its only reader; a reader that leaves cancels the call.
 
         Each frame has a ``t``: the call's ``progress``, then its command's ``started``, ``out`` and ``err`` bytes
         and ``exit`` as the worker sent them, and ``keepalive`` while it is quiet. The last line, without ``t``, is
         the call's settled receipt.
         """
-        call, stream = self._streamed_call(call_id)
+        call, stream = self._streamed_call(call_id, window)
         if stream.attached:
             msg = "This call's output already has its reader"
             raise CliCallConflictError(msg)
@@ -591,9 +613,9 @@ class LiveTurnTools(TurnToolBridge):
             stream.close()
             self._request_cancel(call)
 
-    async def write_stdin(self, call_id: str, seq: int, data: str, *, eof: bool) -> bool:
+    async def write_stdin(self, call_id: str, seq: int, data: str, *, eof: bool, window: str | None) -> bool:
         """Write one numbered chunk to the stdin of a streamed call's command; False once it takes no more."""
-        call, stream = self._streamed_call(call_id)
+        call, stream = self._streamed_call(call_id, window)
         if stream.write_stdin is None or call.receipt.status in _TERMINAL_STATUSES:
             return False
         return await stream.write_stdin(seq, data, eof)
@@ -601,7 +623,7 @@ class LiveTurnTools(TurnToolBridge):
     @staticmethod
     def _progress_reporter(call: _Call, loop: asyncio.AbstractEventLoop) -> Callable[[str], None]:
         def report(message: str) -> None:
-            bounded = message[:_MAX_PROGRESS_LENGTH]
+            bounded = shown_progress(message, limit=_MAX_PROGRESS_LENGTH)
 
             def _apply() -> None:
                 if call.receipt.status in _TERMINAL_STATUSES or call.receipt.progress == bounded:
@@ -619,12 +641,10 @@ class LiveTurnTools(TurnToolBridge):
 
     def _admit(self, queued: _Queued, window: str) -> None:
         call = self._calls[str(queued.operation.call_id)] if isinstance(queued.operation, ToolCallOperation) else None
-        if call is not None:
-            call.receipt = call.receipt.model_copy(update={"parent_bash_call_id": window})
         task = asyncio.create_task(
             self._dispatch(queued),
             name="agent-cli-admitted",
-            context=self._windows[window].copy(),
+            context=self._windows[window].context.copy(),
         )
         if call is not None:
             call.task = task
@@ -632,13 +652,14 @@ class LiveTurnTools(TurnToolBridge):
         self._active[task] = window
 
     @asynccontextmanager
-    async def _window(self, window: str) -> AsyncIterator[None]:
+    async def _window(self, parent_bash_call_id: str) -> AsyncIterator[str]:
         """Run one command's CLI calls; the command's timeout stops its processes, never the agent's calls it made."""
+        window = f"mrwin_{secrets.token_urlsafe(24)}"
         async with self._admission:
             self._check_live()
-            self._windows[window] = copy_context()
+            self._windows[window] = _OpenWindow(parent_bash_call_id, copy_context())
         try:
-            yield
+            yield window
         except asyncio.CancelledError:
             self._cancel_window(window)
             raise
@@ -653,7 +674,7 @@ class LiveTurnTools(TurnToolBridge):
         """Refuse later operations and drop the window's retained result data immediately."""
         self._windows.pop(window, None)
         for call in self._calls.values():
-            if call.raw_result and call.receipt.parent_bash_call_id == window:
+            if call.raw_result and call.window_secret == window:
                 self._release_raw_result(call)
                 call.receipt = call.receipt.model_copy(update={"outcome": None})
 
@@ -767,15 +788,12 @@ class LiveTurnTools(TurnToolBridge):
         requirement: RunRequirement | None = None,
     ) -> AsyncIterator[AgentToolCallEvent]:
         """Drain shell work and nested media for both live Bash and exact recovery."""
-        self._media.pop(parent, None)
+        window: str | None = None
 
         async def leaf(values: dict[str, object]) -> object:
-            try:
-                async with self._window(parent):
-                    return await self._invoke_shell(binding, values, window=parent)
-            except BaseException:
-                self._media.pop(parent, None)
-                raise
+            nonlocal window
+            async with self._window(parent) as window:
+                return await self._invoke_shell(binding, values, window=window)
 
         events = self._execute(
             binding,
@@ -787,15 +805,18 @@ class LiveTurnTools(TurnToolBridge):
             requirement=requirement,
         )
         drop_media = False
-        async with closing_async_stream(events):
-            async for event in events:
-                self._check_control(event)
-                if isinstance(event, AgentToolCallStep) and event.call.is_error and event.counts_as_tool_failure:
-                    drop_media = True
-                yield event
-        for media in self._media.pop(parent, []):
-            if not drop_media:
-                yield AgentToolCallMedia(media)
+        try:
+            async with closing_async_stream(events):
+                async for event in events:
+                    self._check_control(event)
+                    if isinstance(event, AgentToolCallStep) and event.call.is_error and event.counts_as_tool_failure:
+                        drop_media = True
+                    yield event
+        finally:
+            media = self._media.pop(window, []) if window is not None else []
+        if not drop_media:
+            for item in media:
+                yield AgentToolCallMedia(item)
 
     async def run_native_shell(self, run: Callable[[], Awaitable[object]]) -> object:
         """Run one standard-mode native shell call inside its own CLI window and environment."""
@@ -803,13 +824,13 @@ class LiveTurnTools(TurnToolBridge):
         if self.shell_env is None:
             msg = "Native shell has no CLI environment"
             raise RuntimeError(msg)
-        parent = f"native-{uuid4().hex}"
+        window: str | None = None
         try:
-            async with self._window(parent):
-                with bound_agent_cli_shell_env(self.shell_env, window=parent):
+            async with self._window(f"native-{uuid4().hex}") as window:
+                with bound_agent_cli_shell_env(self.shell_env, window=window):
                     result = await run()
         finally:
-            media = self._media.pop(parent, [])
+            media = self._media.pop(window, []) if window is not None else []
         # Media returned by its CLI calls reaches the model with the shell result, as in minimal Bash.
         return _with_media(result, media) if media else result
 
@@ -1090,8 +1111,7 @@ class LiveTurnTools(TurnToolBridge):
         call = self._calls[call_id]
         if call.receipt.status != "queued":
             return
-        window = call.receipt.parent_bash_call_id
-        assert window is not None
+        window = call.window_secret
         arguments = cast("dict[str, object]", read_json(call.arguments_json))
         call.receipt = call.receipt.model_copy(update={"status": "running"})
         started = False
@@ -1123,20 +1143,23 @@ class LiveTurnTools(TurnToolBridge):
                 cancelled_never_ran = True
 
             structured = structured_tool_result() if operation.raw_result else nullcontext()
+            report = self._progress_reporter(call, asyncio.get_running_loop())
             with (
                 structured as metadata,
                 call_progress_sink_scope(
-                    self._progress_reporter(call, asyncio.get_running_loop()),
+                    report,
                     on_refused=mark_refused,
                     on_cancelled_never_ran=mark_cancelled_never_ran,
                     stream=call.stream,
                 ),
+                # The tool-hook mask runs inside both listeners; delegated tools do not report to the parent's receipt.
+                tool_progress_reporter(report, forward=True) if key.toolkit != "delegate" else nullcontext(),
             ):
                 events = self._execute(
                     binding,
                     call_id,
                     arguments,
-                    parent=window,
+                    parent=call.receipt.parent_bash_call_id,
                     shell_leaf=partial(self._invoke_shell, binding, window=window)
                     if key == ToolKey("shell", SHELL_FUNCTION)
                     else None,
@@ -1299,6 +1322,7 @@ class LiveTurnTools(TurnToolBridge):
         for call in self._calls.values():
             self._release_raw_result(call)
         self._calls.clear()
+        self.shell_env = None
         for catalog in (*self._retired_catalogs, self.catalog):
             await catalog.close()
         self._retired_catalogs.clear()

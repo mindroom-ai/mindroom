@@ -105,6 +105,16 @@ def test_reference_parses_event_ids_and_validates_optional_room_id() -> None:
         assert thread_fork_reference(_fork_content("$p", "$p2", room_id=bad_room_id)) is None
 
 
+@pytest.mark.parametrize("field", ["thread_id", "event_id", "room_id"])
+@pytest.mark.parametrize("suffix", ["\x00", "\ud800", "a" * 5_000], ids=["nul", "surrogate", "overlong"])
+def test_reference_rejects_unstorable_ids(field: str, suffix: str) -> None:
+    """A fork cannot direct a journal lookup to an unstorable ID."""
+    reference = {"thread_id": "$parent", "event_id": "$cut", "room_id": _ROOM_A}
+    reference[field] += suffix
+
+    assert thread_fork_reference({FORK_CONTENT_KEY: reference}) is None
+
+
 @pytest.mark.asyncio
 async def test_fork_history_is_parent_prefix_then_own_messages() -> None:
     """Fork history is parent prefix (stamped with room_id) then own messages."""

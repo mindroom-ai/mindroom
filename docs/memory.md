@@ -27,6 +27,7 @@ With [`rerank`](#searching-file-memory), on by default with an `openai_decisions
 
 Set the global backend with `memory.backend` (`mem0`, `file`, or `none`; default `mem0`), and override it for one agent with `agents.<name>.memory_backend`.
 `memory: none` is shorthand for `memory: {backend: none}`.
+Use `memory.embedder.tags` and `memory.llm.tags` to label the embedding and Mem0 extraction destinations for [AI Policy & Trust Zones](ai-policy.md#tagging-destinations).
 
 ```yaml
 memory:
@@ -86,7 +87,7 @@ Config load rejects `vertex_ai` while any memory would use Mem0, so with it set 
 |---|---|---|
 | `provider` | `openai` | Embedding provider |
 | `config.model` | `text-embedding-3-small` | Embedding model name |
-| `config.host` | `null` | Base URL for OpenAI-compatible endpoints, or the Ollama host; for `openai`, without it the embedder uses [`OPENAI_BASE_URL`](configuration/index.md#model-providers), else OpenAI's API; for `ollama`, a configured `OLLAMA_HOST` takes precedence over `host`, and without either the host is `http://localhost:11434` |
+| `config.host` | `null` | Base URL for OpenAI-compatible endpoints, or the Ollama host; for `openai`, without it the embedder uses [`OPENAI_BASE_URL`](configuration/index.md#model-providers), else OpenAI's API; for `ollama`, a saved Ollama host (or `OLLAMA_HOST` when no Ollama credential is saved) takes precedence over `host`; the fallback is `http://localhost:11434` |
 | `config.dimensions` | `null` | Embedding dimension override (>= 1) for OpenAI-compatible providers and `vertex_ai` |
 | `config.api_key` | `null` | Explicit API key for the `openai` provider |
 | `config.credentials_service` | `null` | Credential service that supplies the `openai` provider's key |

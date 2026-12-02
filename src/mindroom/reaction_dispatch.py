@@ -12,6 +12,7 @@ from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal import SemanticConsumer
 from mindroom.hooks import EVENT_REACTION_RECEIVED, ReactionReceivedContext, emit
+from mindroom.matrix_identifiers import storable_matrix_id
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -374,6 +375,8 @@ class ReactionDispatcher:
 
     async def dispatch(self, room: nio.MatrixRoom, event: nio.ReactionEvent) -> TurnDispatchOutcome:
         """Route one reaction to its sole durable semantic consumer."""
+        if storable_matrix_id(event.reacts_to) is None:
+            return TurnDispatchOutcome.INTENTIONALLY_IGNORED
         facts = self.deps.ingress.classify(event, room_id=room.room_id)
         # Access would admit an administrator, so a contact room refuses everyone but its parties itself.
         if facts.contact_refused:

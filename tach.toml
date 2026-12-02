@@ -740,6 +740,7 @@ depends_on = ["mindroom.constants"]
 visibility = [
     "mindroom.listening.service",
     "mindroom.matrix.journal_ingress",
+    "mindroom.orchestration.todo_poke_runtime",
     "mindroom.reactive_triggers.service",
 ]
 
@@ -873,6 +874,7 @@ depends_on = [
     "mindroom.entity_resolution",
     "mindroom.event_journal",
     "mindroom.hooks",
+    "mindroom.matrix_identifiers",
 ]
 visibility = ["mindroom.bot"]
 
@@ -1602,6 +1604,7 @@ depends_on = [
     "mindroom.matrix.large_messages",
     "mindroom.matrix.message_builder",
     "mindroom.logging_config",
+    "mindroom.matrix_identifiers",
 ]
 visibility = ["mindroom.orchestrator"]
 
@@ -4179,8 +4182,13 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.api.startup_probes"
-depends_on = ["mindroom.startup_errors"]
+depends_on = ["mindroom.api.api_socket_holder", "mindroom.startup_errors"]
 visibility = ["mindroom.cli.main", "mindroom.orchestrator"]
+
+[[modules]]
+path = "mindroom.api.api_socket_holder"
+depends_on = []
+visibility = ["mindroom.api.startup_probes", "mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.api.skills"
@@ -5412,8 +5420,10 @@ depends_on = [
     "mindroom.custom_tools.todo_poke",
     "mindroom.custom_tools.todo_state",
     "mindroom.entity_resolution",
+    "mindroom.matrix.agent_authored",
     "mindroom.matrix.client_room_admin",
     "mindroom.scheduling.tasks",
+    "mindroom.thread_workflow",
     "mindroom.authorization",
     "mindroom.background_tasks",
     "mindroom.logging_config",
@@ -5538,6 +5548,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
+    "mindroom.api.api_socket_holder",
     "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.api.app_state",
     "mindroom.agent_cli.session",
@@ -7474,7 +7485,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.matrix.event_info"
-depends_on = []
+depends_on = ["mindroom.matrix_identifiers"]
 
 [[modules]]
 path = "mindroom.matrix.visible_body"
@@ -18473,7 +18484,12 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.matrix.thread_forks"
-depends_on = ["mindroom.constants", "mindroom.matrix.thread_diagnostics", "mindroom.matrix.thread_history_result"]
+depends_on = [
+    "mindroom.constants",
+    "mindroom.matrix.thread_diagnostics",
+    "mindroom.matrix.thread_history_result",
+    "mindroom.matrix_identifiers",
+]
 
 # Orchestration modules.
 

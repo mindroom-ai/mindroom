@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
-import math
+import re
 from collections import Counter
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, NoReturn, cast
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 from pydantic import StrictBool  # noqa: TC002 - the tool's runtime schema uses this annotation.
@@ -71,26 +70,9 @@ logger = get_logger(__name__)
 
 _COMPUTE_TIMEOUT_SECONDS = 30.0
 _MAX_CALLS = 64
-_MAX_STATE_BYTES = 65_536
-_MAX_STATE_DEPTH = 32
-_STATE_EXPORT_FEED = f"""\
-def __cm_export():
-    import json as __cm_json
-    try:
-        __cm_val = state
-    except:
-        return b"{{}}"
-    try:
-        __cm_raw = __cm_json.dumps(__cm_val, allow_nan=False, separators=(",", ":")).encode("utf-8")
-    except:
-        return "Code Mode state must be JSON-serializable with finite values."
-    return (
-        "Code Mode state exceeds maximum size of {_MAX_STATE_BYTES} bytes."
-        if __cm_raw[{_MAX_STATE_BYTES}:{_MAX_STATE_BYTES + 1}]
-        else __cm_raw
-    )
-__cm_export()
-"""
+_MAX_ERROR_BYTES = 2048
+_MAX_NAME_CHARS = 128
+_MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 _UNAVAILABLE = "Code Mode requires an authenticated native agent run with `code_mode` enabled."
 _BLOCKED_TOOLKITS = {
     "dynamic_tools",
@@ -110,14 +92,6 @@ _BLOCKED_FUNCTIONS = {
 _REJECTED_ARGUMENTS = {"background_after", OUTPUT_PATH_ARGUMENT}
 
 
-class _StateError(Exception):
-    """Invalid or oversized guest state; never counts as a host tool failure."""
-
-
-def _state_error(message: str) -> NoReturn:
-    raise _StateError(message)
-
-
 def code_mode_callable(function: ToolFunction, *, tools: ToolRegistry) -> bool:
     """Return whether the function can be offered to the Monty guest catalog."""
     toolkit = function.registered_toolkit
@@ -132,49 +106,6 @@ def code_mode_callable(function: ToolFunction, *, tools: ToolRegistry) -> bool:
         or (toolkit, function.name) in _BLOCKED_FUNCTIONS
         or (toolkit is not None and (metadata := tools.get(toolkit)) is not None and metadata.executes_code)
     )
-
-
-def _state_children(current: object) -> Iterator[object] | None:
-    if type(current) is dict:
-        if any(type(key) is not str for key in current):
-            _state_error("Code Mode state dictionary keys must be strings.")
-        return iter(current.values())
-    return iter(current) if type(current) is list else None
-
-
-def _validate_json_state(value: object) -> dict[str, object]:
-    """Validate that a host-decoded state value is a bounded, finite JSON object."""
-    if type(value) is not dict:
-        _state_error("Code Mode state must be a JSON object (dict).")
-    stack: list[tuple[object, int]] = [(value, 0)]
-    while stack:
-        current, depth = stack.pop()
-        if (children := _state_children(current)) is not None:
-            if depth >= _MAX_STATE_DEPTH:
-                _state_error(f"Code Mode state exceeds maximum nesting depth of {_MAX_STATE_DEPTH}.")
-            stack.extend((item, depth + 1) for item in children)
-        elif not (type(current) in (str, int, bool, type(None)) or (type(current) is float and math.isfinite(current))):
-            _state_error("Code Mode state must contain only finite JSON values.")
-    return cast("dict[str, object]", value)
-
-
-def _decode_state(raw_state: object) -> dict[str, object]:
-    if isinstance(raw_state, str):
-        _state_error(raw_state)
-    if not isinstance(raw_state, bytes):
-        _state_error("Code Mode state payload is invalid.")
-    if len(raw_state) > _MAX_STATE_BYTES:
-        _state_error(f"Code Mode state exceeds maximum size of {_MAX_STATE_BYTES} bytes.")
-    try:
-        parsed = json.loads(raw_state.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
-        msg = "Code Mode state must be valid UTF-8 JSON."
-        raise _StateError(msg) from exc
-    return _validate_json_state(parsed)
-
-
-def _compact_json(value: object, *, sort_keys: bool = False) -> bytes:
-    return json.dumps(value, allow_nan=False, sort_keys=sort_keys, separators=(",", ":")).encode("utf-8")
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,9 +187,9 @@ class _CodeModeSession:
     host: NestedToolHost
     prepared: tuple[PreparedAgentToolCatalog, ResolvedWorkerTarget] | None = None
     prepare_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    state: dict[str, object] = field(default_factory=dict)
-    state_epoch: int = 0
-    state_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Only opaque dumps produced within this bound run can be restored.
+    snapshot: bytes | None = field(default=None, repr=False)
+    cell_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     async def bind(self, call: ToolCall, call_next: ToolNext) -> object:
         with _session_scope(self):
@@ -294,43 +225,8 @@ class _CodeModeSession:
             self.prepared = catalog, catalog.worker_target()
             return self.prepared
 
-    async def snapshot_state(self, *, reset: bool) -> tuple[dict[str, object], int]:
-        async with self.state_lock:
-            return ({} if reset else self.state), self.state_epoch
-
-    async def commit_state(
-        self,
-        base: dict[str, object],
-        updated: dict[str, object],
-        epoch: int,
-        *,
-        reset: bool,
-    ) -> None:
-        if reset:
-            async with self.state_lock:
-                if self.state_epoch != epoch:
-                    return
-                self.state = updated
-                self.state_epoch += 1
-            return
-        changed = {
-            k: v
-            for k, v in updated.items()
-            if k not in base or _compact_json(base[k], sort_keys=True) != _compact_json(v, sort_keys=True)
-        }
-        removed = base.keys() - updated.keys()
-        if not changed and not removed:
-            return
-        async with self.state_lock:
-            if self.state_epoch != epoch:
-                return
-            merged = {k: v for k, v in self.state.items() if k not in removed} | changed
-            if len(_compact_json(merged)) > _MAX_STATE_BYTES:
-                _state_error(f"Code Mode state exceeds maximum size of {_MAX_STATE_BYTES} bytes.")
-            self.state = merged
-
     async def close(self) -> None:
-        self.state = {}
+        self.snapshot = None
         if self.prepared is not None:
             await run_coroutine_until_complete(self.prepared[0].close())
 
@@ -353,8 +249,8 @@ def _bind_code_mode_run(host: NestedToolHost) -> BoundToolRun:
 
 
 def _name(value: object) -> str:
-    if not isinstance(value, str) or not 1 <= len(value) <= 128:
-        msg = "Expected a non-empty toolkit or function name (at most 128 characters)."
+    if not isinstance(value, str) or not 1 <= len(value) <= _MAX_NAME_CHARS:
+        msg = f"Expected a non-empty toolkit or function name (at most {_MAX_NAME_CHARS} characters)."
         raise RuntimeError(msg)
     return value
 
@@ -495,6 +391,21 @@ class _ScriptCalls:
             if binding.key.toolkit == toolkit and await self._available(binding)
         ]
 
+    async def script_error(self, exc: monty_runtime.MontyExecutionError) -> str:
+        """Fit the traceback and hint without revealing unavailable toolkits."""
+        if exc.worker_failed or not (
+            match := re.search(r"(?m)^NameError: name '([A-Za-z_][A-Za-z0-9_]*)' is not defined\.?$", str(exc))
+        ):
+            return exc.bounded_message(_MAX_ERROR_BYTES)
+        symbol = match[1]
+        if len(symbol) > _MAX_NAME_CHARS or not await self._available_bindings(symbol):
+            return exc.bounded_message(_MAX_ERROR_BYTES)
+        hint = (
+            f"Hint: {symbol!r} is a toolkit, not a Python object. "
+            f"Call tool('{symbol}.<function>', **kwargs) or describe_tool({symbol!r})."
+        )
+        return f"{exc.bounded_message(_MAX_ERROR_BYTES - len(hint.encode('utf-8')) - 1)}\n{hint}"
+
     async def _finish_step(
         self,
         index: int,
@@ -592,7 +503,10 @@ class _ScriptCalls:
         if not isinstance(calls, list):
             msg = "batch() requires a list of (toolkit, function, kwargs) triples."
             raise RuntimeError(msg)  # noqa: TRY004 - catchable script error
-        slots = asyncio.Semaphore(_limit(max_concurrent, 8))
+        if type(max_concurrent) is not int or max_concurrent < 1:
+            msg = "Expected max_concurrent to be a positive integer (clamped to 8)."
+            raise RuntimeError(msg)
+        slots = asyncio.Semaphore(min(max_concurrent, 8))
         first = self._reserve(len(calls))
 
         async def item(index: int, call: object) -> dict[str, object]:
@@ -615,7 +529,12 @@ class _ScriptCalls:
             raise RuntimeError(msg)
         return await self._search_tools("", None, _limit(limit, 100), offset=offset)
 
-    async def search_tools(self, query: str, toolkit: str | None = None, limit: int = 20) -> list[dict[str, object]]:
+    async def search_tools(
+        self,
+        query: str = "",
+        toolkit: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, object]]:
         if not isinstance(query, str) or len(query) > 256:
             msg = "Expected a search query of at most 256 characters."
             raise RuntimeError(msg)
@@ -677,26 +596,18 @@ class _ScriptCalls:
         )
 
 
-def _discard_print(_stream: str, _text: str) -> None:
-    pass
-
-
-async def _drive(snapshot: monty.AsyncSnapshot, calls: _ScriptCalls | None = None) -> object:
-    helpers: dict[str, Callable[..., Awaitable[object]]] = (
-        {}
-        if calls is None
-        else {
-            "tool": calls.tool,
-            "batch": calls.batch,
-            "list_tools": calls.list_tools,
-            "search_tools": calls.search_tools,
-            "describe_tool": calls.describe_tool,
-        }
-    )
+async def _drive(snapshot: monty.AsyncSnapshot, calls: _ScriptCalls) -> object:
+    helpers: dict[str, Callable[..., Awaitable[object]]] = {
+        "tool": calls.tool,
+        "batch": calls.batch,
+        "list_tools": calls.list_tools,
+        "search_tools": calls.search_tools,
+        "describe_tool": calls.describe_tool,
+    }
 
     async def reply(request: monty.AsyncFunctionSnapshot) -> monty.ExternalResult:
         helper_name = str(request.function_name)
-        if calls is None or request.object_id is not None:
+        if request.object_id is not None:
             return {"exception": NameError("Unknown Code Mode function.")}
         if (helper := helpers.get(helper_name)) is None:
             if helper_name == "call_tool":
@@ -727,6 +638,103 @@ async def _drive(snapshot: monty.AsyncSnapshot, calls: _ScriptCalls | None = Non
     return await monty_runtime.drive_monty(snapshot, reply, unsupported=unsupported)
 
 
+async def _run_cell(
+    code_session: _CodeModeSession,
+    calls: _ScriptCalls,
+    code: str,
+    *,
+    reset_state: bool,
+) -> ToolOutcome:
+    """Run one cell, committing its namespace only after a successful bounded dump."""
+    error = notice = ""
+    value, worker_failed, completed_script = None, False, False
+    dump_notice = "Note: Namespace snapshot could not be saved; the previous namespace was retained."
+    try:
+        import pydantic_monty as monty  # noqa: PLC0415 - optional extra
+
+        async with code_session.cell_lock:
+            prior_snapshot = None if reset_state else code_session.snapshot
+            dumped = None
+            async with monty_runtime.monty_checkout(
+                "Code Mode",
+                _COMPUTE_TIMEOUT_SECONDS,
+                64 * 1024**2,
+                wall_timeout=None,
+            ) as session:
+                if prior_snapshot is None:
+                    started = await session.feed_start(
+                        code,
+                        inputs={"state": {}},
+                        print_callback=calls.collect_print,
+                    )
+                else:
+                    try:
+                        await session.load_session(prior_snapshot)
+                    except (monty.MontyError, OSError, RuntimeError, ValueError):
+                        # Monty reports invalid snapshots as runtime errors, but the guest did not run.
+                        msg = (
+                            "Code Mode could not restore its namespace. The cell did not run; "
+                            "pass reset_state=True to start fresh."
+                        )
+                        raise monty_runtime.MontyExecutionError(msg, worker_failed=True) from None
+                    started = await session.feed_start(code, print_callback=calls.collect_print)
+                value = await _drive(started, calls)
+                completed_script = True
+                try:
+                    dumped = await session.dump()
+                except (monty.MontyError, ValueError) as exc:
+                    worker_failed = isinstance(exc, monty.MontyCrashedError)
+            if not isinstance(dumped, bytes):
+                notice = dump_notice
+            elif len(dumped) > _MAX_SNAPSHOT_BYTES:
+                notice = (
+                    "Note: Namespace snapshot exceeded the 2 MiB limit and was not saved; "
+                    "the previous namespace was retained. For future cells, keep large payloads in function locals "
+                    "or set temporary top-level variables to None before the cell ends."
+                )
+            else:
+                code_session.snapshot = dumped
+    except (ImportError, FileNotFoundError):
+        return ToolOutcome(
+            content="Code Mode requires Monty. Install or reinstall `mindroom[code_mode]`.",
+            is_error=True,
+        )
+    except monty_runtime.MontyExecutionError as exc:
+        worker_failed |= exc.worker_failed
+        if completed_script:
+            notice = dump_notice
+        else:
+            error = await calls.script_error(exc)
+    if completed_script and worker_failed:
+        error = (
+            "The cell ran, but its namespace snapshot could not be saved. "
+            "The previous namespace was retained; completed tool calls were not undone."
+        )
+        notice = ""
+    include_media = completed_script or not worker_failed
+    images, audios, videos, files = calls.media() if include_media else ((), (), (), ())
+    summary = monty_runtime.bounded_sandbox_text((calls.summary(include_media=include_media),), 4096)
+    status = error or notice
+    budget = DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES - len(summary.encode("utf-8")) - 2
+    budget -= len(status.encode("utf-8")) + (2 if status else 0)
+    body = monty_runtime.format_sandbox_output(
+        calls.stdout.decode("utf-8", errors="ignore"),
+        value,
+        budget,
+        stdout_truncated=calls.stdout_truncated,
+        label_result=True,
+    )
+    return ToolOutcome(
+        content="\n\n".join(part for part in (error, body, notice, summary) if part),
+        is_error=bool(error),
+        counts_as_tool_failure=worker_failed,
+        images=images,
+        audios=audios,
+        videos=videos,
+        files=files,
+    )
+
+
 class CodeModeTools(Toolkit):
     """Compose the native agent's tools in a disposable, in-memory Monty interpreter."""
 
@@ -743,15 +751,16 @@ class CodeModeTools(Toolkit):
     async def code_mode(self, code: str, reset_state: StrictBool = False) -> ToolOutcome:
         """Use sandboxed Python for pagination, parallel calls, or filtering large tool results. Only prints and the final value are shown.
 
-        Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs); action-dispatched <toolkit>(action=...) tools repeat toolkit as function. Failed calls raise RuntimeError.
-        Tools may return structured dicts or lists, or JSON strings you can parse with json.loads(...) when needed.
-        Discover callable tools with list_tools(limit=100, offset=0), search_tools(query, toolkit=None, limit=20), and
-        describe_tool(toolkit, function=None). The latter returns one schema for a function or a list for a toolkit.
-        batch(calls, max_concurrent=8) runs a list of (toolkit, function, kwargs) triples concurrently, returning one
-        {"ok": True, "result": ...} or {"ok": False, "error": ...} per item in input order. Failures don't undo other calls.
-        An in-memory JSON-serializable `state` dict (up to 64 KiB) persists across `code_mode` calls within the current
-        execution turn and resets when the turn finishes or pauses for approval (never written to disk/storage).
-        Pass reset_state=True to start a call with an empty dict.
+        Variables, functions, imports, and a pre-initialized `state` dict persist across calls within this turn
+        (up to a 2 MiB in-memory namespace snapshot). The namespace resets when the turn finishes or pauses for
+        approval and is never written to disk or storage. Pass reset_state=True to start a call with a fresh namespace.
+        Toolkits are not Python objects. Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs).
+        For <toolkit>(action=...) tools, repeat the toolkit as function. Failed calls raise RuntimeError.
+        Tools may return dicts, lists, or JSON strings; json.loads(...) requires import json.
+        Discover tools with list_tools(limit=100, offset=0), search_tools(query="", toolkit=None, limit=20)
+        (rows: toolkit, function, description), and describe_tool(toolkit, function=None) (one schema or a toolkit's list).
+        batch(calls, max_concurrent=8) runs (toolkit, function, kwargs) triples concurrently, clamping max_concurrent to 8.
+        It returns {"ok": True, "result": ...} or {"ok": False, "error": ...} per item in input order without undoing other calls.
         Media from inner tools (images, audio, video, files; up to 8 items / 20 MiB) attaches natively to the result.
         No direct OS access, shell, or approval-gated tools.
         """
@@ -770,57 +779,5 @@ class CodeModeTools(Toolkit):
                 error_type=type(exc).__name__,
             )
             return ToolOutcome(content=_UNAVAILABLE, is_error=True)
-        base_state, base_epoch = await code_session.snapshot_state(reset=reset_state)
         calls = _ScriptCalls(code_session.host, catalog, target)
-        error, value, worker_failed, raw_state, completed_script = "", None, False, None, False
-        try:
-            async with monty_runtime.monty_checkout(
-                "Code Mode",
-                _COMPUTE_TIMEOUT_SECONDS,
-                64 * 1024**2,
-                wall_timeout=None,
-            ) as session:
-                value = await _drive(
-                    await session.feed_start(
-                        code,
-                        inputs={"state": base_state},
-                        print_callback=calls.collect_print,
-                    ),
-                    calls,
-                )
-                completed_script = True
-                raw_state = await _drive(await session.feed_start(_STATE_EXPORT_FEED, print_callback=_discard_print))
-        except (ImportError, FileNotFoundError):
-            return ToolOutcome(
-                content="Code Mode requires Monty. Install or reinstall `mindroom[code_mode]`.",
-                is_error=True,
-            )
-        except monty_runtime.MontyExecutionError as exc:
-            error, worker_failed = exc.bounded_message(2048), exc.worker_failed
-        if not error and completed_script:
-            try:
-                await code_session.commit_state(base_state, _decode_state(raw_state), base_epoch, reset=reset_state)
-            except _StateError as exc:
-                error = monty_runtime.bounded_sandbox_text((str(exc),), 2048)
-        include_media = not worker_failed
-        images, audios, videos, files = calls.media() if include_media else ((), (), (), ())
-        summary = monty_runtime.bounded_sandbox_text((calls.summary(include_media=include_media),), 4096)
-        budget = DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES - len(summary.encode("utf-8")) - 2
-        if error:
-            budget -= len(error.encode("utf-8")) + 2
-        body = monty_runtime.format_sandbox_output(
-            calls.stdout.decode("utf-8", errors="ignore"),
-            value,
-            budget,
-            stdout_truncated=calls.stdout_truncated,
-            label_result=True,
-        )
-        return ToolOutcome(
-            content="\n\n".join(part for part in (error, body, summary) if part),
-            is_error=bool(error),
-            counts_as_tool_failure=worker_failed,
-            images=images,
-            audios=audios,
-            videos=videos,
-            files=files,
-        )
+        return await _run_cell(code_session, calls, code, reset_state=reset_state)

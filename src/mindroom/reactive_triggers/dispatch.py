@@ -91,7 +91,7 @@ def build_reactive_trigger_transaction_id(firing: FiringRecord) -> str:
     return f"rt_{digest}"
 
 
-def build_reactive_trigger_health_notice_transaction_id(rule_uid: str, streak_id: str, kind: _HealthNoticeKind) -> str:
+def _build_reactive_trigger_health_notice_transaction_id(rule_uid: str, streak_id: str, kind: _HealthNoticeKind) -> str:
     """Deduplicate each failure and recovery independently across delivery retries."""
     digest = hashlib.sha256(f"{rule_uid}:{streak_id}:{kind}".encode()).hexdigest()[:32]
     return f"rt_health_{digest}"
@@ -612,7 +612,7 @@ async def dispatch_reactive_trigger_health_notice(
         target_bot.client,
         rule.target.room_id,
         content,
-        transaction_id=build_reactive_trigger_health_notice_transaction_id(rule.rule_uid, notice.streak_id, kind),
+        transaction_id=_build_reactive_trigger_health_notice_transaction_id(rule.rule_uid, notice.streak_id, kind),
     )
     if delivered is None:
         return DispatchResult(status="retry", reason="matrix_send_failed")

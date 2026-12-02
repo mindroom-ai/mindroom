@@ -23,6 +23,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.logging_config import get_logger
+from mindroom.matrix_identifiers import storable_matrix_id
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -165,7 +166,7 @@ def load(transaction: Transaction) -> None:
                     principal_id=str(row["principal_id"]),
                     approval_id=str(row["approval_id"]),
                     room_id=str(row["room_id"]),
-                    thread_id=None if row["thread_id"] is None else str(row["thread_id"]),
+                    thread_id=storable_matrix_id(row["thread_id"]),
                 )
                 for row in rows
             ),

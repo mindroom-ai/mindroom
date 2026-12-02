@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 import httpx
 import pytest
 from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from mindroom.browser.destination_proxy import PROXIED_WEBRTC_ONLY_ARG, RELAY_ONLY_PROXY_BYPASS
 from mindroom.browser.fetch_guard import (
@@ -31,7 +32,11 @@ from mindroom.browser.fetch_guard import (
     continue_or_abort_browser_websocket,
     validate_browser_websocket_url,
 )
-from mindroom.browser.page_snapshot import friendly_playwright_browser_error_message, give_chromium_a_short_tmpdir
+from mindroom.browser.page_snapshot import (
+    ResolvedRef,
+    friendly_playwright_browser_error_message,
+    give_chromium_a_short_tmpdir,
+)
 from mindroom.desktop.browser_contract import (
     STABLE_BROWSER_CONTROL_ACTIONS,
     PlaywrightActionOutcomeUnknownError,
@@ -1069,11 +1074,42 @@ async def test_post_dispatch_control_failure_reports_unknown_outcome(
     with pytest.raises(PlaywrightActionOutcomeUnknownError, match="ERR_CONNECTION_RESET"):
         await provider.execute("navigate", {"targetId": target_id, "targetUrl": "https://example.org"})
 
-    # Bare return statement in evaluate is a clean validation error, not unknown outcome.
-    page.evaluate_error = PlaywrightError("SyntaxError: Illegal return statement")
-    with pytest.raises(PlaywrightBrowserError, match="not a bare return statement") as caught:
-        await provider.execute("act", {"targetId": target_id, "request": {"kind": "evaluate", "fn": "return 1"}})
-    assert not isinstance(caught.value, PlaywrightActionOutcomeUnknownError)
+    monkeypatch.setattr(page, "wait_for_selector", AsyncMock(side_effect=PlaywrightTimeoutError("Missing text")))
+    with pytest.raises(PlaywrightBrowserError, match="Missing text") as caught:
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "wait", "text": "Missing"}})
+    assert type(caught.value) is PlaywrightBrowserError
+
+    for fn in ("return 1", "// Read title\nreturn 1", "/* Read title */return 1"):
+        with pytest.raises(PlaywrightBrowserError, match="not a bare return statement") as caught:
+            await provider.execute("act", {"targetId": target_id, "request": {"kind": "evaluate", "fn": fn}})
+        assert type(caught.value) is PlaywrightBrowserError
+
+    for fn, error in (
+        ("run()", "TypeError: not a function"),
+        ("() => eval('return 1')", "SyntaxError: Illegal return statement"),
+    ):
+        page.evaluate_error = PlaywrightError(error)
+        with pytest.raises(PlaywrightActionOutcomeUnknownError, match=error):
+            await provider.execute("act", {"targetId": target_id, "request": {"kind": "evaluate", "fn": fn}})
+
+    # Even when stale-ref recovery attaches a snapshot, it cannot prove a locator click sent no input.
+    error = PlaywrightTimeoutError("Locator.click: element is not attached to the DOM")
+    monkeypatch.setattr(_FakeLocator, "click", AsyncMock(side_effect=error))
+    with pytest.raises(PlaywrightActionOutcomeUnknownError, match="Fresh page snapshot"):
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "#submit"}})
+
+    # A known refusal on the second field does not make a multi-field fill safe to replay.
+    provider.registry.tabs[target_id].ref_targets["e99"] = ResolvedRef(
+        ref="e99",
+        selector="#other",
+        backend_dom_node_id=99,
+        is_main_frame=False,
+        is_oopif=True,
+    )
+    fields = [{"selector": "#email", "value": "changed"}, {"ref": "e99", "value": "never filled"}]
+    with pytest.raises(PlaywrightActionOutcomeUnknownError, match=r"Target iframe.*no longer attached"):
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "fill", "fields": fields}})
+    assert ("fill", "#email", "changed") in page.actions
     await provider.close()
 
 

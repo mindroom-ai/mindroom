@@ -352,7 +352,9 @@ async def test_entity_without_exact_match_lists_other_close_matches(store: Graph
     ranking = await _search_ranking(store, ALPHA, "Atlas dashboard")
     assert ranking[0] == "Atlas dashboard v2"
     assert sorted(ranking) == ["Atlas Labs", "Atlas dashboard v2", "Project dashboard"]
-    assert [entity.name, *(other.name for other in entity.others)] == ranking
+    assert entity.name == ranking[0]
+    # Equally scored alternatives may be returned in either order across queries.
+    assert sorted(other.name for other in entity.others) == sorted(ranking[1:])
 
 
 @pytest.mark.asyncio

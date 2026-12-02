@@ -1803,8 +1803,11 @@ class TestAgentBot(AgentBotTestBase):
             _log_level: str,
             orchestrator: object,
             shutdown_requested: asyncio.Event,
+            *,
+            api_socket_holder: Path | None,
         ) -> None:
             assert orchestrator is mock_orchestrator
+            assert api_socket_holder == tmp_path / "holder.sock"
             shutdown_requested.set()
             api_shutdown_started.set()
             try:
@@ -1824,6 +1827,7 @@ class TestAgentBot(AgentBotTestBase):
             patch("mindroom.orchestrator._MultiAgentOrchestrator", return_value=mock_orchestrator),
             _startup_config_loaded(),
             patch("mindroom.orchestrator._run_auxiliary_task_forever", new=_blocked_auxiliary_task),
+            patch("mindroom.orchestrator.serve_startup_probes", return_value=nullcontext()) as probes,
             patch("mindroom.orchestrator._run_api_server", side_effect=_api_requests_shutdown_then_finishes),
         ):
             main_task = asyncio.create_task(
@@ -1833,6 +1837,7 @@ class TestAgentBot(AgentBotTestBase):
                     api=True,
                     api_host="127.0.0.1",
                     api_port=0,
+                    api_socket_holder=tmp_path / "holder.sock",
                 ),
             )
             try:
@@ -1852,6 +1857,12 @@ class TestAgentBot(AgentBotTestBase):
         assert api_completed.is_set()
         assert not api_cancelled.is_set()
         mock_orchestrator.stop.assert_awaited_once()
+        probes.assert_called_once_with(
+            "127.0.0.1",
+            0,
+            detail="Converting conversation storage",
+            socket_holder=tmp_path / "holder.sock",
+        )
 
     @pytest.mark.asyncio
     async def test_orchestrator_main_stops_when_api_server_requests_shutdown(self, tmp_path: Path) -> None:
@@ -1872,8 +1883,11 @@ class TestAgentBot(AgentBotTestBase):
             _log_level: str,
             orchestrator: object,
             shutdown_requested: asyncio.Event,
+            *,
+            api_socket_holder: Path | None,
         ) -> None:
             assert orchestrator is mock_orchestrator
+            assert api_socket_holder is None
             shutdown_requested.set()
 
         async def _blocked_auxiliary_task(*_args: object, **_kwargs: object) -> None:

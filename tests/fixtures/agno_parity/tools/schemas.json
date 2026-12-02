@@ -1127,7 +1127,7 @@
             },
             "request": {
               "type": "object",
-              "description": "For action=act only: {\"kind\":\"click\",\"ref\":\"e1\"} or {\"kind\":\"batch\",\"steps\":[...]} or {\"kind\":\"scroll\",\"direction\":\"down\"}. Kinds: click{ref,doubleClick?,button?,modifiers?}; type{ref,text,submit?,slowly?}; press{key}; hover{ref}; drag{startRef,endRef}; select{ref,values}; fill{fields:[{ref|selector,value}]}; scroll{direction:'up'|'down'|'left'|'right',pages?,ref?}; resize{width,height}; wait{timeMs?|text?|textGone?}; evaluate{fn:\"JS expr or arrow (()=>... or el=>...), no bare return\",ref?}; batch{steps:[<=10 of click|fill|type|press|select|scroll|wait|hover],observation?}; close{}. Interactive actions return an incremental snapshot by default (pass observation:'none' to omit; evaluate defaults to 'none'). Refs from browser_read(action='snapshot')."
+              "description": "For action=act only: {\"kind\":\"click\",\"ref\":\"e1\"} or {\"kind\":\"batch\",\"steps\":[...]} or {\"kind\":\"scroll\",\"direction\":\"down\"}. Kinds: click{ref,doubleClick?,button?,modifiers?}; type{ref,text,submit?,slowly?}; press{key}; hover{ref}; drag{startRef,endRef}; select{ref,values}; fill{fields:[{ref|selector,value}]}; scroll{direction:'up'|'down'|'left'|'right',pages?,ref?}; resize{width,height}; wait{timeMs?|text?|textGone?}; evaluate{fn:\"JS expr or arrow (()=>... or el=>...), no bare return\",ref?}; batch{steps:[<=10 of click|fill|type|press|select|scroll|wait|hover],observation?}; close{}. Interactive actions return an incremental snapshot by default (pass observation:'none' to omit; evaluate defaults to 'none'). Refs from browser_read(action='snapshot'). Use click, fill, or select for form controls; assigning .checked or .value in evaluate can leave application state unchanged."
             },
             "observation": {
               "type": "string",
@@ -2945,7 +2945,7 @@
     "functions": [
       {
         "name": "code_mode",
-        "description": "Use sandboxed Python for pagination, parallel calls, or filtering large tool results. Only prints and the final value are shown.\nCall tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs); action-dispatched <toolkit>(action=...) tools repeat toolkit as function. Failed calls raise RuntimeError.\nTools may return structured dicts or lists, or JSON strings you can parse with json.loads(...) when needed.\nDiscover callable tools with list_tools(limit=100, offset=0), search_tools(query, toolkit=None, limit=20), and\ndescribe_tool(toolkit, function=None). The latter returns one schema for a function or a list for a toolkit.\nbatch(calls, max_concurrent=8) runs a list of (toolkit, function, kwargs) triples concurrently, returning one\n{\"ok\": True, \"result\": ...} or {\"ok\": False, \"error\": ...} per item in input order. Failures don't undo other calls.\nAn in-memory JSON-serializable `state` dict (up to 64 KiB) persists across `code_mode` calls within the current\nexecution turn and resets when the turn finishes or pauses for approval (never written to disk/storage).\nPass reset_state=True to start a call with an empty dict.\nMedia from inner tools (images, audio, video, files; up to 8 items / 20 MiB) attaches natively to the result.\nNo direct OS access, shell, or approval-gated tools.",
+        "description": "Use sandboxed Python for pagination, parallel calls, or filtering large tool results. Only prints and the final value are shown.\nVariables, functions, imports, and a pre-initialized `state` dict persist across calls within this turn\n(up to a 2 MiB in-memory namespace snapshot). The namespace resets when the turn finishes or pauses for\napproval and is never written to disk or storage. Pass reset_state=True to start a call with a fresh namespace.\nToolkits are not Python objects. Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs).\nFor <toolkit>(action=...) tools, repeat the toolkit as function. Failed calls raise RuntimeError.\nTools may return dicts, lists, or JSON strings; json.loads(...) requires import json.\nDiscover tools with list_tools(limit=100, offset=0), search_tools(query=\"\", toolkit=None, limit=20)\n(rows: toolkit, function, description), and describe_tool(toolkit, function=None) (one schema or a toolkit's list).\nbatch(calls, max_concurrent=8) runs (toolkit, function, kwargs) triples concurrently, clamping max_concurrent to 8.\nIt returns {\"ok\": True, \"result\": ...} or {\"ok\": False, \"error\": ...} per item in input order without undoing other calls.\nMedia from inner tools (images, audio, video, files; up to 8 items / 20 MiB) attaches natively to the result.\nNo direct OS access, shell, or approval-gated tools.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -13283,7 +13283,7 @@
     "functions": [
       {
         "name": "todo",
-        "description": "Manage this thread's visible work plan (tasks, priorities, dependencies, assignees, and reusable templates).\n- `plan`: batch-create from newline-separated `tasks` (optional `[low|medium|high|critical]` prefix).\n- `add`: add one task (`title`; optional `priority`, `depends_on`, `assigned_agent`).\n- `list`: list actionable (priority-ordered) and blocked tasks (`show_all=True` adds done/cancelled).\n- `update`: update `todo_id` (marking `done`/`cancelled` reports newly unblocked tasks).\n- `apply_template` / `list_templates`: expand (`template_name`, `params`, `dry_run`) or list built-in/workspace templates.",
+        "description": "Manage this thread's visible work plan (tasks, priorities, dependencies, assignees, and reusable templates).\n- `plan`: batch-create from newline-separated `tasks` (optional `[low|medium|high|critical]` prefix).\n- `add`: add one task (`title`; optional `priority`, `status`, `depends_on`, `assigned_agent`).\n- `list`: list actionable, waiting, and dependency-blocked tasks (`show_all=True` adds done/cancelled).\n- `update`: update `todo_id` (marking `done`/`cancelled` reports newly unblocked tasks).\n- `apply_template` / `list_templates`: expand (`template_name`, `params`, `dry_run`) or list built-in/workspace templates.\n\nUse `status=\"waiting\"` for work blocked on a human or other external input. It is never auto-poked.\nSet it back to `open` when ready to resume; its dependents stay blocked until it is `done` or `cancelled`.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -13317,7 +13317,7 @@
             },
             "status": {
               "type": "string",
-              "description": "`open`, `done`, or `cancelled` (`update`)."
+              "description": "`open` (`add` default) or `waiting`; `update` also accepts `done` and `cancelled`."
             },
             "depends_on": {
               "type": "string",

@@ -13,6 +13,7 @@ from typing import Literal
 import pytest
 
 from mindroom.egress_broker.tokens import TokenSigner, WorkerClaims
+from mindroom.redaction import REDACTED, redact_sensitive_text
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
 
@@ -40,6 +41,21 @@ def claims() -> WorkerClaims:
 def test_roundtrip(signer: TokenSigner, claims: WorkerClaims) -> None:
     """Token roundtrip preserves claims."""
     assert signer.verify(signer.mint(claims)) == claims
+
+
+def test_mint_starts_the_payload_with_a_fresh_nonce(signer: TokenSigner, claims: WorkerClaims) -> None:
+    """Identical calls mint distinct tokens with a front-loaded 128-bit nonce and the same redaction pattern."""
+    first = signer.mint(claims, now=1000)
+    second = signer.mint(claims, now=1000)
+    assert first != second
+
+    for token in (first, second):
+        encoded = token.split(".")[1]
+        payload = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+        assert list(payload)[:2] == ["call_nonce", "claims"]
+        assert len(base64.urlsafe_b64decode(payload["call_nonce"] + "==")) == 16
+        assert signer.verify(token, now=1000) == claims
+        assert redact_sensitive_text(f"proxy {token}") == f"proxy {REDACTED}"
 
 
 @pytest.mark.parametrize(
@@ -131,8 +147,8 @@ def _payload(claims: object = None, *, exp: object = 2000) -> bytes:
     return json.dumps({"claims": _VALID_CLAIMS if claims is None else claims, "exp": exp}).encode()
 
 
-def test_signed_payload_with_valid_claims_is_accepted(signer: TokenSigner, claims: WorkerClaims) -> None:
-    """The hand-signed payload helper produces a token `verify` accepts, so the rejections below test the claims."""
+def test_signed_legacy_payload_without_a_nonce_is_accepted(signer: TokenSigner, claims: WorkerClaims) -> None:
+    """The hand-signed legacy payload has valid claims but no nonce, and still verifies."""
     assert signer.verify(_signed_token(_payload()), now=1000) == claims
     unscoped = {**_VALID_CLAIMS, "worker_scope": None, "routing_agent_name": None, "requester_id": None}
     assert signer.verify(_signed_token(_payload(unscoped)), now=1000) is not None

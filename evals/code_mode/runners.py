@@ -59,7 +59,13 @@ SHARED_PROMPT = (
 )
 # Pi 1.7.0's published OpenRouter catalog, base rates in USD/M tokens. Unknown models have no estimate.
 _DEFAULT_PRICE = {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5}
-PRICES = dict.fromkeys(("anthropic/claude-sonnet-5.5", "openai/gpt-6.2-sol"), _DEFAULT_PRICE)
+PRICES = {
+    "anthropic/claude-sonnet-5.5": _DEFAULT_PRICE,
+    "openai/gpt-6.2-sol": _DEFAULT_PRICE,
+    "anthropic/claude-haiku-5.5": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
+    "google/gemini-3.8-flash": {"input": 0.825, "output": 4.125, "cache_read": 0.0825, "cache_write": 0.041667},
+    "deepseek/deepseek-v4.1-flash-1017": {"input": 0.15, "output": 0.6, "cache_read": 0.003, "cache_write": 0.0},
+}
 _CLI_SHELL_CALL_ID = "MINDROOM_EVAL_SHELL_CALL_ID"
 
 
@@ -344,6 +350,7 @@ def _record_cli_shell_calls(cli_log: Path | None) -> Iterator[dict[str, str]]:
         yield window_parents
         return
 
+    from mindroom.agent_cli.lifetime import current_cli_lifetime
     from mindroom.agent_cli.shell_contract import AGENT_CLI_WINDOW_ENV
     from mindroom.tool_system.context_scope import current_call
     from mindroom.tool_system.tool_environment import ToolEnvironment
@@ -354,9 +361,12 @@ def _record_cli_shell_calls(cli_log: Path | None) -> Iterator[dict[str, str]]:
     def recorded_environment() -> ToolEnvironment:
         call = current_call()
         environment = original()
-        # Standard-mode CLI windows have their own IDs, not the model's shell call IDs.
+        # Receipts name the logical parent, not the window credential exported to the command.
         if call and call.call_id and (window := environment.values.get(AGENT_CLI_WINDOW_ENV)):
-            window_parents.setdefault(window, call.call_id)
+            lifetime = current_cli_lifetime()
+            owner = lifetime.owner if lifetime is not None else None
+            parent = owner.window_parent(window) if owner is not None else None
+            window_parents.setdefault(parent or window, call.call_id)
         # The CLI grant prepends MindRoom's own launcher to PATH. Put the recorder ahead of that launcher, too.
         return environment.then(
             ToolEnvironment(
@@ -487,7 +497,6 @@ def _mindroom_tool_metrics(result: RunResult, tools: list[ToolExecution], cli_sc
 def _measure_mindroom_loop(result: RunResult, cli_log: Path | None) -> Iterator[None]:
     """Worker-local patch at the native loop boundary, after toolkits and nested binders are set up."""
     from mindroom.agent_loop import run as loop_driver
-    from mindroom.llm.provider import DeferredTools
     from mindroom.tool_system.context_bound_streams import closing_async_stream
 
     original = loop_driver.run_model_loop
@@ -508,16 +517,6 @@ def _measure_mindroom_loop(result: RunResult, cli_log: Path | None) -> Iterator[
         if result.arm in ("mindroom_monty", "mindroom_monty_only") and "code_mode" not in tools.functions:
             msg = "Code Mode tool was not built; install mindroom[code_mode]"
             raise RuntimeError(msg)
-        if result.arm == "mindroom_monty_only":
-            # Keep the original NestedToolHost (which owns the full, connected toolkit catalog).
-            # Strip both declarations and native dispatch; hidden tools can only be called through Monty.
-            if nested_host is None or not any(
-                fn.registered_toolkit == "mcp_ops" for tk in nested_host.toolkits for fn in tk.functions
-            ):
-                msg = "The Monty-only loop has no nested ops MCP catalog"
-                raise RuntimeError(msg)
-            tools = replace(tools, functions={"code_mode": tools.functions["code_mode"]})
-            request_template = replace(request_template, deferred_tools=DeferredTools())
         started = time.monotonic()
         try:
             stream = original(
@@ -590,11 +589,10 @@ async def _mindroom_turn(spec: RunSpec, state_file: Path, result: RunResult) -> 
     paths, cli_log = _mindroom_paths(state_file.parent, cli=cli)
     minimal = spec.arm == "mindroom_minimal"
     deferred = {"mcp_ops": {"defer": True}}
-    # For Monty-only, build MCP eagerly so no search instructions are injected. The worker narrows it only
-    # after the nested host captured the full catalog, immediately before the model loop prepares requests.
     tools = {
         "mindroom_monty": ["code_mode", deferred],
-        "mindroom_monty_only": ["code_mode", "mcp_ops"],
+        # Keep MCP callable from Monty without exposing it to the model directly or through tool search.
+        "mindroom_monty_only": ["code_mode", {"mcp_ops": {"defer": "code_mode"}}],
         "mindroom_cli": ["shell", deferred],
         "mindroom_minimal": ["shell", deferred],
         "mindroom_direct": ["mcp_ops"],

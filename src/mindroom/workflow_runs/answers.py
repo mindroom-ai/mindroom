@@ -18,7 +18,7 @@ from mindroom.matrix.client_delivery import build_edit_event_content, edit_messa
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_REJECTED_EVENT_TYPE, WORKFLOW_QUESTION_CONTENT_KEY
 from mindroom.matrix.large_messages import fits_one_event
 from mindroom.matrix.message_builder import build_message_content
-from mindroom.workflow_runs.models import WorkflowNodeState
+from mindroom.workflow_runs.models import WorkflowNodeState, validated_workflow_run_id
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError
 
 if TYPE_CHECKING:
@@ -301,11 +301,19 @@ async def handle_workflow_answer(
     the room gets it: only the bot that serves the run acts (the others return None), and sends `{run, node, reason}`
     as a reply to an answer that was not accepted.
     """
-    content, sender, workflows = event.source.get("content"), event.source.get("sender"), engine()
+    content, sender = event.source.get("content"), event.source.get("sender")
     if not isinstance(content, dict) or not isinstance(sender, str):
         return None
+    raw_run_id = content.get("run")
+    if not isinstance(raw_run_id, str):
+        return None
     try:
-        run = workflows.store.get_run(str(content.get("run")))
+        run_id = validated_workflow_run_id(raw_run_id)
+    except ValueError:
+        return None
+    workflows = engine()
+    try:
+        run = workflows.store.get_run(run_id)
     except WorkflowRunNotFoundError:
         return None
     if workflows.served_by(run) != agent_name:

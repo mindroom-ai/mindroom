@@ -21,6 +21,7 @@ from mindroom.tool_approval_grants import ANY_ARGUMENTS, EXACT_ARGUMENTS, Schedu
 
 from . import approval_calls, approval_cards, approval_grants, membership_state
 from .approval_calls import CallKey
+from .identity import decode_thread_id
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -358,7 +359,7 @@ def claim(
         delivery_id=receipt.delivery_id,
         event_type=receipt.event_type,
         room_id=call.room_id,
-        thread_id=call.thread_id,
+        thread_id=decode_thread_id(call.thread_id),
         membership_epoch=int(row["membership_epoch"]),
         sender_principal_id=receipt.sender_principal_id,
         payload=approval_cards.terminal_content(

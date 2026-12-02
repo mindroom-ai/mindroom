@@ -34,10 +34,10 @@ from mindroom.scheduling.tasks import (
     cancel_all_scheduled_tasks,
     cancel_scheduled_task,
     edit_scheduled_task,
-    get_pending_schedule_thread_ids_for_room,
     get_scheduled_task,
     get_scheduled_tasks_for_room,
     list_scheduled_tasks,
+    pending_schedule_thread_ids_from_state,
     persist_scheduled_task_state,
     save_edited_scheduled_task,
     schedule_task,
@@ -1329,10 +1329,8 @@ async def test_pending_task_reads_never_parse_finished_tasks(tmp_path: Path) -> 
     assert [call.args[1] for call in parse.call_args_list] == ["next"]
 
 
-@pytest.mark.asyncio
-async def test_get_pending_schedule_thread_ids_excludes_new_threads_and_non_pending(tmp_path: Path) -> None:
+def test_pending_schedule_thread_ids_excludes_new_threads_and_non_pending(tmp_path: Path) -> None:
     """Only pending schedules targeting an existing scope should suppress todo pokes."""
-    client = AsyncMock()
 
     def event(task_id: str, workflow: ScheduledWorkflow, *, status: str = "pending") -> dict[str, Any]:
         content = {"task_id": task_id, "workflow": workflow.model_dump_json(), "status": status}
@@ -1346,25 +1344,19 @@ async def test_get_pending_schedule_thread_ids_excludes_new_threads_and_non_pend
         "room_id": "!test:server",
         "created_by": "@user:server",
     }
-    serve_full_room_state(
-        client,
-        "!test:server",
+    state = nio.RoomGetStateResponse(
         [
             event("thread", ScheduledWorkflow(**workflow_fields, thread_id="$thread")),
             event("main", ScheduledWorkflow(**workflow_fields, thread_id="main")),
             event("new", ScheduledWorkflow(**workflow_fields, new_thread=True)),
             event("cancelled", ScheduledWorkflow(**workflow_fields, thread_id="$cancelled"), status="cancelled"),
         ],
+        room_id="!test:server",
     )
 
-    thread_ids = await get_pending_schedule_thread_ids_for_room(
-        client,
-        "!test:server",
-        schedule_runtime_paths(tmp_path),
-    )
+    thread_ids = pending_schedule_thread_ids_from_state("!test:server", state, schedule_runtime_paths(tmp_path))
 
     assert thread_ids == frozenset({"$thread", None})
-    client.room_get_state.assert_awaited_once_with("!test:server")
 
 
 @pytest.mark.asyncio
@@ -1380,8 +1372,6 @@ async def test_get_scheduled_tasks_for_room_raises_when_room_state_cannot_be_rea
 
     with pytest.raises(ScheduledTaskStateReadError, match="M_FORBIDDEN You are not in the room"):
         await get_scheduled_tasks_for_room(client, "!test:server", schedule_runtime_paths(tmp_path))
-    with pytest.raises(ScheduledTaskStateReadError, match="M_FORBIDDEN You are not in the room"):
-        await get_pending_schedule_thread_ids_for_room(client, "!test:server", schedule_runtime_paths(tmp_path))
 
 
 @pytest.mark.asyncio

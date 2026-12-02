@@ -60,7 +60,7 @@ Keep `models.default` configured, because room topic generation and automatic th
 | --- | --- | --- |
 | `agents` | Individual AI agents | [Agents](agents.md) |
 | `models` | Model providers and IDs | [Models](models.md) |
-| `ai_policy` | Allow AI destinations by trust tag and purpose | [AI Policy](#ai-policy-ai_policy) |
+| `ai_policy` | Allow AI destinations by trust tag and purpose | [AI Policy & Trust Zones](../ai-policy.md) |
 | `teams` | Multi-agent collaboration | [Teams](teams.md) |
 | `router` | Message routing | [Router](router.md) |
 | `judgments` | Named decision backends shared by routing, agent features, contact checks, and trigger triage | [Judgments & Decisions](judgments.md) |
@@ -100,59 +100,11 @@ Tools that stay out of the model's context until the agent searches for them are
 
 ## AI Policy (`ai_policy`)
 
-Use `ai_policy` to limit which configured AI destinations MindRoom can use for each purpose.
-**Tags are operator trust labels that attest to a configured destination, not a hostname firewall.**
-For example, to use local Ollama models for replies and semantic memory while blocking external AI-service tools, add the following to your configuration and make both models available in Ollama:
-
-```yaml
-models:
-  default:
-    provider: ollama
-    id: qwen3.8:27b
-    tags: [local]
-
-memory:
-  backend: file
-  search:
-    mode: semantic
-  embedder:
-    provider: ollama
-    config:
-      model: nomic-embed-text
-      host: http://localhost:11434
-    tags: [local]
-
-ai_policy:
-  default: [local]
-  purposes:
-    ai_tool: []
-```
-
-Omit `ai_policy` to leave the instance-wide policy unrestricted.
-When present, `default` is required: `"any"` is unrestricted (specify at least one `purposes` or `tool_tags` entry), `[]` denies all, and `[tag, ...]` allows destinations with at least one matching tag.
-**`purposes.<purpose>` replaces `default` rather than extending it.**
-For an emergency stop, set `default: []` and remove any purpose overrides.
-
-The purposes are `chat` (including history compaction), `routing`, `judgment`, `summary`, `memory`, `embedding`, `rerank`, `speech`, and `ai_tool`.
-Use `ai_policy.tool_tags` to assign tags by toolkit name for external AI-service tools, such as `tool_tags: {gemini: [approved-cloud]}`.
-Run [`mindroom config ai-policy --strict`](../cli.md#config-ai-policy) to check the configured destinations offline before applying the policy.
+Use [`ai_policy`](../ai-policy.md#instance-policy-ai_policy) to limit which configured AI destinations MindRoom can use by purpose and trust tag.
 
 ### Agent trust zones (`allow_ai_tags`)
 
-Set `agents.<name>.allow_ai_tags: [local]` to limit MindRoom-governed AI requests made on that agent's behalf to destinations tagged `local`, even if the instance policy is unrestricted.
-Omit it, set it to `null`, or use `"any"` to inherit; `[]` denies all AI destinations for that agent.
-A destination must have a tag in the intersection of the global allowlist for its purpose, the executing agent's allowlist, and any active outer restriction.
-Teams use the intersection of all participating members' zones, including for the coordinator, team-mode selection, and summaries; delegated children use both caller and child zones.
-Changes apply from live config at execution, including for resumed or detached work; past restrictions aren't stored with its results.
-Set the zone on an agent or its operator-authored personal agent template, not through self-config, per-user overrides, or generated-agent edits.
-Use `ai_policy: {default: any, tool_tags: {gemini: [approved-cloud]}}` to tag AI-service tools without limiting them instance-wide.
-
-This is an execution policy, not a data isolation boundary: another authorized agent reading Matrix history or a completed job or workflow report uses its own live zone.
-Zones don't label, redact, or filter saved data and don't track the ancestry of persisted jobs or histories; for strict data isolation use a separate room or instance.
-Inbound Matrix voice messages apply the intersection of the zones of all agents and teams available to the sender in the room as well as global `ai_policy`.
-If `voice.stt` is blocked, the voice message is not processed; if only `voice.intelligence.model` is blocked, MindRoom uses the raw transcript.
-Call speech transport, router judgments, composer dictation, call-transcript notes, room topics, and shared background knowledge-base refreshes use global `ai_policy` only.
-Agent turns and tools inside a call still use the agent's zone.
+Use [`allow_ai_tags`](../ai-policy.md#agent-trust-zones-allow_ai_tags) to restrict AI destinations for one agent, even when no instance-wide policy is configured.
 
 ## Splitting the Configuration Into Multiple Files
 
