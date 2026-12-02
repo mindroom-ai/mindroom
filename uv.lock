@@ -4697,7 +4697,7 @@ dev = [
     { name = "requests", specifier = ">=2.32.4" },
     { name = "ruff", specifier = ">=0.12.5" },
     { name = "tach", specifier = ">=0.34.1" },
-    { name = "ty", specifier = ">=0.0.107" },
+    { name = "ty", specifier = ">=1.0.0" },
     { name = "vulture", specifier = ">=2.16" },
     { name = "zensical" },
 ]

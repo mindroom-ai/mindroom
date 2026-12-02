@@ -12,7 +12,7 @@ import contextvars
 import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_coroutine_until_complete
 
@@ -43,7 +43,7 @@ async def _run_in_lane[Result](
     store = await asyncio.to_thread(open_store)
     # This reference keeps the lane alive while the operation waits in it or runs.
     lane = _lane(store)
-    return cast("Result", await asyncio.wrap_future(lane.submit(contextvars.copy_context().run, operation, store)))
+    return await asyncio.wrap_future(lane.submit(contextvars.copy_context().run, operation, store))
 
 
 async def run_session_storage_operation[Result](
