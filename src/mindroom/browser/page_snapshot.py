@@ -29,6 +29,7 @@ from mindroom.browser.input_authority import (
     BROWSER_INPUT_GUARD,
     check_browser_input,
     dispatch_browser_input,
+    mark_browser_dispatch,
 )
 
 if TYPE_CHECKING:
@@ -853,24 +854,29 @@ async def attach_staged_upload(
     is_closing: Callable[[], bool],
     target: ResolvedRef | None = None,
 ) -> None:
-    """Apply staged paths to a file input and retain staging until tab/session teardown."""
+    """Attach staged files; keep guarded staging only if the file-setting call might have run."""
+    retain = BROWSER_INPUT_GUARD.get() is None  # Preserve server browser staging behavior.
+
+    def on_handoff() -> None:
+        nonlocal retain
+        retain = True
+
     try:
         _require_no_active_dialog(tab, "upload files")
         if target is not None and target.needs_cdp_targeting:
-            await cdp_set_input_files(tab.page, target, staged_paths, warm_cdp=tab.cdp_session)
+            await cdp_set_input_files(tab.page, target, staged_paths, warm_cdp=tab.cdp_session, on_handoff=on_handoff)
         else:
             resolved_selector = target.selector if target is not None else selector
             if not resolved_selector:
                 ref_label = target.ref if target is not None else selector
                 msg = f"ref {ref_label!r} is not targetable (missing DOM node and CSS selector)"
                 raise ValueError(msg)
-            await dispatch_browser_input(
-                tab.page.locator(resolved_selector).first.set_input_files,
-                staged_paths,
-                timeout=timeout_ms or DEFAULT_TIMEOUT_MS,
-            )
+            set_files = tab.page.locator(resolved_selector).first.set_input_files
+            mark_browser_dispatch()
+            on_handoff()
+            await set_files(staged_paths, timeout=timeout_ms or DEFAULT_TIMEOUT_MS)
     finally:
-        if is_closing() or tab.page.is_closed():
+        if not retain or is_closing() or tab.page.is_closed():
             staging.cleanup()
         else:
             tab.upload_staging.append(staging)

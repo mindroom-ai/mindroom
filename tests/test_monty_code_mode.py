@@ -1445,12 +1445,11 @@ async def _matrix_runtime(tmp_path: Path, config: Config, agent_name: str) -> To
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("monty")
-@pytest.mark.parametrize("wire_ok", [False, True], ids=["escape", "unknown"])
+@pytest.mark.parametrize("case", ["escape", "unknown", "progress", "private-kind", "bool-count", "out-of-range"])
 async def test_batch_marks_interrupted_desktop_browser_call_failed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    wire_ok: bool,
+    case: str,
 ) -> None:
     """Code Mode sees interruptions and unknown outcomes as failures, never as successful calls."""
     config = Config.model_validate({"agents": {"code": {"display_name": "Code", "tools": ["code_mode"]}}})
@@ -1463,21 +1462,43 @@ async def test_batch_marks_interrupted_desktop_browser_call_failed(
         device_id="DESKTOP",
         device_ed25519="fixture-fingerprint",
     )
-    request = AsyncMock(
-        return_value=DesktopResponse(
-            "request",
-            "session",
-            wire_ok,
-            error=None if wire_ok else "Interrupted by Esc.",
-            result={"action_outcome": "unknown", "warning": "Driver detail: private fixture page text."}
-            if wire_ok
-            else {"interrupted_by_user": True, "requires_requery": True, "action_outcome": "not_sent"},
-        ),
+    wire_ok = case != "escape"
+    is_batch = case not in {"escape", "unknown"}
+    result_payload: dict[str, object] = {"action_outcome": "unknown", "warning": "Driver detail: private fixture."}
+    if is_batch:
+        result_payload.update(
+            kind="batch",
+            completedSteps=True if case == "bool-count" else 1,
+            totalSteps=3,
+            failedStep={
+                "index": 3 if case == "out-of-range" else 1,
+                "kind": "private fixture" if case == "private-kind" else "click",
+                "error": "private fixture",
+            },
+            steps=[{"value": "private fixture"}],
+            snapshot="private fixture",
+        )
+    reply = DesktopResponse(
+        "request",
+        "session",
+        wire_ok,
+        error=None if wire_ok else "Interrupted by Esc.",
+        result=result_payload
+        if wire_ok
+        else {"interrupted_by_user": True, "requires_requery": True, "action_outcome": "not_sent"},
     )
+    status = DesktopResponse("status", "session", True, result={"stable_targeting": True})
+    request = AsyncMock(side_effect=[status, reply] if is_batch else [reply])
     monkeypatch.setattr("mindroom.desktop.client.DesktopResponseRouter.request", request)
+    args = (
+        "{'action': 'start'}"
+        if not is_batch
+        else "{'action': 'act', 'targetId': 'tab', 'request': {'kind': 'batch', "
+        "'steps': [{'kind': 'press', 'key': 'Tab'}, {'kind': 'click', 'ref': '#target'}, {'kind': 'wait'}]}}"
+    )
     with tool_runtime_context(runtime):
         result = await _script_result(
-            "row = batch([('browser', 'browser_control', {'action': 'start'})])[0]\n"
+            f"row = batch([('browser', 'browser_control', {args})])[0]\n"
             "print(row.get('error', 'no failure'))\n"
             "row['ok']",
             runtime,
@@ -1488,12 +1509,21 @@ async def test_batch_marks_interrupted_desktop_browser_call_failed(
         assert '"action_outcome": "unknown"' in result
         assert "do not repeat the action automatically" in result
         assert "snapshot" in result
-        assert "private fixture page text" not in result
+        assert "private fixture" not in result
+        if case in {"progress", "private-kind"}:
+            assert '"completedSteps": 1' in result
+            assert '"totalSteps": 3' in result
+            failed = '{"index": 1, "kind": "click"}' if case == "progress" else '{"index": 1}'
+            assert f'"failedStep": {failed}' in result
+        else:
+            assert not any(field in result for field in ("completedSteps", "totalSteps", "failedStep"))
     else:
         assert "Interrupted by Esc." in result
         assert '"action_outcome": "not_sent"' in result
         assert '"requires_requery": true' in result
-    request.assert_awaited_once()
+    assert [call.args[1].parameters["browser_action"] for call in request.await_args_list] == (
+        ["status", "act"] if is_batch else ["start"]
+    )
 
 
 @pytest.mark.asyncio

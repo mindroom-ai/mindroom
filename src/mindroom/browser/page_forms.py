@@ -21,6 +21,13 @@ class BrowserActionNotSentError(RuntimeError):
     """An action was refused before dispatching its input or user script."""
 
 
+def refuse_split_pointer_gesture(gesture: str) -> None:
+    """Paired desktop control cannot fence separate pointer or modifier events as one gesture."""
+    if BROWSER_INPUT_GUARD.get() is not None:
+        msg = f"Gesture not sent: paired desktop browser control does not support {gesture}."
+        raise BrowserActionNotSentError(msg)
+
+
 DOM_POINTER_HELPERS_JS = """
   const doc = el.ownerDocument || document;
   const win = doc.defaultView || window;
@@ -324,6 +331,8 @@ async def dispatch_mouse_click(
     modifiers: Sequence[str] = (),
 ) -> None:
     """Dispatch trusted CDP mouse click input at ``(cx, cy)`` while holding/releasing ``modifiers``."""
+    if modifiers:
+        refuse_split_pointer_gesture("clicks that hold modifiers separately from the pointer input")
     held: list[str] = []
     try:
         for mod in modifiers:
@@ -513,6 +522,7 @@ async def resilient_drag(page: Page, start_selector: str, end_selector: str) -> 
     missing_end = f"Element is not attached to the DOM: {end_selector!r}"
     if callable(getattr(end_locator, "count", None)) and await end_locator.count() == 0:
         raise BrowserActionNotSentError(missing_end)
+    refuse_split_pointer_gesture("selector drags in hidden tabs")
     pressed = False
     try:
         await dispatch_browser_input(page.mouse.move, sx, sy)
@@ -610,6 +620,7 @@ __all__ = [
     "BrowserActionNotSentError",
     "dispatch_mouse_click",
     "raise_pointer_probe_error",
+    "refuse_split_pointer_gesture",
     "resilient_click",
     "resilient_drag",
     "resilient_fill",

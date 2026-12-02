@@ -449,6 +449,7 @@ async def _run_upload(host: LocalBrowserActionHost, parameters: dict[str, object
         msg = f"ref {target.ref!r} is not targetable (missing DOM node and CSS selector)."
         raise PlaywrightBrowserError(msg)
     selector = target.display_target
+    timeout_ms = optional_browser_positive_int(parameters, "timeoutMs")
     try:
         sources = [host.filesystem.resolve_upload_source(cast("str", path)) for path in raw_paths]
     except DesktopFilesystemError as exc:
@@ -469,19 +470,24 @@ async def _run_upload(host: LocalBrowserActionHost, parameters: dict[str, object
             if isinstance(exc, ValueError):
                 raise PlaywrightBrowserError(str(exc)) from exc
             raise
-        await host.run_dispatched(
-            "upload",
-            pc.attach_staged_upload(
-                tab,
-                selector=selector,
-                staged_paths=staged_paths,
-                staged_bytes=staged_bytes,
-                staging=staging,
-                timeout_ms=optional_browser_positive_int(parameters, "timeoutMs"),
-                is_closing=host.is_closing,
-                target=target,
-            ),
-        )
+        try:
+            await host.run_dispatched(
+                "upload",
+                pc.attach_staged_upload(
+                    tab,
+                    selector=selector,
+                    staged_paths=staged_paths,
+                    staged_bytes=staged_bytes,
+                    staging=staging,
+                    timeout_ms=timeout_ms,
+                    is_closing=host.is_closing,
+                    target=target,
+                ),
+            )
+        finally:
+            # Even cancellation before attach starts must release an unowned stage.
+            if staging not in tab.upload_staging:
+                staging.cleanup()
     return BrowserProviderResult(
         {
             **host.base_payload("upload", running=True),

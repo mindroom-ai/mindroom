@@ -360,6 +360,7 @@ Form interactions automatically handle controlled inputs, `contenteditable` edit
 A host-target call that has not finished after 120 seconds fails with an error and the reply continues, but work it already sent to the page, such as a running script or a pending upload, may keep going.
 After such a failure, check the tab with `tabs()`: close it with `close()` if it is marked unresponsive, and otherwise take a new `snapshot()` before acting on it again.
 The desktop target supports stable `targetId` targeting and all `browser_read` and `browser_control` actions across extension, managed-profile, and CDP modes (while rejecting host-only options such as `profile`, `inputRef`, and `timeoutMs`).
+In each mode, the paired desktop target refuses split gestures: hidden-tab selector drags, direct coordinate/ref drags, clicks that require holding separate modifiers, and direct pointer clicks in separate-process iframes. Supported single-call gestures, such as visible selector drags and locator clicks with modifiers, are unchanged.
 Desktop-target calls always run in the primary process, so routing `browser` to a worker isolates only host-target calls.
 To show the worker browser to the user, see [Agent Chat UI Actions](https://docs.mindroom.chat/tools/chat-ui/#show-the-worker-browser).
 

@@ -20,6 +20,7 @@ from mindroom.browser.page_forms import (
     BrowserActionNotSentError,
     dispatch_mouse_click,
     raise_pointer_probe_error,
+    refuse_split_pointer_gesture,
     resilient_click,
     resilient_drag,
     resilient_hover,
@@ -864,6 +865,7 @@ async def _dispatch_cdp_mouse_click(
     modifiers: Sequence[str] = (),
 ) -> None:
     """Dispatch trusted CDP mouse click events directly on a target session (bypassing stale OOPIF compositor state)."""
+    refuse_split_pointer_gesture("direct pointer clicks in a separate-process iframe")
     mod_mask = _cdp_modifiers_mask(modifiers)
     btn_mask = _CDP_MOUSE_BUTTONS[button]
     move_params = {"type": "mouseMoved", "x": x, "y": y, "modifiers": mod_mask}
@@ -1180,21 +1182,21 @@ async def cdp_set_input_files(
     staged_paths: list[str],
     *,
     warm_cdp: WarmCDPSession | None = None,
+    on_handoff: Callable[[], None] | None = None,
 ) -> None:
     """Attach files to a CDP-addressed ``<input type=file>`` element without auto-retrying side effects."""
     assert target.backend_dom_node_id is not None
     backend_node_id = target.backend_dom_node_id
-    await _run_with_target_cdp(
-        page,
-        target,
-        warm_cdp,
-        lambda cdp, _: _cdp_send(
-            cdp,
-            "DOM.setFileInputFiles",
-            {"files": staged_paths, "backendNodeId": backend_node_id},
-        ),
-        retry_on_detach=False,
-    )
+
+    async def set_files(cdp: CDPSession, _: Frame | None) -> None:
+        async def send() -> dict[str, Any]:
+            if on_handoff is not None:
+                on_handoff()
+            return await cdp.send("DOM.setFileInputFiles", {"files": staged_paths, "backendNodeId": backend_node_id})
+
+        await asyncio.wait_for(dispatch_browser_input(send), timeout=CDP_ACTION_TIMEOUT_SECONDS)
+
+    await _run_with_target_cdp(page, target, warm_cdp, set_files, retry_on_detach=False)
 
 
 async def dispatch_click(
@@ -1323,6 +1325,7 @@ async def dispatch_drag(
         return
     sx, sy = await _target_center(page, start, warm_cdp=warm_cdp)
     ex, ey = await _target_center(page, end, warm_cdp=warm_cdp)
+    refuse_split_pointer_gesture("drags that require direct coordinate dispatch")
     pressed = False
     try:
         await dispatch_browser_input(page.mouse.move, sx, sy)

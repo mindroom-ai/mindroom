@@ -1113,6 +1113,191 @@ async def test_scoped_upload_enforces_desktop_filesystem_boundary_and_cleans_sta
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["hidden-drag", "ref-drag", "modifier-click", "oopif-click", "oopif-toggle"])
+async def test_guarded_gesture_limits(  # noqa: PLR0915
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    path: str,
+) -> None:
+    """Split gestures refuse before pointer/key input; existing single calls are still available."""
+    page = _FakePage()
+    locator = page.locator("#target")
+    probe = AsyncMock(return_value={"documentHidden": True, "status": "ok", "cx": 5, "cy": 6})
+    monkeypatch.setattr(locator, "evaluate", probe, raising=False)
+    monkeypatch.setattr(locator, "count", AsyncMock(return_value=1), raising=False)
+    monkeypatch.setattr(page, "locator", lambda _: locator)
+    events = AsyncMock(return_value={})
+    monkeypatch.setattr(
+        page,
+        "mouse",
+        SimpleNamespace(move=events, down=events, up=events, click=events),
+        raising=False,
+    )
+    monkeypatch.setattr(page.keyboard, "down", events, raising=False)
+    monkeypatch.setattr(page.keyboard, "up", events, raising=False)
+    monkeypatch.setattr(
+        "mindroom.desktop.local_browser._async_playwright",
+        lambda: _FakePlaywrightManager(
+            profile_context=_FakeContext([page]),
+        ),
+    )
+    coordinates = AsyncMock(return_value=None if path == "oopif-toggle" else (5, 6))
+    monkeypatch.setattr("mindroom.browser.cdp_targeting._probe_click_target", coordinates)
+    monkeypatch.setattr("mindroom.browser.cdp_targeting._target_center", AsyncMock(return_value=(5, 6)))
+
+    async def target_session(_page: object, _ref: object, _warm: object, operation: Any, **_: object) -> object:  # noqa: ANN401
+        return await operation(SimpleNamespace(send=events), None)
+
+    monkeypatch.setattr("mindroom.browser.cdp_targeting._run_with_target_cdp", target_session)
+    provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    target_id = (await provider.execute("start", {})).payload["tabs"][0]["targetId"]
+    tab = provider.registry.tabs[target_id]
+    tab.ref_targets["e1"] = ResolvedRef("e1", None, backend_dom_node_id=1, is_oopif=True)
+    if path == "oopif-toggle":
+        events.return_value = {"object": {"objectId": "toggle"}, "result": {"value": True}}
+    click = {"kind": "click", "ref": "#target", "modifiers": ["Shift"]}
+    drag = {"kind": "drag", "startRef": "e1" if path == "ref-drag" else "#target", "endRef": "#end"}
+    step = {"kind": "click", "ref": "e1"} if path.startswith("oopif") else click
+    request = drag if path.endswith("drag") else step
+
+    async def act(value: dict[str, Any]) -> dict[str, Any]:
+        return (
+            await provider.execute(
+                "act",
+                {
+                    "targetId": target_id,
+                    "request": value,
+                    "observation": "none",
+                    "settle_ms": 0,
+                },
+            )
+        ).payload
+
+    token = BROWSER_INPUT_GUARD.set(BrowserInputGuard(lambda: None, lambda: False, lambda _: None))
+    try:
+        if path == "oopif-toggle":
+            assert (await act(request))["status"] == "ok"
+            assert [call.args[0] for call in events.await_args_list] == [
+                "DOM.resolveNode",
+                "Runtime.callFunctionOn",
+                "Runtime.releaseObject",
+            ]
+        elif path == "modifier-click":
+            batch = await act({"kind": "batch", "steps": [{"kind": "press", "key": "Tab"}, click]})
+            assert (batch["action_outcome"], batch["completedSteps"]) == ("partial", 1)
+            assert "not sent" in batch["failedStep"]["error"]
+            events.assert_not_awaited()
+        else:
+            with pytest.raises(PlaywrightBrowserError, match="not sent") as refused:
+                await act(request)
+            assert type(refused.value) is PlaywrightBrowserError
+            events.assert_not_awaited()
+        probe.return_value = {"documentHidden": False}
+        assert (await act({**drag, "startRef": "#target"}))["status"] == "ok"
+        assert (await act(click))["status"] == "ok"
+        assert page.actions[-2:] == [("drag", "#target", "#end"), ("click", "#target", {"modifiers": ["Shift"]})]
+    finally:
+        BROWSER_INPUT_GUARD.reset(token)
+        await provider.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handoff", ["cancel", "locator-denied", "cdp-denied", "locator-uncertain", "cdp-uncertain"])
+async def test_guarded_upload_quota_tracks_file_handoff(  # noqa: PLR0915
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    handoff: str,
+) -> None:
+    """The actual staging/budget owner retains only files the driver might reopen."""
+    source = tmp_path / "fixture.txt"
+    source.write_bytes(b"abc")
+    stage_paths: list[Path] = []
+    stage = pc.stage_upload_files
+
+    def record_copy(*args: Any) -> tuple[list[str], int]:  # noqa: ANN401
+        result = stage(*args)
+        stage_paths.extend(map(Path, result[0]))
+        return result
+
+    monkeypatch.setattr(pc, "stage_upload_files", record_copy)
+    monkeypatch.setattr(pc, "MAX_STAGED_UPLOAD_BYTES", 3)
+    page = _FakePage()
+    monkeypatch.setattr(
+        "mindroom.desktop.local_browser._async_playwright",
+        lambda: _FakePlaywrightManager(
+            profile_context=_FakeContext([page]),
+        ),
+    )
+    locator = page.locator("input")
+    set_files = AsyncMock(side_effect=TimeoutError("fake file-setting timeout"))
+    monkeypatch.setattr(locator, "set_input_files", set_files)
+    monkeypatch.setattr(page, "locator", lambda _: locator)
+    filesystem = DesktopFilesystem((tmp_path,))
+    provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path, filesystem=filesystem)
+    started = await provider.execute("start", {})
+    target_id = started.payload["tabs"][0]["targetId"]
+    tab = provider.registry.tabs[target_id]
+    tab.ref_targets["e1"] = ResolvedRef("e1", None, backend_dom_node_id=1)
+    allowed = True
+
+    def check() -> None:
+        if not allowed:
+            msg = "fake denial"
+            raise BrowserInputDeniedError(msg)
+
+    async def cdp_setup(_page: object, _ref: object, _warm: object, operation: Any, **_: object) -> object:  # noqa: ANN401
+        nonlocal allowed
+        allowed = handoff != "cdp-denied"
+        return await operation(SimpleNamespace(send=set_files), None)
+
+    async def cancel_before_attach(_action: str, call: Any) -> None:  # noqa: ANN401
+        task = asyncio.create_task(call)
+        task.cancel()
+        await task
+
+    def deny_locator() -> _FakeLocator:
+        nonlocal allowed
+        allowed = False
+        return locator
+
+    args = {"targetId": target_id, "paths": [str(source)], "ref": "e1" if handoff.startswith("cdp") else "input"}
+    uncertain = handoff.endswith("uncertain")
+    token = BROWSER_INPUT_GUARD.set(BrowserInputGuard(check, lambda: False, lambda _: None, dispatches=2))
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setattr("mindroom.browser.cdp_targeting._run_with_target_cdp", cdp_setup)
+            if handoff == "cancel":
+                scoped.setattr(provider, "run_dispatched", cancel_before_attach)
+            if handoff == "locator-denied":
+                scoped.setattr(page, "locator", lambda _: deny_locator())
+
+            error = (
+                asyncio.CancelledError
+                if handoff == "cancel"
+                else PlaywrightActionOutcomeUnknownError
+                if uncertain
+                else BrowserInputDeniedError
+            )
+            with pytest.raises(error):
+                await provider.execute("upload", args)
+        [first] = stage_paths
+        assert set_files.await_count == int(uncertain)
+        assert (first.exists(), tab.upload_staged_bytes) == (uncertain, 3 if uncertain else 0)
+        allowed = True
+        set_files.side_effect = None
+        if uncertain:
+            with pytest.raises(PlaywrightBrowserError, match="files until their tabs close"):
+                await provider.execute("upload", {**args, "ref": "input"})
+        else:
+            assert (await provider.execute("upload", {**args, "ref": "input"})).payload["status"] == "ok"
+    finally:
+        BROWSER_INPUT_GUARD.reset(token)
+        await provider.close()
+        filesystem.close()
+    assert not any(path.exists() for path in stage_paths)
+
+
+@pytest.mark.asyncio
 async def test_post_dispatch_control_failure_reports_unknown_outcome(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -364,6 +364,24 @@ def _browser_help_payload(action: str) -> dict[str, Any]:
     }
 
 
+def _safe_unknown_batch_progress(result: Mapping[str, object]) -> dict[str, object]:
+    completed, total, failed = (result.get(key) for key in ("completedSteps", "totalSteps", "failedStep"))
+    if (
+        result.get("kind") != "batch"
+        or type(completed) is not int
+        or type(total) is not int
+        or not 0 <= completed < total <= pc.MAX_BATCH_STEPS
+        or not isinstance(failed, dict)
+        or type(index := failed.get("index")) is not int
+        or index != completed  # The producer's index is zero-based.
+    ):
+        return {}
+    step: dict[str, object] = {"index": index}
+    if (kind := failed.get("kind")) in pc.BATCH_STEP_KINDS:
+        step["kind"] = kind
+    return {"completedSteps": completed, "totalSteps": total, "failedStep": step}
+
+
 async def _host_call_within_time_limit[T](action: str, call: Awaitable[T]) -> T:
     """Stop a host call at its time limit, since the reply that started it, or started its job, may wait for it."""
     task = asyncio.ensure_future(call)
@@ -1518,9 +1536,15 @@ class BrowserTools(Toolkit):
                 )
             raise ValueError(error_message)
         if response.result.get("action_outcome") == "unknown":
-            # The wire receipt may include raw Playwright diagnostics; publish only the recovery advice.
+            # The wire receipt may include private diagnostics, snapshots, and step values.
             return ToolOutcome(
-                content=json.dumps({"action_outcome": "unknown", "warning": BROWSER_OUTCOME_UNKNOWN_WARNING}),
+                content=json.dumps(
+                    {
+                        "action_outcome": "unknown",
+                        "warning": BROWSER_OUTCOME_UNKNOWN_WARNING,
+                        **_safe_unknown_batch_progress(response.result),
+                    },
+                ),
                 is_error=True,
                 counts_as_tool_failure=False,
             )
