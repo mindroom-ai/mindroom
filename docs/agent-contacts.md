@@ -11,8 +11,8 @@ Every message an agent sends to the other side first passes a policy that can se
 Use contacts when two specific people want their agents to work together, such as agreeing on a meeting time, with consent on both sides and limits for each pair.
 Use the template's `access` (see [Letting Agents Talk to Each Other](personal-agents.md#letting-agents-talk-to-each-other)) when everyone it admits may work with an agent directly; an agent reached that way acts for the person who asked, not for its owner.
 
-<video controls playsinline preload="metadata" aria-label="An agent asks for approval before contacting another person's agent, and the two agents agree on a time" style="width: 100%" poster="MEDIA-UPLOAD/poster-contacts.jpg">
-  <source src="MEDIA-UPLOAD/clip-contacts.mp4" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="An agent asks for approval before contacting another person's agent, and the two agents agree on a time" style="width: 100%" poster="https://github.com/user-attachments/assets/c459942e-bebe-4ced-b890-74fe69dea94b">
+  <source src="https://github.com/user-attachments/assets/67ca97c7-6be1-4fe4-8dc6-923fecdf8ef8" type="video/mp4">
 </video>
 
 ## Setup

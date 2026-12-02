@@ -77,8 +77,8 @@ Any other valid full Matrix ID, such as a human user or an agent's old account l
 
 ## End-to-End Encryption
 
-<video controls playsinline preload="metadata" aria-label="An agent answers in an end-to-end encrypted room with a value hidden as a spoiler, then the !e2ee diagnostics" style="width: 100%" poster="MEDIA-UPLOAD/poster-e2ee.jpg">
-  <source src="MEDIA-UPLOAD/clip-e2ee.mp4" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="An agent answers in an end-to-end encrypted room with a value hidden as a spoiler, then the !e2ee diagnostics" style="width: 100%" poster="https://github.com/user-attachments/assets/bfbbeb4c-caf8-474c-881d-81b49dcb7d8e">
+  <source src="https://github.com/user-attachments/assets/17367fc0-2252-452e-ab25-1ca9030b8439" type="video/mp4">
 </video>
 
 Agents fully participate in encrypted rooms: they read encrypted text, media, and thread history, and they reply encrypted.

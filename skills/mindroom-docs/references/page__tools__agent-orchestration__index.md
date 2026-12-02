@@ -23,8 +23,8 @@ Related tools documented elsewhere:
 
 ## [`delegate`]
 
-<video controls playsinline preload="metadata" aria-label="One agent hands two checks to two other agents, they run in parallel with live usage, and one brief comes back" style="width: 100%" poster="MEDIA-UPLOAD/poster-subagents.jpg">
-  <source src="MEDIA-UPLOAD/clip-subagents.mp4" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="One agent hands two checks to two other agents, they run in parallel with live usage, and one brief comes back" style="width: 100%" poster="https://github.com/user-attachments/assets/661c0954-4dad-469f-a74b-0f1f05c30bfc">
+  <source src="https://github.com/user-attachments/assets/c7205856-98ff-4b11-a8ff-7dee91b04dc1" type="video/mp4">
 </video>
 
 `delegate` gives an agent `run_subagent` and `continue_subagent`, which run another configured agent in a fresh session and return its answer inside the same tool call.

@@ -23,8 +23,8 @@ Use a canvas when seeing or clicking beats reading or typing; for a quick choice
 
     A launch window planner in the agent's answer; the user changes the plan in it and sends it back to the agent.
 
-    <video controls playsinline preload="metadata" aria-label="An agent answers with an interactive launch planner canvas; the user changes the plan and sends it back" style="width: 100%" poster="MEDIA-UPLOAD/poster-decide.jpg">
-      <source src="MEDIA-UPLOAD/clip-decide.mp4" type="video/mp4">
+    <video controls playsinline preload="metadata" aria-label="An agent answers with an interactive launch planner canvas; the user changes the plan and sends it back" style="width: 100%" poster="https://github.com/user-attachments/assets/f4395452-35a5-420e-aae6-941ae1b52d33">
+      <source src="https://github.com/user-attachments/assets/85089c37-46a9-4785-b7f3-36ed5dce69e1" type="video/mp4">
     </video>
 
 === "Scheduling"
@@ -40,8 +40,8 @@ Use a canvas when seeing or clicking beats reading or typing; for a quick choice
 
     A calibration fit; leaving out an outlier refits the line live, and the user sends the refit back to the agent.
 
-    <video controls playsinline preload="metadata" aria-label="A calibration fit canvas; the user leaves out an outlier and sends the refit back" style="width: 100%" poster="MEDIA-UPLOAD/poster-data-canvas.jpg">
-      <source src="MEDIA-UPLOAD/clip-data-canvas.mp4" type="video/mp4">
+    <video controls playsinline preload="metadata" aria-label="A calibration fit canvas; the user leaves out an outlier and sends the refit back" style="width: 100%" poster="https://github.com/user-attachments/assets/ec9bef87-caca-4201-aac8-7a0fd1204a78">
+      <source src="https://github.com/user-attachments/assets/6860dfb8-e109-440b-bacd-bbf87a6a135f" type="video/mp4">
     </video>
 
 === "Slides"

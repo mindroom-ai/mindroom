@@ -2,8 +2,8 @@
 
 A team lets several agents answer one request together, either as a named team under `teams:` that has its own Matrix account, or as an ad hoc team formed when a message involves several agents.
 
-<video controls playsinline preload="metadata" aria-label="Tagging two agents makes them answer as a team with one plan" style="width: 100%" poster="MEDIA-UPLOAD/poster-ad-hoc-team.jpg">
-  <source src="MEDIA-UPLOAD/clip-ad-hoc-team.mp4" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="Tagging two agents makes them answer as a team with one plan" style="width: 100%" poster="https://github.com/user-attachments/assets/eb2cf3b4-219c-4ded-828d-3ea324d89d4b">
+  <source src="https://github.com/user-attachments/assets/73c37299-bb41-4092-921f-8d81248a880f" type="video/mp4">
 </video>
 
 ## Team Modes

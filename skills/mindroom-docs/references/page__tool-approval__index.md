@@ -1,7 +1,7 @@
 # Tool Approval
 
-<video controls playsinline preload="metadata" aria-label="A shell command waits for approval with its full arguments, then runs once" style="width: 100%" poster="MEDIA-UPLOAD/poster-tool-approval.jpg">
-  <source src="MEDIA-UPLOAD/clip-tool-approval.mp4" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="A shell command waits for approval with its full arguments, then runs once" style="width: 100%" poster="https://github.com/user-attachments/assets/8ef91e00-ae48-4f84-a81e-2c0da32244f7">
+  <source src="https://github.com/user-attachments/assets/aa309851-09c7-4953-9285-94589b2dbe4c" type="video/mp4">
 </video>
 
 Use the top-level `tool_approval` block to make chosen tool calls wait for a person to approve them in the Matrix conversation.

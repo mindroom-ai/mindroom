@@ -11,8 +11,8 @@ Most videos come in a light and a dark recording to match your color scheme; the
 
     A launch planner canvas, an answer without a mention, two subagents at once, an encrypted room, and two people's agents agreeing on a meeting, as in the README.
 
-    <video controls playsinline preload="none" poster="MEDIA-UPLOAD/poster-film.jpg" aria-label="Launch film: a launch planner canvas, an answer without a mention, two subagents, an encrypted room, and two agents agreeing on a meeting" style="width: 100%">
-      <source src="MEDIA-UPLOAD/film-readme.mp4" type="video/mp4">
+    <video controls playsinline preload="none" poster="https://github.com/user-attachments/assets/0735fde1-e329-4961-8047-4806d6554567" aria-label="Launch film: a launch planner canvas, an answer without a mention, two subagents, an encrypted room, and two agents agreeing on a meeting" style="width: 100%">
+      <source src="https://github.com/user-attachments/assets/dc4009a5-fb1d-41da-bfc3-4b265ef0291a" type="video/mp4">
     </video>
 
 === "Film · 50 s"
@@ -68,8 +68,8 @@ See [Interactive Canvases](https://docs.mindroom.chat/canvases/).
 
     A launch window planner in the agent's answer; the user changes the plan in it and sends it back to the agent.
 
-    <video controls playsinline preload="metadata" aria-label="An agent answers with an interactive launch planner canvas; the user changes the plan and sends it back" style="width: 100%" poster="MEDIA-UPLOAD/poster-decide.jpg">
-      <source src="MEDIA-UPLOAD/clip-decide.mp4" type="video/mp4">
+    <video controls playsinline preload="metadata" aria-label="An agent answers with an interactive launch planner canvas; the user changes the plan and sends it back" style="width: 100%" poster="https://github.com/user-attachments/assets/f4395452-35a5-420e-aae6-941ae1b52d33">
+      <source src="https://github.com/user-attachments/assets/85089c37-46a9-4785-b7f3-36ed5dce69e1" type="video/mp4">
     </video>
 
 === "Scheduling"
@@ -85,8 +85,8 @@ See [Interactive Canvases](https://docs.mindroom.chat/canvases/).
 
     A calibration fit; leaving out an outlier refits the line live, and the user sends the refit back to the agent.
 
-    <video controls playsinline preload="metadata" aria-label="A calibration fit canvas; the user leaves out an outlier and sends the refit back" style="width: 100%" poster="MEDIA-UPLOAD/poster-data-canvas.jpg">
-      <source src="MEDIA-UPLOAD/clip-data-canvas.mp4" type="video/mp4">
+    <video controls playsinline preload="metadata" aria-label="A calibration fit canvas; the user leaves out an outlier and sends the refit back" style="width: 100%" poster="https://github.com/user-attachments/assets/ec9bef87-caca-4201-aac8-7a0fd1204a78">
+      <source src="https://github.com/user-attachments/assets/6860dfb8-e109-440b-bacd-bbf87a6a135f" type="video/mp4">
     </video>
 
 === "Slides"
@@ -114,8 +114,8 @@ See [Interactive Canvases](https://docs.mindroom.chat/canvases/).
 An agent asks to run a shell command, waits for approval with its full arguments in view, and runs it once.
 See [Tool Approval](https://docs.mindroom.chat/tool-approval/#tool-approval).
 
-<video controls playsinline preload="metadata" aria-label="A shell command waits for approval with its full arguments, then runs once" style="width: 100%" poster="MEDIA-UPLOAD/poster-tool-approval.jpg">
-  <source src="MEDIA-UPLOAD/clip-tool-approval.mp4" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="A shell command waits for approval with its full arguments, then runs once" style="width: 100%" poster="https://github.com/user-attachments/assets/8ef91e00-ae48-4f84-a81e-2c0da32244f7">
+  <source src="https://github.com/user-attachments/assets/aa309851-09c7-4953-9285-94589b2dbe4c" type="video/mp4">
 </video>
 
 ### One thread, the whole team
@@ -143,8 +143,8 @@ See [Authorization](https://docs.mindroom.chat/authorization/).
 Mentioning two agents in one message forms a team that answers with one plan.
 See [Team Configuration](https://docs.mindroom.chat/configuration/teams/).
 
-<video controls playsinline preload="metadata" aria-label="Tagging two agents makes them answer as a team with one plan" style="width: 100%" poster="MEDIA-UPLOAD/poster-ad-hoc-team.jpg">
-  <source src="MEDIA-UPLOAD/clip-ad-hoc-team.mp4" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="Tagging two agents makes them answer as a team with one plan" style="width: 100%" poster="https://github.com/user-attachments/assets/eb2cf3b4-219c-4ded-828d-3ea324d89d4b">
+  <source src="https://github.com/user-attachments/assets/73c37299-bb41-4092-921f-8d81248a880f" type="video/mp4">
 </video>
 
 ### From alert to all-clear
@@ -212,8 +212,8 @@ See [Execution & Coding](https://docs.mindroom.chat/tools/execution-and-coding/)
 The agent writes an analysis script, runs it after approval, and posts the Matplotlib figure in the thread.
 See [Execution & Coding](https://docs.mindroom.chat/tools/execution-and-coding/).
 
-<video controls playsinline preload="metadata" aria-label="An agent writes a script, the run is approved, and the Matplotlib figure lands in the thread" style="width: 100%" poster="MEDIA-UPLOAD/poster-code-plot.jpg">
-  <source src="MEDIA-UPLOAD/clip-code-plot.mp4" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="An agent writes a script, the run is approved, and the Matplotlib figure lands in the thread" style="width: 100%" poster="https://github.com/user-attachments/assets/f4172263-80bd-48fa-a3ad-a13f31e6c78c">
+  <source src="https://github.com/user-attachments/assets/f7af909c-de8b-4569-972c-7e3de7c7dc48" type="video/mp4">
 </video>
 
 ### It drives, you take the wheel
@@ -221,8 +221,8 @@ See [Execution & Coding](https://docs.mindroom.chat/tools/execution-and-coding/)
 The agent opens a checklist in its browser while the user watches, takes control for one step, and hands it back.
 See [Worker Computer](https://docs.mindroom.chat/tools/worker-computer/#watch-take-control-and-resume).
 
-<video controls playsinline preload="metadata" aria-label="An agent drives a browser in its own worker; the user takes control and hands it back" style="width: 100%" poster="MEDIA-UPLOAD/poster-worker-computer.jpg">
-  <source src="MEDIA-UPLOAD/clip-worker-computer.mp4" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="An agent drives a browser in its own worker; the user takes control and hands it back" style="width: 100%" poster="https://github.com/user-attachments/assets/cfec9c31-b647-48e6-a8ba-4baeaa56d79c">
+  <source src="https://github.com/user-attachments/assets/6fbc2440-7954-40f1-b483-071352a484c2" type="video/mp4">
 </video>
 
 ### A brief on schedule
@@ -230,8 +230,8 @@ See [Worker Computer](https://docs.mindroom.chat/tools/worker-computer/#watch-ta
 A user asks for a brief in two minutes, and a scheduled task posts it on time.
 See [Scheduling](https://docs.mindroom.chat/scheduling/).
 
-<video controls playsinline preload="metadata" aria-label="A user asks for a brief in two minutes, and the scheduler posts it on time" style="width: 100%" poster="MEDIA-UPLOAD/poster-scheduled-brief.jpg">
-  <source src="MEDIA-UPLOAD/clip-scheduled-brief.mp4" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="A user asks for a brief in two minutes, and the scheduler posts it on time" style="width: 100%" poster="https://github.com/user-attachments/assets/3e5d9ed0-fb9e-458b-a71a-33fa59fdfeba">
+  <source src="https://github.com/user-attachments/assets/009818fe-93ee-496f-ad7f-7cd04ca41ab9" type="video/mp4">
 </video>
 
 ### Nothing falls through the cracks
@@ -249,8 +249,8 @@ See [Scheduler tool](https://docs.mindroom.chat/scheduling/#scheduler).
 A voice message is transcribed and becomes a scheduled reminder.
 See [Voice Messages](https://docs.mindroom.chat/voice/).
 
-<video controls playsinline preload="metadata" aria-label="A voice message is transcribed and becomes a scheduled reminder" style="width: 100%" poster="MEDIA-UPLOAD/poster-mobile-voice-home.jpg">
-  <source src="MEDIA-UPLOAD/clip-mobile-voice-home.mp4" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="A voice message is transcribed and becomes a scheduled reminder" style="width: 100%" poster="https://github.com/user-attachments/assets/97f79ac0-a8b4-457a-b492-a9c83aeee183">
+  <source src="https://github.com/user-attachments/assets/ccb003fd-520c-45ea-aa00-eef8db948fc1" type="video/mp4">
 </video>
 
 ## At home

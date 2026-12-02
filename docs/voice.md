@@ -7,8 +7,8 @@ icon: lucide/mic
 This page covers Matrix voice messages sent to agents and teams: speech-to-text (STT) setup, transcript cleanup, what appears in the room, and what happens without STT.
 For live spoken conversations in Matrix calls, see [Voice Calls](voice-calls.md).
 
-<video controls playsinline preload="metadata" aria-label="A voice message is transcribed and becomes a scheduled reminder" style="width: 100%" poster="MEDIA-UPLOAD/poster-mobile-voice-home.jpg">
-  <source src="MEDIA-UPLOAD/clip-mobile-voice-home.mp4" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="A voice message is transcribed and becomes a scheduled reminder" style="width: 100%" poster="https://github.com/user-attachments/assets/97f79ac0-a8b4-457a-b492-a9c83aeee183">
+  <source src="https://github.com/user-attachments/assets/ccb003fd-520c-45ea-aa00-eef8db948fc1" type="video/mp4">
 </video>
 
 With voice enabled, MindRoom transcribes each voice message, cleans up the transcript, and handles it like a text message prefixed with `🎤`.

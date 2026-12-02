@@ -8,8 +8,8 @@ Routing picks which agent or team answers a message that mentions no one.
 No account needs inviting for it: agents work in any room they are in, and the agent a person talks to posts its own approval cards, voice transcripts and command replies.
 Configure routing under `router:` to choose its model, whose messages are routed, and an optional [judgment backend](judgments.md#judgment-backends) for responder selection.
 
-<video controls playsinline preload="metadata" aria-label="A question with no mention gets a table answer from the right agent, and a teammate follows up" style="width: 100%" poster="MEDIA-UPLOAD/poster-ask.jpg">
-  <source src="MEDIA-UPLOAD/clip-ask.mp4" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="A question with no mention gets a table answer from the right agent, and a teammate follows up" style="width: 100%" poster="https://github.com/user-attachments/assets/c60e29e4-70d6-49fe-8c0f-26beadcfaacd">
+  <source src="https://github.com/user-attachments/assets/3376c1f9-4228-4fe7-ac5c-e8a625a6bfb5" type="video/mp4">
 </video>
 
 MindRoom also keeps one account of its own, shown as "MindRoom", for the rooms listed in `config.yaml`.
