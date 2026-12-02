@@ -7,7 +7,7 @@ import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import nio
 import pytest
@@ -37,7 +37,7 @@ from mindroom.custom_tools.todo_poke import (
 )
 from mindroom.custom_tools.todo_state import state_root as todo_state_root
 from mindroom.entity_resolution import MissingManagedEntityAccountError, mindroom_user_id
-from mindroom.event_journal import ConversationPage, VisibleMessage
+from mindroom.event_journal import ConversationCursor, ConversationPage, VisibleMessage
 from mindroom.hooks.sender import build_hook_message_sender
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.logging_config import get_logger
@@ -761,39 +761,46 @@ async def test_room_state_adapter_raises_on_matrix_error(tmp_path: Path) -> None
         await coordinator._suppressed_threads_query("!room:localhost", ("code",))
 
 
+def _thread_message(event_id: str, ts: int, sender: str, **content: object) -> VisibleMessage:
+    return VisibleMessage(
+        logical_event_id=event_id,
+        room_id="!room:localhost",
+        thread_id="$thread",
+        sender=sender,
+        created_ts=ts,
+        revision_event_id=f"{event_id}-edit",
+        revision_ts=ts + 100,
+        content={"msgtype": "m.text", **content},
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 async def test_thread_activity_uses_only_admitted_human_messages(tmp_path: Path) -> None:
-    """Local activity ignores bots, marked automation, notices, and humans who cannot address the assignee."""
+    """Local activity ignores bots (even removed ones), automation, notices, and unauthorized humans."""
     config = _restricted_config(tmp_path)
     runtime_paths = runtime_paths_for(config)
-    bot_id = entity_ids(config, runtime_paths)["secret"].full_id
+    config.teams["retired"] = TeamConfig(display_name="Retired", role="Review", agents=["secret"])
+    ids = entity_ids(config, runtime_paths)
+    bot_id, retired_id = ids["secret"].full_id, ids["retired"].full_id
+    del config.teams["retired"]
+    alice = "@alice:localhost"
+    # A removed bot would pass the access check if it were mistaken for a human.
+    config.agents["secret"].access = ResponderAccessConfig(users=[alice, retired_id])
     agent_bot = _bot()
     agent_bot.conversation_reader = make_conversation_reader_mock()
     coordinator = _coordinator(runtime_paths, config, {"secret": agent_bot})
 
-    def message(event_id: str, ts: int, sender: str, **content: object) -> VisibleMessage:
-        return VisibleMessage(
-            logical_event_id=event_id,
-            room_id="!room:localhost",
-            thread_id="$thread",
-            sender=sender,
-            created_ts=ts,
-            revision_event_id=f"{event_id}-edit",
-            revision_ts=ts + 100,
-            content={"msgtype": "m.text", **content},
-        )
-
-    alice = "@alice:localhost"
     messages = (
-        message("$older", 1, alice),
-        message("$poke", 2, bot_id, **{TODO_POKE_CONTENT_KEY: {}}),
-        message("$human", 3, alice),
-        message("$agent", 4, bot_id),
-        message("$bridge", 5, "@bridge:localhost"),
-        message("$unauthorized", 6, "@mallory:localhost"),
-        message("$automation", 7, alice, **{AGENT_AUTHORED_KEY: True}),
-        message("$notice", 8, alice, msgtype="m.notice"),
+        _thread_message("$older", 1, alice),
+        _thread_message("$poke", 2, bot_id, **{TODO_POKE_CONTENT_KEY: {}}),
+        _thread_message("$human", 3, alice),
+        _thread_message("$agent", 4, bot_id),
+        _thread_message("$bridge", 5, "@bridge:localhost"),
+        _thread_message("$unauthorized", 6, "@mallory:localhost"),
+        _thread_message("$automation", 7, alice, **{AGENT_AUTHORED_KEY: True}),
+        _thread_message("$notice", 8, alice, msgtype="m.notice"),
+        _thread_message("$retired", 9, retired_id),
     )
     reader = agent_bot.conversation_reader
     reader.read.return_value = ConversationPage(messages, refresh_pending=(), next_cursor=None)
@@ -801,7 +808,7 @@ async def test_thread_activity_uses_only_admitted_human_messages(tmp_path: Path)
     assert await coordinator._thread_activity_query("secret", "!room:localhost", "$thread", "$poke") == (
         ThreadHumanActivity((3, "$human"), (2, "$poke"))
     )
-    reader.read.assert_awaited_once_with(room_id="!room:localhost", thread_id="$thread", limit=50)
+    reader.read.assert_awaited_once_with(room_id="!room:localhost", thread_id="$thread", limit=50, before=None)
     reader.read_strict.assert_not_awaited()
     agent_bot.client.joined_rooms.assert_not_awaited()
     agent_bot.client.room_get_state.assert_not_awaited()
@@ -809,6 +816,45 @@ async def test_thread_activity_uses_only_admitted_human_messages(tmp_path: Path)
     # Mallory's latest message can no longer be classified until the membership index is ready.
     config.agents["secret"].access = ResponderAccessConfig(users=[alice], current_room_members=True)
     assert await coordinator._thread_activity_query("secret", "!room:localhost", "$thread", "$poke") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_thread_activity_pages_past_bots_to_the_delivery_boundary(tmp_path: Path) -> None:
+    """An admitted reply behind two pages of bots still counts, even if the server clock lagged the send."""
+    config = _restricted_config(tmp_path)
+    runtime_paths = runtime_paths_for(config)
+    bot_id = entity_ids(config, runtime_paths)["secret"].full_id
+    agent_bot = _bot()
+    agent_bot.conversation_reader = make_conversation_reader_mock()
+    coordinator = _coordinator(runtime_paths, config, {"secret": agent_bot})
+    since_ts_ms = 100_000
+    human = _thread_message("$human", since_ts_ms - 500, "@alice:localhost")
+    poke = _thread_message("$poke", since_ts_ms - 1000, bot_id)
+
+    def page(messages: tuple[VisibleMessage, ...]) -> ConversationPage:
+        oldest = messages[0]
+        return ConversationPage(messages, (), ConversationCursor(oldest.created_ts, oldest.logical_event_id))
+
+    newest = page(tuple(_thread_message(f"$bot-{ts}", ts, bot_id) for ts in range(100_050, 100_100)))
+    middle = page(tuple(_thread_message(f"$bot-{ts}", ts, bot_id) for ts in range(100_000, 100_050)))
+    human_page = page((human,))
+    reader = agent_bot.conversation_reader
+    reader.read.side_effect = [newest, newest, middle, human_page, page((poke,))]
+    room, thread = "!room:localhost", "$thread"
+
+    assert await coordinator._thread_activity_query("secret", room, thread, None) == ThreadHumanActivity(None)
+    reader.read.assert_awaited_once_with(room_id=room, thread_id=thread, limit=50, before=None)
+    reader.read.reset_mock()
+
+    assert await coordinator._thread_activity_query("secret", room, thread, "$poke", since_ts_ms) == (
+        ThreadHumanActivity((human.created_ts, "$human"), (poke.created_ts, "$poke"))
+    )
+    assert reader.read.await_args_list == [
+        call(room_id=room, thread_id=thread, limit=50, before=before)
+        for before in (None, newest.next_cursor, middle.next_cursor, human_page.next_cursor)
+    ]
+    reader.read_strict.assert_not_awaited()
 
 
 @pytest.fixture

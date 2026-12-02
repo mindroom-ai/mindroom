@@ -103,7 +103,9 @@ class TodoPokeDeps:
 
     state_root: Path
     suppressed_threads_query: _SuppressedThreadsQuery
-    thread_activity_query: Callable[[str, str, str | None, str | None], Awaitable[ThreadHumanActivity | None]]
+    thread_activity_query: Callable[
+        [str, str, str | None, str | None, int | None], Awaitable[ThreadHumanActivity | None]
+    ]
     idle_check: Callable[[str], bool]
     sender: _TodoPokeSender
     requester_kind: Callable[[str, str, str], TodoPokeRequesterKind]
@@ -337,7 +339,7 @@ def _fingerprint(actionable_items: tuple[TodoItemSnapshot, ...]) -> str:
 # LEGACY_COMPAT: Todo poke records with a thread-wide fingerprint.
 # Legacy format: A delivered `last_fingerprint` includes thread item counts, and the record lacks `last_delivered_at`.
 # Last legacy release: v2026.12.78 (latest tagged at implementation); replacement: actionable-only fingerprints with a separate delivery timestamp.
-# Handling: Match the old hash only for these records to avoid waking unchanged work on upgrade; use the attempt time as the delivery baseline until a new poke is delivered.
+# Handling: Match the old hash only for these records and migrate unchanged work as soon as it matches; subsequent thread-wide churn cannot wake it.
 # Coverage: tests/test_todo_poke.py::test_legacy_poke_stays_deduplicated_until_new_human_message.
 def _legacy_fingerprint(snapshot: _TodoThreadSnapshot, actionable_items: tuple[TodoItemSnapshot, ...]) -> str:
     return _hash_fingerprint(
@@ -626,27 +628,39 @@ def _has_new_human_message(previous: _PokeRecord, activity: ThreadHumanActivity)
     return previous.last_delivered_at is not None and latest[0] > int(previous.last_delivered_at * 1000)
 
 
+def _activity_since_ts_ms(previous: _PokeRecord | None) -> int | None:
+    if previous is None:
+        return None
+    delivered_ts = int(previous.last_delivered_at * 1000) if previous.last_delivered_at is not None else None
+    if previous.last_human_cursor is None:
+        return delivered_ts
+    human_ts = previous.last_human_cursor[0]
+    return min(human_ts, delivered_ts) if delivered_ts is not None else human_ts
+
+
 async def _eligible_pokes(
     scopes: list[_TodoPokeScope],
     poke_state: Mapping[str, Any],
-    session_poke_records: Mapping[str, _PokeRecord],
+    session_poke_records: dict[str, _PokeRecord],
     policy: TodoPokePolicy,
     deps: TodoPokeDeps,
     now: float,
 ) -> list[_PokeCandidate]:
     candidates: list[_PokeCandidate] = []
-    activities: dict[tuple[str, str, str | None, str | None], ThreadHumanActivity | None] = {}
+    activities: dict[tuple[str, str, str | None, str | None, int | None], ThreadHumanActivity | None] = {}
     for scope in scopes:
-        if not _period_elapsed(now, scope.latest_actionable_update.timestamp(), policy.quiet_seconds):
+        if not (
+            _period_elapsed(now, scope.latest_actionable_update.timestamp(), policy.quiet_seconds)
+            and deps.idle_check(scope.assigned_agent)
+        ):
             continue
-        if not deps.idle_check(scope.assigned_agent):
-            continue
-        previous = session_poke_records.get(_scope_key(scope)) or _poke_record(poke_state, scope)
+        scope_key = _scope_key(scope)
+        previous = session_poke_records.get(scope_key) or _poke_record(poke_state, scope)
         if previous is not None and not _period_elapsed(now, previous.last_poked_at, policy.cooldown_seconds):
             continue
 
         event_id = previous.last_poke_event_id if previous is not None else None
-        activity_key = (scope.assigned_agent, scope.room_id, scope.thread_id, event_id)
+        activity_key = (scope.assigned_agent, scope.room_id, scope.thread_id, event_id, _activity_since_ts_ms(previous))
         if activity_key not in activities:
             try:
                 activities[activity_key] = await deps.thread_activity_query(*activity_key)
@@ -670,6 +684,16 @@ async def _eligible_pokes(
             and _fingerprint_matches(previous, scope)
             and not _has_new_human_message(previous, activity)
         ):
+            if previous.is_legacy:
+                upgraded = replace(
+                    previous,
+                    last_fingerprint=scope.fingerprint,
+                    last_poke_event_id=None,
+                    last_human_cursor=latest,
+                    is_legacy=False,
+                )
+                session_poke_records[scope_key] = upgraded
+                await _try_persist_poke(deps.state_root, scope, upgraded)
             continue
         candidates.append((scope, previous, activity))
     return candidates

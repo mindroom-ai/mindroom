@@ -625,21 +625,6 @@ async def get_scheduled_tasks_for_room(
     return task_records(room_id, response, runtime_paths, include_non_pending)
 
 
-async def get_pending_schedule_thread_ids_for_room(
-    client: nio.AsyncClient,
-    room_id: str,
-    runtime_paths: RuntimePaths,
-) -> frozenset[str | None]:
-    """Return existing-thread scopes suppressed by pending schedules in one room.
-
-    Raises:
-        ScheduledTaskStateReadError: When the room's state cannot be read.
-
-    """
-    state = await _room_state_for_tasks(client, room_id)
-    return pending_schedule_thread_ids_from_state(room_id, state, runtime_paths)
-
-
 def pending_schedule_thread_ids_from_state(
     room_id: str,
     state: nio.RoomGetStateResponse,

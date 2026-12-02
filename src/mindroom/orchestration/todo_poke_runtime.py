@@ -25,6 +25,7 @@ from mindroom.entity_resolution import (
     MissingManagedEntityAccountError,
     current_internal_sender_ids,
     mindroom_user_id,
+    persisted_bot_user_ids,
 )
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
@@ -42,10 +43,12 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.custom_tools.todo_poke import MessageCursor
+    from mindroom.event_journal import ConversationCursor
 
 
 logger = get_logger(__name__)
 _HUMAN_ACTIVITY_WINDOW_MESSAGES = 50
+_POKE_SEARCH_CLOCK_SKEW_MS = 60_000
 
 
 @dataclass
@@ -170,44 +173,60 @@ class TodoPokeRuntimeCoordinator:
         room_id: str,
         thread_id: str | None,
         last_poke_event_id: str | None,
+        since_ts_ms: int | None = None,
     ) -> ThreadHumanActivity | None:
         """Find admitted human activity and the previous poke without hydrating Matrix history."""
         agent_bot = self._agent_bot(assigned_agent)
         if agent_bot is None:
             return None
         config = self.config_provider()
-        page = await agent_bot.conversation_reader.read(
-            room_id=room_id,
-            thread_id=thread_id,
-            limit=_HUMAN_ACTIVITY_WINDOW_MESSAGES,
-        )
+        former_bot_ids = persisted_bot_user_ids(self.runtime_paths)
+        before: ConversationCursor | None = None
         latest_human_cursor: MessageCursor | None = None
         poke_cursor: MessageCursor | None = None
-        for msg in reversed(page.messages):
-            cursor = (msg.created_ts, msg.logical_event_id)
-            if poke_cursor is None and msg.logical_event_id == last_poke_event_id:
-                poke_cursor = cursor
-            if (
-                latest_human_cursor is None
-                and is_human_requester_id(msg.sender, config, self.runtime_paths)
-                and not carries_agent_authored_marker(msg.content)
-                and msg.content.get("msgtype") != "m.notice"
-            ):
-                try:
-                    if is_sender_allowed_for_responder(
-                        msg.sender,
-                        assigned_agent,
-                        room_id,
-                        config,
-                        self.runtime_paths,
-                        self.agent_reply_memberships,
-                        require_resolved_membership=True,
+        try:
+            while True:
+                page = await agent_bot.conversation_reader.read(
+                    room_id=room_id,
+                    thread_id=thread_id,
+                    limit=_HUMAN_ACTIVITY_WINDOW_MESSAGES,
+                    before=before,
+                )
+                for msg in reversed(page.messages):
+                    cursor = (msg.created_ts, msg.logical_event_id)
+                    if poke_cursor is None and msg.logical_event_id == last_poke_event_id:
+                        poke_cursor = cursor
+                    if (
+                        latest_human_cursor is None
+                        and msg.sender not in former_bot_ids
+                        and is_human_requester_id(msg.sender, config, self.runtime_paths)
+                        and not carries_agent_authored_marker(msg.content)
+                        and msg.content.get("msgtype") != "m.notice"
+                        and is_sender_allowed_for_responder(
+                            msg.sender,
+                            assigned_agent,
+                            room_id,
+                            config,
+                            self.runtime_paths,
+                            self.agent_reply_memberships,
+                            require_resolved_membership=True,
+                        )
                     ):
                         latest_human_cursor = cursor
-                except ReplyMembershipPendingError:
-                    return None
-            if latest_human_cursor is not None and (poke_cursor is not None or last_poke_event_id is None):
-                break
+                    if latest_human_cursor is not None and (poke_cursor is not None or last_poke_event_id is None):
+                        return ThreadHumanActivity(latest_human_cursor, poke_cursor)
+
+                if page.next_cursor is None or since_ts_ms is None or not page.messages:
+                    break
+                # When the poke is still missing, allow a little server-clock skew around the local delivery time.
+                missing_poke = last_poke_event_id is not None and poke_cursor is None
+                human_after_boundary = latest_human_cursor is not None and latest_human_cursor[0] > since_ts_ms
+                grace_ms = _POKE_SEARCH_CLOCK_SKEW_MS if missing_poke and not human_after_boundary else 0
+                if page.messages[0].created_ts < since_ts_ms - grace_ms:
+                    break
+                before = page.next_cursor
+        except ReplyMembershipPendingError:
+            return None
         return ThreadHumanActivity(latest_human_cursor=latest_human_cursor, poke_cursor=poke_cursor)
 
     def _requester_kind(self, requester_id: str, agent_name: str, room_id: str) -> TodoPokeRequesterKind:

@@ -1164,13 +1164,14 @@ async def test_cursor_ignores_hydrated_history_and_redacted_messages(tmp_path: P
     hydrated = (ts - 1, "$older")
     query.return_value = ThreadHumanActivity(hydrated, poke_cursor)
     assert await scan_todo_pokes(policy, deps) == 0
-    query.assert_awaited_with("code", "!room:localhost", "$thread", "$event-1")
+    query.assert_awaited_with("code", "!room:localhost", "$thread", "$event-1", int(_NOW.timestamp() * 1000))
     # In the same millisecond, compare logical event IDs for a strict ordering.
     query.return_value = ThreadHumanActivity((ts, "$newer"), poke_cursor)
     assert await scan_todo_pokes(policy, deps) == 1
     now += timedelta(hours=1)
     query.return_value = ThreadHumanActivity(hydrated)  # The new human message was redacted; the poke is out of view.
     assert await scan_todo_pokes(policy, deps) == 0
+    query.assert_awaited_with("code", "!room:localhost", "$thread", "$event-2", ts)
     assert rooms == ["!room:localhost"] * 2
 
 
@@ -1695,16 +1696,13 @@ async def test_worker_sleeps_first_continues_after_failure_and_stops(
 
 @pytest.mark.asyncio
 async def test_legacy_poke_stays_deduplicated_until_new_human_message(tmp_path: Path) -> None:
-    """The pre-upgrade hash and stable scope key dedup old deliveries until a genuine human wake."""
-    _write_thread(
-        tmp_path,
-        "scope",
-        items=[
-            _item("ready", priority="high"),
-            _item("later", depends_on=["ready"]),
-            _item("finished", status="done"),
-        ],
-    )
+    """Upgrade an unchanged delivery before unrelated todo churn can invalidate the old hash."""
+    items = [
+        _item("ready", priority="high"),
+        _item("later", depends_on=["ready"]),
+        _item("finished", status="done"),
+    ]
+    _write_thread(tmp_path, "scope", items=items)
     key = '["code","!room:localhost","$thread"]'
     old_hash = "c02adae40d4e81ecd90cb4ada2cdd4ec398728657a84c5c12a9c82dded4d84e8"
     old_record = {
@@ -1722,7 +1720,24 @@ async def test_legacy_poke_stays_deduplicated_until_new_human_message(tmp_path: 
 
     assert await scan_todo_pokes(policy, deps) == 0
     assert rooms == []
-    assert json.loads(state_path.read_bytes()) == {"scopes": {key: old_record}}
+    upgraded = json.loads(state_path.read_bytes())["scopes"][key]
+    assert upgraded["last_fingerprint"] != old_hash
+    assert upgraded == {
+        "last_poked_at": old_record["last_poked_at"],
+        "last_delivered_at": old_record["last_poked_at"],
+        "last_fingerprint": upgraded["last_fingerprint"],
+        "last_poke_event_id": None,
+        "last_human_cursor": [ts, "$old"],
+    }
+
+    unrelated = _item("unrelated", assigned_agent="reviewer", depends_on=["ready"])
+    items.append(unrelated)
+    for status in ("open", "cancelled"):
+        unrelated["status"] = status
+        _write_thread(tmp_path, "scope", items=items)
+        assert await scan_todo_pokes(policy, deps) == 0
+    assert rooms == []
+    assert json.loads(state_path.read_bytes()) == {"scopes": {key: upgraded}}
 
     activity_query.return_value = ThreadHumanActivity((ts + 1, "$new"))
     assert await scan_todo_pokes(policy, deps) == 1
@@ -1731,8 +1746,7 @@ async def test_legacy_poke_stays_deduplicated_until_new_human_message(tmp_path: 
     assert scopes[key] == {
         "last_poked_at": deps.clock().timestamp(),
         "last_delivered_at": deps.clock().timestamp(),
-        "last_fingerprint": scopes[key]["last_fingerprint"],
+        "last_fingerprint": upgraded["last_fingerprint"],
         "last_poke_event_id": "$event-1",
         "last_human_cursor": [ts + 1, "$new"],
     }
-    assert scopes[key]["last_fingerprint"] != old_hash
