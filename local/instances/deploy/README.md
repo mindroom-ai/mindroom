@@ -219,7 +219,8 @@ On Tuwunel, register in a Matrix client with `MATRIX_REGISTRATION_TOKEN` as the 
 The Compose template sets `grant_admin_to_first_user = false`, so neither MindRoom's token-registered accounts nor any other account automatically becomes a homeserver admin at registration.
 It sets `admin_escape_commands = false`, so escaped `\!admin` commands outside `#admins:<server>` are ignored.
 
-After updating the template on an existing instance, first run `./deploy.py restart myapp --only-matrix` from `local/instances/deploy/` to backfill a missing `MATRIX_REGISTRATION_TOKEN` and apply `admin_escape_commands = false` without revoking existing admins.
+After updating the template on an existing instance, first run `./deploy.py restart myapp` from `local/instances/deploy/` so both Tuwunel and MindRoom pick up any newly backfilled `MATRIX_REGISTRATION_TOKEN`.
+This applies `admin_escape_commands = false` without revoking existing admins.
 
 Register your own Matrix account, then run these commands in Bash from `local/instances/deploy/`, replacing `myapp` with your instance name and `alice` with your Matrix username:
 ```bash
