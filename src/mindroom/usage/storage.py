@@ -44,7 +44,7 @@ type IndependentUsageKind = Literal[
 # Last legacy release: v2026.11.590; replacement: unreleased; the Dynamic Workflows engine was removed.
 # Handling: Keep `"dynamic_workflow"` outside `IndependentUsageKind` so nothing new writes it, while including it in
 #   `_LEGACY_USAGE_KINDS`, `UsageKind`, and `USAGE_KINDS` so historical rows keep counting in usage reports and budgets.
-# Coverage: tests/test_dynamic_workflow_alias.py::test_legacy_dynamic_workflow_usage_row_is_preserved.
+# Coverage: tests/test_usage_storage.py::test_legacy_dynamic_workflow_usage_row_is_preserved.
 # LEGACY_COMPAT: Historical `schedule_parse` helper usage rows in `system.db`.
 # Legacy format: Usage rows with `kind == "schedule_parse"` written by the removed natural-language schedule parser.
 # Last legacy release: v2026.11.574; replacement: unreleased; structured scheduler tool calls parse no model prompt.

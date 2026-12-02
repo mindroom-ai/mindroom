@@ -184,6 +184,7 @@ duckduckgo = [
   "ddgs",
 ]
 dynamic_tools = []
+# Retired toolkit, kept so `uv sync --extra dynamic_workflow` still resolves.
 dynamic_workflow = []
 report_publishing = []
 e2b = [
