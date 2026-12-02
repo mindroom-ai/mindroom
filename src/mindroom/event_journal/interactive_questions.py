@@ -11,6 +11,7 @@ from mindroom.interactive_models import (
     InteractiveSelection,
     interactive_prompt_from_content,
 )
+from mindroom.matrix_identifiers import storable_matrix_id
 
 from .identity import decode_thread_id, encode_thread_id, journal_principal_id
 from .membership_state import claim_membership_epoch
@@ -292,9 +293,9 @@ def _snapshot_reaction_candidate(  # noqa: PLR0911 - malformed or unrelated reac
     relation = cast("dict[str, object]", relation)
     if relation.get("rel_type") != "m.annotation":
         return False
-    question_event_id = relation.get("event_id")
+    question_event_id = storable_matrix_id(relation.get("event_id"))
     selection_key = relation.get("key")
-    if not isinstance(question_event_id, str) or not isinstance(selection_key, str):
+    if question_event_id is None or not isinstance(selection_key, str):
         return False
     source = transaction.fetchone(
         """

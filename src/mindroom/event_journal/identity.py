@@ -1,12 +1,14 @@
 """Leaf identity helpers shared by every event-journal boundary.
 
 These are the encode/decode rules that primary keys depend on, kept free of
-storage and Matrix imports so both backends and the pure reducer can use them.
+storage and Matrix runtime imports so both backends and the pure reducer can use them.
 """
 
 from __future__ import annotations
 
 import uuid
+
+from mindroom.matrix_identifiers import storable_matrix_id
 
 _UNTHREADED_STORAGE_VALUE = ""
 
@@ -28,6 +30,9 @@ def encode_thread_id(thread_id: str | None) -> str:
         return _UNTHREADED_STORAGE_VALUE
     if thread_id == _UNTHREADED_STORAGE_VALUE:
         msg = "The empty string is reserved for the unthreaded conversation"
+        raise ValueError(msg)
+    if storable_matrix_id(thread_id) is None:
+        msg = "A thread ID must be storable text"
         raise ValueError(msg)
     return thread_id
 

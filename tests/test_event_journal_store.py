@@ -53,8 +53,12 @@ from mindroom.event_journal import (
     EventKind,
     HistoryRecoveryOutcome,
     InboundEvent,
+    IngestionBatchAdmission,
+    IngestionBatchValidationError,
     IngestionConsumer,
     IngestionConsumerBindingError,
+    IngestionRecordAdmission,
+    IngestionRecordDisposition,
     InteractiveSelection,
     ProjectedEvent,
     SemanticConsumer,
@@ -71,7 +75,7 @@ from mindroom.event_journal import (
     turn_rows,
 )
 from mindroom.event_journal.approval_signals import ApprovalSignals, EndedApproval, PausedReply
-from mindroom.event_journal.identity import agent_of_principal, journal_principal_id
+from mindroom.event_journal.identity import agent_of_principal, encode_thread_id, journal_principal_id
 from mindroom.event_journal.offloading import ThreadOffload, settled
 from mindroom.event_journal.reads import _CONVERSATION_CURSOR_CLAUSE, _ROOM_CURSOR_CLAUSE, _ROOM_UNTIL_CLAUSE
 from mindroom.event_journal.replies import ApprovalEnded
@@ -2096,6 +2100,25 @@ class TestStoreGeneration:
 
 class TestAdmittedThreadId:
     """What the journal already knows about an event's place in a thread."""
+
+    @pytest.mark.parametrize("thread_id", ["thread\x00root", "thread\ud800"], ids=["nul", "surrogate"])
+    async def test_encode_thread_id_rejects_unstorable_text(self, thread_id: str) -> None:
+        """Typed thread IDs must be safe for either SQL backend before encoding them for storage."""
+        with pytest.raises(ValueError, match="thread ID must be storable text"):
+            encode_thread_id(thread_id)
+
+    @pytest.mark.parametrize("target", ["$target\x00suffix", "$target\ud800"], ids=["nul", "surrogate"])
+    @pytest.mark.parametrize("field_name", ["thread_id", "replaces_event_id", "redacts_event_id"])
+    async def test_direct_batch_admission_rejects_unstorable_targets(self, target: str, field_name: str) -> None:
+        """A caller cannot bypass relation extraction by supplying an invalid admission view."""
+        event, projected = message("$event", thread_id=target if field_name == "thread_id" else None)
+        record = IngestionRecordAdmission(
+            IngestionRecordDisposition.SEMANTIC_EVENT,
+            event=event,
+            projected=replace(projected, **{field_name: target}),
+        )
+        with pytest.raises(IngestionBatchValidationError, match="Invalid ingestion record admission"):
+            journal.validate_ingestion_batch_admission(IngestionBatchAdmission(uuid.uuid4(), 1, (record,)))
 
     async def test_an_unseen_event_is_reported_as_unseen(self, alice: PrincipalStore) -> None:
         """An unseen event is reported as unseen, not as thread-less."""

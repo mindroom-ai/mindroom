@@ -7467,7 +7467,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.matrix.event_info"
-depends_on = []
+depends_on = ["mindroom.matrix_identifiers"]
 
 [[modules]]
 path = "mindroom.matrix.visible_body"

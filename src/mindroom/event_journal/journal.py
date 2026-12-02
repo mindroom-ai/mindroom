@@ -26,6 +26,7 @@ from mindroom.event_journal.history_recovery import (
     RoomHistoryRecovery,
 )
 from mindroom.logging_config import get_logger
+from mindroom.matrix_identifiers import storable_matrix_id
 
 from . import (
     approval_cards,
@@ -126,7 +127,7 @@ def _validate_ingestion_record(item: IngestionRecordAdmission) -> None:
     if effect is not IngestionRecordDisposition.SEMANTIC_EVENT:
         require(e is None and p is None)
         if effect is IngestionRecordDisposition.HISTORY_LOSS:
-            require(type(room_id) is str and bool(room_id))
+            require(storable_matrix_id(room_id) is not None)
         elif effect is IngestionRecordDisposition.ROOM_LIFECYCLE:
             require(item.membership is not None)
         elif item.membership is None:
@@ -137,8 +138,8 @@ def _validate_ingestion_record(item: IngestionRecordAdmission) -> None:
     require(type(e) is InboundEvent)
     event = cast("InboundEvent", e)
     require(room_id is None or room_id == event.room_id)
-    require(all(type(v) is str and v for v in (event.event_id, event.room_id, event.sender)))
-    require(event.thread_id is None or (type(event.thread_id) is str and bool(event.thread_id)))
+    require(all(storable_matrix_id(v) is not None for v in (event.event_id, event.room_id, event.sender)))
+    require(event.thread_id is None or storable_matrix_id(event.thread_id) is not None)
     require(type(event.kind) is EventKind and type(event.event_class) is EventClass)
     require(type(event.origin_server_ts) is int and isinstance(event.source, Mapping))
     if event.kind is EventKind.OPAQUE_HISTORY:
@@ -153,7 +154,7 @@ def _validate_ingestion_record(item: IngestionRecordAdmission) -> None:
     require(projected.thread_id == event.thread_id and projected.sender == event.sender)
     require(projected.origin_server_ts == event.origin_server_ts)
     relations = projected.replaces_event_id, projected.redacts_event_id
-    require(all(v is None or (type(v) is str and v) for v in relations))
+    require(all(v is None or storable_matrix_id(v) is not None for v in relations))
 
 
 def _validate_membership_effect(item: IngestionRecordAdmission) -> None:
@@ -173,8 +174,7 @@ def _validate_membership_effect(item: IngestionRecordAdmission) -> None:
         return
     if (
         type(item.source) is not DepartureSource
-        or not isinstance(item.room_id, str)
-        or not item.room_id
+        or storable_matrix_id(item.room_id) is None
         or item.membership not in _MATRIX_MEMBERSHIPS
         or type(item.previous_membership_epoch) is not int
         or type(item.membership_epoch) is not int

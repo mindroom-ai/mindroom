@@ -479,10 +479,53 @@ async def test_msgtype_that_is_not_text_settles_and_later_input_is_delivered(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["$target\x00suffix", "$target\ud800"], ids=["nul", "surrogate"])
+async def test_unstorable_relation_targets_do_not_block_a_batch(journal_store: EventJournalStore, target: str) -> None:
+    """Malformed relations stay out of storage keys while valid events in another room still commit and ACK."""
+    thread_reply = message("$thread-reply")
+    thread_reply.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": target}
+
+    edit = message("$edit")
+    edit.source["content"].update(
+        {
+            "m.relates_to": {"rel_type": "m.replace", "event_id": target},
+            "m.new_content": {"msgtype": "m.text", "body": "edited"},
+        },
+    )
+
+    reaction = message("$reaction")
+    reaction.source.update(
+        type="m.reaction",
+        content={"m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": "👍"}},
+    )
+
+    other_room = "!other:example.org"
+    valid = replace(message("$valid"), room_id=other_room)
+    valid.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "thread-root"}
+    batch = SyncBatch(uuid4(), 1, (thread_reply, edit, reaction, valid))
+    principal = await principal_for(journal_store, batch.stream_id)
+    session = Session(batch)
+
+    facts = await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
+
+    assert facts is not None
+    assert facts.receipt_new
+    assert session.acked == [batch]
+    assert [record.semantic_event_new for record in facts.record_facts] == [True] * len(batch.records)
+    assert await principal.admitted_thread_id(room_id=other_room, event_id="$valid") == (True, "thread-root")
+    assert await principal.admitted_thread_id(room_id=ROOM, event_id="$thread-reply") == (True, None)
+    page = await principal.read_conversation(room_id=ROOM, thread_id=None, limit=10)
+    assert {visible.logical_event_id for visible in page.messages} == {"$thread-reply", "$edit"}
+    assert await principal.claim_interactive_reaction(source_event_id="$reaction") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["", "$target\x00suffix", "$target\ud800"], ids=["empty", "nul", "surrogate"])
 async def test_redaction_naming_no_event_settles_and_later_input_is_delivered(
     journal_database: Callable[[], EventJournalStore],
+    target: str,
 ) -> None:
-    """A room member's redaction with an empty target must not stall the whole sync."""
+    """A redaction without a storable target must not stall the whole sync."""
     redaction = replace(
         message("$redaction"),
         source={
@@ -490,7 +533,7 @@ async def test_redaction_naming_no_event_settles_and_later_input_is_delivered(
             "sender": "@alice:example.org",
             "event_id": "$redaction",
             "origin_server_ts": 10,
-            "redacts": "",
+            "redacts": target,
             "content": {},
         },
     )

@@ -34,13 +34,14 @@ class TestEventRelations:
         assert info.is_reaction is False
         assert info.is_reply is False
 
-    def test_analyze_thread_event(self) -> None:
-        """Test that thread events are properly detected."""
+    @pytest.mark.parametrize("thread_id", ["$root:localhost", "$abc+/", "$abc-_", "synthetic-thread"])
+    def test_analyze_thread_event(self, thread_id: str) -> None:
+        """Thread targets keep their original spelling regardless of room version or format."""
         event_source = {
             "content": {
                 "m.relates_to": {
                     "rel_type": "m.thread",
-                    "event_id": "$thread_root_456",
+                    "event_id": thread_id,
                 },
             },
         }
@@ -48,9 +49,9 @@ class TestEventRelations:
         info = EventInfo.from_event(event_source)
 
         assert info.is_thread is True
-        assert info.thread_id == "$thread_root_456"
+        assert info.thread_id == thread_root(event_source["content"]) == thread_id
         assert info.relation_type == "m.thread"
-        assert info.relates_to_event_id == "$thread_root_456"
+        assert info.relates_to_event_id == thread_id
         assert info.has_relations is True
         assert info.can_be_thread_root is False
 
@@ -190,18 +191,12 @@ class TestEventRelations:
             assert info.is_reply is False
             assert info.reply_to_event_id is None
 
-    @pytest.mark.parametrize("malformed_target", ["", 7, None, ["$root:localhost"]])
+    @pytest.mark.parametrize("malformed_target", ["", "$root\x00suffix", "$root\ud800", 7, None, ["$root:localhost"]])
     def test_relation_target_that_names_no_event_matches_the_journal(
         self,
         malformed_target: object,
     ) -> None:
-        """A relation target the journal refuses must not become a relation here.
-
-        ``event_journal.projection`` reads the same raw relation and keeps only a
-        non-empty string, so any looser answer places a turn in a thread -- or against
-        an edit or reaction target -- that the durable row admitting the same event
-        says does not exist.
-        """
+        """An event without a storable relation target must agree with its durable row."""
         for rel_type in ("m.thread", "m.replace", "m.annotation", "m.reference"):
             content = {"m.relates_to": {"rel_type": rel_type, "event_id": malformed_target}}
             info = EventInfo.from_event({"type": "m.room.message", "content": content})
@@ -214,6 +209,16 @@ class TestEventRelations:
             # The journal projection is the authority this must agree with.
             assert thread_root(content) is None
             assert replacement_target(content) is None
+
+    @pytest.mark.parametrize("reply_key", ["m.in_reply_to", "io.mindroom.in_reply_to"])
+    @pytest.mark.parametrize("target", ["", "$target\x00suffix", "$target\ud800"], ids=["empty", "nul", "surrogate"])
+    def test_reply_without_a_storable_target_is_not_a_reply(self, reply_key: str, target: str) -> None:
+        """Both quoted and unquoted replies must name a storable target."""
+        content = {"m.relates_to": {reply_key: {"event_id": target}}}
+        info = EventInfo.from_event({"content": content})
+        assert not info.is_reply
+        assert info.reply_to_event_id is None
+        assert reply_to_event_id_from_content(content) is None
 
     def test_reply_to_event_id_from_content_extracts_only_string_reply_targets(self) -> None:
         """Reply target extraction should share the Matrix relation traversal."""

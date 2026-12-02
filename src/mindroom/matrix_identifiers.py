@@ -106,6 +106,17 @@ def managed_room_key_for_alias(room_alias: str, server_name: str, runtime_paths:
     return room_key if managed_room_alias(room_key, server_name, runtime_paths) == room_alias else None
 
 
+def storable_matrix_id(value: object) -> str | None:
+    """Return a non-empty ID that can be stored as text, without imposing an ID format."""
+    if type(value) is not str or not value or "\x00" in value:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value
+
+
 def is_concrete_matrix_user_id(user_id: str) -> bool:
     """Return whether this string is a concrete Matrix user ID (no wildcards or placeholders)."""
     if not user_id.startswith("@") or "*" in user_id or "?" in user_id:
