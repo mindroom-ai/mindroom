@@ -21,6 +21,7 @@ from mindroom.approval.tool_approval import (
 from mindroom.background_tasks import create_background_task, run_coroutine_until_complete
 from mindroom.failure_text import failure_text
 from mindroom.runtime_resolution import resolve_agent_execution
+from mindroom.script_runs.faults import hold
 from mindroom.script_runs.launch_contract import digest_arguments
 from mindroom.script_runs.models import (
     ScriptCallClaim,
@@ -73,7 +74,6 @@ from mindroom.tool_system.worker_routing import (
     durable_conversation_scope,
     parse_tool_execution_identity_payload,
 )
-from mindroom.workflow_runs.faults import hold
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator

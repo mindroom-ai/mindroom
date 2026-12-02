@@ -46,7 +46,7 @@ Each prints one result line on stdout and exits 0 when that line is the expected
 
 `kill_after_write.py` waits for the barrier's own `.reached` file and never for the line in the counter file.
 The backend writes that file at the barrier, after the tool's effect, so the kill always lands in the state the barrier names.
-The barriers are `workflow_runs.faults.hold`, which does nothing unless `MINDROOM_WORKFLOW_FAULT_DIR` is set.
+The barriers are `script_runs.faults.hold`, which does nothing unless `MINDROOM_WORKFLOW_FAULT_DIR` is set.
 The script restarts the backend with that variable set, and starts it without the variable after the kill.
 
 In the `before-receipt` case the second attempt fails, because the script does not catch the error of the call that may already have run.
@@ -62,7 +62,7 @@ A running backend reloads a config edit some time later, so each script starts t
 `agents_restart.py` also waits until the bot of `deckhand` has joined the lobby.
 `graph_frames.py` sets `room_defaults.encrypted: true`, with which the backend encrypts the lobby when it starts: the test account has no right to change that state itself.
 The room stays encrypted when the config is written back, since nothing undoes that.
-The script starts the backend with `MINDROOM_WORKFLOW_FAULT_DIR` set to its capture directory: `workflow_runs.faults.capture` writes `workflow_frames.jsonl` and `workflow_cards.jsonl` there, and nothing without that variable.
+The script starts the backend with `MINDROOM_WORKFLOW_FAULT_DIR` set to its capture directory: `script_runs.faults.capture` writes `workflow_frames.jsonl` and `workflow_cards.jsonl` there, and nothing without that variable.
 Its one message reaches the Helper either way: `--send ask` types it in Chat, which encrypts it, and `--send api` sends it as it is, which the Helper also takes in an encrypted room.
 What the run shows the room is encrypted in both cases.
 `pauses.py` reads the question cards from the lobby and answers them with `io.mindroom.workflow_answer` events of the test account, so it needs a lobby that is not encrypted: run it before `graph_frames.py`, or on another slot.
