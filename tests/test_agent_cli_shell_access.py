@@ -209,24 +209,66 @@ def _worker_paths(tmp_path: Path, **env: str) -> RuntimePaths:
 
 @pytest.mark.usefixtures("api_address")
 @pytest.mark.parametrize(
-    ("env", "expected"),
+    ("env", "expected", "gateway_only"),
     [
-        ({"MINDROOM_WORKER_BACKEND": "docker"}, "http://host.docker.internal:8765"),
+        ({"MINDROOM_WORKER_BACKEND": "docker"}, "http://host.docker.internal:8765", False),
         (
             {"MINDROOM_WORKER_BACKEND": "kubernetes", "MINDROOM_AGENT_CLI_PRIMARY_URL": "http://mindroom:8765/"},
             "http://mindroom:8765",
+            False,
         ),
         (
             {"MINDROOM_WORKER_BACKEND": "kubernetes", **_ISOLATED_GATEWAY},
             "http://mindroom-script-gateway:8767",
+            True,
         ),
         (
             {
                 "MINDROOM_WORKER_BACKEND": "kubernetes",
                 **_ISOLATED_GATEWAY,
+                "MINDROOM_AGENT_CLI_PRIMARY_URL": "http://mindroom:8767",
+            },
+            "http://mindroom:8767",
+            False,
+        ),
+        (
+            {
+                "MINDROOM_WORKER_BACKEND": "kubernetes",
+                **_ISOLATED_GATEWAY,
+                "MINDROOM_AGENT_CLI_PRIMARY_URL": "http://mindroom-script-gateway:8767/",
+            },
+            "http://mindroom-script-gateway:8767",
+            True,
+        ),
+        (
+            {
+                "MINDROOM_WORKER_BACKEND": "kubernetes",
+                **_ISOLATED_GATEWAY,
+                "MINDROOM_SCRIPT_GATEWAY_URL": "https://gateway.example/api/script-gateway",
+                "MINDROOM_AGENT_CLI_PRIMARY_URL": "https://gateway.example:443",
+            },
+            "https://gateway.example:443",
+            True,
+        ),
+        (
+            {
+                "MINDROOM_WORKER_BACKEND": "kubernetes",
+                **_ISOLATED_GATEWAY,
+                "MINDROOM_SCRIPT_GATEWAY_PORT": "misconfigured",
                 "MINDROOM_AGENT_CLI_PRIMARY_URL": "https://mindroom.example",
             },
             "https://mindroom.example",
+            False,
+        ),
+        (
+            {
+                "MINDROOM_WORKER_BACKEND": "kubernetes",
+                **_ISOLATED_GATEWAY,
+                "MINDROOM_SCRIPT_GATEWAY_URL": "https://proxy.example/prefix/api/script-gateway",
+                "MINDROOM_AGENT_CLI_PRIMARY_URL": "https://proxy.example",
+            },
+            "https://proxy.example",
+            False,
         ),
     ],
 )
@@ -234,6 +276,8 @@ def test_worker_shells_call_back_through_the_address_workers_reach(
     tmp_path: Path,
     env: dict[str, str],
     expected: str,
+    *,
+    gateway_only: bool,
 ) -> None:
     """The agent's ordinary worker gets the API as the worker reaches it, with no launcher directory."""
     config = _runtime_context(tmp_path).config
@@ -243,6 +287,17 @@ def test_worker_shells_call_back_through_the_address_workers_reach(
     shell_env = agent_cli_shell_env(config, paths, "helper", "grant")
     assert (shell_env.api_url, shell_env.token) == (expected, "grant")
     assert shell_env.bin_dir is None
+    assert shell_env.gateway_only is gateway_only
+
+
+@pytest.mark.usefixtures("api_address")
+def test_primary_shell_keeps_its_general_api_grant_when_a_gateway_is_configured(tmp_path: Path) -> None:
+    """The listener used by worker shells must not limit a shell running in the primary."""
+    runtime = _runtime_context(tmp_path)
+    paths = replace(runtime.runtime_paths, process_env=_ISOLATED_GATEWAY)
+    shell_env = agent_cli_shell_env(runtime.config, paths, "helper", "grant")
+    assert shell_env.api_url.endswith(":8765")
+    assert not shell_env.gateway_only
 
 
 @pytest.mark.usefixtures("api_address")

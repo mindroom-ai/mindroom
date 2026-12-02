@@ -192,7 +192,7 @@ class TurnToolBridge:
             msg = "A CLI turn can issue only one grant"
             raise RuntimeError(msg)
         expiry = min(expires_at_ns, now_ns + MAX_CLI_GRANT_LIFETIME_NS)
-        raw_token = secrets.token_urlsafe(32)
+        raw_token = f"mrcli_{secrets.token_urlsafe(32)}"
         self._grant = _GrantRecord(hashlib.sha256(raw_token.encode()).digest(), expiry)
         return CliGrant(raw_token=raw_token, expires_at_ns=expiry)
 
@@ -217,6 +217,11 @@ class CliOperationOwner(Protocol):
     """Registered response owner; transport never executes prepared tools."""
 
     owner: CliTurnOwner
+
+    @property
+    def gateway_only(self) -> bool:
+        """Whether the shell's grant is scoped to the isolated gateway listener."""
+        ...
 
     def authenticate(self, raw_token: str, *, now_ns: int) -> CliTurnOwner:
         """Validate the response's ephemeral bearer authority."""
@@ -249,11 +254,11 @@ class CliOperationOwner(Protocol):
         """Idempotently cancel one exact-owner call without requiring a free capacity slot."""
         ...
 
-    def stream_call(self, call_id: str) -> AsyncGenerator[dict[str, object]]:
+    def stream_call(self, call_id: str, *, window: str | None) -> AsyncGenerator[dict[str, object]]:
         """Return the frames of one exact-owner streamed call for its only reader, ending with its receipt."""
         ...
 
-    async def write_stdin(self, call_id: str, seq: int, data: str, *, eof: bool) -> bool:
+    async def write_stdin(self, call_id: str, seq: int, data: str, *, eof: bool, window: str | None) -> bool:
         """Write one numbered base64 chunk to the stdin of a streamed call's command; False once it takes no more."""
         ...
 
@@ -277,8 +282,8 @@ class TurnToolRegistry:
         if owner in self._owners:
             self._owners.remove(owner)
 
-    def resolve(self, authorization: str | None, *, now_ns: int) -> CliOperationOwner:
-        """Resolve bearer only; caller-supplied worker or owner fields are ignored."""
+    def resolve(self, authorization: str | None, *, now_ns: int, allow_gateway_only: bool = True) -> CliOperationOwner:
+        """Resolve a bearer for this listener; caller-supplied worker or owner fields are ignored."""
         if (
             authorization is not None
             and authorization.startswith("Bearer ")
@@ -287,6 +292,8 @@ class TurnToolRegistry:
         ):
             token = authorization.removeprefix("Bearer ")
             for owner in self._owners:
+                if not allow_gateway_only and owner.gateway_only:
+                    continue
                 try:
                     owner.authenticate(token, now_ns=now_ns)
                 except CliAuthenticationError:

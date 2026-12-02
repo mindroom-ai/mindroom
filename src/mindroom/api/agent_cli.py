@@ -42,17 +42,23 @@ if TYPE_CHECKING:
 router = APIRouter(prefix="/api/agent-cli", tags=["agent-cli"])
 
 
-def bind_agent_cli_registry(app: FastAPI, registry: TurnToolRegistry | None) -> None:
+def bind_agent_cli_registry(app: FastAPI, registry: TurnToolRegistry | None, *, gateway: bool = False) -> None:
     """Expose the orchestrator's registry without taking ownership of its lifetime."""
     state = ensure_app_state(app)
     state.agent_cli_registry = registry
+    state.agent_cli_gateway = gateway
 
 
 def _owner(request: Request, *, failure_status: int = 401) -> CliOperationOwner:
-    registry = ensure_app_state(request.app).agent_cli_registry
+    state = ensure_app_state(request.app)
+    registry = state.agent_cli_registry
     try:
         if registry is not None:
-            return registry.resolve(request.headers.get("authorization"), now_ns=time.time_ns())
+            return registry.resolve(
+                request.headers.get("authorization"),
+                now_ns=time.time_ns(),
+                allow_gateway_only=state.agent_cli_gateway,
+            )
     except CliAuthenticationError:
         pass
     raise HTTPException(status_code=failure_status, detail="Agent CLI authority is unavailable")
@@ -155,7 +161,7 @@ async def stream_call(request: Request, call_id: str) -> Response:
     """
     owner = _owner(request)
     try:
-        frames = owner.stream_call(str(UUID(call_id)))
+        frames = owner.stream_call(str(UUID(call_id)), window=request.headers.get(AGENT_CLI_WINDOW_HEADER))
     except CliCallConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
     except (CliAuthenticationError, ValueError):
@@ -197,7 +203,13 @@ async def write_call_stdin(request: Request, call_id: str) -> Response:
     except ValueError:
         raise HTTPException(status_code=422, detail="Invalid stdin chunk") from None
     try:
-        still_open = await owner.write_stdin(call, seq, data, eof=eof)
+        still_open = await owner.write_stdin(
+            call,
+            seq,
+            data,
+            eof=eof,
+            window=request.headers.get(AGENT_CLI_WINDOW_HEADER),
+        )
     except CliAuthenticationError:
         raise HTTPException(status_code=401, detail="Agent CLI authority is unavailable") from None
     except TimeoutError:

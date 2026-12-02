@@ -31,6 +31,7 @@ __all__ = [
     "REDACTION_FAILED",
     "URL_PATTERN",
     "nests_beyond_redaction_depth",
+    "redact_agent_cli_tokens",
     "redact_config_text",
     "redact_log_event",
     "redact_private_keys",
@@ -112,6 +113,8 @@ _PRIVATE_KEY_PATTERN = re.compile(
 # An egress broker token: `mrb1.`, a base64url claims payload (the smallest the broker mints is over 200 characters),
 # and a 43-character HMAC-SHA256, so dotted names such as `mrb1.example.com` stay visible.
 _BROKER_TOKEN_PATTERN = r"mrb1\.[A-Za-z0-9_-]{100,}+\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"  # noqa: S105
+_CLI_TOKEN_PATTERN = r"(?:mrcli_[A-Za-z0-9_-]{32,}+|mrwin_[A-Za-z0-9_-]{24,}+)"  # noqa: S105
+_CLI_TOKEN_RE = re.compile(_CLI_TOKEN_PATTERN)
 _TOKEN_LIKE_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])(?P<token>("
     r"(?:sk|pk)-[A-Za-z0-9._-]+"
@@ -151,7 +154,7 @@ _TOKEN_LIKE_MARKERS = (
 # name or host. Every hidden span is letters, digits, and `._-`; possessive quantifiers and the lookbehind
 # keep matching linear on long runs of token characters.
 _REVIEW_TOKEN_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9_-])(?P<token>"
+    r"(?P<token>(?<![A-Za-z0-9_-])(?:"
     r"(?:sk|pk)-[A-Za-z0-9_-]{16,}+"
     r"|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}+"
     r"|xox[baprs]-[A-Za-z0-9-]{10,}+"
@@ -160,7 +163,7 @@ _REVIEW_TOKEN_PATTERN = re.compile(
     r"|AIza[0-9A-Za-z_-]{30,}+"
     r"|eyJ[A-Za-z0-9_-]{8,}+\.eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]*+"
     rf"|{_BROKER_TOKEN_PATTERN}"
-    r")(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])",
+    rf")(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])|{_CLI_TOKEN_PATTERN})",
 )
 # Only the `sk-` and `pk-` prefixes also start ordinary kebab-case names such as pod, image, or branch
 # names; a generated key has a long run mixing character classes, so those names stay visible.
@@ -196,6 +199,8 @@ _SECRET_KEYS: frozenset[str] = frozenset(
         "client_secret",
         "cookie",
         "id_token",
+        "mindroom_agent_cli_token",
+        "mindroom_agent_cli_window",
         "password",
         "refresh_token",
         "secret",
@@ -760,6 +765,7 @@ def _redact_sensitive_text(value: str, *, max_length: int | None, prose: bool = 
         redacted = _BEARER_TOKEN_PATTERN.sub(redact_phrase_token, redacted)
     if has_api_key_message:
         redacted = _API_KEY_MESSAGE_PATTERN.sub(redact_phrase_token, redacted)
+    redacted = redact_agent_cli_tokens(redacted)
     if has_token:
         redacted = _TOKEN_LIKE_PATTERN.sub(redact_token, redacted)
     if has_assignment:
@@ -808,6 +814,13 @@ def _redact_sensitive_text_fail_closed(value: str, *, max_length: int | None, pr
         return _redact_remembering_unchanged(value, max_length=max_length, prose=prose)
     except Exception:
         return _truncate_text(REDACTION_FAILED, max_length)
+
+
+def redact_agent_cli_tokens(text: str) -> str:
+    """Mask CLI capabilities even when their issuing response is not in scope."""
+    if "mrcli_" not in text and "mrwin_" not in text:
+        return text
+    return _CLI_TOKEN_RE.sub(REDACTED, text)
 
 
 def redact_sensitive_text(value: str, *, max_length: int | None = None) -> str:

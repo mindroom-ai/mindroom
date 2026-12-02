@@ -112,8 +112,8 @@ def _loopback(host: str) -> bool:
         return False
 
 
-def _worker_primary_url(runtime_paths: RuntimePaths) -> str | None:
-    """Return the MindRoom API origin as reached from inside a worker, when it is known.
+def _worker_primary_endpoint(runtime_paths: RuntimePaths) -> tuple[str | None, bool]:
+    """Return the worker-reachable API origin (if known) and whether it is the isolated listener.
 
     An explicit setting wins. Next comes the origin of an isolated script gateway served
     by this primary's gateway-only listener, which also serves the CLI routes to workers
@@ -121,25 +121,36 @@ def _worker_primary_url(runtime_paths: RuntimePaths) -> str | None:
     Docker host alias when it listens on every interface. Raises ValueError for a
     malformed setting.
     """
-    if configured := runtime_paths.env_value(_PRIMARY_URL_ENV):
-        return _safe_origin(configured)
-    gateway = urlsplit((runtime_paths.env_value(_GATEWAY_URL_ENV) or "").strip())
+    configured = runtime_paths.env_value(_PRIMARY_URL_ENV)
     if (
         runtime_paths.env_flag("MINDROOM_SCRIPT_GATEWAY_ISOLATED")
-        and runtime_paths.env_value("MINDROOM_SCRIPT_GATEWAY_PORT")
-        # A path prefix means a proxy in front of the listener, which may not route the CLI routes.
-        and gateway.path.rstrip("/") == "/api/script-gateway"
+        and (runtime_paths.env_value("MINDROOM_SCRIPT_GATEWAY_PORT") or "").strip()
     ):
-        return _safe_origin(f"{gateway.scheme}://{gateway.netloc}")
+        gateway = urlsplit((runtime_paths.env_value(_GATEWAY_URL_ENV) or "").strip())
+        # A path prefix means a proxy in front of the listener, which may not route the CLI routes.
+        if gateway.path.rstrip("/") == "/api/script-gateway":
+            if not configured:
+                return _safe_origin(f"{gateway.scheme}://{gateway.netloc}"), True
+            url = _safe_origin(configured)
+            origin = urlsplit(url)
+            default_port = 443 if origin.scheme == "https" else 80
+            return url, (
+                origin.scheme == gateway.scheme
+                and origin.hostname == gateway.hostname
+                and (origin.port if origin.port is not None else default_port)
+                == (gateway.port if gateway.port is not None else default_port)
+            )
+    if configured:
+        return _safe_origin(configured), False
     api_address = get_api_server_address()
     if api_address is None or _loopback(api_address.host):
-        return None
+        return None, False
     host = api_address.host
     if host in {"0.0.0.0", "::"}:  # noqa: S104
         if worker_backend_kind(runtime_paths) is not WorkerBackendKind.DOCKER:
-            return None
+            return None, False
         host = DOCKER_HOST_ALIAS
-    return _safe_origin(f"http://{f'[{host}]' if ':' in host else host}:{api_address.port}")
+    return _safe_origin(f"http://{f'[{host}]' if ':' in host else host}:{api_address.port}"), False
 
 
 def _worker_problems(runtime_paths: RuntimePaths) -> list[str]:
@@ -156,7 +167,7 @@ def _worker_problems(runtime_paths: RuntimePaths) -> list[str]:
             "the unauthenticated OpenAI-compatible API.",
         )
     try:
-        primary_url = _worker_primary_url(runtime_paths)
+        primary_url, _ = _worker_primary_endpoint(runtime_paths)
     except ValueError:
         problems.append(f"Set `{_PRIMARY_URL_ENV}` to a plain `http(s)://host:port` origin.")
     else:
@@ -229,6 +240,6 @@ def agent_cli_shell_env(
             assert api_address is not None
             base_url = api_address.base_url
         return AgentCliShellEnv(base_url, token, _local_bin_dir(runtime_paths))
-    primary_url = _worker_primary_url(runtime_paths)
+    primary_url, gateway_only = _worker_primary_endpoint(runtime_paths)
     assert primary_url is not None
-    return AgentCliShellEnv(primary_url, token)
+    return AgentCliShellEnv(primary_url, token, gateway_only=gateway_only)

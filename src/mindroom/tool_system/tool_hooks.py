@@ -15,6 +15,7 @@ from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import reduce
+from itertools import islice
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
@@ -51,7 +52,7 @@ from mindroom.oauth.providers import (
     is_oauth_connection_required_result,
     oauth_connection_required_payload,
 )
-from mindroom.redaction import REDACTED
+from mindroom.redaction import REDACTED, redact_agent_cli_tokens
 from mindroom.secret_requests import secret_holder, temporary_secrets
 from mindroom.timing import elapsed_ms_since, emit_timing_event
 from mindroom.tool_jobs.control import job_checkpoint
@@ -623,6 +624,8 @@ def _record_failure(
     error: BaseException,
     timing: ToolCallTiming,
     resolved_context: _ResolvedToolContext,
+    *,
+    text_mask: Callable[[str], str],
 ) -> None:
     """Record and log a failed call; a record that cannot be written never masks the tool's own error."""
     summary_only = tool_call_summary_only()
@@ -632,6 +635,7 @@ def _record_failure(
             arguments={} if summary_only else args,
             error=tool_call_summary(failed=True) if summary_only else error,
             timing=timing,
+            text_mask=text_mask,
             **resolved_context.record_kwargs(),
         )
     except Exception:
@@ -849,7 +853,8 @@ async def _execute_bridge(  # noqa: C901, PLR0915
         await finish("blocked_before_body", timing.result_ready(), error=stopped, blocked=True)
         raise
 
-    masked = _without_given_secrets(func, given)
+    masked_text = _given_secret_masker(given)
+    masked = _without_given_secrets(func, masked_text, mask_structured=bool(given))
 
     async def tool(**kwargs: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
         live, agent_name = resolved_context.current_config, resolved_context.agent_name
@@ -879,7 +884,7 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     except BaseException as error:
         timing.tool_body_ms = elapsed_ms_since(tool_body_started_at, clock=time.perf_counter, ndigits=2)
         ready = timing.result_ready()
-        _record_failure(tool_name, args, error, ready, resolved_context)
+        _record_failure(tool_name, args, error, ready, resolved_context, text_mask=masked_text)
         await finish("error", ready, error=error)
         raise
     timing.tool_body_ms = elapsed_ms_since(tool_body_started_at, clock=time.perf_counter, ndigits=2)
@@ -925,63 +930,141 @@ async def _given_secrets(identity: ToolExecutionIdentity | None, runtime_paths: 
 
 
 def _given_secret_masker(given: Mapping[str, str]) -> Callable[[str], str]:
-    # The longest first, so a value that holds another leaves no tail beside the shorter one's mask.
-    values = sorted(given.values(), key=lambda value: -len(value))
+    if not given:
+        return redact_agent_cli_tokens
+    # Longest first, so a value that holds another leaves no tail beside the shorter one's mask.
+    values = sorted((value for value in given.values() if value), key=len, reverse=True)
 
     def masked_text(text: str) -> str:
-        return reduce(lambda current, value: current.replace(value, REDACTED), values, text)
+        # Recognize CLI capabilities before an exact temporary value can break up a token's spelling.
+        return reduce(lambda current, value: current.replace(value, REDACTED), values, redact_agent_cli_tokens(text))
 
     return masked_text
 
 
 async def mask_given_secret_text(text: str, identity: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> str:
-    """Mask exact copies of active temporary secrets given to the tool's conversation."""
+    """Mask prefixed CLI credentials and exact copies of active secrets."""
     return _given_secret_masker(await _given_secrets(identity, runtime_paths))(text)
+
+
+def _mask_tool_value(value: ToolValue, mask: Callable[[str], str], *, mask_structured: bool) -> ToolValue:
+    content = mask(value.content)
+    structured = _mask_tool_result(value.structured_content, mask, structured=True, mask_structured=mask_structured)
+    if (
+        isinstance(value, ToolOutcome)
+        and (saved := _mask_tool_result(value.saved_output, mask, mask_structured=mask_structured))
+        is not value.saved_output
+    ):
+        return replace(
+            value,
+            content=mask(str(saved)),
+            saved_output=cast("dict[str, object]", saved),
+            structured_content=structured,
+        )
+    if content is not value.content or structured is not value.structured_content:
+        return replace(value, content=content, structured_content=structured)
+    return value
+
+
+def _mask_tool_mapping(
+    result: dict[object, object],
+    mask: Callable[[str], str],
+    *,
+    structured: bool,
+    mask_structured: bool,
+) -> dict[object, object]:
+    # Copy only after the first change; clean JSON results keep their original containers.
+    masked_key = mask if structured else redact_agent_cli_tokens
+    updated = None
+    for index, (key, item) in enumerate(result.items()):
+        safe_key = masked_key(key) if isinstance(key, str) else masked_key(str(key)) if structured else key
+        safe_item = _mask_tool_result(item, mask, structured=structured, mask_structured=mask_structured)
+        if updated is None and (safe_key is not key or safe_item is not item):
+            updated = dict(islice(result.items(), index))
+        if updated is not None:
+            updated[safe_key] = safe_item
+    return result if updated is None else updated
+
+
+def _mask_tool_sequence(
+    result: list[object] | tuple[object, ...],
+    mask: Callable[[str], str],
+    *,
+    structured: bool,
+    mask_structured: bool,
+) -> list[object] | tuple[object, ...]:
+    items = None
+    for index, item in enumerate(result):
+        safe_item = _mask_tool_result(item, mask, structured=structured, mask_structured=mask_structured)
+        if safe_item is not item:
+            if items is None:
+                items = list(result)
+            items[index] = safe_item
+    if items is not None:
+        return tuple(items) if isinstance(result, tuple) and not structured else items
+    if structured and mask_structured and isinstance(result, tuple):
+        return list(result)
+    return result
+
+
+def _mask_tool_result(
+    result: object,
+    mask: Callable[[str], str],
+    *,
+    mask_structured: bool,
+    structured: bool = False,
+) -> object:
+    """Mask result text and, with given secrets, also treat explicit JSON numbers as potential credentials."""
+    if isinstance(result, str):
+        return mask(result)
+    if isinstance(result, ToolValue):
+        return _mask_tool_value(result, mask, mask_structured=mask_structured)
+    if isinstance(result, dict):
+        return _mask_tool_mapping(result, mask, structured=structured, mask_structured=mask_structured)
+    if isinstance(result, list | tuple):
+        return _mask_tool_sequence(result, mask, structured=structured, mask_structured=mask_structured)
+    if structured:
+        if type(result) in (int, float) and mask_structured:
+            text = str(result)
+            redacted = mask(text)
+            if redacted != text:
+                result = redacted
+        elif result is not None and not isinstance(result, (bool, int, float)):
+            result = _mask_tool_result(
+                to_json_compatible(result),
+                mask,
+                structured=True,
+                mask_structured=mask_structured,
+            )
+    return result
 
 
 def _without_given_secrets(
     func: Callable[..., Awaitable[_ToolHookResult]],
-    given: Mapping[str, str],
+    masked_text: Callable[[str], str],
+    *,
+    mask_structured: bool,
 ) -> Callable[..., Awaitable[_ToolHookResult]]:
-    """Return the tool with the exact copies of the conversation's given secrets removed from what it shows.
+    """Mask the conversation's secrets and CLI credentials in what the tool shows, even across replies.
 
     Every call in the conversation is covered, since a later call may read what a command wrote. The call record,
     tool trace, hooks, and callers see masked text and results. Explicit structured results also mask keys and
     numbers; live reply frames see masked progress. Encoded secrets and files written in the workspace are not masked.
     """
-    if not given:
-        return func
-    masked_text = _given_secret_masker(given)
-
-    def masked(result: object, *, structured: bool = False) -> object:
-        if isinstance(result, str) or (structured and type(result) in (int, float)):
-            text = str(result)
-            redacted = masked_text(text)
-            return result if redacted == text else redacted
-        if isinstance(result, ToolValue):
-            structured_content = masked(to_json_compatible(result.structured_content), structured=True)
-            if isinstance(result, ToolOutcome) and result.saved_output is not None:
-                masked_saved = cast("dict[str, object]", masked(result.saved_output))
-                return replace(
-                    result,
-                    content=masked_text(str(masked_saved)),
-                    saved_output=masked_saved,
-                    structured_content=structured_content,
-                )
-            return replace(result, content=masked_text(result.content), structured_content=structured_content)
-        if isinstance(result, dict):
-            return {
-                (masked_text(key) if structured and isinstance(key, str) else key): masked(item, structured=structured)
-                for key, item in result.items()
-            }
-        if isinstance(result, list):
-            return [masked(item, structured=structured) for item in result]
-        return result
 
     async def without_given_secrets(**arguments: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
-        with tool_progress_through(masked_text):
-            result = await func(**arguments)
-        return masked(result)
+        try:
+            with tool_progress_through(masked_text):
+                result = await func(**arguments)
+        except OAuthConnectionRequired:
+            raise
+        except Exception as error:
+            text = str(error)
+            redacted = masked_text(text)
+            if redacted != text:
+                raise RuntimeError(redacted) from None
+            raise
+        return _mask_tool_result(result, masked_text, mask_structured=mask_structured)
 
     return without_given_secrets
 

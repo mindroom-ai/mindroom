@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import re
 import threading
 import time
 from dataclasses import replace
@@ -48,6 +49,8 @@ from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.providers import OAuthConnectionRequired
+from mindroom.redaction import REDACTED
+from mindroom.secret_requests import _TemporarySecrets, secret_holder
 from mindroom.session_ids import create_session_id
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_jobs.execution import agent_tool_middleware
@@ -60,6 +63,7 @@ from mindroom.tool_system.call_record import recording_tool_call_summaries, reco
 from mindroom.tool_system.events import format_tool_started_event
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     detached_tool_scope,
@@ -444,7 +448,7 @@ async def test_tool_hook_bridge_records_failures_without_registered_hooks(tmp_pa
     """The bridge should durably record failures and re-raise the original exception."""
     runtime_context = _tool_runtime_context(tmp_path)
     bridge = tool_policy(HookRegistry.empty(), runtime_paths=runtime_context.runtime_paths)
-    error = ValueError("boom {'api_key': 'secret'} https://alice:secret@example.com/private")
+    error = ValueError("boom {'api_key': 'fixture-credential'} https://alice:fixture-credential@example.com/private")
 
     async def explode(**kwargs: object) -> object:
         del kwargs
@@ -508,8 +512,8 @@ async def test_tool_hook_bridge_records_failures_without_registered_hooks(tmp_pa
         "nested": [{"refresh_token": "***redacted***"}],
         "url": "https://***@example.com/private",
     }
-    assert "secret" not in records[0]["error_message"]
-    assert "secret" not in records[0]["traceback"]
+    assert "fixture-credential" not in records[0]["error_message"]
+    assert "fixture-credential" not in records[0]["traceback"]
 
 
 @pytest.mark.asyncio
@@ -1580,6 +1584,132 @@ async def test_a_sync_tool_call_keeps_its_hooks_on_the_loop_and_its_body_off_it(
     ]
     assert tool_thread_ids[0] != request_thread
     assert ticks
+
+
+@pytest.mark.asyncio
+async def test_a_later_reply_masks_cli_credentials_read_from_a_file(tmp_path: Path) -> None:
+    """The read has no link to the earlier job's CLI lifetime, but still masks its output and progress."""
+    path = tmp_path / "earlier-shell.txt"
+    bearer = "mrcli_" + "a" * 43
+    window = "mrwin_" + "b" * 32
+    path.write_text(f"T{bearer}\nW{window}")
+    expected = f"T{REDACTED}\nW{REDACTED}"
+    clean = {"status": ["saved", 1]}
+
+    async def read_file() -> ToolOutcome:
+        content = path.read_text()
+        report_tool_progress(content)
+        return ToolOutcome(
+            content=content,
+            structured_content={"rows": [clean, {bearer: window}]},
+            saved_output={"preview": content},
+        )
+
+    bridge = tool_policy(HookRegistry.empty())
+    progress: list[str] = []
+    with tool_progress_reporter(progress.append):
+        result = await bridge("read_file", read_file, {})
+
+    assert progress == [expected]
+    assert isinstance(result, ToolOutcome)
+    assert result.content == str({"preview": expected})
+    assert result.saved_output == {"preview": expected}
+    assert result.structured_content == {"rows": [clean, {REDACTED: REDACTED}]}
+    assert isinstance(result.structured_content, dict)
+    assert result.structured_content["rows"][0] is clean
+
+
+@pytest.mark.asyncio
+async def test_tool_progress_masks_a_cli_bearer_before_capping_the_report() -> None:
+    """Neither the primary nor forwarded listener receives a clipped piece of the bearer."""
+    bearer = "mrcli_" + "A" * 43
+    lead = "older output\n" * 800
+    tail = "\n" + "x" * 7979  # Capping the raw report would leave 20 characters of the bearer.
+
+    async def noisy_tool() -> str:
+        report_tool_progress(lead + bearer + tail)
+        return "done"
+
+    bridge = tool_policy(HookRegistry.empty())
+    outer: list[str] = []
+    inner: list[str] = []
+    with tool_progress_reporter(outer.append), tool_progress_reporter(inner.append, forward=True):
+        await bridge("noisy_tool", noisy_tool, {})
+
+    expected = [(lead + REDACTED + tail)[-8000:]]
+    assert inner == expected
+    assert outer == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("given", [True, False], ids=["temporary-secret", "cli-bearer"])
+async def test_chained_tool_errors_are_masked_in_the_durable_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    given: bool,
+) -> None:
+    """A secret in an OS error's filename is absent from the displayed failure and its full traceback."""
+    credential = "fixture-given-secret" if given else "mrcli_" + "a" * 43
+    runtime = _tool_runtime_context(tmp_path)
+    if given:
+        holder = secret_holder(runtime.execution_identity)
+        assert holder is not None
+        store = _TemporarySecrets()
+        store.give(
+            holder,
+            "PASSPHRASE",
+            credential,
+            keep="memory",
+            now=time.time(),
+            storage_root=runtime.runtime_paths.storage_root,
+        )
+        monkeypatch.setattr(tool_hooks, "temporary_secrets", lambda: store)
+    filename = str(tmp_path / f"T{credential}")
+    cause = FileNotFoundError(2, "No such file", filename)
+
+    async def launch() -> str:
+        message = "worker launch failed"
+        raise RuntimeError(message) from cause
+
+    with tool_runtime_context(runtime):
+        outcome = await execute_tool_call(
+            adapt_callable(launch),
+            {},
+            ToolCallContext(run_id="run-1", session_id=_SESSION_ID, call_id="call-1", user_id=None),
+            middleware=(detached_policy(HookRegistry.empty(), runtime_paths=runtime.runtime_paths),),
+        )
+
+    assert outcome.is_error
+    assert outcome.content == "worker launch failed"
+    path = runtime.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
+    record = json.loads(path.read_text())
+    assert record["error_type"] == "RuntimeError"
+    assert f"FileNotFoundError: [Errno 2] No such file: '{tmp_path / f'T{REDACTED}'}'" in record["traceback"]
+    assert credential not in record["traceback"]
+    assert cause.filename == filename
+
+
+@pytest.mark.asyncio
+async def test_a_tool_error_with_an_immutable_message_does_not_leak_a_cli_credential(tmp_path: Path) -> None:
+    """If a custom error ignores args and writable attributes, return a safe failure instead."""
+    capability = "mrwin_" + "a" * 32
+
+    class ImmutableError(ValueError):
+        def __str__(self) -> str:
+            return f"unavailable: {capability}"
+
+    async def unavailable() -> str:
+        raise ImmutableError
+
+    runtime = _tool_runtime_context(tmp_path)
+    bridge = tool_policy(HookRegistry.empty(), runtime_paths=runtime.runtime_paths)
+    with (
+        tool_runtime_context(runtime),
+        pytest.raises(RuntimeError, match=f"unavailable: {re.escape(REDACTED)}") as error,
+    ):
+        await bridge("unavailable", unavailable, {})
+    assert error.value.__suppress_context__
 
 
 @pytest.mark.asyncio
