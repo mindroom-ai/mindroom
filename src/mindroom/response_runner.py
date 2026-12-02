@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import ChainMap
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -200,7 +201,7 @@ if TYPE_CHECKING:
     from mindroom.post_response_effects import PostResponseEffectsDeps
     from mindroom.reply_turn.inbox import InboxResponses
     from mindroom.streaming import StreamInputChunk
-    from mindroom.tool_jobs.conversation import ConversationKey
+    from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -2449,9 +2450,11 @@ class ResponseRunner:
                         existing_event_id=shown_event_id,
                         adopt_existing_placeholder=_shows_placeholder(request),
                         show_tool_calls=runtime.show_tool_calls,
-                        # The live collector dict: the turn driver fills it at terminal settle, before the stream's
-                        # final edit snapshots extra_content, so the ai_run metadata lands on the wire.
-                        extra_content=merge_response_extra_content(run_metadata_content, request.attachment_ids),
+                        # Keep the collector live until the stream snapshots settled metadata for the final edit.
+                        extra_content=ChainMap(
+                            merge_response_extra_content(None, request.attachment_ids) or {},
+                            run_metadata_content,
+                        ),
                         tool_trace_collector=tool_trace,
                         compactions=compactions,
                         streaming_cls=turn.streaming_cls,

@@ -15,6 +15,7 @@ from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.credentials.sync import get_api_key_for_provider
+from mindroom.providers.key_checks import authored_gemini_vertexai
 from mindroom.providers.names import provider_route
 
 if TYPE_CHECKING:
@@ -23,16 +24,17 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
-    "anthropic_auth_header_overrides_key",
     "api_key_env_reference",
     "dashboard_api_key",
+    "env_auth_header_override",
     "gemini_uses_vertexai",
     "missing_model_api_key_provider",
     "model_api_key",
-    "model_has_auth_header_override",
     "model_uses_own_credential",
+    "model_uses_shared_provider_key",
     "model_with_dashboard_key",
     "own_api_key",
+    "process_env_custom_headers",
     "resolve_api_key_reference",
     "unset_api_key_variable",
     "uses_alternative_auth",
@@ -49,6 +51,10 @@ _KEYLESS_ROUTES = frozenset({"bedrock_claude", "claude_code", "codex", "kimi", "
 
 
 _AUTH_HEADERS = frozenset({"authorization", "x-api-key"})
+# The OpenAI SDK routes with model API-key settings, not the Codex CLI credential route.
+_OPENAI_SDK_ROUTES = frozenset(
+    {"openai", "openrouter", "deepseek", "groq", "cerebras", "zai", "llama_cpp", "kimi", "azure"},
+)
 
 
 def dashboard_api_key(model_name: str, runtime_paths: RuntimePaths) -> str | None:
@@ -125,18 +131,9 @@ def resolve_api_key_reference(model_config: ModelConfig, runtime_paths: RuntimeP
 
 
 def gemini_uses_vertexai(model_config: ModelConfig, runtime_paths: RuntimePaths) -> bool:
-    """Return whether a Gemini model runs on Vertex AI.
-
-    The first of these the model sets, to true or false, decides: ``client_params.enterprise``, then
-    ``client_params.vertexai``, as google-genai ranks them, since ``client_params`` wins over every client option, then
-    ``extra_kwargs.vertexai``. Only a model that sets none of them follows ``GOOGLE_GENAI_USE_VERTEXAI``.
-    """
-    extra_kwargs = model_config.extra_kwargs or {}
-    client_params = extra_kwargs.get("client_params") or {}
-    for flag in (client_params.get("enterprise"), client_params.get("vertexai"), extra_kwargs.get("vertexai")):
-        if flag is not None:
-            return bool(flag)
-    return runtime_paths.env_flag("GOOGLE_GENAI_USE_VERTEXAI")
+    """Return whether authored settings or the runtime env select Vertex AI for Gemini."""
+    authored = authored_gemini_vertexai(model_config)
+    return authored if authored is not None else runtime_paths.env_flag("GOOGLE_GENAI_USE_VERTEXAI")
 
 
 def uses_alternative_auth(model_config: ModelConfig, runtime_paths: RuntimePaths) -> bool:
@@ -163,16 +160,44 @@ def model_api_key(model_config: ModelConfig, runtime_paths: RuntimePaths) -> str
     return get_api_key_for_provider(model_config.provider, runtime_paths=runtime_paths)
 
 
-def anthropic_auth_header_overrides_key(runtime_paths: RuntimePaths) -> bool:
-    """Whether a process header replaces the SDK's X-Api-Key; Authorization is sent alongside it."""
-    headers = runtime_paths.process_env.get("ANTHROPIC_CUSTOM_HEADERS", "")
-    return any(line.split(":", 1)[0].strip().casefold() == "x-api-key" for line in headers.splitlines() if ":" in line)
+def process_env_custom_headers(
+    route: str,
+    runtime_paths: RuntimePaths,
+    client_params: object = None,
+) -> tuple[str | None, list[tuple[str, str]] | None]:
+    """Read the SDK's process-only header variable, preserving duplicates; a placeholder is unreadable."""
+    explicit_provider = isinstance(client_params, Mapping) and client_params.get("provider") is not None
+    if route == "anthropic":
+        variable = "ANTHROPIC_CUSTOM_HEADERS"
+    elif route in _OPENAI_SDK_ROUTES and not explicit_provider:
+        variable = "OPENAI_CUSTOM_HEADERS"
+    else:
+        return None, []
+    raw = runtime_paths.process_env.get(variable, "")
+    if ENV_PLACEHOLDER_PATTERN.fullmatch(raw.strip()):
+        return variable, None
+    headers = []
+    for line in raw.split("\n"):
+        name, colon, value = line.partition(":")
+        if colon and (name := name.strip()):
+            headers.append((name, value.strip()))
+    return variable, headers
 
 
-def model_has_auth_header_override(model: ModelConfig) -> bool:
+def env_auth_header_override(route: str, runtime_paths: RuntimePaths, client_params: object = None) -> str | None:
+    """Name the process variable that replaces the key on the wire, if any."""
+    variable, headers = process_env_custom_headers(route, runtime_paths, client_params)
+    auth = "x-api-key" if route == "anthropic" else "authorization"
+    return variable if any(name.casefold() == auth for name, _ in headers or ()) else None
+
+
+def _model_has_auth_header_override(model: ModelConfig) -> bool:
     """Return whether configured headers can replace the model's provider key."""
     settings = model.extra_kwargs or {}
-    client = settings.get("client_params") or {}
+    raw_client = settings.get("client_params")
+    if raw_client is not None and not isinstance(raw_client, Mapping):
+        return True
+    client = raw_client if raw_client is not None else {}
     request = settings.get("request_params") or {}
     layers = (
         settings.get("default_headers"),
@@ -193,17 +218,28 @@ def model_has_auth_header_override(model: ModelConfig) -> bool:
 def model_uses_own_credential(model_name: str, model_config: ModelConfig, runtime_paths: RuntimePaths) -> bool:
     """Return whether a model authenticates without the provider's shared key.
 
-    Its own credential is a key in config (``own_api_key``), an auth header override, a provider's alternative credential
-    such as Anthropic's ``auth_token``, or the key saved for the model in the dashboard
-    (``model:<name>``). Reading the dashboard key raises ``OSError`` or ``ValueError`` when the
-    credential store cannot be opened.
+    This includes a key in config (``own_api_key``), a provider's alternative credential such as Anthropic's
+    ``auth_token``, Anthropic's process-level X-Api-Key override, or a dashboard key for the model (``model:<name>``).
+    Reading the dashboard key raises ``OSError`` or ``ValueError`` if the store cannot be opened. Keyed OpenAI routes
+    still need a key to build their clients even when a process-level Authorization header replaces it on the wire.
     """
-    if provider_route(model_config.provider) == "anthropic" and anthropic_auth_header_overrides_key(runtime_paths):
-        return True
+    route = provider_route(model_config.provider)
     return bool(
-        own_api_key(model_config)
+        (route == "anthropic" and env_auth_header_override(route, runtime_paths))
+        or own_api_key(model_config)
         or uses_alternative_auth(model_config, runtime_paths)
         or dashboard_api_key(model_name, runtime_paths),
+    )
+
+
+def model_uses_shared_provider_key(model_name: str, model_config: ModelConfig, runtime_paths: RuntimePaths) -> bool:
+    """Return whether the model reads the shared provider key without overriding it."""
+    route = provider_route(model_config.provider)
+    client_params = (model_config.extra_kwargs or {}).get("client_params")
+    return not (
+        _model_has_auth_header_override(model_config)
+        or env_auth_header_override(route, runtime_paths, client_params)
+        or model_uses_own_credential(model_name, model_config, runtime_paths)
     )
 
 

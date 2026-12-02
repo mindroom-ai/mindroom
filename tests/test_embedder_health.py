@@ -10,6 +10,7 @@ import httpx
 import pytest
 from openai import APIConnectionError, APIStatusError, AuthenticationError, PermissionDeniedError
 
+import mindroom.knowledge.refresh_runner as refresh_runner_module
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
@@ -34,6 +35,7 @@ from mindroom.embeddings.factory import create_configured_embedder
 from mindroom.embeddings.health_state import reset_embedder_health_generation
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.knowledge_test_support import run_refresh_child_in_process
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -417,6 +419,33 @@ async def test_check_embedder_health_skips_probe_when_not_in_use(
     await check_embedder_health(_config(memory="none"), _runtime_paths(tmp_path), reason="startup")
 
     assert get_embedder_failure() is None
+
+
+@pytest.mark.asyncio
+async def test_files_refresh_does_not_probe_after_embedder_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Publishing a file listing doesn't exercise the embedder used by other features."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "note.md").write_text("A file to list", encoding="utf-8")
+    config = _config(memory={"backend": "mem0"}, knowledge_bases={"docs": {"path": str(docs), "mode": "files"}})
+    capture_embedder_health_recorder().record(EMBEDDER_AUTH_FAILED_DETAIL)
+    probe = MagicMock(return_value=None)
+    monkeypatch.setattr(embedder_health, "probe_embedder", probe)
+    monkeypatch.setattr(refresh_runner_module, "_run_refresh_child", run_refresh_child_in_process)
+
+    result = await refresh_runner_module.refresh_knowledge_binding_in_subprocess(
+        "docs",
+        config=config,
+        runtime_paths=_runtime_paths(tmp_path),
+    )
+
+    assert result.index_published
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
+    probe.assert_not_called()
+    assert get_embedder_failure() == EMBEDDER_AUTH_FAILED_DETAIL
 
 
 @pytest.mark.asyncio

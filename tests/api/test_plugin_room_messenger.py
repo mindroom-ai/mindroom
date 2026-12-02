@@ -148,7 +148,7 @@ def _router(config: Config, client: SimpleNamespace, name: str = ROUTER_AGENT_NA
         hook_context=support,
         admission_gate=gate,
         # A bot whose admission closed is stopping: nothing waits for it to reopen.
-        admission_fence=partial(admitted_response_decision, gate, AsyncMock(return_value=False)),
+        new_work_admission_fence=partial(admitted_response_decision, gate, AsyncMock(return_value=False)),
     )
 
 

@@ -18,7 +18,12 @@ from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.constants import COMPACTIONS_CONTENT_KEY, STREAM_STATUS_APPROVAL_PENDING, STREAM_STATUS_KEY
+from mindroom.constants import (
+    COMPACTIONS_CONTENT_KEY,
+    STREAM_STATUS_APPROVAL_PENDING,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+)
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import (
     ApprovalFailure,
@@ -47,9 +52,16 @@ from mindroom.reply_presentation import (
     note_segment,
     render_body,
 )
+from mindroom.reply_scope import current_span
 from mindroom.response_sources import Unclaimed, UnclaimedReason
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt, ResponsePausedForApproval
-from mindroom.tool_system.events import StructuredStreamChunk, ToolTraceEntry
+from mindroom.streaming import StreamingResponse
+from mindroom.tool_system.events import (
+    CollectedStreamPresentation,
+    StructuredStreamChunk,
+    ToolTraceEntry,
+    message_tool_trace,
+)
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context, tool_runtime_context
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from tests.agent_tool_helpers import tool_policy
@@ -67,6 +79,7 @@ from tests.conftest import (
 from tests.fakes.scripted_model import ScriptedModel, calls, tool_call
 from tests.history_helpers import seed_pending_idle_compaction
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
+from tests.streaming_metadata_helpers import stream_status, visible_content
 from tests.test_reply_records_turns import (
     _admit_edit,
     _coalesced_turn,
@@ -87,7 +100,9 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.event_journal import MatrixDelivery
     from mindroom.message_target import MessageTarget
+    from mindroom.reply_presentation import Presentation
     from mindroom.reply_turn.request import ResponseRequest
+    from mindroom.streaming import ProgressPublisher
     from tests.runtime_fakes import ReadyRuntime
 
 pytestmark = pytest.mark.asyncio
@@ -840,21 +855,60 @@ async def test_a_chained_pause_pauses_the_resume_span_and_the_next_resume_answer
         assert _sent_bodies(bot) == ["Thinking...", "Reading document", "Reading the second document", "Both read."]
 
 
-async def test_a_resume_keeps_what_earlier_spans_showed_in_its_final_answer(tmp_path: Path) -> None:
-    """A replay that paused continues below the stopped attempt it showed; its progress and answer keep that above it."""
+async def test_a_resume_records_each_edit_below_earlier_work(tmp_path: Path) -> None:  # noqa: PLR0915
+    """Two edits with the same body keep their own trace and team state, and the earlier span appears once."""
     earlier = Segment(kind="answer", text="Earlier partial", span_id="earlier-span")
     resuming = False
+    first_captured = asyncio.Event()
+    release_first = asyncio.Event()
 
     async def streaming(*_args: object, **_kwargs: object) -> bool:
         # The paused answer was blocking; the resume streams its progress.
         return resuming
 
-    async def resume_with_progress(*_args: object, progress: object = None, **_kwargs: object) -> CompletedApprovalRun:
+    async def pausing_on_its_call(*_args: object, **_kwargs: object) -> AsyncIterator[object]:
+        yield "Reading document"
+        yield ToolStarted(ReportedCall("call-run-1", "read_document", {}))
+        raise ResponsePausedForApproval(_paused())
+
+    async def resume_with_progress(
+        *_args: object,
+        progress: ProgressPublisher | None = None,
+        **_kwargs: object,
+    ) -> CompletedApprovalRun:
         assert progress is not None
-        await progress(StructuredStreamChunk(content="Reading document, then more"))  # type: ignore[operator]
+        handle = current_span()
+        assert handle is not None
+        collected = CollectedStreamPresentation(show_tool_calls=True, replaces_text=True)
+        call = ReportedCall("resumed-call", "read_document", {})
+        collected.start_tool(call)
+        # A structured document can change the trace without changing the body.
+        collected.show_text("Reading document, then more")
+        steps = ["running"]
+        chunk = StructuredStreamChunk(collected.response_text, collected.tool_trace, {"steps": steps})
+        await progress(chunk)
+        try:
+            await asyncio.wait_for(first_captured.wait(), timeout=5)
+            running = collected.tool_trace[0]
+            collected.complete_tool(replace(call, result="read"))
+            assert running is collected.tool_trace[0]
+            steps.append("completed")
+            await progress(chunk)
+            handle.ai_run_progress.set_workflow_progress({"version": 1, "tools": {"count": 1}})
+        finally:
+            release_first.set()
         return CompletedApprovalRun("Approved answer.", {})
 
+    direct_transport_allowed = StreamingResponse._direct_transport_allowed
+
+    async def hold_first_captured_edit(streaming: StreamingResponse) -> bool:
+        if resuming and not first_captured.is_set():
+            first_captured.set()
+            await asyncio.wait_for(release_first.wait(), timeout=5)
+        return await direct_transport_allowed(streaming)
+
     async with _approval_bot(tmp_path, requires_human=False) as bot:
+        bot.config.defaults.show_tool_calls = True
         runtime_type = type(bot._reply_runtime)
         claim = runtime_type.claim_approval_resume
         runner = unwrap_extracted_collaborator(bot._response_runner)
@@ -876,31 +930,50 @@ async def test_a_resume_keeps_what_earlier_spans_showed_in_its_final_answer(tmp_
             await bot._reply_runtime.store.replies.update((await _reply(bot)).reply_id, below_earlier)
             return await claim(runtime, *args, **kwargs)  # type: ignore[arg-type]
 
-        recorded: list[str] = []
+        recorded: list[Presentation] = []
         write_ahead = ReplyStore.write_ahead
 
         async def record_write_ahead(store: ReplyStore, **kwargs: object) -> object:
-            recorded.append(str(kwargs["shown"]))
+            recorded.append(decode_presentation(str(kwargs["shown"])))
             return await write_ahead(store, **kwargs)  # type: ignore[arg-type]
 
         with (
             patch.object(runtime_type, "claim_approval_resume", claim_below_an_earlier_attempt),
             patch_response_runner_module(
-                stream_agent_response=_pausing_stream(_paused()),
+                stream_agent_response=pausing_on_its_call,
                 should_use_streaming=AsyncMock(side_effect=streaming),
                 typing_indicator=_noop_typing,
             ),
             patch.object(type(runner.approvals), "_continue_entity_call", AsyncMock(side_effect=resume_with_progress)),
             patch.object(ReplyStore, "write_ahead", record_write_ahead),
+            patch.object(StreamingResponse, "_direct_transport_allowed", hold_first_captured_edit),
         ):
             await runner.generate_response(_plain_request(_target()))
 
-        progress, final = _sent_bodies(bot)[-2:]
-        assert progress.startswith("Earlier partial")
-        assert "Reading document, then more" in progress
-        # What each progress edit records holds the earlier work once, as Matrix shows it.
-        assert recorded
-        assert all(render_body(decode_presentation(shown))[0].count("Earlier partial") == 1 for shown in recorded)
+        first, second, final = _sent_bodies(bot)[-3:]
+        assert first == second
+        assert first.startswith("Earlier partial")
+        assert first.endswith("Reading document, then more")
+        edits = [
+            visible_content(call.kwargs["content"])
+            for call in bot.client.room_send.await_args_list
+            if stream_status(call.kwargs["content"]) == STREAM_STATUS_STREAMING
+        ]
+        for shown, content, trace_type, state in zip(
+            recorded,
+            edits,
+            ("tool_call_started", "tool_call_completed"),
+            (["running"], ["running", "completed"]),
+            strict=True,
+        ):
+            body, trace = render_body(shown)
+            assert body == content["body"] == first
+            assert body.count("Earlier partial") == 1
+            assert list(trace) == message_tool_trace(content)
+            assert [entry.type for entry in trace] == [trace_type]
+            assert shown.segments[-1].team_state == {"steps": state}
+            assert shown.ai_run is not None
+            assert shown.ai_run["tools"] == {"count": 1}
         assert final.startswith("Earlier partial")
         assert final.endswith("Approved answer.")
         reply = await _reply(bot)

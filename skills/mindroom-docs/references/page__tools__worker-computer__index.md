@@ -140,9 +140,8 @@ Expose only this gateway; the worker's display has no public listener.
 
 ## Watch, take control, and resume
 
-<video controls playsinline preload="metadata" aria-label="A user watches the agent's browser, takes control, and hands it back" style="width: 100%" poster="https://github.com/user-attachments/assets/f22ef271-53a8-4000-950c-28b2344de13b" data-poster-light="https://github.com/user-attachments/assets/f22ef271-53a8-4000-950c-28b2344de13b" data-poster-dark="https://github.com/user-attachments/assets/be8be64a-6b82-453f-b294-c888bc8bcda0">
-  <source src="https://github.com/user-attachments/assets/5fc87c49-f21b-4a23-8eeb-d66becd2289c" type="video/mp4" media="(prefers-color-scheme: dark)">
-  <source src="https://github.com/user-attachments/assets/db2b13b5-35c0-4b15-bbc9-93dec148f666" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="An agent drives a browser in its own worker; the user takes control and hands it back" style="width: 100%" poster="https://github.com/user-attachments/assets/cfec9c31-b647-48e6-a8ba-4baeaa56d79c">
+  <source src="https://github.com/user-attachments/assets/6fbc2440-7954-40f1-b483-071352a484c2" type="video/mp4">
 </video>
 
 - **Watch** shows the worker's desktop and its browser without input rights.

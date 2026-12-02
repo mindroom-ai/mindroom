@@ -12,8 +12,6 @@ from functools import partial
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from pydantic import StrictFloat  # noqa: TC002 - the tool's runtime schema uses this annotation.
-
 from mindroom import monty_runtime
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
@@ -23,6 +21,7 @@ from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
 from mindroom.custom_tools.job import is_job_function
 from mindroom.delegation.state import is_delegate_toolkit_function
 from mindroom.logging_config import get_logger
+from mindroom.mcp.errors import MCPToolCallError
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallStep,
@@ -43,6 +42,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, BoundToolRun, ToolOutcome
+from mindroom.tool_system.tool_hooks import mask_given_secret_text
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -57,6 +57,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+_COMPUTE_TIMEOUT_SECONDS = 30.0
 _MAX_CALLS = 64
 _UNAVAILABLE = "Code Mode requires an authenticated native agent run with `code_mode` enabled."
 _BLOCKED_TOOLKITS = {
@@ -64,7 +65,7 @@ _BLOCKED_TOOLKITS = {
     "filesystem",
     "python_sandbox",  # Both Monty toolkits share a semaphore; the guest already holds a slot.
     "shell",
-    "workflow_peers",  # A script timeout catches cancellation and can leave the agent running outside its yielded slot.
+    "workflow_peers",  # Native workflow waits can yield the agent's workflow slot.
 }
 _BLOCKED_FUNCTIONS = {
     ("daytona", "daytona_run"),
@@ -210,6 +211,20 @@ def _guest_definition(binding: PreparedAgentToolBinding) -> dict[str, object]:
     return result
 
 
+async def _guest_failure(event: AgentToolCallStep, catalog: PreparedAgentToolCatalog) -> str | None:
+    outcome = event.structured
+    error = outcome.error if outcome is not None else None
+    if isinstance(error, MCPToolCallError):
+        text, limit = str(error), 2000  # Leave room for the input schema MCP may append.
+    elif error is None and event.call.is_error and event.call.result:
+        # Mask before truncation, including when the reported call only holds a preview.
+        text, limit = (outcome.failure_text if outcome is not None else event.call.result), 500
+    else:
+        return None  # Arbitrary host exceptions are not guest-visible.
+    masked = await mask_given_secret_text(text, catalog.effective_execution_identity, catalog.runtime_paths)
+    return redact_sensitive_text(masked, max_length=limit)
+
+
 class _ScriptCalls:
     """One script's host helpers. Only call names and statuses reach the automatic summary."""
 
@@ -268,6 +283,13 @@ class _ScriptCalls:
             return False
         return True
 
+    async def _available_bindings(self, toolkit: str) -> list[PreparedAgentToolBinding]:
+        return [
+            binding
+            for binding in self.catalog.bindings()
+            if binding.key.toolkit == toolkit and await self._available(binding)
+        ]
+
     async def _invoke(self, index: int, toolkit: object, function: object, arguments: object) -> object:
         self.calls[index] = "invalid", "failed"
         key = ToolKey(_name(toolkit), _name(function))
@@ -311,13 +333,18 @@ class _ScriptCalls:
                                     return result
                                 failure = f"Tool {name} returned data Code Mode cannot use. Call it directly instead."
                                 break
-                        # Forward deliberate tool failures and admission refusals, never host exceptions.
-                        if event.call.is_error and event.call.result and (outcome is None or outcome.error is None):
-                            failure = redact_sensitive_text(event.call.result, max_length=500)
+                        failure = await _guest_failure(event, self.catalog) or failure
                         break
         except (PermissionError, UnknownToolError):
             self.calls[index] = "unavailable", "failed"
-            failure = "This tool is not available to Code Mode in this run."
+            # Unknown and refused calls must expose the same live-authorized surface.
+            if available := sorted(binding.key.function for binding in await self._available_bindings(key.toolkit)):
+                failure = f"This tool is not available to Code Mode in this run; available functions in {key.toolkit!r}: {', '.join(available)}."
+            else:
+                failure = (
+                    "This tool is not available to Code Mode in this run. "
+                    "Use list_tools() or search_tools(query) to see available tools."
+                )
         except Exception as exc:
             # Host exceptions may contain credentials or guest payloads.
             logger.warning(
@@ -407,11 +434,7 @@ class _ScriptCalls:
             binding = await self.catalog.bind(ToolKey(toolkit, _name(function)))
             await self._authorize(binding)
             return _guest_definition(binding)
-        return [
-            _guest_definition(binding)
-            for binding in self.catalog.bindings()
-            if binding.key.toolkit == toolkit and await self._available(binding)
-        ]
+        return [_guest_definition(binding) for binding in await self._available_bindings(toolkit)]
 
     def summary(self) -> str:
         counts = Counter(self.calls)
@@ -434,8 +457,16 @@ async def _drive(snapshot: monty.AsyncSnapshot, calls: _ScriptCalls) -> object:
 
     async def reply(request: monty.AsyncFunctionSnapshot) -> monty.ExternalResult:
         helper_name = str(request.function_name)
-        if request.object_id is not None or (helper := helpers.get(helper_name)) is None:
+        if request.object_id is not None:
             return {"exception": NameError("Unknown Code Mode function.")}
+        if (helper := helpers.get(helper_name)) is None:
+            if helper_name == "call_tool":
+                hint = "Inside Code Mode use tool('toolkit.function', **kwargs), not call_tool."
+            elif helper_name == "__import__":
+                hint = "Use normal 'import <module>' syntax (e.g. 'import json'), not '__import__'."
+            else:
+                hint = f"Available helpers: {', '.join(helpers)}."
+            return {"exception": NameError(f"Unknown Code Mode function {helper_name!r}. {hint}")}
         try:
             return {"return_value": await helper(*request.args, **request.kwargs)}
         except RuntimeError as exc:
@@ -470,21 +501,19 @@ class CodeModeTools(Toolkit):
         return replace(function, bind_run=_bind_code_mode_run)
 
     @tool
-    async def code_mode(self, code: str, timeout: StrictFloat | None = None) -> ToolOutcome:  # noqa: ASYNC109
-        """Compose offered tools and process their results in sandboxed Python. Only prints and the final value are shown.
+    async def code_mode(self, code: str) -> ToolOutcome:
+        """Use sandboxed Python for pagination, parallel calls, or filtering large tool results. Only prints and the final value are shown.
 
-        Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs). Failed calls raise RuntimeError.
+        Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs); action-dispatched <toolkit>(action=...) tools repeat toolkit as function. Failed calls raise RuntimeError.
         Tools may return structured dicts or lists, or JSON strings you can parse with json.loads(...) when needed.
         Discover callable tools with list_tools(limit=100, offset=0), search_tools(query, toolkit=None, limit=20), and
         describe_tool(toolkit, function=None). The latter returns one schema for a function or a list for a toolkit.
         batch(calls, max_concurrent=8) runs a list of (toolkit, function, kwargs) triples concurrently, returning one
         {"ok": True, "result": ...} or {"ok": False, "error": ...} per item in input order. Failures don't undo other calls.
-        No direct OS access, shell, or approval-gated tools. Timeout is in seconds (default 30, maximum 120).
+        No direct OS access, shell, or approval-gated tools.
         """
-        if error := monty_runtime.sandbox_input_error(code, timeout, label="Code Mode"):
+        if error := monty_runtime.sandbox_input_error(code, None, label="Code Mode"):
             return ToolOutcome(content=error, is_error=True)
-        if timeout is not None and timeout > 120:
-            return ToolOutcome(content="Code Mode timeout must be at most 120 seconds.", is_error=True)
         code_session = _SESSION.get()
         if code_session is None:
             return ToolOutcome(content=_UNAVAILABLE, is_error=True)
@@ -501,8 +530,12 @@ class CodeModeTools(Toolkit):
         calls = _ScriptCalls(code_session.host, catalog, target)
         error, value, worker_failed = "", None, False
         try:
-            limit = 30.0 if timeout is None else timeout
-            async with monty_runtime.monty_checkout("Code Mode", limit, 64 * 1024**2) as session:
+            async with monty_runtime.monty_checkout(
+                "Code Mode",
+                _COMPUTE_TIMEOUT_SECONDS,
+                64 * 1024**2,
+                wall_timeout=None,
+            ) as session:
                 value = await _drive(await session.feed_start(code, print_callback=calls.collect_print), calls)
         except (ImportError, FileNotFoundError):
             return ToolOutcome(

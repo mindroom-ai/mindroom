@@ -8,7 +8,7 @@ private let desktopShellApprovalArmingDelay = Duration.seconds(1)
 struct DesktopShellApprovalView: View {
     @ObservedObject var store: DesktopControlStore
     @State private var confirmation: DesktopShellConfirmation?
-    @State private var armedRequestID: String?
+    @State private var armedApprovalID: String?
 
     var body: some View {
         AppSectionCard {
@@ -39,7 +39,7 @@ struct DesktopShellApprovalView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { confirmation in
-            Text(store.status.shellAutoApprovalScope(confirmation.approval))
+            Text(store.status.shellAutoApprovalScope(confirmation.approval, for: confirmation.request))
         }
     }
 
@@ -69,6 +69,9 @@ struct DesktopShellApprovalView: View {
             }
             detail("Agent", request.displayAgentName)
             detail("Requester", request.displayRequesterID)
+            if let controller = store.status.controllerLabel(for: request) {
+                detail("Controller", controller)
+            }
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 let remaining = max(0, Int(request.expiresAtMilliseconds / 1000 - context.date.timeIntervalSince1970))
                 Text("Expires in \(desktopDurationLabel(remaining)). It runs with your macOS account's access, not only inside the working folder.")
@@ -78,22 +81,23 @@ struct DesktopShellApprovalView: View {
                 Button("Reject") { store.decideShell(request, .reject) }
                 Button("Approve Once") { store.decideShell(request, .approveOnce) }
                     .buttonStyle(.borderedProminent)
-                    .disabled(armedRequestID != request.requestID)
+                    .disabled(armedApprovalID != request.approvalID)
                 Menu("Approve & Allow…") {
                     ForEach(DesktopShellAutoApproval.choices) { approval in
                         Button(approval.title) { confirmation = DesktopShellConfirmation(request: request, approval: approval) }
                     }
                 }
                 .fixedSize()
-                .disabled(armedRequestID != request.requestID)
+                .disabled(armedApprovalID != request.approvalID)
                 Spacer()
                 revokeButton
             }
         }
         // A click aimed at the previous request, or made just as this one appears, must not approve it.
-        .task(id: request.requestID) {
+        .task(id: request.approvalID) {
+            armedApprovalID = nil
             try? await Task.sleep(for: desktopShellApprovalArmingDelay)
-            if !Task.isCancelled { armedRequestID = request.requestID }
+            if !Task.isCancelled { armedApprovalID = request.approvalID }
         }
     }
 
@@ -209,7 +213,7 @@ private struct DesktopShellConfirmation: Identifiable {
     let request: DesktopShellRequest?
     let approval: DesktopShellAutoApproval
 
-    var id: String { "\(request?.requestID ?? "grant")-\(approval.title)" }
+    var id: String { "\(request?.approvalID ?? "grant")-\(approval.title)" }
 
     var title: String {
         let duration = approval == .untilStopped ? "until you stop it" : "for \(approval.title.lowercased())"

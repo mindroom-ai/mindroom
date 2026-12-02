@@ -16,7 +16,7 @@ from mindroom.config.models import fallback_references
 from mindroom.config.resolution import memory_backend, memory_search, team_memory_backend
 from mindroom.embeddings.embedder_health import semantic_embedder_configured
 from mindroom.matrix_identifiers import authored_rooms_match
-from mindroom.providers.names import provider_route
+from mindroom.providers.key_checks import authored_gemini_upload_endpoint, authored_model_endpoint
 from mindroom.reactive_triggers.store import active_triage_judgments
 from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolFileAccess, is_ai_service_tool
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.judgment import JudgmentConfig
     from mindroom.config.main import Config
-    from mindroom.config.models import CompactionConfig, ModelConfig
+    from mindroom.config.models import CompactionConfig
     from mindroom.config.participation import ParticipationConfig
     from mindroom.config.voice import SpeechServiceConfig
     from mindroom.tool_system.declarations import ToolMetadata
@@ -71,22 +71,7 @@ def _host(value: object) -> str:
     return f"{endpoint.scheme}://{authority}" + (f":{port}" if port is not None else "")
 
 
-def _model_host(model: ModelConfig) -> object:
-    settings = model.extra_kwargs or {}
-    client = settings.get("client_params") or {}
-    route = provider_route(model.provider)
-    if route == "google":
-        options = client.get("http_options")
-        return (options.get("base_url") or options.get("baseUrl")) if isinstance(options, dict) else None
-    if route == "ollama":
-        return client.get("host") or model.host
-    if route in {"claude_code", "github_copilot", "synthetic"}:
-        return None
-    endpoint = (client.get("azure_endpoint") or settings.get("azure_endpoint")) if route == "azure" else None
-    return endpoint or client.get("base_url") or settings.get("base_url")
-
-
-def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any]]:
+def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any] | _Warning]:
     target = use.target
     if target is None or (isinstance(target, str) and target not in config.models):
         return
@@ -103,25 +88,28 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any]]:
     for i, (site, ref) in enumerate(refs):
         if isinstance(ref, str):
             model = config.models[ref]
-            dest, provider, tags, host = f"models.{ref}", model.provider, model.tags, _model_host(model)
+            dest, provider, tags = f"models.{ref}", model.provider, model.tags
+            host = _host(authored_model_endpoint(model))
+            if (upload := authored_gemini_upload_endpoint(model)) is not None and (client := _host(upload[1])) != host:
+                mode = "Gemini Developer API" if upload[0] is False else "when using the Gemini Developer API,"
+                yield _Warning(f"{site}: {dest} sends generation requests to {host}; {mode} file uploads use {client}.")
         else:
-            dest, provider, tags, host = ref
+            dest, provider, tags, endpoint = ref
+            host = _host(endpoint)
         error = check_tags_allowed(config.ai_policy, purpose=use.purpose, destination=dest, tags=tags)
         if primary_blocked:
             verdict = "UNREACHED"
         elif error is None:
             verdict = "ALLOW"
-        elif i:
-            verdict = "EXCLUDED"
         else:
-            verdict = "EXCLUDED" if use.fallback_of else "BLOCK"
-            primary_blocked = True
+            verdict = "EXCLUDED" if i or use.fallback_of else "BLOCK"
+            primary_blocked = not i
         yield {
             "site": site,
             "purpose": use.purpose,
             "destination": dest,
             "provider": provider,
-            "host": _host(host),
+            "host": host,
             "tags": tags,
             "verdict": verdict,
             "hint": error.hint if error else None,
@@ -462,6 +450,9 @@ def audit_ai_policy(
             egress[site] = kind
             continue
         for row in _rows(config, use):
+            if isinstance(row, _Warning):
+                findings.append(("warning", row.message))
+                continue
             verdict, dest, hint = row["verdict"], row["destination"], row["hint"] or ""
             if verdict == "BLOCK":
                 findings.append(("warning", f"{row['site']}: {dest} is blocked for {use.purpose}. {hint}".rstrip()))

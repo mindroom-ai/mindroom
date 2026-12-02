@@ -27,6 +27,10 @@ Related tools documented elsewhere:
 
 ## [`delegate`]
 
+<video controls playsinline preload="metadata" aria-label="One agent hands two checks to two other agents, they run in parallel with live usage, and one brief comes back" style="width: 100%" poster="https://github.com/user-attachments/assets/661c0954-4dad-469f-a74b-0f1f05c30bfc">
+  <source src="https://github.com/user-attachments/assets/c7205856-98ff-4b11-a8ff-7dee91b04dc1" type="video/mp4">
+</video>
+
 `delegate` gives an agent `run_subagent` and `continue_subagent`, which run another configured agent in a fresh session and return its answer inside the same tool call.
 Use it when the caller needs a specialist's result before continuing; use [`matrix_message`](matrix-message.md#agent-conversations) for a conversation that should be visible in Matrix.
 With [background jobs](#background-jobs) enabled, managed calls accept `background_after`, a child that needs approval posts its own cards from its job, and detached children may overlap.
@@ -366,6 +370,7 @@ Enabling background jobs reserves the function name `job`; custom and plugin too
 | `collect` | Return and acknowledge every ended job of the conversation that the caller may see. |
 
 Omit `wait_timeout` to wait until completion instead of polling: MindRoom automatically wakes the caller on a newer user message or blocker.
+`job(action="wait")` and the default job handle withhold output and mark `"access": "pending"` while MindRoom is still verifying access.
 
 Each summary contains at most 500 characters; `summary_truncated` reports whether text was clipped, while `wait` retrieves the complete stored result.
 A running job's `progress` is the last 2,000 characters a tool reported, such as the last lines of a shell command's output or what a subagent is saying and which tools it calls, each as a line such as `Calling run_shell_command (started 14:03:27 UTC)`, so you can tell how long a call has been running.

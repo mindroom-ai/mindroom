@@ -24,26 +24,10 @@ from typing import TYPE_CHECKING, Any
 import nio
 
 from mindroom.constants import (
-    ATTACHMENT_IDS_KEY,
-    AUTOMATION_ORIGIN_KEY,
-    MID_TURN_MODE_KEY,
-    ORIGINAL_SENDER_KEY,
-    PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
-    PER_FIRE_THREAD_ROOT_KEY,
     ROUTE_EVENT_TYPE,
-    ROUTE_HAS_MEDIA_KEY,
     ROUTE_PROMPT_FILE_KEY,
-    ROUTE_PROMPT_STRUCTURED_KEY,
-    ROUTE_REVISION_KEY,
-    ROUTE_TEAM_OWNER_KEY,
-    ROUTE_TOO_LARGE_KEY,
-    ROUTE_VOICE_TRANSCRIPTS_KEY,
-    SCHEDULED_HISTORY_LIMIT_KEY,
-    SCHEDULED_MODEL_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,
     SOURCE_KIND_KEY,
-    VOICE_RAW_AUDIO_FALLBACK_KEY,
-    VOICE_TRANSCRIPT_KEY,
 )
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
@@ -55,7 +39,6 @@ from mindroom.event_journal import (
     SemanticConsumer,
 )
 from mindroom.logging_config import get_logger
-from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 from mindroom.matrix.journal_ingress import (
     TEXTUAL_MESSAGE_EVENT_TYPE,
     JournalCorruptionError,
@@ -64,12 +47,14 @@ from mindroom.matrix.journal_ingress import (
 from mindroom.matrix.media import MATRIX_MEDIA_EVENT_TYPES, MatrixMediaEvent
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.pending_event_worker import PendingEventWorker
+from mindroom.router.route_event import ROUTE_CONTEXT_KEYS, parse_route_payload
 from mindroom.runtime_shutdown import GENERIC_SHUTDOWN
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from mindroom.event_journal import DispatchView, InteractiveSelection
+    from mindroom.router.route_event import ParsedRoute
     from mindroom.runtime_shutdown import RuntimeShutdownIntent
 
 from mindroom.event_journal import JournalEvent
@@ -504,25 +489,6 @@ def _completing(
 # What ties a route too long for one event to the file that holds all of it.
 _LONG_TEXT_FILE_KEYS = ("io.mindroom.long_text", "url", "file")
 
-# The relay context a route carries for its responder. Any other content of a route is dropped.
-_ROUTE_CONTEXT_KEYS = (
-    SOURCE_KIND_KEY,
-    AUTOMATION_ORIGIN_KEY,
-    ORIGINAL_SENDER_KEY,
-    ATTACHMENT_IDS_KEY,
-    PER_FIRE_THREAD_ROOT_KEY,
-    PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
-    SCHEDULED_HISTORY_LIMIT_KEY,
-    SCHEDULED_MODEL_KEY,
-    VOICE_RAW_AUDIO_FALLBACK_KEY,
-    VOICE_TRANSCRIPT_KEY,
-    ROUTE_VOICE_TRANSCRIPTS_KEY,
-    ROUTE_PROMPT_STRUCTURED_KEY,
-    ROUTE_REVISION_KEY,
-    ROUTE_TOO_LARGE_KEY,
-    MID_TURN_MODE_KEY,
-)
-
 
 def _scheduled_trigger_as_message(event: nio.UnknownEvent) -> nio.RoomMessageFormatted:
     """Validate and normalize one silent schedule trigger as a text message."""
@@ -567,59 +533,24 @@ def _as_message(event: nio.UnknownEvent, content: dict[str, Any]) -> nio.RoomMes
 
 def _route_as_message(event: nio.UnknownEvent) -> nio.RoomMessageFormatted:
     """Validate one route and return it as the mention its responder answers, in reply to the last event it names."""
-    content = event.source.get("content")
-    route = content.get(ROUTE_EVENT_TYPE) if isinstance(content, dict) else None
-    if event.type != ROUTE_EVENT_TYPE or not isinstance(content, dict) or not isinstance(route, dict):
-        msg = "Route has the wrong event type or names nothing"
-        raise ValueError(msg)
-    entity, event_ids, thread_id = route.get("entity"), route.get("event_ids"), route.get("thread_id")
-    if (
-        not isinstance(entity, str)
-        or not entity
-        or not isinstance(event_ids, list)
-        or not event_ids
-        or not all(isinstance(event_id, str) for event_id in event_ids)
-        or not isinstance(thread_id, str | None)
-    ):
-        msg = "Route does not name its responder, the person's events and its thread"
-        raise TypeError(msg)
-    entities = route.get("entities", [entity])
-    if "entities" in route and (
-        not isinstance(entities, list)
-        or len(entities) < 2
-        or not all(isinstance(member, str) and try_parse_historical_matrix_user_id(member) for member in entities)
-        or len(set(entities)) != len(entities)
-        or entity not in entities
-    ):
-        msg = "Route team members must be distinct Matrix user IDs and include its responder"
-        raise TypeError(msg)
-    voice_transcripts = content.get(ROUTE_VOICE_TRANSCRIPTS_KEY, {})
-    if not isinstance(voice_transcripts, dict) or not all(
-        isinstance(event_id, str) and isinstance(transcript, str) for event_id, transcript in voice_transcripts.items()
-    ):
-        msg = "Route voice transcripts must map event IDs to strings"
-        raise TypeError(msg)
-    body = content.get("body")
+    route: ParsedRoute = parse_route_payload(event.source.get("content") if event.type == ROUTE_EVENT_TYPE else None)
+    content = route.content
     message = _as_message(
         event,
         build_message_content(
             # A route carries its steward's prompt for the turn: all of it, or a preview beside its long-text file,
             # which the responder reads as the route's own and no reader of a message's text resolves.
-            body if isinstance(body, str) else "",
-            mentioned_user_ids=entities,
-            thread_event_id=thread_id,
-            reply_to_event_id=event_ids[-1],
-            extra_content={key: content[key] for key in _ROUTE_CONTEXT_KEYS if key in content}
+            route.body,
+            mentioned_user_ids=route.entities,
+            thread_event_id=route.thread_id,
+            reply_to_event_id=route.event_ids[-1],
+            extra_content={key: content[key] for key in ROUTE_CONTEXT_KEYS if key in content}
             | {ROUTE_PROMPT_FILE_KEY: {key: content[key] for key in _LONG_TEXT_FILE_KEYS if key in content}},
         ),
     )
     # What makes a message a route stands outside its content, which any message could carry: only this dispatch
     # of a route event writes it.
-    message.source[ROUTE_EVENT_TYPE] = event_ids
-    if isinstance(has_media := route.get("has_media"), bool):
-        message.source[ROUTE_HAS_MEDIA_KEY] = has_media
-    if "entities" in route:
-        message.source[ROUTE_TEAM_OWNER_KEY] = entity
+    message.source |= route.source_marks
     return message
 
 

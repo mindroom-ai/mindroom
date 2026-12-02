@@ -8,9 +8,11 @@ sequence of send and edit calls the state machine produces.
 from __future__ import annotations
 
 import asyncio
+import gc
 import itertools
 import tempfile
 import threading
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -48,6 +50,7 @@ from mindroom.streaming import (
     ReplacementStreamingResponse,
     StreamingDeliveryError,
     StreamingLifecycleSuspensionError,
+    StreamingPresentation,
     StreamingResponse,
     UnfinishedStreamedReply,
     _tool_traces_match,
@@ -72,7 +75,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Sequence
     from contextlib import AbstractAsyncContextManager
 
-    from mindroom.streaming import ProgressPublisher
+    from mindroom.streaming import ProgressEditPublisher
     from tests.streaming_helpers import ReplyStreamHooks
 
 
@@ -1099,7 +1102,10 @@ async def test_cancellation_mid_stream_leaves_the_partial_text_without_a_note(co
     assert exc_info.value.args == (USER_STOP_CANCEL_MSG,)
 
 
-def _progress_edits(config: Config) -> AbstractAsyncContextManager[ProgressPublisher]:
+def _progress_edits(
+    config: Config,
+    records: FakeReplyRecords | None = None,
+) -> AbstractAsyncContextManager[ProgressEditPublisher]:
     return stream_progress_edits(
         make_matrix_client_mock(user_id="@mindroom_helper:localhost"),
         MessageTarget.resolve("!test:localhost", "$thread", "$original_123"),
@@ -1107,7 +1113,7 @@ def _progress_edits(config: Config) -> AbstractAsyncContextManager[ProgressPubli
         runtime_paths_for(config),
         event_id="$waiting",
         show_tool_calls=True,
-        **FakeReplyRecords().progress_hooks(),
+        **(records if records is not None else FakeReplyRecords()).progress_hooks(),
     )
 
 
@@ -1296,16 +1302,81 @@ class _BlockingEdit:
             self.finished.set()
 
 
+class _ProgressProvenance:
+    """A weak-referenceable stand-in for an opaque provenance value."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_clock")
+async def test_empty_progress_replacement_preserves_buffered_body_provenance(config: Config) -> None:
+    """An empty replacement cannot relabel the body waiting behind an in-flight edit."""
+    blocked = _BlockingEdit()
+    records = FakeReplyRecords()
+    first, ignored = object(), object()
+
+    with patch("mindroom.streaming.edit_message_result", new=blocked.edit):
+        async with _progress_edits(config, records) as publish:
+            await publish(StructuredStreamChunk(content="Starting"))
+            try:
+                await asyncio.wait_for(blocked.started.wait(), timeout=5)
+                await publish(StructuredStreamChunk(content="Working"), provenance=first)
+                await publish(StructuredStreamChunk(content=""), provenance=ignored)
+            finally:
+                blocked.release.set()
+
+    delivered = [write.progress for write in records.writes if write.kind == "progress_delivered"]
+    assert [(progress.text, progress.provenance) for progress in delivered] == [
+        ("Starting", None),
+        ("Working", first),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_clock")
+async def test_blocked_progress_edit_does_not_retain_superseded_provenance(config: Config) -> None:
+    """Only the captured edit and the latest publication survive when producers outrun Matrix."""
+    blocked = _BlockingEdit()
+    records = FakeReplyRecords()
+    first = _ProgressProvenance()
+    latest = _ProgressProvenance()
+    superseded: list[weakref.ReferenceType[_ProgressProvenance]] = []
+    with patch("mindroom.streaming.edit_message_result", new=blocked.edit):
+        async with _progress_edits(config, records) as publish:
+            await publish(StructuredStreamChunk(content="Working"), provenance=first)
+            try:
+                await asyncio.wait_for(blocked.started.wait(), timeout=5)
+                for index in range(100):
+                    interim = _ProgressProvenance()
+                    superseded.append(weakref.ref(interim))
+                    await publish(StructuredStreamChunk(content=f"Working {index}"), provenance=interim)
+                    del interim
+                await publish(StructuredStreamChunk(content="Done"), provenance=latest)
+                gc.collect()
+                assert all(ref() is None for ref in superseded)
+            finally:
+                blocked.release.set()
+
+    assert [(write.kind, write.progress.provenance) for write in records.writes] == [
+        ("progress", first),
+        ("progress_delivered", first),
+        ("progress", latest),
+        ("progress_delivered", latest),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_cancelled_progress_shutdown_waits_for_the_in_flight_edit_to_end(config: Config) -> None:
     """A stop that arrives while progress drains cannot leave an edit in flight past its owner."""
     blocking = _BlockingEdit()
     exiting = asyncio.Event()
+    records = FakeReplyRecords()
+    first = _ProgressProvenance()
 
     async def owner() -> None:
-        async with _progress_edits(config) as publish:
-            await publish(StructuredStreamChunk(content="Before."))
+        async with _progress_edits(config, records) as publish:
+            await publish(StructuredStreamChunk(content="Before."), provenance=first)
             await blocking.started.wait()
+            await publish(StructuredStreamChunk(content="Buffered."), provenance=_ProgressProvenance())
             exiting.set()
 
     with patch("mindroom.streaming.edit_message_result", new=blocking.edit):
@@ -1318,6 +1389,7 @@ async def test_cancelled_progress_shutdown_waits_for_the_in_flight_edit_to_end(c
         blocking.release.set()
 
     assert blocking.landed == []
+    assert [(write.kind, write.progress.provenance) for write in records.writes] == [("progress", first)]
 
 
 @pytest.mark.asyncio
@@ -1500,7 +1572,6 @@ async def _run_resumed_stream(
     *,
     hooks: ReplyStreamHooks,
     streaming_cls: type[StreamingResponse] = StreamingResponse,
-    tool_trace_collector: list[ToolTraceEntry] | None = None,
 ) -> StreamTransportOutcome:
     return await send_streaming_response(
         client=make_matrix_client_mock(user_id="@mindroom_helper:localhost"),
@@ -1512,7 +1583,6 @@ async def _run_resumed_stream(
         existing_event_id="$reply",
         adopt_existing_placeholder=True,
         resumed=_STOPPED_REPLY,
-        tool_trace_collector=tool_trace_collector,
         **hooks,
     )
 
@@ -1597,34 +1667,33 @@ async def test_stopping_a_resumed_stream_keeps_the_stopped_text(config: Config) 
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("fake_clock")
 async def test_a_failed_first_resumed_edit_keeps_the_stopped_text(config: Config) -> None:
-    """A rollback after a failed edit returns to what Matrix shows, which includes the stopped attempt."""
-    gateway = _FakeGateway()
-    edits = 0
+    """A resumed reply has an acknowledged body even before its first new edit lands."""
+    client = make_matrix_client_mock(user_id="@mindroom_helper:localhost")
+    streaming = StreamingResponse(
+        target=MessageTarget.resolve("!test:localhost", "$thread", "$source"),
+        config=config,
+        runtime_paths=runtime_paths_for(config),
+        event_id="$reply",
+        resumed_text=_RESUMED_PREFIX,
+        resumed_tool_trace=_STOPPED_TRACE,
+        **reply_hooks(),
+    )
+    streaming._update("The second half")
+    streaming.append_tool_trace(ToolTraceEntry("tool_call_started", "lookup"))
+    with patch("mindroom.streaming.edit_message_result", return_value=None):
+        assert not await streaming._send_or_edit_message(client)
 
-    async def edit_failing_first(*args: object, **kwargs: object) -> DeliveredMatrixEvent | None:
-        nonlocal edits
-        edits += 1
-        if edits == 1:
-            return None
-        return await gateway.edit(*args, **kwargs)  # type: ignore[arg-type]
-
-    async def failing_continuation() -> AsyncIterator[object]:
-        yield TextDelta("The second")
-        message = "Provider failed"
-        raise RuntimeError(message)
-
-    trace: list[ToolTraceEntry] = []
-    with (
-        patch("mindroom.streaming.edit_message_result", new=edit_failing_first),
-        pytest.raises(StreamingDeliveryError),
-    ):
-        await _run_resumed_stream(config, failing_continuation(), hooks=gateway.hooks(), tool_trace_collector=trace)
-
-    # Nothing landed, so the reply still shows the stopped attempt, whose tool calls the failed stream reports.
-    assert gateway.ops == []
-    assert [entry.tool_name for entry in trace] == ["counter"]
+    streaming.restore_last_delivered_state()
+    assert streaming.accumulated_text == _RESUMED_PREFIX
+    assert streaming.tool_trace == list(_STOPPED_TRACE)
+    assert streaming.chars_since_last_update == 0
+    assert not streaming.has_uncommitted_presentation()
+    assert streaming.committed_presentation() == StreamingPresentation(
+        _RESUMED_PREFIX.rstrip(),
+        _RESUMED_PREFIX.rstrip(),
+        _STOPPED_TRACE,
+    )
 
 
 @pytest.mark.asyncio

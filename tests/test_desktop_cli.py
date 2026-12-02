@@ -372,6 +372,37 @@ def test_desktop_setup_logs_in_only_when_needed(
     assert "!desktop confirm short-code VERIFY123" in result.output
 
 
+@pytest.mark.usefixtures("cli_runtime")
+def test_desktop_setup_rotates_pairing_id_and_access_preserves_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Re-pairing with the same scope gets a new ID; editing local access keeps it."""
+    save_desktop_session(
+        tmp_path / "desktop_bridge" / "matrix_session.json",
+        DesktopMatrixSession("https://matrix.example.org", "@alice:example.org", "DESKTOP", "saved-token"),
+    )
+    monkeypatch.setattr(desktop_cli, "_claim_pairing", MagicMock(return_value="VERIFY123"))
+    path = native_config_path(tmp_path)
+
+    setup = runner.invoke(desktop_app, _SETUP_ARGS)
+    assert setup.exit_code == 0, setup.output
+    first = load_native_config(path).controllers[0]
+    assert first.pairing_id is not None
+
+    repeated = runner.invoke(desktop_app, _SETUP_ARGS)
+    assert repeated.exit_code == 0, repeated.output
+    second = load_native_config(path).controllers[0]
+    assert second.pairing_id not in {None, first.pairing_id}
+    assert second == replace(first, pairing_id=second.pairing_id)
+
+    access = runner.invoke(desktop_app, ["access", "--shell"])
+    assert access.exit_code == 0, access.output
+    saved = load_native_config(path)
+    assert saved.shell.enabled
+    assert saved.controllers == (second,)
+
+
 @pytest.mark.parametrize(("content", "mode", "saved_revision"), [("{", 0o600, 0), (None, 0o644, 1)])
 @pytest.mark.usefixtures("cli_runtime")
 def test_desktop_setup_repairs_malformed_or_exposed_config(
@@ -1194,7 +1225,7 @@ def test_desktop_setup_single_replace_multi_rotate_and_multi_refusal(
         enabled=True,
         controllers=(
             NativeControllerEntry(ctrl_a, ("@alice:example.org",), ("computer",)),
-            NativeControllerEntry(ctrl_b, ("@alice:example.org",), ("coder",)),
+            after_switch.controllers[0],
         ),
         allowed_app_ids=("com.apple.TextEdit",),
         capture=initial.capture,
@@ -1229,6 +1260,7 @@ def test_desktop_setup_single_replace_multi_rotate_and_multi_refusal(
     assert "!desktop confirm code-a-multi VERIFY456" in rotate_multi.output
     after_multi_rotate = load_native_config(config_file)
     assert [entry.controller for entry in after_multi_rotate.controllers] == [ctrl_a_rot, ctrl_b]
+    assert after_multi_rotate.controllers[1] == after_switch.controllers[0]
     assert after_multi_rotate.allowed_app_ids == ("com.apple.Notes",)
     assert after_multi_rotate.capture == initial.capture
     assert after_multi_rotate.browser == initial.browser

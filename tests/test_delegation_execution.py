@@ -15,6 +15,7 @@ import threading
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
@@ -63,7 +64,12 @@ from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests import delegation_helpers
 from tests.access_schema_support import with_responder_access
-from tests.approval_continuation_helpers import answered_calls, approval_continuation, repeats_each_request
+from tests.approval_continuation_helpers import (
+    answered_calls,
+    approval_continuation,
+    decided_calls,
+    repeats_each_request,
+)
 from tests.conftest import record_store_threads
 from tests.delegation_helpers import (
     RECALLED_MEMORY,
@@ -1375,6 +1381,45 @@ async def test_delegate_policy_denial_never_starts_child(tmp_path: Path, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_a_later_provider_batch_must_get_its_own_delegation_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even an identical delegation from the next model request needs a new gate decision."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths, child_tools=(), gate_delegation=True)
+    identity = _leader_identity()
+    delegation = tool_call("run_subagent", "same-id", agent_name="code", task="Write report")
+    leader = ScriptedModel([calls(delegation), calls(delegation), answer("Parent done")])
+    code = ScriptedModel([answer("First child done"), answer("Second child done")])
+    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+
+    paused = await respond(
+        "leader",
+        "delegate",
+        config=config,
+        runtime_paths=paths,
+        identity=identity,
+        run_id="parent-run",
+    )
+    assert isinstance(paused, PausedAttempt)
+    [first_card] = paused.tools
+    result = await _approve_the_child_s_pending_call(config, paths, paused, "approval")
+
+    assert isinstance(result, PausedAttempt)
+    [second_card] = result.tools
+    assert first_card.tool_call_id == second_card.tool_call_id == "same-id"
+    assert first_card.tool_args == second_card.tool_args
+    assert second_card.pause_id is not None
+    assert second_card.pause_id != first_card.pause_id
+    state = DelegationState.from_metadata(_parent_record(config, paths, identity, "parent-run").metadata)
+    [child] = state.children
+    assert child.status == "completed"
+    assert state.gates == {}
+    assert len(code.requests) == 1
+
+
+@pytest.mark.asyncio
 async def test_continue_subagent_prefix_projects_resolved_id_for_approval_policy_and_resume(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1510,16 +1555,16 @@ async def test_member_delegation_gate_and_card_keep_the_member_call_id(tmp_path:
         "on_event": events.append,
     }
     with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)):
-        state, previous, _own = execution.prepare_delegation_state(
+        state, previous, _own = execution._prepare_delegation_state(
             response,
             agent_name="leader",
             config=config,
             approval_calls=None,
         )
-        asked = await execution.advance_delegation_call(
+        asked = await execution._advance_delegation_call(
             requirement,
             state=state,
-            previous_state=previous,
+            previous=previous,
             approval_calls=None,
             **options,
         )
@@ -1531,17 +1576,17 @@ async def test_member_delegation_gate_and_card_keep_the_member_call_id(tmp_path:
         # The answer to that card is kept as the gate of the same key, which settles the call without a child.
         response.metadata = {DELEGATION_STATE_KEY: state.to_dict()}
         card = answered_calls(["code:call"], approved=False, reason="No")
-        state, previous, _own = execution.prepare_delegation_state(
+        state, previous, _own = execution._prepare_delegation_state(
             response,
             agent_name="leader",
             config=config,
             approval_calls=card,
         )
         assert state.gates == {"code:call": False}
-        denied = await execution.advance_delegation_call(
+        denied = await execution._advance_delegation_call(
             requirement,
             state=state,
-            previous_state=previous,
+            previous=previous,
             approval_calls=card,
             **options,
         )
@@ -1637,12 +1682,147 @@ async def test_a_child_paused_for_approval_waits_when_its_parent_is_driven_witho
                 execution_identity=identity,
             )
             assert driven.status is RunStatus.paused
+            [source] = DelegationState.from_metadata(driven.metadata).pending_tool_sources.values()
+            assert source.toolkit_name == "report"
 
     [child] = DelegationState.from_metadata(_parent_record(config, paths, identity, "parent-run").metadata).children
     assert child.status == "paused"
     assert _child_record(child, config, paths).status is RunStatus.paused
     assert len(code.requests) == 1
     assert report.written == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approved", [True, False], ids=["approved", "denied"])
+async def test_a_child_confirmation_completion_ignores_a_later_ungated_call_with_the_same_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    approved: bool,
+) -> None:
+    """The parent receives the decided confirmation's outcome, not the ungated call's result."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths, child_tools=("report", "calculator"))
+    identity = _leader_identity()
+    leader = ScriptedModel(
+        [calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write report")), answer("Parent done")],
+    )
+    code = ScriptedModel(
+        [
+            calls(tool_call("write_report", "same-id")),
+            calls(tool_call("calculate", "same-id", action="add", a=2, b=3)),
+            answer("Child done"),
+        ],
+    )
+    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+    parent = await pause_parent("leader", "delegate", config=config, runtime_paths=paths, identity=identity)
+    drive = partial(
+        execution._drive_delegations,
+        continue_parent=parent.runner,
+        agent_name="leader",
+        run_child=run_delegated_child_response,
+        config=config,
+        runtime_paths=paths,
+        execution_identity=identity,
+    )
+    events: list[object] = []
+    with (
+        registered_report_tool(),
+        tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)),
+    ):
+        paused = await drive(parent.record)
+        state = DelegationState.from_metadata(paused.metadata)
+        [card] = _saved_approval_calls(state)
+        completed = await drive(
+            paused,
+            approval_calls=decided_calls(
+                (card,),
+                {card.tool_call_id: approved},
+                {card.tool_call_id: "Not now"} if not approved else None,
+            ),
+            on_event=events.append,
+        )
+
+    assert completed.status is RunStatus.completed
+    [child] = state.children
+    tools = _child_record(child, config, paths).tools or ()
+    assert [(tool.tool_call_id, tool.pause_id, tool.confirmed) for tool in tools] == [
+        ("same-id", None, approved),
+        ("same-id", None, None),
+    ]
+    [call] = [
+        event.call
+        for event in events
+        if isinstance(event, ToolCompleted) and event.call.tool_call_id == card.tool_call_id
+    ]
+    assert (call.tool_name, call.result, bool(call.is_error)) == (
+        "write_report",
+        "report written" if approved else "Not now",
+        not approved,
+    )
+
+
+def test_a_reused_child_call_id_does_not_inherit_the_previous_tool_owner() -> None:
+    """A different tool in the same run must not inherit the recorded owner of the old pause."""
+    child = job_child()
+    tool = ToolExecution(tool_call_id="reused", tool_name="write_report", requires_confirmation=True)
+    response = RunRecord(run_id=child.run_id, session_id=child.session_id, status=RunStatus.paused, tools=[tool])
+    original = DelegationState()
+    execution._pending_child(
+        original,
+        child,
+        execution._ChildOutcome(response, {(child.child_agent_name, tool.tool_name): "report"}),
+        DelegationState(),
+    )
+    [card_id] = original.pending_tool_sources
+    assert original.pending_tool_sources[card_id].toolkit_name == "report"
+
+    response.tools = [replace(tool, tool_name="different_tool")]
+    reprojected = DelegationState()
+    execution._pending_child(reprojected, child, execution._ChildOutcome(response, {}), original)
+
+    assert reprojected.pending_tool_sources[card_id].toolkit_name is None
+
+
+@pytest.mark.parametrize("same_attempt", [True, False], ids=["same-grandchild-run", "different-grandchild-run"])
+def test_reprojecting_a_nested_pause_matches_the_grandchild_attempt(same_attempt: bool) -> None:
+    """The outer projection retains an owner only for the exact grandchild call behind it."""
+    child = job_child("child")
+    grandchild = replace(job_child("grandchild"), child_agent_name="writer", run_id="grandchild-run", depth=2)
+    tool = ToolExecution(tool_call_id="write", tool_name="write_report", requires_confirmation=True)
+    grandchild_run = RunRecord(
+        run_id=grandchild.run_id,
+        session_id=grandchild.session_id,
+        status=RunStatus.paused,
+        tools=[tool],
+    )
+    nested = DelegationState()
+    execution._pending_child(
+        nested,
+        grandchild,
+        execution._ChildOutcome(grandchild_run, {("writer", "write_report"): "report"}),
+        DelegationState(),
+    )
+    child_run = RunRecord(
+        run_id=child.run_id,
+        session_id=child.session_id,
+        status=RunStatus.paused,
+        metadata={DELEGATION_STATE_KEY: nested.to_dict()},
+    )
+    original = DelegationState()
+    execution._pending_child(original, child, execution._ChildOutcome(child_run, {}), DelegationState())
+    [card_id] = original.pending_tool_sources
+    assert original.pending_tool_sources[card_id].toolkit_name == "report"
+
+    stored = nested.to_dict()
+    [source] = stored["pending_tool_sources"].values()
+    del source["toolkit_name"]
+    if not same_attempt:
+        source["child"]["run_id"] = "new-grandchild-run"
+    child_run.metadata = {DELEGATION_STATE_KEY: stored}
+    reprojected = DelegationState()
+    execution._pending_child(reprojected, child, execution._ChildOutcome(child_run, {}), original)
+
+    assert reprojected.pending_tool_sources[card_id].toolkit_name == ("report" if same_attempt else None)
 
 
 @pytest.mark.asyncio
@@ -1696,7 +1876,7 @@ async def test_the_driver_saves_the_parent_as_it_was_handed_over(tmp_path: Path)
     holder = asyncio.create_task(run_session_storage_operation(lambda: store, hold_the_lane))
     assert await asyncio.to_thread(lane_held.wait, 30)
     saving = asyncio.create_task(
-        execution.persist_delegation_state(store, session, parent, DelegationState()),
+        execution._persist_delegation_state(store, session, parent, DelegationState()),
     )
     await asyncio.sleep(0)
     parent.content = "changed while the lane was busy"
@@ -1729,7 +1909,7 @@ async def test_a_parent_that_gets_only_its_delegation_key_keeps_what_its_subagen
     await persist_to(store, session)(checkpoint)
 
     with receiving_subagent_cost(SubagentCost({"child": 0.0022})):
-        await execution.persist_delegation_state(store, session, checkpoint, DelegationState())
+        await execution._persist_delegation_state(store, session, checkpoint, DelegationState())
 
     stored = store.get_run("parent-run")
     assert stored is not None
@@ -1754,7 +1934,7 @@ async def test_a_paused_parent_s_save_keeps_what_its_record_its_row_and_its_turn
     paused = replace(checkpoint, status=RunStatus.paused, metadata=receipts_metadata({"first": 0.5, "second": 0.75}))
 
     with receiving_subagent_cost(SubagentCost({"third": 0.25})):
-        await execution.persist_delegation_state(store, session, paused, DelegationState())
+        await execution._persist_delegation_state(store, session, paused, DelegationState())
 
     stored = store.get_run("parent-run")
     assert stored is not None
@@ -1779,7 +1959,7 @@ async def test_the_driver_rewrites_the_parent_without_touching_its_recorded_usag
     await persist_to(store, session)(recorded)
 
     rewritten = replace(recorded, metrics=RunMetrics(tokens=TokenCounts(input_tokens=50, output_tokens=20)))
-    await execution.persist_delegation_state(store, session, rewritten, DelegationState())
+    await execution._persist_delegation_state(store, session, rewritten, DelegationState())
 
     with store.transaction(write=False) as connection:
         rows = connection.execute(
@@ -1819,7 +1999,7 @@ async def test_the_driver_saves_a_paused_team_s_member_whose_delegation_it_answe
     requirement.set_external_execution_result("Helper says 42")
     delegation.pause_id = "pause-1"
 
-    await execution.persist_delegation_state(store, session, team, DelegationState())
+    await execution._persist_delegation_state(store, session, team, DelegationState())
 
     stored_member = store.get_run("member-run")
     assert stored_member is not None

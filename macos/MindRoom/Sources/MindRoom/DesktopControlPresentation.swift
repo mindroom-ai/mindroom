@@ -187,6 +187,40 @@ func desktopDurationLabel(_ seconds: Int) -> String {
     "\(seconds / 60)m \(seconds % 60)s"
 }
 
+private struct DesktopPairingIdentity: Encodable {
+    struct Session: Encodable {
+        let homeserver: String
+        let userID: String
+        let deviceID: String
+    }
+
+    struct Controller: Encodable {
+        let userID: String
+        let deviceID: String
+        let ed25519: String
+        let allowedRequesterIDs: [String]
+        let allowedAgentNames: [String]
+
+        init(_ status: DesktopControllerConfigStatus) {
+            userID = status.userID
+            deviceID = status.deviceID
+            ed25519 = status.ed25519
+            allowedRequesterIDs = Self.sortedUnique(status.allowedRequesterIDs)
+            allowedAgentNames = Self.sortedUnique(status.allowedAgentNames)
+        }
+
+        // The helper compares exact strings, whereas Swift String equality folds canonically equivalent Unicode.
+        private static func sortedUnique(_ values: [String]) -> [String] {
+            Set(values.map { Array($0.utf8) }).sorted { $0.lexicographicallyPrecedes($1) }
+                .map { String(decoding: $0, as: UTF8.self) }
+        }
+    }
+
+    let version = 1
+    let session: Session
+    let controllers: [Controller]
+}
+
 extension DesktopStatus {
     var hasSavedConnection: Bool {
         config.state == "ready" && config.enabled && pairing.sessionState == .ready
@@ -202,15 +236,37 @@ extension DesktopStatus {
 
     var savedAppIDs: [String] { config.allowedAppIDs ?? [] }
 
+    var effectiveControllers: [DesktopControllerConfigStatus]? {
+        // Older helpers describe just one controller in the top-level status fields.
+        let controllers = config.controllers ?? [DesktopControllerConfigStatus(
+            controllerKey: nil, userID: config.controllerUserID ?? "", deviceID: config.controllerDeviceID ?? "",
+            ed25519: pairing.controllerFingerprint ?? "",
+            allowedRequesterIDs: config.allowedRequesterIDs ?? [], allowedAgentNames: config.allowedAgentNames ?? []
+        )]
+        guard !controllers.isEmpty, controllers.allSatisfy({
+            !$0.userID.isEmpty && !$0.deviceID.isEmpty && !$0.ed25519.isEmpty
+        }) else { return nil }
+        return controllers
+    }
+
     /// Names who holds this Mac's connection; the app remembers full control for exactly this pairing.
     var pairingIdentity: String? {
-        guard hasSavedConnection else { return nil }
-        var parties = [
-            pairing.homeserver, pairing.userID, pairing.deviceID, pairing.controllerFingerprint,
-            config.controllerUserID, config.controllerDeviceID,
-        ].map { $0 ?? "" }
-        parties += (config.allowedRequesterIDs ?? []) + [""] + (config.allowedAgentNames ?? [])
-        return parties.joined(separator: "\u{1F}")
+        guard hasSavedConnection, let controllers = effectiveControllers,
+              let homeserver = pairing.homeserver, !homeserver.isEmpty,
+              let userID = pairing.userID, !userID.isEmpty,
+              let deviceID = pairing.deviceID, !deviceID.isEmpty else { return nil }
+        let payload = DesktopPairingIdentity(
+            session: .init(homeserver: homeserver, userID: userID, deviceID: deviceID),
+            // The helper grants control to the first controller, so ordering is part of consent.
+            controllers: controllers.map(DesktopPairingIdentity.Controller.init)
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return (try? encoder.encode(payload)).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    func matchesPairingIdentity(_ identity: String) -> Bool {
+        pairingIdentity?.isExactly(identity) == true
     }
 
     /// Screen and input permissions matter only for saved apps; folders and shell never need them.
@@ -271,15 +327,42 @@ extension DesktopStatus {
         }
     }
 
-    func shellAutoApprovalScope(_ approval: DesktopShellAutoApproval) -> String {
+    private func shellController(for request: DesktopShellRequest?) -> DesktopControllerConfigStatus? {
+        guard let request, !request.controllerKey.isEmpty else { return nil }
+        return config.controllers?.first { $0.controllerKey == request.controllerKey }
+    }
+
+    func controllerLabel(for request: DesktopShellRequest) -> String? {
+        guard let controller = shellController(for: request) else { return nil }
+        if config.controllers?.count == 1,
+           controller.userID == config.controllerUserID,
+           controller.deviceID == config.controllerDeviceID { return nil }
+        return desktopSafePreview("\(controller.userID) (\(controller.deviceID))", escapingNonASCII: true)
+            .replacingOccurrences(of: "\n", with: "\\u{A}")
+    }
+
+    func shellAutoApprovalScope(_ approval: DesktopShellAutoApproval, for request: DesktopShellRequest? = nil) -> String {
         let duration = switch approval {
         case let .minutes(minutes): "for \(minutes) minutes"
         case .untilStopped: "until you revoke shell access or stop computer access"
         }
+        let controller = shellController(for: request)
+        let scopedToController = request?.controllerKey.isEmpty == false
+        var recipients: [String] = []
+        if scopedToController, controller == nil {
+            recipients.append("The allowlist for this controller is unavailable.")
+        } else {
+            if let request, let label = controllerLabel(for: request) {
+                recipients.append("Controller: \(label)")
+            }
+            let agents = controller?.allowedAgentNames ?? config.allowedAgentNames ?? []
+            let requesters = controller?.allowedRequesterIDs ?? config.allowedRequesterIDs ?? []
+            recipients += ["Agents: \(agents.joined(separator: ", "))", "Requesters: \(requesters.joined(separator: ", "))"]
+        }
+        let scope = scopedToController ? " for this controller" : ""
         return """
-        Every shell command from all locally allowed agents and requesters runs without asking \(duration).
-        Agents: \((config.allowedAgentNames ?? []).joined(separator: ", "))
-        Requesters: \((config.allowedRequesterIDs ?? []).joined(separator: ", "))
+        Every shell command from all locally allowed agents and requesters\(scope) runs without asking \(duration).
+        \(recipients.joined(separator: "\n"))
         Commands run with your macOS account's access, including files outside the read-only folders and the network. \
         This is never saved; restarting MindRoom asks again.
         """
@@ -358,4 +441,8 @@ extension DesktopStatus {
         if !hasSavedConnection || needsPairing { return .setup }
         return canStopBridge ? .stopAndSave : .save
     }
+}
+
+extension String {
+    func isExactly(_ other: String) -> Bool { utf8.elementsEqual(other.utf8) }
 }

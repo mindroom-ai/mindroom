@@ -25,6 +25,7 @@ from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.lifecycle import prepare_child_turn
+from mindroom.llm.messages import system_text
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit, current_call
@@ -112,7 +113,7 @@ async def test_standard_shell_command_calls_another_tool_through_mindroom_agent(
 
     first = provider.requests[0]
     assert {"run_shell_command", "calculate"} <= set(offered_tools(first))
-    assert STANDARD_CLI_NOTE in str(first.messages)
+    assert STANDARD_CLI_NOTE in system_text(first.messages)
     output = _tool_output(provider)
     assert '"status":"completed"' in output.replace(" ", ""), output
     assert "5" in output, output
@@ -135,7 +136,7 @@ async def test_a_shell_a_preset_brings_in_calls_the_preset_s_tools_through_mindr
 
     assert "done" in await _respond(runtime)
 
-    assert STANDARD_CLI_NOTE in str(provider.requests[0].messages)
+    assert STANDARD_CLI_NOTE in system_text(provider.requests[0].messages)
     output = _tool_output(provider)
     assert '"status":"completed"' in output.replace(" ", ""), output
     assert "missing_attachment_ids" in output, output
@@ -523,7 +524,7 @@ async def test_team_only_workflow_child_runs_shell_without_code_mode(
 
     assert "child done" in result.text, result.text
     assert "run_shell_command" in offered_tools(provider.requests[0])
-    assert STANDARD_CLI_NOTE not in str(provider.requests[0].messages)
+    assert STANDARD_CLI_NOTE not in system_text(provider.requests[0].messages)
     assert "cli=disabled" in _tool_output(provider)
 
 
@@ -597,7 +598,7 @@ async def test_subagent_shell_gets_its_own_cli_and_closes_with_its_run(
             parent_result = _tool_output(parent)
             assert "child done" in parent_result, parent_result
             assert "from the child" in _tool_output(child)
-    assert STANDARD_CLI_NOTE in str(child.requests[0].messages)
+    assert STANDARD_CLI_NOTE in system_text(child.requests[0].messages)
     assert stopped.is_set()
     assert not running_api._owners
 

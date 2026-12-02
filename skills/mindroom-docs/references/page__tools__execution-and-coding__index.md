@@ -2,9 +2,8 @@
 
 Use these tools to inspect and edit files, run shell commands or Python, manage Docker resources, do exact arithmetic, and generate files and charts.
 
-<video controls playsinline preload="metadata" aria-label="An agent writes and runs an analysis script in its own workspace and posts the plot" style="width: 100%" poster="https://github.com/user-attachments/assets/524efcc4-9b4c-4ee1-85c3-bca8dc13e1f8" data-poster-light="https://github.com/user-attachments/assets/524efcc4-9b4c-4ee1-85c3-bca8dc13e1f8" data-poster-dark="https://github.com/user-attachments/assets/e62497d7-3133-4abe-afc2-ec3db2889552">
-  <source src="https://github.com/user-attachments/assets/36d029f7-b67d-46c7-ae38-f76517dcd354" type="video/mp4" media="(prefers-color-scheme: dark)">
-  <source src="https://github.com/user-attachments/assets/1e73d587-9a0e-44c3-a66d-8b6631cdbf61" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="An agent writes a script, the run is approved, and the Matplotlib figure lands in the thread" style="width: 100%" poster="https://github.com/user-attachments/assets/f4172263-80bd-48fa-a3ad-a13f31e6c78c">
+  <source src="https://github.com/user-attachments/assets/f7af909c-de8b-4569-972c-7e3de7c7dc48" type="video/mp4">
 </video>
 
 ## Tools On This Page
@@ -576,7 +575,7 @@ calculate("is_prime", 97)
 ## [`code_mode`]
 
 Add `code_mode` to an agent's `tools` to call its other authorized tools from one Python snippet. No `shell` toolkit is needed.
-Each `code_mode(code, timeout=None)` call runs in a fresh Monty worker with no direct filesystem, network, environment, or subprocess access.
+Each `code_mode(code)` call runs in a fresh Monty sandbox with no direct filesystem, network, environment, or subprocess access.
 Discover callable tools with `list_tools()` or `search_tools(query)`.
 `describe_tool(toolkit)` returns a list of descriptors for that toolkit's callable tools; use `describe_tool(toolkit, function)` or `describe_tool("toolkit.function")` for a single descriptor.
 Each descriptor includes `parameters` and, when declared, `output_schema` and `returns`.
@@ -595,7 +594,7 @@ second["result"]  # 43
 `batch([(toolkit, function, kwargs), ...], max_concurrent=8)` runs independent calls concurrently and returns one result or error per item, in input order.
 A failed `tool()` call raises `RuntimeError` in the script. The tool returns bounded printed output, the final expression's value if not `None`, and a call summary.
 Intermediate results and derived tool arguments stay out of the model context, reply recovery records, and `tool_calls.jsonl` unless the script prints them, returns them, or raises an uncaught exception containing them. Individual tools may still write to their own application logs.
-The timeout defaults to 30 seconds and can be raised to 120. After the deadline, no more guest calls start; cleanup waits for any synchronous host tool already running to finish safely.
+The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
 Each script has a maximum of 64 tool calls, subject to the remaining turn budget.
 
 ## [`python_sandbox`]

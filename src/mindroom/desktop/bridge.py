@@ -118,6 +118,7 @@ if TYPE_CHECKING:
 
     from mindroom.desktop.accessibility import AccessibilityState
     from mindroom.desktop.protocol import EncryptedDesktopMedia
+    from mindroom.desktop.shell import DesktopShellRequest
 
 logger = get_logger(__name__)
 
@@ -182,11 +183,12 @@ class _DesktopBridgeStoppedError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class DesktopControllerPolicy:
-    """Pinned controller identity and its allowed human/agent callers."""
+    """Pinned controller identity, its allowed human/agent callers, and its pairing ID."""
 
     controller: PinnedMatrixDevice
     allowed_requester_ids: frozenset[str]
     allowed_agent_names: frozenset[str]
+    pairing_id: str | None = None
 
     def __post_init__(self) -> None:
         """Require explicit non-empty requester and agent allowlists."""
@@ -203,9 +205,9 @@ class DesktopControllerPolicy:
             msg = "Desktop bridge agent names must not be empty."
             raise ValueError(msg)
 
-    def caller_allowed(self, command: DesktopCommand) -> bool:
+    def caller_allowed(self, request: DesktopCommand | DesktopShellRequest) -> bool:
         """Return whether this controller's allowlist admits the human and agent provenance."""
-        return command.requester_id in self.allowed_requester_ids and command.agent_name in self.allowed_agent_names
+        return request.requester_id in self.allowed_requester_ids and request.agent_name in self.allowed_agent_names
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,16 +227,21 @@ class DesktopBridgePolicy:
 
     def __post_init__(self) -> None:
         """Require explicit caller and agent allowlists, unique controllers, and a lease expiry only with control."""
-        primary = DesktopControllerPolicy(self.controller, self.allowed_requester_ids, self.allowed_agent_names)
         if any(not value.strip() for value in self.allowed_app_ids):
             msg = "Desktop bridge application IDs must not be empty."
             raise ValueError(msg)
         if not self.allow_control and self.control_lease_expires_at_ms is not None:
             msg = "Observe-only desktop bridge cannot carry a control lease expiry."
             raise ValueError(msg)
-        if self.controllers and self.controllers[0] != primary:
-            msg = "Desktop bridge primary controller fields must match controllers[0]."
-            raise ValueError(msg)
+        if self.controllers:
+            primary = self.controllers[0]
+            if (
+                primary.controller != self.controller
+                or primary.allowed_requester_ids != self.allowed_requester_ids
+                or primary.allowed_agent_names != self.allowed_agent_names
+            ):
+                msg = "Desktop bridge primary controller fields must match controllers[0]."
+                raise ValueError(msg)
         seen_devices: set[tuple[str, str]] = set()
         for entry in self.effective_controllers:
             device_key = (entry.controller.user_id, entry.controller.device_id)
@@ -663,7 +670,7 @@ class DesktopBridge:
 
     def decide_local_shell(
         self,
-        command_id: str,
+        approval_id: str,
         *,
         approved: bool,
         auto_approve_seconds: int,
@@ -671,7 +678,7 @@ class DesktopBridge:
     ) -> dict[str, object]:
         """Settle the exact pending shell request; call on the event loop that runs the bridge."""
         self._running_shell().decide(
-            command_id,
+            approval_id,
             approved=approved,
             auto_approve_seconds=auto_approve_seconds,
             auto_approve_until_revoked=auto_approve_until_revoked,
@@ -786,7 +793,7 @@ class DesktopBridge:
         return self.revoke_local_control(controller_key=controller_key)
 
     def update_controllers(self, controllers: tuple[DesktopControllerPolicy, ...]) -> dict[str, object]:
-        """Hot-reload configured controllers without dropping the Matrix session or surviving handles."""
+        """Hot-reload controllers; revoke authority only for removed or replaced pairings."""
         if not self._accepting:
             msg = "The desktop bridge is stopping."
             raise ValueError(msg)
@@ -800,17 +807,29 @@ class DesktopBridge:
             allowed_agent_names=controllers[0].allowed_agent_names,
             controllers=controllers,
         )
+        # Replay protection follows the pinned device; live grants follow the pairing.
         new_map = {controller_journal_key(entry.controller): entry for entry in next_policy.effective_controllers}
-        removed_keys = [key for key in self._controllers if key not in new_map]
+        invalidated_keys = [
+            key
+            for key, old_entry in self._controllers.items()
+            if key not in new_map or new_map[key].pairing_id != old_entry.pairing_id
+        ]
         self._controllers = new_map
         self.policy = next_policy
+
+        def caller_allowed(request: DesktopShellRequest) -> bool:
+            entry = new_map.get(request.controller_key)
+            return entry is not None and entry.caller_allowed(request)
+
+        if self.shell is not None:
+            self.shell.cancel_disallowed_pending(caller_allowed)
         with self._control_lock:
-            for removed_key in removed_keys:
-                self._control_grants.pop(removed_key, None)
-                self._interrupted_controllers.discard(removed_key)
-        for removed_key in removed_keys:
-            if self.shell is not None:
-                self.shell.revoke(controller_key=removed_key)
+            for key in invalidated_keys:
+                self._control_grants.pop(key, None)
+                self._interrupted_controllers.discard(key)
+        if self.shell is not None:
+            for key in invalidated_keys:
+                self.shell.revoke(controller_key=key)
         return self.local_status()
 
     async def stop(self) -> None:

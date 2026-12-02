@@ -42,6 +42,7 @@ class _PendingOAuthState:
     token_url: str | None
     credential_service: str | None = None
     group_members: tuple[dict[str, str], ...] = ()
+    include_optional_scopes: bool = False
 
 
 def issue_pending_oauth_state(
@@ -56,6 +57,7 @@ def issue_pending_oauth_state(
     opener_origin: str | None = None,
     credential_service: str | None = None,
     group_members: Sequence[Mapping[str, str]] = (),
+    include_optional_scopes: bool = False,
 ) -> str:
     """Create opaque OAuth state bound to a browser user or conversation capability.
 
@@ -90,6 +92,7 @@ def issue_pending_oauth_state(
             "token_url": token_url or "",
             "opener_origin": opener_origin or "",
             "credential_service": credential_service or "",
+            "include_optional_scopes": include_optional_scopes,
             # Only a consent group sign-in records members.
             **({"group_members": [dict(member) for member in group_members]} if group_members else {}),
         },
@@ -176,4 +179,5 @@ def consume_pending_oauth_request(request: Request, service: str, state: str) ->
         token_url=token_url if isinstance(token_url, str) and token_url else None,
         credential_service=credential_service if isinstance(credential_service, str) and credential_service else None,
         group_members=_group_members(data.get("group_members")),
+        include_optional_scopes=data.get("include_optional_scopes") is True,
     )

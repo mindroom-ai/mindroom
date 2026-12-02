@@ -95,7 +95,7 @@ async def bind_turn_rerunner(
         if record is None:
             return TurnRerunResult("unsupported_target")
         try:
-            async with bot.admission_fence():
+            async with bot.new_work_admission_fence():
                 return await _schedule_rerun(
                     bot,
                     room,

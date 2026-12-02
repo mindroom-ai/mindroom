@@ -10,11 +10,12 @@ final class DesktopControlStore: ObservableObject {
 
     @Published private(set) var status = DesktopStatus.stopped
     @Published private(set) var isBusy = false
-    @Published private(set) var errorMessage: String? {
-        didSet { errorCode = nil }
-    }
-    @Published private(set) var errorCode: String?
-    @Published private(set) var recovery: String?
+    @Published private var operationError: (message: String, code: String?, recovery: String?)?
+    // Refreshing helper status must not dismiss an unresolved Keychain warning.
+    @Published private var fullControlWarning: (message: String, recovery: String)?
+    var errorMessage: String? { operationError?.message ?? fullControlWarning?.message }
+    var errorCode: String? { operationError?.code }
+    var recovery: String? { operationError != nil ? operationError?.recovery : fullControlWarning?.recovery }
     @Published private(set) var verification = ""
     @Published private(set) var confirmationCommand = ""
     @Published private(set) var setupImported = false
@@ -38,23 +39,15 @@ final class DesktopControlStore: ObservableObject {
     @Published var fileRoots: [String] = [] { didSet { configurationFieldChanged(\.fileRoots) } }
     @Published var shellEnabled = false { didSet { configurationFieldChanged(\.shellEnabled) } }
     @Published var controlMinutes = 15
-    /// "Full control of this Mac": an app preference naming the pairing that has it. The bridge never saves control.
-    @Published private(set) var fullControlPairing: String? {
-        didSet {
-            defaults.set(fullControlPairing, forKey: "desktopFullControlPairing")
-            // Turning full control off removes only the login item that full control added itself.
-            guard fullControlPairing == nil, defaults.bool(forKey: "desktopFullControlAddedLoginItem") else { return }
-            defaults.removeObject(forKey: "desktopFullControlAddedLoginItem")
-            try? loginItem.setEnabled(false)
-        }
-    }
-    @Published private(set) var loginItemNeedsApproval = false
+    @Published var fullControlState: FullControlState = .off
+    @Published var loginItemNeedsApproval = false
 
     @Published private(set) var applications = InstalledApplicationCatalog.applications()
     private let helper: DesktopBridgeProcess
-    private let request: Request
-    private let defaults: UserDefaults
-    private let loginItem: LoginItem
+    let request: Request
+    let consentStore: FullControlConsentStore
+    let loginItem: LoginItem
+    let defaults: UserDefaults
     private var subscriptions = Set<AnyCancellable>()
     private var countdownTimer: Timer?
     @Published private var confirmedIdentity: String?
@@ -70,16 +63,18 @@ final class DesktopControlStore: ObservableObject {
 
     init(
         helper: DesktopBridgeProcess? = nil, request: Request? = nil,
-        defaults: UserDefaults = .standard, loginItem: LoginItem? = nil
+        defaults: UserDefaults = .standard, loginItem: LoginItem? = nil,
+        consentStore: FullControlConsentStore = KeychainFullControlConsentStore()
     ) {
         let helper = helper ?? DesktopBridgeProcess()
         self.helper = helper
+        self.consentStore = consentStore
         self.defaults = defaults
         self.loginItem = loginItem ?? .system
         self.request = request ?? { action, parameters, timeout in
             try await helper.request(action: action, parameters: parameters, timeout: timeout)
         }
-        fullControlPairing = defaults.string(forKey: "desktopFullControlPairing")
+        loadFullControlConsent()
         helper.$status
             // The helper publishes on MainActor already. Rescheduling on RunLoop.main stalls
             // approval/status updates while a folder picker runs in modal mode.
@@ -166,8 +161,7 @@ final class DesktopControlStore: ObservableObject {
 
     func finishChatConfirmation(completion: @escaping () -> Void = {}) {
         guard let pendingSetup, pendingSetup.matches(status), !confirmationCommand.isEmpty else {
-            errorMessage = DesktopSetupError.changed.localizedDescription
-            recovery = nil
+            reportError(DesktopSetupError.changed.localizedDescription)
             return
         }
         perform(
@@ -212,13 +206,11 @@ final class DesktopControlStore: ObservableObject {
 
     func saveAndConnect() {
         guard identityConfirmed else {
-            errorMessage = "Confirm the displayed homeserver, account, controller, requester, and agent before saving."
-            recovery = nil
+            reportError("Confirm the displayed homeserver, account, controller, requester, and agent before saving.")
             return
         }
         if !savedSessionMatchesSetup || pairingCode.isEmpty {
-            errorMessage = "Import fresh setup data and sign in with the account shown before connecting."
-            recovery = nil
+            reportError("Import fresh setup data and sign in with the account shown before connecting.")
             return
         }
         let config: [String: Any] = [
@@ -273,18 +265,18 @@ final class DesktopControlStore: ObservableObject {
         pendingSetup = nil
         perform(
             "configure", parameters: ["expected_revision": status.config.revision, "config": config],
-            then: pair
-        ) { [weak self] result in
-            self?.pendingSetup = expected
-            self?.verification = result["verification"] as? String ?? ""
-            self?.confirmationCommand = result["confirmation_command"] as? String ?? ""
-        }
+            then: pair,
+            completion: { [weak self] result in
+                self?.pendingSetup = expected
+                self?.verification = result["verification"] as? String ?? ""
+                self?.confirmationCommand = result["confirmation_command"] as? String ?? ""
+            }
+        )
     }
 
     func saveBrowserConfiguration() {
         guard status.hasSavedConnection, !needsPairing else {
-            errorMessage = "Complete connection setup before saving browser settings."
-            recovery = nil
+            reportError("Complete connection setup before saving browser settings.")
             return
         }
         perform("set_browser_config", parameters: [
@@ -317,15 +309,20 @@ final class DesktopControlStore: ObservableObject {
         DesktopAccessCapability.allCases.contains { hasChanges(for: $0, comparedTo: saved) }
     }
 
-    func saveAllowedApplications(completion: @escaping (DesktopStatus) -> Void = { _ in }) {
+    func saveAllowedApplications(
+        shouldSend: ((DesktopStatus?) throws -> Bool)? = nil,
+        onFailure: @escaping () -> Void = {}, completion: @escaping (DesktopStatus) -> Void = { _ in }
+    ) {
         guard status.hasSavedConnection, !needsPairing else {
-            errorMessage = "Complete connection setup before saving app access."
-            recovery = nil
+            reportError("Complete connection setup before saving app access.")
+            onFailure()
             return
         }
         saveAccess(
             "set_allowed_apps",
             parameters: ["expected_revision": status.config.revision, "allowed_app_ids": selectedAppIDs.sorted()],
+            shouldSend: shouldSend,
+            onFailure: onFailure,
             completion: completion
         )
     }
@@ -333,8 +330,7 @@ final class DesktopControlStore: ObservableObject {
     /// Saves only folder and shell settings; approvals and auto-approval are never part of saved config.
     func saveLocalAccess(completion: @escaping (DesktopStatus) -> Void = { _ in }) {
         guard status.hasSavedConnection, !needsPairing else {
-            errorMessage = "Complete connection setup before saving folder and shell access."
-            recovery = nil
+            reportError("Complete connection setup before saving folder and shell access.")
             return
         }
         saveAccess(
@@ -354,15 +350,18 @@ final class DesktopControlStore: ObservableObject {
 
     /// Stops a running bridge first, then continues only with a saved status that decodes; otherwise it reports an error.
     private func saveAccess(
-        _ action: String, parameters: [String: Any], completion: @escaping (DesktopStatus) -> Void
+        _ action: String, parameters: [String: Any],
+        shouldSend: ((DesktopStatus?) throws -> Bool)? = nil,
+        onFailure: @escaping () -> Void = {}, completion: @escaping (DesktopStatus) -> Void
     ) {
         var saved: DesktopStatus?
         perform(
-            action, parameters: parameters, stopFirst: status.canStopBridge,
+            action, parameters: parameters, stopFirst: status.canStopBridge, shouldSend: shouldSend,
             then: { result in
                 saved = try Self.responseStatus(result)
                 return result
             },
+            onFailure: onFailure,
             completion: { _ in saved.map(completion) }
         )
     }
@@ -374,13 +373,11 @@ final class DesktopControlStore: ObservableObject {
 
     func addFileRoot(at url: URL) {
         guard let path = Self.canonicalDirectoryPath(url) else {
-            errorMessage = "Choose a folder that exists on this Mac."
-            recovery = nil
+            reportError("Choose a folder that exists on this Mac.")
             return
         }
         guard !fileRoots.contains(path) else {
-            errorMessage = "\(path) is already a read-only folder."
-            recovery = nil
+            reportError("\(path) is already a read-only folder.")
             return
         }
         fileRoots.append(path)
@@ -393,11 +390,10 @@ final class DesktopControlStore: ObservableObject {
     /// Answers only the exact request the person reviewed; a newer request needs its own review.
     func decideShell(_ request: DesktopShellRequest, _ decision: DesktopShellDecision) {
         guard status.shell.pending == request else {
-            errorMessage = "That command is no longer waiting for approval. Nothing was approved."
-            recovery = "Review the current request, if any, before answering it."
+            reportError("That command is no longer waiting for approval. Nothing was approved.", recovery: "Review the current request, if any, before answering it.")
             return
         }
-        perform("decide_shell", parameters: decision.parameters(commandID: request.requestID), urgent: true)
+        perform("decide_shell", parameters: decision.parameters(approvalID: request.approvalID), urgent: true)
     }
 
     func grantShell(_ approval: DesktopShellAutoApproval) {
@@ -425,8 +421,7 @@ final class DesktopControlStore: ObservableObject {
 
     func addApplication(at url: URL) -> String? {
         guard let application = InstalledApplicationCatalog.application(at: url) else {
-            errorMessage = "Choose a macOS application with a bundle identifier other than MindRoom itself."
-            recovery = nil
+            reportError("Choose a macOS application with a bundle identifier other than MindRoom itself.")
             return nil
         }
         addedApplicationURLs.insert(url)
@@ -443,8 +438,7 @@ final class DesktopControlStore: ObservableObject {
             let data = String(setupDescriptor[firstBrace ... lastBrace]).data(using: .utf8),
             let descriptor = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else {
-            errorMessage = "The setup descriptor is not valid JSON."
-            recovery = "Copy the complete setup descriptor from the same MindRoom chat."
+            reportError("The setup descriptor is not valid JSON.", recovery: "Copy the complete setup descriptor from the same MindRoom chat.")
             return
         }
         perform("import_setup", parameters: ["descriptor": descriptor], completion: { [weak self] result in
@@ -469,8 +463,7 @@ final class DesktopControlStore: ObservableObject {
     func login(replace: Bool = false, usePassword: Bool = false) {
         // Pasted setup data names the homeserver, so a forged one must not receive the password or SSO token.
         guard identityConfirmed else {
-            errorMessage = "Confirm the displayed homeserver and account before signing in."
-            recovery = nil
+            reportError("Confirm the displayed homeserver and account before signing in.")
             return
         }
         var parameters: [String: Any] = [
@@ -498,105 +491,7 @@ final class DesktopControlStore: ObservableObject {
     func grantControl() {
         perform("grant_control", parameters: ["duration_seconds": controlMinutes * 60])
     }
-    /// Revoke also turns full control off, so it stays off.
-    func revokeControl() {
-        fullControlPairing = nil
-        perform("revoke_control", urgent: true)
-    }
 
-    var fullControl: Bool { fullControlPairing != nil }
-
-    /// Turns full control on for the pairing its confirmation showed, saving the primary screen with the apps first
-    /// when it is missing. A connection that changed since the confirmation is refused, never adopted.
-    func turnOnFullControl(approved pairing: String) {
-        guard !status.savedAppIDs.contains("primary-screen"), status.pairingIdentity == pairing else {
-            return beginFullControl(status, approved: pairing)
-        }
-        guard !hasAccessChanges else { return }
-        selectedAppIDs.insert("primary-screen")
-        saveAllowedApplications(completion: { [weak self] saved in self?.beginFullControl(saved, approved: pairing) })
-    }
-
-    /// At launch, full control starts access by itself, so it survives app restarts and reboots.
-    func refreshAtLaunch() {
-        perform("status", completion: { [weak self] result in
-            guard let self, let pairing = self.fullControlPairing, let saved = try? Self.responseStatus(result),
-                  self.fullControlApplies(to: saved) else { return }
-            self.beginFullControl(saved, approved: pairing)
-        })
-    }
-
-    /// Full control belongs to one pairing whose saved apps include the primary screen, which starts the GUI.
-    private func fullControlApplies(to status: DesktopStatus) -> Bool {
-        fullControl && fullControlPairing == status.pairingIdentity && status.savedAppIDs.contains("primary-screen")
-    }
-
-    /// Remembers full control for this pairing, keeps MindRoom opening at login, and starts access unless something
-    /// such as a missing macOS permission blocks it; the grant follows each time the bridge comes online.
-    private func beginFullControl(_ saved: DesktopStatus, approved pairing: String) {
-        guard saved.pairingIdentity == pairing, saved.savedAppIDs.contains("primary-screen") else {
-            errorMessage = "The connection changed, so full control was not turned on. Review it and try again."
-            recovery = nil
-            return
-        }
-        fullControlPairing = pairing
-        if saved.isBridgeOnline {
-            grantFullControl()
-        } else if saved.startBlocker(isBusy: false, hasAccessChanges: false) == nil {
-            perform("start", urgent: true)
-        }
-        if !loginItem.isEnabled() {
-            defaults.set(true, forKey: "desktopFullControlAddedLoginItem")
-            try? loginItem.setEnabled(true)
-        }
-        loginItemNeedsApproval = !loginItem.isEnabled()
-    }
-
-    /// The bridge keeps control only while it runs, so every start for this pairing is followed by a new grant.
-    private func followFullControl(bridgeCameOnline: Bool) {
-        guard fullControl, status.helper.state != "stopped" else { return }
-        if !fullControlApplies(to: status) {
-            turnOffFullControl()
-        } else if bridgeCameOnline {
-            grantFullControl()
-        }
-    }
-
-    /// A withdrawal can overtake a grant still waiting in the helper, so a grant that lands after
-    /// full control was turned off, or moved to another pairing, is revoked again.
-    private func grantFullControl() {
-        let pairing = fullControlPairing
-        perform(
-            "grant_control", parameters: ["until_revoked": true, "scope": "computer"], urgent: true,
-            completion: { [weak self] _ in
-                if let self, self.fullControlPairing != pairing { self.revokeQuietly() }
-            }
-        )
-    }
-
-    /// Turning it off forgets it and revokes, even while a grant is still on its way.
-    func turnOffFullControl() {
-        fullControlPairing = nil
-        revokeQuietly()
-    }
-
-    /// Always sent, because the published status can lag behind a grant; only a stopped bridge, with nothing
-    /// to revoke, stays silent. Any other failure is shown so the user can retry or stop access.
-    private func revokeQuietly() {
-        Task {
-            do {
-                _ = try await request("revoke_control", [:], .seconds(35))
-            } catch DesktopBridgeProcessError.notRunning {
-            } catch let DesktopBridgeProcessError.helper(error) where error.code == "not_running" {
-            } catch let DesktopBridgeProcessError.helper(error) {
-                errorMessage = error.message
-                errorCode = error.code
-                recovery = error.recovery
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-        }
-    }
     func requestPermission(_ permission: String) {
         perform("request_permission", parameters: ["permission": permission])
     }
@@ -642,37 +537,64 @@ final class DesktopControlStore: ObservableObject {
         helper.shutdown(completion: completion)
     }
 
-    private func perform(
+    func warnFullControl(_ message: String?, recovery: String = "") {
+        fullControlWarning = message.map { ($0, recovery) }
+    }
+
+    func reportError(_ message: String?, code: String? = nil, recovery: String? = nil) {
+        operationError = message.map { ($0, code, recovery) }
+    }
+
+    func reportError(_ error: Error, ignoringStoppedBridge: Bool = false) {
+        switch error {
+        case DesktopBridgeProcessError.notRunning where ignoringStoppedBridge:
+            break
+        case let DesktopBridgeProcessError.helper(payload):
+            if !ignoringStoppedBridge || payload.code != "not_running" {
+                reportError(payload.message, code: payload.code, recovery: payload.recovery)
+            }
+        default:
+            reportError(error.localizedDescription)
+        }
+    }
+
+    func perform(
         _ action: String,
         parameters: [String: Any] = [:],
         timeout: Duration = .seconds(35),
         urgent: Bool = false,
+        ignoringStoppedBridge: Bool = false,
         stopFirst: Bool = false,
+        shouldSend: ((DesktopStatus?) throws -> Bool)? = nil,
         then continuation: (([String: Any]) async throws -> [String: Any])? = nil,
+        onFailure: @escaping () -> Void = {},
         completion: (([String: Any]) -> Void)? = nil
     ) {
         guard urgent || !isBusy else { return }
         pendingOperationCount += 1
         isBusy = true
-        errorMessage = nil
-        recovery = nil
+        reportError(nil)
         Task {
+            defer {
+                pendingOperationCount -= 1
+                isBusy = pendingOperationCount > 0
+            }
             do {
+                guard try shouldSend?(nil) ?? true else { return }
                 if stopFirst {
-                    _ = try await request("stop", [:], .seconds(120))
+                    let stopped = try await request("stop", [:], .seconds(120))
+                    if let shouldSend {
+                        // A revoke could have overtaken stop; if not, validate the newly revealed pairing.
+                        guard try shouldSend(nil), try shouldSend(Self.responseStatus(stopped)) else { return }
+                    }
                 }
                 var result = try await request(action, parameters, timeout)
                 if let continuation { result = try await continuation(result) }
                 completion?(result)
-            } catch let DesktopBridgeProcessError.helper(error) {
-                errorMessage = error.message
-                errorCode = error.code
-                recovery = error.recovery
             } catch {
-                errorMessage = error.localizedDescription
+                reportError(error, ignoringStoppedBridge: ignoringStoppedBridge)
+                onFailure()
             }
-            pendingOperationCount = max(0, pendingOperationCount - 1)
-            isBusy = pendingOperationCount > 0
         }
     }
 
@@ -792,7 +714,7 @@ final class DesktopControlStore: ObservableObject {
         return path
     }
 
-    private static func responseStatus(_ result: [String: Any]) throws -> DesktopStatus {
+    static func responseStatus(_ result: [String: Any]) throws -> DesktopStatus {
         guard let status = result["status"] as? [String: Any] else {
             throw DesktopBridgeProcessError.malformedResponse
         }

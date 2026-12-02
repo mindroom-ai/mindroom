@@ -420,6 +420,7 @@ def classify_responder_candidates_from_cached_room(
             config,
             runtime_paths,
             membership_index,
+            observed_room=room,
         )
         if decision is _ReplyAuthorizationDecision.ALLOWED:
             allowed.append(responder)

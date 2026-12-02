@@ -249,6 +249,64 @@ final class DesktopControlPresentationTests: XCTestCase {
         }
     }
 
+    func testPairingIdentityDoesNotConfuseArrayBoundariesOrDelimiters() throws {
+        let joined = pairingStatus(requesterIDs: ["one\u{1F}two"], agentNames: [])
+        let split = pairingStatus(requesterIDs: ["one", "two"], agentNames: [])
+        let emptyRequester = pairingStatus(requesterIDs: [], agentNames: ["", "one"])
+        let emptyAgent = pairingStatus(requesterIDs: [""], agentNames: ["one"])
+        XCTAssertFalse(split.matchesPairingIdentity(try XCTUnwrap(joined.pairingIdentity)))
+        XCTAssertFalse(emptyAgent.matchesPairingIdentity(try XCTUnwrap(emptyRequester.pairingIdentity)))
+        XCTAssertNotEqual(pairingStatus().pairingIdentity, pairingStatus(agentNames: [""]).pairingIdentity)
+        let identity = try XCTUnwrap(joined.pairingIdentity)
+        XCTAssertTrue(identity.contains("\"homeserver\":\"https://example.org\""))
+        XCTAssertTrue(identity.hasSuffix("\"version\":1}"))
+    }
+
+    func testPairingIdentityPreservesControllerOrderButCanonicalizesAllowlists() throws {
+        let primary = controller(requesters: ["b", "a", "a"], agents: ["y", "x", "x"])
+        let reordered = controller(requesters: ["a", "b"], agents: ["x", "y"])
+        let secondary = controller(deviceID: "SECOND", agents: ["researcher"])
+        let changed = controller(deviceID: "SECOND", agents: ["researcher", "assistant"])
+        let identity = try XCTUnwrap(pairingStatus(controllers: [primary, secondary]).pairingIdentity)
+        XCTAssertTrue(pairingStatus(controllers: [reordered, secondary]).matchesPairingIdentity(identity))
+        XCTAssertFalse(pairingStatus(controllers: [secondary, reordered]).matchesPairingIdentity(identity))
+        XCTAssertFalse(pairingStatus(controllers: [primary, secondary, secondary]).matchesPairingIdentity(identity))
+        XCTAssertFalse(pairingStatus(controllers: [primary, changed]).matchesPairingIdentity(identity))
+    }
+
+    func testPairingIdentityDoesNotFoldDifferentUnicodeAllowlistValues() throws {
+        let composed = controller(agents: ["\u{00E9}"])
+        let decomposed = controller(agents: ["e\u{0301}"])
+        let both = controller(agents: ["e\u{0301}", "\u{00E9}"])
+        let identity = try XCTUnwrap(pairingStatus(controllers: [composed]).pairingIdentity)
+        XCTAssertFalse(pairingStatus(controllers: [decomposed]).matchesPairingIdentity(identity))
+        XCTAssertFalse(pairingStatus(controllers: [both]).matchesPairingIdentity(identity))
+    }
+
+    func testPairingIdentityRejectsEmptyControllersAndMissingIdentities() throws {
+        for invalid in [
+            pairingStatus(controllers: []),
+            pairingStatus(controllers: [controller(userID: "")]),
+            pairingStatus(controllers: [controller(deviceID: "")]),
+            pairingStatus(controllers: [controller(ed25519: "")]),
+            status(bridge: "stopped", helper: "running", config: "ready", homeserver: nil),
+            status(bridge: "stopped", helper: "running", config: "ready", userID: ""),
+            status(bridge: "stopped", helper: "running", config: "ready", deviceID: nil),
+            status(bridge: "stopped", helper: "running", config: "ready", controllerUserID: nil),
+            status(bridge: "stopped", helper: "running", config: "ready", controllerDeviceID: ""),
+            status(bridge: "stopped", helper: "running", config: "ready", controllerFingerprint: nil),
+        ] {
+            XCTAssertNil(invalid.pairingIdentity)
+        }
+    }
+
+    func testLegacyPairingIdentityMatchesAnExplicitSingleController() throws {
+        let entry = controller(requesters: ["@me:example.org"], agents: ["assistant"])
+        let legacy = pairingStatus(requesterIDs: entry.allowedRequesterIDs, agentNames: entry.allowedAgentNames)
+        let identity = try XCTUnwrap(legacy.pairingIdentity)
+        XCTAssertTrue(pairingStatus(controllers: [entry]).matchesPairingIdentity(identity))
+    }
+
     func testPendingShellCommandShowsApprovalState() {
         let request = shellRequest()
         let pending = status(
@@ -396,32 +454,90 @@ final class DesktopControlPresentationTests: XCTestCase {
         XCTAssertEqual(DesktopShellAutoApproval.choices.map(\.title), ["5 Minutes", "15 Minutes", "60 Minutes", "Until I Stop"])
     }
 
+    func testAutoApprovalConfirmationNamesOnlyTheTargetControllersAllowlist() throws {
+        let primary = DesktopControllerConfigStatus(
+            controllerKey: "a", userID: "@ctrl-a:example.org", deviceID: "DEV_A", ed25519: "key-a",
+            allowedRequesterIDs: ["@alice:example.org"], allowedAgentNames: ["agent-a"]
+        )
+        let secondary = DesktopControllerConfigStatus(
+            controllerKey: "b", userID: "@ctrl-b:example.org", deviceID: "DEV_B", ed25519: "key-b",
+            allowedRequesterIDs: ["@bob:example.org"], allowedAgentNames: ["agent-b"]
+        )
+        let value = status(
+            bridge: "observe_only", helper: "running", config: "ready", shellEnabled: true,
+            requesterIDs: primary.allowedRequesterIDs, agentNames: primary.allowedAgentNames, controllers: [primary, secondary]
+        )
+
+        let request = shellRequest(controllerKey: try XCTUnwrap(secondary.controllerKey))
+        XCTAssertEqual(value.controllerLabel(for: request), "@ctrl-b:example.org (DEV_B)")
+        let scoped = value.shellAutoApprovalScope(.minutes(15), for: request)
+        XCTAssertTrue(scoped.contains("Controller: @ctrl-b:example.org (DEV_B)"), scoped)
+        XCTAssertTrue(scoped.contains("Agents: agent-b\nRequesters: @bob:example.org"), scoped)
+        XCTAssertFalse(scoped.contains("agent-a"), scoped)
+        XCTAssertFalse(scoped.contains("@alice:example.org"), scoped)
+
+        let standalone = value.shellAutoApprovalScope(.minutes(15), for: nil)
+        XCTAssertTrue(standalone.contains("Agents: agent-a\nRequesters: @alice:example.org"), standalone)
+        XCTAssertFalse(standalone.contains("agent-b"), standalone)
+        XCTAssertEqual(value.shellAutoApprovalScope(.minutes(15), for: shellRequest()), standalone)
+
+        let unknown = shellRequest(controllerKey: "unknown")
+        XCTAssertNil(value.controllerLabel(for: unknown))
+        let unavailable = value.shellAutoApprovalScope(.minutes(15), for: unknown)
+        XCTAssertTrue(unavailable.contains("The allowlist for this controller is unavailable."), unavailable)
+        XCTAssertFalse(unavailable.contains("agent-a"), unavailable)
+        XCTAssertFalse(unavailable.contains("@alice:example.org"), unavailable)
+    }
+
     private func shellRequest(
-        command: String = "ls -la", cwd: String = "/Users/test", agent: String = "assistant"
+        command: String = "ls -la", cwd: String = "/Users/test", agent: String = "assistant", controllerKey: String = ""
     ) -> DesktopShellRequest {
         DesktopShellRequest(
-            requestID: "shell-1", requesterID: "@person:example.org", agentName: agent,
+            approvalID: "approval:1", requestID: "shell-1", controllerKey: controllerKey,
+            requesterID: "@person:example.org", agentName: agent,
             command: command, cwd: cwd, expiresAtMilliseconds: 1_900_000_000_000
         )
+    }
+
+    private func controller(
+        userID: String = "@controller:example.org", deviceID: String = "CONTROLLER", ed25519: String = "key",
+        requesters: [String] = [], agents: [String] = []
+    ) -> DesktopControllerConfigStatus {
+        DesktopControllerConfigStatus(
+            controllerKey: "journal-key", userID: userID, deviceID: deviceID, ed25519: ed25519,
+            allowedRequesterIDs: requesters, allowedAgentNames: agents
+        )
+    }
+
+    private func pairingStatus(
+        requesterIDs: [String] = [], agentNames: [String] = [], controllers: [DesktopControllerConfigStatus]? = nil
+    ) -> DesktopStatus {
+        status(bridge: "stopped", helper: "running", config: "ready", requesterIDs: requesterIDs,
+               agentNames: agentNames, controllers: controllers)
     }
 
     private func status(
         bridge: String, helper: String, config: String = "missing", apps: [String] = [],
         session: DesktopSessionState = .ready, permissionsGranted: Bool = true, enabled: Bool = true,
         fileRoots: [String] = [], shellEnabled: Bool = false, shell: DesktopShellStatus = DesktopShellStatus(),
-        browserConfigured: Bool = false, requesterIDs: [String]? = nil, agentNames: [String]? = nil
+        browserConfigured: Bool = false, requesterIDs: [String]? = nil, agentNames: [String]? = nil,
+        controllers: [DesktopControllerConfigStatus]? = nil, homeserver: String? = "https://example.org",
+        userID: String? = "@person:example.org", deviceID: String? = "DEVICE",
+        controllerUserID: String? = "@controller:example.org", controllerDeviceID: String? = "CONTROLLER",
+        controllerFingerprint: String? = "key"
     ) -> DesktopStatus {
         let base = DesktopStatus.stopped
         return DesktopStatus(
             config: DesktopConfigStatus(
                 state: config, revision: 1, enabled: enabled,
-                controllerUserID: nil, controllerDeviceID: nil,
+                controllerUserID: controllers?.first?.userID ?? controllerUserID,
+                controllerDeviceID: controllers?.first?.deviceID ?? controllerDeviceID,
                 allowedRequesterIDs: requesterIDs, allowedAgentNames: agentNames, allowedAppIDs: apps,
-                fileRoots: fileRoots, shellEnabled: shellEnabled
+                fileRoots: fileRoots, shellEnabled: shellEnabled, controllers: controllers
             ),
             pairing: DesktopPairingStatus(
-                state: "unpaired", sessionState: session, homeserver: "https://example.org",
-                userID: "@person:example.org", deviceID: "DEVICE", controllerFingerprint: "key"
+                state: "unpaired", sessionState: session, homeserver: homeserver,
+                userID: userID, deviceID: deviceID, controllerFingerprint: controllerFingerprint
             ),
             helper: DesktopHelperStatus(state: helper, version: "test"),
             bridge: DesktopRuntimeStatus(state: bridge, activeAction: nil, lastError: nil),

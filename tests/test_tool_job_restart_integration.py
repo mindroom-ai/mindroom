@@ -35,7 +35,7 @@ from mindroom.tool_jobs.consumption import (
     set_consumption_storage,
 )
 from mindroom.tool_jobs.control import pending_human_messages_context
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.execution import job_definitions_hook, with_job_admission
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.instances import pin_background_tool_jobs

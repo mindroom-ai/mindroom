@@ -10,7 +10,7 @@ final class DesktopApprovalWindowController: NSWindowController {
     private let store: DesktopControlStore
     private var subscription: AnyCancellable?
     private var expiryTimer: Timer?
-    private var lastPresentedRequestID: String?
+    private var lastPresentedApprovalID: String?
 
     init(store: DesktopControlStore? = nil) {
         self.store = store ?? .shared
@@ -38,26 +38,26 @@ final class DesktopApprovalWindowController: NSWindowController {
         subscription = nil
         expiryTimer?.invalidate()
         expiryTimer = nil
-        lastPresentedRequestID = nil
+        lastPresentedApprovalID = nil
         close()
     }
 
     /// An explicit menu-bar review may activate the panel, including after its close button was used.
     func showPending() {
         guard let request = pendingRequest(in: store.status) else { return }
-        lastPresentedRequestID = request.requestID
+        lastPresentedApprovalID = request.approvalID
         prepareWindow()
         window?.makeKeyAndOrderFront(nil)
     }
 
     private func update(_ status: DesktopStatus) {
         guard let request = pendingRequest(in: status) else {
-            lastPresentedRequestID = nil
+            lastPresentedApprovalID = nil
             close()
             return
         }
-        guard request.requestID != lastPresentedRequestID else { return }
-        lastPresentedRequestID = request.requestID
+        guard request.approvalID != lastPresentedApprovalID else { return }
+        lastPresentedApprovalID = request.approvalID
         prepareWindow()
         window?.orderFrontRegardless()
     }
@@ -106,7 +106,7 @@ private struct DesktopApprovalPopup: View {
             }
             ScrollView {
                 DesktopShellApprovalView(store: store)
-                    .id(store.status.shell.pending?.requestID)
+                    .id(store.status.shell.pending?.approvalID)
                 if let error = store.errorMessage {
                     Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
                     if let recovery = store.recovery { Text(recovery).foregroundStyle(.secondary) }

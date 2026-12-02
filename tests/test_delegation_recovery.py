@@ -9,9 +9,12 @@ from uuid import uuid4
 
 import pytest
 
+from mindroom.delegation.audit import start_child_record
 from mindroom.delegation.lifecycle import (
+    child_run_context,
     finish_child_turn,
     note_child_run_id,
+    reserve_child_turn,
     settle_child_response,
     start_child_turn,
 )
@@ -104,7 +107,7 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
         record_locator={},
         status="paused",
     )
-    await start_child_turn(
+    locator = await start_child_record(
         descendant,
         parent_run_id=child.run_id,
         config=config,
@@ -112,6 +115,7 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
         caller_execution_identity=_identity("child", child.session_id),
         parent_delegation_id=child.delegation_id,
     )
+    descendant.record_locator = locator.to_dict()
     await reserve_subagent_turn(
         descendant,
         owner=_identity("child", child.session_id),
@@ -159,6 +163,7 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
     assert retained.run_id == ("child-run" if followup else "advanced-run")
     assert retained.status == ("completed" if followup else "cancelled")
     assert retained.model_name == ("test-model" if followup else "advanced-model")
+    assert retained.requested_model_name == ("test-model" if followup else "advanced-model")
     for turn in (child, descendant):
         result = await read_child_run(turn, config, paths)
         assert result is not None
@@ -170,12 +175,65 @@ async def test_restart_cleanup_uses_latest_attempt_of_the_same_delegation(  # no
     assert handle["delegation_id"] == child.delegation_id
     assert handle["run_id"] == "advanced-run"
     assert handle["model_name"] == "advanced-model"
+    assert handle["requested_model_name"] == "advanced-model"
     assert handle["status"] == ("running" if followup else "cancelled")
     audit = json.loads((record_dir / "run.json").read_text())
     assert audit["status"] == ("running" if followup else "cancelled")
     original_run = await read_child_run(original, config, paths)
     assert original_run is not None
     assert original_run.status == RunStatus.completed
+
+
+@pytest.mark.asyncio
+async def test_reservation_adopts_distinct_budgeted_and_requested_models(tmp_path: Path) -> None:
+    """Advancing an attempt on the same budgeted model does not turn the downgrade into a model switch."""
+    paths = test_runtime_paths(tmp_path)
+    owner = _identity("leader", "parent-session")
+    child = replace(_child(), model_name="budget-model", requested_model_name="requested-model")
+    stale = replace(child, model_name="stale-model", requested_model_name="stale-request", status="paused")
+    await reserve_child_turn(child, owner=owner, runtime_paths=paths)
+    note_child_run_id(child, "advanced-run", paths, model_name="budget-model")
+
+    await reserve_child_turn(stale, owner=owner, runtime_paths=paths)
+
+    assert (stale.run_id, stale.model_name, stale.requested_model_name) == (
+        "advanced-run",
+        "budget-model",
+        "requested-model",
+    )
+    assert stale.status == "paused"
+
+    followup = replace(child, delegation_id="follow-up")
+    with pytest.raises(ValueError, match="Cannot adopt a retained attempt from a different delegation turn"):
+        stale.adopt_retained_attempt(followup)
+
+
+@pytest.mark.asyncio
+async def test_start_child_turn_records_live_audit_parent(tmp_path: Path) -> None:
+    """Audit ancestry comes from the active child scope, not a caller-supplied ID."""
+    config = _config()
+    paths = test_runtime_paths(tmp_path)
+    parent = _child()
+    await start_child_turn(
+        parent,
+        parent_run_id="parent-run",
+        config=config,
+        runtime_paths=paths,
+        caller_execution_identity=_identity("leader", "parent-session"),
+    )
+    nested = replace(parent, delegation_id="nested", caller_agent_name="child", depth=2, record_locator={})
+    async with child_run_context(parent, config=config, runtime_paths=paths):
+        await start_child_turn(
+            nested,
+            parent_run_id=parent.run_id,
+            config=config,
+            runtime_paths=paths,
+            caller_execution_identity=_identity("child", parent.session_id),
+        )
+
+    for child, parent_id in ((parent, None), (nested, parent.delegation_id)):
+        record_dir = await _record_dir(child, config, paths)
+        assert json.loads((record_dir / "run.json").read_text())["parent_delegation_id"] == parent_id
 
 
 @pytest.mark.asyncio

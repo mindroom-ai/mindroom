@@ -32,6 +32,7 @@ from mindroom.desktop.native_config import (
     load_native_config,
     merge_single_controller_update,
     native_config_path,
+    new_pairing_id,
     save_native_config,
 )
 from mindroom.desktop.native_protocol import (
@@ -89,7 +90,7 @@ class _NativeBridgeRuntimeProtocol(Protocol):
     def revoke_control(self, *, controller_key: str | None = None) -> dict[str, object]: ...
     def decide_shell(
         self,
-        command_id: str,
+        approval_id: str,
         *,
         approved: bool,
         auto_approve_seconds: int,
@@ -256,6 +257,7 @@ class NativeDesktopHost:
                         "ed25519": entry.controller.ed25519,
                         "allowed_requester_ids": list(entry.allowed_requester_ids),
                         "allowed_agent_names": list(entry.allowed_agent_names),
+                        "pairing_id": entry.pairing_id,
                     }
                     for entry in (config.controllers if config is not None else ())
                 ],
@@ -361,6 +363,11 @@ class NativeDesktopHost:
                 else:
                     raw_config = parameters.get("config")
                     config = NativeDesktopConfig.from_payload(raw_config)
+                    # Assign IDs to incoming entries only. A v1 update may carry over saved siblings below.
+                    config = replace(
+                        config,
+                        controllers=tuple(replace(entry, pairing_id=new_pairing_id()) for entry in config.controllers),
+                    )
                     if isinstance(raw_config, dict) and raw_config.get("v") == 1:
                         controllers, preserve_local_access = merge_single_controller_update(
                             self._config,
@@ -445,18 +452,16 @@ class NativeDesktopHost:
                     check_controller_binding(self._runtime_paths.storage_root, entry.controller)
                 except DesktopCommandJournalError as exc:
                     raise NativeProtocolError("invalid_request", str(exc)) from exc
-                updated = (
-                    self._config.with_upserted_controller(entry)
-                    if self._config is not None
-                    else NativeDesktopConfig(
+                current = self._config
+                if current is None:
+                    current = NativeDesktopConfig(
                         revision=0,
                         enabled=False,
-                        controllers=(entry,),
                         allowed_app_ids=(),
                         capture=NativeCaptureConfig(),
                         browser=NativeBrowserConfig(),
                     )
-                )
+                updated = current.with_upserted_controller(entry)
                 if expected_revision != updated.revision:
                     raise NativeProtocolError(
                         "revision_conflict",
@@ -670,11 +675,13 @@ class NativeDesktopHost:
                 raise NativeProtocolError("control_denied", str(exc)) from exc
             return {"status": self.status()}
         if action == "decide_shell":
+            # The legacy field name is an alias, never a fallback to a controller's request ID.
+            id_key = "approval_id" if "approval_id" in parameters else "command_id"
             _expect_keys(
                 parameters,
-                {"command_id", "approved", "auto_approve_seconds"} | ({"auto_approve_until_revoked"} & set(parameters)),
+                {id_key, "approved", "auto_approve_seconds"} | ({"auto_approve_until_revoked"} & set(parameters)),
             )
-            command_id = _required_text(parameters, "command_id")
+            approval_id = _required_text(parameters, id_key)
             approved = parameters.get("approved")
             if not isinstance(approved, bool):
                 raise NativeProtocolError("invalid_request", "Native desktop approved must be a boolean.")
@@ -693,7 +700,7 @@ class NativeDesktopHost:
             runtime = self._require_runtime()
             try:
                 runtime.decide_shell(
-                    command_id,
+                    approval_id,
                     approved=approved,
                     auto_approve_seconds=auto_approve_seconds,
                     auto_approve_until_revoked=auto_approve_until_revoked,
@@ -942,7 +949,7 @@ class NativeBridgeRuntime:
 
     def decide_shell(
         self,
-        command_id: str,
+        approval_id: str,
         *,
         approved: bool,
         auto_approve_seconds: int,
@@ -950,7 +957,7 @@ class NativeBridgeRuntime:
     ) -> dict[str, object]:
         """Approve or deny one exact pending command locally."""
         return self._required_bridge().decide_local_shell(
-            command_id,
+            approval_id,
             approved=approved,
             auto_approve_seconds=auto_approve_seconds,
             auto_approve_until_revoked=auto_approve_until_revoked,
@@ -983,7 +990,7 @@ class NativeBridgeRuntime:
         await self._required_session().verify_controller(entry.controller)
 
     def update_controllers(self, config: NativeDesktopConfig) -> dict[str, object]:
-        """Hot-reload live bridge controllers from saved config without dropping handles."""
+        """Hot-reload live bridge controllers from saved config without restarting the session."""
         session = self._required_session()
         self._config = config
         return session.update_controllers(config)

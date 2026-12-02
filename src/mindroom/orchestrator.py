@@ -6,9 +6,9 @@ import asyncio
 import signal
 import time
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, ExitStack, suppress
+from contextlib import AbstractAsyncContextManager, ExitStack, contextmanager, suppress
 from contextvars import Context
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, NoReturn, cast, overload
 from uuid import uuid4
@@ -19,7 +19,6 @@ from mindroom.agent_cli.session import TurnToolRegistry
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex, RefreshOutcome
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
 from mindroom.agents import ensure_default_agent_workspaces
-from mindroom.ai_policy import is_mem0_extraction_allowed
 from mindroom.api.app_state import EmbeddedRuntime
 from mindroom.api.startup_probes import serve_startup_probes
 from mindroom.approval.hook_events import ApprovalHookEvents
@@ -83,7 +82,6 @@ from mindroom.response_activity import ActiveResponseIdentity
 from mindroom.response_admission import ResponseAdmissionGate
 from mindroom.runtime_shutdown import (
     CONFIG_RELOAD_SHUTDOWN,
-    ENTITY_REMOVED_SHUTDOWN,
     ORDERLY_SHUTDOWN,
     gather_shutdown_phase,
     run_process_shutdown_closers,
@@ -166,7 +164,7 @@ from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceTh
 
 if TYPE_CHECKING:
     import socket
-    from collections.abc import Awaitable, Callable, Iterable, Mapping
+    from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
     from pathlib import Path
     from types import FrameType
 
@@ -317,6 +315,7 @@ class _MultiAgentOrchestrator:
     _tool_job_runtime: ToolJobRuntimeCoordinator = field(init=False, repr=False)
     _thread_export_runner: WorkspaceThreadExportRunner = field(init=False, repr=False)
     config_reload: ConfigReloadLifecycle = field(init=False)
+    _incoming_reload_config: Config | None = field(default=None, init=False, repr=False)
     _mcp_manager: MCPServerManager | None = field(default=None, init=False)
     _config_update_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     turn_recovery: TurnJournalRecovery = field(init=False, repr=False)
@@ -397,6 +396,7 @@ class _MultiAgentOrchestrator:
         )
         self._knowledge_refresh_scheduler = runtime_refresh_scheduler(self.runtime_paths)
         self._knowledge_refresh_scheduler.config_provider = lambda: self.config
+        self._knowledge_refresh_scheduler.policy_config_provider = self.effective_policy_config
         self._knowledge_source_watcher = KnowledgeSourceWatcher(self._knowledge_refresh_scheduler, self.runtime_paths)
         self.agent_reply_membership_sync = AgentReplyMembershipSync(
             self.agent_reply_memberships,
@@ -1036,6 +1036,20 @@ class _MultiAgentOrchestrator:
             finally:
                 await self._script_runtime.finish_reload()
 
+    @contextmanager
+    def _use_incoming_reload_config(self, config: Config) -> Iterator[None]:
+        """Expose incoming policy during reload teardown before publication."""
+        # The config update lock serializes reloads, so this scope never nests.
+        self._incoming_reload_config = config
+        try:
+            yield
+        finally:
+            self._incoming_reload_config = None
+
+    def effective_policy_config(self) -> Config:
+        """Return the incoming config during reload teardown, otherwise the published config."""
+        return self._incoming_reload_config or self.config
+
     def _publish_config(self, plan: ConfigUpdatePlan, staged: _StagedPlugins | None) -> None:
         """Make the new config, its plugins, and its hook registry live in one step, with what running bots derive."""
         new_config = plan.new_config
@@ -1264,15 +1278,15 @@ class _MultiAgentOrchestrator:
                 ):
                     return
 
-            create_background_task(
-                check_embedder_health(config, self.runtime_paths, reason="startup"),
-                name="embedder_startup_health_check",
-            )
             # The wait above holds no apply lock; a replacement that began during it finishes before this, and
             # none begins until startup acknowledged, reopened admission and captured the service's ready hooks.
             async with apply_lock:
                 if runtime_shutdown_event.is_set():
                     return
+                create_background_task(
+                    check_embedder_health(self.config, self.runtime_paths, reason="startup"),
+                    name="embedder_startup_health_check",
+                )
                 self.config_reload.startup_published(config)
                 if not self._stopping:
                     bind_tool_approval_decisions(self)
@@ -1457,36 +1471,12 @@ class _MultiAgentOrchestrator:
         self._bind_trigger_runtimes()
         await self._emit_config_reloaded(plan, changed_entities)
 
-    async def _stop_replaced_entities(self, current_config: Config, plan: ConfigUpdatePlan) -> set[str]:
-        # A stopped call still uses its retiring config. Trust in a replacement cannot authorize it.
-        allow_mem0 = is_mem0_extraction_allowed(current_config, plan.new_config)
-        # Removing one entity's observer can revoke a grant on a different entity that's about to restart.
-        restore_mem0 = (
-            [] if allow_mem0 else self.fleet.disallow_call_mem0_extraction(plan.remove | plan.restart | plan.stop)
-        )
-        try:
-            # Remove first, while these bots can still edit their approval cards and before the owner can kick them.
-            unsettled = await self.fleet.remove(
-                plan.remove,
-                intent=replace(ENTITY_REMOVED_SHUTDOWN, allow_mem0_extraction=allow_mem0),
-            )
-            await self.fleet.stop(
-                plan.restart | plan.stop,
-                intent=replace(CONFIG_RELOAD_SHUTDOWN, allow_mem0_extraction=allow_mem0),
-            )
-        except BaseException:
-            for restore in restore_mem0:
-                restore()
-            raise
-        return unsettled
-
     async def _apply_config_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:
         """Apply one computed config update plan: stop what changes, publish the new config, then start."""
-        new_config = plan.new_config
         # Accounts are ready, and their names checked, before anything stops or the config publishes.
         if plan.start or plan.restart or plan.mindroom_user_changed:
             await prepare_managed_accounts(
-                new_config,
+                plan.new_config,
                 self.runtime_paths,
                 sorted(plan.start | plan.restart),
                 include_internal_user=plan.mindroom_user_changed,
@@ -1497,7 +1487,10 @@ class _MultiAgentOrchestrator:
             async with self._paused_startup_maintenance() as will_replay_startup_maintenance:
                 staged = self._stage_plugins(plan)
                 try:
-                    unsettled_removals = await self._stop_replaced_entities(current_config, plan)
+                    with self._use_incoming_reload_config(plan.new_config):
+                        # Remove first, while these bots can still edit approval cards and before the owner can kick them.
+                        unsettled_removals = await self.fleet.remove(plan.remove)
+                        await self.fleet.stop(plan.restart | plan.stop, intent=CONFIG_RELOAD_SHUTDOWN)
                 except BaseException:
                     if staged is not None:
                         dispose_plugins(staged.generation)
@@ -1507,13 +1500,13 @@ class _MultiAgentOrchestrator:
                 # Now that the removal is published, recovery can judge the removed owners as gone.
                 await self._approval_recovery.reconcile_unavailable_entities(unsettled_removals)
                 await self._script_runtime.reopen_script_calls()
-                catalog_changed = await self._sync_mcp_manager(new_config)
+                catalog_changed = await self._sync_mcp_manager(plan.new_config)
                 logger.info(
                     "updating_config_authorization",
-                    platform_administrator_ids=new_config.administrators,
+                    platform_administrator_ids=plan.new_config.administrators,
                 )
                 try:
-                    warn_about_config_risks(new_config, self.runtime_paths)
+                    warn_about_config_risks(plan.new_config, self.runtime_paths)
                 except Exception:
                     logger.warning("config_risk_warning_failed", exc_info=True)
                 self._computer_runtime.unbind()
@@ -1534,7 +1527,7 @@ class _MultiAgentOrchestrator:
                 if not will_replay_startup_maintenance and any(
                     bot.agent_name == ROUTER_AGENT_NAME for bot in start_results.started_bots
                 ):
-                    await self._cleanup_orphaned_bots(new_config)
+                    await self._cleanup_orphaned_bots(plan.new_config)
                 try:
                     await self._reconcile_post_update_rooms(plan, changed_entities)
                 except Exception:

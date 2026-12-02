@@ -16,6 +16,7 @@ from authlib.integrations.httpx_client import AsyncOAuth2Client
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials import manager as credentials_module
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.oauth.credential_lifecycle import oauth_credentials_have_required_scopes
 from mindroom.oauth.google import (
     _GOOGLE_IDENTITY_SCOPES,
     _GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY,
@@ -130,8 +131,8 @@ _CALENDAR_SCOPES = (
             "google_gmail",
             "Gmail",
             "gmail",
-            ("https://www.googleapis.com/auth/gmail.modify",),
-            ("Gmail read, send, draft, and mailbox management",),
+            ("https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.settings.basic"),
+            ("Gmail read, send, draft, and mailbox management", "Gmail filters"),
             True,
         ),
         (
@@ -190,31 +191,33 @@ def test_each_google_provider_declares_its_service_on_the_shared_google_contract
 
 
 def test_builtin_google_workspace_providers_join_the_google_consent_group() -> None:
-    """Google Cloud keeps its own sign-in, as the provisioned client is not verified for its scope."""
+    """Providers whose scopes are unverified on the provisioned client keep their own sign-ins."""
     groups = {p.id: p.consent_group for p in google_oauth_providers()}
     assert groups.pop("google_cloud") is None
+    assert groups.pop("google_gmail") is None
     assert set(groups.values()) == {OAuthConsentGroup("google", "Google")}
 
 
-def test_consent_group_provider_asks_for_every_member_scope_once() -> None:
-    """One sign-in asks for every member's scopes, without repeating a shared scope."""
-    gmail, calendar = google_oauth_provider("google_gmail"), google_oauth_provider("google_calendar")
+def test_consent_group_provider_asks_for_each_required_scope_once() -> None:
+    """The lead drops its optional scope and does not repeat scopes shared by the members."""
+    calendar = google_oauth_provider("google_calendar")
+    gmail = replace(google_oauth_provider("google_gmail"), consent_group=calendar.consent_group)
     lead = oauth_consent_group_provider((gmail, calendar))
     assert lead.id == "google_gmail"
-    assert lead.scopes == (*gmail.scopes, *[s for s in calendar.scopes if s not in gmail.scopes])
-    assert len(lead.scopes) == len(set(lead.scopes))
+    assert lead.scopes == (*gmail.required_scopes, *[s for s in calendar.scopes if s not in gmail.scopes])
+    assert not lead.optional_scopes
 
 
 def test_consent_group_provider_refuses_mixed_groups() -> None:
     """A lead provider is built only from a non-empty list of members in one consent group."""
-    gmail = google_oauth_provider("google_gmail")
-    other = replace(gmail, id="other", consent_group=OAuthConsentGroup("other", "Other"))
+    calendar = google_oauth_provider("google_calendar")
+    other = replace(calendar, id="other", consent_group=OAuthConsentGroup("other", "Other"))
     with pytest.raises(OAuthProviderError):
-        oauth_consent_group_provider((gmail, other))
+        oauth_consent_group_provider((calendar, other))
     with pytest.raises(OAuthProviderError):
         oauth_consent_group_provider(())
     with pytest.raises(OAuthProviderError):
-        oauth_consent_group_provider((gmail, replace(gmail, id="ungrouped", consent_group=None)))
+        oauth_consent_group_provider((calendar, google_oauth_provider("google_gmail")))
 
 
 @pytest.mark.parametrize(
@@ -965,3 +968,30 @@ def test_build_oauth_reconnect_instruction_omits_expiry_for_dashboard_link() -> 
         "Reconnect it with this MindRoom link. After reconnecting, retry the request. "
         f"Reconnect here: {connect_url}"
     )
+
+
+def test_gmail_grants_without_the_filter_scope_stay_usable() -> None:
+    """A Gmail grant stays connected without the optional filter scope."""
+    provider = google_oauth_provider("google_gmail")
+
+    assert provider.optional_scopes == {"https://www.googleapis.com/auth/gmail.settings.basic": "Gmail filters"}
+    assert oauth_credentials_have_required_scopes(
+        provider,
+        {"scopes": [*_GOOGLE_IDENTITY_SCOPES, "https://www.googleapis.com/auth/gmail.modify"]},
+    )
+    assert not oauth_credentials_have_required_scopes(provider, {"scopes": list(_GOOGLE_IDENTITY_SCOPES)})
+
+
+def test_optional_scopes_must_be_requested() -> None:
+    """A provider cannot mark a scope optional that it never requests."""
+    with pytest.raises(ValueError, match="optional scopes"):
+        replace(google_oauth_provider("google_gmail"), optional_scopes={"https://example.com/unrequested": "Nothing"})
+
+
+def test_optional_scopes_cannot_leave_a_provider_without_required_scopes() -> None:
+    """A provider that defaults to no scopes must explicitly allow an empty request."""
+    provider = google_oauth_provider("google_gmail")
+    optional = dict.fromkeys(provider.scopes, "Optional capability")
+    with pytest.raises(ValueError, match="at least one required scope"):
+        replace(provider, optional_scopes=optional)
+    assert replace(provider, optional_scopes=optional, allow_empty_scopes=True).required_scopes == ()

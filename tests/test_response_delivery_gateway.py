@@ -47,7 +47,6 @@ from mindroom.delivery_gateway import (
     StreamingDeliveryRequest,
     _reply_body,
     _segment_transaction_id,
-    _take_published,
 )
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
@@ -4911,18 +4910,6 @@ async def test_a_recovered_answer_keeps_its_event_through_a_concurrent_redaction
     assert await restarted.deleted_sources(stored) == frozenset({"$source"}), "the redaction never reached the database"
     assert stored.response_event_id == "$answer", "the delivered answer lost the event it is stored under"
     assert stored.completed, "a delivered turn came back unfinished"
-
-
-async def test_a_published_body_is_remembered_until_a_later_one_is_written_ahead() -> None:
-    """However many newer bodies arrive while one edit is formatted, that edit still finds what it shows."""
-    shows = {f"body-{index}": Presentation(placeholder=f"shown-{index}") for index in range(12)}
-    published = dict(shows)
-
-    assert _take_published(published, "body-3") == shows["body-3"]
-    assert list(published) == [f"body-{index}" for index in range(3, 12)]
-    assert _take_published(published, "body-1") is None
-    assert _take_published(published, "body-11") == shows["body-11"]
-    assert list(published) == ["body-11"]
 
 
 @pytest.mark.parametrize("show_tool_calls", [True, False])

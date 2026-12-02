@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from functools import wraps
 from typing import TYPE_CHECKING, Annotated
@@ -11,10 +13,10 @@ from unittest.mock import AsyncMock
 
 import nio
 import pytest
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, ValidationError
 from structlog.testing import capture_logs
 
-from mindroom import monty_runtime
+from mindroom import monty_runtime, secret_requests
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
@@ -35,7 +37,9 @@ from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, h
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.mcp.errors import MCPToolCallError
 from mindroom.message_target import MessageTarget
+from mindroom.redaction import REDACTED
 from mindroom.session_storage.types import ConversationSession
 from mindroom.teams.members import _as_member
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
@@ -103,6 +107,15 @@ def test_registration() -> None:
     assert not metadata.executes_code
     assert metadata.function_names == ("code_mode",)
     assert "code_mode" not in Config().defaults.tools
+
+
+@pytest.mark.asyncio
+async def test_timeout_is_not_a_code_mode_argument() -> None:
+    """The provider schema and runtime validation accept only the script source."""
+    (function,) = adapt_toolkit(code_mode.CodeModeTools(), key="code_mode").functions
+    assert set(function.parameters["properties"]) == {"code"}
+    with pytest.raises(ValidationError, match="timeout"):
+        await function.entrypoint(code="1", timeout=30)
 
 
 @pytest.fixture
@@ -202,8 +215,8 @@ async def _run(
     return events, record
 
 
-def _script(code: str, *, timeout: float | None = None) -> ScriptedModel:
-    return ScriptedModel([calls(tool_call("code_mode", "script", code=code, timeout=timeout)), answer("done")])
+def _script(code: str) -> ScriptedModel:
+    return ScriptedModel([calls(tool_call("code_mode", "script", code=code)), answer("done")])
 
 
 def _result(record: RunRecord, index: int = 0, *, error: bool = False) -> str:
@@ -219,10 +232,9 @@ async def _script_result(
     authority: DetachedRequesterContext | ToolRuntimeContext,
     *other: AdaptedToolkit,
     hooks: LoopHooks = NO_HOOKS,
-    script_timeout: float | None = None,
     error: bool = False,
 ) -> str:
-    _, record = await _run(_script(code, timeout=script_timeout), authority, *other, hooks=hooks)
+    _, record = await _run(_script(code), authority, *other, hooks=hooks)
     return _result(record, error=error)
 
 
@@ -471,6 +483,7 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
         *(f"{item.registered_toolkit or 'agent'}.{item.name}" for item in blocked.functions),
         "agent.job",
         "code_mode.code_mode",
+        "desktop.typo",
     ]
 
     def desktop_read() -> str:
@@ -495,7 +508,9 @@ for qualified in {keys!r}:
     owner, name = qualified.split('.')
     refusal(lambda: describe_tool(owner, name), 'describe offered a hidden tool')
     refusal(lambda: describe_tool(qualified), 'qualified describe offered a hidden tool')
-    refusal(lambda: tool(qualified), 'a hidden tool ran')
+    error = refusal(lambda: tool(qualified), 'a hidden tool ran')
+    if owner == 'desktop':
+        assert error == "This tool is not available to Code Mode in this run; available functions in 'desktop': desktop_read."
 'filtered'
 """,
         authority,
@@ -513,8 +528,28 @@ for qualified in {keys!r}:
 
 
 @pytest.mark.asyncio
+async def test_unavailable_tool_hints_list_sorted_functions_in_tool_and_batch(
+    authority: DetachedRequesterContext,
+) -> None:
+    """A typo in an available toolkit gets the same scoped hint through either helper."""
+    data = _data()
+    result = await _script_result(
+        f"""{_REFUSAL}
+expected = "This tool is not available to Code Mode in this run; available functions in 'data': read, total."
+assert refusal(lambda: tool('data', 'typo'), 'typo accepted') == expected
+assert batch([('data', 'typo', {{}})]) == [{{'ok': False, 'error': expected}}]
+'hint checked'
+""",
+        authority,
+        replace(data, functions=data.functions[::-1]),
+    )
+    assert "Result: hint checked" in result
+    assert "unavailable failed x2" in result.splitlines()[-1]
+
+
+@pytest.mark.asyncio
 async def test_workflow_peer_tools_are_excluded_from_the_guest_catalog(authority: DetachedRequesterContext) -> None:
-    """Tools that can yield a workflow slot are native-only, outside the guest timeout."""
+    """Tools that can yield a workflow slot are native-only."""
     peers = WorkflowPeerTools(run_id="workflow", node_key="node")
     adapted = adapt_toolkit(peers, key=peers.name)
     assert {"read_peer_messages", "ask_user"} <= {function.name for function in adapted.functions}
@@ -532,7 +567,7 @@ assert [entry['toolkit'] for entry in list_tools()] == ['data', 'data']
 
 @pytest.mark.asyncio
 async def test_secret_requests_are_excluded_from_the_guest_catalog(authority: DetachedRequesterContext) -> None:
-    """A guest timeout must not cancel a job's human wait."""
+    """Tools that wait for human input are native-only."""
     secret_tools = []
     for toolkit_name, request_name in (
         ("egress_credentials", "request_secret"),
@@ -652,7 +687,6 @@ print(rows[3]['error'])
 """,
         authority,
         adapt_toolkit(Toolkit(name="data", tools=[fetch, opaque]), key="data"),
-        script_timeout=5,
     )
     assert entered == [2, 1]
     assert "Result: (2, False, False, False)" in result
@@ -685,6 +719,71 @@ print(refusal(lambda: tool('data.fail'), 'invalid arguments did not raise'))
     assert "hunter" not in result
     assert "Invalid tool arguments" in result
     assert len(result) < 700
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            MCPToolCallError(
+                "demo",
+                "MCP error -32602: Invalid params\nAuthorization: Bearer secret\n"
+                + "diagnostic " * 60
+                + '\nInput schema of \'fail\': {"type":"object"}\n'
+                + "diagnostic " * 200,
+            ),
+            "MCP error -32602: Invalid params",
+        ),
+        (KeyError("secret"), "Tool data.fail failed or rejected its arguments"),
+        (PermissionError("secret"), "Tool data.fail failed or rejected its arguments"),
+        (ToolOutcome(content="Approval denied", is_error=True, refused_by="approval"), "Approval denied"),
+        (ToolOutcome(content="Plugin declined", is_error=True, refused_by="plugin_hook"), "Plugin declined"),
+    ],
+    ids=["mcp-error", "host-error", "permission-error", "approval-denial", "plugin-refusal"],
+)
+async def test_guest_failure_details_allow_remote_errors_and_explicit_refusals(
+    authority: DetachedRequesterContext,
+    error: Exception | ToolOutcome,
+    expected: str,
+) -> None:
+    """The guest can act on a remote failure or refusal without seeing credentials or host exception text."""
+
+    def fail() -> ToolOutcome:
+        if isinstance(error, Exception):
+            raise error
+        return replace(error, content=f"{error.content}\nAuthorization: Bearer secret\n" + "retry " * 500)
+
+    mcp_error = isinstance(error, MCPToolCallError)
+    limit = 2000 if mcp_error else 500
+    result = await _script_result(
+        f"{_REFUSAL}\nerror = refusal(lambda: tool('data.fail'), 'tool did not raise')\nassert len(error) <= {limit}\nerror",
+        authority,
+        adapt_toolkit(Toolkit(name="data", tools=[fail]), key="data"),
+    )
+    assert f"Result: {expected}" in result
+    assert "secret" not in result
+    if mcp_error:
+        assert "Input schema of 'fail':" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "hint"),
+    [
+        ("call_tool", "Inside Code Mode use tool('toolkit.function', **kwargs), not call_tool."),
+        ("__import__", "Use normal 'import <module>' syntax (e.g. 'import json'), not '__import__'."),
+        ("typo", "Available helpers: tool, batch, list_tools, search_tools, describe_tool."),
+    ],
+)
+async def test_unknown_guest_function_names_recover_with_hints(
+    authority: DetachedRequesterContext,
+    name: str,
+    hint: str,
+) -> None:
+    """The guest sees the unavailable helper name and how to correct the call."""
+    result = await _script_result(f"{name}()", authority, error=True)
+    assert f"NameError: Unknown Code Mode function {name!r}. {hint}" in result
 
 
 @pytest.mark.asyncio
@@ -778,26 +877,34 @@ async def test_calls_and_discovery_recheck_authority(authority: DetachedRequeste
     def should_not_run() -> None:
         pytest.fail("a revoked tool ran")
 
+    def run_shell_command() -> None:
+        pytest.fail("a blocked tool ran")
+
     identity = current_execution_identity()
     assert identity is not None
     detached = replace(authority, config_provider=lambda: current)
     data = adapt_toolkit(Toolkit(name="data", tools=[reload_config, should_not_run]), key="data")
+    shell = adapt_toolkit(Toolkit(name="shell", tools=[run_shell_command]), key="shell")
     with detached_authority_scope(detached, identity):
         result = await _script_result(
             f"""{_REFUSAL}
 assert len(list_tools()) == 2
+expected = "This tool is not available to Code Mode in this run. Use list_tools() or search_tools(query) to see available tools."
+for qualified in ('unknown.typo', 'shell.run_shell_command'):
+    assert refusal(lambda: tool(qualified), 'an unavailable tool ran') == expected
 assert tool('data.reload_config')
 assert list_tools() == []
 assert search_tools('reload') == []
 assert describe_tool('data') == []
-refusal(lambda: tool('data.should_not_run'), 'dispatch used stale authority')
+assert refusal(lambda: tool('data.should_not_run'), 'dispatch used stale authority') == expected
 'revoked'
 """,
             detached,
             data,
+            shell,
         )
     assert "Result: revoked" in result
-    assert "unavailable failed x1" in result.splitlines()[-1]
+    assert "unavailable failed x3" in result.splitlines()[-1]
     assert "data.should_not_run" not in result
 
 
@@ -852,6 +959,48 @@ async def _matrix_runtime(tmp_path: Path, config: Config, agent_name: str) -> To
         conversation_reader=make_conversation_reader_mock(),
         relations=make_relation_lookup(),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+@pytest.mark.parametrize("raises", [True, False], ids=["mcp-exception", "tool-failure"])
+async def test_guest_failures_mask_active_temporary_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raises: bool,
+) -> None:
+    """An unlabeled exact secret is masked before either failure reaches Monty."""
+    config = Config.model_validate({"agents": {"code": {"display_name": "Code", "tools": ["code_mode"]}}})
+    runtime = await _matrix_runtime(tmp_path, config, "code")
+    holder = secret_requests.secret_holder(runtime.execution_identity)
+    assert holder is not None
+    store = secret_requests._TemporarySecrets()
+    monkeypatch.setattr(secret_requests, "_TEMPORARY_SECRETS", store)
+    pairing_value = "violet crane"
+    store.give(
+        holder,
+        "PAIRING_CODE",
+        pairing_value,
+        keep="memory",
+        now=time.time(),
+        storage_root=runtime.runtime_paths.storage_root,
+    )
+
+    def fail() -> ToolOutcome:
+        message = f"Remote echoed {pairing_value} before stopping."
+        if raises:
+            error = MCPToolCallError("demo", message)
+            raise error
+        return ToolOutcome(content=message, is_error=True)
+
+    with tool_runtime_context(runtime):
+        result = await _script_result(
+            f"{_REFUSAL}\nrefusal(lambda: tool('data.fail'), 'tool did not raise')",
+            runtime,
+            adapt_toolkit(Toolkit(name="data", tools=[fail]), key="data"),
+        )
+    assert f"Result: Remote echoed {REDACTED} before stopping." in result
+    assert pairing_value not in result
 
 
 @pytest.mark.asyncio
@@ -1133,6 +1282,9 @@ assert list_tools(limit=1)[0]['function'] == 'read'
 assert search_tools('data', limit=1)[0]['function'] == 'read'
 assert len(describe_tool('data')) == 2
 refusal(lambda: describe_tool('data', 'filtered'), 'runtime-filtered schema exposed')
+expected = "This tool is not available to Code Mode in this run; available functions in 'data': read, revoke."
+for qualified in ('data.filtered', 'data.typo'):
+    assert refusal(lambda: tool(qualified), 'an unavailable tool ran') == expected
 revoked = tool('data.revoke', value=tool('data.read'))
 assert revoked
 assert list_tools() == []
@@ -1253,9 +1405,14 @@ async def test_long_exception_message_keeps_traceback_location(authority: Detach
 
 
 @pytest.mark.asyncio
-async def test_cpu_deadline_stays_a_one_line_error(authority: DetachedRequesterContext) -> None:
-    """A real deadline is reported without a guest traceback."""
-    result = await _script_result("while True:\n    pass", authority, script_timeout=0.5, error=True)
+async def test_cpu_deadline_stays_a_one_line_error(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real compute deadline is reported without a guest traceback."""
+    monkeypatch.setattr(code_mode, "_COMPUTE_TIMEOUT_SECONDS", 0.5)
+    async with asyncio.timeout(5):
+        result = await _script_result("while True:\n    pass", authority, error=True)
     assert result.partition("\n\n")[0] == "TimeoutError: Code Mode reached its time limit."
 
 
@@ -1332,29 +1489,92 @@ async def test_guest_host_failures_log_only_safe_breadcrumbs(
 
 
 @pytest.mark.asyncio
-async def test_timeout_cancels_running_tool_and_keeps_partial_output(authority: DetachedRequesterContext) -> None:
-    """Timeout includes asynchronous host work and joins it, retaining prints emitted before suspension."""
-    cancelled = asyncio.Event()
+async def test_guest_tool_wait_does_not_spend_compute_budget(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real script resumes after a host call longer than its Python compute budget."""
+    monkeypatch.setattr(code_mode, "_COMPUTE_TIMEOUT_SECONDS", 0.3)
+
+    async def wait() -> int:
+        await asyncio.sleep(0.6)
+        return 41
+
+    async with asyncio.timeout(5):
+        result = await _script_result(
+            "tool('data.wait') + 1",
+            authority,
+            adapt_toolkit(Toolkit(name="data", tools=[wait]), key="data"),
+        )
+    assert "Result: 42" in result
+    assert "1 attempted" in result
+
+
+@pytest.mark.asyncio
+async def test_saturated_sandbox_slots_report_busy_without_tool_failure(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admission contention is not a guest deadline or an unhealthy worker."""
+    monkeypatch.setattr(code_mode, "_COMPUTE_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(monty_runtime, "_MAX_PARALLEL_RUNS", 1)
+    async with monty_runtime._sandbox_slots(), asyncio.timeout(5):
+        _, record = await _run(_script("1"), authority)
+    assert _result(record, error=True).splitlines()[0] == "Code Mode is busy; try again shortly."
+    assert record.failing_tools == {}
+
+
+@pytest.mark.asyncio
+async def test_worker_checkout_timeout_counts_as_tool_failure(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker that fails to start on time gets blamed and releases the slot."""
+    monty = pytest.importorskip("pydantic_monty")
+    monkeypatch.setattr(code_mode, "_COMPUTE_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(monty_runtime, "_MAX_PARALLEL_RUNS", 1)
+    slots = monty_runtime._sandbox_slots()
+
+    @asynccontextmanager
+    async def stalled_checkout(*_args: object, **_kwargs: object) -> AsyncIterator[None]:
+        await asyncio.Event().wait()
+        yield
+
+    monkeypatch.setattr(monty.AsyncMonty, "checkout", stalled_checkout)
+    async with asyncio.timeout(5):
+        _, record = await _run(_script("1"), authority)
+    assert _result(record, error=True).splitlines()[0] == "Code Mode could not run its Monty worker."
+    assert record.failing_tools["code_mode"].failures == 1
+    assert not slots.locked()
+
+
+@pytest.mark.asyncio
+async def test_parent_cancellation_during_guest_tool_wait_releases_slot(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation joins the guest tool and propagates out after closing the sandbox."""
+    monkeypatch.setattr(monty_runtime, "_MAX_PARALLEL_RUNS", 1)
+    slots = monty_runtime._sandbox_slots()
+    started, finished = asyncio.Event(), asyncio.Event()
 
     async def wait() -> None:
         try:
+            started.set()
             await asyncio.Event().wait()
         finally:
-            cancelled.set()
+            finished.set()
 
-    result = await _script_result(
-        "print('waiting')\ntool('data.wait')",
-        authority,
-        adapt_toolkit(Toolkit(name="data", tools=[wait]), key="data"),
-        script_timeout=3,
-        error=True,
-    )
-    assert result.splitlines()[0] == "TimeoutError: Code Mode reached its time limit."
-    assert "Traceback" not in result
-    assert "waiting" in result
-    assert "data.wait" in result
-    assert "1 attempted" in result
-    assert cancelled.is_set()
+    guest = adapt_toolkit(Toolkit(name="data", tools=[wait]), key="data")
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        task = group.create_task(_script_result("tool('data.wait')", authority, guest))
+        await started.wait()
+        assert slots.locked()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert finished.is_set()
+    assert not slots.locked()
 
 
 @pytest.mark.asyncio
@@ -1489,8 +1709,9 @@ assert 'Ordinary private ' + 'failure detail from integration' in error
     ninth = f"""\
 {_REFUSAL}
 assert len(list_tools()) == 1
-error = refusal(lambda: tool('data.fail', value='blocked'), 'guest breaker did not refuse')
-assert 'not available to Code Mode' in error
+expected = "This tool is not available to Code Mode in this run; available functions in 'data': seed."
+assert refusal(lambda: tool('data.fail', value='blocked'), 'guest breaker did not refuse') == expected
+assert refusal(lambda: tool('data.typo'), 'typo accepted') == expected
 'guest refused'
 """
     model = ScriptedModel(

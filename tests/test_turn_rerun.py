@@ -534,12 +534,8 @@ async def test_a_journaled_rerun_replays_if_it_cannot_start_immediately(
         response.close()
 
     _publish_hooks(turn.bot, [attempt])
-    if parked:
-        turn.bot._runtime_view.begin_draining()
+    with patch.object(turn.runner.inbox, "track_inbox_response", side_effect=lose_task):
         await _emit(turn.bot, original)
-    else:
-        with patch.object(turn.runner.inbox, "track_inbox_response", side_effect=lose_task):
-            await _emit(turn.bot, original)
     principal = turn.bot.journal_principal()
     rerun_id = "rerun:$reaction"
     assert statuses == ["scheduled"]
@@ -549,6 +545,10 @@ async def test_a_journaled_rerun_replays_if_it_cannot_start_immediately(
     dispatcher = turn.bot._journal_dispatcher
     dispatcher.release_turn_replay()
     if parked:
+        turn.bot._runtime_view.begin_draining()
+        await _emit(turn.bot, original, event_id="$late-reaction")
+        assert statuses.pop() == "unavailable"
+        assert not await principal.is_pending("rerun:$late-reaction")
         await dispatcher.drain_once()
         assert not turn.runner.inbox.has_live_inbox_response(rerun_id)
         assert await principal.is_pending(rerun_id)
