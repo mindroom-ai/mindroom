@@ -6399,12 +6399,21 @@ async def test_batch_rechecks_control_policy_app_scope_and_deadline_before_every
 
 
 @pytest.mark.asyncio
-async def test_batch_with_mac_backend_chains_set_value_then_keypress_and_blocks_post_mutation_click(
+async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_post_mutation_click(
     transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With real MacAccessibilityBackend: set_value->keypress succeeds (targeted & untargeted), while set_value->click fails safely."""
+    """Same-ref edits and keys use the exact AXTextArea; coordinate clicks still need fresh state."""
     backend, services, _ = _fake_mac_backend()
-    services.attributes["button"].update(role="AXSearchField", settable=True, value="")
+    services.attributes["button"].update(role="AXTextArea", settable=True, value="")
+    settable = services.AXUIElementIsAttributeSettable
+    monkeypatch.setattr(
+        services,
+        "AXUIElementIsAttributeSettable",
+        lambda ref, attr, unused: (0, True) if attr == "AXSelectedTextRange" else settable(ref, attr, unused),
+    )
+    monkeypatch.setattr(services, "AXValueCreate", lambda _kind, span: span, raising=False)
+    monkeypatch.setattr(services, "CFRange", lambda start, length: (start, length), raising=False)
 
     class _MacBackedProvider(FakeProvider):
         def get_app_state(
@@ -6418,9 +6427,54 @@ async def test_batch_with_mac_backend_chains_set_value_then_keypress_and_blocks_
             self.calls.append(("get_app_state", app_id))
             return backend.get_app_state(app_id, include_elements=include_elements, window_id=window_id)
 
-        def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
-            backend.set_value(app_id, state_id, element_index, value)
-            super().set_value(app_id=app_id, state_id=state_id, element_index=element_index, value=value)
+        def set_value(
+            self,
+            *,
+            app_id: str,
+            state_id: str,
+            element_index: int,
+            value: str,
+            allow_value_change: bool = False,
+        ) -> None:
+            backend.set_value(app_id, state_id, element_index, value, allow_value_change=allow_value_change)
+            super().set_value(
+                app_id=app_id,
+                state_id=state_id,
+                element_index=element_index,
+                value=value,
+                allow_value_change=allow_value_change,
+            )
+
+        def select_text(
+            self,
+            *,
+            app_id: str,
+            state_id: str,
+            element_index: int,
+            text: str | None = None,
+            start: int | None = None,
+            end: int | None = None,
+            allow_value_change: bool = False,
+        ) -> None:
+            backend.select_text(
+                app_id,
+                state_id,
+                element_index,
+                text=text,
+                start=start,
+                end=end,
+                allow_value_change=allow_value_change,
+            )
+
+        def type_text(self, **kwargs: object) -> None:
+            target = backend.prepare_typing(
+                kwargs["app_id"],
+                kwargs["state_id"],
+                kwargs["element_index"],
+                allow_value_change=kwargs["allow_value_change"],
+            )
+            target()
+            services.attributes["button"]["value"] = kwargs["text"]
 
         def keypress(
             self,
@@ -6430,6 +6484,7 @@ async def test_batch_with_mac_backend_chains_set_value_then_keypress_and_blocks_
             keys: list[str],
             element_index: int | None = None,
             allow_window_fallback: bool = False,
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             target = (
                 backend.prepare_element_keypress(app_id, state_id, element_index)
@@ -6443,6 +6498,7 @@ async def test_batch_with_mac_backend_chains_set_value_then_keypress_and_blocks_
                 keys=keys,
                 element_index=element_index,
                 allow_window_fallback=allow_window_fallback,
+                is_interrupted=is_interrupted,
             )
 
         def click(
@@ -6469,10 +6525,10 @@ async def test_batch_with_mac_backend_chains_set_value_then_keypress_and_blocks_
     provider = _MacBackedProvider()
     bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
 
-    # 1. set_value -> element-targeted keypress on same field succeeds.
+    # 1. Repeated writes, selection and typing all reuse the original ref.
     await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
     state1 = _response(transport).result["state"]
-    field_ref1 = next(el["ref"] for el in state1["elements"] if el["role"] == "AXSearchField")
+    field_ref1 = next(el["ref"] for el in state1["elements"] if el["role"] == "AXTextArea")
     await _send(
         bridge,
         "batch",
@@ -6481,17 +6537,22 @@ async def test_batch_with_mac_backend_chains_set_value_then_keypress_and_blocks_
         state_id=state1["state_id"],
         observation="tree",
         steps=[
+            {"action": "set_value", "element_ref": field_ref1, "value": "intermediate"},
             {"action": "set_value", "element_ref": field_ref1, "value": "first query"},
+            {"action": "select_text", "element_ref": field_ref1, "text": "query"},
+            {"action": "type_text", "element_ref": field_ref1, "text": "typed text"},
+            {"action": "select_text", "element_ref": field_ref1, "text": "text"},
             {"action": "keypress", "element_ref": field_ref1, "keys": ["return"]},
         ],
     )
     resp1 = _response(transport)
-    assert (resp1.ok, resp1.result["action_completed"], resp1.result["completed_steps"]) == (True, True, 2)
+    assert (resp1.ok, resp1.result["action_completed"], resp1.result["completed_steps"]) == (True, True, 6)
+    assert services.attributes["button"]["AXSelectedTextRange"] == (6, 4)
     assert services.focused_element == "button"
 
     # 2. set_value -> untargeted keypress succeeds via prior_mutated window binding.
     state2 = resp1.result["state"]
-    field_ref2 = next(el["ref"] for el in state2["elements"] if el["role"] == "AXSearchField")
+    field_ref2 = next(el["ref"] for el in state2["elements"] if el["role"] == "AXTextArea")
     await _send(
         bridge,
         "batch",
@@ -6509,7 +6570,7 @@ async def test_batch_with_mac_backend_chains_set_value_then_keypress_and_blocks_
 
     # 3. set_value -> coordinate click fails safely at step 1 because coordinate steps never relax _fresh_state.
     state3 = resp2.result["state"]
-    field_ref3 = next(el["ref"] for el in state3["elements"] if el["role"] == "AXSearchField")
+    field_ref3 = next(el["ref"] for el in state3["elements"] if el["role"] == "AXTextArea")
     await _send(
         bridge,
         "batch",
@@ -6615,11 +6676,25 @@ class _DiffWindowBatchProvider(FakeProvider):
             has_attached_sheet=self.window_sheets[active_wid],
         )
 
-    def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
+    def set_value(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        value: str,
+        allow_value_change: bool = False,
+    ) -> None:
         if ("set_value", self._next_call("set_value")) in self.fail_on_call:
             raise self.fail_on_call[("set_value", self.call_counts["set_value"])]
         self.window_values[202] = value
-        super().set_value(app_id=app_id, state_id=state_id, element_index=element_index, value=value)
+        super().set_value(
+            app_id=app_id,
+            state_id=state_id,
+            element_index=element_index,
+            value=value,
+            allow_value_change=allow_value_change,
+        )
 
     def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
         if ("click_element", self._next_call("click_element")) in self.fail_on_call:
@@ -6634,6 +6709,7 @@ class _DiffWindowBatchProvider(FakeProvider):
         keys: list[str],
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         if ("keypress", self._next_call("keypress")) in self.fail_on_call:
             raise self.fail_on_call[("keypress", self.call_counts["keypress"])]
@@ -6643,6 +6719,7 @@ class _DiffWindowBatchProvider(FakeProvider):
             keys=keys,
             element_index=element_index,
             allow_window_fallback=allow_window_fallback,
+            is_interrupted=is_interrupted,
         )
 
 
@@ -6743,9 +6820,23 @@ def _mac_multi_window_batch_harness(
                 raise AccessibilityWindowChangedError(msg)
             return super().screenshot(app_id=app_id, state_id=state_id)
 
-        def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
-            backend.set_value(app_id, state_id, element_index, value)
-            super().set_value(app_id=app_id, state_id=state_id, element_index=element_index, value=value)
+        def set_value(
+            self,
+            *,
+            app_id: str,
+            state_id: str,
+            element_index: int,
+            value: str,
+            allow_value_change: bool = False,
+        ) -> None:
+            backend.set_value(app_id, state_id, element_index, value, allow_value_change=allow_value_change)
+            super().set_value(
+                app_id=app_id,
+                state_id=state_id,
+                element_index=element_index,
+                value=value,
+                allow_value_change=allow_value_change,
+            )
 
         def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
             fallback = backend.click_element(app_id, state_id, element_index)
@@ -6761,6 +6852,7 @@ def _mac_multi_window_batch_harness(
             keys: list[str],
             element_index: int | None = None,
             allow_window_fallback: bool = False,
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             target = (
                 backend.prepare_element_keypress(app_id, state_id, element_index)
@@ -6774,6 +6866,7 @@ def _mac_multi_window_batch_harness(
                 keys=keys,
                 element_index=element_index,
                 allow_window_fallback=allow_window_fallback,
+                is_interrupted=is_interrupted,
             )
 
     provider = _MacBatchProvider()
@@ -7434,9 +7527,23 @@ def _mac_autowait_cross_pr_harness(
             backend.click_element(app_id, state_id, element_index)
             super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
 
-        def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
-            backend.set_value(app_id, state_id, element_index, value)
-            super().set_value(app_id=app_id, state_id=state_id, element_index=element_index, value=value)
+        def set_value(
+            self,
+            *,
+            app_id: str,
+            state_id: str,
+            element_index: int,
+            value: str,
+            allow_value_change: bool = False,
+        ) -> None:
+            backend.set_value(app_id, state_id, element_index, value, allow_value_change=allow_value_change)
+            super().set_value(
+                app_id=app_id,
+                state_id=state_id,
+                element_index=element_index,
+                value=value,
+                allow_value_change=allow_value_change,
+            )
 
         def keypress(
             self,
@@ -7446,6 +7553,7 @@ def _mac_autowait_cross_pr_harness(
             keys: list[str],
             element_index: int | None = None,
             allow_window_fallback: bool = False,
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             target = (
                 backend.prepare_element_keypress(app_id, state_id, element_index)
@@ -7459,6 +7567,7 @@ def _mac_autowait_cross_pr_harness(
                 keys=keys,
                 element_index=element_index,
                 allow_window_fallback=allow_window_fallback,
+                is_interrupted=is_interrupted,
             )
 
     bridge = DesktopBridge(

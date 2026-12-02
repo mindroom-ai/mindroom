@@ -74,6 +74,7 @@ async def execute_semantic_control(
     *,
     app_id: str,
     state_id: str,
+    allow_value_change: bool = False,
 ) -> None:
     """Run one accessibility action on an element of the observed app state."""
     parameters = command.parameters
@@ -101,6 +102,7 @@ async def execute_semantic_control(
             state_id=state_id,
             element_index=required_int_parameter(parameters, "element_index"),
             value=required_str_parameter(parameters, "value", allow_empty=True),
+            allow_value_change=allow_value_change,
         )
     elif command.action == "scroll_element":
         reject_unexpected_parameters(
@@ -151,6 +153,7 @@ async def execute_semantic_control(
             text=text,
             start=start,
             end=end,
+            allow_value_change=allow_value_change,
         )
     else:
         msg = f"Unsupported semantic desktop action: {command.action}."
@@ -164,6 +167,7 @@ async def execute_fallback_control(
     app_id: str,
     state_id: str,
     allow_window_fallback: bool = False,
+    allow_value_change: bool = False,
     is_interrupted: Callable[[], bool] | None = None,
 ) -> None:
     """Run one pointer, text, paste, scroll, or key-chord input against the observed app state."""
@@ -233,6 +237,7 @@ async def execute_fallback_control(
             provider.type_text,
             app_id=app_id,
             state_id=state_id,
+            allow_value_change=allow_value_change,
             text=required_str_parameter(parameters, "text"),
             is_interrupted=is_interrupted,
             **target_kwargs,  # ty: ignore[invalid-argument-type]
@@ -244,6 +249,7 @@ async def execute_fallback_control(
             app_id,
             state_id,
             fallback_kwargs,
+            allow_value_change=allow_value_change,
             is_interrupted=is_interrupted,
         )
     elif command.action == "scroll":
@@ -256,6 +262,7 @@ async def execute_fallback_control(
             app_id=app_id,
             state_id=state_id,
             keys=_required_str_list_parameter(parameters, "keys"),
+            is_interrupted=is_interrupted,
             **target_kwargs,  # ty: ignore[invalid-argument-type]
         )
     else:
@@ -270,6 +277,7 @@ async def _execute_paste_fallback(
     state_id: str,
     fallback_kwargs: dict[str, bool],
     *,
+    allow_value_change: bool,
     is_interrupted: Callable[[], bool] | None = None,
 ) -> None:
     reject_unexpected_parameters(
@@ -285,6 +293,7 @@ async def _execute_paste_fallback(
         provider.paste,
         app_id=app_id,
         state_id=state_id,
+        allow_value_change=allow_value_change,
         text=required_str_parameter(parameters, "text"),
         fmt=fmt,
         is_interrupted=is_interrupted,
@@ -428,6 +437,7 @@ async def execute_batch_step(
     state_id: str | None = None,
     allow_window_fallback: bool = False,
     prior_mutated: bool = False,
+    allow_value_change: bool = False,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     is_interrupted: Callable[[], bool] | None = None,
     monotonic_clock: Callable[[], float] = time.monotonic,
@@ -459,7 +469,13 @@ async def execute_batch_step(
         parameters={"app": app_id, "state_id": state_id, **step_parameters},
     )
     if step_action in _SEMANTIC_CONTROL_ACTIONS:
-        await execute_semantic_control(provider, step_command, app_id=app_id, state_id=state_id)
+        await execute_semantic_control(
+            provider,
+            step_command,
+            app_id=app_id,
+            state_id=state_id,
+            allow_value_change=allow_value_change,
+        )
         return
     # After an earlier step mutates the AX tree, untargeted keyboard input may still bind to the pinned
     # window (PID/window_id/bounds + normalized chord), while coordinate fallbacks never relax _fresh_state.
@@ -471,6 +487,7 @@ async def execute_batch_step(
         app_id=app_id,
         state_id=state_id,
         allow_window_fallback=effective_window_fallback,
+        allow_value_change=allow_value_change,
         is_interrupted=is_interrupted,
     )
 

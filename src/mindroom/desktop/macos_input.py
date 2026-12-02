@@ -25,6 +25,7 @@ _CMD_DEVICE_MASK = 0x00000008
 _ALT_DEVICE_MASK = 0x00000020
 _CTRL_DEVICE_MASK = 0x00000001
 _SHIFT_DEVICE_MASK = 0x00000002
+_MODIFIER_KEYCODES = {"cmd": 55, "command": 55, "shift": 56, "alt": 58, "option": 58, "ctrl": 59, "control": 59}
 
 _MACOS_KEYCODES: dict[str, int] = {
     "a": 0,
@@ -193,26 +194,45 @@ def _post_pid_key(
     keycode: int,
     *,
     window_id: int | None = None,
-    flags: int = 0,
+    modifiers: Sequence[str] = (),
+    focus_window: bool = False,
     unicode_chunk: str | None = None,
 ) -> None:
     api = _quartz()
-    cmd_mask = int(getattr(api, "kCGEventFlagMaskCommand", _CMD_FLAG_MASK)) | _CMD_DEVICE_MASK
-    key_down = api.CGEventCreateKeyboardEvent(None, keycode, True)
-    key_up = api.CGEventCreateKeyboardEvent(None, keycode, False)
-    if key_down is None or key_up is None:
-        msg = "macOS could not create a keyboard event."
-        raise RuntimeError(msg)
-    api.CGEventSetFlags(key_down, flags)
-    api.CGEventSetFlags(key_up, flags & ~cmd_mask)
-    if unicode_chunk is not None:
-        utf16_length = len(unicode_chunk.encode("utf-16-le")) // 2
-        api.CGEventKeyboardSetUnicodeString(key_down, utf16_length, unicode_chunk)
-        api.CGEventKeyboardSetUnicodeString(key_up, utf16_length, unicode_chunk)
-    for index, event in enumerate((key_down, key_up)):
+    flags = 0
+    pressed: list[tuple[int, int, int]] = []
+    for modifier in modifiers:
+        new_flags = flags | _modifier_flags(api, (modifier,))
+        pressed.append((_MODIFIER_KEYCODES[modifier], new_flags, flags))
+        flags = new_flags
+
+    # Build the whole chord before posting it. The key-up still occurs with all
+    # modifiers held; flags-changed events represent the actual modifier releases.
+    sequence = [
+        *((code, True, down_flags, True) for code, down_flags, _ in pressed),
+        (keycode, True, flags, False),
+        (keycode, False, flags, False),
+        *((code, False, up_flags, True) for code, _, up_flags in reversed(pressed)),
+    ]
+    events: list[object] = []
+    for code, down, event_flags, is_modifier in sequence:
+        event = api.CGEventCreateKeyboardEvent(None, code, down)
+        if event is None:
+            msg = "macOS could not create a keyboard event."
+            raise RuntimeError(msg)
+        if is_modifier:
+            api.CGEventSetType(event, api.kCGEventFlagsChanged)
+        elif unicode_chunk is not None:
+            utf16_length = len(unicode_chunk.encode("utf-16-le")) // 2
+            api.CGEventKeyboardSetUnicodeString(event, utf16_length, unicode_chunk)
+        api.CGEventSetFlags(event, event_flags)
         tag_macos_synthetic_event(api, event)
         if window_id is not None:
             _stamp_window_fields(api, event, pid, window_id)
+        events.append(event)
+    if focus_window:
+        _activate_window(pid, window_id)
+    for index, event in enumerate(events):
         if index:
             time.sleep(0.008)
         _deliver_pid_event(api, pid, event, attach_auth_message=True)
@@ -472,24 +492,17 @@ def type_text_background(
     before_chunk: Callable[[], None],
 ) -> None:
     """Post bounded UTF-16 Unicode chunks directly to one background PID on keycode 0."""
-    activated = False
-    for chunk in _chunk_background_utf16(text):
+    for index, chunk in enumerate(_chunk_background_utf16(text)):
         before_chunk()
-        if not activated:
-            _activate_window(pid, window_id)
-            activated = True
-        _post_pid_key(pid, 0, window_id=window_id, unicode_chunk=chunk)
+        _post_pid_key(pid, 0, window_id=window_id, unicode_chunk=chunk, focus_window=index == 0)
 
 
 def keypress_background(pid: int, window_id: int | None, keys: Sequence[str]) -> None:
     """Post one normalized macOS key chord directly to one background PID."""
-    api = _quartz()
     if not keys or keys[-1] not in _MACOS_KEYCODES:
         msg = f"Unsupported macOS background key chord: {list(keys)!r}."
         raise ValueError(msg)
-    flags = _modifier_flags(api, keys[:-1]) if len(keys) > 1 else 0
-    _activate_window(pid, window_id)
-    _post_pid_key(pid, _MACOS_KEYCODES[keys[-1]], window_id=window_id, flags=flags)
+    _post_pid_key(pid, _MACOS_KEYCODES[keys[-1]], window_id=window_id, modifiers=keys[:-1], focus_window=True)
 
 
 __all__ = [
