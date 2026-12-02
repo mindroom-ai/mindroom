@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal import ApprovalContinuation, PrincipalStore
     from mindroom.message_target import MessageTarget
     from mindroom.response_runner import ResponseRunner
+    from mindroom.turn_restrictions import TurnRestrictions
 
 pytestmark = pytest.mark.asyncio
 
@@ -137,6 +138,7 @@ def _observed(bot: AgentBot) -> Iterator[_Observer]:
         target: MessageTarget,
         model_name: str | None = None,
         error_info: Mapping[str, Any] | None = None,
+        turn_restrictions: TurnRestrictions | None = None,
     ) -> bool:
         observer.notes.append((note, text if note is NoteKind.ERROR else None))
         return await write_note(
@@ -148,6 +150,7 @@ def _observed(bot: AgentBot) -> Iterator[_Observer]:
             target=target,
             model_name=model_name,
             error_info=error_info,
+            turn_restrictions=turn_restrictions,
         )
 
     with (

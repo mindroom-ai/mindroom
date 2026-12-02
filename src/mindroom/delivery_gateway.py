@@ -172,6 +172,7 @@ if TYPE_CHECKING:
     )
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_system.events import StructuredStreamChunk, ToolTraceEntry
+    from mindroom.turn_restrictions import TurnRestrictions
 
 logger = get_logger(__name__)
 
@@ -1483,6 +1484,7 @@ class DeliveryGateway:
         target: MessageTarget,
         model_name: str | None = None,
         error_info: Mapping[str, Any] | None = None,
+        turn_restrictions: TurnRestrictions | None = None,
     ) -> bool:
         """Show a failed approval's note on the reply it paused; ``text`` is an error note's.
 
@@ -1517,7 +1519,10 @@ class DeliveryGateway:
             matching_handle = (
                 live_handle if live_handle is not None and live_handle.reply_id == reply.reply_id else None
             )
-            shown = _with_note(_shown_before(reply, matching_handle), approval_note)
+            presentation = _shown_before(reply, matching_handle)
+            if turn_restrictions is not None:
+                presentation = presentation.with_turn_restrictions(turn_restrictions)
+            shown = _with_note(presentation, approval_note)
             state = ReplyState.CANCELLED if shown_note is NoteKind.CANCELLED else ReplyState.FAILED
             write = approval_note_write(reply, span, shown, approval_id=approval_id, state=state)
             live_model = matching_handle.reply_model if matching_handle is not None else None

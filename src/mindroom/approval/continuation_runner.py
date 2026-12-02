@@ -1841,6 +1841,7 @@ class ApprovalContinuationRunner:
             target=continuation_target(current),
             model_name=current.runtime_model_name,
             error_info=failure.error_info if failure.kind is ApprovalFailureKind.ERROR else None,
+            turn_restrictions=current.origin.restrictions,
         )
         # The reply's records show the note; the finish ends the reply.
         return written and await self.deps.replies.finish_approval(current.approval_id)
