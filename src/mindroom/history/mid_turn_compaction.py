@@ -145,6 +145,7 @@ class _MidTurnCompaction:
             warn_trigger=min(trigger, warning) if warning is not None else trigger,
             fold_trigger=trigger,
             limit=policy.limit,
+            session=scope_fold[1] if (scope_fold := self.scope_fold) is not None else None,
         )
         if notice is not None:
             state.messages.append(notice)

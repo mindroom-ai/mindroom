@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from mindroom.history.summary_message import is_compaction_summary
+from mindroom.history.replay import scope_visible_runs
+from mindroom.history.summary_message import is_compaction_summary, is_scope_summary
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.messages import is_media_follow_up
-from mindroom.native_compaction import native_replay
+from mindroom.native_compaction import checkpoint_items, native_replay
 from mindroom.token_counting.counts import count
 
 if TYPE_CHECKING:
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.prompt_cache import PromptCacheState
     from mindroom.llm.provider import ModelProvider, ModelRequest
+    from mindroom.session_storage.types import ConversationSession
 
 
 _GAUGE_KEY = "context_budget"
@@ -30,6 +32,7 @@ def context_gauge(
     warn_trigger: int,
     fold_trigger: int,
     limit: int | None,
+    session: ConversationSession | None,
 ) -> Message | None:
     """Return an append-only notice once the effective replay crosses halfway, if the notice fits."""
     tokens = request_size.tokens
@@ -43,14 +46,13 @@ def context_gauge(
         and (messages[-1].role == "tool" or is_media_follow_up(messages[-1]))
     ):
         return None
-    if (native := request.native_compaction) is not None:
-        messages = native_replay(
-            messages,
-            native.route,
-            reset_scope=model.capabilities.replay_reset_scope,
-            stripped=request.strip_encrypted_replay,
-        ).messages
-    if _has_context_gauge_since_summary(messages):
+    checkpoint = None
+    if (native := request.native_compaction) is not None and not request.strip_encrypted_replay:
+        replay = native_replay(messages, native.route, reset_scope=model.capabilities.replay_reset_scope)
+        if replay.boundary >= 0 and checkpoint_items(candidate := messages[replay.boundary], native.route):
+            checkpoint = candidate
+        messages = replay.messages
+    if _has_context_gauge_since_summary(messages, session, checkpoint=checkpoint):
         return None
     level = "the" if tokens >= warn_trigger else "half of the"
     text = (
@@ -65,13 +67,34 @@ def context_gauge(
     return notice
 
 
-def _has_context_gauge_since_summary(messages: Sequence[Message]) -> bool:
+def _has_context_gauge_since_summary(
+    messages: Sequence[Message],
+    session: ConversationSession | None,
+    *,
+    checkpoint: Message | None,
+) -> bool:
+    boundary = checkpoint
     for message in reversed(messages):
         if is_compaction_summary(message):
+            # The scope summary is rebuilt for each request. The loaded runs already follow that fold.
+            boundary = None if is_scope_summary(message) else message
             break
-        if message.meta.runtime_event == "notice" and f'key="{_GAUGE_KEY}"' in message.get_content_string():
+        if _is_context_gauge(message):
             return True
+    if session is None or (boundary is not None and not boundary.from_history):
+        return False
+    # Replay limits can omit the notice entirely. Inspect the loaded scope only for suppression, never for replay.
+    for run in reversed(scope_visible_runs(session)):
+        for message in reversed(run.messages):
+            if is_compaction_summary(message) or (boundary is not None and message.id == boundary.id):
+                return False
+            if _is_context_gauge(message):
+                return True
     return False
+
+
+def _is_context_gauge(message: Message) -> bool:
+    return message.meta.runtime_event == "notice" and f'key="{_GAUGE_KEY}"' in message.get_content_string()
 
 
 def _cache_label(cache: PromptCacheState) -> str:

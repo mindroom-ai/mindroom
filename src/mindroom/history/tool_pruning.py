@@ -43,7 +43,7 @@ PRUNED_TOOL_OUTPUT_VERSION = 2
 SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS = frozenset({1, 2})
 TOOL_OUTPUT_PRUNE_MIN_BYTES = 2_048
 _SAVED_OUTPUT_KEY = "mindroom_tool_output"
-_PROTECTED_TOOL_NAMES = frozenset({"tool_search"})
+_PROTECTED_TOOL_NAMES = frozenset({"tool_search", "read_tool_output"})
 _PLACEHOLDER = "[Earlier tool output omitted from replay ("
 _SHELL_RESULT_HEADER = r"(?:\[worker: [^\n]*\]\n)?(?:(?:Exit code -?[0-9]+|Stopped after [0-9.e+-]+s\.)\n)?"
 # LEGACY_COMPAT: Plain-text shell spill receipts (introduced in v2026.11.716).

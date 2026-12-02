@@ -17,9 +17,11 @@ from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agents import create_agent, team_tool_output_toolkit
+from mindroom.ai import ai_response
 from mindroom.approval.resume import resume_inputs
 from mindroom.config.agent import AgentConfig
 from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY
+from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.history.storage import (
     remove_history_of_redacted_events,
     update_pruned_tool_outputs,
@@ -36,7 +38,7 @@ from mindroom.llm.tool_search import portable_tool_search_request, resolve_call_
 from mindroom.loop_hooks import offered_tool_output_version
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage import store as store_module
-from mindroom.session_storage.agent_storage import create_state_storage
+from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
 from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import run_tool_call
@@ -44,10 +46,11 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workers.models import WorkerSandboxConfig
-from tests.conftest import record_store_threads, seed_session
+from tests.conftest import install_model_providers, make_turn_context, record_store_threads, seed_session
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
-from tests.history_helpers import _make_config, _session
+from tests.history_helpers import TEST_AGENT_SCOPE, _make_config, _session, seed_folded_tool_output
 from tests.session_storage.test_store import _summary
+from tests.team_turn_helpers import SESSION_ID, TEAM_SCOPE, squad_turn
 from tests.test_agent_cli_authority import _runtime_context as _cli_runtime
 from tests.test_dynamic_toolkits import _base_config_data, _build_prompt, _code_agent, _validated_config
 from tests.test_history_team_scope import _build_pair, _pair_config
@@ -200,15 +203,56 @@ def test_lookup_excludes_hidden_rows(store: ConversationStore) -> None:
 async def test_search_prioritizes_live_outputs_then_newer_folds_within_one_run(store: ConversationStore) -> None:
     """Message ordinals restart after a fold, so they only break ties within a fold."""
     newer, live, older = (_result(name, "common marker " * 200) for name in ("newer", "live", "older"))
-    session = _seed(store, _run("run", newer, live, older), marks={live.id: 2})
+    excerpt = replace(_result("excerpt", "common marker"), tool_name="read_tool_output")
+    session = _seed(store, _run("run", newer, live, older, excerpt), marks={live.id: 2})
     old_fold, new_fold = _summary(store, 0), _summary(store, 0)
     with store.transaction(write=True) as connection:
         connection.executemany(
             "UPDATE code_sessions_log_messages SET folded_by = ? WHERE message_id = ?",
-            [(old_fold, older.id), (new_fold, newer.id)],
+            [(old_fold, older.id), (new_fold, newer.id), (new_fold, excerpt.id)],
         )
     reader = bind_tool_output_reader(RunStorage(store, session, _SCOPE), include_folded=True)
-    assert [m.id for m in await reader.search(re.compile("common marker"), 0, None, 3)] == ["live", "newer", "older"]
+    assert [m.id for m in await reader.search(re.compile("common marker"), 0, None, 4)] == ["live", "newer", "older"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("squad_probe")
+@pytest.mark.parametrize("entity", ["agent", "team"])
+@pytest.mark.parametrize("history_limit", [None, 0], ids=["unlimited", "prompt-only"])
+async def test_a_scheduled_reply_with_no_history_cannot_search_disk_folds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entity: str,
+    history_limit: int | None,
+) -> None:
+    """The agent and team leader both honor the scheduled replay boundary in their lookup tool."""
+    marker = "retained copper marker"
+    turns = [calls(tool_call("read_tool_output", "search", query=marker)), answer("Done.")]
+    budget = (
+        None if history_limit is None else ScheduledHistoryBudget(limit=history_limit, source_event_id="$scheduled")
+    )
+    if entity == "team":
+        team = squad_turn(tmp_path, monkeypatch, leader=turns)
+        seed_folded_tool_output(team.storage, SESSION_ID, TEAM_SCOPE, _result("old", marker))
+        assert (await team.respond(scheduled_history_budget=budget)).endswith("Done.")
+        model = team.models["default"]
+    else:
+        config, paths = _make_config(tmp_path)
+        config.agents["test_agent"].tools = ["calculator"]
+        config.memory.backend = "none"
+        model = ScriptedModel(turns)
+        install_model_providers(monkeypatch, {"default": model})
+        store = create_session_storage("test_agent", config, paths, execution_identity=None)
+        seed_folded_tool_output(store, SESSION_ID, TEST_AGENT_SCOPE, _result("old", marker))
+        turn = make_turn_context("test_agent", session_id=SESSION_ID, scheduled_history_budget=budget)
+        assert (await ai_response(replace(turn, prompt="Recall work"), paths, config)).text.endswith("Done.")
+    [output] = [
+        message.get_content_string() for message in model.requests[-1].messages if message.tool_call_id == "search"
+    ]
+    if history_limit == 0:
+        assert output == "No matches in retained tool output."
+    else:
+        assert marker in output
 
 
 def test_lookup_uses_one_sqlite_snapshot(store: ConversationStore, monkeypatch: pytest.MonkeyPatch) -> None:

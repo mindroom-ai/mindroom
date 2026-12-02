@@ -29,6 +29,7 @@ from mindroom.helper_usage import helper_usage_context
 from mindroom.history.native import restore_native_history, with_native_history
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.session_context import load_scope_session, resolve_bound_team_scope
+from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.hooks import render_system_enrichment_block
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
@@ -520,6 +521,7 @@ async def continue_paused_team_run(
                 native,
             ),
             model_name=model_name,
+            tool_output_reader=bind_tool_output_reader(storage, replay_plan=plan),
             on_usage_updated=seed_team_resume_ai_run(
                 live_ai_run,
                 config=config,

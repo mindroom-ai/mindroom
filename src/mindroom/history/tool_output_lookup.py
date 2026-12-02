@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     import re
     from collections.abc import Callable, Iterable
 
-    from mindroom.history.types import HistoryScope
+    from mindroom.history.types import HistoryScope, ResolvedReplayPlan
     from mindroom.llm.messages import Message
     from mindroom.run_storage import RunStorage
     from mindroom.session_storage.store import ConversationStore
@@ -30,13 +30,21 @@ class PrunedToolOutputLookupResult:
     tool_call_error: bool = False
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class ToolOutputReader:
     """Read one scope's disk history and this run's own in-memory folds, never another run's buffer."""
 
     stored: tuple[ConversationStore, str, HistoryScope] | None
     include_folded: bool
     _run_local: list[Message] = field(default_factory=list, repr=False, compare=False)
+
+    def disable_disk_fold_recall(self) -> None:
+        """Fence disk folds at an approval boundary without discarding this run's own folds."""
+        self.include_folded = False
+
+    def clear_run_local(self) -> None:
+        """Drop the private buffer when the attempt ends, even if its CLI catalog stays alive."""
+        self._run_local.clear()
 
     def remember_folded(self, messages: Iterable[Message]) -> None:
         """Keep just the original inline tool text from a committed fold of this run."""
@@ -117,10 +125,16 @@ class ToolOutputReader:
         return found
 
 
-def bind_tool_output_reader(storage: RunStorage | None, *, include_folded: bool = False) -> ToolOutputReader:
-    """Capture just the storage identity. Resumes opt out of disk folds until pending redactions have been applied."""
+def bind_tool_output_reader(
+    storage: RunStorage | None,
+    *,
+    include_folded: bool = False,
+    replay_plan: ResolvedReplayPlan | None = None,
+) -> ToolOutputReader:
+    """Bind disk recall unless the replay plan forbids it; approval resumes opt out of disk folds."""
     if (
-        storage is None
+        (replay_plan is not None and not replay_plan.add_history_to_context)
+        or storage is None
         or storage.store is None
         or storage.scope is None
         or not isinstance(storage.session, ConversationSession)

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from mindroom.agent_cli.cli_shell_agent import bind_standard_cli
 from mindroom.agent_cli.events import stream_cli_events
-from mindroom.agent_cli.lifetime import cli_control_calls
+from mindroom.agent_cli.lifetime import cli_control_calls, current_cli_lifetime
 from mindroom.agent_cli.minimal_agent import minimal_attempt, minimal_turn, presented_build
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
 from mindroom.agent_loop.build import prompt_for_turn, tool_owners_by_agent
@@ -635,13 +635,20 @@ async def _start_agent_run(
     """
     prepared = run_context.prepared_run
     build = prepared.build
+    lifetime = current_cli_lifetime()
+    if lifetime is not None and lifetime.owner is not None and lifetime.owner.approval_waited:
+        include_folded_tool_outputs = False
     run = RunContext(
         run_id=attempt.run_id,
         user_id=run_context.turn.requester_id,
         metadata=attempt.metadata,
         session=storage.session,
         model_name=prepared.runtime_model_name,
-        tool_output_reader=bind_tool_output_reader(storage, include_folded=include_folded_tool_outputs),
+        tool_output_reader=bind_tool_output_reader(
+            storage,
+            include_folded=include_folded_tool_outputs,
+            replay_plan=prepared.prepared_history.replay_plan,
+        ),
     )
     spec = prepared.spec
     hooks = _agent_loop_hooks(run_context, storage, on_usage_updated=on_usage_updated)

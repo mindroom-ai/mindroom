@@ -33,14 +33,18 @@ from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
+from mindroom.config.models import CompactionConfig
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.credentials.manager import get_runtime_credentials_manager, save_scoped_credentials
 from mindroom.custom_tools import temporary_secrets
 from mindroom.history.storage import has_queued_force_compaction
 from mindroom.history.summary_message import is_compaction_summary
+from mindroom.history.types import HistoryScope
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
+from mindroom.llm.messages import Message
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
@@ -73,6 +77,8 @@ from tests.conftest import (
 )
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import SYNTHETIC, ScriptedModel, answer
+from tests.fakes.summary_model import summary_model
+from tests.history_helpers import seed_folded_tool_output
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     PLUGIN,
@@ -736,6 +742,69 @@ async def test_authored_confirmation_actual_owner_rechecks_effect_boundary(
     assert effects == (["exact value"] if decision == "allow" else [])
     assert h.shell.receipts[-1]["status"] == ("completed" if decision == "allow" else "failed")
     assert all(offered_tools(request) == ["bash"] for request in h.provider.requests)
+
+
+@pytest.mark.asyncio
+async def test_in_place_cli_approval_fences_disk_folds_through_a_model_switch(response_harness, monkeypatch) -> None:
+    """The live Bash catalog keeps its run-local fold, but neither attempt may reopen disk recall after the wait."""
+    h = response_harness
+    runtime = h.runtime
+    config = runtime.config
+    config.agents["helper"].tools = ["shell", "calculator", "compact_context", "matrix_message", "thread_model"]
+    config.tool_approval = ToolApprovalConfig(rules=[ApprovalRuleConfig(match="attachment", action="require_approval")])
+    config.defaults.compaction = CompactionConfig(enabled=False, model="summary", reserve_tokens=500)
+    config.models["default"].context_window = 48_000
+    for name in ("summary", "other"):
+        config.models[name] = config.models["default"].model_copy(update={"id": name})
+    summary = summary_model("Recent work summarized.")
+    install_model_providers(monkeypatch, {"default": h.provider, "other": h.provider, "summary": summary})
+    store = create_session_storage("helper", config, runtime.runtime_paths, runtime.execution_identity)
+    marker = "folded copper marker"
+    seed_folded_tool_output(
+        store,
+        runtime.session_id,
+        HistoryScope(kind="agent", scope_id="helper"),
+        Message(role="tool", tool_name="read_file", tool_call_id="disk", content=marker),
+    )
+    approvals = []
+
+    async def approve(paused):
+        approvals.append(paused.run_id)
+        return tuple(
+            apply_exact_approval_decisions(
+                paused.requirements,
+                answered_calls([tool.tool_call_id for tool in paused.tools], approved=True),
+            ),
+        )
+
+    h.runtime = replace(runtime, cli_approval_handler=approve)
+    disk_search = _bash_call("read_tool_output", "read_tool_output", {"query": marker})
+    result = await h.respond(
+        [
+            _bash_call("calculator", "calculate", {"action": "add", "a": 12_000, "b": 345}),
+            _bash_call("compact_context", "compact_context", {}),
+            disk_search,
+            _bash_call("attachments", "attachment", {"action": "list"}),
+            disk_search,
+            _bash_call("read_tool_output", "read_tool_output", {"query": "12345"}),
+            _bash_call(
+                "thread_model",
+                "thread_model",
+                {"action": "switch", "model_name": "other", "when": "after-toolcall"},
+            ),
+            disk_search,
+            "Done.",
+        ],
+    )
+
+    assert result.endswith("Done.")
+    assert len(approvals) == len(summary.requests) == 1
+    _, _, disk_before, _, disk_after, local_after, _, replacement = [receipt["outcome"] for receipt in h.shell.receipts]
+    assert marker in disk_before
+    assert disk_after == replacement == "No matches in retained tool output."
+    assert "tool_call_id=provider-1-0" in local_after
+    assert "12345" in local_after
+    assert h.shell.owner.catalog.run.model_name == "other"
 
 
 @pytest.mark.asyncio

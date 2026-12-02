@@ -45,13 +45,20 @@ from mindroom.agent_cli.shell_contract import (
     AgentCliShellEnv,
     current_agent_cli_shell_env,
 )
+from mindroom.agents import team_tool_output_toolkit
 from mindroom.api.agent_cli import bind_agent_cli_registry, router
 from mindroom.cancellation import request_task_cancel
+from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.sleep import SleepTools
+from mindroom.history.storage import remove_history_of_redacted_events
+from mindroom.history.tool_output_lookup import bind_tool_output_reader
+from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, ToolBeforeCallContext, hook
 from mindroom.llm.media import Image
+from mindroom.llm.messages import Message
 from mindroom.redaction import REDACTED
+from mindroom.run_storage import RunStorage
 from mindroom.runtime_state import get_api_server_address
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import ConversationStore
@@ -68,6 +75,7 @@ from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_functions
 from tests.agent_tool_helpers import detached_policy
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, live_turn_tools_for_test, stored_session_state
+from tests.history_helpers import seed_folded_tool_output
 from tests.minimal_agent_fixtures import capture_bash_batch, cli_window, run_bash_batch, settled_receipt
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_agent_tool_calls import _catalog, _function, _toolkit
@@ -983,7 +991,7 @@ async def test_response_lifetime_keeps_its_owner_until_its_background_jobs_settl
 
 @pytest.mark.asyncio
 async def test_a_shell_job_calls_its_tools_after_its_reply_finished(tmp_path: Path) -> None:
-    """A shell job released from its reply keeps calling tools through the CLI until the job settles."""
+    """A surviving shell job keeps its CLI, but no longer has the ended run's private fold buffer."""
 
     async def ping() -> str:
         return "pong"
@@ -991,14 +999,40 @@ async def test_a_shell_job_calls_its_tools_after_its_reply_finished(tmp_path: Pa
     async def authorize(key, arguments) -> None:
         return None
 
-    owner = await _native_owner(tmp_path, [ping], authorize)
+    owner = await _native_owner(tmp_path, [ping], authorize, extra_toolkits=(team_tool_output_toolkit(),))
+    store = owner.catalog.store
+    assert store is not None
+    scope = HistoryScope(kind="agent", scope_id="helper")
+    result = Message(role="tool", tool_name="read_file", tool_call_id="old", content="retired copper marker")
+    session = seed_folded_tool_output(
+        store,
+        owner.catalog.run.session_id,
+        scope,
+        result,
+        metadata={MATRIX_EVENT_ID_METADATA_KEY: "$redacted"},
+    )
+    reader = bind_tool_output_reader(RunStorage(store, session, scope), include_folded=True)
+    reader.remember_folded([result])
+    owner.catalog.run = replace(owner.catalog.run, tool_output_reader=reader)
+
+    async def recall() -> str:
+        queued = await _start_call(owner, "read_tool_output", "read_tool_output", query="copper marker")
+        receipt = await settled_receipt(owner, queued["call_id"])
+        assert receipt["status"] == "completed"
+        return str(receipt["outcome"])
+
+    async def redactions(_ids: tuple[str, ...]) -> dict[str, str | None]:
+        return {"$redacted": None}
+
     reply_finished = asyncio.Event()
     running = asyncio.Event()
     statuses = []
 
     async def command() -> str:
+        assert "retired copper marker" in await recall()
         running.set()
         await reply_finished.wait()
+        assert await recall() == "No matches in retained tool output."
         statuses.append((await _call_receipt(owner, "ping"))["status"])
         return "job done"
 
@@ -1011,10 +1045,13 @@ async def test_a_shell_job_calls_its_tools_after_its_reply_finished(tmp_path: Pa
                 await running.wait()
                 # Every reply attempt ends by retiring its catalog, as the response driver does.
                 await lifetime.retire_attempt()
+        assert await remove_history_of_redacted_events(store, session, redactions) == ["$redacted"]
         reply_finished.set()
-        assert await shell_job == "job done"
+        try:
+            assert await shell_job == "job done"
+        finally:
+            await job.release()
         assert statuses == ["completed"]
-        await job.release()
 
     with pytest.raises(CliAuthenticationError):
         await owner.operation(

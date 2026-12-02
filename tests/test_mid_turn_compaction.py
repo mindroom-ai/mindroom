@@ -3007,6 +3007,49 @@ async def test_context_gauge_is_append_only_and_rearms_after_a_fold(
 
 
 @pytest.mark.asyncio
+async def test_gauge_does_not_repeat_when_message_limit_omits_the_old_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    config, paths = _config(tmp_path, context_window=48_000)
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.threshold_tokens = 20_000
+    config.memory.backend = "none"
+    config.agents["test_agent"].num_history_messages = 100
+    config.agents["test_agent"].tools = ["compact_context"]
+    model = ScriptedModel(
+        [
+            answer("One."),
+            answer("Two."),
+            calls(tool_call("compact_context", "fold")),
+            answer("Three."),
+            answer("Four."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    monkeypatch.setattr(RequestSizer, "size", lambda *_args, **_kwargs: RequestSize(12_000, reported=False))
+    runtime, _observed = _observed_compaction_hooks(config, paths)
+    turn = replace(
+        make_turn_context("test_agent", session_id=runtime.session_id),
+        execution_identity=runtime.execution_identity,
+    )
+
+    with tool_runtime_context(runtime):
+        for i, expected in enumerate(("One.", "Two.", "Three.", "Four."), start=1):
+            result = await ai_response(replace(turn, prompt=f"Turn {i}"), paths, config)
+            assert result.text.endswith(expected)
+
+    assert len(summary_calls.inputs) == 1
+    gauges = [
+        [message.id for message in request.messages if 'key="context_budget"' in message.get_content_string()]
+        for request in model.requests
+    ]
+    assert [len(ids) for ids in gauges] == [1, 0, 0, 0, 1]
+    assert gauges[0] != gauges[-1]
+
+
+@pytest.mark.asyncio
 async def test_strict_continuation_gauge_waits_for_user_boundary_and_replays_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -118,7 +118,7 @@ def resume_inputs(
             history_scope=history_scope,
             model_name=model_name,
             compaction_requests={} if compaction_requests is None else compaction_requests,
-            tool_output_reader=tool_output_reader or bind_tool_output_reader(storage),
+            tool_output_reader=tool_output_reader or bind_tool_output_reader(storage, replay_plan=plan),
         ),
     )
 
@@ -257,7 +257,7 @@ class ResumeRunner:
     @cached_property
     def _tool_output_reader(self) -> ToolOutputReader:
         # Live delegations keep this run's new folds, but approval entry must not expose earlier disk folds.
-        return bind_tool_output_reader(self.storage, include_folded=False)
+        return bind_tool_output_reader(self.storage, replay_plan=self._replay_plan)
 
     @cached_property
     def _hooks(self) -> LoopHooks:

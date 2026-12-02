@@ -265,6 +265,8 @@ class LiveTurnTools(TurnToolBridge):
         # Open Bash windows, which may overlap, and the context their admitted calls run in.
         self._windows: dict[str, _OpenWindow] = {}
         self._binding_retired = False
+        # Response-wide: a replacement attempt must not restore disk fold recall after a wait.
+        self.approval_waited = False
         # Retired attempt catalogs that open shell windows still call through, closed with this owner.
         self._retired_catalogs: list[PreparedAgentToolCatalog] = []
         self.control_calls: list[ReportedCall] = []
@@ -962,6 +964,9 @@ class LiveTurnTools(TurnToolBridge):
         paused: PausedAttempt,
     ) -> tuple[RunRequirement, ...]:
         """Wait for one call's approval; a cancel that arrived meanwhile ends the call unrun when the wait ends."""
+        self.approval_waited = True
+        if (reader := self.catalog.run.tool_output_reader) is not None:
+            reader.disable_disk_fold_recall()
         call = self._calls.get(call_id)
         if call is None:
             return await handler(paused)
@@ -1280,6 +1285,8 @@ class LiveTurnTools(TurnToolBridge):
         may still open a window once approved, keep the catalog until they settle.
         """
         self._binding_retired = True
+        if (reader := self.catalog.run.tool_output_reader) is not None:
+            reader.clear_run_local()
         await self._bash_idle.wait()
         if defer_execution_cleanup(self.catalog.close, resource=self.catalog):
             return

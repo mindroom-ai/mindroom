@@ -11,10 +11,12 @@ from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, SendRequest
 from mindroom.agent_loop.run import run_agent
 from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.history import mid_turn_compaction
+from mindroom.history.context_gauge import context_gauge
 from mindroom.history.conversation_text import own_thread_message
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.summary_message import is_compaction_summary
+from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, TurnCompleted
 from mindroom.prompt_message_tags import render_msg_tag
@@ -25,7 +27,14 @@ from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.fakes.summary_model import summary_model
-from tests.history_helpers import BIG_TOOL, TEST_AGENT_SCOPE, _make_config, record_native_checkpoint
+from tests.history_helpers import (
+    BIG_TOOL,
+    TEST_AGENT_SCOPE,
+    _completed_run,
+    _make_config,
+    _session,
+    record_native_checkpoint,
+)
 from tests.providers.openai_family_support import responses_adapter
 
 if TYPE_CHECKING:
@@ -268,6 +277,36 @@ async def test_gauge_rearms_only_when_a_responses_checkpoint_replaces_the_old_no
     )
     [active] = [message for message in replay.history if 'key="context_budget"' in message.get_content_string()]
     assert (active.id != old.id) == (checkpoint == "active")
+
+
+@pytest.mark.parametrize(("active", "notice_after"), [(True, False), (True, True), (False, False)])
+def test_omitted_gauge_suppresses_a_new_notice_only_after_the_active_native_checkpoint(
+    *,
+    active: bool,
+    notice_after: bool,
+) -> None:
+    """Loaded messages only count after the checkpoint the request actually replays."""
+    old = runtime_enrichment_message(key="context_budget", text="Prior gauge", event="notice")
+    checkpoint = Message(role="assistant", content="Checkpoint answer")
+    record_native_checkpoint(checkpoint, [{"type": "compaction", "encrypted_content": "state"}], _NATIVE)
+    stored = [checkpoint, old] if notice_after else [old, checkpoint]
+    session = _session("session", runs=[_completed_run("prior", messages=stored)])
+    request = ModelRequest(
+        messages=(replace(checkpoint, from_history=True), Message(role="user", content="Continue")),
+        native_compaction=_NATIVE,
+        strip_encrypted_replay=not active,
+    )
+
+    notice = context_gauge(
+        request,
+        RequestSize(1200, reported=False),
+        ScriptedModel([]),
+        warn_trigger=2000,
+        fold_trigger=4000,
+        limit=4000,
+        session=session,
+    )
+    assert (notice is not None) == (active and not notice_after)
 
 
 def spaced() -> str:
