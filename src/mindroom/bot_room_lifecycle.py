@@ -62,6 +62,7 @@ if TYPE_CHECKING:
 # the newest entries and inviters cannot grow the ledger without bound.
 _MAX_PENDING_ROOM_INVITES = 1000
 
+_WELCOME_HISTORY_PAGE_LIMIT = 20
 _MAX_WELCOME_HISTORY_SCAN_PAGES = 10
 
 
@@ -127,6 +128,13 @@ class _SentWelcome:
 
     event_id: str
     text: str
+
+
+def _is_welcome_history_event(event: nio.BaseEvent) -> bool:
+    return isinstance(event, (nio.RoomMessage, nio.MegolmEvent)) or event.source.get("type") in (
+        "m.room.message",
+        "m.room.encrypted",
+    )
 
 
 class BotRoomLifecycle:
@@ -571,25 +579,27 @@ class BotRoomLifecycle:
 
             client = self._client()
             start: str | None = None
+            seen_tokens: set[str] = set()
             for _ in range(_MAX_WELCOME_HISTORY_SCAN_PAGES):
+                # Dendrite applies the limit before filtering and can lose the cursor on a filtered page.
                 response = await client.room_messages(
                     room_id,
                     start=start,
-                    limit=1,
-                    message_filter={"types": ["m.room.message", "m.room.encrypted"]},
+                    direction=nio.MessageDirection.back,
+                    limit=_WELCOME_HISTORY_PAGE_LIMIT,
                 )
                 if not isinstance(response, nio.RoomMessagesResponse):
                     self._logger().error("Failed to check room messages", room_id=room_id, error=str(response))
                     return False
-                if response.chunk:
+                if any(_is_welcome_history_event(event) for event in response.chunk):
                     self._welcomed_room_ids.add(room_id)
                     return True
-                # An empty filtered page can still have older history.
-                if response.end is None:
+                if not response.end:
                     return await self._deliver_welcome(room_id)
-                if response.end == start:
+                if response.end in seen_tokens:
                     self._logger().warning("Welcome history scan repeated a pagination token", room_id=room_id)
                     break
+                seen_tokens.add(response.end)
                 start = response.end
             else:
                 self._logger().warning(

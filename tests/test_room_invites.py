@@ -1547,6 +1547,29 @@ async def test_an_entity_that_stops_accepting_invites_keeps_no_invited_rooms(tmp
 _WELCOME_ROOM = "!empty:localhost"
 
 
+def _welcome_history_event(event_type: str, content: dict[str, object], **fields: object) -> nio.Event:
+    event = nio.Event.parse_event(
+        {
+            "event_id": f"${event_type}",
+            "sender": "@alice:localhost",
+            "origin_server_ts": 0,
+            "type": event_type,
+            "content": content,
+            **fields,
+        },
+    )
+    assert isinstance(event, nio.Event)
+    return event
+
+
+def _welcome_reaction(target: str) -> nio.Event:
+    return _welcome_history_event(
+        "m.reaction",
+        {"m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": "👍"}},
+        origin_server_ts=1,
+    )
+
+
 @pytest.fixture
 def router_welcome(tmp_path: Path) -> tuple[BotRoomLifecycle, AsyncMock, AsyncMock]:
     """A configured room with observable history reads and welcome delivery."""
@@ -1566,11 +1589,30 @@ def router_welcome(tmp_path: Path) -> tuple[BotRoomLifecycle, AsyncMock, AsyncMo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state_only", "end"),
+    [(False, None), (True, None), (True, "")],
+    ids=["empty", "state-only-missing-end", "state-only-empty-end"],
+)
 async def test_router_welcome_send_is_idempotent_for_concurrent_empty_room_checks(
     router_welcome: tuple[BotRoomLifecycle, AsyncMock, AsyncMock],
+    state_only: bool,
+    end: str | None,
 ) -> None:
-    """Concurrent empty-room checks should not emit duplicate welcome messages."""
+    """Room setup is not message history and concurrent checks only send once."""
     lifecycle, room_messages, send_response = router_welcome
+    if state_only:
+        chunk = [
+            _welcome_history_event(
+                "m.room.encryption",
+                {"algorithm": "m.megolm.v1.aes-sha2"},
+                state_key="",
+                origin_server_ts=2,
+            ),
+            member_event("@alice:localhost", "join"),
+            _welcome_history_event("m.room.create", {"creator": "@alice:localhost"}, state_key=""),
+        ]
+        room_messages.return_value = nio.RoomMessagesResponse(_WELCOME_ROOM, chunk, start="", end=end)
 
     results = await asyncio.gather(*(lifecycle.send_welcome_message_if_empty(_WELCOME_ROOM) for _ in range(3)))
 
@@ -1580,70 +1622,100 @@ async def test_router_welcome_send_is_idempotent_for_concurrent_empty_room_check
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("history", ["undecryptable", "decrypted", "after-empty-page"])
-async def test_router_welcome_is_suppressed_and_cached_when_room_has_history(
+async def test_router_welcome_is_suppressed_after_restart_when_reaction_is_newer(
     router_welcome: tuple[BotRoomLifecycle, AsyncMock, AsyncMock],
-    history: str,
 ) -> None:
-    """Ciphertext counts as history even when the first filtered page is empty."""
+    """Dendrite can hide the previous welcome if it limits history before filtering by type."""
     lifecycle, room_messages, send_response = router_welcome
-    source = {"event_id": "$history:localhost", "sender": "@alice:localhost", "origin_server_ts": 1000}
-    if history == "decrypted":
-        event = nio.RoomMessageText.from_dict(
-            {**source, "type": "m.room.message", "content": {"msgtype": "m.text", "body": "Existing conversation"}},
-        )
-        assert isinstance(event, nio.RoomMessageText)
-        event.decrypted = True
-    else:
-        event = nio.MegolmEvent.from_dict(
-            {
-                **source,
-                "type": "m.room.encrypted",
-                "content": {
-                    "algorithm": "m.megolm.v1.aes-sha2",
-                    "ciphertext": "opaque",
-                    "device_id": "DEVICE",
-                    "sender_key": "sender-key",
-                    "session_id": "session",
-                },
-            },
-        )
-        assert isinstance(event, nio.MegolmEvent)
+    existing_welcome = _welcome_history_event(
+        "m.room.message",
+        {"msgtype": "m.text", "body": "Welcome to MindRoom"},
+        sender=_router_user().user_id,
+    )
+    timeline = [_welcome_reaction(existing_welcome.event_id), existing_welcome]
 
     def fetch_page(
-        _room_id: str,
+        room_id: str,
         *,
         start: str | None = None,
-        message_filter: dict[str, list[str]],
+        limit: int = 10,
+        message_filter: dict[str, list[str]] | None = None,
         **_kwargs: object,
     ) -> nio.RoomMessagesResponse:
-        if history == "after-empty-page" and start is None:
-            return nio.RoomMessagesResponse(_WELCOME_ROOM, [], start="", end="t1")
-        # Both events are encrypted on the wire, before the client decrypts the chunk.
-        chunk = [event] if "m.room.encrypted" in message_filter["types"] else []
-        return nio.RoomMessagesResponse(_WELCOME_ROOM, chunk, start=start or "", end="t2" if chunk else None)
+        offset = int(start or "0")
+        stop = offset + limit
+        chunk = timeline[offset:stop]
+        if message_filter is not None and (types := message_filter.get("types")) is not None:
+            chunk = [event for event in chunk if event.source["type"] in types]
+        # An empty filtered Dendrite page omits the continuation even if older events exist.
+        return nio.RoomMessagesResponse(room_id, chunk, start=start or "0", end=str(stop) if chunk else None)
 
     room_messages.side_effect = fetch_page
 
     assert await lifecycle.send_welcome_message_if_empty(_WELCOME_ROOM) is True
-    reads = room_messages.await_count
+    send_response.assert_not_awaited()
+    room_messages.assert_awaited_once()
+    request = room_messages.await_args
+    assert request.kwargs.get("message_filter") is None
+    assert request.kwargs.get("direction", nio.MessageDirection.back) == nio.MessageDirection.back
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history", ["undecryptable", "decrypted", "redacted", "redacted-encrypted", "older-page"])
+async def test_router_welcome_is_suppressed_and_cached_when_room_has_history(
+    router_welcome: tuple[BotRoomLifecycle, AsyncMock, AsyncMock],
+    history: str,
+) -> None:
+    """Encrypted and redacted messages count, even behind a page of non-message events."""
+    lifecycle, room_messages, send_response = router_welcome
+    if history == "decrypted":
+        event = _welcome_history_event("m.room.message", {"msgtype": "m.text", "body": "Existing conversation"})
+        assert isinstance(event, nio.RoomMessageText)
+        event.decrypted = True
+    elif history in {"redacted", "redacted-encrypted"}:
+        event_type = "m.room.encrypted" if history == "redacted-encrypted" else "m.room.message"
+        event = _welcome_history_event(
+            event_type,
+            {},
+            unsigned={"redacted_because": {"sender": "@alice:localhost", "content": {}}},
+        )
+        assert isinstance(event, nio.RedactedEvent)
+    else:
+        event = _welcome_history_event(
+            "m.room.encrypted",
+            {
+                "algorithm": "m.megolm.v1.aes-sha2",
+                "ciphertext": "opaque",
+                "device_id": "DEVICE",
+                "sender_key": "sender-key",
+                "session_id": "session",
+            },
+        )
+        assert isinstance(event, nio.MegolmEvent)
+
+    if history == "older-page":
+        reaction = _welcome_reaction(event.event_id)
+        redaction = _welcome_history_event("m.room.redaction", {}, redacts="$deleted", origin_server_ts=2)
+        room_messages.side_effect = [
+            nio.RoomMessagesResponse(_WELCOME_ROOM, [redaction, reaction], start="", end="t1"),
+            nio.RoomMessagesResponse(_WELCOME_ROOM, [event], start="t1", end="t2"),
+        ]
+    else:
+        room_messages.return_value = nio.RoomMessagesResponse(_WELCOME_ROOM, [event], start="", end="t1")
+
+    assert await lifecycle.send_welcome_message_if_empty(_WELCOME_ROOM) is True
     assert await lifecycle.send_welcome_message_if_empty(_WELCOME_ROOM) is True
     send_response.assert_not_awaited()
-    assert room_messages.await_count == reads
     assert [request.kwargs.get("start") for request in room_messages.await_args_list] == (
-        [None, "t1"] if history == "after-empty-page" else [None]
+        [None, "t1"] if history == "older-page" else [None]
     )
-    for request in room_messages.await_args_list:
-        assert set(request.kwargs["message_filter"]["types"]) == {"m.room.message", "m.room.encrypted"}
-        assert request.kwargs["limit"] == 1
-        assert request.kwargs.get("direction", nio.MessageDirection.back) == nio.MessageDirection.back
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "ends",
-    [tuple(f"t{i}" for i in range(1, 11)), ("t1", "t1")],
-    ids=["page-limit", "stalled-cursor"],
+    [tuple(f"t{i}" for i in range(1, 11)), ("t1", "t1"), ("t1", "t2", "t1")],
+    ids=["page-limit", "stalled-cursor", "cursor-cycle"],
 )
 async def test_router_welcome_fails_closed_when_history_remains_unknown(
     router_welcome: tuple[BotRoomLifecycle, AsyncMock, AsyncMock],
@@ -1656,13 +1728,15 @@ async def test_router_welcome_fails_closed_when_history_remains_unknown(
         nio.RoomMessagesResponse(_WELCOME_ROOM, [], start=start or "", end=end)
         for start, end in zip(starts, ends, strict=True)
     ]
-    room_messages.side_effect = pages * 2
+    room_messages.side_effect = [*pages, room_messages.return_value]
 
-    for _ in range(2):
-        assert await lifecycle.send_welcome_message_if_empty(_WELCOME_ROOM) is False
-
+    assert await lifecycle.send_welcome_message_if_empty(_WELCOME_ROOM) is False
     send_response.assert_not_awaited()
-    assert [request.kwargs.get("start") for request in room_messages.await_args_list] == starts * 2
+
+    # When history is available, the next check starts from the beginning and can welcome.
+    assert await lifecycle.send_welcome_message_if_empty(_WELCOME_ROOM) is True
+    send_response.assert_awaited_once()
+    assert [request.kwargs.get("start") for request in room_messages.await_args_list] == [*starts, None]
 
 
 @pytest.mark.asyncio
