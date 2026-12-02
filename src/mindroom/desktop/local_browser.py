@@ -427,9 +427,7 @@ class LocalPlaywrightDesktopBrowser:
                 self._stopping = False
 
     async def _teardown_handles(self, *, close_agent_tabs: bool = False) -> None:
-        warm_sessions = [tab.cdp_session for tab in self.registry.tabs.values()]
-        if warm_sessions:
-            await asyncio.gather(*(session.close(fast=True) for session in warm_sessions), return_exceptions=True)
+        await pc.close_tabs_for_teardown(self.registry.tabs.values())
         context, browser, playwright, proxy, relay = self._clear_live_handles()
         target = context if self._mode == "profile" else browser
         try:

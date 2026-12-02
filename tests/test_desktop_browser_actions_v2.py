@@ -2194,3 +2194,244 @@ async def test_cdp_click_oopif_regular_and_hidden_toggle_parent_modal_obstructio
             assert await oopif_frame.evaluate("() => window.__oopifClicks") == 3
             assert await oopif_frame.evaluate("() => document.getElementById('oopif-cb').checked") is True
             assert await tab.page.evaluate("() => window.__modalClicks") == 0
+
+
+@pytest.mark.asyncio
+async def test_chromium_live_js_dialogs_alert_confirm_prompt_batch_and_teardown(tmp_path: Path) -> None:  # noqa: PLR0915
+    """Real Chromium E2E: alert, confirm, prompt (batch/type/press/action=dialog/pre-arm), stale-ref rejection, diff resume, safe teardown."""
+    html = """<!doctype html><html><head><title>Dialog Lab</title></head><body>
+      <input id="note" aria-label="Note" type="text" value="" />
+      <button id="alert-btn" type="button" onclick="alert('Saved Bearer tok_secret_987654'); document.getElementById('out').textContent='alert-ok';">Trigger Alert</button>
+      <button id="confirm-btn" type="button" onclick="document.getElementById('out').textContent='confirm:' + confirm('Delete item?');">Trigger Confirm</button>
+      <button id="prompt-btn" type="button" onclick="document.getElementById('out').textContent='prompt:' + prompt('Your name?', 'Ada');">Trigger Prompt</button>
+      <button id="other-btn" type="button" onclick="window.__otherClicks = (window.__otherClicks || 0) + 1; document.getElementById('out').textContent='other:' + window.__otherClicks;">Other Action</button>
+      <button id="keep-a" type="button">Keep Alpha</button>
+      <button id="keep-b" type="button">Keep Beta</button>
+      <button id="keep-c" type="button">Keep Gamma</button>
+      <div id="out" role="status">idle</div>
+    </body></html>"""
+
+    async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
+        opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
+        target_id = str(opened.payload["targetId"])
+        tab = provider.registry.tabs[target_id]
+        snap0 = str(opened.payload["snapshot"])
+        note_ref = _ref_for_name(snap0, "Note")
+        alert_ref = _ref_for_name(snap0, "Trigger Alert")
+        confirm_ref = _ref_for_name(snap0, "Trigger Confirm")
+        prompt_ref = _ref_for_name(snap0, "Trigger Prompt")
+        other_ref = _ref_for_name(snap0, "Other Action")
+        baseline_rev = int(opened.payload["revision"])
+
+        # 1. Unexpected alert interrupts click cleanly, redacts secret, reports in tabs(), and rejects stale refs fast.
+        t0 = time.monotonic()
+        alert_res = await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "click", "ref": alert_ref}},
+        )
+        assert (time.monotonic() - t0) < 2.0
+        assert alert_res.payload["interruptedByDialog"] is True
+        assert alert_res.payload["dialog"]["type"] == "alert"
+        assert "tok_secret_987654" not in alert_res.payload["dialog"]["message"]
+        assert "[e1] button: OK (accept alert)" in str(alert_res.payload["snapshot"])
+
+        tabs_res = await provider.execute("tabs", {})
+        tab_entry = next(entry for entry in tabs_res.payload["tabs"] if entry["targetId"] == target_id)
+        assert tab_entry["title"] == "Dialog Lab"
+        assert tab_entry["dialog"]["type"] == "alert"
+        assert "unresponsive" not in tab_entry
+
+        t_stale = time.monotonic()
+        with pytest.raises(PlaywrightBrowserError) as stale_exc:
+            await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": other_ref}})
+        assert (time.monotonic() - t_stale) < 1.0
+        assert "Active JavaScript dialog (alert)" in str(stale_exc.value)
+        assert "[e1] button: OK (accept alert)" in str(stale_exc.value)
+
+        # Accepting alert unparks the click and resumes incremental diffing against the preserved baseline.
+        accepted_alert = await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "click", "ref": "e1"}},
+        )
+        assert accepted_alert.payload["dialogResolved"] is True
+        assert accepted_alert.payload["diff"] is True
+        assert int(accepted_alert.payload["revision"]) > baseline_rev
+        assert await tab.page.evaluate("() => document.getElementById('out').textContent") == "alert-ok"
+
+        # 2. Confirm: dismiss via click e2, accept via press(Enter), dismiss via press(Escape).
+        conf1 = await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": confirm_ref}})
+        assert conf1.payload["dialog"]["type"] == "confirm"
+        assert "[e2] button: Cancel (dismiss confirm)" in str(conf1.payload["snapshot"])
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "e2"}})
+        assert await tab.page.evaluate("() => document.getElementById('out').textContent") == "confirm:false"
+
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": confirm_ref}})
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "press", "key": "Enter"}})
+        assert await tab.page.evaluate("() => document.getElementById('out').textContent") == "confirm:true"
+
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": confirm_ref}})
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "press", "key": "Escape"}})
+        assert await tab.page.evaluate("() => document.getElementById('out').textContent") == "confirm:false"
+
+        # 3. Prompt: fill + click OK in one batch, type(submit=True), dismiss, immediate action='dialog', and pre-arming.
+        p1 = await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": prompt_ref}})
+        assert '[e1] textbox: Prompt input = "Ada"' in str(p1.payload["snapshot"])
+        batch_resolve = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {
+                    "kind": "batch",
+                    "steps": [
+                        {"kind": "fill", "fields": [{"ref": "e1", "value": "Grace"}]},
+                        {"kind": "click", "ref": "e2"},
+                    ],
+                },
+            },
+        )
+        assert batch_resolve.payload["completedSteps"] == 2
+        assert await tab.page.evaluate("() => document.getElementById('out').textContent") == "prompt:Grace"
+
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": prompt_ref}})
+        await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "type", "ref": "e1", "text": "Linus", "submit": True}},
+        )
+        assert await tab.page.evaluate("() => document.getElementById('out').textContent") == "prompt:Linus"
+
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": prompt_ref}})
+        resolved_via_action = await provider.execute(
+            "dialog",
+            {"targetId": target_id, "accept": True, "promptText": "DirectAction"},
+        )
+        assert resolved_via_action.payload["resolved"] is True
+        assert resolved_via_action.payload["armed"] is False
+        assert await tab.page.evaluate("() => document.getElementById('out').textContent") == "prompt:DirectAction"
+
+        pre_armed = await provider.execute("dialog", {"targetId": target_id, "accept": True, "promptText": "PreArmed"})
+        assert pre_armed.payload["armed"] is True
+        no_interrupt = await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "click", "ref": prompt_ref}},
+        )
+        assert no_interrupt.payload.get("interruptedByDialog") is not True
+        assert await tab.page.evaluate("() => document.getElementById('out').textContent") == "prompt:PreArmed"
+
+        # 4. Batch interrupted mid-way by a dialog stops cleanly after the interrupting step.
+        interrupted_batch = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {
+                    "kind": "batch",
+                    "steps": [
+                        {"kind": "fill", "fields": [{"ref": note_ref, "value": "before-alert"}]},
+                        {"kind": "click", "ref": alert_ref},
+                        {"kind": "click", "ref": other_ref},
+                    ],
+                },
+            },
+        )
+        assert interrupted_batch.payload["interruptedByDialog"] is True
+        assert interrupted_batch.payload["completedSteps"] == 2
+        assert interrupted_batch.payload["totalSteps"] == 3
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "e1"}})
+        assert await tab.page.evaluate("() => window.__otherClicks || 0") == 0
+
+        # 5. Leave an alert open right before closing provider: bridge-owned teardown dismisses cleanly without hanging.
+        open_before_close = await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "click", "ref": alert_ref}},
+        )
+        assert open_before_close.payload["interruptedByDialog"] is True
+        assert tab.active_dialog is not None
+
+
+@pytest.mark.asyncio
+async def test_chromium_live_beforeunload_and_external_dialogclosed(tmp_path: Path) -> None:  # noqa: PLR0915
+    """Real Chromium E2E: beforeunload interrupts navigate cleanly (cancel + accept) and external dismissal clears state."""
+    start_html = """<!doctype html><html><head><title>Start Page</title></head><body>
+      <button id="dirty-btn" type="button" onclick="window.__dirty = true;">Mark Dirty</button>
+      <button id="alert-btn" type="button" onclick="alert('External close me'); window.__afterExternal = true;">Open Alert</button>
+      <script>
+        window.addEventListener("beforeunload", (e) => {
+          if (window.__dirty) { e.preventDefault(); e.returnValue = ""; }
+        });
+      </script>
+    </body></html>"""
+    next_html = "<!doctype html><html><head><title>Next Page</title></head><body><button id='arrived'>Arrived</button></body></html>"
+    chain_html = (
+        "<!doctype html><html><head><title>Chain</title></head><body>"
+        "<script>alert('Chain One'); alert('Chain Two');</script>"
+        "<button id='done'>Chain Done</button></body></html>"
+    )
+
+    async with (
+        _loopback_app({"/start": start_html, "/next": next_html, "/chain": chain_html}) as base_url,
+        _local_browser(tmp_path) as provider,
+    ):
+        opened = await provider.execute("open", {"targetUrl": f"{base_url}/start"})
+        target_id = str(opened.payload["targetId"])
+        tab = provider.registry.tabs[target_id]
+        snap0 = str(opened.payload["snapshot"])
+        dirty_ref = _ref_for_name(snap0, "Mark Dirty")
+        alert_ref = _ref_for_name(snap0, "Open Alert")
+
+        # User activation is required by Chromium before beforeunload prompts.
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": dirty_ref}})
+
+        # 1. Navigate triggers beforeunload; dismissing keeps us on /start.
+        nav_blocked = await provider.execute("navigate", {"targetId": target_id, "targetUrl": f"{base_url}/next"})
+        assert nav_blocked.payload["interruptedByDialog"] is True
+        assert nav_blocked.payload["dialog"]["type"] == "beforeunload"
+        assert "[e1] button: OK (accept beforeunload)" in str(nav_blocked.payload["snapshot"])
+        assert "[e2] button: Cancel (dismiss beforeunload)" in str(nav_blocked.payload["snapshot"])
+
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "e2"}})
+        assert tab.page.url.endswith("/start")
+
+        # 2. Simulate external/human dismissal of an open alert -> dialogclosed clears active_dialog & unparks click.
+        alert_open = await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "click", "ref": alert_ref}},
+        )
+        assert alert_open.payload["interruptedByDialog"] is True
+        assert tab.active_dialog is not None
+        parked_task = tab.active_dialog.interrupted_task
+        assert parked_task is not None
+        await tab.active_dialog.dialog.dismiss()
+        await asyncio.sleep(0.1)
+        assert tab.active_dialog is None
+        assert not tab.dialog_opened_event.is_set()
+        assert parked_task.done()
+        assert await tab.page.evaluate("() => window.__afterExternal") is True
+
+        # 3. Navigate again and accept beforeunload -> lands on /next cleanly.
+        nav_again = await provider.execute("navigate", {"targetId": target_id, "targetUrl": f"{base_url}/next"})
+        assert nav_again.payload["interruptedByDialog"] is True
+        assert nav_again.payload["dialog"]["type"] == "beforeunload"
+        after_accept = await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "e1"}})
+        assert tab.page.url.endswith("/next")
+        assert "Arrived" in str(after_accept.payload["snapshot"])
+
+        # 4. Spontaneous dialog while pre-dialog DOM ref e1 is cached rejects e1 (never accidentally accepts!).
+        await tab.page.evaluate("() => { setTimeout(() => alert('Spontaneous!'), 10); }")
+        await asyncio.wait_for(tab.dialog_opened_event.wait(), timeout=2.0)
+        assert tab.ref_targets["e1"].dialog_action is None
+        with pytest.raises(PlaywrightBrowserError, match=r"Active JavaScript dialog \(alert\)"):
+            await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "e1"}})
+        assert tab.active_dialog is not None
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "e1"}})
+        assert tab.active_dialog is None
+
+        # 5. Inline dialog during open() + chained dialogs (alert 1 -> alert 2) resolve sequentially cleanly.
+        chain_open = await provider.execute("open", {"targetUrl": f"{base_url}/chain"})
+        chain_tid = str(chain_open.payload["targetId"])
+        assert chain_open.payload["interruptedByDialog"] is True
+        assert chain_open.payload["dialog"]["message"] == "Chain One"
+        step1 = await provider.execute("act", {"targetId": chain_tid, "request": {"kind": "click", "ref": "e1"}})
+        assert step1.payload["interruptedByDialog"] is True
+        assert step1.payload["dialog"]["message"] == "Chain Two"
+        step2 = await provider.execute("act", {"targetId": chain_tid, "request": {"kind": "click", "ref": "e1"}})
+        assert step2.payload.get("interruptedByDialog") is not True
+        assert "Chain Done" in str(step2.payload["snapshot"])

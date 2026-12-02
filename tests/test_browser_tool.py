@@ -1855,9 +1855,9 @@ async def test_act_click_uses_resolved_selector(monkeypatch: pytest.MonkeyPatch)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("accept", [True, False])
 async def test_dialog_action_answers_only_the_next_dialog(monkeypatch: pytest.MonkeyPatch, accept: bool) -> None:
-    """A dialog action sets how the next dialog is answered; later dialogs are dismissed."""
+    """A dialog action pre-arms only the next dialog; later unarmed dialogs surface live without auto-dismiss."""
     tool = BrowserTools(TEST_RUNTIME_PATHS)
-    tab = _BrowserTabState(target_id="tab-1", page=SimpleNamespace())
+    tab = _BrowserTabState(target_id="tab-1", page=SimpleNamespace(url="https://example.test/"))
     monkeypatch.setattr(tool, "_ensure_profile", AsyncMock(return_value=object()))
     monkeypatch.setattr(tool, "_resolve_tab", AsyncMock(return_value=("tab-1", tab)))
 
@@ -1873,8 +1873,20 @@ async def test_dialog_action_answers_only_the_next_dialog(monkeypatch: pytest.Mo
         "targetId": "tab-1",
         "timeoutMs": 500,
     }
-    first: Any = SimpleNamespace(accept=AsyncMock(), dismiss=AsyncMock())
-    later: Any = SimpleNamespace(accept=AsyncMock(), dismiss=AsyncMock())
+    first: Any = SimpleNamespace(
+        type="prompt",
+        message="First?",
+        default_value="",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
+    later: Any = SimpleNamespace(
+        type="alert",
+        message="Later!",
+        default_value="",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
     await pc.handle_dialog(tab, first)
     await pc.handle_dialog(tab, later)
     if accept:
@@ -1884,7 +1896,44 @@ async def test_dialog_action_answers_only_the_next_dialog(monkeypatch: pytest.Mo
         first.accept.assert_not_awaited()
         first.dismiss.assert_awaited_once_with()
     later.accept.assert_not_awaited()
-    later.dismiss.assert_awaited_once_with()
+    later.dismiss.assert_not_awaited()
+    assert tab.active_dialog is not None
+    assert tab.active_dialog.dialog is later
+    assert tab.active_dialog.dialog_type == "alert"
+    assert tab.dialog_opened_event.is_set()
+
+
+@pytest.mark.asyncio
+async def test_dialog_action_resolves_open_dialog_immediately(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Calling action='dialog' while a dialog is already open resolves it immediately instead of only arming."""
+    tool = BrowserTools(TEST_RUNTIME_PATHS)
+    fake_page = SimpleNamespace(
+        url="https://example.test/form",
+        is_closed=lambda: False,
+        title=AsyncMock(return_value="Form"),
+        evaluate=AsyncMock(return_value=[]),
+    )
+    tab = _BrowserTabState(target_id="tab-1", page=cast("Any", fake_page))
+    live_dialog: Any = SimpleNamespace(
+        type="prompt",
+        message="Enter code",
+        default_value="000",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
+    pc.record_active_dialog(tab, live_dialog)
+    monkeypatch.setattr(tool, "_ensure_profile", AsyncMock(return_value=object()))
+    monkeypatch.setattr(tool, "_resolve_tab", AsyncMock(return_value=("tab-1", tab)))
+
+    payload = json.loads(await tool.browser_control(action="dialog", accept=True, promptText="1234", timeoutMs=500))
+
+    live_dialog.accept.assert_awaited_once_with("1234")
+    live_dialog.dismiss.assert_not_awaited()
+    assert tab.active_dialog is None
+    assert payload["resolved"] is True
+    assert payload["armed"] is False
+    assert payload["dialogType"] == "prompt"
+    assert "snapshot" in payload
 
 
 @pytest.mark.asyncio

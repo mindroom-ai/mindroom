@@ -209,22 +209,25 @@ class ResolvedRef:
     is_main_frame: bool = True
     is_oopif: bool = False
     oopif_frame: weakref.ref[Frame] | None = None
+    dialog_action: Literal["prompt_input", "accept", "dismiss"] | None = None
 
     @property
     def is_targetable(self) -> bool:
-        """Return whether this ref has either a CDP ``backend_dom_node_id`` or a CSS ``selector``."""
-        return self.backend_dom_node_id is not None or self.selector is not None
+        """Return whether this ref targets a live dialog control, CDP node, or CSS selector."""
+        return self.dialog_action is not None or self.backend_dom_node_id is not None or self.selector is not None
 
     @property
     def has_cdp_target(self) -> bool:
         """Return whether this ref carries a CDP ``backend_dom_node_id`` for warm pointer/scroll dispatch."""
-        return self.backend_dom_node_id is not None
+        return self.dialog_action is None and self.backend_dom_node_id is not None
 
     @property
     def needs_cdp_targeting(self) -> bool:
         """Return whether Playwright main-frame CSS locators cannot reliably address this target."""
-        return self.backend_dom_node_id is not None and (
-            self.in_shadow_dom or not self.is_main_frame or self.selector is None
+        return (
+            self.dialog_action is None
+            and self.backend_dom_node_id is not None
+            and (self.in_shadow_dom or not self.is_main_frame or self.selector is None)
         )
 
     @property
