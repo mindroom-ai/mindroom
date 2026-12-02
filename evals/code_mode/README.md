@@ -7,7 +7,7 @@ Every task checks the answer and exact final state; the fan-out, pagination, ret
 The default is all five MindRoom arms:
 
 - `mindroom_monty`: native Monty Code Mode with a deferred MCP catalog.
-- `mindroom_monty_only`: a synthetic loop-boundary arm modeling Code Mode-only exposure until config-level `defer: "code_mode"` lands; the MCP catalog is available inside Monty but not offered directly.
+- `mindroom_monty_only`: native Monty Code Mode with `defer: "code_mode"` on the MCP toolkit, so its tools are available inside Monty but not offered directly or through tool search.
 - `mindroom_minimal`: minimal mode exposes Bash with `mindroom-agent python` for programmatic MCP calls.
 - `mindroom_cli`: standard mode exposes shell and deferred MCP tools, including the CLI bridge.
 - `mindroom_direct`: MCP tools are offered directly, without Code Mode or shell.

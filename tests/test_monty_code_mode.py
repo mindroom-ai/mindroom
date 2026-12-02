@@ -716,6 +716,9 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
     result = await _script_result(
         f"""{_REFUSAL}
 assert len(list_tools(limit=1)) == 1
+rows = search_tools(toolkit='data')
+assert sorted(row['function'] for row in rows) == ['read', 'total']
+assert all(row['toolkit'] == 'data' and 'description' in row for row in rows)
 assert search_tools('total', toolkit='data')[0]['function'] == 'total'
 assert describe_tool('data', function='total')['parameters']['required'] == ['scores']
 assert len(describe_tool('data')) == 2
@@ -880,6 +883,40 @@ assert list_tools(offset=10 ** 100) == []
 
 
 @pytest.mark.asyncio
+async def test_batch_clamps_concurrency_but_rejects_invalid_values(authority: DetachedRequesterContext) -> None:
+    """The concurrency cap does not change the strict discovery limits."""
+    barrier = asyncio.Barrier(8)
+    active = peak = 0
+
+    async def fetch() -> int:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            await asyncio.wait_for(barrier.wait(), timeout=5)
+            return 42
+        finally:
+            active -= 1
+
+    result = await _script_result(
+        f"""{_REFUSAL}
+for value in (0, True, 1.5):
+    assert refusal(lambda: batch([], max_concurrent=value), 'invalid concurrency') == (
+        'Expected max_concurrent to be a positive integer (clamped to 8).'
+    )
+for thunk in (lambda: list_tools(limit=101), lambda: search_tools(limit=101)):
+    assert refusal(thunk, 'invalid limit') == 'Expected an integer between 1 and 100.'
+assert batch([('data', 'fetch', {{}})] * 16, max_concurrent=16) == [{{'ok': True, 'result': 42}}] * 16
+'clamped'
+""",
+        authority,
+        adapt_toolkit(Toolkit(name="data", tools=[fetch]), key="data"),
+    )
+    assert "Result: clamped" in result
+    assert peak == 8
+
+
+@pytest.mark.asyncio
 async def test_batch_is_concurrent_ordered_and_reports_partial_failure(authority: DetachedRequesterContext) -> None:
     """Both admitted calls can run concurrently; an upstream error's private payload is not returned."""
     entered: list[int] = []
@@ -1003,6 +1040,44 @@ async def test_unknown_guest_function_names_recover_with_hints(
     """The guest sees the unavailable helper name and how to correct the call."""
     result = await _script_result(f"{name}()", authority, error=True)
     assert f"NameError: Unknown Code Mode function {name!r}. {hint}" in result
+    assert "fresh namespace" not in result
+
+
+@pytest.mark.asyncio
+async def test_name_error_explains_fresh_namespace_without_repeating_import_hint(
+    authority: DetachedRequesterContext,
+) -> None:
+    """Locals and imports disappear between scripts, but Monty already explains missing stdlib imports."""
+    model = ScriptedModel(
+        [
+            calls(tool_call("code_mode", "first", code="import json\ncached = 42")),
+            calls(tool_call("code_mode", "second", code="cached")),
+            calls(tool_call("code_mode", "third", code="json.loads('42')")),
+            answer("done"),
+        ],
+    )
+    _, record = await _run(model, authority)
+    local_error = _result(record, 1, error=True)
+    assert "NameError: name 'cached' is not defined" in local_error
+    assert "each code_mode call runs in a fresh namespace" in local_error
+    assert "state['key']" in local_error
+    import_error = _result(record, 2, error=True)
+    assert "Did you forget to import 'json'?" in import_error
+    assert "fresh namespace" not in import_error
+
+
+@pytest.mark.asyncio
+async def test_name_error_toolkit_hint_survives_long_traceback(authority: DetachedRequesterContext) -> None:
+    """A live toolkit gets a complete hint even when the traceback needs truncation."""
+    source = f"data.total(scores=[{'🙂' * 1100!r}])"
+    result = await _script_result(source, authority, _data(), error=True)
+    error = result.partition("\n\n")[0]
+    assert "... (truncated)" in error
+    assert "NameError: name 'data' is not defined" in error
+    assert error.endswith(
+        "Hint: 'data' is a toolkit, not a Python object. Call tool('data.<function>', **kwargs) or describe_tool('data').",
+    )
+    assert len(error.encode("utf-8")) <= 2048
 
 
 @pytest.mark.asyncio
@@ -1114,15 +1189,20 @@ for qualified in ('unknown.typo', 'shell.run_shell_command'):
 assert tool('data.reload_config')
 assert list_tools() == []
 assert search_tools('reload') == []
+assert search_tools(toolkit='data') == []
 assert describe_tool('data') == []
 assert refusal(lambda: tool('data.should_not_run'), 'dispatch used stale authority') == expected
-'revoked'
+data.total(scores=[42])
 """,
             detached,
             data,
             shell,
+            error=True,
         )
-    assert "Result: revoked" in result
+    assert "NameError: name 'data' is not defined" in result
+    assert "each code_mode call runs in a fresh namespace" in result
+    assert "state['key']" in result
+    assert "'data' is a toolkit" not in result
     assert "unavailable failed x3" in result.splitlines()[-1]
     assert "data.should_not_run" not in result
 
