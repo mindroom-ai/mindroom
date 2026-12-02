@@ -2389,6 +2389,24 @@ class TestRoomThreadActivity:
         with pytest.raises(ValueError, match="positive"):
             await self._activity(alice, row_limit=0)
 
+    async def test_activity_ignores_a_legacy_sqlite_thread_id(self, tmp_path: Path) -> None:
+        """A historical unstorable thread ID is not counted as thread activity."""
+        store = EventJournalStore.open_sqlite(tmp_path / "legacy.db")
+        try:
+            alice = store.principal(ALICE)
+            await admit(alice, "$valid", thread_id="$root", ts=2_000)
+            await admit(alice, "$legacy", ts=3_000)
+            await store.backend.write(
+                lambda tx: tx.execute(
+                    "UPDATE visible_messages SET thread_id = ? WHERE logical_event_id = '$legacy'",
+                    ("$legacy\x00thread",),
+                ),
+            )
+
+            assert [thread.thread_id for thread in await self._activity(alice, thread_limit=1)] == ["$root"]
+        finally:
+            await store.close()
+
     async def test_loads_only_summaries_among_the_thread_s_newest_messages(self, alice: PrincipalStore) -> None:
         """Summary notices come with their content, oldest first; other messages and older summaries do not."""
         await admit(alice, "$root", ts=100)
