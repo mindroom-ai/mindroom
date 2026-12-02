@@ -310,19 +310,41 @@ def test_git_poll_interval_replaces_the_default_cooldown(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["speech", "embedding", "embedder"])
+@pytest.mark.parametrize(
+    ("change", "policy_active", "veto"),
+    [
+        ("speech", True, False),
+        ("embedding", False, True),
+        ("embedder", True, True),
+        ("embedder", False, False),
+        ("context", True, False),
+        ("context", False, False),
+    ],
+)
 async def test_call_memory_refresh_during_reload_teardown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    change: Literal["speech", "embedding", "embedder"],
+    change: Literal["speech", "embedding", "embedder", "context"],
+    policy_active: bool,
+    veto: bool,
 ) -> None:
-    """The file-memory overlay honors embedder changes but does not depend on speech policy."""
-    published = Config()
+    """Only changes to embeddings under an active policy can veto the file-memory overlay."""
+    published = _config(tmp_path)
+    if policy_active:
+        published.ai_policy = AIPolicyConfig(default=["trusted"])
+        published.memory.embedder.tags = ["trusted"]
+    published.knowledge_bases["docs"].chunk_context_model = "default"
+    published.models["other"] = ModelConfig(provider="openai", id="other-context-model")
     incoming = published.model_copy(deep=True)
     if change == "embedder":
         incoming.memory.embedder.config.model = "text-embedding-3-large"
+    elif change == "context":
+        incoming.knowledge_bases["docs"].chunk_context_model = "other"
     else:
-        incoming.ai_policy = AIPolicyConfig(default="any", purposes={change: []})
+        incoming.ai_policy = AIPolicyConfig(
+            default=published.ai_policy.default if published.ai_policy is not None else "any",
+            purposes={change: []},
+        )
     paths = test_runtime_paths(tmp_path)
     runtime = _MultiAgentOrchestrator(paths, config=published)
     overlay = resolve_file_memory_knowledge(
@@ -336,32 +358,48 @@ async def test_call_memory_refresh_during_reload_teardown(
     monkeypatch.setattr(refresh_runner_module, "refresh_knowledge_binding_in_subprocess", refresh)
     scheduler = runtime.knowledge_refresh_scheduler
     with runtime._use_incoming_reload_config(incoming):
-        if change == "speech":
-            assert runtime._knowledge_refresh_config() is published
-            assert await scheduler.refresh_now(overlay.base_id, config=overlay.config, runtime_paths=paths) is ready
-            refresh.assert_awaited_once()
-        else:
+        if veto:
             with pytest.raises(AIPolicyError, match="AI destinations or policy changed"):
                 await scheduler.refresh_now(overlay.base_id, config=overlay.config, runtime_paths=paths)
             refresh.assert_not_awaited()
+        else:
+            assert await scheduler.refresh_now(overlay.base_id, config=overlay.config, runtime_paths=paths) is ready
+            refresh.assert_awaited_once()
 
 
-@pytest.mark.parametrize("change", ["memory", "fallback"])
-def test_teardown_vetoes_changed_chunk_context_routes(tmp_path: Path, change: str) -> None:
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["memory", "model", "fallback"])
+async def test_teardown_vetoes_changed_chunk_context_routes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
     """Contextual retrieval uses the memory purpose and can send chunks to the model's fallbacks."""
     published = _config(tmp_path)
+    published.ai_policy = AIPolicyConfig(default=["trusted"])
+    published.memory.embedder.tags = ["trusted"]
     published.knowledge_bases["docs"].chunk_context_model = "default"
+    published.models["default"].tags = ["trusted"]
     published.models["default"].fallbacks = ["backup"]
-    published.models["backup"] = ModelConfig(provider="openai", id="context-backup")
-    runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=published)
+    published.models["backup"] = ModelConfig(provider="openai", id="context-backup", tags=["trusted"])
     incoming = published.model_copy(deep=True)
     if change == "memory":
-        incoming.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+        incoming.ai_policy = AIPolicyConfig(default=["trusted"], purposes={"memory": []})
+    elif change == "model":
+        incoming.knowledge_bases["docs"].chunk_context_model = "backup"
     else:
         incoming.models["backup"].id = "next-context-backup"
 
-    with runtime._use_incoming_reload_config(incoming):
-        assert runtime._knowledge_refresh_config().ai_policy == AIPolicyConfig(default=[])
+    paths = test_runtime_paths(tmp_path)
+    runtime = _MultiAgentOrchestrator(paths, config=published)
+    refresh = AsyncMock()
+    monkeypatch.setattr(refresh_runner_module, "refresh_knowledge_binding_in_subprocess", refresh)
+    with (
+        runtime._use_incoming_reload_config(incoming),
+        pytest.raises(AIPolicyError, match="AI destinations or policy changed"),
+    ):
+        await runtime.knowledge_refresh_scheduler.refresh_now("docs", config=published, runtime_paths=paths)
+    refresh.assert_not_awaited()
 
 
 @pytest.mark.asyncio
