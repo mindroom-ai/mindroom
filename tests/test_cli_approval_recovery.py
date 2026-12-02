@@ -29,7 +29,7 @@ from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL, RELOAD_STOPPED, CliAuthenticationError, TurnToolRegistry
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop.spec import RunContext
-from mindroom.agent_loop.tools import PlannedCall
+from mindroom.agent_loop.tools import PlannedCall, dispatch_tool_calls
 from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.approval import execution as approval_execution
 from mindroom.approval import tool_owners as approval_tools
@@ -41,6 +41,7 @@ from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost
 from mindroom.event_journal import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
+from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
 from mindroom.history.storage import read_fold_basis
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.types import HistoryScope
@@ -49,12 +50,19 @@ from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.llm.events import ToolCallOrigin
 from mindroom.llm.media import Audio, Image
-from mindroom.llm.messages import Message, MessageMeta, system_text
+from mindroom.llm.messages import Message, MessageMeta, is_continuation_notice, system_text
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.media_inputs import MediaInputs
 from mindroom.message_target import MessageTarget
+from mindroom.owner_run_options import (
+    OwnerRun,
+    OwnerRunOption,
+    owner_run_metadata,
+    resolve_owner_run,
+    restore_owner_run,
+)
 from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import (
@@ -131,6 +139,7 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_origin import TurnOrigin
+    from tests.minimal_agent_fixtures import Step
 
 
 def _job_follow_up_origin(runtime: ToolRuntimeContext) -> TurnOrigin:
@@ -1307,15 +1316,21 @@ async def _checkpointed_batch(
     runtime: ToolRuntimeContext,
     store: ConversationStore,
     sibling_image: Image,
+    *,
+    goal: Literal["active", "completed"] | None = None,
 ) -> tuple[RunRecord, ConversationSession]:
-    """Save the interrupted batch as a live minimal turn did: a completed sibling Bash and the waiting outer one."""
+    """Checkpoint the waiting Bash with a finished Bash sibling and optionally a native goal receipt."""
+    owner = None
+    if goal is not None:
+        assert runtime.reply_to_event_id is not None
+        owner = OwnerRun(OwnerRunOption.GOAL, runtime.reply_to_event_id)
     session = ConversationSession(session_id=runtime.session_id, kind="agent", owner_id="helper")
     record = RunRecord(
         run_id="saved-run",
         session_id=runtime.session_id,
         agent_id="helper",
         status=RunStatus.running,
-        metadata={"agent_mode": "minimal"},
+        metadata=owner_run_metadata({"agent_mode": "minimal"}, owner),
     )
     catalog = PreparedAgentToolCatalog(
         run=RunContext(
@@ -1345,25 +1360,91 @@ async def _checkpointed_batch(
         )
         for call_id, command in batch
     ]
+    completion = None
+    if goal == "completed":
+        [offer] = resolve_owner_run(owner).owner_tool_offers
+        [function] = offer.project().functions
+        completion = PlannedCall(function=function, execution=function.planned_execution("goal-receipt", {}))
+        assert assistant.tool_calls is not None
+        assistant.tool_calls.append(tool_call("complete_goal", "goal-receipt"))
+        planned.append(completion)
     state = checkpoint_loop_state([assistant], catalog.run, record)
     await checkpoint.capture(state, planned)
     checkpoint.complete("call_completed", ToolOutcome(content="completed sibling result", images=(sibling_image,)))
+    completed_receipt = None
+    if completion is not None:
+        [(_, result)] = [item async for item in dispatch_tool_calls([completion], run=catalog.run, middleware=())]
+        assert isinstance(result, Message)
+        assert (result.role, result.tool_call_error) == ("tool", False)
+        completed_receipt = result
     await checkpoint.persist_approval("old-bash")
     persisted = store.get_run("saved-run")
     saved_session = store.load_session(runtime.session_id)
     assert isinstance(persisted, RunRecord)
     assert saved_session is not None
+    assert restore_owner_run(persisted) == (replace(owner, fulfilled=goal == "completed") if owner else None)
+    if completed_receipt is not None:
+        receipt = next(message for message in persisted.messages if message.tool_call_id == "goal-receipt")
+        assert receipt.to_dict() == completed_receipt.to_dict()
     return persisted, saved_session
+
+
+@pytest.mark.asyncio
+async def test_bash_approval_checkpoint_keeps_finished_direct_sibling_and_its_result(tmp_path: Path) -> None:
+    """A direct call's exact result is already recoverable while its Bash sibling waits."""
+    runtime = _helper_runtime(tmp_path)
+    store = create_agent_state_storage("helper", tmp_path)
+    session = ConversationSession(session_id=runtime.session_id, kind="agent", owner_id="helper")
+    catalog = PreparedAgentToolCatalog(
+        run=RunContext(run_id="siblings", user_id=runtime.requester_id, session=session),
+        authority=runtime,
+        store=store,
+        middleware=(),
+        max_tool_calls_per_turn=None,
+    )
+    checkpoint = BatchCheckpoint(catalog)
+    image = Image(id="image", content=b"sibling media", mime_type="image/png")
+
+    def lookup() -> ToolValue:
+        """Return one direct result with media."""
+        return ToolValue(content="finished direct result", images=(image,))
+
+    [bash] = minimal_bash_toolkit().functions
+    direct = PlannedCall(
+        function=adapt_callable(lookup),
+        execution=ToolExecution(tool_call_id="direct", tool_name="lookup"),
+    )
+    waiting = PlannedCall(function=bash, execution=ToolExecution(tool_call_id="shell", tool_name="bash"))
+    record = RunRecord(
+        run_id="siblings",
+        session_id=session.session_id,
+        agent_id="helper",
+        tools=[direct.execution, waiting.execution],
+    )
+    assistant = Message(role="assistant", tool_calls=[tool_call("lookup", "direct"), tool_call("bash", "shell")])
+    await checkpoint.capture(checkpoint_loop_state([assistant], catalog.run, record), [direct, waiting])
+    [(_, result)] = [item async for item in dispatch_tool_calls([direct], run=catalog.run, middleware=())]
+    await checkpoint.persist_approval("shell")
+
+    saved = store.get_run(record.run_id)
+    assert isinstance(saved, RunRecord)
+    assert [(tool.tool_call_id, tool.result, tool.is_error) for tool in saved.tools or ()] == [
+        ("direct", "finished direct result", False),
+        ("shell", None, None),
+    ]
+    assert isinstance(result, Message)
+    assert saved.messages[-1].to_dict() == result.to_dict()
+    assert saved.messages[-1].images == [image]
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize(
-    ("shell", "missing_shell_function", "nested", "preset"),
-    [(shell, missing, None, False) for shell in (False, True) for missing in (None, "run_shell_command")]
-    + [(True, None, "media", False), (True, None, "approval", False), (True, None, "suspend", False)]
-    + [(True, None, "reload", False), (True, None, "saved_stop", False)]
-    + [(True, None, None, True)],
+    ("shell", "missing_shell_function", "nested", "preset", "goal"),
+    [(shell, missing, None, False, None) for shell in (False, True) for missing in (None, "run_shell_command")]
+    + [(True, None, nested, False, None) for nested in ("media", "approval", "suspend", "reload", "saved_stop")]
+    + [(True, None, None, True, None)]
+    + [(False, None, None, False, goal) for goal in ("active", "completed")],
 )
 async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # noqa: C901 - checkpoint through real resumed provider
     tmp_path: Path,
@@ -1372,6 +1453,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     missing_shell_function: str | None,
     nested: str | None,
     preset: bool,
+    goal: Literal["active", "completed"] | None,
 ) -> None:
     """An approved saved call keeps its exact owner, and its old Bash stays interrupted.
 
@@ -1453,7 +1535,10 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
         runtime.runtime_paths,
         runtime.execution_identity,
     )
-    persisted, session = await _checkpointed_batch(runtime, store, sibling_image)
+    persisted, session = await _checkpointed_batch(runtime, store, sibling_image, goal=goal)
+    owner = restore_owner_run(persisted)
+    # Only a top-level reply owns a goal; the other cases keep testing delegated CLI recovery.
+    delegation_depth = 0 if owner is not None else 2
     if nested == "saved_stop":
         # A reload refused a sibling call of the paused command before the restart, which the saved run records.
         persisted.metadata = {**(persisted.metadata or {}), CONFIG_RELOAD_CALL: RELOAD_STOPPED}
@@ -1491,7 +1576,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
             "call_id": "hidden",
             "parent_bash_call_id": "old-bash",
             "pending_calls": [requirement.tool_execution.to_dict()],
-            "delegation_depth": 2,
+            "delegation_depth": delegation_depth,
         },
     )
     approvals = []
@@ -1535,15 +1620,22 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     )
     if missing_shell_function:
         runtime.config.agents["helper"].tools = [{"shell": {"exclude_tools": [missing_shell_function]}}]
-    provider = ScriptedProvider(
-        steps=[[("bash", {"command": "later model shell"})], "finished"] if nested == "approval" else ["finished"],
-    )
+    steps: list[Step] = []
+    if nested == "approval":
+        steps.append([("bash", {"command": "later model shell"})])
+    if goal == "active":
+        steps.extend(["Checked the result.", [("complete_goal", {})]])
+    provider = ScriptedProvider(steps=[*steps, "finished"])
     provider.install(monkeypatch)
-    build = _with_toolkit(_minimal_build(runtime), media_toolkit)
+    build = _with_toolkit(
+        _minimal_build(runtime, owner_tool_offers=resolve_owner_run(record=persisted).owner_tool_offers),
+        media_toolkit,
+    )
 
     def check_follow_up(follow_up: cli_approval_recovery.CliFollowUpTurn) -> None:
         assert follow_up.ctx.agent_mode == "minimal"
-        assert follow_up.delegation_depth == 2
+        assert follow_up.ctx.owner_run == owner
+        assert follow_up.delegation_depth == delegation_depth
         trace = follow_up.presentation.tool_trace
         assert len(trace) == (2 if nested else 1)
         assert trace[0].type == "tool_call_completed"
@@ -1657,13 +1749,22 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     # Like a standard recovery, the hidden call and the fresh model text stream into the continued reply.
     assert published[0].tool_trace
     assert any("finished" in chunk.content for chunk in published)
-    assert len(provider.requests) == (2 if nested == "approval" else 1)
+    assert len(provider.requests) == (3 if goal == "active" else 2 if nested == "approval" else 1)
     # The follow-up run reads the receipt after its input and keeps it, unchanged, in its later request.
     first = provider.requests[0]
     assert (first.messages[-1].role, first.messages[-1].content) == ("user", RECEIPT_TEXT)
     assert all(request.messages[: len(first.messages)] == first.messages for request in provider.requests[1:])
     assert [len(receipts(request)) for request in provider.requests] == [1] * len(provider.requests)
-    assert offered_tools(first) == ["bash"]
+    assert offered_tools(first) == ["bash", *(["complete_goal"] if goal == "active" else [])]
+    assert (GOAL_INSTRUCTIONS in system_text(first.messages)) is (goal == "active")
+    if goal == "active":
+        notice = provider.requests[1].messages[-1]
+        assert is_continuation_notice(notice)
+        assert GOAL_CONTINUATION_NOTICE_TEXT in notice.get_content_string()
+        assert "Checked the result." in result.response_text
+    if goal == "completed":
+        receipt = next(message for message in persisted.messages if message.tool_call_id == "goal-receipt")
+        assert receipt.get_content_string() in "\n".join(message.get_content_string() for message in first.messages)
     assert sibling_image.url in str(first.messages)
     assert "completed sibling result" in str(first.messages)
     assert "interrupted" in str(first.messages)
@@ -1677,6 +1778,10 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     assert len(approvals) == (2 if nested == "approval" else 0)
     saved = store.get_run("saved-run")
     assert saved is not None
+    assert restore_owner_run(saved) == owner
+    if owner is not None:
+        [follow_up_run] = [run for run in store.list_runs(runtime.session_id) if run.run_id != saved.run_id]
+        assert restore_owner_run(follow_up_run) == replace(owner, fulfilled=True)
     assert saved.metadata["mindroom_replay_state"] == "interrupted"
     assert all(not message.tool_calls for message in saved.messages)
     assert "turn stopped before completion" in saved.messages[-1].get_content_string()

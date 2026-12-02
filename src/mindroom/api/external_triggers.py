@@ -550,7 +550,9 @@ async def _post_recovery_notice(
             client=cast("nio.AsyncClient", target_bot.client),
             snapshot=snapshot,
             text=f"✅ Trigger `{snapshot.trigger_id}` recovered: {activity} received.",
+            status="recovered",
             conversation_reader=target_bot.conversation_reader,
+            detail=f"{activity.capitalize()} received.",
             transaction_id=f"mindroom-heartbeat-{notice_kind}:{snapshot.uid}:{recovery_key}",
         )
     except Exception:

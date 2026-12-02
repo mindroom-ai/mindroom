@@ -56,6 +56,7 @@ from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, ResponseLifecycleCoordinator
 from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
 from mindroom.timestamp_formatting import format_timestamp_ms
+from mindroom.turn_record import SourceDisposition
 from tests.conftest import live_turn_claim, make_ingress_facts, make_pending_event, request_envelope, turn_claim_is_live
 from tests.turn_dispatch_helpers import nothing_else_queued
 
@@ -340,6 +341,49 @@ def test_prepared_turn_keeps_physical_event_and_carries_logical_batch() -> None:
     assert turn.handled_turn.source_event_ids == ("$a1:localhost", "$a2:localhost")
     assert set(turn.handled_turn.source_event_metadata) == {"$a1:localhost", "$a2:localhost"}
     assert turn.current_prompt_is_structured is True
+
+
+def test_goal_in_voice_and_media_batch_keeps_raw_source_prompts() -> None:
+    """Recognize the human transcript before the batch wraps it with the upload."""
+    upload = _image_pending("$image", 1_000)
+    voice = _voice_pending("$voice", "🎤 /goal inspect this", 2_000)
+    voice.facts = replace(voice.facts, physical_sender_is_human=True)
+    turn = build_prepared_turn(
+        requester_coalescing_key(upload.room.room_id, "$thread", upload.facts.run_requester_id),
+        [upload, voice],
+        queues_other_run=nothing_else_queued,
+        timestamp_formatter=lambda _timestamp: None,
+    )
+
+    assert turn.handled_turn.disposition_for() is SourceDisposition.GOAL
+    assert "<![CDATA[🎤 /goal inspect this]]>" in turn.event.body
+    assert turn.handled_turn.source_event_prompts is not None
+    assert turn.handled_turn.source_event_prompts["$voice"] == "🎤 /goal inspect this"
+    assert turn.media_events == (upload.event.raw_event,)
+
+
+def test_bare_goal_uses_a_substantive_sibling_as_its_task() -> None:
+    """The batch keeps both the bare modifier and the separately authored task."""
+    room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")
+    report = make_pending_event(
+        _text_event("$report", "Summarize the report", 1000),
+        room,
+        source_kind=MESSAGE_SOURCE_KIND,
+    )
+    bare = make_pending_event(_text_event("$goal", "/goal", 2000), room, source_kind=MESSAGE_SOURCE_KIND)
+    bare.facts = replace(bare.facts, physical_sender_is_human=True)
+    turn = build_prepared_turn(
+        requester_coalescing_key(room.room_id, None, report.facts.run_requester_id),
+        [report, bare],
+        queues_other_run=nothing_else_queued,
+        timestamp_formatter=lambda _timestamp: None,
+    )
+
+    assert turn.handled_turn.disposition_for() is SourceDisposition.GOAL
+    assert turn.current_prompt_is_structured
+    assert "<![CDATA[Summarize the report]]>" in turn.event.body
+    assert "<![CDATA[/goal]]>" in turn.event.body
+    assert turn.handled_turn.source_event_ids == ("$report", "$goal")
 
 
 def test_active_follow_up_prompt_renders_timestamp_attributes() -> None:

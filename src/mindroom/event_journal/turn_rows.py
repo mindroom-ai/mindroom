@@ -37,6 +37,7 @@ from mindroom.model_selection import command_result_content_to_dict, freeze_comm
 from mindroom.turn_record import (
     PreparedVoiceSource,
     RevisionReplay,
+    SourceDisposition,
     SourceEventMetadata,
     SourceEventRevision,
     TurnRecord,
@@ -60,7 +61,7 @@ _TURN_COLUMNS = (
 )
 _SOURCE_COLUMNS = (
     "turn_key, event_id, prompt, selected_rev_ts, selected_rev_id, sender, timestamp_ms, speaker, "
-    "discovery_event_id, prepared_voice_json, visible_echo_event_id"
+    "discovery_event_id, prepared_voice_json, visible_echo_event_id, disposition"
 )
 
 # A revision a turn learns about: (revision event id, the event it edits, its timestamp in ms).
@@ -139,6 +140,7 @@ class _Source:
     discovery_event_id: str | None = None
     prepared_voice_json: str | None = None
     visible_echo_event_id: str | None = None
+    disposition: SourceDisposition | None = None
 
     @property
     def selected(self) -> SourceEventRevision | None:
@@ -207,6 +209,7 @@ def _source_from_row(row: Row) -> _Source:
         discovery_event_id=row["discovery_event_id"],
         prepared_voice_json=row["prepared_voice_json"],
         visible_echo_event_id=row["visible_echo_event_id"],
+        disposition=SourceDisposition.from_value(row["disposition"]),
     )
 
 
@@ -347,6 +350,9 @@ def _assemble(rows: _Rows) -> TurnRecord:
         has_media=turn.has_media,
         completed=turn.completed,
         source_event_prompts={source.event_id: source.prompt for source in sources if source.prompt is not None},
+        source_dispositions={
+            source.event_id: source.disposition for source in sources if source.disposition is not None
+        },
         source_event_revisions={
             source.event_id: selected for source in sources if (selected := source.selected) is not None
         },
@@ -677,7 +683,7 @@ def _insert_rows(transaction: Transaction, agent_name: str, rows: _Rows) -> None
     for ordinal, source in enumerate(rows.sources):
         transaction.execute(
             f"INSERT INTO turn_sources (agent_name, ordinal, {_SOURCE_COLUMNS}) "  # noqa: S608
-            f"VALUES (?, ?, {_placeholders(range(11))})",
+            f"VALUES (?, ?, {_placeholders(range(12))})",
             (
                 agent_name,
                 ordinal,
@@ -692,6 +698,7 @@ def _insert_rows(transaction: Transaction, agent_name: str, rows: _Rows) -> None
                 source.discovery_event_id,
                 source.prepared_voice_json,
                 source.visible_echo_event_id,
+                source.disposition,
             ),
         )
     for alias in rows.aliases:
@@ -736,7 +743,7 @@ def _write_source(transaction: Transaction, agent_name: str, turn_key: str, sour
         """
         UPDATE turn_sources SET
             prompt = ?, selected_rev_ts = ?, selected_rev_id = ?, sender = ?, timestamp_ms = ?, speaker = ?,
-            discovery_event_id = ?, prepared_voice_json = ?, visible_echo_event_id = ?
+            discovery_event_id = ?, prepared_voice_json = ?, visible_echo_event_id = ?, disposition = ?
         WHERE agent_name = ? AND turn_key = ? AND event_id = ?
         """,
         (
@@ -749,6 +756,7 @@ def _write_source(transaction: Transaction, agent_name: str, turn_key: str, sour
             source.discovery_event_id,
             source.prepared_voice_json,
             source.visible_echo_event_id,
+            source.disposition,
             agent_name,
             turn_key,
             source.event_id,
@@ -873,10 +881,11 @@ def record_edit(
     edited_event_id: str,
     prompt: str,
     revision: SourceEventRevision,
+    disposition: SourceDisposition | None = None,
 ) -> None:
-    """Commit one edit's text to its source as its regeneration claims the reply.
+    """Commit an edit's text and disposition as its regeneration claims the reply.
 
-    The revision is always recorded. Its text is selected only when the source
+    The revision is always recorded. Its payload is selected only when the source
     is not deleted, the revision is not redacted, and nothing newer is selected.
     Whether the turn was answered stays as it was.
     """
@@ -900,9 +909,9 @@ def record_edit(
     ):
         return
     transaction.execute(
-        "UPDATE turn_sources SET prompt = ?, selected_rev_ts = ?, selected_rev_id = ? "
+        "UPDATE turn_sources SET prompt = ?, selected_rev_ts = ?, selected_rev_id = ?, disposition = ? "
         "WHERE agent_name = ? AND turn_key = ? AND event_id = ?",
-        (prompt, timestamp_ms, revision_id, agent_name, turn_key, source_id),
+        (prompt, timestamp_ms, revision_id, disposition, agent_name, turn_key, source_id),
     )
 
 
@@ -1295,6 +1304,7 @@ def _apply_payload(
             source.visible_echo_event_id = echo
         if source.event_id in deleted:
             source.prompt = None
+            source.disposition = None
             source.prepared_voice_json = None
             continue
         prompt = (candidate.source_event_prompts or {}).get(source.event_id)
@@ -1306,6 +1316,7 @@ def _apply_payload(
             and (selection is None or selection[1] not in redacted_revisions)
         ):
             source.prompt = prompt
+            source.disposition = (candidate.source_dispositions or {}).get(source.event_id)
             source.selected_rev_ts, source.selected_rev_id = selection or (None, None)
         voice = (candidate.prepared_voice_sources or {}).get(source.event_id)
         if voice is not None and source.prepared_voice_json is None and not turn.completed:
@@ -1546,7 +1557,7 @@ def record_redaction(transaction: Transaction, agent_name: str, *, room_id: str,
     room_turns = "SELECT turn_key FROM turns WHERE agent_name = ? AND room_id = ?"
     transaction.execute(
         f"""
-        UPDATE turn_sources SET prompt = NULL, prepared_voice_json = NULL
+        UPDATE turn_sources SET prompt = NULL, disposition = NULL, prepared_voice_json = NULL
         WHERE agent_name = ? AND turn_key IN ({room_turns})
           AND (
               event_id = ?
@@ -1566,7 +1577,7 @@ def record_redaction(transaction: Transaction, agent_name: str, *, room_id: str,
     transaction.execute(
         f"""
         UPDATE turn_sources
-        SET prompt = NULL, prepared_voice_json = NULL, selected_rev_ts = NULL, selected_rev_id = NULL
+        SET prompt = NULL, disposition = NULL, prepared_voice_json = NULL, selected_rev_ts = NULL, selected_rev_id = NULL
         WHERE agent_name = ? AND turn_key IN ({room_turns}) AND selected_rev_id = ?
         """,  # noqa: S608 - a fixed subquery
         (agent_name, agent_name, room_id, event_id),

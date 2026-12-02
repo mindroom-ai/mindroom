@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, NamedTuple
 
 from mindroom.attachments.ids import merge_attachment_ids
-from mindroom.constants import DURABLE_DELIVERY_ID_KEY
+from mindroom.constants import DURABLE_DELIVERY_ID_KEY, ROUTE_DISPOSITION_KEY, ROUTE_REVISION_KEY
 from mindroom.dispatch_handoff import (
     DispatchPayloadMetadata,
     MediaDispatchEvent,
@@ -29,8 +29,8 @@ from mindroom.mid_turn import MidTurnMode, coalesced_mid_turn_mode, mid_turn_mod
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY, parse_thread_model_choice
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.timestamp_formatting import normalize_timestamp_ms
-from mindroom.turn_record import SourceEventMetadata, TurnRecord
-from mindroom.turns.facts import command_for
+from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord
+from mindroom.turns.facts import command_for, source_disposition_for
 
 if TYPE_CHECKING:
     import nio
@@ -427,6 +427,12 @@ def _batch_source_event_prompts(ordered_pending_events: list[PendingEvent]) -> d
     }
 
 
+def _source_disposition(pending: PendingEvent, prompt: str) -> SourceDisposition | None:
+    if pending.facts.human_route:
+        return SourceDisposition.from_value(pending.event.source["content"].get(ROUTE_DISPOSITION_KEY))
+    return source_disposition_for(pending.facts, prompt)
+
+
 def _batch_source_event_metadata(ordered_pending_events: list[PendingEvent]) -> dict[str, SourceEventMetadata]:
     return {
         pending_event.event.event_id: SourceEventMetadata(
@@ -515,6 +521,17 @@ def build_prepared_turn(
             source_event_ids,
             discovery_event_ids=routed_aliases,
             source_event_prompts=source_event_prompts,
+            source_event_revisions={
+                pending.event.event_id: pending.event.source["content"][ROUTE_REVISION_KEY]
+                for pending in ordered_pending_events
+                if ROUTE_REVISION_KEY in pending.event.source.get("content", {})
+            },
+            source_dispositions={
+                pending.event.event_id: disposition
+                for pending in ordered_pending_events
+                if (disposition := _source_disposition(pending, source_event_prompts[pending.event.event_id]))
+                is not None
+            },
             source_event_metadata=(
                 source_event_metadata
                 if len(source_event_ids) > 1 or routed_aliases or facts.acts_for_requester

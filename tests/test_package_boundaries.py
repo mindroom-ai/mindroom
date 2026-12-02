@@ -43,7 +43,6 @@ ALLOWED_BIDIRECTIONAL_PACKAGE_PAIRS = frozenset(
     {
         ("agent_cli", "approval"),
         ("agent_cli", "config"),
-        ("agent_cli", "custom_tools"),
         ("agent_cli", "delegation"),
         ("agent_cli", "tool_system"),
         ("agent_loop", "tool_system"),
@@ -114,7 +113,6 @@ ALLOWED_CYCLIC_PACKAGES = frozenset(CYCLIC_PACKAGE_NAMES.split())
 
 ALLOWED_UPWARD_LAYER_EDGES = frozenset(
     {
-        ("agent_cli", "custom_tools"),
         ("agent_cli", "orchestration"),
         ("agent_cli", "tools"),
         ("approval", "desktop"),

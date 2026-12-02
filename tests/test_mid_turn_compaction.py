@@ -16,11 +16,10 @@ from uuid import uuid4
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.agent_loop.model_loop import LoopHooks, LoopState, SendRequest
+from mindroom.agent_loop.model_loop import ContinueText, LoopHooks, LoopState, PassText, SendRequest
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.agents import team_tool_output_toolkit
 from mindroom.ai import ai_response
 from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.approval.receipt_readers import approval_receipt_context
@@ -68,6 +67,7 @@ from mindroom.hooks import (
     hook,
     render_enrichment_block,
 )
+from mindroom.hooks.enrichment import continuation_notice_message
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import File, Image
 from mindroom.llm.messages import EMPTY_META, Message, MessageMeta, is_consumable_runtime_event
@@ -103,6 +103,7 @@ from mindroom.token_counting.counts import count, utf8_byte_bound
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.events import CollectedStreamPresentation
+from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
     detached_requester_context,
@@ -151,7 +152,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
-    from mindroom.agent_loop.model_loop import BeforeRequestHook, RequestDecision
+    from mindroom.agent_loop.model_loop import BeforeRequestHook, RequestDecision, TextContinuation
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.types import CompactionLifecycle
@@ -468,7 +469,7 @@ async def test_mid_turn_fold_keeps_verbatim_tool_output_recallable(
                 before_request=(_before_each_request(capture_reader),),
                 extra_toolkits=(
                     _compact_context_toolkit(config, paths),
-                    team_tool_output_toolkit(),
+                    tool_output_offer().project(),
                 ),
             ),
             "Compact and retrieve",
@@ -519,7 +520,7 @@ async def test_scoped_mid_turn_fold_is_recallable_after_the_run_becomes_visible(
     assert all(message.tool_call_id != "source" for message in record.messages)
     followup = ScriptedModel([calls(tool_call("read_tool_output", "read", tool_call_id="source")), answer("Done")])
     await _run(
-        _scoped_agent(followup, config, paths, storage, extra_toolkits=(team_tool_output_toolkit(),)),
+        _scoped_agent(followup, config, paths, storage, extra_toolkits=(tool_output_offer().project(),)),
         "Recall it",
     )
     assert any(m.tool_call_id == "read" and "pong" in m.get_content_string() for m in followup.requests[-1].messages)
@@ -1140,13 +1141,13 @@ async def test_empty_retry_of_a_scoped_folded_wake_sends_a_neutral_prompt_at_the
         ),
     )
 
-    def continue_to_fold_wake(state: LoopState, can_request: bool) -> bool:
+    async def continue_to_fold_wake(state: LoopState, _turn: TurnCompleted) -> TextContinuation:
         # Give the first attempt one more request for a real scope fold without a tool call that makes it nonempty.
-        if not can_request or state.record.run_id != ctx.run_id or state.request_index != 1:
-            return False
+        if not state.can_request or state.record.run_id != ctx.run_id or state.request_index != 1:
+            return PassText()
         assert state.run.compaction_requests is not None
         state.run.compaction_requests[TEST_AGENT_SCOPE] = None
-        return True
+        return ContinueText()
 
     monkeypatch.setattr("mindroom.loop_hooks.child_steering_continue_hook", lambda: continue_to_fold_wake)
     model = ScriptedModel([answer(""), answer(""), answer("Recovered reply.")])
@@ -1735,6 +1736,19 @@ def test_replayed_queued_notice_is_folded() -> None:
 
     assert layout.kept == (prompt,)
     assert old_notice in layout.history
+
+
+def test_a_fold_keeps_an_unread_continuation_notice_but_consumes_a_read_one() -> None:
+    prompt = Message(role="user", content="Work on the draft")
+    first = Message(role="assistant", content="Reviewed.")
+    read = continuation_notice_message("Make the corrections")
+    second = Message(role="assistant", content="Corrected.")
+    unread = continuation_notice_message("Proofread it")
+
+    layout = mid_turn_compaction._layout([prompt, first, read, second, unread], prompt.id, scoped=True)
+
+    assert layout.folded == (first, read, second)
+    assert layout.kept == (prompt, unread)
 
 
 def test_tool_results_after_an_interleaved_message_fold_with_their_call() -> None:

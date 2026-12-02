@@ -190,6 +190,8 @@ class IngressValidator:
         )
         return IngressFacts(
             physical_sender=sender,
+            physical_sender_is_human=sender_entity_name is None
+            and is_human_requester_id(sender, self.deps.runtime.config, self.deps.runtime_paths),
             source_kind=resolved_source_kind,
             lane_requester_id=lane_requester_id,
             original_sender=original_sender,

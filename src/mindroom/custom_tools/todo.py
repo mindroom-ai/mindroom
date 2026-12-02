@@ -775,6 +775,8 @@ class TodoTools(Toolkit):
         - `update`: update `todo_id` (marking `done`/`cancelled` reports newly unblocked tasks).
         - `apply_template` / `list_templates`: expand (`template_name`, `params`, `dry_run`) or list built-in/workspace templates.
 
+        Auto-poke wakes an idle assignee once per actionable state, then waits for items to change or a human to reply;
+        use `scheduler` or `triggers` for timed or external follow-ups.
         Use `status="waiting"` for work blocked on a human or other external input. It is never auto-poked.
         Set it back to `open` when ready to resume; its dependents stay blocked until it is `done` or `cancelled`.
 

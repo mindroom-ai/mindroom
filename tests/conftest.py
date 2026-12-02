@@ -3165,6 +3165,7 @@ def _sync_request_payload_preparer(bot: RuntimeBot) -> None:
     preparer = ResponsePayloadPreparer(
         normalizer=bot._inbound_turn_normalizer,
         ingress_hook_runner=bot._ingress_hook_runner,
+        ingress=bot._ingress_validator,
         agent_name=runner.deps.agent_name,
         logger=runner.deps.logger,
     )

@@ -34,6 +34,7 @@ from mindroom.hooks import render_system_enrichment_block
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks
+from mindroom.owner_run_options import resolve_owner_run
 from mindroom.response_turn import CompletedApprovalRun, pause_without_approval_error, paused_attempt_from_response
 from mindroom.run_storage import scope_run_storage
 from mindroom.teams.attempt import TeamAttempt
@@ -352,7 +353,7 @@ def hydrate_team_member_runs(
 @owned_tool_execution(
     enabled=lambda *, config, runtime_paths, **_kwargs: background_tool_jobs_enabled(config, runtime_paths),
 )
-async def continue_paused_team_run(
+async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and settle one claimed reply
     *,
     member_names: tuple[str, ...],
     mode: TeamMode,
@@ -461,6 +462,7 @@ async def continue_paused_team_run(
         )
         if team_name is None:
             entity_name = materialized_team_label(members.display_names)
+        owner_effects = resolve_owner_run(record=persisted)
         built = build_team_spec(
             members=members,
             mode=mode,
@@ -472,6 +474,7 @@ async def continue_paused_team_run(
             configured_team_name=team_name,
             timezone=entity_timezone(config, configured_team_name),
             system_enrichment=render_system_enrichment_block(system_enrichment_items),
+            owner_tool_offers=owner_effects.owner_tool_offers,
         )
         await _build_paused_members(built.spec, persisted)
         native = restore_native_history(built.spec.leader.model, persisted_run=persisted, session=scope.session)
@@ -509,6 +512,7 @@ async def continue_paused_team_run(
                     replay_plan=plan,
                     prompt_id=None,
                     checkpoints=False,
+                    continue_after_text=owner_effects.continue_after_text,
                 ),
             ),
             request_template=with_native_history(

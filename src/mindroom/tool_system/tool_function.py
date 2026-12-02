@@ -109,6 +109,9 @@ class ToolFunction:
     require_explicit_approval: bool = False
     stop_after_call: bool = False
     may_stop_run: bool = False
+    # A direct model tool, never callable through Bash CLI or Code Mode.
+    direct_only: bool = False
+    owner_run_option: str | None = None
     offer_background_after: bool = True
     offer_output_path: bool = True
     allow_output_files: bool = True
@@ -181,6 +184,7 @@ class AdaptedToolkit:
     guidance: str | None = None
     connect: ToolkitConnect | None = None
     model_visible: bool = True
+    minimal_wire_policy: Literal["always", "sandbox_only", "ordinary"] = "ordinary"
 
 
 async def connect_toolkits(toolkits: Iterable[AdaptedToolkit], closes: list[ToolkitClose]) -> None:

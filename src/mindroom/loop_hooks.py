@@ -114,6 +114,7 @@ class HookTurn:
     allow_tool_output_pruning: bool = True
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION
     execution_identity: ToolExecutionIdentity | None = None
+    continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
 
 
 def offered_tool_output_version(spec: AgentSpec) -> int:
@@ -308,7 +309,14 @@ def _loop_hooks(
     notice_text = turn.config.get_prompt("QUEUED_MESSAGE_NOTICE_TEXT")
     return LoopHooks(
         before_request=tuple(before_request),
-        continue_after_text=continue_after_text,
+        continue_after_text=(
+            tuple(
+                ai_runtime.queued_notice_on_text_continuation(hook, notice_text, steering=steering)
+                for hook in (*continue_after_text, *turn.continue_after_text)
+            )
+            if queued_notices
+            else (*continue_after_text, *turn.continue_after_text)
+        ),
         after_turn=(
             native_compaction_after_turn_hook(
                 config=turn.config,

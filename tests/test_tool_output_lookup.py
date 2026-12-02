@@ -16,7 +16,7 @@ from mindroom.agent_cli.minimal_agent import minimal_turn, prepare_minimal_catal
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
-from mindroom.agents import create_agent, team_tool_output_toolkit
+from mindroom.agents import create_agent
 from mindroom.ai import ai_response
 from mindroom.approval.resume import resume_inputs
 from mindroom.config.agent import AgentConfig
@@ -42,6 +42,7 @@ from mindroom.session_storage.agent_storage import create_session_storage, creat
 from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import run_tool_call
+from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -327,7 +328,7 @@ async def test_lookup_pages_and_searches_single_line_json(store: ConversationSto
     duplicate = replace(_result("dup"), tool_call_id="call-json")
     marks = {"json": 2, "dup": 1}
     session = _seed(store, _run("a", original), _run("b", duplicate), marks=marks)
-    [function] = team_tool_output_toolkit().functions
+    [function] = tool_output_offer().project().functions
     reader = bind_tool_output_reader(RunStorage(store, session, _SCOPE))
     ctx = RunContext(run_id="run", session=session, tool_output_reader=reader).call_context("read")
 
@@ -394,7 +395,7 @@ async def test_recall_searches_retained_text_but_never_crosses_a_cut(tmp_path: P
     session = store.load_session("s1")
     assert session is not None
     storage = RunStorage(store, session, _SCOPE)
-    [function] = team_tool_output_toolkit().functions
+    [function] = tool_output_offer().project().functions
     ctx = RunContext(
         run_id="run",
         session=session,
@@ -447,7 +448,7 @@ async def test_lookup_pages_stored_lone_surrogates(store: ConversationStore) -> 
     repeats = 2_000
     content = "é\ud800🙂\udfff" * repeats
     session = _seed(store, _run("a", _result("surrogates", content)), marks={"surrogates": 2})
-    [function] = team_tool_output_toolkit().functions
+    [function] = tool_output_offer().project().functions
     reader = bind_tool_output_reader(RunStorage(store, session, _SCOPE))
     ctx = RunContext(run_id="run", session=session, tool_output_reader=reader).call_context("read")
     args = {"tool_call_id": "call-surrogates", "limit": 16_000}
@@ -478,7 +479,7 @@ async def test_lookup_validates_before_access(store: ConversationStore) -> None:
         async def __call__(self, _tool_call_id: str, _message_id: str | None) -> PrunedToolOutputLookupResult:
             pytest.fail("invalid arguments must not reach the reader")
 
-    [function] = team_tool_output_toolkit().functions
+    [function] = tool_output_offer().project().functions
     ctx_session = _session("s1")
     ctx = RunContext(
         run_id="run",

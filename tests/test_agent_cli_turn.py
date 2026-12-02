@@ -45,7 +45,6 @@ from mindroom.agent_cli.shell_contract import (
     AgentCliShellEnv,
     current_agent_cli_shell_env,
 )
-from mindroom.agents import team_tool_output_toolkit
 from mindroom.api.agent_cli import bind_agent_cli_registry, router
 from mindroom.cancellation import request_task_cancel
 from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY
@@ -68,6 +67,7 @@ from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
 from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_tool
+from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.tool_access import ToolKey
@@ -999,7 +999,7 @@ async def test_a_shell_job_calls_its_tools_after_its_reply_finished(tmp_path: Pa
     async def authorize(key, arguments) -> None:
         return None
 
-    owner = await _native_owner(tmp_path, [ping], authorize, extra_toolkits=(team_tool_output_toolkit(),))
+    owner = await _native_owner(tmp_path, [ping], authorize, extra_toolkits=(tool_output_offer().project(),))
     store = owner.catalog.store
     assert store is not None
     scope = HistoryScope(kind="agent", scope_id="helper")

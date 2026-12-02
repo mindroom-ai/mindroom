@@ -1,7 +1,7 @@
 """Minimal mode: the agent's build behind one provider-facing Bash function.
 
-Ordinary minimal turns reach their tools and context through `mindroom-agent` inside Bash. Sandboxed Bash has no
-CLI, so the scoped history lookup stays provider-facing beside it when offered.
+Ordinary minimal turns reach their tools and context through `mindroom-agent` inside Bash. Private owner offers
+can also project tools directly beside Bash; sandboxed Bash has no CLI.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from mindroom.agent_cli.session import headless_agent_cli_endpoint
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.prompt import join_sections
-from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
 from mindroom.hooks import render_enrichment_block, render_system_enrichment_block, render_transient_context
@@ -108,7 +107,7 @@ def _skill_document(skill: Skill, policy: ToolOutputFilePolicy | None) -> str:
 def _minimal_sandbox_note(build: AgentBuild) -> str:
     sandbox = build.surface.worker_sandbox
     assert sandbox is not None
-    bash = "Bash runs" if READ_TOOL_OUTPUT_NAME in build.spec.functions else "Bash is your only tool and runs"
+    bash = "Bash runs" if _minimal_direct_toolkits(build) else "Bash is your only tool and runs"
     return (
         f"{bash} inside an isolated Kubernetes sandbox.\n"
         f"{sandbox.workspace_description()}\n"
@@ -124,6 +123,7 @@ def minimal_turn(
     transient_memory: str,
     system_enrichment: Sequence[EnrichmentItem],
     transient_enrichment: Sequence[EnrichmentItem],
+    owner_enrichment: Sequence[EnrichmentItem] = (),
 ) -> MinimalTurn:
     """Keep optional current context discoverable and trusted runtime assignments inline.
 
@@ -142,7 +142,7 @@ def minimal_turn(
             sandbox_note=_minimal_sandbox_note(build),
             subagent_context=surface.subagent_context,
         )
-        turn = join_sections((build.prompt.turn_context,))
+        turn = join_sections((build.prompt.turn_context, render_system_enrichment_block(owner_enrichment)))
         return MinimalTurn(
             system_messages=tuple(Message(role="system", content=text) for text in (bootstrap, turn) if text),
             transient_context="",
@@ -162,7 +162,7 @@ def minimal_turn(
         subagent_context=surface.subagent_context,
     )
     required = [item for item in system_enrichment if item.minimal_required]
-    turn = join_sections((build.prompt.turn_context, render_system_enrichment_block(required) if required else None))
+    turn = join_sections((build.prompt.turn_context, render_system_enrichment_block((*required, *owner_enrichment))))
     documents = minimal_context_documents(build)
     if memory := render_transient_context((session_preamble, transient_memory)):
         documents["memory"] = memory
@@ -176,13 +176,21 @@ def minimal_turn(
     )
 
 
+def _minimal_direct_toolkits(build: AgentBuild) -> tuple[AdaptedToolkit, ...]:
+    sandboxed = build.surface.worker_sandbox is not None
+    return tuple(
+        toolkit
+        for toolkit in build.spec.toolkits
+        if toolkit.functions
+        and (toolkit.minimal_wire_policy == "always" or (sandboxed and toolkit.minimal_wire_policy == "sandbox_only"))
+    )
+
+
 def _minimal_wire_toolkits(
     build: AgentBuild,
     bash: AdaptedToolkit,
     middleware: tuple[ToolMiddleware, ...] = (),
 ) -> tuple[AdaptedToolkit, ...]:
-    if build.surface.worker_sandbox is None:
-        return (bash,)
     return (
         bash,
         *(
@@ -192,14 +200,13 @@ def _minimal_wire_toolkits(
                     replace(function, middleware=(*middleware, *function.middleware)) for function in toolkit.functions
                 ),
             )
-            for toolkit in build.spec.toolkits
-            if toolkit.name == READ_TOOL_OUTPUT_NAME
+            for toolkit in _minimal_direct_toolkits(build)
         ),
     )
 
 
 def presented_build(build: AgentBuild) -> AgentBuild:
-    """Return the provider-facing build: Bash plus scoped lookup for a sandbox that cannot use the CLI."""
+    """Return the provider-facing build: Bash plus the owner tools offered directly in minimal mode."""
     bash = minimal_bash_toolkit(sandboxed=build.surface.worker_sandbox is not None)
     return replace(build, spec=replace(build.spec, toolkits=_minimal_wire_toolkits(build, bash)))
 

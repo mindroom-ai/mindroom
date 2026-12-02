@@ -16,6 +16,7 @@ from mindroom.config.models import ModelConfig
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome, StreamTransportOutcome
+from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.hooks import (
     BUILTIN_EVENT_NAMES,
     EVENT_SYSTEM_ENRICH,
@@ -33,6 +34,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.memory import MemoryPromptParts
 from mindroom.message_target import MessageTarget
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption, resolve_owner_run
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned, ResponseSources
 from mindroom.response_turn import CompletedApprovalRun
@@ -367,7 +369,14 @@ def _team_members(config: Config, monkeypatch: pytest.MonkeyPatch) -> ResolvedEx
     )
 
 
-def _built_team(config: Config, members: ResolvedExactTeamMembers, *, system_enrichment: str = "") -> BuiltTeam:
+def _built_team(
+    config: Config,
+    members: ResolvedExactTeamMembers,
+    *,
+    system_enrichment: str = "",
+    owner: OwnerRun | None = None,
+) -> BuiltTeam:
+    effects = resolve_owner_run(owner)
     return build_team_spec(
         members=members,
         mode=TeamMode.COORDINATE,
@@ -379,15 +388,19 @@ def _built_team(config: Config, members: ResolvedExactTeamMembers, *, system_enr
         configured_team_name=None,
         timezone="UTC",
         system_enrichment=system_enrichment,
+        owner_enrichment=render_system_enrichment_block(effects.enrichment),
+        owner_tool_offers=effects.owner_tool_offers,
     )
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [None, OwnerRun(OwnerRunOption.GOAL, "$goal")], ids=["ordinary", "goal"])
 async def test_a_team_turn_renders_system_enrichment_for_the_leader_and_every_member(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    owner: OwnerRun | None,
 ) -> None:
-    """The leader and every member get the turn's system enrichment; transient context stays a separate message."""
+    """Shared enrichment reaches every member; private goal instructions and completion belong to the leader."""
     config = _config(tmp_path)
     system_items = (
         EnrichmentItem(key="a", text="stable", cache_policy="stable"),
@@ -395,20 +408,31 @@ async def test_a_team_turn_renders_system_enrichment_for_the_leader_and_every_me
     )
     transient_items = (EnrichmentItem(key="location", text="Current location", persist=False),)
     rendered = render_system_enrichment_block(system_items)
-    built = _built_team(config, _team_members(config, monkeypatch), system_enrichment=rendered)
+    built = _built_team(config, _team_members(config, monkeypatch), system_enrichment=rendered, owner=owner)
     spec = built.spec
 
-    assert rendered.strip() in system_text(spec.leader.system_messages)
-    assert all(rendered.strip() in system_text(member.build().spec.system_messages) for member in spec.members)
+    leader_prompt = system_text(spec.leader.system_messages)
+    assert rendered.strip() in leader_prompt
+    assert (GOAL_INSTRUCTIONS in leader_prompt) is (owner is not None)
+    assert ("complete_goal" in spec.leader.functions) is (owner is not None)
+    for member in spec.members:
+        member_spec = member.build().spec
+        member_prompt = system_text(member_spec.system_messages)
+        assert rendered.strip() in member_prompt
+        assert GOAL_INSTRUCTIONS not in member_prompt
+        assert "complete_goal" not in member_spec.functions
     prepared = await prepare_materialized_team_execution(
-        make_turn_context(
-            room_id="!room:localhost",
-            thread_id="$thread",
-            requester_id="@user:localhost",
-            correlation_id="$event",
-            reply_to_event_id="$event",
-            transient_enrichment_items=transient_items,
-            system_enrichment_items=system_items,
+        replace(
+            make_turn_context(
+                room_id="!room:localhost",
+                thread_id="$thread",
+                requester_id="@user:localhost",
+                correlation_id="$event",
+                reply_to_event_id="$event",
+                transient_enrichment_items=transient_items,
+                system_enrichment_items=system_items,
+            ),
+            owner_run=owner,
         ),
         scope_context=unstored_team_scope_context(
             config,

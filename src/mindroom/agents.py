@@ -44,7 +44,6 @@ from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.code_mode import code_mode_callable
 from mindroom.custom_tools.computer_announcement import computer_announcement_middleware
 from mindroom.custom_tools.job import JobTools
-from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME, ReadToolOutputTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
@@ -93,6 +92,12 @@ from mindroom.tool_system.agent_tools import AgentTools, offered_without_room, t
 from mindroom.tool_system.declarations import ToolFileAccess
 from mindroom.tool_system.dynamic_toolkits import DeferredToolkit, ToolDeferral, defer_toolkit
 from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT, ToolOutputFilePolicy, current_tool_workdir
+from mindroom.tool_system.owner_tools import (
+    OwnerToolOffer,
+    reserved_owner_tool_names,
+    tool_output_offer,
+    without_reserved_tools,
+)
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.skills import SKILL_FUNCTION_NAMES, build_skills_toolkit
@@ -195,10 +200,7 @@ class _ToolkitEntry:
     toolkit: Toolkit | None = None
     deferral: ToolDeferral | None = None
 
-    @property
-    def is_tool_output_lookup(self) -> bool:
-        """Return whether this entry is the generated lookup, not a configured toolkit with its name."""
-        return self.toolkit is None and self.adapted.name == READ_TOOL_OUTPUT_NAME
+    owner_offer: OwnerToolOffer | None = None
 
 
 @dataclass(frozen=True)
@@ -258,16 +260,19 @@ class _AgentToolAssembly:
             if entry.deferral is not None
         )
 
+    @cached_property
+    def prompt_deferred_toolkits(self) -> tuple[DeferredToolkit, ...]:
+        """The deferred toolkits listed in discovery guidance, excluding private owner offers."""
+        return tuple(
+            DeferredToolkit(entry.deferral, entry.adapted.functions)
+            for entry in self.entries
+            if entry.deferral is not None and entry.adapted.functions and entry.owner_offer is None
+        )
+
     @property
     def deferred_tool_names(self) -> tuple[str, ...]:
-        """Return deferred domains named in the native discovery guidance, excluding internal lookup."""
-        return tuple(
-            dict.fromkeys(
-                deferred.deferral.domain_name
-                for deferred in self.deferred_toolkits
-                if deferred.wire_function_names and deferred.deferral.domain_name != READ_TOOL_OUTPUT_NAME
-            ),
-        )
+        """Return deferred domains named in the native discovery guidance."""
+        return tuple(dict.fromkeys(toolkit.deferral.domain_name for toolkit in self.prompt_deferred_toolkits))
 
     @property
     def deferred_wire_tool_names(self) -> frozenset[str]:
@@ -527,6 +532,7 @@ def _offered_entries(
     entries: Sequence[_ToolkitEntry],
     *,
     agent_name: str,
+    owner_tool_offers: tuple[OwnerToolOffer, ...] = (),
 ) -> tuple[tuple[_ToolkitEntry, ...], dict[str, set[str]]]:
     """Return ``entries``, each holding only the functions a run offers of it, and by tool the functions left out.
 
@@ -537,18 +543,11 @@ def _offered_entries(
     reported. A ``filesystem`` read that cannot decode an image names ``view_file`` when the run offers it and it finds the file.
     """
     viewer = next((entry.toolkit for entry in entries if isinstance(entry.toolkit, AttachmentTools)), None)
-    project = _without_colliding_mcp_functions(entries, agent_name=agent_name)
-    # The placeholder names this function directly, so another toolkit cannot claim it when the lookup is offered.
-    if any(entry.is_tool_output_lookup and entry.adapted.functions for entry in entries):
-        project = [
-            toolkit
-            if entry.is_tool_output_lookup
-            else _keep_functions(
-                toolkit,
-                lambda function: function.name != READ_TOOL_OUTPUT_NAME,
-            )
-            for entry, toolkit in zip(entries, project, strict=True)
-        ]
+    reserved = reserved_owner_tool_names(owner_tool_offers)
+    projected = tuple(replace(entry, adapted=without_reserved_tools(entry.adapted, reserved)) for entry in entries)
+    owner_entries = tuple(_ToolkitEntry(offer.project(), owner_offer=offer) for offer in owner_tool_offers)
+    project = _without_colliding_mcp_functions((*projected, *owner_entries), agent_name=agent_name)
+    entries = (*entries, *owner_entries)
     offered = with_view_file_hint(
         offered_toolkits(project, agent=agent_name),
         viewer.views if viewer is not None else None,
@@ -770,7 +769,7 @@ def _build_dynamic_tooling_instruction_block(
     catalog = {
         deferred.deferral.domain_name: deferred.deferral.description.strip()
         for deferred in deferred_toolkits
-        if deferred.wire_function_names and deferred.deferral.domain_name != READ_TOOL_OUTPUT_NAME
+        if deferred.wire_function_names
     }
     if not catalog:
         return None
@@ -1261,7 +1260,8 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     skills: SkillsToolkit | None,
     worker_sandbox: WorkerSandboxConfig | None = None,
     delegation_executor: DelegationExecutor | None = None,
-    include_tool_output_lookup: bool = True,
+    owns_run_tools: bool = True,
+    owner_tool_offers: tuple[OwnerToolOffer, ...] = (),
     window_shell: bool = False,
     require_persona_tool_routes: bool = True,
 ) -> _AgentToolAssembly:
@@ -1572,13 +1572,18 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             partial(_generated_function_visible, config, tool_function_filter, agent_name=agent_name),
         ),
     ]
-    if include_tool_output_lookup and not disable_runtime_capabilities and (built or deferred_configs):
-        lookup = team_tool_output_toolkit()
-        if tool_function_filter is not None:
-            lookup = _keep_functions(lookup, tool_function_filter)
-        if lookup.functions:
-            built.append(_ToolkitEntry(adapted=lookup))
-    offered, left_out = _offered_entries(built, agent_name=agent_name)
+    if not owns_run_tools or disable_runtime_capabilities or delegation_depth:
+        owner_tool_offers = ()
+    # A delegated run can still look up its own scoped history, never its parent's owner-option tools.
+    if owns_run_tools and not disable_runtime_capabilities and (built or deferred_configs):
+        owner_tool_offers = (*owner_tool_offers, tool_output_offer())
+    if tool_function_filter is not None:
+        owner_tool_offers = tuple(
+            replace(offer, toolkit=_keep_functions(offer.toolkit, tool_function_filter)) for offer in owner_tool_offers
+        )
+    owner_tool_offers = tuple(offer for offer in owner_tool_offers if offer.toolkit.functions)
+    reserved = reserved_owner_tool_names(owner_tool_offers)
+    offered, left_out = _offered_entries(built, agent_name=agent_name, owner_tool_offers=owner_tool_offers)
     # Only a retained native shell command can open a standard CLI window, including in a managed subagent's run.
     windowed_toolkits = wrap_native_shell_window(tuple(entry.adapted for entry in offered)) if window_shell else None
     cli_shell = windowed_toolkits is not None
@@ -1652,12 +1657,11 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             deferred_offered: list[_ToolkitEntry] = []
             for entry in offered:
                 auto_skill = auto_skill_manage_toolkit is not None and entry.toolkit is auto_skill_manage_toolkit
-                auto_lookup = entry.is_tool_output_lookup and not eager_deferred_tools
-                if (auto_skill or auto_lookup) and entry.deferral is None and entry.adapted.functions:
-                    deferral, adapted = defer_entry(
-                        "skill_manage" if auto_skill else READ_TOOL_OUTPUT_NAME,
-                        entry.adapted,
-                    )
+                auto_owner = (
+                    entry.owner_offer is not None and entry.owner_offer.defer_with_tools and not eager_deferred_tools
+                )
+                if (auto_skill or auto_owner) and entry.deferral is None and entry.adapted.functions:
+                    deferral, adapted = defer_entry(entry.adapted.name, entry.adapted)
                     deferred_offered.append(replace(entry, adapted=adapted, deferral=deferral))
                 else:
                     deferred_offered.append(entry)
@@ -1693,7 +1697,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             if entry is None:
                 msg = f"Configured toolkit {tool_entry.name!r} is unavailable"
                 raise ValueError(msg)
-            adapted = entry.adapted
+            adapted = without_reserved_tools(entry.adapted, reserved)
             if tool_entry.name == "scheduler" and not has_schedulable_gated_tool:
                 adapted = _without_unneeded_scheduled_call_helpers(
                     adapted,
@@ -2045,11 +2049,6 @@ def team_background_jobs(
     return LeaderJobs(controls=entry.adapted, middleware=with_job_admission(actor, (control_hooks,)), actor=actor)
 
 
-def team_tool_output_toolkit() -> AdaptedToolkit:
-    """Return the runtime toolkit for recalling tool results from compaction or pruning."""
-    return adapt_toolkit(ReadToolOutputTools(), key=READ_TOOL_OUTPUT_NAME, registered=READ_TOOL_OUTPUT_NAME)
-
-
 _MEMORY_SEARCH_TOOL_NAME = "memory"
 
 
@@ -2124,7 +2123,8 @@ def _create_sandbox_agent(
     persona: SubagentPersona | None,
     tool_names: tuple[str, ...] | None,
     worker_sandbox: WorkerSandboxConfig,
-    include_tool_output_lookup: bool = True,
+    owns_run_tools: bool = True,
+    owner_tool_offers: tuple[OwnerToolOffer, ...] = (),
     require_persona_tool_routes: bool = True,
 ) -> AgentBuild:
     """Build a sandboxed subagent strictly by allowlist (no workspace scaffold, memory, skills, knowledge, or ambient prompt)."""
@@ -2172,7 +2172,8 @@ def _create_sandbox_agent(
         knowledge=None,
         skills=None,
         worker_sandbox=worker_sandbox,
-        include_tool_output_lookup=include_tool_output_lookup,
+        owns_run_tools=owns_run_tools,
+        owner_tool_offers=owner_tool_offers,
         require_persona_tool_routes=require_persona_tool_routes,
     )
     spec = AgentSpec(
@@ -2327,7 +2328,8 @@ def create_agent(
     provider: ModelProvider | None = None,
     worker_sandbox: WorkerSandboxConfig | None = None,
     delegation_executor: DelegationExecutor | None = None,
-    include_tool_output_lookup: bool = True,
+    owns_run_tools: bool = True,
+    owner_tool_offers: tuple[OwnerToolOffer, ...] = (),
     require_persona_tool_routes: bool = True,
 ) -> AgentBuild:
     """Build an agent from configuration: its model, tools, prompt, request settings, and surface.
@@ -2378,8 +2380,9 @@ def create_agent(
             attaches directly instead of through mindroom-agent.
         worker_sandbox: Kubernetes sandbox isolation config for sandboxed subagents; builds an
             allowlisted prompt and strips ambient context, memory, skills, and knowledge.
-        include_tool_output_lookup: Offer tool output recall beside other tools. Team members can recall only their
-            own run-local folds, and voice calls disable the tool.
+        owns_run_tools: Offer built-in lookup beside other tools. Team members own only their run-local folds;
+            voice calls and helper runs without recall pass False.
+        owner_tool_offers: Additional native or nested tools for this invocation, never inherited by children.
 
     Returns:
         The agent build the agent loop runs.
@@ -2409,7 +2412,8 @@ def create_agent(
             persona=persona,
             tool_names=tool_names,
             worker_sandbox=worker_sandbox,
-            include_tool_output_lookup=include_tool_output_lookup,
+            owns_run_tools=owns_run_tools,
+            owner_tool_offers=owner_tool_offers,
             require_persona_tool_routes=require_persona_tool_routes,
         )
     with _agent_create_timing("resolve_runtime"):
@@ -2511,7 +2515,8 @@ def create_agent(
         knowledge=enabled_knowledge,
         skills=offered_skills,
         delegation_executor=delegation_executor,
-        include_tool_output_lookup=include_tool_output_lookup,
+        owns_run_tools=owns_run_tools,
+        owner_tool_offers=owner_tool_offers,
         require_persona_tool_routes=require_persona_tool_routes,
         window_shell=agent_cli_in_shell
         and agent_mode == "standard"
@@ -2551,7 +2556,7 @@ def create_agent(
         include_interactive_questions=include_interactive_questions,
         disable_runtime_capabilities=disable_runtime_capabilities,
         native_deferred_tool_names=() if portable_deferred_tools else tool_assembly.deferred_tool_names,
-        portable_deferred_toolkits=tool_assembly.deferred_toolkits if portable_deferred_tools else (),
+        portable_deferred_toolkits=tool_assembly.prompt_deferred_toolkits if portable_deferred_tools else (),
         prompt_tools=tool_assembly.prompt_tools,
         allow_skill_authoring=persona is None and tool_names is None,
         include_secret_cards=not outside_matrix and turn_keeps_room_tools(execution_identity),
@@ -2627,8 +2632,11 @@ def create_agent(
             *tool_assembly.worker_routed_tool_names,
             *(entry.name for entry in tool_assembly.cli_deferred),
         )
-        if any(entry.is_tool_output_lookup for entry in tool_assembly.entries):
-            roster += (READ_TOOL_OUTPUT_NAME,)
+        roster += tuple(
+            entry.adapted.name
+            for entry in tool_assembly.entries
+            if entry.owner_offer is not None and any(not function.direct_only for function in entry.adapted.functions)
+        )
         surface = replace(
             surface,
             identity=persona_prompt,
@@ -2710,5 +2718,4 @@ __all__ = [
     "ensure_default_agent_workspaces",
     "non_resumable_alias_refusal_message",
     "team_background_jobs",
-    "team_tool_output_toolkit",
 ]
