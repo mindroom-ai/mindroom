@@ -17,10 +17,12 @@ from mindroom.ai_policy import AIPolicyError
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.main import AgentConfig, Config
+from mindroom.config.memory import MemorySearchConfig
 from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.knowledge import utils as knowledge_utils
 from mindroom.knowledge.availability import KnowledgeAvailability
+from mindroom.knowledge.file_memory_knowledge import resolve_file_memory_knowledge
 from mindroom.knowledge.index_metadata import Publication, RefreshStatus
 from mindroom.knowledge.refresh_policy import (
     ready_index_effective_availability,
@@ -35,11 +37,13 @@ from mindroom.knowledge.registry import (
     refresh_target_for_published_index_key,
     resolve_published_index_key,
 )
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from tests.conftest import bind_runtime_paths, test_runtime_paths
 from tests.knowledge_test_support import patch_vector_store, run_refresh_child_in_process  # noqa: F401
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Literal
 
     from mindroom.config.ai_policy import AIPurpose
     from mindroom.constants import RuntimePaths
@@ -303,6 +307,61 @@ def test_git_poll_interval_replaces_the_default_cooldown(tmp_path: Path) -> None
     )
     assert trigger is not None
     assert trigger.cooldown_seconds == 60.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["speech", "embedding", "embedder"])
+async def test_call_memory_refresh_during_reload_teardown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: Literal["speech", "embedding", "embedder"],
+) -> None:
+    """The file-memory overlay honors embedder changes but does not depend on speech policy."""
+    published = Config()
+    incoming = published.model_copy(deep=True)
+    if change == "embedder":
+        incoming.memory.embedder.config.model = "text-embedding-3-large"
+    else:
+        incoming.ai_policy = AIPolicyConfig(default="any", purposes={change: []})
+    paths = test_runtime_paths(tmp_path)
+    runtime = _MultiAgentOrchestrator(paths, config=published)
+    overlay = resolve_file_memory_knowledge(
+        scope_user_id="helper",
+        root=tmp_path,
+        config=published,
+        search_config=MemorySearchConfig(mode="semantic", include=["calls/*.md"]),
+    )
+    ready = KnowledgeRefreshResult(1, True, KnowledgeAvailability.READY)
+    refresh = AsyncMock(return_value=ready)
+    monkeypatch.setattr(refresh_runner_module, "refresh_knowledge_binding_in_subprocess", refresh)
+    scheduler = runtime.knowledge_refresh_scheduler
+    with runtime._use_incoming_reload_config(incoming):
+        if change == "speech":
+            assert runtime._knowledge_refresh_config() is published
+            assert await scheduler.refresh_now(overlay.base_id, config=overlay.config, runtime_paths=paths) is ready
+            refresh.assert_awaited_once()
+        else:
+            with pytest.raises(AIPolicyError, match="AI destinations or policy changed"):
+                await scheduler.refresh_now(overlay.base_id, config=overlay.config, runtime_paths=paths)
+            refresh.assert_not_awaited()
+
+
+@pytest.mark.parametrize("change", ["memory", "fallback"])
+def test_teardown_vetoes_changed_chunk_context_routes(tmp_path: Path, change: str) -> None:
+    """Contextual retrieval uses the memory purpose and can send chunks to the model's fallbacks."""
+    published = _config(tmp_path)
+    published.knowledge_bases["docs"].chunk_context_model = "default"
+    published.models["default"].fallbacks = ["backup"]
+    published.models["backup"] = ModelConfig(provider="openai", id="context-backup")
+    runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=published)
+    incoming = published.model_copy(deep=True)
+    if change == "memory":
+        incoming.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+    else:
+        incoming.models["backup"].id = "next-context-backup"
+
+    with runtime._use_incoming_reload_config(incoming):
+        assert runtime._knowledge_refresh_config().ai_policy == AIPolicyConfig(default=[])
 
 
 @pytest.mark.asyncio

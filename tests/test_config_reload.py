@@ -3446,7 +3446,7 @@ async def test_reload_passes_incoming_mem0_denial_to_replaced_and_removed_bots(b
 
     def assert_incoming_policy(runtime: _MultiAgentOrchestrator) -> None:
         assert runtime.config is old
-        effective = runtime.effective_policy_config(runtime.config)
+        effective = runtime.effective_policy_config()
         assert effective is new
         assert not is_mem0_extraction_allowed(old, effective)
 
@@ -3460,8 +3460,7 @@ async def test_reload_passes_incoming_mem0_denial_to_replaced_and_removed_bots(b
     bots["other"].stop.assert_awaited_once_with(shutdown_intent=ENTITY_REMOVED_SHUTDOWN)
     bots["general"].stop.assert_awaited_once_with(shutdown_intent=CONFIG_RELOAD_SHUTDOWN)
     assert runtime.config is new
-    assert runtime.effective_policy_config(runtime.config) is runtime.config
-    assert runtime.effective_policy_config(old) is old  # The override did not leak past publication.
+    assert runtime.effective_policy_config() is runtime.config
 
 
 @pytest.mark.asyncio

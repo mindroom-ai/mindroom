@@ -19,6 +19,7 @@ from mindroom.agent_cli.session import TurnToolRegistry
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex, RefreshOutcome
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
 from mindroom.agents import ensure_default_agent_workspaces
+from mindroom.ai_policy import allowed_tags
 from mindroom.api.app_state import EmbeddedRuntime
 from mindroom.api.startup_probes import serve_startup_probes
 from mindroom.approval.hook_events import ApprovalHookEvents
@@ -37,6 +38,7 @@ from mindroom.background_tasks import (
 )
 from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.models import fallback_references
 from mindroom.config.runtime import validate_tool_registry
 from mindroom.constants import ROUTER_AGENT_NAME, tracking_dir
 from mindroom.delegation.recovery import cancel_approval_delegations
@@ -177,6 +179,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.users import AgentMatrixUser
 
     from .config.main import Config
+    from .config.models import ModelConfig
     from .constants import RuntimePaths
     from .event_journal import EventJournalStore
     from .orchestration.config_updates import ConfigUpdatePlan
@@ -199,6 +202,20 @@ class _StagedPlugins:
 
     generation: PluginGeneration
     watch: _PluginWatchCapture
+
+
+def _chunk_context_routes(config: Config) -> dict[str, tuple[str, list[ModelConfig], frozenset[str] | None]]:
+    """Return each semantic base's context model, its fallback chain, and its memory allowlist."""
+    accepted = allowed_tags(config.ai_policy, "memory")
+    return {
+        base_id: (
+            model,
+            [config.models[ref] for ref in (model, *fallback_references(config.models, model))],
+            accepted,
+        )
+        for base_id, base in config.knowledge_bases.items()
+        if base.mode == "semantic" and (model := base.chunk_context_model) is not None
+    }
 
 
 @dataclass(frozen=True)
@@ -1046,19 +1063,21 @@ class _MultiAgentOrchestrator:
         finally:
             self._incoming_reload_config = None
 
-    def effective_policy_config(self, fallback: Config) -> Config:
-        """Return the incoming config during reload teardown, otherwise the caller's config."""
-        return self._incoming_reload_config if self._incoming_reload_config is not None else fallback
+    def effective_policy_config(self) -> Config:
+        """Return the incoming config during reload teardown, otherwise the published config."""
+        return self._incoming_reload_config or self.config
 
     def _knowledge_refresh_config(self) -> Config:
-        """Keep the published refresh config, or veto refreshes during teardown when AI policy or embedder changes."""
+        """Use the published config unless a destination or allowlist used by refreshes changes during teardown."""
         published = self.config
-        incoming = self.effective_policy_config(published)
-        if incoming is published or (incoming.ai_policy is None and published.ai_policy is None):
-            return published
-        if incoming.ai_policy == published.ai_policy and incoming.memory.embedder == published.memory.embedder:
-            return published
-        return published.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+        incoming = self.effective_policy_config()
+        if incoming is not published and (
+            incoming.memory.embedder != published.memory.embedder
+            or allowed_tags(incoming.ai_policy, "embedding") != allowed_tags(published.ai_policy, "embedding")
+            or _chunk_context_routes(incoming) != _chunk_context_routes(published)
+        ):
+            return published.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+        return published
 
     def _publish_config(self, plan: ConfigUpdatePlan, staged: _StagedPlugins | None) -> None:
         """Make the new config, its plugins, and its hook registry live in one step, with what running bots derive."""

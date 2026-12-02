@@ -1767,7 +1767,7 @@ class AgentBot:
             agent_reply_memberships=self._runtime_view.agent_reply_memberships,
             response_admission_gate=self._runtime_view.response_admission_gate,
             admission_fence=self._runtime_view.admission_fence,
-            policy_config_provider=lambda: self.orchestrator.effective_policy_config(self.config),
+            policy_config_provider=self.orchestrator.effective_policy_config,
         )
 
         if call_manager is None:
