@@ -147,7 +147,7 @@ RATE_LIMIT_CLEANUP_INTERVAL_SECONDS = 300
 RATE_LIMIT_STALE_SECONDS = 3600
 NAMESPACE_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 NAMESPACE_LENGTH = 8
-_PROVISIONED_NAMESPACE_RE = re.compile(r"^(?:[abcdefghjkmnpqrstuvwxyz23456789]{8}|[0-9a-f]{8})$")
+_PROVISIONED_NAMESPACE_RE = re.compile(rf"(?:[{re.escape(NAMESPACE_ALPHABET)}]{{{NAMESPACE_LENGTH}}}|[0-9a-f]{{8}})")
 MANAGED_AGENT_USERNAME_PREFIX = "mindroom_"
 MATRIX_LOCALPART_RE = re.compile(r"\A[-a-z0-9._=/+]+\Z")
 # The local MindRoom client (src/mindroom/matrix/provisioning.py) classifies
@@ -167,6 +167,11 @@ DEVICE_POLL_LIMIT_PER_SECRET_PER_MINUTE = 30
 # The rate-limit window includes both ends, so a client polling exactly every 60 / limit seconds sends one poll
 # too many per window; the advertised interval must be strictly longer to stay within the per-device limit.
 MIN_PAIR_POLL_INTERVAL_SECONDS = 60 // DEVICE_POLL_LIMIT_PER_SECRET_PER_MINUTE + 1
+# Append-only ledgers used by both new and existing databases.
+_OWNERSHIP_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS claimed_namespaces (namespace TEXT PRIMARY KEY, user_id TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS exempt_owners (user_id TEXT PRIMARY KEY)",
+)
 # One row per record, so each change writes only the rows it touches.
 STATE_SCHEMA = (
     """
@@ -199,6 +204,7 @@ STATE_SCHEMA = (
         revoked_at TEXT
     )
     """,
+    *_OWNERSHIP_SCHEMA,
 )
 
 
@@ -265,7 +271,7 @@ class LocalConnection:
 
 @dataclass(slots=True)
 class ProvisioningState:
-    """Runtime state for one app instance, with sessions, connections, and namespace claims mirrored in ``db``."""
+    """Runtime state for one app instance, with sessions, connections, and ownership ledgers mirrored in ``db``."""
 
     db: sqlite3.Connection
     lock: asyncio.Lock
@@ -274,6 +280,7 @@ class ProvisioningState:
     pair_session_by_device_secret_hash: dict[str, str]
     connections: dict[str, LocalConnection]
     claimed_namespaces: set[str]
+    exempt_owners: set[str]
     rate_limit_buckets: dict[str, list[float]]
     last_rate_limit_cleanup: float
 
@@ -411,6 +418,7 @@ def _new_runtime_state(db: sqlite3.Connection) -> ProvisioningState:
         pair_session_by_device_secret_hash={},
         connections={},
         claimed_namespaces=set(),
+        exempt_owners=set(),
         rate_limit_buckets={},
         last_rate_limit_cleanup=0.0,
     )
@@ -790,12 +798,14 @@ def _load_state_unlocked(state: ProvisioningState, state_path: Path) -> None:
         connection = _connection_from_row(dict(row))
         state.connections[connection.id] = connection
 
+    for statement in _OWNERSHIP_SCHEMA:
+        db.execute(statement)
+
     # LEGACY_COMPAT: SQLite state predating the namespace claim ledger
     # Legacy format: a provisioning database with connection rows but no claimed_namespaces table.
     # Last legacy release: unversioned service state; this change adds the append-only ledger.
     # Handling: claim each non-empty loaded namespace before startup can evict its connection.
     # Coverage: tests/test_local_mindroom_provisioning_service.py::test_loading_state_over_the_per_user_cap_trims_and_persists_it.
-    db.execute("CREATE TABLE IF NOT EXISTS claimed_namespaces (namespace TEXT PRIMARY KEY, user_id TEXT NOT NULL)")
     db.executemany(
         "INSERT OR IGNORE INTO claimed_namespaces (namespace, user_id) VALUES (?, ?)",
         (
@@ -805,6 +815,16 @@ def _load_state_unlocked(state: ProvisioningState, state_path: Path) -> None:
         ),
     )
     state.claimed_namespaces = {row["namespace"] for row in db.execute("SELECT namespace FROM claimed_namespaces")}
+
+    # LEGACY_COMPAT: SQLite state predating the exempt-owner ledger
+    # Legacy format: connection rows with the literal empty namespace but no exempt_owners table.
+    # Last legacy release: unversioned service state; this change adds the append-only ledger.
+    # Handling: record every exempt user, even from revoked connections, before startup can evict them.
+    # Coverage: tests/test_local_mindroom_provisioning_service.py::test_check_agents_remembers_former_exempt_user.
+    db.execute(
+        "INSERT OR IGNORE INTO exempt_owners (user_id) SELECT DISTINCT user_id FROM connections WHERE namespace = ''",
+    )
+    state.exempt_owners = {row["user_id"] for row in db.execute("SELECT user_id FROM exempt_owners")}
 
     connections_by_user: dict[str, list[LocalConnection]] = {}
     for connection in state.connections.values():
@@ -1347,13 +1367,16 @@ async def check_agents(
     """Report which requested agent localparts the authenticated Matrix user owns.
 
     This assumes the deployment reserves registration of ``mindroom_*`` accounts to this provisioning service.
+    An active exempt connection confers plain-name ownership only if its user is the sole recorded exempt owner.
+    The exemption omits names whose last underscore-separated segment looks like a provisioned namespace
+    (for example, ``mindroom_web_research``).
     """
     owned_usernames: list[str] = []
     async with state.lock:
         _enforce_rate_limit_unlocked(state, key=f"agents:check:{user_id}", limit=60, window_seconds=60)
         active = [c for c in state.connections.values() if c.user_id == user_id and c.revoked_at is None]
         namespaces = {c.namespace for c in active if c.namespace}
-        exempt = any(c.namespace == "" for c in active)
+        exempt = any(c.namespace == "" for c in active) and state.exempt_owners == {user_id}
         for lower in dict.fromkeys(username.lower() for username in payload.usernames):
             if not MATRIX_LOCALPART_RE.match(lower) or not lower.startswith(MANAGED_AGENT_USERNAME_PREFIX):
                 continue

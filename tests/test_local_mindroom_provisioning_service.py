@@ -886,6 +886,70 @@ def test_check_agents_exempt_blocks_pre_upgrade_evictions(tmp_path: Path, monkey
         assert checked.json() == {"owned_usernames": expected}
 
 
+def test_check_agents_blocks_multiple_exempt_users(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Multiple exempt installs for one user are fine; multiple exempt users are ambiguous."""
+    _patch_openid_auth(monkeypatch)
+    state_path = tmp_path / "state.sqlite3"
+    app = provisioning.create_app(_service_config(state_path))
+    with TestClient(app) as client:
+        alice_exempt = [_pair_local_client(client) for _ in range(2)]
+        alice_namespaced = _pair_local_client(client)
+        bob_exempt = _pair_local_client(client, BOB_OPENID_HEADERS)
+        bob_namespaced = _pair_local_client(client, BOB_OPENID_HEADERS)
+    for connection in alice_exempt:
+        _set_connection_namespace(state_path, connection["client_id"], "")
+
+    plain = "mindroom_general"
+    alice_agent = _managed_agent_username("general", alice_namespaced["namespace"])
+    bob_agent = _managed_agent_username("general", bob_namespaced["namespace"])
+    requested = [plain, alice_agent, bob_agent]
+    with TestClient(app) as client:
+        assert _check_agents(client, requested).json() == {"owned_usernames": [plain, alice_agent]}
+
+    _set_connection_namespace(state_path, bob_exempt["client_id"], "")
+    with TestClient(app) as client:
+        assert _check_agents(client, requested).json() == {"owned_usernames": [alice_agent]}
+        assert _check_agents(client, requested, BOB_OPENID_HEADERS).json() == {"owned_usernames": [bob_agent]}
+
+
+@pytest.mark.parametrize("evict_at_startup", [False, True], ids=["revoked", "evicted"])
+def test_check_agents_remembers_former_exempt_user(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    evict_at_startup: bool,
+) -> None:
+    """A revoked exempt install must count even if startup trims it before serving requests."""
+    _patch_openid_auth(monkeypatch)
+    state_path = tmp_path / "state.sqlite3"
+    app = provisioning.create_app(_service_config(state_path))
+    with TestClient(app) as client:
+        alice = _pair_local_client(client)
+        _pair_local_client(client)
+        bob = _pair_local_client(client, BOB_OPENID_HEADERS)
+    _set_connection_namespace(state_path, alice["client_id"], "")
+    requested = ["mindroom_general"]
+    with TestClient(app) as client:
+        assert _check_agents(client, requested).json() == {"owned_usernames": requested}
+        revoked = client.delete(f"/v1/local-mindroom/connections/{alice['client_id']}", headers=ALICE_OPENID_HEADERS)
+        assert revoked.status_code == 200
+
+    with closing(sqlite3.connect(state_path)) as db, db:
+        db.execute("DROP TABLE IF EXISTS exempt_owners")  # Simulate upgrade with Alice's revoked row still present.
+    if evict_at_startup:
+        monkeypatch.setattr(provisioning, "MAX_CONNECTIONS_PER_USER", 1)
+    with TestClient(app):
+        present_ids = {row["id"] for row in _stored_rows(state_path, "connections")}
+        assert (alice["client_id"] not in present_ids) == evict_at_startup
+
+    _set_connection_namespace(state_path, bob["client_id"], "")
+    with TestClient(app) as client:
+        assert _check_agents(client, requested, BOB_OPENID_HEADERS).json() == {"owned_usernames": []}
+        assert {row["user_id"] for row in _stored_rows(state_path, "exempt_owners")} == {
+            "@alice:mindroom.chat",
+            "@bob:mindroom.chat",
+        }
+
+
 def test_check_agents_limits_batch_size_and_requests_per_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Bound batch size and username length, and give verified users separate rate budgets."""
     _patch_openid_auth(monkeypatch)
