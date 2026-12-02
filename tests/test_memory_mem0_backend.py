@@ -21,7 +21,9 @@ from openai import AuthenticationError, InternalServerError
 from openai.types.chat import ChatCompletion
 from structlog.testing import capture_logs
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.memory import _MemoryEmbedderConfig, _MemoryLLMConfig
 from mindroom.config.models import EmbedderConfig
@@ -220,11 +222,12 @@ async def test_store_conversation_memory_detects_embedding_failure_swallowed_by_
         capture_embedder_health_recorder().record(None)
 
 
-class _OllamaServerThatFailsAfterExtraction:
-    """Answer Mem0's own Ollama clients offline; once the memory model has extracted its facts, the server is down."""
+class _OllamaMemoryServer:
+    """Answer Mem0's own Ollama clients offline."""
 
-    def __init__(self, facts: list[str]) -> None:
+    def __init__(self, facts: list[str], *, fail_after_extraction: bool = False) -> None:
         self.facts = facts
+        self.fail_after_extraction = fail_after_extraction
         self.extracted = False
 
     def client(self, *_args: object, **_kwargs: object) -> SimpleNamespace:
@@ -235,7 +238,7 @@ class _OllamaServerThatFailsAfterExtraction:
 
     def embed(self, *, model: str, input: str | list[str]) -> dict[str, list[list[float]]]:  # noqa: A002 - Ollama's name
         del model
-        if self.extracted:
+        if self.fail_after_extraction and self.extracted:
             msg = "Failed to connect to Ollama. Please check that Ollama is downloaded and running."
             raise ConnectionError(msg)
         return {"embeddings": [[1.0, 0.0, 0.0, 0.0]] * (len(input) if isinstance(input, list) else 1)}
@@ -246,15 +249,19 @@ class _OllamaServerThatFailsAfterExtraction:
         return OllamaChatResponse(model="extractor", message=OllamaMessage(role="assistant", content=content))
 
 
+def _use_ollama_memory(config: Config) -> None:
+    config.memory.backend = "mem0"
+    config.memory.embedder = _MemoryEmbedderConfig(provider="ollama", config=EmbedderConfig(model="nomic-embed-text"))
+    config.memory.llm = _MemoryLLMConfig(provider="ollama", config={"model": "extractor"})
+
+
 @pytest.mark.asyncio
 async def test_a_memory_whose_ollama_embedding_fails_after_extraction_is_not_saved_silently(
     config: Config,
 ) -> None:
     """Mem0 drops the extracted facts it cannot embed and reports the add as done, so the save raises the failure."""
-    config.memory.backend = "mem0"
-    config.memory.embedder = _MemoryEmbedderConfig(provider="ollama", config=EmbedderConfig(model="nomic-embed-text"))
-    config.memory.llm = _MemoryLLMConfig(provider="ollama", config={"model": "extractor"})
-    server = _OllamaServerThatFailsAfterExtraction(["Atlas ships Friday"])
+    _use_ollama_memory(config)
+    server = _OllamaMemoryServer(["Atlas ships Friday"], fail_after_extraction=True)
     runtime_paths = runtime_paths_for(config)
 
     try:
@@ -271,6 +278,47 @@ async def test_a_memory_whose_ollama_embedding_fails_after_extraction_is_not_sav
     assert (str(excinfo.value), excinfo.value.retryable) == ("embedder endpoint unreachable", True)
     with patch("mem0.embeddings.ollama.Client", server.client), patch("mem0.llms.ollama.Client", server.client):
         assert await list_all_agent_memories("general", config, runtime_paths) == []
+
+
+@pytest.mark.asyncio
+async def test_mem0_non_extraction_crud_survives_memory_llm_denial(config: Config) -> None:
+    """Search, list, get, update, and delete work locally without building the denied extraction model."""
+    _use_ollama_memory(config)
+    runtime_paths = runtime_paths_for(config)
+    text = "Atlas ships Friday"
+    server = _OllamaMemoryServer([text])
+
+    with (
+        patch("mem0.embeddings.ollama.Client", server.client),
+        patch("mem0.llms.ollama.Client", side_effect=server.client) as build_extractor,
+        patch("socket.socket.connect", side_effect=AssertionError("unexpected network connection")) as connect,
+    ):
+        # Seed the real store, then apply a new policy to the same store without restarting.
+        await add_agent_memory(text, "general", config, runtime_paths)
+        assert build_extractor.call_count == 1
+        build_extractor.side_effect = AssertionError("the denied memory LLM must not be initialized")
+        config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+
+        [hit] = await _search_memory_results(text, "general", config, runtime_paths)
+        assert hit["memory"] == text
+        memory_id = hit["id"]
+        [listed] = await list_all_agent_memories("general", config, runtime_paths)
+        assert (listed["id"], listed["memory"]) == (memory_id, text)
+        with pytest.raises(AIPolicyError, match=r"memory\.llm is blocked for memory"):
+            await add_agent_memory("Another fact", "general", config, runtime_paths)
+        await update_agent_memory(memory_id, "Edited fact", "general", config, runtime_paths)
+
+        config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": ["trusted"]})
+        with pytest.raises(AIPolicyError, match=r"memory\.llm is blocked for memory"):
+            await add_agent_memory("Another fact", "general", config, runtime_paths)
+
+        loaded = await get_agent_memory(memory_id, "general", config, runtime_paths)
+        assert loaded is not None
+        assert loaded["memory"] == "Edited fact"
+        await delete_agent_memory(memory_id, "general", config, runtime_paths)
+        assert await get_agent_memory(memory_id, "general", config, runtime_paths) is None
+        build_extractor.assert_called_once()
+        connect.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1061,7 +1109,7 @@ async def test_a_memory_both_scopes_return_appears_once_per_scope_ranked_within_
             del query, threshold
             return {"results": hits_by_scope[str(filters["user_id"])][:top_k]}
 
-    async def create_memory(_store_root: Path, _config: Config) -> ScopedSearch:
+    async def create_memory(_store_root: Path, _config: Config, **_kwargs: object) -> ScopedSearch:
         return ScopedSearch()
 
     backend = Mem0MemoryBackend(runtime_paths=runtime_paths_for(config), create_memory=create_memory)
@@ -1107,7 +1155,7 @@ async def test_a_team_store_s_embedder_failure_degrades_search_but_keeps_the_age
                 raise EmbedderRequestError(failure_detail)
             return {"results": [agent_hit]}
 
-    async def create_memory(store_root: Path, _config: Config) -> StoreSearch:
+    async def create_memory(store_root: Path, _config: Config, **_kwargs: object) -> StoreSearch:
         events.append(f"build {store_root.name}")
         return StoreSearch()
 
@@ -1157,7 +1205,7 @@ async def test_each_store_is_released_before_the_next_one_is_built(storage_path:
     built: list[weakref.ref[FakeMem0ScopedMemory]] = []
     alive_at_build: list[int] = []
 
-    async def create_memory(_store_root: Path, _config: Config) -> FakeMem0ScopedMemory:
+    async def create_memory(_store_root: Path, _config: Config, **_kwargs: object) -> FakeMem0ScopedMemory:
         alive_at_build.append(sum(ref() is not None for ref in built))
         memory = FakeMem0ScopedMemory()
         built.append(weakref.ref(memory))

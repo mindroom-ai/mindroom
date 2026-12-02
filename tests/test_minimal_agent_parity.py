@@ -143,14 +143,13 @@ class ProtocolShell:
 @pytest.mark.parametrize("function", ["sync", "asynchronous", "generator", "async_generator"])
 async def test_response_direct_cli_parity(tmp_path, monkeypatch, function) -> None:
     """Removing canonical context, hooks, generators, or hidden dispatch breaks parity."""
-    runtime = _runtime_context(tmp_path)
+    runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
     runtime.config.administrators = [runtime.requester_id]
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         tools=["shell", "calculator"],
         memory_backend="file",
     )
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=TurnToolRegistry()))
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     effects = []
     hooks = []
@@ -262,6 +261,7 @@ async def test_same_child_responder_direct_and_cli_provenance(tmp_path, monkeypa
         runtime = replace(
             runtime,
             orchestrator=SimpleNamespace(
+                config=runtime.config,
                 agent_cli_registry=TurnToolRegistry(),
                 budgets=BudgetMonitor(
                     runtime_paths=runtime.runtime_paths,
@@ -343,6 +343,7 @@ def response_harness(tmp_path, monkeypatch) -> SimpleNamespace:
     runtime = replace(
         runtime,
         orchestrator=SimpleNamespace(
+            config=runtime.config,
             agent_cli_registry=TurnToolRegistry(),
             budgets=BudgetMonitor(runtime_paths=runtime.runtime_paths, config_provider=lambda: runtime.config),
         ),
@@ -769,7 +770,8 @@ async def test_self_config_cli_preserves_native_next_build_change(response_harne
 @pytest.mark.parametrize("scope", ["shared", "user", "user_agent"])
 async def test_concurrent_factory_owners_scoped_credentials_and_grants(tmp_path, monkeypatch, scope) -> None:  # noqa: C901
 
-    base = _runtime_context(tmp_path)
+    registry = TurnToolRegistry()
+    base = _runtime_context(tmp_path, cli_registry=registry)
 
     config = base.config
     plugin = tmp_path / "plugin"
@@ -789,7 +791,6 @@ async def test_concurrent_factory_owners_scoped_credentials_and_grants(tmp_path,
         )
     requesters = ["@alice:example.test", "@bob:example.test"]
     config.administrators = requesters
-    registry = TurnToolRegistry()
     all_entered = asyncio.Event()
     all_completed = asyncio.Event()
     shells = {}
@@ -834,7 +835,6 @@ async def test_concurrent_factory_owners_scoped_credentials_and_grants(tmp_path,
                 agent_name=agent,
                 requester_id=requester,
                 target=replace(base.target, session_id=session),
-                orchestrator=SimpleNamespace(agent_cli_registry=registry),
                 plugins=config_plugins(config, base.runtime_paths),
             )
             runtimes[session] = runtime

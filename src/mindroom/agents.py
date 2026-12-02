@@ -56,7 +56,11 @@ from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_fa
 from mindroom.failure_text import failure_text
 from mindroom.hooks import HookBindings
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
-from mindroom.llm.provider import DeferredTools, ModelRequest, RequestOverrides
+from mindroom.llm.provider import (
+    DeferredTools,
+    ModelRequest,
+    RequestOverrides,
+)
 from mindroom.logging_config import get_logger
 from mindroom.mcp.toolkit import MindRoomMCPToolkit
 from mindroom.path_confinement import read_regular_file_within_root
@@ -2128,6 +2132,7 @@ def _create_sandbox_agent(
         else None
     )
     return AgentBuild(
+        model_name=model.model_name,
         spec=spec,
         prompt=prompt,
         request_template=ModelRequest(
@@ -2408,12 +2413,11 @@ def create_agent(
         agent_mode=agent_mode,
     )
 
-    toolkits = tool_assembly.toolkits
     # A standard agent's own shell commands can call its other tools when the shell reaches MindRoom.
     # A managed subagent binds its own response lifetime, not the caller's.
     # The window only swaps the shell command's entrypoint, so the run offers the same functions.
     windowed_toolkits = (
-        wrap_native_shell_window(toolkits)
+        wrap_native_shell_window(tool_assembly.toolkits)
         if agent_cli_in_shell
         and agent_mode == "standard"
         and not disable_runtime_capabilities
@@ -2434,7 +2438,7 @@ def create_agent(
         name=agent_config.display_name,
         model=provider,
         system_messages=(),
-        toolkits=toolkits if windowed_toolkits is None else windowed_toolkits,
+        toolkits=tool_assembly.toolkits if windowed_toolkits is None else windowed_toolkits,
         max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
     )
     prompt = PromptSpec(
@@ -2517,6 +2521,7 @@ def create_agent(
         else None
     )
     return AgentBuild(
+        model_name=model.model_name,
         spec=spec,
         prompt=prompt,
         request_template=ModelRequest(

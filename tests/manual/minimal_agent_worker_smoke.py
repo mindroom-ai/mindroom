@@ -352,7 +352,7 @@ async def smoke(image, evidence_dir) -> None:  # noqa: C901, PLR0912, PLR0915 - 
             runtime,
             runtime_paths=paths,
             config=config,
-            orchestrator=SimpleNamespace(agent_cli_registry=registry, budgets=None),
+            orchestrator=SimpleNamespace(config=config, agent_cli_registry=registry, budgets=None),
             cli_approval_handler=approve,
         )
         from mindroom.api.main import app, initialize_api_app  # noqa: PLC0415 - resolve runtime before app setup

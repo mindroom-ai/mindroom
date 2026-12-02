@@ -42,7 +42,6 @@ from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.config.yaml_includes import (
     attach_partial_source_files,
     load_yaml_config_source_with_digests,
-    source_files_fingerprint,
 )
 from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
@@ -573,7 +572,6 @@ def validate_loaded_config_source(
         # Parsing succeeded, so the full file set is known; expose it the same
         # way as parse-time failures so reload watchers keep covering it.
         attach_partial_source_files(exc, source_files, uses_includes=uses_includes)
-        exc.config_source_fingerprint = source_files_fingerprint(path, source_digests)  # ty: ignore[invalid-assignment]
         raise
     config.record_source_metadata(path, source_digests, uses_includes=uses_includes)
     return config

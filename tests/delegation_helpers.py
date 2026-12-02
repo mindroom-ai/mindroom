@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     import pytest
 
     from mindroom.config.agent import AgentConfig
+    from mindroom.config.ai_policy import AIPurpose
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationState
     from mindroom.history.run_checkpoint import InterruptedTurn
@@ -216,6 +217,7 @@ class ScriptedAgents:
         model_name: str = "default",
         *,
         execution_identity: ToolExecutionIdentity | None = None,
+        purpose: AIPurpose = "chat",  # noqa: ARG002 - mirror the provider builder signature
     ) -> ModelProvider:
         # A team leader builds with the team's identity; each agent builds with its own.
         if self.team is not None and execution_identity is not None and execution_identity.agent_name in config.teams:

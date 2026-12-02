@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from functools import wraps
 from typing import TYPE_CHECKING, Annotated
@@ -12,7 +13,8 @@ from unittest.mock import AsyncMock
 
 import nio
 import pytest
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, ValidationError
+from structlog.testing import capture_logs
 
 from mindroom import monty_runtime
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks
@@ -20,9 +22,12 @@ from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import is_sender_allowed_for_responder
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
-from mindroom.constants import resolve_runtime_paths
+from mindroom.config.models import ToolConfigEntry
+from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, resolve_runtime_paths
+from mindroom.custom_tools import code_mode
 from mindroom.custom_tools.code_mode import _MAX_STATE_BYTES, _SESSION, CodeModeTools, _decode_state, _StateError
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
@@ -104,6 +109,15 @@ def test_registration() -> None:
     assert not metadata.executes_code
     assert metadata.function_names == ("code_mode",)
     assert "code_mode" not in Config().defaults.tools
+
+
+@pytest.mark.asyncio
+async def test_timeout_is_not_a_code_mode_argument() -> None:
+    """The provider schema and runtime validation reject timeout and expose only code and reset_state."""
+    (function,) = adapt_toolkit(code_mode.CodeModeTools(), key="code_mode").functions
+    assert set(function.parameters["properties"]) == {"code", "reset_state"}
+    with pytest.raises(ValidationError, match="timeout"):
+        await function.entrypoint(code="1", timeout=30)
 
 
 @pytest.fixture
@@ -203,8 +217,8 @@ async def _run(
     return events, record
 
 
-def _script(code: str, *, timeout: float | None = None) -> ScriptedModel:
-    return ScriptedModel([calls(tool_call("code_mode", "script", code=code, timeout=timeout)), answer("done")])
+def _script(code: str) -> ScriptedModel:
+    return ScriptedModel([calls(tool_call("code_mode", "script", code=code)), answer("done")])
 
 
 def _result(record: RunRecord, index: int = 0, *, error: bool = False) -> str:
@@ -220,10 +234,9 @@ async def _script_result(
     authority: DetachedRequesterContext | ToolRuntimeContext,
     *other: AdaptedToolkit,
     hooks: LoopHooks = NO_HOOKS,
-    script_timeout: float | None = None,
     error: bool = False,
 ) -> str:
-    _, record = await _run(_script(code, timeout=script_timeout), authority, *other, hooks=hooks)
+    _, record = await _run(_script(code), authority, *other, hooks=hooks)
     return _result(record, error=error)
 
 
@@ -278,6 +291,53 @@ tool('data.total', scores=record['scores'])
     assert not any(isinstance(event, ToolProgress) for event in events)
     assert observed == ["connect", "code_mode", "read", "total", "close"]
     assert not opened
+
+
+@pytest.mark.asyncio
+async def test_guest_tool_calls_recheck_live_ai_policy_before_invocation(authority: DetachedRequesterContext) -> None:
+    """Monty dispatches retained tools through the same live policy middleware as direct calls."""
+    pinned = authority.config
+    pinned.agents["code"].tools.append(ToolConfigEntry(name="jina"))
+    pinned.ai_policy = AIPolicyConfig(default=["trusted"], tool_tags={"jina": ["trusted"]})
+    live = pinned
+    calls_made = []
+
+    def score() -> str:
+        calls_made.append("score")
+        return "allowed score"
+
+    async def reload_before_bridge(call: ToolCall, call_next: ToolNext) -> object:
+        nonlocal live
+        # Publish after catalog authorization, so only the invocation gate can stop this already-admitted call.
+        if call.function.registered_toolkit == "jina" and calls_made:
+            live = pinned.model_copy(
+                update={"ai_policy": AIPolicyConfig(default=["trusted"], purposes={"ai_tool": []})},
+            )
+        return await call_next(call.arguments)
+
+    jina = adapt_toolkit(Toolkit(name="jina", tools=[score]), key="jina")
+    middleware = build_tool_hook_middleware(HookBindings(), pinned, authority.runtime_paths)
+    identity = current_execution_identity()
+    assert identity is not None
+    authority = replace(authority, config_provider=lambda: live)
+    source = (
+        _REFUSAL
+        + """\
+print(tool('jina.score'))
+print(refusal(lambda: tool('jina.score'), 'revoked tool was not refused'))
+"""
+    )
+    with detached_authority_scope(authority, identity):
+        result = await _script_result(
+            source,
+            authority,
+            jina,
+            hooks=LoopHooks(tool_middleware=(reload_before_bridge, middleware)),
+        )
+
+    assert "allowed score" in result
+    assert "Tool jina.score failed or rejected its arguments" in result
+    assert calls_made == ["score"]
 
 
 @pytest.mark.asyncio
@@ -425,6 +485,7 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
         *(f"{item.registered_toolkit or 'agent'}.{item.name}" for item in blocked.functions),
         "agent.job",
         "code_mode.code_mode",
+        "desktop.typo",
     ]
 
     def desktop_read() -> str:
@@ -448,7 +509,10 @@ assert tool('e2b.e2b_inspect') == 'inspect available'
 for qualified in {keys!r}:
     owner, name = qualified.split('.')
     refusal(lambda: describe_tool(owner, name), 'describe offered a hidden tool')
-    refusal(lambda: tool(qualified), 'a hidden tool ran')
+    refusal(lambda: describe_tool(qualified), 'qualified describe offered a hidden tool')
+    error = refusal(lambda: tool(qualified), 'a hidden tool ran')
+    if owner == 'desktop':
+        assert error == "This tool is not available to Code Mode in this run; available functions in 'desktop': desktop_read."
 'filtered'
 """,
         authority,
@@ -466,8 +530,28 @@ for qualified in {keys!r}:
 
 
 @pytest.mark.asyncio
+async def test_unavailable_tool_hints_list_sorted_functions_in_tool_and_batch(
+    authority: DetachedRequesterContext,
+) -> None:
+    """A typo in an available toolkit gets the same scoped hint through either helper."""
+    data = _data()
+    result = await _script_result(
+        f"""{_REFUSAL}
+expected = "This tool is not available to Code Mode in this run; available functions in 'data': read, total."
+assert refusal(lambda: tool('data', 'typo'), 'typo accepted') == expected
+assert batch([('data', 'typo', {{}})]) == [{{'ok': False, 'error': expected}}]
+'hint checked'
+""",
+        authority,
+        replace(data, functions=data.functions[::-1]),
+    )
+    assert "Result: hint checked" in result
+    assert "unavailable failed x2" in result.splitlines()[-1]
+
+
+@pytest.mark.asyncio
 async def test_workflow_peer_tools_are_excluded_from_the_guest_catalog(authority: DetachedRequesterContext) -> None:
-    """Tools that can yield a workflow slot are native-only, outside the guest timeout."""
+    """Tools that can yield a workflow slot are native-only."""
     peers = WorkflowPeerTools(run_id="workflow", node_key="node")
     adapted = adapt_toolkit(peers, key=peers.name)
     assert {"read_peer_messages", "ask_user"} <= {function.name for function in adapted.functions}
@@ -485,7 +569,7 @@ assert [entry['toolkit'] for entry in list_tools()] == ['data', 'data']
 
 @pytest.mark.asyncio
 async def test_secret_requests_are_excluded_from_the_guest_catalog(authority: DetachedRequesterContext) -> None:
-    """A guest timeout must not cancel a job's human wait."""
+    """Tools that wait for human input are native-only."""
     secret_tools = []
     for toolkit_name, request_name in (
         ("egress_credentials", "request_secret"),
@@ -522,13 +606,20 @@ async def test_guest_schemas_omit_reserved_arguments_without_changing_native_sch
         "background_after": {"type": "number"},
     }
     parameters = {**total.parameters, "properties": properties, "required": ["scores", "mindroom_output_path"]}
-    data = replace(data, functions=(replace(total, parameters=parameters),))
+    total = replace(total, parameters=parameters, output_schema={"type": "integer"}, returns="Sum of scores.")
+    data = replace(data, functions=(total,))
     result = await _script_result(
         f"""{_REFUSAL}
-schema = describe_tool('data', 'total')['parameters']
-assert schema == describe_tool('data')[0]['parameters']
+definition = describe_tool('data.total')
+assert definition == describe_tool('data', 'total') == describe_tool('data')[0]
+assert definition['output_schema'] == {{'type': 'integer'}}
+assert definition['returns'] == 'Sum of scores.'
+schema = definition['parameters']
 assert list(schema['properties']) == ['scores']
 assert schema['required'] == ['scores']
+for invalid in ('.total', 'data.', 'x' * 129 + '.total', 'data.' + 'x' * 129):
+    assert 'Expected a non-empty toolkit or function name' in refusal(lambda: describe_tool(invalid), 'invalid name')
+assert tool('data.total', scores=[1, 2]) == 3
 assert 'save their result to a file' in refusal(
     lambda: tool('data.total', scores=[1], mindroom_output_path='unused'), 'output path accepted',
 )
@@ -544,6 +635,31 @@ assert 'run in the background' in refusal(
     assert "mindroom_output_path" in parameters["properties"]
     assert "background_after" in parameters["properties"]
     assert parameters["required"] == ["scores", "mindroom_output_path"]
+
+
+@pytest.mark.asyncio
+async def test_unqualified_tool_call_explains_both_call_forms(authority: DetachedRequesterContext) -> None:
+    """A single function name without its toolkit is counted as an invalid call."""
+    result = await _script_result("tool('total')", authority, _data(), error=True)
+    assert "Use tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs)." in result
+    assert "1 attempted" in result
+    assert "invalid failed x1" in result
+
+
+@pytest.mark.asyncio
+async def test_list_tools_rejects_invalid_offsets(authority: DetachedRequesterContext) -> None:
+    """Offsets are non-negative integers; offsets beyond the catalog return an empty page."""
+    result = await _script_result(
+        f"""{_REFUSAL}
+for offset in (-1, True, 1.5, '1'):
+    assert refusal(lambda: list_tools(offset=offset), 'invalid offset') == 'Expected a non-negative integer offset.'
+assert list_tools(offset=10 ** 100) == []
+'offsets validated'
+""",
+        authority,
+        _data(),
+    )
+    assert "Result: offsets validated" in result
 
 
 @pytest.mark.asyncio
@@ -573,7 +689,6 @@ print(rows[3]['error'])
 """,
         authority,
         adapt_toolkit(Toolkit(name="data", tools=[fetch, opaque]), key="data"),
-        script_timeout=5,
     )
     assert entered == [2, 1]
     assert "Result: (2, False, False, False)" in result
@@ -699,26 +814,34 @@ async def test_calls_and_discovery_recheck_authority(authority: DetachedRequeste
     def should_not_run() -> None:
         pytest.fail("a revoked tool ran")
 
+    def run_shell_command() -> None:
+        pytest.fail("a blocked tool ran")
+
     identity = current_execution_identity()
     assert identity is not None
     detached = replace(authority, config_provider=lambda: current)
     data = adapt_toolkit(Toolkit(name="data", tools=[reload_config, should_not_run]), key="data")
+    shell = adapt_toolkit(Toolkit(name="shell", tools=[run_shell_command]), key="shell")
     with detached_authority_scope(detached, identity):
         result = await _script_result(
             f"""{_REFUSAL}
 assert len(list_tools()) == 2
+expected = "This tool is not available to Code Mode in this run. Use list_tools() or search_tools(query) to see available tools."
+for qualified in ('unknown.typo', 'shell.run_shell_command'):
+    assert refusal(lambda: tool(qualified), 'an unavailable tool ran') == expected
 assert tool('data.reload_config')
 assert list_tools() == []
 assert search_tools('reload') == []
 assert describe_tool('data') == []
-refusal(lambda: tool('data.should_not_run'), 'dispatch used stale authority')
+assert refusal(lambda: tool('data.should_not_run'), 'dispatch used stale authority') == expected
 'revoked'
 """,
             detached,
             data,
+            shell,
         )
     assert "Result: revoked" in result
-    assert "unavailable failed x1" in result.splitlines()[-1]
+    assert "unavailable failed x3" in result.splitlines()[-1]
     assert "data.should_not_run" not in result
 
 
@@ -1054,6 +1177,9 @@ assert list_tools(limit=1)[0]['function'] == 'read'
 assert search_tools('data', limit=1)[0]['function'] == 'read'
 assert len(describe_tool('data')) == 2
 refusal(lambda: describe_tool('data', 'filtered'), 'runtime-filtered schema exposed')
+expected = "This tool is not available to Code Mode in this run; available functions in 'data': read, revoke."
+for qualified in ('data.filtered', 'data.typo'):
+    assert refusal(lambda: tool(qualified), 'an unavailable tool ran') == expected
 revoked = tool('data.revoke', value=tool('data.read'))
 assert revoked
 assert list_tools() == []
@@ -1096,6 +1222,95 @@ Path({str(path)!r}).write_text('should not reach the host')
     assert not path.exists()
 
 
+@pytest.mark.parametrize(
+    ("source", "frames", "exception"),
+    [
+        ("x = 1\nx =", [(2, "x =")], "SyntaxError"),
+        ("def fail():\n    return 1 / 0\nfail()", [(3, "fail()"), (2, "return 1 / 0")], "ZeroDivisionError"),
+        (
+            'raise TimeoutError("retry budget exhausted")',
+            [(1, 'raise TimeoutError("retry budget exhausted")')],
+            "TimeoutError: retry budget exhausted",
+        ),
+        ('raise MemoryError("custom")', [(1, 'raise MemoryError("custom")')], "MemoryError: custom"),
+    ],
+    ids=["syntax", "runtime", "guest-timeout", "guest-memory-error"],
+)
+@pytest.mark.asyncio
+async def test_guest_traceback_shows_only_guest_frames(
+    authority: DetachedRequesterContext,
+    source: str,
+    frames: list[tuple[int, str]],
+    exception: str,
+) -> None:
+    """Report guest source lines and frames without disclosing host worker paths."""
+    result = await _script_result(source, authority, error=True)
+    locations = [line for line in result.splitlines() if line.startswith("  File ")]
+    assert len(locations) == len(frames)
+    for location, (line, statement) in zip(locations, frames, strict=True):
+        assert location.startswith(f'  File "main.py", line {line}')
+        assert f"\n    {statement}\n" in result
+    assert exception in result
+    assert str(monty_runtime.resolve_monty_binary()) not in result
+
+
+@pytest.mark.parametrize(
+    ("source", "line", "summary"),
+    [
+        (
+            f"import json\njson.loads({('[' + '0, ' * 1100 + ']')!r})",
+            2,
+            "JSONDecodeError: Illegal trailing comma before end of array: line 1 column 3300 (char 3299)",
+        ),
+        (
+            "def f():\n    return g()\ndef g():\n    return f()\nf()",
+            5,
+            "RecursionError: maximum recursion depth exceeded",
+        ),
+    ],
+    ids=["long-source-line", "deep-traceback"],
+)
+@pytest.mark.asyncio
+async def test_long_traceback_keeps_exception_summary(
+    authority: DetachedRequesterContext,
+    source: str,
+    line: int,
+    summary: str,
+) -> None:
+    """Keep the traceback location and final exception even when source or frames exhaust the cap."""
+    result = await _script_result(source, authority, error=True)
+    error, _, footer = result.partition("\n\n")
+    assert error.startswith(f'Traceback (most recent call last):\n  File "main.py", line {line},')
+    assert error.splitlines()[-1].endswith(summary)
+    assert "... (truncated)\n" in error
+    assert len(error.encode("utf-8")) <= 2048
+    assert footer.startswith("Tool calls:")
+
+
+@pytest.mark.asyncio
+async def test_long_exception_message_keeps_traceback_location(authority: DetachedRequesterContext) -> None:
+    """An oversized Unicode message leaves room for the traceback and stays within the byte cap."""
+    result = await _script_result("raise ValueError('🙂' * 1200)", authority, error=True)
+    error = result.partition("\n\n")[0]
+    assert 'File "main.py", line 1' in error
+    summary = error.splitlines()[-1]
+    assert summary.startswith("ValueError: 🙂")
+    assert summary.endswith("... (truncated)")
+    assert len(error.encode("utf-8")) <= 2048
+
+
+@pytest.mark.asyncio
+async def test_cpu_deadline_stays_a_one_line_error(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real compute deadline is reported without a guest traceback."""
+    monkeypatch.setattr(code_mode, "_COMPUTE_TIMEOUT_SECONDS", 0.5)
+    async with asyncio.timeout(5):
+        result = await _script_result("while True:\n    pass", authority, error=True)
+    assert result.partition("\n\n")[0] == "TimeoutError: Code Mode reached its time limit."
+
+
 @pytest.mark.asyncio
 async def test_unsupported_suspension_is_not_a_worker_failure(
     authority: DetachedRequesterContext,
@@ -1113,28 +1328,148 @@ async def test_unsupported_suspension_is_not_a_worker_failure(
 
 
 @pytest.mark.asyncio
-async def test_timeout_cancels_running_tool_and_keeps_partial_output(authority: DetachedRequesterContext) -> None:
-    """Timeout includes asynchronous host work and joins it, retaining prints emitted before suspension."""
-    cancelled = asyncio.Event()
+@pytest.mark.parametrize(
+    ("stage", "error_type", "expression", "message"),
+    [
+        ("prepare", ValueError, "list_tools()", "Code Mode requires an authenticated native agent run"),
+        ("authorize", RuntimeError, "describe_tool('data', 'total')", "Invalid arguments or unavailable tool"),
+        (
+            "invoke",
+            ValueError,
+            "tool('data.total', scores=[123456])",
+            "Tool data.total failed or rejected its arguments",
+        ),
+        ("reply", ValueError, "describe_tool('data', 'total')", "Code Mode helper describe_tool() failed."),
+        ("reply", OSError, "describe_tool('data', 'total')", "Code Mode helper describe_tool() failed."),
+        ("reply", TimeoutError, "describe_tool('data', 'total')", "Code Mode helper describe_tool() failed."),
+    ],
+)
+async def test_guest_host_failures_log_only_safe_breadcrumbs(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    error_type: type[Exception],
+    expression: str,
+    message: str,
+) -> None:
+    """Host faults leave type-only diagnostics without leaking payloads or blaming a healthy worker."""
+    detail = "private host payload for blocked.tool"
+    fault = AsyncMock(side_effect=error_type(detail))
+    if stage == "authorize":
+        monkeypatch.setattr(code_mode, "authorize_prepared_tool_call", fault)
+    else:
+        monkeypatch.setattr(PreparedAgentToolCatalog, "prepare" if stage == "prepare" else "bind", fault)
+
+    with capture_logs() as logs:
+        _, record = await _run(_script(f"print('before helper')\n{expression}"), authority, _data())
+
+    result = _result(record, error=True)
+    assert message in result
+    assert detail not in result
+    if stage != "prepare":
+        assert "before helper" in result
+        assert record.failing_tools == {}
+
+    event = "code_mode_host_error"
+    breadcrumb = {
+        "event": event,
+        "log_level": "warning",
+        "stage": stage,
+        "run_id": record.run_id,
+        "error_type": error_type.__name__,
+    }
+    if stage == "reply":
+        breadcrumb["helper"] = "describe_tool"
+    assert [log for log in logs if log["event"] == event] == [breadcrumb]
+
+
+@pytest.mark.asyncio
+async def test_guest_tool_wait_does_not_spend_compute_budget(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real script resumes after a host call longer than its Python compute budget."""
+    monkeypatch.setattr(code_mode, "_COMPUTE_TIMEOUT_SECONDS", 0.3)
+
+    async def wait() -> int:
+        await asyncio.sleep(0.6)
+        return 41
+
+    async with asyncio.timeout(5):
+        result = await _script_result(
+            "tool('data.wait') + 1",
+            authority,
+            adapt_toolkit(Toolkit(name="data", tools=[wait]), key="data"),
+        )
+    assert "Result: 42" in result
+    assert "1 attempted" in result
+
+
+@pytest.mark.asyncio
+async def test_saturated_sandbox_slots_report_busy_without_tool_failure(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admission contention is not a guest deadline or an unhealthy worker."""
+    monkeypatch.setattr(code_mode, "_COMPUTE_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(monty_runtime, "_MAX_PARALLEL_RUNS", 1)
+    async with monty_runtime._sandbox_slots(), asyncio.timeout(5):
+        _, record = await _run(_script("1"), authority)
+    assert _result(record, error=True).splitlines()[0] == "Code Mode is busy; try again shortly."
+    assert record.failing_tools == {}
+
+
+@pytest.mark.asyncio
+async def test_worker_checkout_timeout_counts_as_tool_failure(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker that fails to start on time gets blamed and releases the slot."""
+    monty = pytest.importorskip("pydantic_monty")
+    monkeypatch.setattr(code_mode, "_COMPUTE_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(monty_runtime, "_MAX_PARALLEL_RUNS", 1)
+    slots = monty_runtime._sandbox_slots()
+
+    @asynccontextmanager
+    async def stalled_checkout(*_args: object, **_kwargs: object) -> AsyncIterator[None]:
+        await asyncio.Event().wait()
+        yield
+
+    monkeypatch.setattr(monty.AsyncMonty, "checkout", stalled_checkout)
+    async with asyncio.timeout(5):
+        _, record = await _run(_script("1"), authority)
+    assert _result(record, error=True).splitlines()[0] == "Code Mode could not run its Monty worker."
+    assert record.failing_tools["code_mode"].failures == 1
+    assert not slots.locked()
+
+
+@pytest.mark.asyncio
+async def test_parent_cancellation_during_guest_tool_wait_releases_slot(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation joins the guest tool and propagates out after closing the sandbox."""
+    monkeypatch.setattr(monty_runtime, "_MAX_PARALLEL_RUNS", 1)
+    slots = monty_runtime._sandbox_slots()
+    started, finished = asyncio.Event(), asyncio.Event()
 
     async def wait() -> None:
         try:
+            started.set()
             await asyncio.Event().wait()
         finally:
-            cancelled.set()
+            finished.set()
 
-    result = await _script_result(
-        "print('waiting')\ntool('data.wait')",
-        authority,
-        adapt_toolkit(Toolkit(name="data", tools=[wait]), key="data"),
-        script_timeout=3,
-        error=True,
-    )
-    assert "TimeoutError" in result
-    assert "waiting" in result
-    assert "data.wait" in result
-    assert "1 attempted" in result
-    assert cancelled.is_set()
+    guest = adapt_toolkit(Toolkit(name="data", tools=[wait]), key="data")
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        task = group.create_task(_script_result("tool('data.wait')", authority, guest))
+        await started.wait()
+        assert slots.locked()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert finished.is_set()
+    assert not slots.locked()
 
 
 @pytest.mark.asyncio
@@ -1200,10 +1535,18 @@ async def test_guest_breaker_refusals_stop_after_two_requests_without_counting_d
         ran += 1
         return ToolOutcome(content="failed", is_error=True)
 
+    def one() -> int:
+        return 1
+
+    def two() -> int:
+        return 2
+
     discovery = f"""{_REFUSAL}
-assert list_tools() == []
+assert [row['function'] for row in list_tools()] == ['one', 'two']
+assert [row['function'] for row in list_tools(limit=1, offset=1)] == ['two']
+assert list_tools(offset=2) == []
 assert search_tools('fail') == []
-assert describe_tool('data') == []
+assert [row['name'] for row in describe_tool('data')] == ['one', 'two']
 refusal(lambda: describe_tool('data', 'fail'), 'described unavailable tool')
 'discovery done'
 """
@@ -1225,7 +1568,7 @@ for n in range(2):
             answer("should never reach this request"),
         ],
     )
-    data = adapt_toolkit(Toolkit(name="data", tools=[fail]), key="data")
+    data = adapt_toolkit(Toolkit(name="data", tools=[fail, one, two]), key="data")
     _, record = await _run(model, authority, data)
     assert ran == MAX_CONSECUTIVE_TOOL_FAILURES
     assert "Result: discovery done" in _result(record, MAX_CONSECUTIVE_TOOL_FAILURES)
@@ -1261,8 +1604,9 @@ assert 'Ordinary private ' + 'failure detail from integration' in error
     ninth = f"""\
 {_REFUSAL}
 assert len(list_tools()) == 1
-error = refusal(lambda: tool('data.fail', value='blocked'), 'guest breaker did not refuse')
-assert 'not available to Code Mode' in error
+expected = "This tool is not available to Code Mode in this run; available functions in 'data': seed."
+assert refusal(lambda: tool('data.fail', value='blocked'), 'guest breaker did not refuse') == expected
+assert refusal(lambda: tool('data.typo'), 'typo accepted') == expected
 'guest refused'
 """
     model = ScriptedModel(
@@ -1391,11 +1735,28 @@ assert 'Invalid tool arguments' in refusal(lambda: tool('data.probe'), 'missing 
 
 @pytest.mark.asyncio
 async def test_large_output_keeps_summary_within_byte_budget(authority: DetachedRequesterContext) -> None:
-    """Explicit print and value share one UTF-8 cap, and truncation never removes the call summary."""
+    """Neither section can starve the other or the summary when both exceed the inline cap."""
     result = await _script_result("print('å' * 70000)\n'ø' * 70000", authority)
-    assert len(result.encode("utf-8")) <= 65_536
-    assert result.startswith("å")
-    assert result.endswith("Tool calls: 0 attempted, 0 refused by the call limit.")
+    stdout, value, _, summary = result.splitlines()
+    assert stdout.startswith("å")
+    assert stdout.endswith("... (truncated)")
+    assert value.startswith("Result: ø")
+    assert value.endswith("... (truncated)")
+    assert abs(len(stdout.encode("utf-8")) - len(value.removeprefix("Result: ").encode("utf-8"))) <= 2
+    assert len(result.encode("utf-8")) <= DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
+    assert summary == "Tool calls: 0 attempted, 0 refused by the call limit."
+
+
+@pytest.mark.asyncio
+async def test_large_partial_output_keeps_one_line_memory_error(authority: DetachedRequesterContext) -> None:
+    """Resource-limit failures keep the error, a marked stdout prefix, and the call summary."""
+    result = await _script_result("print('log' * 20000)\nx = [0] * 100_000_000", authority, error=True)
+    error, _, stdout, _, summary = result.splitlines()
+    assert error.startswith("MemoryError:")
+    assert stdout.startswith("log")
+    assert stdout.endswith("... (truncated)")
+    assert summary.startswith("Tool calls: 0 attempted")
+    assert len(result.encode("utf-8")) <= DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
 
 
 def _cm(call_id: str, code: str, **kwargs: object) -> object:
@@ -1536,12 +1897,9 @@ async def test_media_discarded_on_inner_failures_and_worker_crash_but_kept_on_sc
     def needs_int(n: int) -> ToolValue:
         return ToolValue(content=str(n), images=(Image(id="ref", content=b"ref", mime_type="image/png"),))
 
-    async def slow() -> str:
-        await asyncio.sleep(5)
-        return "late"
-
+    monkeypatch.setattr(code_mode, "_COMPUTE_TIMEOUT_SECONDS", 0.5)
     media_tk = adapt_toolkit(
-        Toolkit(name="media", tools=[good, fail_media, opaque_media, needs_int, slow]),
+        Toolkit(name="media", tools=[good, fail_media, opaque_media, needs_int]),
         key="media",
     )
     discard_code = (
@@ -1552,11 +1910,12 @@ async def test_media_discarded_on_inner_failures_and_worker_crash_but_kept_on_sc
         [
             _cm("discard", discard_code),
             _cm("err", "print('before-err')\ntool('media.good')\n1 / 0"),
-            _cm("timeout", "tool('media.good')\ntool('media.slow')", timeout=0.15),
+            _cm("timeout", "tool('media.good')\nwhile True:\n    pass"),
             answer("done"),
         ],
     )
-    _, record = await _run(model, authority, media_tk)
+    async with asyncio.timeout(15):
+        _, record = await _run(model, authority, media_tk)
     assert "Media attached:" not in _result(record, 0)
     assert _follow_up(model, 1) is None
     err_out = _result(record, 1, error=True)
@@ -1574,7 +1933,7 @@ async def test_media_discarded_on_inner_failures_and_worker_crash_but_kept_on_sc
     async def crash_after_script(snapshot: object, reply: object, *, unsupported: Exception) -> object:
         nonlocal feed_count
         feed_count += 1
-        if feed_count == 3:
+        if feed_count == 2:
             err = "worker died"
             raise monty_runtime.MontyExecutionError(err, worker_failed=True)
         return await original_drive(snapshot, reply, unsupported=unsupported)
@@ -1693,19 +2052,18 @@ async def test_state_valid_boundaries_shadowing_and_host_decode_defense(authorit
 
 
 @pytest.mark.asyncio
-async def test_reset_state_is_atomic_on_failures_and_clears_on_success(authority: DetachedRequesterContext) -> None:
+async def test_reset_state_is_atomic_on_failures_and_clears_on_success(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Failed reset_state=True calls leave prior committed state intact; succeeding ones replace or clear it."""
-
-    async def wait() -> str:
-        await asyncio.sleep(5)
-        return "late"
-
+    monkeypatch.setattr(code_mode, "_COMPUTE_TIMEOUT_SECONDS", 0.5)
     model = ScriptedModel(
         [
             _cm("seed", "state['seed'] = 'keep'\nstate['n'] = 1\n'seeded'"),
             _cm("fail-err", "assert state == {}\nstate['tmp'] = 1\n1 / 0", reset_state=True),
             _cm("check-after-err", "assert state == {'seed': 'keep', 'n': 1}\n'intact-err'"),
-            _cm("fail-timeout", "assert state == {}\ntool('slow.wait')", timeout=0.15, reset_state=True),
+            _cm("fail-timeout", "assert state == {}\nstate['tmp'] = 2\nwhile True:\n    pass", reset_state=True),
             _cm("check-after-timeout", "assert state == {'seed': 'keep', 'n': 1}\n'intact-timeout'"),
             _cm("fail-nondict", "state = [1, 2]", reset_state=True),
             _cm("check-after-nondict", "assert state == {'seed': 'keep', 'n': 1}\n'intact-nondict'"),
@@ -1718,7 +2076,8 @@ async def test_reset_state_is_atomic_on_failures_and_clears_on_success(authority
             answer("done"),
         ],
     )
-    _, record = await _run(model, authority, adapt_toolkit(Toolkit(name="slow", tools=[wait]), key="slow"))
+    async with asyncio.timeout(15):
+        _, record = await _run(model, authority)
     assert "ZeroDivisionError" in _result(record, 1, error=True)
     assert "Result: intact-err" in _result(record, 2)
     assert "TimeoutError" in _result(record, 3, error=True)

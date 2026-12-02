@@ -22,6 +22,7 @@ from structlog.testing import capture_logs
 
 from mindroom import timing
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.ai_policy import AIPolicyError
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.coalescing.batch import PreparedTurn
 from mindroom.config.agent import AgentConfig, RoomConfig
@@ -2976,6 +2977,21 @@ class TestMaybeGenerateThreadSummary:
 
         self.client.room_send.assert_not_awaited()
         assert self._count() == 0
+        assert self.baselines.in_failure_cooldown(_ROOM, _THREAD)
+
+    async def test_policy_denial_skips_automatic_titles_without_traceback(self) -> None:
+        """Both automatic passes keep the title unchanged and leave reporting to the model gate."""
+        denied = AsyncMock(side_effect=AIPolicyError("summary", "models.default", (), frozenset(), None))
+        self.monkeypatch.setattr(automatic, "generate_summary", denied)
+        with capture_logs() as logs:
+            self._history(_make_thread_history(1))
+            await self._provisional()
+            self._history(_make_thread_history(5))
+            await self._maybe_generate(_mock_config())
+
+        assert denied.await_count == 2
+        self.client.room_send.assert_not_awaited()
+        assert not any(log.get("exc_info") for log in logs)
         assert self.baselines.in_failure_cooldown(_ROOM, _THREAD)
 
     async def test_failed_first_summary_does_not_skip_to_initial_enrichment(self) -> None:

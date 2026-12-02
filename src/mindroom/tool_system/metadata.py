@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.ai_policy import require_tool_allowed
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
 from mindroom.file_access import agent_file_access
@@ -12,7 +13,7 @@ from mindroom.shared_directories.paths import shared_directory_roots
 from mindroom.shared_directories.tool_roots import SharedDirectoryRoot
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.construction import ToolConstruction, tool_config_signature
-from mindroom.tool_system.declarations import ToolManagedInitArg
+from mindroom.tool_system.declarations import ToolManagedInitArg, is_ai_service_tool
 from mindroom.tool_system.dependencies import (
     auto_install_optional_extra_for_import_retry,
     ensure_tool_deps,
@@ -193,6 +194,8 @@ def get_tool_by_name(
     tool_name = canonical_tool_name(tool_name)
     factory = tools.factory(tool_name)
     metadata = tools.entries[tool_name]
+    if runtime_config is not None:
+        require_tool_allowed(runtime_config.ai_policy, tool_name, is_ai_service=is_ai_service_tool(tool_name, metadata))
     sandbox_required = sandbox or worker_sandbox is not None
     routed = (
         _constructing_agent_runs_in_worker(tool_name, runtime_paths, tools, runtime_config, worker_target)

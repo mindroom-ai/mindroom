@@ -9,6 +9,7 @@ import nio
 import pytest
 
 from mindroom.config.agent import AgentConfig, TeamConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.llm.errors import ProviderError
@@ -118,6 +119,22 @@ async def test_generate_room_topic_includes_team_only_room_entities(
     captured_prompt = request.messages[-1].get_content_string()
     assert "- Configured agents and teams: Ops Team" in captured_prompt
     assert "No specific agents or teams configured yet" not in captured_prompt
+
+
+@pytest.mark.asyncio
+async def test_model_construction_errors_propagate_but_policy_denials_do_not(tmp_path: Path) -> None:
+    """A disabled policy preserves construction errors; an actual denial needs no adapter."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config(models={"default": ModelConfig(provider="openai", id="test-model")}),
+        runtime_paths,
+    )
+    with patch("mindroom.providers.registry._build_adapter", side_effect=ValueError("invalid provider")) as build:
+        with pytest.raises(ValueError, match="invalid provider"):
+            await generate_room_topic_ai("lobby", "Lobby", config, runtime_paths)
+        config.ai_policy = AIPolicyConfig(default="any", purposes={"summary": []})
+        assert await generate_room_topic_ai("lobby", "Lobby", config, runtime_paths) is None
+        build.assert_called_once()
 
 
 @pytest.mark.asyncio

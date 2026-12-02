@@ -378,12 +378,19 @@ async def test_transport_failed_terminal_update_ignores_hidden_canonical_interac
 
 
 @pytest.mark.asyncio
-async def test_transport_empty_adopted_placeholder_keeps_committed_placeholder(tmp_path: Path) -> None:
+@pytest.mark.parametrize("accepted", [True, False], ids=["landed", "failed"])
+async def test_transport_empty_adopted_placeholder_keeps_committed_placeholder(
+    tmp_path: Path,
+    *,
+    accepted: bool,
+) -> None:
     """A completed placeholder-backed run with no visible text keeps the committed placeholder."""
     config = _config(tmp_path)
     client = _client()
 
-    async def record_edit(*_args: object, **_kwargs: object) -> DeliveredMatrixEvent:
+    async def record_edit(*_args: object, **_kwargs: object) -> DeliveredMatrixEvent | None:
+        if not accepted:
+            return None
         content = _args[3]
         return DeliveredMatrixEvent(event_id="$edit", content_sent=dict(content))
 
@@ -400,7 +407,7 @@ async def test_transport_empty_adopted_placeholder_keeps_committed_placeholder(t
         )
 
     assert outcome.last_physical_stream_event_id == "$thinking"
-    assert outcome.failed is False
+    assert outcome.failed is not accepted
     assert outcome.rendered_body == "Thinking..."
     assert outcome.visible_body_state == "placeholder_only"
 

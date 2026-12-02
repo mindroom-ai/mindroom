@@ -141,6 +141,14 @@ def test_runtime_prompts_and_stopped_summaries_are_nobodys_words(
             ),
             id="queued-message-notice",
         ),
+        pytest.param(
+            Message(role="user", content="Collect the finished job.", meta=MessageMeta(runtime_event="wake")),
+            id="wake",
+        ),
+        pytest.param(
+            Message(role="user", content="Change course.", meta=MessageMeta(parent_steering=True)),
+            id="steering",
+        ),
         # A turn without stored history keeps its own compaction summary among its messages.
         pytest.param(compaction_summary_message("Deployment started.", run_local=True), id="run-local-summary"),
         # A tool result's media reach the model on a user message the loop adds after the tool batch.

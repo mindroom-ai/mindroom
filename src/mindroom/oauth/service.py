@@ -84,12 +84,15 @@ class OAuthConnectTarget:
     binding: OAuthCredentialBinding
     requester_id: str | None
     connection_generation: str
+    include_optional_scopes: bool = False
 
 
 def _issue_oauth_connect_token(
     provider: OAuthProvider,
     runtime_paths: RuntimePaths,
     worker_target: ResolvedWorkerTarget | None,
+    *,
+    include_optional_scopes: bool = False,
 ) -> str | None:
     """Create an opaque token that binds an OAuth link to one requester and target."""
     if (
@@ -117,7 +120,7 @@ def _issue_oauth_connect_token(
         runtime_paths,
         kind=_OAUTH_CONNECT_TOKEN_KIND,
         ttl_seconds=_OAUTH_CONNECT_TOKEN_TTL_SECONDS,
-        data=payload,
+        data={**payload, "include_optional_scopes": include_optional_scopes},
     )
 
 
@@ -145,6 +148,7 @@ def _connect_target_from_payload(provider: OAuthProvider, payload: dict[str, obj
         binding=binding,
         requester_id=requester_id or None,
         connection_generation=connection_generation,
+        include_optional_scopes=payload.get("include_optional_scopes") is True,
     )
 
 
@@ -214,6 +218,7 @@ def _build_oauth_authorize_url(
     agent_name: str | None = None,
     execution_scope: str | None = None,
     connect_token: str | None = None,
+    include_optional_scopes: bool = False,
 ) -> str:
     """Build an authenticated MindRoom URL that starts a provider OAuth flow."""
     base_url = oauth_public_base_url(runtime_paths, provider)
@@ -224,6 +229,8 @@ def _build_oauth_authorize_url(
         params["agent_name"] = agent_name
     if execution_scope:
         params["execution_scope"] = execution_scope
+    if include_optional_scopes:
+        params["include_optional_scopes"] = "true"
     query = f"?{urlencode(params)}" if params else ""
     return f"{base_url}/api/oauth/{provider.id}/authorize{query}"
 
@@ -233,17 +240,24 @@ def oauth_connect_url(
     runtime_paths: RuntimePaths,
     *,
     worker_target: ResolvedWorkerTarget | None = None,
+    include_optional_scopes: bool = False,
 ) -> str:
     """Return a browser-openable MindRoom OAuth link for one credential scope."""
     agent_name = worker_target.routing_agent_name if worker_target is not None else None
     execution_scope = worker_target.worker_scope if worker_target is not None else None
-    connect_token = _issue_oauth_connect_token(provider, runtime_paths, worker_target)
+    connect_token = _issue_oauth_connect_token(
+        provider,
+        runtime_paths,
+        worker_target,
+        include_optional_scopes=include_optional_scopes,
+    )
     return _build_oauth_authorize_url(
         provider,
         runtime_paths,
         agent_name=agent_name,
         execution_scope=execution_scope,
         connect_token=connect_token,
+        include_optional_scopes=include_optional_scopes,
     )
 
 
@@ -331,6 +345,8 @@ def oauth_connection_required(
     *,
     reason: str | None = None,
     retry_safe: bool = True,
+    missing_capabilities: tuple[str, ...] = (),
+    include_optional_scopes: bool = False,
 ) -> OAuthConnectionRequired:
     """Build one canonical connect or reconnect error for a credential scope."""
     if reason == OAUTH_RESET_REQUIRED_REASON:
@@ -349,9 +365,15 @@ def oauth_connection_required(
         context.provider,
         context.runtime_paths,
         worker_target=context.worker_target,
+        include_optional_scopes=include_optional_scopes,
     )
     if reason in {OAUTH_ACCESS_REJECTED_REASON, OAUTH_REFRESH_REJECTED_REASON}:
         instruction = build_oauth_reconnect_instruction(context.provider, connect_url, retry_safe=retry_safe)
+    elif reason == OAUTH_MISSING_WRITE_SCOPE_REASON and missing_capabilities:
+        instruction = (
+            f"{context.provider.display_name} reconnect required to enable {', '.join(missing_capabilities)}. "
+            f"Reconnect with this MindRoom link, then retry: {connect_url}"
+        )
     elif reason == OAUTH_MISSING_WRITE_SCOPE_REASON:
         instruction = (
             f"{context.provider.display_name} reconnect required to grant write access. "

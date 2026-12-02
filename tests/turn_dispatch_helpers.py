@@ -29,6 +29,32 @@ def nothing_else_queued(_run_identity: RunIdentity) -> bool:
     return False
 
 
+def mentioned_voice_event(
+    room: nio.MatrixRoom,
+    *,
+    sender: str = "@user:localhost",
+    mention: str,
+) -> nio.RoomMessageAudio:
+    """Build a voice note mentioning one agent."""
+    event = nio.Event.parse_event(
+        {
+            "type": "m.room.message",
+            "event_id": "$voice:localhost",
+            "room_id": room.room_id,
+            "sender": sender,
+            "origin_server_ts": 1_000_000,
+            "content": {
+                "msgtype": "m.audio",
+                "body": "note.ogg",
+                "url": "mxc://localhost/audio",
+                "m.mentions": {"user_ids": [mention]},
+            },
+        },
+    )
+    assert isinstance(event, nio.RoomMessageAudio)
+    return event
+
+
 def _prepared_ingress(
     event: PreparedIngress | nio.RoomMessageFormatted,
     requester_user_id: str | None,

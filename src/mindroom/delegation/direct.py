@@ -10,7 +10,6 @@ from mindroom.delegation.lifecycle import (
     child_run_context,
     finish_child_turn,
     reserve_child_turn,
-    running_child_id,
     start_child_turn,
 )
 from mindroom.delegation.parent_updates import parent_channel_result
@@ -66,7 +65,6 @@ async def run_direct_child_turn(
             await start_child_turn(
                 child,
                 parent_run_id=parent_run_id,
-                parent_delegation_id=running_child_id(),
                 config=config,
                 runtime_paths=runtime_paths,
                 caller_execution_identity=owner,

@@ -486,6 +486,18 @@ def test_message_meta_tri_state_malformed_and_legacy_values_round_trip() -> None
     }
 
 
+@pytest.mark.parametrize("event", ["notice", "handoff", "wake"])
+def test_runtime_event_round_trips_without_provider_metadata_leak(event: str) -> None:
+    raw = {"role": "user", "content": "message", "provider_data": {"mindroom_runtime_event": event}}
+    decoded = Message.from_dict(raw)
+
+    assert decoded.meta.runtime_event == event
+    assert decoded.provider_data is None
+    assert decoded.to_dict()["provider_data"] == raw["provider_data"]
+    assert "provider_data" not in Message(role="user", content="ordinary").to_dict()
+    assert Message.from_dict(raw | {"provider_data": {"mindroom_runtime_event": [event]}}).meta is EMPTY_META
+
+
 @pytest.mark.parametrize("raw_summary", [{}, []], ids=["dict", "list"])
 def test_unhashable_compaction_summary_decodes_and_round_trips_losslessly(raw_summary: object) -> None:
     """Unhashable ``mindroom_compaction_summary`` values never raise ``TypeError`` and preserve wire bytes and digest."""

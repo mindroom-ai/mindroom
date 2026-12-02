@@ -141,7 +141,12 @@ async def test_run_shell_defaults_to_local_home_and_requires_local_approval() ->
         ),
     )
     pending = await _wait_for_pending(shell)
+    approval_id = pending["approval_id"]
+    assert isinstance(approval_id, str)
+    assert approval_id.startswith("approval:")
     assert pending == {
+        "approval_id": approval_id,
+        "controller_key": "",
         "request_id": "request-1",
         "requester_id": ALICE,
         "agent_name": "computer",
@@ -149,7 +154,7 @@ async def test_run_shell_defaults_to_local_home_and_requires_local_approval() ->
         "cwd": str(Path.home()),
         "expires_at_ms": 11_000,
     }
-    shell.decide("request-1", approved=False, auto_approve_seconds=0)
+    shell.decide(approval_id, approved=False, auto_approve_seconds=0)
     with pytest.raises(DesktopShellError, match=r"^Shell command denied locally\.$"):
         await execution
 
@@ -208,7 +213,7 @@ async def test_caller_shell_status_hides_another_callers_pending_command(tmp_pat
         parameters={"command": PRIVATE_COMMAND, "cwd": str(tmp_path), "shell_protocol": DESKTOP_SHELL_PROTOCOL_VERSION},
     )
     execution = asyncio.create_task(_execute(shell, command))
-    await _wait_for_pending(shell)
+    pending = await _wait_for_pending(shell)
     status = caller_shell_status(shell, _command("status", requester_id=BOB))
     assert status == {
         "enabled": True,
@@ -219,8 +224,8 @@ async def test_caller_shell_status_hides_another_callers_pending_command(tmp_pat
         "handles": [],
     }
     assert "private-shell-text" not in json.dumps(status)
-    assert shell_status(shell)["pending"]["command"] == PRIVATE_COMMAND
-    shell.decide("request-1", approved=False, auto_approve_seconds=0)
+    assert pending["command"] == PRIVATE_COMMAND
+    shell.decide(str(pending["approval_id"]), approved=False, auto_approve_seconds=0)
     with pytest.raises(DesktopShellError):
         await execution
     assert not (tmp_path / "marker").exists()

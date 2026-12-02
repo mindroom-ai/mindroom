@@ -1108,6 +1108,7 @@ An Access session revoked before it expires shows as a lost connection until the
 Calls need `/.well-known/matrix/client`, which these steps leave behind Access, so calls do not work on iOS for such a homeserver.
 Push notifications for such a homeserver carry no message content and read "New message".
 The public push gateway still receives the event and room IDs, the unread count and the device's push token, and each push tells it that the homeserver is active; the advert can turn push off instead.
+See the [Privacy Policy](https://docs.mindroom.chat/privacy/#push-notifications) for what the gateway receives, logs, and retains.
 
 Set up the homeserver (examples use `chat.example.com`):
 
@@ -1147,8 +1148,10 @@ Set up the homeserver (examples use `chat.example.com`):
    If `/_matrix` also passes through this nginx, the check refuses Matrix requests that encode `/` in a path parameter, such as some state keys, so send `/_matrix` to the homeserver without this nginx where you can.
 5. Run a homeserver that allows the `cf-access-token` header in CORS, such as the MindRoom fork of Tuwunel (`v1.9.4-mindroom.18` or later).
 
-Before moving an existing homeserver behind Access, delete its pushers for the app (app ID `chat.mindroom.app`) that point at the public push gateway, for example with Tuwunel's `!admin query pusher get-pushers <user>` and `!admin query pusher remove-pusher <user> <pushkey>`.
-Those pushers send full message content, and an account signed in before the move cannot remove them, because its sign-out cannot pass Access.
+Before moving an existing homeserver behind Access, delete its pushers for the iOS app (app ID `chat.mindroom.app`) that point at the public push gateway, for example with Tuwunel's `!admin query pusher get-pushers <user>` and `!admin query pusher remove-pusher <user> <pushkey>`.
+If any accounts on that homeserver also signed in on Android, remove their Android pushers (app ID `com.mindroom_ai.app`) for the public gateway as well.
+Those pushers use the `full` format, which can send unencrypted event content.
+An account signed in on iOS before the move cannot remove its pushers after the move, because its sign-out cannot pass Access.
 Such accounts need to sign out and in again.
 To take a homeserver off Access later, keep answering the advert path with a 404 and `Access-Control-Allow-Origin: *`, and have iOS accounts sign out and in again; until then the app keeps waiting for an Access sign-in that can no longer finish.
 
@@ -1544,7 +1547,7 @@ See [Skill locations and precedence](https://docs.mindroom.chat/skills/#skill-lo
 # Configuration
 
 MindRoom is configured through one `config.yaml` file, optionally split across included files, plus environment variables.
-This page covers where the file lives, a minimal working configuration, which page owns each top-level section, splitting the file, built-in prompt overrides, and the environment variable reference.
+This page covers where the file lives, a minimal working configuration, which page owns each top-level section, AI policy, splitting the file, built-in prompt overrides, and the environment variable reference.
 
 ## Configuration File
 
@@ -1599,6 +1602,7 @@ Keep `models.default` configured, because room topic generation and automatic th
 | --- | --- | --- |
 | `agents` | Individual AI agents | [Agents](https://docs.mindroom.chat/configuration/agents/) |
 | `models` | Model providers and IDs | [Models](https://docs.mindroom.chat/configuration/models/) |
+| `ai_policy` | Allow AI destinations by trust tag and purpose | [AI Policy](#ai-policy-ai_policy) |
 | `teams` | Multi-agent collaboration | [Teams](https://docs.mindroom.chat/configuration/teams/) |
 | `router` | Message routing | [Router](https://docs.mindroom.chat/configuration/router/) |
 | `judgments` | Named decision backends shared by routing, agent features, contact checks, and trigger triage | [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/) |
@@ -1635,6 +1639,45 @@ Keep `models.default` configured, because room topic generation and automatic th
 | `mindroom_user` | Internal MindRoom user account | [Internal User](https://docs.mindroom.chat/matrix/#internal-user) |
 
 Tools that stay out of the model's context until the agent searches for them are configured as described in [Dynamic Tools](https://docs.mindroom.chat/tools/dynamic-tools/), and skills in [Skills](https://docs.mindroom.chat/skills/).
+
+## AI Policy (`ai_policy`)
+
+Use `ai_policy` to limit which configured AI destinations MindRoom can use for each purpose.
+**Tags are operator trust labels that attest to a configured destination, not a hostname firewall.**
+For example, to use local Ollama models for replies and semantic memory while blocking external AI-service tools, add the following to your configuration and make both models available in Ollama:
+
+```yaml
+models:
+  default:
+    provider: ollama
+    id: qwen3.8:27b
+    tags: [local]
+
+memory:
+  backend: file
+  search:
+    mode: semantic
+  embedder:
+    provider: ollama
+    config:
+      model: nomic-embed-text
+      host: http://localhost:11434
+    tags: [local]
+
+ai_policy:
+  default: [local]
+  purposes:
+    ai_tool: []
+```
+
+Omit `ai_policy` to leave it off and unrestricted.
+When present, `default` is required: `"any"` is unrestricted (use it with at least one `purposes` entry), `[]` denies all, and `[tag, ...]` allows destinations with at least one matching tag.
+**`purposes.<purpose>` replaces `default` rather than extending it.**
+For an emergency stop, set `default: []` and remove any purpose overrides.
+
+The purposes are `chat` (including history compaction), `routing`, `judgment`, `summary`, `memory`, `embedding`, `rerank`, `speech`, and `ai_tool`.
+Use `ai_policy.tool_tags` to assign tags by toolkit name for external AI-service tools, such as `tool_tags: {gemini: [approved-cloud]}`.
+Run [`mindroom config ai-policy --strict`](https://docs.mindroom.chat/cli/#config-ai-policy) to check the configured destinations offline before applying the policy.
 
 ## Splitting the Configuration Into Multiple Files
 
@@ -6233,16 +6276,21 @@ When voice is disabled, STT is unavailable, or transcription fails, the voice me
 The audio is registered as an attachment, so responders with audio-capable models receive it directly and tool-using responders can fetch it with the `attachments` tool.
 Attachment IDs follow the context-scoping rules in [File & Video Attachments](https://docs.mindroom.chat/attachments/).
 If the audio cannot be downloaded from Matrix, the fallback text is dispatched without an attachment.
+When voice is enabled but AI policy blocks `voice.stt`, MindRoom leaves the message unprocessed rather than falling back to raw audio.
+It posts a Matrix notice explaining that AI policy blocked transcription.
 
 Without a transcript, routing has little text to work with, so use explicit `@mentions` or reply in an existing thread in rooms with several responders.
 
 ## Streaming Composer Dictation
 
 Clients with a Matrix client session can dictate directly into the message composer using the same `voice.stt` backend.
-Dictation is enabled whenever `voice.dictation` is `true`, or when `voice.dictation` is unset and `voice.enabled` is `true`, provided `voice.stt` resolves an endpoint and credential.
+Dictation is configured when `voice.dictation` is `true`, or when `voice.dictation` is unset and `voice.enabled` is `true`.
 
-- `GET /api/dictation/v1/status` (optional `?room_id=...`): returns `{"enabled": true, "maxSegmentSeconds": 30, "maxSegmentBytes": 1000000}` for authorized users, or `404` when dictation or STT is unavailable.
+- `GET /api/dictation/v1/status` (optional `?room_id=...`): returns `{"enabled": true, "maxSegmentSeconds": 30, "maxSegmentBytes": 1000000}` for authorized users when STT is available.
+  If AI policy blocks `voice.stt`, it returns the same limits with `"enabled": false`.
+  It returns `404` when dictation is off, or when policy permits `voice.stt` but STT credentials are unavailable.
 - `POST /api/dictation/v1/transcribe` (optional `?room_id=...`): accepts `multipart/form-data` with `audio` (16 kHz mono 16-bit PCM WAV, up to 30 seconds and 1,000,000 bytes) and optional `prompt` and `language`, returning `{"text": "...", "seconds": ...}`.
+  If AI policy blocks `voice.stt`, it returns `403` without reading the request body.
 
 MindRoom itself keeps dictation audio strictly in memory and never writes audio or transcripts to disk or logs (if you run behind a reverse proxy such as nginx and require zero proxy-side buffering, disable request buffering, e.g. `proxy_request_buffering off;`).
 Provider token usage is recorded under `voice_dictation` in [usage](https://docs.mindroom.chat/usage/#token-usage).
@@ -9909,17 +9957,15 @@ The agent lists and calls its deferred tools through `mindroom-agent` like its o
 
 # Code Mode
 
-MindRoom's **code mode** is programmatic tool calling: run Python with `mindroom-agent python` inside `shell` to discover tools, loop over calls with `foreach()` or fan out with `parallel()`, and filter raw structured results without loading intermediate payloads into the model context.
-Print only the final summary back to the model.
-Eligible shells get CLI Code Mode automatically in [standard mode and minimal mode](#standard-mode-and-minimal-mode).
-For shell-free tool calling, enable the separate opt-in Monty [`code_mode`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) toolkit.
-Use it for tool batches in a reply, not for a long-running process, a workflow that resumes, a scheduled poll, or computation that needs an isolated Python sandbox without tools.
+MindRoom's **code mode** uses Python to batch tool calls and filter results before they reach the model.
+Run `mindroom-agent python` in an eligible [standard-mode or minimal-mode](#standard-mode-and-minimal-mode) shell, or enable the [Monty `code_mode` toolkit](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) to call tools without a shell.
 
 ## Choose The Right Python Mode
 
 | Mode | Tool or command | Calls MindRoom tools | Lifetime and replay | Use when |
 | --- | --- | --- | --- | --- |
 | Code mode (inline Python) | `mindroom-agent python` in `shell` | Yes, through the current shell's CLI grant | Lives with the shell command; no durable replay | Batch and filter tool results for the current reply |
+| [Code mode (Monty sandbox)](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) | `code_mode` | Yes, eligible non-shell, non-approval tools offered in the current native run | Fresh Monty sandbox per call; 30s Python compute limit; in-memory JSON `state` persists within the turn | Batch and filter tool results in one reply without shell access |
 | [Sandboxed Python](https://docs.mindroom.chat/tools/execution-and-coding/#python_sandbox) | `python_sandbox` | No | Fresh sandbox per call; no saved state | Parse or compute on data already in hand without shell access |
 | [Scheduled Python checks](https://docs.mindroom.chat/external-triggers/#scheduled-python-checks-actionwatch_script) | `triggers_write(action="watch_script")` | Yes, through the check's permitted tools | Fresh `check()` each tick; JSON `state` persists across ticks and restarts | Poll on a schedule and wake an agent only when needed |
 | [Durable workflows](https://docs.mindroom.chat/tools/workflows/) | `workflow` | Yes, including agent calls through the workflow SDK | Resumes after interruption and reuses saved calls | Orchestrate multiple steps or agents without repeating saved calls |
@@ -9974,6 +10020,8 @@ PYTHON
 ```
 
 Use `list_tools()` or `search_tools("website")` to find a function the current grant allows, then use `describe_tool()` to read its input schema before calling it.
+Search prefers exact names and uses BM25 scoring for text matches.
+`describe_tool()` returns `input_schema` and includes `output_schema` and `returns` when the tool declares them.
 
 ```bash
 mindroom-agent python -c 'describe_tool("website.website_read_url")'
@@ -9992,13 +10040,20 @@ The snippet and stdin forms print a non-`None` trailing expression as JSON when 
 The file form does not echo a trailing expression, so use `print()` for the summary.
 Run `mindroom-agent python --help` for usage.
 
+Pass `--max-output BYTES` before the source to cap Python text stdout in UTF-8 bytes, including the echoed expression.
+The default is `0` (no runner cap); the outer shell's limits still apply.
+On overflow, the runner saves up to 8 MiB of stdout in `.mindroom/ptc/` in the workspace and reports the spill path on stderr if it could save the file.
+The cap does not cover subprocess output or direct writes to the stdout file descriptor.
+If the script exits nonzero with recorded tool calls, stderr reports totals by status and the IDs of calls not marked `completed`.
+
 Use `mindroom-agent python` to run with MindRoom's installed SDK, the shell's CLI grant, and the helpers already imported.
 Bare `python3` does not pre-import the helpers and may not have the SDK installed.
 
 ### Keep raw results out of model context
 
 `tool()` returns the tool's raw JSON-compatible value to Python, not the formatted preview from `mindroom-agent tools call` or a result inserted into the model's context.
-A tool that returns a string still gives Python a string, even if it contains JSON.
+For MCP and plugin tools that provide structured content, `tool()` returns Python values such as dicts or lists directly.
+Text results remain strings; use `json.loads(...)` if a tool returns JSON as a string.
 Only the shell window that requested a raw result can read it.
 Raw results count against the [live-turn size limit](#limits-approvals-and-security) until the shell window closes.
 For results delivered by reference, Python releases that space earlier by acknowledging the result after decoding it.
@@ -10006,7 +10061,7 @@ For results delivered by reference, Python releases that space earlier by acknow
 When tool traces are shown in a streamed reply, each CLI tool call gets its own entry.
 For a tool that returns media, Python receives `{"content": ..., "attachments": [...]}` with attachment references rather than media bytes.
 The media itself attaches to the shell result even if the program prints no summary.
-If a completed call's result cannot be delivered, for example because it exceeded the size limit, `tool()` raises `ToolError` with `kind="indeterminate"` and the call ID in the message.
+If a completed call's result cannot be delivered, for example because it exceeded the size limit, `tool()` raises `ToolError` with `kind="indeterminate"` and `status="completed"`.
 Check the original call's effects before retrying, because an unavailable result does not undo what the tool did.
 
 ## Standard Mode And Minimal Mode
@@ -10042,19 +10097,23 @@ See [deployment requirements](https://docs.mindroom.chat/tools/agent-cli/#deploy
 
 ## Shared Python SDK
 
-Code mode pre-imports its helpers and error types from `mindroom.workflow`; background scripts and durable workflows import the helpers they use explicitly.
+`mindroom-agent python` pre-imports shared helpers and error types from `mindroom.workflow`, plus the CLI-only `shape()` helper.
+Background scripts and durable workflows import the shared helpers they use explicitly.
 `mindroom-agent python` cannot execute code inside a background script.
 
-| `mindroom.workflow` helper | Code Mode (`mindroom-agent python`) | Background Scripts (`script`) | Durable Workflows (`workflow`) |
+| Helper | CLI Code Mode (`mindroom-agent python`) | Background Scripts (`script`) | Durable Workflows (`workflow`) |
 | --- | --- | --- | --- |
 | `tool(toolkit, function, **arguments)` | Concurrent calls with the [raw-result cap](#limits-approvals-and-security) | Calls serialize per script; result cap about 64 KiB | Saves and reuses completed calls by default; `cached=False` runs them again on resume |
 | `shell(command, ...)` | `ShellResult(ok, exit_code, output)` | Same result type | Same result type with `cached=` replay control |
 | `foreach(items, fn, max_concurrent=None)` and `parallel(fns, max_concurrent=None)` | 16 threads by default, capped at 32 per batch | Same thread limit; tool calls still serialize | Up to 256 active replayable lanes per batch |
 | `list_tools()`, `search_tools(query, ...)`, `describe_tool(toolkit, function=None)` | Lists, searches, or reads descriptions and schemas | No | No |
+| `shape(value, max_depth=3)` | Previews dict keys, types, list lengths, and a sample item when depth allows; also recognizes JSON objects and arrays in strings | No | No |
 | `agent()`, `spawn()`, `ask_user()`, `sleep()`, `sleep_until()`, `phase()`, `log()`, `now()`, `random()`, `send()`, `inbox()`, `state`, `run()` | No | No | Yes, see the [workflow helper reference](https://docs.mindroom.chat/tools/workflows/#what-the-script-can-call) |
 | Error classes | `ToolError`, `PartialFailure`, `WorkflowError` | Same | Same, plus `AgentError` for agent calls |
 
-`tool()` takes `toolkit` and `function` positionally and tool arguments by keyword; `cached=` only affects durable workflows.
+Use `tool(toolkit, function, **arguments)` in all three modes or `tool("toolkit.function", **arguments)` in CLI Code Mode.
+The `cached=` keyword controls durable replay; pass a literal tool parameter named `cached` in a third positional mapping, as in `tool(toolkit, function, {"cached": False})`.
+For inline tool errors, `ToolError.call_id` and `ToolError.status` identify the call and its execution status when known, not whether the result was delivered.
 `shell()` returns a command's final nonzero exit code without raising for that exit, but can raise `ToolError` if the shell call fails or does not report a final exit status.
 The default is `tail=2000` with up to 50 KiB of inline output per stream (stdout and stderr separately); redirect to a file if you need the full output.
 Both fan-out helpers take `max_concurrent` by keyword and return results in input order.
@@ -10068,8 +10127,19 @@ MindRoom limits raw results to 8 MiB per call and 32 MiB of retained results acr
 Raw results do not survive a MindRoom restart.
 
 The CLI grant gives code the tools available to that agent for that reply and does not bypass [tool approval](https://docs.mindroom.chat/tool-approval/).
-Code mode runs with `shell` authority, not with the restrictions of `python_sandbox`; use a worker to isolate code from the primary runtime as described in the [security posture](https://docs.mindroom.chat/architecture/security-posture/).
+CLI Code Mode runs with `shell` authority, not with the restrictions of `python_sandbox`; use a worker to isolate code from the primary runtime as described in the [security posture](https://docs.mindroom.chat/architecture/security-posture/).
 For shared CLI call budgets, receipt limits, and shell lifetimes, see [Approvals, shells, and limits](https://docs.mindroom.chat/tools/agent-cli/#approvals-shells-and-limits).
+
+## Shell-Free Code Mode (`code_mode`)
+
+Unlike `mindroom-agent python`, [`code_mode(code, reset_state=False)`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) runs each snippet in a fresh Monty sandbox without a shell grant.
+The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
+Discover tools with `list_tools()`, `search_tools()`, or `describe_tool()`, call one with `tool("toolkit.function", **arguments)`, or call several concurrently with `batch()`.
+Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct shell or filesystem access.
+The guest catalog excludes the `shell` and `filesystem` toolkits, approval-gated tools, and tools that wait for human input.
+An in-memory JSON-serializable `state` dict persists across calls within the current turn and resets when the turn finishes or pauses for approval (pass `reset_state=True` to start a call with an empty dict).
+Media returned by successful inner tool calls attaches natively to the `code_mode` result.
+Nested calls leave summaries in history, not their arguments or raw results.
 
 # Minimal Agent Mode
 
@@ -12607,8 +12677,10 @@ calculate("is_prime", 97)
 ## [`code_mode`]
 
 Add `code_mode` to an agent's `tools` to call its other authorized tools from one Python snippet. No `shell` toolkit is needed.
-Each `code_mode(code, timeout=None, reset_state=False)` call runs in a fresh Monty worker with no direct filesystem, network, environment, or subprocess access.
-Discover callable tools with `list_tools()`, `search_tools(query)`, or `describe_tool(toolkit, function)`.
+Each `code_mode(code, reset_state=False)` call runs in a fresh Monty sandbox with no direct filesystem, network, environment, or subprocess access.
+Discover callable tools with `list_tools()` or `search_tools(query)`.
+`describe_tool(toolkit)` returns a list of descriptors for that toolkit's callable tools; use `describe_tool(toolkit, function)` or `describe_tool("toolkit.function")` for a single descriptor.
+Each descriptor includes `parameters` and, when declared, `output_schema` and `returns`.
 Approval-gated tools, jobs, run controls, delegation, and recursive Code Mode calls are not available inside the script.
 The guest catalog excludes shell and filesystem tools, sandbox execution tools (but not inspection tools), and tools that wait for human input.
 Tools may return structured dicts or lists, or JSON strings you can parse with `json.loads(...)` when needed.
@@ -12624,7 +12696,7 @@ second["result"]  # 43
 `batch([(toolkit, function, kwargs), ...], max_concurrent=8)` runs independent calls concurrently and returns one result or error per item, in input order.
 A failed `tool()` call raises `RuntimeError` in the script. The tool returns bounded printed output, the final expression's value if not `None`, and a call summary.
 Intermediate results and derived tool arguments stay out of the model context, reply recovery records, and `tool_calls.jsonl` unless the script prints them, returns them, or raises an uncaught exception containing them. Individual tools may still write to their own application logs.
-The timeout defaults to 30 seconds and can be raised to 120. After the deadline, no more guest calls start; cleanup waits for any synchronous host tool already running to finish safely.
+The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
 Each script has a maximum of 64 tool calls, subject to the remaining turn budget.
 An in-memory JSON-serializable `state` dict (up to 64 KiB, max depth 32) persists across `code_mode` calls within the current execution turn and resets when the turn finishes or pauses for approval (never written to disk or storage). Pass `reset_state=True` to start a call with an empty dict; failed, timed-out, or invalid scripts leave previously committed state untouched even when `reset_state=True`.
 Media returned by successful inner tool calls (images, audio, video, and files) is attached natively to the `code_mode` result in deterministic call order, deduplicated and capped at 8 items (10 MiB per item, 20 MiB total, retaining the newest items).
@@ -15286,18 +15358,23 @@ Most tools enable or disable individual functions with `enable_<function>` flags
 
 ## [`gmail`]
 
-`gmail` reads, searches, drafts, sends, replies to, stars, and labels mail in the connected Gmail account.
+`gmail` reads, searches, drafts, sends, replies to, stars, and labels mail in the connected Gmail account, and manages its filters.
 Connect the account through the `google_gmail` OAuth provider; when no usable connection exists, the tool replies with a link to connect.
 To use a Google Workspace service account instead, set `GOOGLE_SERVICE_ACCOUNT_FILE` to the key file path and `GOOGLE_DELEGATED_USER` to the mailbox to impersonate through domain-wide delegation.
 `gmail` always runs in the primary MindRoom runtime, even for agents whose other tools run in a worker, so workers never receive Google credentials.
 
 Its functions are grouped by risk boundary:
 
-- `gmail_read(action, ...)`: `latest`, `from_user`, `unread`, `starred`, `by_context`, `by_date`, `by_thread`, `search_emails`, `get_message`, `get_thread`, `search_threads`, `get_draft`, `list_drafts`, and `list_custom_labels`.
+- `gmail_read(action, ...)`: `latest`, `from_user`, `unread`, `starred`, `by_context`, `by_date`, `by_thread`, `search_emails`, `get_message`, `get_thread`, `search_threads`, `get_draft`, `list_drafts`, `list_custom_labels`, and `list_filters`.
 - `gmail_draft(action, ...)`: `create` and `update` drafts without sending.
 - `gmail_send(action, ...)`: `send` and `reply` to external recipients immediately.
 - `gmail_send_to_self(subject, body)`: always sends to the connected account's own address, so an approval rule can allow it while still requiring approval for `gmail_send`; see [Tool Approval](https://docs.mindroom.chat/tool-approval/).
 - `gmail_manage(action, ...)`: `mark_read`, `mark_unread`, `star`, `unstar`, `apply_label`, `remove_label`, and `delete_custom_label`.
+- `gmail_filters(action, ...)`: `create` and `delete` filters, which act on all future incoming mail, so each call asks for confirmation even when the approval rules would allow it, unless the requester has an active [`!auto_approve`](https://docs.mindroom.chat/tool-approval/#auto-approve-everything) window.
+  A filter matches sender, recipient, subject, a Gmail search query, or attachments, and can add a label (creating it if needed), skip the inbox, mark as read, star, or set importance; it cannot forward.
+  Initial Gmail sign-in and **Connect all** where Gmail is grouped request `gmail.modify` for Gmail, which covers mail and `list_filters`.
+  Filter changes need the optional `gmail.settings.basic` scope; open the upgrade link from `gmail_filters` to grant it, then retry.
+  A [service account](https://docs.mindroom.chat/deployment/google-services-oauth/#service-account) does not offer `gmail_filters`.
 
 Archiving, trashing, and sending existing drafts are not available.
 
@@ -17518,6 +17595,7 @@ Enabling background jobs reserves the function name `job`; custom and plugin too
 | `collect` | Return and acknowledge every ended job of the conversation that the caller may see. |
 
 Omit `wait_timeout` to wait until completion instead of polling: MindRoom automatically wakes the caller on a newer user message or blocker.
+`job(action="wait")` and the default job handle withhold output and mark `"access": "pending"` while MindRoom is still verifying access.
 
 Each summary contains at most 500 characters; `summary_truncated` reports whether text was clipped, while `wait` retrieves the complete stored result.
 A running job's `progress` is the last 2,000 characters a tool reported, such as the last lines of a shell command's output or what a subagent is saying and which tools it calls, each as a line such as `Calling run_shell_command (started 14:03:27 UTC)`, so you can tell how long a call has been running.
@@ -18880,6 +18958,10 @@ These rules apply to built-in providers and to providers that plugins register (
   Saving a confidential client may omit `client_secret` only when `client_id` is unchanged, so changing its `client_id` requires the matching new secret.
 - Client config services cannot be copied through the generic copy route.
 - Automatic discovery with `oauth_runtime_bootstrapper()` can register a client dynamically, or use a client ID metadata document for a public client as described in [OAuth Client Registration](https://docs.mindroom.chat/mcp/#oauth-client-registration), only when the provider declares a provider-specific `client_config_services` entry to store it in.
+- `optional_scopes` (mapping of scope to capability name, default `{}`) lists scopes that are skipped by default and not required to stay connected.
+  A single-provider `POST /api/oauth/{provider_id}/connect` or `GET /api/oauth/{provider_id}/authorize` with `include_optional_scopes=true` requests those scopes too; **Connect all** requests only required scopes.
+  For example, Gmail uses `gmail.modify` for mail and listing filters, and the `gmail_filters` reconnect link requests `gmail.settings.basic` to enable filter changes.
+  `/status` lists missing optional capabilities under `reconnect_to_enable`.
 - `requester_scoped_credentials=True` always stores the provider's tokens in the requester's `user` scope.
 - `pkce_code_challenge_method="S256"` enables PKCE; a custom `token_exchanger` receives `(provider, code, client_config, runtime_paths, code_verifier)` so it can send the verifier.
 - `allowed_email_domains`, `allowed_hosted_domains`, and a custom `claim_validator` restrict which accounts may connect.
@@ -18887,7 +18969,7 @@ These rules apply to built-in providers and to providers that plugins register (
 - `account_claims_reader` (callable, default `None`) takes the token data of a finished code exchange and returns verified account claims, such as `{"login": "octo"}`, for a provider whose token response names no account.
   It runs once per connection, never on refresh, and the callback waits for it, so it should answer within a few seconds; if it raises or returns `{}`, the account still connects, without a label.
   The Connections pages label the account with the claim `email`, else `login`.
-- `consent_group` (`OAuthConsentGroup(key, display_name)`, default `None`) lets services that share one OAuth app connect together from the Connections portal with one sign-in, and should be set only when the provider's refresh tokens stay valid after use and none of its scopes can make the provider refuse or block a combined sign-in.
+- `consent_group` (`OAuthConsentGroup(key, display_name)`, default `None`) lets services that share one OAuth app connect together from the Connections portal with one sign-in, and should be set only when the provider's refresh tokens stay valid after use and none of its required scopes can make the provider refuse or block a combined sign-in.
   Providers with the same `key`, which uses only letters, numbers, colon, underscore, and hyphen, form one group, and `display_name` names it on the portal's **Connect all** button.
 
 ### Troubleshooting OAuth Connections
@@ -19031,7 +19113,7 @@ Services come from each agent's tools, including deferred tools and plugin or MC
 The agent list shows at once, and each agent's counts of connected accounts and set keys fill in as they load.
 Each service's status loads independently, so one failing or unconnected service does not block the others.
 When an agent has two or more unconnected Google Workspace services, services of an additional Google workspace, or Microsoft 365 services, a **Connect all** button above its tools, such as **Connect all Google services**, connects them with one sign-in.
-Google Cloud, Microsoft Teams, Teams Meetings, and People keep their own **Connect** button, because Google can block a sign-in that asks for Google Cloud access and Microsoft refuses one that needs administrator consent.
+Google Cloud, Gmail, Microsoft Teams, Teams Meetings, and People keep their own **Connect** button, because Google can block a sign-in on MindRoom's provisioned client that asks for Google Cloud or Gmail access and Microsoft refuses one that needs administrator consent.
 Services whose access the user does not grant on the consent screen stay unconnected, and the result page names them.
 Using an agent requires a matching `access.users` grant, administrator authority, or membership in a configured grant room; `access.current_room_members` does not apply because browser requests have no current room.
 Users listed in `agents.<name>.credential_managers` see that shared agent even without use access, but credential management alone grants no tool access.
@@ -19121,8 +19203,8 @@ That page also lists the scopes each Google tool requests and how to restrict wh
 ## Choose Providers
 
 Add only the Google tools your agents need.
-Each Google Workspace tool has its own connection, and the [Connections portal](https://docs.mindroom.chat/connections-portal/#what-the-portal-shows) can connect all of an agent's Google Workspace tools with one sign-in.
-Google Cloud tools such as `google_bigquery` use one Google Cloud connection instead; see [Providers](https://docs.mindroom.chat/deployment/google-services-oauth/#providers).
+Each Google Workspace tool has its own connection, and **Connect all** in the [Connections portal](https://docs.mindroom.chat/connections-portal/#what-the-portal-shows) connects the agent's Google Workspace tools other than Gmail with one sign-in.
+Gmail and Google Cloud each keep their own **Connect** button, and all Google Cloud tools such as `google_bigquery` share one connection; see [Providers](https://docs.mindroom.chat/deployment/google-services-oauth/#providers).
 
 ```yaml
 agents:
@@ -19189,8 +19271,9 @@ How connections are made, stored per credential scope, disconnected, and reset i
 
 ## Providers
 
-Each Google Workspace tool has its own provider, so users can approve each service separately or connect all of an agent's Google Workspace services at once from the [Connections portal](https://docs.mindroom.chat/connections-portal/#what-the-portal-shows).
-Google Cloud is the exception: one read-only provider serves every Google Cloud tool, such as `google_bigquery`, so users connect once for all of them.
+Each Google Workspace tool has its own provider, so users can approve each service separately or use **Connect all** for the services in a consent group from the [Connections portal](https://docs.mindroom.chat/connections-portal/#what-the-portal-shows).
+The built-in `google_gmail` provider uses its own sign-in outside the built-in Google consent group because the provisioned client does not have restricted Gmail scopes verified.
+Google Cloud also uses a separate sign-in: one read-only provider serves every Google Cloud tool, such as `google_bigquery`.
 
 | Tool | Provider ID | Token service | Client config service | Settings service | Google scopes |
 | --- | --- | --- | --- | --- | --- |
@@ -19199,7 +19282,7 @@ Google Cloud is the exception: one read-only provider serves every Google Cloud 
 | Google Calendar | `google_calendar` | `google_calendar_oauth` | `google_calendar_oauth_client` | `google_calendar` | `calendar.events`, `calendar.calendarlist.readonly`, `calendar.freebusy`, `calendar.settings.readonly` |
 | Google Sheets | `google_sheets` | `google_sheets_oauth` | `google_sheets_oauth_client` | `google_sheets` | `spreadsheets` |
 | Google Tasks | `google_tasks` | `google_tasks_oauth` | `google_tasks_oauth_client` | `google_tasks` | `tasks` |
-| Gmail | `google_gmail` | `google_gmail_oauth` | `google_gmail_oauth_client` | `gmail` | `gmail.modify` |
+| Gmail | `google_gmail` | `google_gmail_oauth` | `google_gmail_oauth_client` | `gmail` | `gmail.modify`, `gmail.settings.basic` (on demand) |
 | Google Cloud | `google_cloud` | `google_cloud_oauth` | `google_cloud_oauth_client` | Each tool's own name, such as `google_bigquery` | `cloud-platform.read-only` |
 
 Scope names are relative to `https://www.googleapis.com/auth/`.
@@ -19226,7 +19309,16 @@ MindRoom requests only the scopes needed for the operations it exposes to agents
 - `cloud-platform.read-only` lets Google Cloud tools such as `google_bigquery` read data and run read-only queries as the connected account.
   The account's own IAM roles still decide what it can read.
 - `gmail.modify` is the narrowest single Gmail scope that keeps mailbox search and reading, drafts and sending, replies, labels, archiving, and other organization.
+  It also allows `gmail_read(action="list_filters")`.
   It does not allow permanent deletion that bypasses the trash, and MindRoom does not request the full `mail.google.com` scope.
+- `gmail.settings.basic` lets an agent create and delete Gmail filters.
+  It also authorizes other basic mail settings, such as the vacation responder, IMAP and POP access, and display language, but the `gmail` tool changes only filters.
+  Direct Gmail API calls, including those made with Agent Keys, can use this scope to create filters that forward to an already-verified forwarding address; MindRoom's `gmail` tool never sets forwarding on filters.
+  Adding forwarding addresses, setting account-wide automatic forwarding, and managing delegates require `gmail.settings.sharing`.
+  Default Gmail sign-in and **Connect all** for a custom Workspace that includes Gmail request only `gmail.modify` for Gmail access.
+  For filter changes, open the upgrade link returned by `gmail_filters` to request `gmail.settings.basic` (`include_optional_scopes=true`).
+  If the grant lacks this scope, the connection stays usable for mail and listing filters and its status lists `Gmail filters` under `reconnect_to_enable`.
+  To offer filter changes with a custom OAuth client, add `gmail.settings.basic` to its consent screen scopes and update verification if required.
 - The OpenID email and profile scopes identify the connected account and enforce [account restrictions](#account-restrictions).
 
 Google API data is used only for the agent operation the user requested.
@@ -19290,22 +19382,24 @@ For non-interactive deployments, seed the shared client at startup with a [crede
 ## Service Account
 
 To use a Google Workspace service account instead of per-user OAuth, set `GOOGLE_SERVICE_ACCOUNT_FILE` to the service-account key file path in the environment or the config-adjacent `.env`; a relative path resolves from the config directory.
-Set `GOOGLE_DELEGATED_USER` to the account to impersonate through domain-wide delegation, and authorize the service account's client ID for the scopes in the [Providers](#providers) table in the Google Workspace Admin console.
+Set `GOOGLE_DELEGATED_USER` to the account to impersonate through domain-wide delegation, and authorize the service account's client ID in the Google Workspace Admin console for the relevant scopes in the [Providers](#providers) table, except for Gmail as described below.
+For Gmail, authorize `gmail.readonly`, `gmail.modify`, and `gmail.compose`; MindRoom's service-account setup requests only these mailbox scopes and does not offer `gmail_filters`.
 The service account then serves every Google tool on this page instead of stored user connections, and the dashboard shows these services as connected.
 Without `GOOGLE_DELEGATED_USER`, Google Cloud tools run as the service account itself, so grant it the IAM roles the tool needs, such as BigQuery Data Viewer and BigQuery Job User for `google_bigquery`.
 With `GOOGLE_DELEGATED_USER` set, Google Cloud tools also run as the impersonated user, so IAM is evaluated for that user rather than for the service account, and domain-wide delegation must authorize `https://www.googleapis.com/auth/cloud-platform.read-only`.
 
 ## Production Verification Follow-up
 
-Google classifies the `documents`, `tasks`, and `cloud-platform.read-only` scopes as sensitive and the `drive` scope as restricted.
-Until Google approves a sensitive scope on your production project, users can see an unverified-app warning and test-user limits still apply, so do not enable that provider for general users before approval.
+Google classifies the `documents`, `tasks`, and `cloud-platform.read-only` scopes as sensitive and `drive`, `gmail.modify`, and `gmail.settings.basic` as restricted.
+Until Google approves a new sensitive or restricted scope on your production project, users can see an unverified-app warning, be subject to test-user limits, or be blocked, so do not enable that provider for general users before approval.
+Default Gmail sign-in and **Connect all** omit `gmail.settings.basic` from the requested scopes, so an unverified-scope warning or block for it affects only the filter upgrade flow unless Google carries forward an earlier grant on the same Google Cloud project via `include_granted_scopes=true`.
 A project whose consent screen is **Internal** to your Google Workspace organization does not need verification.
-To add the Docs, Tasks, or Google Cloud provider to a project whose consent screen is already in verification:
+To add a sensitive or restricted scope to a project whose consent screen is already in verification:
 
 1. Do not add the new scope to the production consent configuration while another verification submission is under review, unless you intend to change that submission.
 2. Validate the integration in a separate Google Cloud testing project with test users: enable the API, add the scope, and register the callback.
 3. After the production review completes, add the API and scope to the production project's Data Access configuration.
-4. Submit the sensitive-scope verification follow-up with a scope justification and an end-to-end demo.
+4. Submit the verification follow-up with a scope justification and an end-to-end demo.
 
 ## Account Restrictions
 
@@ -20404,6 +20498,7 @@ See [Security Posture](https://docs.mindroom.chat/architecture/security-posture/
 | `setup_type` | `SetupType` | `NONE` | `NONE`, `API_KEY`, `OAUTH`, or `SPECIAL`; which setup flow the dashboard shows |
 | `config_fields` | list of `ConfigField` | `None` | Constructor parameters configurable through the dashboard (see [ConfigField](#configfield)) |
 | `agent_override_fields` | list of `ConfigField` | `None` | Constructor parameters an agent can set in its own `tools:` entry but `defaults.tools` cannot |
+| `ai_service_tool` | bool | `False` | Whether the tool calls an external AI service and must follow `ai_policy`; plugins setting this field need `"mindroom_plugin_api": "1.49"` |
 | `dependencies` | list of strings | `None` | Python packages the tool requires (see [Dependencies](#dependencies)) |
 | `docs_url` | string | `None` | Link to external documentation |
 | `icon` | string | `None` | Dashboard icon name, such as `"FaGoogle"` or `"Home"` |
@@ -27389,7 +27484,9 @@ MINDROOM_TRUSTED_UPSTREAM_JWT_MATRIX_USER_ID_CLAIM=matrix_user_id
 | `MINDROOM_TRUSTED_UPSTREAM_EMAIL_TO_MATRIX_USER_ID_TEMPLATE` | Optional; derives the Matrix ID from the email localpart and must contain exactly one `{localpart}` placeholder |
 | `MINDROOM_TRUSTED_UPSTREAM_EMAIL_DOMAIN` | The single email domain allowed for template derivation; required with the template |
 
-MindRoom verifies the signature, expiry, issuer, audience, and every configured claim, and picks up gateway key rotation without a restart.
+MindRoom verifies the signature, expiry, issuer, audience, and every configured claim.
+It caches JWKS signing keys for 60 seconds and picks up gateway key rotation without a restart.
+A token with a new key ID (`kid`) can trigger a refresh once the 30-second cooldown after the last fetch attempt has elapsed.
 
 ## Matrix Identity
 
@@ -29083,6 +29180,7 @@ Create, view, edit, and validate `config.yaml`.
 ╭─ Inspect ──────────────────────────────────────────────────────────────────────────────╮
 │ show              Display the current config file with syntax highlighting.            │
 │ validate          Validate config.yaml and check for common issues.                    │
+│ ai-policy         Audit configured AI destinations offline.                            │
 │ resolve           Print the fully merged config YAML with all !include tags resolved.  │
 │ path              Show the resolved config file path and search locations.             │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
@@ -29164,6 +29262,46 @@ Open `config.yaml` in your editor, chosen from `$EDITOR`, then `$VISUAL`, then `
 
 Check `config.yaml` against the schema, report errors readably, and warn about missing provider API keys.
 It also loads the configured plugins and fails on [automation](https://docs.mindroom.chat/scheduling/#automations) names no loaded plugin provides or that two register.
+
+### config ai-policy
+
+Audit configured AI destinations without contacting providers or reading credentials.
+Use `--strict` to exit with status 1 if an active primary destination is blocked, or `--blocked-only` to show only blocked primaries and excluded fallbacks.
+If `.env` sets your storage or control-state path, pass `--control-state-path` with the control-state directory so the audit can include persisted reactive trigger judgments.
+
+<!-- CODE:START -->
+<!-- from mindroom.cli.main import app -->
+<!-- from typer.testing import CliRunner -->
+<!-- runner = CliRunner() -->
+<!-- result = runner.invoke(app, ["config", "ai-policy", "--help"]) -->
+<!-- print("```") -->
+<!-- print(result.output) -->
+<!-- print("```") -->
+<!-- CODE:END -->
+<!-- OUTPUT:START -->
+<!-- ⚠️ This content is auto-generated by `markdown-code-runner`. -->
+```
+
+ Usage: root config ai-policy [OPTIONS]
+
+ Audit configured AI destinations offline.
+
+╭─ Options ──────────────────────────────────────────────────────────────────────────────╮
+│ --path                -p      PATH  Override auto-detection and use this config file   │
+│                                     path.                                              │
+│ --control-state-path          PATH  Control-state directory to read for reactive       │
+│                                     triggers, relative to the config.                  │
+│ --json                              Print the audit as JSON.                           │
+│ --strict                            Exit 1 if any active primary destination is        │
+│                                     blocked.                                           │
+│ --blocked-only                      Show blocked primaries and excluded fallbacks.     │
+│ --help                -h            Show this message and exit.                        │
+╰────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+```
+
+<!-- OUTPUT:END -->
 
 ### config path
 
@@ -30519,7 +30657,7 @@ Support is provided on a best-effort basis.
 
 # Privacy Policy
 
-Last updated: 2026-10-11
+Last updated: 2026-12-01
 
 This Privacy Policy explains how MindRoom and related MindRoom clients/services handle information.
 
@@ -30529,7 +30667,7 @@ This policy applies to:
 
 - MindRoom software running in local, self-hosted, or hosted installations
 - MindRoom services and documentation operated by MindRoom
-- MindRoom client applications (including the iOS app)
+- MindRoom client applications (including the iOS and Android apps)
 
 ## Who Can Access Your Information
 
@@ -30574,6 +30712,21 @@ MindRoom is built on Matrix.
 - Message content, media, and account data are primarily stored and processed by the Matrix homeserver you choose so chats can work.
 - If you use a third-party or self-hosted homeserver, that server's privacy policy also applies.
 - This is protocol-level message delivery/storage behavior, not hidden background monitoring.
+
+## Push Notifications
+
+Mobile clients use MindRoom's open-source push gateway at `https://push.mindroom.chat/_matrix/push/v1/notify` unless push is disabled or configured to use a self-hosted gateway.
+
+- **Data in transit**: The gateway is a stateless relay with no database; it forwards delivery payloads and device push tokens to Apple Push Notification service (APNs) or Google Firebase Cloud Messaging (FCM), which process notifications under Apple's and Google's respective privacy policies.
+  To render notifications with the default `full` format, the gateway can receive unencrypted event content and details such as room and event IDs, unread counts, and sender or room information; it does not receive plaintext for encrypted messages.
+  The `event_id_only` format, used when iOS registers push after discovering a homeserver's Cloudflare Access advert, omits message content, sender display names, and room names.
+- **Logging and retention**: Starting with the 2026-12-01 logging cutover, HTTP access and per-push delivery logging are disabled, and push payloads are not stored.
+  Unexpected service or upstream dispatch errors may still be logged at `ERROR` level, with best-effort scrubbing of recognized tokens, Matrix identifiers, and IP addresses.
+  Pre-cutover logs age out under existing log and backup retention schedules, but manually retained backups persist until removed.
+- **Aggregate metrics**: Error tracking and request tracing are disabled, and the gateway provides non-public health and usage metrics such as push totals, status codes, and process metrics without exposing device tokens or user identifiers.
+  The metrics include rolling 24-hour and 7-day estimates of distinct device registrations targeted, computed in memory with an ephemeral key discarded on restart.
+
+The [public gateway page](https://push.mindroom.chat/) and [`mindroom-sygnal` source](https://github.com/mindroom-ai/mindroom-sygnal) are available for independent review.
 
 ## Open Source Transparency
 
@@ -30653,6 +30806,7 @@ The MindRoom software's use and transfer of information received from Google API
 Retention depends on the system component:
 
 - data stored on Matrix homeservers is retained according to the homeserver operator's policies
+- starting with the 2026-12-01 cutover, the MindRoom push gateway (push.mindroom.chat) keeps no HTTP access logs, no per-push delivery logs, and no stored push payloads; scrubbed error logs and ephemeral in-memory aggregate metrics are used for operations, while pre-cutover logs follow existing archive and backup retention
 - local app data remains on your device until you remove it or delete the app
 - runtime sessions, credentials, workspaces, files, and persistent volumes are retained until the installation operator removes them or applies its own retention policy, except where component-specific cleanup applies
 - attachment metadata and eligible managed `incoming_media/` files older than 30 days are pruned opportunistically during new attachment registration

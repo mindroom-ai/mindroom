@@ -12,6 +12,7 @@ import json
 import math
 import os
 import shutil
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -666,7 +667,7 @@ async def test_both_members_find_and_edit_the_merged_team_memories(storage: Path
     runtime_paths = runtime_paths_for(config)
     backend = Mem0MemoryBackend(
         runtime_paths=runtime_paths,
-        create_memory=lambda root, config: create_memory_instance(root, config, runtime_paths),
+        create_memory=partial(create_memory_instance, runtime_paths=runtime_paths),
     )
     standup = _recorded("general", "The team standup is at 9am")
 

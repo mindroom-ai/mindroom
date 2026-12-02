@@ -444,11 +444,14 @@ def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, stat
     the next turn's request can extend this run's last one whole, which append-only prompt caches such as Codex's
     need. A run that stopped after a call, or whose team member run did (``run_tool_executions``), drops it instead:
     such a stop is normally a model switch, whose continuation attempt replays this run and sends the turn context
-    again.
+    again. A scoped fold's marked standing context stays so replay can put its summary after the same stem.
     """
     stopped = status is not RunStatus.paused and any(tool.stop_after_call for tool in run_tool_executions(record))
     record.messages = [
-        message for message in messages if not message.from_history and (not message.is_turn_context or not stopped)
+        message
+        for message in messages
+        if not message.from_history
+        and (not message.is_turn_context or not stopped or message.meta.compaction_summary_follows)
     ]
     record.status = status
     assert record.metrics is not None

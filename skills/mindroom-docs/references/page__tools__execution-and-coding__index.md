@@ -576,8 +576,10 @@ calculate("is_prime", 97)
 ## [`code_mode`]
 
 Add `code_mode` to an agent's `tools` to call its other authorized tools from one Python snippet. No `shell` toolkit is needed.
-Each `code_mode(code, timeout=None, reset_state=False)` call runs in a fresh Monty worker with no direct filesystem, network, environment, or subprocess access.
-Discover callable tools with `list_tools()`, `search_tools(query)`, or `describe_tool(toolkit, function)`.
+Each `code_mode(code, reset_state=False)` call runs in a fresh Monty sandbox with no direct filesystem, network, environment, or subprocess access.
+Discover callable tools with `list_tools()` or `search_tools(query)`.
+`describe_tool(toolkit)` returns a list of descriptors for that toolkit's callable tools; use `describe_tool(toolkit, function)` or `describe_tool("toolkit.function")` for a single descriptor.
+Each descriptor includes `parameters` and, when declared, `output_schema` and `returns`.
 Approval-gated tools, jobs, run controls, delegation, and recursive Code Mode calls are not available inside the script.
 The guest catalog excludes shell and filesystem tools, sandbox execution tools (but not inspection tools), and tools that wait for human input.
 Tools may return structured dicts or lists, or JSON strings you can parse with `json.loads(...)` when needed.
@@ -593,7 +595,7 @@ second["result"]  # 43
 `batch([(toolkit, function, kwargs), ...], max_concurrent=8)` runs independent calls concurrently and returns one result or error per item, in input order.
 A failed `tool()` call raises `RuntimeError` in the script. The tool returns bounded printed output, the final expression's value if not `None`, and a call summary.
 Intermediate results and derived tool arguments stay out of the model context, reply recovery records, and `tool_calls.jsonl` unless the script prints them, returns them, or raises an uncaught exception containing them. Individual tools may still write to their own application logs.
-The timeout defaults to 30 seconds and can be raised to 120. After the deadline, no more guest calls start; cleanup waits for any synchronous host tool already running to finish safely.
+The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
 Each script has a maximum of 64 tool calls, subject to the remaining turn budget.
 An in-memory JSON-serializable `state` dict (up to 64 KiB, max depth 32) persists across `code_mode` calls within the current execution turn and resets when the turn finishes or pauses for approval (never written to disk or storage). Pass `reset_state=True` to start a call with an empty dict; failed, timed-out, or invalid scripts leave previously committed state untouched even when `reset_state=True`.
 Media returned by successful inner tool calls (images, audio, video, and files) is attached natively to the `code_mode` result in deterministic call order, deduplicated and capped at 8 items (10 MiB per item, 20 MiB total, retaining the newest items).

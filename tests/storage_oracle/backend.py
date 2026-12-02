@@ -234,7 +234,7 @@ class Driver(ABC):
 
     @abstractmethod
     def persist_delegation(self, session: ConversationSession, record: AnyRunRecord, state: DelegationState) -> object:
-        """Save delegation state on ``record``, as ``persist_delegation_state`` does."""
+        """Save delegation state on ``record``, as ``_persist_delegation_state`` does."""
 
     @abstractmethod
     def save_interrupted(

@@ -271,15 +271,42 @@ extension DesktopStatus {
         }
     }
 
-    func shellAutoApprovalScope(_ approval: DesktopShellAutoApproval) -> String {
+    private func shellController(for request: DesktopShellRequest?) -> DesktopControllerConfigStatus? {
+        guard let request, !request.controllerKey.isEmpty else { return nil }
+        return config.controllers.first { $0.controllerKey == request.controllerKey }
+    }
+
+    func controllerLabel(for request: DesktopShellRequest) -> String? {
+        guard let controller = shellController(for: request) else { return nil }
+        if config.controllers.count == 1,
+           controller.userID == config.controllerUserID,
+           controller.deviceID == config.controllerDeviceID { return nil }
+        return desktopSafePreview("\(controller.userID) (\(controller.deviceID))", escapingNonASCII: true)
+            .replacingOccurrences(of: "\n", with: "\\u{A}")
+    }
+
+    func shellAutoApprovalScope(_ approval: DesktopShellAutoApproval, for request: DesktopShellRequest? = nil) -> String {
         let duration = switch approval {
         case let .minutes(minutes): "for \(minutes) minutes"
         case .untilStopped: "until you revoke shell access or stop computer access"
         }
+        let controller = shellController(for: request)
+        let scopedToController = request?.controllerKey.isEmpty == false
+        var recipients: [String] = []
+        if scopedToController, controller == nil {
+            recipients.append("The allowlist for this controller is unavailable.")
+        } else {
+            if let request, let label = controllerLabel(for: request) {
+                recipients.append("Controller: \(label)")
+            }
+            let agents = controller?.allowedAgentNames ?? config.allowedAgentNames ?? []
+            let requesters = controller?.allowedRequesterIDs ?? config.allowedRequesterIDs ?? []
+            recipients += ["Agents: \(agents.joined(separator: ", "))", "Requesters: \(requesters.joined(separator: ", "))"]
+        }
+        let scope = scopedToController ? " for this controller" : ""
         return """
-        Every shell command from all locally allowed agents and requesters runs without asking \(duration).
-        Agents: \((config.allowedAgentNames ?? []).joined(separator: ", "))
-        Requesters: \((config.allowedRequesterIDs ?? []).joined(separator: ", "))
+        Every shell command from all locally allowed agents and requesters\(scope) runs without asking \(duration).
+        \(recipients.joined(separator: "\n"))
         Commands run with your macOS account's access, including files outside the read-only folders and the network. \
         This is never saved; restarting MindRoom asks again.
         """

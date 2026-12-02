@@ -21,7 +21,6 @@ from mindroom.cli.doctor import (
     _check_memory_llm,
     _check_pairing,
     _check_providers,
-    _check_single_provider,
     _classify_vertexai_claude_error,
     _endpoint_settings,
     _endpoint_variables,
@@ -29,6 +28,7 @@ from mindroom.cli.doctor import (
     _validate_vertexai_claude_connection,
     doctor,
 )
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.config.models import ModelConfig, RouterConfig
@@ -36,7 +36,10 @@ from mindroom.constants import env_key_for_provider, resolve_primary_runtime_pat
 from mindroom.credentials.manager import CredentialsManager, get_runtime_shared_credentials_manager
 from mindroom.credentials.sync import get_api_key_for_provider, get_embedder_api_key
 from mindroom.llm.errors import ProviderError, ProviderUnavailable
+from mindroom.providers import credentials as provider_credentials
 from mindroom.providers.anthropic import messages as claude_messages
+from mindroom.providers.key_checks import _RUNTIME_ENDPOINT_VARIABLES, PROVIDER_KEY_CHECKS, model_uses_probe_endpoint
+from mindroom.providers.openai.build import ENDPOINT_VARIABLES
 from tests.providers.anthropic_family_support import ROUTE_CONFIGS, provider_for
 from tests.providers.golden_support import Wire
 
@@ -972,6 +975,95 @@ def test_a_provider_without_a_key_check_gets_one_no_key_check_warning_whatever_i
     assert "not checked" not in output
 
 
+@pytest.mark.parametrize(
+    ("params", "headers", "probes"),
+    [
+        ({"profile": "company"}, "", 0),
+        ({}, "X-Trace: hello\nAUTHORIZATION: Bearer private", 1),
+        ({}, "x-API-KEY: private", 0),
+        ({}, "X-Trace: hello", 1),
+    ],
+)
+def test_doctor_does_not_probe_unbound_anthropic_keys_under_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    params: dict[str, object],
+    headers: str,
+    probes: int,
+) -> None:
+    """An Anthropic model with an unproven endpoint or a header credential cannot authorize the shared-key probe."""
+    runtime_paths = _runtime_with_env(
+        tmp_path,
+        {"ANTHROPIC_API_KEY": "shared"},
+        exported={"ANTHROPIC_CUSTOM_HEADERS": headers},
+    )
+    sent = _record_key_checks(monkeypatch)
+    config = Config(
+        ai_policy=AIPolicyConfig(default=["trusted"]),
+        models={
+            "default": ModelConfig(
+                provider="anthropic",
+                id="test",
+                tags=["trusted"],
+                extra_kwargs={"client_params": params},
+            ),
+        },
+    )
+
+    assert _check_providers(config, runtime_paths) == (probes, 0, 0)
+    assert len(sent) == probes
+    assert ("no permitted destination" in capsys.readouterr().out) == (probes == 0)
+
+
+def test_doctor_does_not_read_credentials_for_blocked_models(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only permitted models on a route are checked for a model-specific credential."""
+    runtime_paths = _runtime_with_env(tmp_path, {"OPENAI_API_KEY": "shared"})
+    sent = _record_key_checks(monkeypatch)
+    looked_up: list[str] = []
+
+    def dashboard_key(model_name: str, _runtime_paths: RuntimePaths) -> None:
+        looked_up.append(model_name)
+
+    monkeypatch.setattr(provider_credentials, "dashboard_api_key", dashboard_key)
+    config = Config(
+        ai_policy=AIPolicyConfig(default=["trusted"]),
+        models={
+            "default": ModelConfig(provider="openai", id="allowed", tags=["trusted"]),
+            "blocked": ModelConfig(provider="openai", id="blocked"),
+        },
+    )
+
+    assert _check_providers(config, runtime_paths) == (1, 0, 0)
+    assert len(sent) == 1
+    assert set(looked_up) == {"default"}
+
+
+@pytest.mark.parametrize("headers", ["Authorization: Bearer gw-token", "X-Api-Key: custom-key"])
+def test_doctor_does_not_probe_an_anthropic_gateway_key_with_custom_headers_and_no_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    headers: str,
+) -> None:
+    """The gateway may receive or replace the shared key; the public API must not receive it."""
+    paths = _runtime_with_env(
+        tmp_path,
+        {"ANTHROPIC_API_KEY": "gateway-key"},
+        {"ANTHROPIC_CUSTOM_HEADERS": headers},
+    )
+    sent = _record_key_checks(monkeypatch)
+    config = Config(
+        models={"default": ModelConfig(provider="anthropic", id="test", extra_kwargs={"base_url": _GATEWAY})},
+    )
+
+    assert config.ai_policy is None
+    assert _check_providers(config, paths) == (0, 0, 1)
+    assert sent == []
+
+
 def test_doctor_skips_an_endpoint_model_when_the_credential_store_is_unreadable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -994,27 +1086,131 @@ def test_doctor_skips_an_endpoint_model_when_the_credential_store_is_unreadable(
     assert sent == []
 
 
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+@pytest.mark.parametrize("policy_enabled", [False, True])
 def test_doctor_checks_a_shared_key_at_the_provider_s_own_api_beside_a_custom_endpoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    provider: str,
+    policy_enabled: bool,
 ) -> None:
     """A model on the provider's own API still gets the shared key checked there; the gateway model is not checked."""
-    runtime_paths = _runtime_with_env(tmp_path, {"OPENAI_API_KEY": "shared"})
+    env_key = f"{provider.upper()}_API_KEY"
+    runtime_paths = _runtime_with_env(tmp_path, {env_key: "shared"})
     sent = _record_key_checks(monkeypatch)
     gateway = {"client_params": {"base_url": _GATEWAY}}
     config = Config(
+        ai_policy=AIPolicyConfig(default=["trusted"]) if policy_enabled else None,
         models={
-            "hosted": ModelConfig(provider="openai", id="gpt-6-astra"),
-            "gateway": ModelConfig(provider="openai", id="m", extra_kwargs=gateway),
+            "hosted": ModelConfig(provider=provider, id="hosted", tags=["trusted"]),
+            "gateway": ModelConfig(provider=provider, id="m", tags=["trusted"], extra_kwargs=gateway),
         },
         router=RouterConfig(model="hosted"),
     )
 
     assert _check_providers(config, runtime_paths) == (1, 0, 1)
-    assert sent == [("https://api.openai.com/v1/models", {"Authorization": "Bearer shared"})]
+    assert sent == [PROVIDER_KEY_CHECKS[provider].request("shared")]
     output = " ".join(capsys.readouterr().out.split())
-    assert "OPENAI_API_KEY not checked: models.gateway.extra_kwargs.client_params.base_url may send" in output
+    assert f"{env_key} not checked: models.gateway.extra_kwargs.client_params.base_url may send" in output
+
+
+def test_probe_endpoint_variables_match_provider_builders() -> None:
+    """The probe's runtime endpoint inputs track the builders that use those variables."""
+    assert _RUNTIME_ENDPOINT_VARIABLES == ENDPOINT_VARIABLES | {
+        "anthropic": "ANTHROPIC_BASE_URL",
+        "google": "GOOGLE_GEMINI_BASE_URL",
+    }
+
+
+_GEMINI_BASE = "https://generativelanguage.googleapis.com"
+_GEMINI_GATEWAY_REQUEST = {"generation_config": {"httpOptions": {"baseUrl": _GATEWAY}}}
+_GEMINI_DEFAULT_REQUEST = {"generation_config": {"http_options": {"base_url": _GEMINI_BASE}}}
+
+
+@pytest.mark.parametrize(
+    ("settings", "runtime_url", "matches"),
+    [
+        ({"client_params": {"http_options": None}}, None, True),
+        ({"client_params": {"http_options": None}}, _GATEWAY, False),
+        ({"client_params": {"http_options": {"baseUrl": _GATEWAY}}}, None, False),
+        ({"client_params": {"http_options": {"base_url": f"{_GEMINI_BASE}/"}}}, _GATEWAY, True),
+        ({"client_params": {"http_options": []}}, None, False),
+        (_GEMINI_GATEWAY_REQUEST, None, False),
+        (_GEMINI_GATEWAY_REQUEST | {"generative_model_kwargs": {"http_options": {}}}, None, True),
+        (_GEMINI_GATEWAY_REQUEST | {"generative_model_kwargs": {"http_options": None}}, None, True),
+        (_GEMINI_DEFAULT_REQUEST | {"client_params": {"http_options": {"base_url": _GATEWAY}}}, None, False),
+        (_GEMINI_DEFAULT_REQUEST, _GATEWAY, False),
+        ({"generation_config": []}, None, False),
+        ({"generative_model_kwargs": "invalid"}, None, False),
+        ({"generation_config": {"httpOptions": []}}, None, False),
+        ({"generative_model_kwargs": {"http_options": "invalid"}}, None, False),
+    ],
+)
+def test_google_probe_checks_request_endpoint_and_fails_closed_on_opaque_options(
+    tmp_path: Path,
+    settings: dict[str, object],
+    runtime_url: str | None,
+    matches: bool,
+) -> None:
+    """Any used URL must match the probe, and opaque settings cannot establish a binding."""
+    model = ModelConfig(provider="google", id="test", extra_kwargs=settings)
+    paths = _runtime_with_env(tmp_path, {}, {"GOOGLE_GEMINI_BASE_URL": runtime_url} if runtime_url else {})
+    assert model_uses_probe_endpoint(model, runtime_paths=paths) is matches
+
+
+@pytest.mark.parametrize("policy_enabled", [False, True])
+def test_doctor_skips_openai_key_with_process_authorization_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    policy_enabled: bool,
+) -> None:
+    """Do not probe a shared OpenAI key replaced by process-level SDK authorization."""
+    paths = _runtime_with_env(
+        tmp_path,
+        {"OPENAI_API_KEY": "shared"},
+        {"OPENAI_CUSTOM_HEADERS": "aUThorization: Bearer override"},
+    )
+    sent = _record_key_checks(monkeypatch)
+    config = Config(
+        ai_policy=AIPolicyConfig(default=["trusted"]) if policy_enabled else None,
+        models={"default": ModelConfig(provider="openai", id="test", tags=["trusted"])},
+    )
+    assert _check_providers(config, paths) == (0, 0, int(not policy_enabled))
+    assert not sent
+    output = " ".join(capsys.readouterr().out.split())
+    assert ("no permitted destination" if policy_enabled else "OPENAI_CUSTOM_HEADERS") in output
+
+
+@pytest.mark.parametrize(
+    ("provider", "api_key", "probe", "diagnostic"),
+    [
+        ("groq", "shared", True, "GROQ_API_KEY valid"),
+        ("openai", "shared", False, "OPENAI_CUSTOM_HEADERS"),
+        ("openai", None, False, "OPENAI_API_KEY not set"),
+    ],
+)
+def test_doctor_respects_which_mem0_clients_read_openai_custom_headers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    provider: str,
+    api_key: str | None,
+    probe: bool,
+    diagnostic: str,
+) -> None:
+    """Mem0's native Groq client does not read OpenAI's process-level authorization override."""
+    paths = _runtime_with_env(
+        tmp_path,
+        {f"{provider.upper()}_API_KEY": api_key} if api_key else {},
+        {"OPENAI_CUSTOM_HEADERS": "Authorization: Bearer gw"},
+    )
+    sent = _record_key_checks(monkeypatch)
+    config = Config(memory={"backend": "mem0", "llm": {"provider": provider, "config": {"model": "test"}}})
+    assert _check_memory_llm(config, paths) == (int(probe), 0, int(not probe))
+    assert sent == ([PROVIDER_KEY_CHECKS[provider].request("shared")] if probe else [])
+    assert diagnostic in " ".join(capsys.readouterr().out.split())
 
 
 def test_doctor_warns_once_per_model_when_no_model_reading_the_shared_key_is_checked(
@@ -1094,7 +1290,7 @@ def test_doctor_keeps_the_shared_key_from_an_endpoint_that_gets_the_model_s_clie
         router=RouterConfig(model="default"),
     )
 
-    assert _check_single_provider("openai", config, runtime_paths) == (1, 0, 0)
+    assert _check_providers(config, runtime_paths) == (1, 0, 0)
     assert sent == [("https://api.openai.com/v1/models", {"Authorization": "Bearer shared"})]
 
 
@@ -1614,6 +1810,37 @@ def test_memory_llm_key_is_checked_at_the_provider_s_own_api_without_endpoint_se
 
     assert _check_memory_llm(config, runtime_paths) == (1, 0, 0)
     assert sent == [sent_request]
+
+
+@pytest.mark.parametrize(
+    ("headers", "overrides_key"),
+    [("X-Api-Key: replacement", True), ("anthropic-beta: test\nAuthorization: Bearer replacement", False)],
+)
+@pytest.mark.parametrize("inline", [False, True], ids=["shared-key", "inline-key"])
+def test_memory_llm_anthropic_only_key_header_replaces_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    headers: str,
+    inline: bool,
+    overrides_key: bool,
+) -> None:
+    """An explicit X-Api-Key replaces the configured key, but a bearer token coexists with it."""
+    paths = _runtime_with_env(tmp_path, {"ANTHROPIC_API_KEY": "sk-shared"}, {"ANTHROPIC_CUSTOM_HEADERS": headers})
+    sent = _record_key_checks(monkeypatch)
+    llm_config = {"model": "m", **({"api_key": "sk-inline"} if inline else {})}
+    config = Config(memory={"backend": "mem0", "llm": {"provider": "anthropic", "config": llm_config}})
+
+    assert _check_memory_llm(config, paths) == ((0, 0, 1) if overrides_key else (1, 0, 0))
+    if overrides_key:
+        assert sent == []
+        output = " ".join(capsys.readouterr().out.split())
+        assert "API key not checked" in output
+        assert "ANTHROPIC_CUSTOM_HEADERS" in output
+    else:
+        [(url, request_headers)] = sent
+        assert url == "https://api.anthropic.com/v1/models"
+        assert request_headers["x-api-key"] == ("sk-inline" if inline else "sk-shared")
 
 
 def test_memory_llm_lines_name_a_model_that_looks_like_markup_as_written(

@@ -5,12 +5,21 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field, replace
 from itertools import chain, takewhile
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.history.storage import run_folded_tool_call_ids
 from mindroom.history.summary_message import is_compaction_summary, mark_summary_follows, summary_follows
-from mindroom.llm.messages import Message, is_own_model_message, is_parent_steering_message, is_queued_notice_message
+from mindroom.llm.messages import (
+    Message,
+    MessageMeta,
+    is_consumable_runtime_event,
+    is_media_follow_up,
+    is_own_model_message,
+    is_queued_notice_message,
+    is_standing_turn_context,
+    wake_prompt_event,
+)
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.redaction import redact_sensitive_text
@@ -45,14 +54,20 @@ class TurnInput:
     """A turn's input around its prompt as a run of the turn stores it, which the turn's interrupted record keeps.
 
     ``context`` holds the thread messages sent before the prompt that no mid-turn fold took, whose events the run's
-    metadata marks seen, and ``summary`` the summary the run's own fold made of what it took, which follows the prompt.
+    metadata marks seen, and ``summary`` the summary the run's own fold made, usually after the prompt. An unread wake
+    can follow that summary instead.
     ``scope_summary_follows`` says a fold into the scope's summary marked the stored prompt, so that summary replays
     right after it.
     """
 
     context: tuple[Message, ...] = ()
+    standing_before_summary: tuple[Message, ...] = ()
     summary: tuple[Message, ...] = ()
     scope_summary_follows: bool = False
+    prompt_folded: bool = False
+    prompt_runtime_event: Literal["wake"] | None = None
+    summary_before_prompt: bool = False
+    prompt_text: str | None = None
 
 
 NO_TURN_INPUT = TurnInput()
@@ -61,26 +76,40 @@ NO_TURN_INPUT = TurnInput()
 def stored_turn_input(messages: Sequence[Message]) -> TurnInput:
     """Return the turn input a run's stored ``messages`` hold around its prompt.
 
-    They start with it, after the system messages: the context, the prompt, then the run's own fold summary when a fold
-    made one. The run's turn context (``is_turn_context=True``), a queued-message notice, or the model's first
-    answer follows.
+    Standing context is reconstructed only when it is part of the scope summary's kept prefix.
+    A missing prompt only indicates a folded wake when the stored input shows a fold.
     """
-    turn_input = list(takewhile(_is_turn_input, (message for message in messages if message.role != "system")))
-    before_summary = [message for message in turn_input if not is_compaction_summary(message)]
+    non_system = [message for message in messages if message.role != "system" and not message.from_history]
+    turn_input = list(takewhile(_is_turn_input, non_system))
+    before_summary = [
+        message
+        for message in turn_input
+        if not is_compaction_summary(message) and not is_standing_turn_context(message)
+    ]
+    prompt = before_summary[-1] if before_summary else None
+    summary = tuple(message for message in turn_input if is_compaction_summary(message))
+    standing_before_summary = tuple(m for m in turn_input if is_standing_turn_context(m) and summary_follows(m))
     return TurnInput(
         context=tuple(before_summary[:-1]),
-        summary=tuple(message for message in turn_input if is_compaction_summary(message)),
-        scope_summary_follows=bool(before_summary) and summary_follows(before_summary[-1]),
+        standing_before_summary=standing_before_summary,
+        summary=summary,
+        scope_summary_follows=prompt is not None and summary_follows(prompt),
+        prompt_folded=not before_summary and (bool(standing_before_summary) or bool(summary)),
+        prompt_text=prompt.get_content_string() if prompt is not None else None,
+        prompt_runtime_event=wake_prompt_event(prompt.meta if prompt is not None else None),
+        summary_before_prompt=(
+            prompt is not None and bool(summary) and turn_input.index(summary[-1]) < turn_input.index(prompt)
+        ),
     )
 
 
 def _is_turn_input(message: Message) -> bool:
     """Return whether a stored message, read in order after the run's system messages, still belongs to its input."""
     if (
-        message.is_turn_context
-        or is_own_model_message(message)
+        is_own_model_message(message)
         or is_queued_notice_message(message)
-        or is_parent_steering_message(message)
+        or (is_consumable_runtime_event(message) and message.meta.runtime_event != "wake")
+        or is_media_follow_up(message)
     ):
         return False
     # LEGACY_COMPAT: Paused rows whose model answers name no model.
@@ -276,7 +305,6 @@ def render_stopped_attempt(
     return _render_interrupted_replay_content(
         build_interrupted_replay_snapshot(
             user_message=None,
-            user_message_is_structured=False,
             partial_text=partial_text,
             completed_tools=completed_tools,
             interrupted_tools=interrupted_tools,
@@ -297,24 +325,37 @@ def _build_interrupted_replay_run(
     The session names the run's session, its owner, and whether it is a team's.
     """
     content = _render_interrupted_replay_content(snapshot)
-    messages = list(snapshot.turn_input.context)
-    if snapshot.user_message:
+    turn_input = snapshot.turn_input
+    messages = list(turn_input.context)
+    if not turn_input.scope_summary_follows:
+        messages.extend(turn_input.standing_before_summary)
+    if turn_input.summary_before_prompt:
+        messages.extend(turn_input.summary)
+    if snapshot.user_message and not turn_input.prompt_folded:
         requester_id = snapshot.run_metadata.get("requester_id")
         source_event_id = snapshot.run_metadata.get(MATRIX_EVENT_ID_METADATA_KEY)
         user_content = snapshot.user_message
         if (
-            not snapshot.user_message_is_structured
+            turn_input.prompt_runtime_event is None
+            and not snapshot.user_message_is_structured
             and isinstance(requester_id, str)
             and requester_id
             and isinstance(source_event_id, str)
             and source_event_id
         ):
             user_content = render_msg_tag(sender=requester_id, body=user_content, event_id=source_event_id)
-        prompt = Message(role="user", content=user_content)
-        if snapshot.turn_input.scope_summary_follows:
+        prompt = Message(
+            role="user",
+            content=user_content,
+            meta=MessageMeta(runtime_event=turn_input.prompt_runtime_event),
+        )
+        if turn_input.scope_summary_follows:
             mark_summary_follows(prompt)
         messages.append(prompt)
-    messages.extend(snapshot.turn_input.summary)
+    if turn_input.scope_summary_follows:
+        messages.extend(turn_input.standing_before_summary)
+    if not turn_input.summary_before_prompt:
+        messages.extend(turn_input.summary)
     messages.append(Message(role="assistant", content=content))
     metadata = {
         **snapshot.run_metadata,
@@ -345,7 +386,7 @@ def _build_interrupted_replay_run(
 def build_interrupted_replay_snapshot(
     *,
     user_message: str | None,
-    user_message_is_structured: bool,
+    user_message_is_structured: bool = False,
     partial_text: str | None,
     completed_tools: Sequence[ToolTraceEntry],
     interrupted_tools: Sequence[ToolTraceEntry],
@@ -354,11 +395,16 @@ def build_interrupted_replay_snapshot(
     original_status: RunStatus = RunStatus.cancelled,
     folded_tool_call_ids: Collection[str] = (),
     turn_input: TurnInput = NO_TURN_INPUT,
+    prompt_folded: bool = False,
 ) -> InterruptedReplaySnapshot:
     """Build one canonical interrupted replay snapshot from trusted runtime state.
 
     Calls a mid-turn fold already summarized, and tools nested in a folded shell call, are left out.
     """
+    if prompt_folded:
+        # Keep a later attempt's stored prompt verbatim, not the original wake that a fold already covered.
+        user_message = turn_input.prompt_text
+        user_message_is_structured |= user_message is not None
     metadata = dict(run_metadata or {})
     raw_response_event_id = response_event_id or metadata.get(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY)
     if isinstance(raw_response_event_id, str) and raw_response_event_id:
@@ -366,7 +412,7 @@ def build_interrupted_replay_snapshot(
     else:
         metadata.pop(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, None)
     return InterruptedReplaySnapshot(
-        user_message=(user_message or "").strip(),
+        user_message=(user_message or "") if user_message_is_structured else (user_message or "").strip(),
         partial_text=(partial_text or "").strip(),
         completed_tools=_unfolded(completed_tools, folded_tool_call_ids),
         interrupted_tools=_unfolded(interrupted_tools, folded_tool_call_ids),

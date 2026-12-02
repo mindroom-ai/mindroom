@@ -50,10 +50,12 @@ import mindroom.knowledge.status as knowledge_status_module
 import mindroom.knowledge.utils as knowledge_utils
 from mindroom import file_locks
 from mindroom.agent_policy import PRIVATE_KNOWLEDGE_BASE_ID_PREFIX
+from mindroom.ai_policy import AIPolicyError
 from mindroom.api import config_lifecycle, main
 from mindroom.api import knowledge as knowledge_api
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentPrivateKnowledgeConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.main import Config
 from mindroom.config.resolution import memory_search
@@ -145,8 +147,11 @@ from mindroom.logging_config import subprocess_logging_env
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_requester_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
+from tests.agent_tool_helpers import call_entrypoint
 from tests.api.conftest import publish_api_config
+from tests.authorization_helpers import isolated_membership_index
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.cpu_budget_helpers import cpu_budget
 from tests.knowledge_test_support import (
@@ -644,6 +649,7 @@ async def test_file_memory_knowledge_is_cross_agent_isolated(tmp_path: Path) -> 
 def _published_result_index(
     base_id: str,
     *,
+    config: Config,
     runtime_paths: RuntimePaths,
     **_kwargs: object,
 ) -> knowledge_registry.PublishedIndexResolution:
@@ -671,11 +677,73 @@ def _published_result_index(
             knowledge_path=str(storage),
             indexing_settings=settings,
         ),
-        reader=PublishedIndexReader(path=storage, embedder=_FakeEmbedder(), settings=settings),
+        reader=PublishedIndexReader(
+            path=storage,
+            embedder=_FakeEmbedder(),
+            settings=settings,
+            memory_config=config.memory,
+        ),
         publication=publication,
         status=RefreshStatus(),
         availability=KnowledgeAvailability.READY,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["deny-embedding", "revoke-tags", "change-endpoint"])
+async def test_retained_knowledge_search_rechecks_live_embedder_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """A retained search tool cannot send a query to an embedder the current config no longer allows."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "notes.md").write_text("Published notes about the project.", encoding="utf-8")
+    config = _config(tmp_path, bases={"docs": docs}, agent_bases=["docs"], memory={"embedder": {"tags": ["trusted"]}})
+    config.ai_policy = AIPolicyConfig(default=["trusted"])
+    paths = runtime_paths_for(config)
+    await refresh_knowledge_binding("docs", config=config, runtime_paths=paths)
+    expected_reader = get_published_index("docs", config=config, runtime_paths=paths).reader
+    assert expected_reader is not None
+    embed = AsyncMock(wraps=expected_reader.embedder.aembed)
+    monkeypatch.setattr(expected_reader.embedder, "aembed", embed)
+    knowledge = resolve_agent_knowledge_access("helper", config, paths).knowledge
+    resolved_again = resolve_agent_knowledge_access("helper", config, paths).knowledge
+    assert knowledge is not None
+    assert resolved_again is not None
+    assert knowledge.sources[0].index is resolved_again.sources[0].index is expected_reader
+    assert knowledge_utils.knowledge_runtime_identity(knowledge) == knowledge_utils.knowledge_runtime_identity(
+        resolved_again,
+    )
+    search = knowledge.search_function(memory_search_available=False)
+    assert "Published notes about the project." in str(await call_entrypoint(search, query="notes"))
+    embed.assert_awaited_once()
+    embed.reset_mock()
+
+    live = config.model_copy(deep=True)
+    assert live.ai_policy is not None
+    match change:
+        case "deny-embedding":
+            live.ai_policy.purposes["embedding"] = []
+        case "revoke-tags":
+            live.memory.embedder.tags.clear()
+        case "change-endpoint":
+            live.memory.embedder.config.host = "https://new-embedder.example.test"
+    authority = DetachedRequesterContext(
+        "@user:example.org",
+        config,
+        paths,
+        isolated_membership_index(),
+        lambda: live,
+        None,
+    )
+
+    with detached_requester_context(authority):
+        result = await call_entrypoint(search, query="private query")
+
+    assert result == "Error searching knowledge base: AIPolicyError"
+    embed.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -5077,11 +5145,13 @@ def test_lookup_failure_after_binding_resolution_schedules_repair_refresh(tmp_pa
     scheduler.schedule_refresh.assert_called_once()
 
 
+@pytest.mark.parametrize("policy_blocked", [False, True], ids=["broken-reader", "policy-blocked"])
 def test_published_index_handle_open_failure_degrades_and_schedules_repair_refresh(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    policy_blocked: bool,
 ) -> None:
-    """A broken read handle should not break reply-path knowledge resolution."""
+    """An unavailable read handle degrades knowledge; an expected denial needs no traceback."""
     docs_path = tmp_path / "docs"
     config = _config(tmp_path, bases={"docs": docs_path}, agent_bases=["docs"])
     runtime_paths = runtime_paths_for(config)
@@ -5095,18 +5165,18 @@ def test_published_index_handle_open_failure_degrades_and_schedules_repair_refre
     scheduler = _RecordingScheduler(refreshing=False)
 
     def _broken_reader(*_args: object, **_kwargs: object) -> object:
+        if policy_blocked:
+            error = AIPolicyError("embedding", "memory.embedder", (), frozenset(), None)
+            raise error
         msg = "cannot open collection"
         raise RuntimeError(msg)
 
     monkeypatch.setattr("mindroom.knowledge.registry._build_published_index_reader", _broken_reader)
 
-    resolution = resolve_agent_knowledge_access(
-        "helper",
-        config,
-        runtime_paths,
-        refresh_scheduler=scheduler,
-    )
+    with capture_logs() as logs:
+        resolution = resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
 
+    assert any(log.get("exc_info") for log in logs) is not policy_blocked
     assert resolution.knowledge is None
     assert resolution.unavailable == {
         "docs": KnowledgeAvailabilityDetail(
@@ -7878,6 +7948,46 @@ def test_cached_handle_rebuilds_after_explicit_embedder_key_reload(
     assert second.reader is not None
     assert first.reader is not second.reader
     assert constructed_keys == ["explicit-old", "explicit-new"]
+
+
+@pytest.mark.asyncio
+async def test_cached_reader_rebuilds_when_the_same_embedder_credential_service_becomes_explicit(
+    tmp_path: Path,
+) -> None:
+    """A fresh search uses the new authored destination even when the resolved credential did not change."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "notes.md").write_text("Published notes about the project.", encoding="utf-8")
+    config = _config(tmp_path, bases={"docs": docs}, agent_bases=["docs"], memory={"embedder": {"tags": ["trusted"]}})
+    config.ai_policy = AIPolicyConfig(default=["trusted"])
+    paths = runtime_paths_for(config)
+    get_runtime_shared_credentials_manager(paths).save_credentials("embedder", {"api_key": "unchanged-key"})
+    await refresh_knowledge_binding("docs", config=config, runtime_paths=paths)
+    first = get_published_index("docs", config=config, runtime_paths=paths)
+    assert first.reader is not None
+    assert config.memory.embedder.config.credentials_service is None
+    signature = knowledge_registry._published_indexes[first.key].embedder_client_signature
+
+    live = config.model_copy(deep=True)
+    live.memory.embedder.config.credentials_service = "embedder"
+    second = get_published_index("docs", config=live, runtime_paths=paths)
+    assert second.key == first.key
+    assert second.publication == first.publication
+    assert knowledge_registry._published_indexes[second.key].embedder_client_signature == signature
+    knowledge = resolve_agent_knowledge_access("helper", live, paths).knowledge
+    assert knowledge is not None
+    authority = DetachedRequesterContext(
+        "@user:example.org",
+        live,
+        paths,
+        isolated_membership_index(),
+        lambda: live,
+        None,
+    )
+    with detached_requester_context(authority):
+        hits = await knowledge.asearch("notes")
+    assert [hit.content for hit in hits] == ["Published notes about the project."]
+    assert second.reader is not first.reader
 
 
 @pytest.mark.asyncio

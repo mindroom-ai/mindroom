@@ -37,7 +37,7 @@ from mindroom.tool_system.invocation import (
     run_tool_call,
 )
 from mindroom.tool_system.runtime_context import detached_tool_scope
-from mindroom.tool_system.tool_access import search_tool_metadata, validate_tool_arguments
+from mindroom.tool_system.tool_access import InvalidToolArgumentsError, search_tool_metadata, validate_tool_arguments
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function
@@ -138,6 +138,8 @@ def _schema_payload(agent: str, toolkit: str, function: ToolFunction) -> ToolSch
 def _validate_arguments(function: ToolFunction, arguments: dict[str, object]) -> None:
     try:
         validate_tool_arguments(function, arguments)
+    except InvalidToolArgumentsError as exc:
+        raise GatewayError(code=GatewayErrorCode.INVALID_ARGUMENTS, message=str(exc)) from exc
     except ValueError as exc:
         raise GatewayError(code=GatewayErrorCode.INVALID_ARGUMENTS) from exc
 
@@ -294,9 +296,15 @@ async def get_tool(
     return await _guard(context, _selected_operation(context, toolkit, manager, selected, require_current_access))
 
 
-def _invocation_response(outcome: CallResult) -> InvocationResponse:
+def _invocation_response(
+    outcome: CallResult,
+    target: ToolFunction,
+    arguments: dict[str, object],
+) -> InvocationResponse:
     """Return the gateway's answer for what one call came to, raising the error a client reads for a failed one."""
     if outcome.error is not None:
+        if arg_error := InvalidToolArgumentsError.from_unexpected_keyword(target.parameters, arguments, outcome.error):
+            raise GatewayError(code=GatewayErrorCode.INVALID_ARGUMENTS, message=str(arg_error)) from outcome.error
         raise GatewayError(code=GatewayErrorCode.TOOL_UNAVAILABLE) from outcome.error
     if outcome.status == "declined":
         raise GatewayError(code=GatewayErrorCode.TOOL_DECLINED, message=outcome.failure_text)
@@ -304,7 +312,7 @@ def _invocation_response(outcome: CallResult) -> InvocationResponse:
         raise GatewayError(code=GatewayErrorCode.TOOL_FAILED, message=outcome.failure_text)
     if outcome.status == "connection_required":
         raise GatewayError(code=GatewayErrorCode.CONNECTION_REQUIRED)
-    return {"result": to_json_compatible(client_tool_result(outcome.value))}
+    return {"result": to_json_compatible(client_tool_result(outcome.value, structured=False))}
 
 
 def _guard_dispatch(function: ToolFunction, require_current_config: Callable[[], None]) -> ToolFunction:
@@ -362,7 +370,7 @@ async def invoke_tool(
             user_id=context.requester_id,
         )
         outcome = await run_tool_call(target, arguments, call_context, middleware=(policy,))
-        payload = _invocation_response(outcome)
+        payload = _invocation_response(outcome, target, arguments)
         if _json_size(payload) > 65536:
             raise GatewayError(code=GatewayErrorCode.RESULT_TOO_LARGE)
         return payload

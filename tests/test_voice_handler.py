@@ -265,7 +265,7 @@ class TestVoiceHandler:
 
         with (
             patch("mindroom.voice.handler.httpx.AsyncClient", FakeAsyncClient),
-            patch("mindroom.voice.handler.get_api_key_for_service", return_value="openai-provider-key") as get_key,
+            patch("mindroom.credentials.sync.get_api_key_for_service", return_value="openai-provider-key") as get_key,
         ):
             transcription = await voice_handler._transcribe_audio(
                 b"audio-bytes",
@@ -305,7 +305,7 @@ class TestVoiceHandler:
         client_factory, requests = _recording_stt_client("local transcript")
         with (
             patch("mindroom.voice.handler.httpx.AsyncClient", side_effect=client_factory),
-            patch("mindroom.voice.handler.get_api_key_for_service", return_value=None) as get_key,
+            patch("mindroom.credentials.sync.get_api_key_for_service", return_value=None) as get_key,
         ):
             transcription = await voice_handler._transcribe_audio(
                 b"audio-bytes",
@@ -333,7 +333,7 @@ class TestVoiceHandler:
 
         with (
             patch("mindroom.voice.handler.httpx.AsyncClient") as async_client,
-            patch("mindroom.voice.handler.get_api_key_for_service", return_value=None) as get_key,
+            patch("mindroom.credentials.sync.get_api_key_for_service", return_value=None) as get_key,
         ):
             transcription = await voice_handler._transcribe_audio(
                 b"audio-bytes",
@@ -364,7 +364,7 @@ class TestVoiceHandler:
         client_factory, requests = _recording_stt_client("custom transcript")
         with (
             patch("mindroom.voice.handler.httpx.AsyncClient", side_effect=client_factory),
-            patch("mindroom.voice.handler.get_api_key_for_service") as get_key,
+            patch("mindroom.credentials.sync.get_api_key_for_service") as get_key,
         ):
             transcription = await voice_handler._transcribe_audio(
                 b"audio-bytes",

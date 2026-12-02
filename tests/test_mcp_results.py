@@ -59,13 +59,12 @@ def test_tool_value_from_call_result_converts_text_images_and_resources() -> Non
     assert result.images[0].content == image_bytes
     attachments = [{"kind": "image", "mime_type": "image/png"}]
     assert client_tool_result(result) == {"content": result.content, "attachments": attachments}
-    with structured_tool_result():
-        assert client_tool_result(result) == {"content": {"ok": True}, "attachments": attachments}
+    assert client_tool_result(result, structured=True) == {"content": {"ok": True}, "attachments": attachments}
 
 
 @pytest.mark.parametrize("payload", [{}, {"items": [{"name": "café", "value": None}]}])
-def test_mcp_explicit_payload_is_only_projected_for_structured_calls(payload: dict[str, object]) -> None:
-    """Keep ordinary MCP presentation text, including a repeated JSON text block, unchanged."""
+def test_mcp_explicit_payload_requires_opt_in_at_projection(payload: dict[str, object]) -> None:
+    """Keep MCP presentation text unless the client explicitly asks for JSON, regardless of execution scope."""
     presentation = json.dumps(payload, sort_keys=True, ensure_ascii=True)
     blocks = [TextContent(type="text", text=presentation)]
     result = tool_value_from_call_result("demo", CallToolResult(content=blocks, structured_content=payload))
@@ -73,8 +72,10 @@ def test_mcp_explicit_payload_is_only_projected_for_structured_calls(payload: di
     assert result.structured_content == payload
     assert client_tool_result(result) == client_tool_result(text_only) == presentation
     with structured_tool_result():
-        assert client_tool_result(result) == payload
-        assert client_tool_result(text_only) == client_tool_result(presentation) == presentation
+        assert client_tool_result(result) == presentation
+    assert client_tool_result(result, structured=True) == payload
+    assert client_tool_result(text_only, structured=True) == presentation
+    assert client_tool_result(presentation, structured=True) == presentation
 
 
 def test_tool_value_from_call_result_raises_on_error() -> None:

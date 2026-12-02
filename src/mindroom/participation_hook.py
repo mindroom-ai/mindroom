@@ -16,6 +16,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.model_loop import EndRun, SendRequest
+from mindroom.ai_policy import AIPolicyError
 from mindroom.attachments.storage import (
     OMITTED_INLINE_FILES_HEADING,
     OMITTED_INLINE_FILES_PATTERN,
@@ -28,14 +29,14 @@ from mindroom.hooks.enrichment import render_transient_context
 from mindroom.json_utils import object_with_unique_keys
 from mindroom.judgment.state import JudgmentMessage
 from mindroom.llm.media import rendered_label
-from mindroom.llm.messages import Message, is_media_follow_up
+from mindroom.llm.messages import Message, is_consumable_runtime_event, is_media_follow_up, is_queued_notice_message
 from mindroom.llm.provider import complete, count_turn_usage
 from mindroom.logging_config import get_logger
 from mindroom.memory import strip_user_turn_time_prefix
 from mindroom.participation import PARTICIPATION_QUESTION, ParticipationDecision
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, RequestDecision
     from mindroom.llm.provider import ModelProvider
@@ -136,6 +137,8 @@ def _external_decision_messages(messages: Sequence[Message]) -> tuple[JudgmentMe
         and not message.is_turn_context
         and not is_compaction_summary(message)
         and not is_media_follow_up(message)
+        and not is_consumable_runtime_event(message)
+        and not is_queued_notice_message(message)
     ]
     # The judge reads the last eight messages, counting a run of agent messages, such as one reply's tool calls, as one.
     starts = [
@@ -188,7 +191,12 @@ def _external_decision_messages(messages: Sequence[Message]) -> tuple[JudgmentMe
     return tuple(projected)
 
 
-async def _request_decision(model: ModelProvider, gate: ParticipationGate, state: LoopState) -> ParticipationDecision:
+async def _request_decision(
+    model: ModelProvider,
+    gate: ParticipationGate,
+    state: LoopState,
+    judgment_model: Callable[[], Awaitable[ModelProvider]] | None,
+) -> ParticipationDecision:
     fallback = "no_judgment_backend"
     if gate.decider is not None:
         conversation = _external_decision_messages(state.messages)
@@ -198,13 +206,14 @@ async def _request_decision(model: ModelProvider, gate: ParticipationGate, state
             return outcome
         fallback = outcome
     logger.info("Participation judged", judge="reply_model", fallback=fallback)
-    return await _reply_model_decision(model, gate, state)
+    return await _reply_model_decision(model, gate, state, judgment_model)
 
 
 async def _reply_model_decision(
     model: ModelProvider,
     gate: ParticipationGate,
     state: LoopState,
+    judgment_model: Callable[[], Awaitable[ModelProvider]] | None,
 ) -> ParticipationDecision:
     prompt = _DECISION_INSTRUCTION
     if gate.instructions:
@@ -212,6 +221,8 @@ async def _reply_model_decision(
     decision_messages = [deepcopy(message) for message in state.messages]
     decision_messages.append(Message(role="user", content=render_transient_context([prompt])))
     try:
+        if judgment_model is not None:
+            model = await judgment_model()
         turn = await complete(
             model,
             replace(state.request(decision_messages), tool_choice="none"),
@@ -221,12 +232,19 @@ async def _reply_model_decision(
         if turn.tool_calls or not isinstance(turn.message.content, str):
             return ParticipationDecision(action="error", reason="invalid_decision")
         return parse_decision(turn.message.content)
+    except AIPolicyError:
+        return ParticipationDecision(action="error", reason="policy_blocked")
     except Exception as error:
         logger.exception("Participation decision failed", error_type=type(error).__name__)
         return ParticipationDecision(action="error", reason="decision_failed")
 
 
-def participation_hook(gate: ParticipationGate, model: ModelProvider) -> BeforeRequestHook:
+def participation_hook(
+    gate: ParticipationGate,
+    model: ModelProvider,
+    *,
+    judgment_model: Callable[[], Awaitable[ModelProvider]] | None = None,
+) -> BeforeRequestHook:
     """Return the pre-request hook that ends the run before its first request when the gate decides to stay silent.
 
     The gate decides once per reply, so the hook sends every later request unchecked. A cancelled decision keeps its
@@ -234,7 +252,7 @@ def participation_hook(gate: ParticipationGate, model: ModelProvider) -> BeforeR
     """
 
     async def hook(state: LoopState) -> RequestDecision:
-        if await gate.check(lambda: _request_decision(model, gate, state)):
+        if await gate.check(lambda: _request_decision(model, gate, state, judgment_model)):
             return SendRequest()
         return EndRun()
 

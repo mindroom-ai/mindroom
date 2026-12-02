@@ -13,11 +13,15 @@ from mindroom.llm.errors import ENCRYPTED_REPLAY_REJECTED, InvalidRequest, Provi
 from mindroom.llm.provider import NativeCompactionReplay
 from mindroom.llm.request_context import apply_request_headers, has_bound_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
-from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.native_compaction import native_compaction_route
 from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, cache_route_stamp, finished_turn
 from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
-from mindroom.providers.openai.adapter_common import SDKClients, request_settings, with_large_fields_untyped
+from mindroom.providers.openai.adapter_common import (
+    SDKClients,
+    request_settings,
+    uses_openai_local_tokenizer,
+    with_large_fields_untyped,
+)
 from mindroom.providers.openai.chat_wire import SDK_OPTION_KEYS
 from mindroom.providers.openai.codex_auth import codex_account_id, codex_session_headers
 from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
@@ -161,7 +165,12 @@ class ResponsesAdapter:
         """OpenAI's own endpoint and Codex serve OpenAI's models, which tiktoken counts; a proxy may serve any model."""
         return counter_for_model(
             self.identity,
-            local_encoder=self.identity.endpoint == OPENAI_BASE_URL_DEFAULT or self.wire.route == "codex",
+            local_encoder=uses_openai_local_tokenizer(
+                self.wire.route,
+                self.identity.id,
+                self.identity.endpoint,
+                chat=False,
+            ),
         )
 
     def native_compaction_settings(

@@ -331,7 +331,7 @@ async def test_dedicated_llm_uses_same_gate_without_calling_reply_model_for_deci
     judge = ScriptedModel([answer(json.dumps({"decision": approved}))])
     selected: list[str] = []
 
-    def load(_config: Config, _paths: object, model_name: str) -> ScriptedModel:
+    def load(_config: Config, _paths: object, model_name: str, **_kwargs: object) -> ScriptedModel:
         selected.append(model_name)
         return judge
 

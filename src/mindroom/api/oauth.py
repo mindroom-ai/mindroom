@@ -70,6 +70,7 @@ from mindroom.oauth.credential_lifecycle import (
     load_oauth_credentials_snapshot,
     load_oauth_credentials_status,
     oauth_account_label,
+    oauth_credentials_have_scopes,
     oauth_credentials_usable,
     oauth_verified_claim,
     refresh_oauth_credentials,
@@ -153,6 +154,8 @@ class OAuthStatusResponse(BaseModel):
     account_label: str | None = None
     hosted_domain: str | None = None
     capabilities: list[str] = Field(default_factory=list)
+    # Capabilities the connected grant lacks until the account reconnects, from the provider's optional scopes.
+    reconnect_to_enable: list[str] = Field(default_factory=list)
 
 
 class _UnknownOAuthProviderError(HTTPException):
@@ -309,6 +312,7 @@ async def _issue_authorization_url(
     agent_name: str | None,
     connect_target: OAuthConnectTarget | None = None,
     credential_service: str | None = None,
+    include_optional_scopes: bool = False,
 ) -> OAuthConnectResponse:
     conversation_context = None
     if connect_target is not None:
@@ -335,6 +339,7 @@ async def _issue_authorization_url(
             payload=payload,
             browser_user_required=connect_target is None or connect_target.binding.worker_scope != "shared",
             credential_service=credential_service,
+            include_optional_scopes=include_optional_scopes,
         )
 
 
@@ -395,6 +400,7 @@ async def _authorization_response(
     browser_user_required: bool = True,
     credential_service: str | None = None,
     group_members: Sequence[Mapping[str, str]] = (),
+    include_optional_scopes: bool = False,
 ) -> OAuthConnectResponse:
     """Issue the pending state of one authorization request and return the provider URL that carries it."""
     endpoints = await provider.runtime_endpoints(runtime_paths)
@@ -411,12 +417,14 @@ async def _authorization_response(
         opener_origin=_validated_opener_origin(request.headers.get("origin"), provider, runtime_paths),
         credential_service=credential_service,
         group_members=group_members,
+        include_optional_scopes=include_optional_scopes,
     )
     auth_url = await provider.authorization_uri_async(
         runtime_paths,
         endpoints,
         state=state,
         code_verifier=code_verifier,
+        include_optional_scopes=include_optional_scopes,
     )
     completion_origin = _oauth_success_origin(provider, runtime_paths)
     return OAuthConnectResponse(provider=provider.id, auth_url=auth_url, completion_origin=completion_origin)
@@ -881,9 +889,15 @@ async def connect(
     request: Request,
     _user: Annotated[AuthUser, Depends(verify_user)],
     agent_name: str | None = None,
+    include_optional_scopes: bool = False,
 ) -> OAuthConnectResponse:
     """Start a provider OAuth flow and return the external authorization URL."""
-    return await start_connect(request, provider_id, agent_name=agent_name)
+    return await start_connect(
+        request,
+        provider_id,
+        agent_name=agent_name,
+        include_optional_scopes=include_optional_scopes,
+    )
 
 
 async def start_connect(
@@ -892,6 +906,7 @@ async def start_connect(
     *,
     agent_name: str | None,
     credential_service: str | None = None,
+    include_optional_scopes: bool = False,
 ) -> OAuthConnectResponse:
     """Start the flow of the provider's connection for an authorized request, bound to its login.
 
@@ -904,6 +919,7 @@ async def start_connect(
         runtime_paths,
         agent_name=agent_name,
         credential_service=credential_service,
+        include_optional_scopes=include_optional_scopes,
     )
 
 
@@ -915,7 +931,7 @@ async def start_group_connect(
 ) -> OAuthConnectResponse:
     """Start one sign-in for consent group members of an authorized request, bound to its login.
 
-    The first member leads the request for every member's scopes, and its callback stores the account for each member.
+    The first member leads the request for every member's required scopes, and its callback stores the account for each member.
     """
     lead = oauth_consent_group_provider(members)
     runtime_paths = config_lifecycle.bind_current_request_snapshot(request).runtime_paths
@@ -938,6 +954,7 @@ async def authorize(
     request: Request,
     agent_name: str | None = None,
     connect_token: str | None = None,
+    include_optional_scopes: bool = False,
 ) -> Response:
     """Start a provider OAuth flow from a browser-openable MindRoom URL.
 
@@ -945,7 +962,13 @@ async def authorize(
     with the same status as the JSON error would have had.
     """
     try:
-        return await _authorize(provider_id, request, agent_name=agent_name, connect_token=connect_token)
+        return await _authorize(
+            provider_id,
+            request,
+            agent_name=agent_name,
+            connect_token=connect_token,
+            include_optional_scopes=include_optional_scopes,
+        )
     except HTTPException as exc:
         return _oauth_flow_error_response(exc, notice=_opener_notice(request, provider_id))
 
@@ -956,6 +979,7 @@ async def _authorize(
     *,
     agent_name: str | None,
     connect_token: str | None,
+    include_optional_scopes: bool = False,
 ) -> Response:
     provider, runtime_paths = _load_provider(request, provider_id)
     connect_target = None
@@ -964,6 +988,8 @@ async def _authorize(
             connect_target = lookup_oauth_connect_token(provider, runtime_paths, connect_token)
         except OAuthProviderError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if include_optional_scopes != connect_target.include_optional_scopes:
+            raise HTTPException(status_code=400, detail="OAuth link scope selection does not match this request")
     if connect_target is None or connect_target.binding.worker_scope != "shared":
         login_redirect = await _require_oauth_browser_user(request, link=connect_target is not None)
         if login_redirect is not None:
@@ -974,6 +1000,7 @@ async def _authorize(
         runtime_paths,
         agent_name=agent_name,
         connect_target=connect_target,
+        include_optional_scopes=include_optional_scopes,
     )
     if connect_token and connect_target is not None:
         try:
@@ -1133,14 +1160,37 @@ async def success(
     return _oauth_success_response(provider, _validated_opener_origin(opener_origin, provider, runtime_paths))
 
 
-def _oauth_success_response(provider: OAuthProvider, opener_origin: str | None) -> HTMLResponse:
-    """Render a browser-readable OAuth completion response that also tells the popup's opener."""
+def _oauth_success_response(
+    provider: OAuthProvider,
+    opener_origin: str | None,
+    *,
+    missing_capabilities: tuple[str, ...] = (),
+) -> HTMLResponse:
+    """Render the OAuth outcome, leaving the page open when optional capabilities are missing."""
+    message = f"{provider.display_name} is connected. You can close this window."
+    if missing_capabilities:
+        message = (
+            f"{provider.display_name} is connected, but {', '.join(missing_capabilities)} access was not granted. "
+            "You can close this window and retry to grant it."
+        )
     return _oauth_browser_page(
         f"{provider.display_name} connected",
-        f"{provider.display_name} is connected. You can close this window.",
+        message,
         tone="success",
-        script=_opener_notice_script(_OpenerNotice(provider.id, opener_origin), "connected"),
+        script=_opener_notice_script(
+            _OpenerNotice(provider.id, opener_origin),
+            "connected",
+            auto_close=not missing_capabilities,
+        ),
     )
+
+
+@dataclass(frozen=True)
+class _SingleCallbackOutcome:
+    """What a single-provider sign-in stored and how it started."""
+
+    dashboard_flow: bool
+    missing_capabilities: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1204,11 +1254,8 @@ async def _store_callback_credentials(
     *,
     code: str,
     state: str,
-) -> bool | _GroupCallbackOutcome:
-    """Resolve and store one callback's exact credential target, or each member's for a consent group sign-in.
-
-    Returns a consent group's outcome, else whether the flow started on the dashboard rather than from a chat link.
-    """
+) -> _SingleCallbackOutcome | _GroupCallbackOutcome:
+    """Resolve and store one callback's exact credential target, or each member's for a consent group sign-in."""
     pending = consume_pending_oauth_request(request, provider.id, state)
     if pending.credential_service is not None:
         provider = replace(provider, credential_service=pending.credential_service)
@@ -1248,19 +1295,27 @@ async def _store_callback_credentials(
         target = None
         context = _conversation_context_from_pending_payload(request, provider, runtime_paths, pending.payload)
 
-    async def verify_and_store() -> None:
+    async def verify_and_store() -> dict[str, object]:
         if target is not None:
             await _verify_pending_target_binding(provider, pending.payload, target)
-        await exchange_and_store_oauth_credentials(
+        return await exchange_and_store_oauth_credentials(
             context,
             code,
             pending.code_verifier,
             token_url=token_url,
             expected_connection_generation=_pending_connection_generation(pending.payload),
+            include_optional_scopes=pending.include_optional_scopes,
         )
 
-    await run_coroutine_until_complete(verify_and_store())
-    return not conversation_flow
+    published = await run_coroutine_until_complete(verify_and_store())
+    missing_capabilities = ()
+    if pending.include_optional_scopes:
+        missing_capabilities = tuple(
+            capability
+            for scope, capability in provider.optional_scopes.items()
+            if not oauth_credentials_have_scopes(published, (scope,))
+        )
+    return _SingleCallbackOutcome(dashboard_flow=not conversation_flow, missing_capabilities=missing_capabilities)
 
 
 async def _store_group_credentials(
@@ -1291,7 +1346,7 @@ async def _complete_oauth_callback(
     *,
     code: str,
     state: str,
-) -> bool | _GroupCallbackOutcome:
+) -> _SingleCallbackOutcome | _GroupCallbackOutcome:
     """Store callback credentials and map failures to the public OAuth boundary."""
     try:
         return await _store_callback_credentials(
@@ -1307,7 +1362,7 @@ async def _complete_oauth_callback(
         raise
     except OAuthCredentialConflictError:
         raise
-    except OAuthClaimValidationError as exc:
+    except (OAuthClaimValidationError, OAuthUserFacingError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except OAuthProviderError as exc:
         logger.warning(
@@ -1374,9 +1429,8 @@ async def _handle_callback(provider_id: str, request: Request, notice: _OpenerNo
     opener_origin = notice.opener_origin if notice is not None else None
     if isinstance(completed, _GroupCallbackOutcome):
         return _group_callback_response(completed, _OpenerNotice(provider.id, opener_origin))
-    dashboard_flow = completed
-    if not dashboard_flow:
-        return _oauth_success_response(provider, opener_origin)
+    if not completed.dashboard_flow or completed.missing_capabilities:
+        return _oauth_success_response(provider, opener_origin, missing_capabilities=completed.missing_capabilities)
     return RedirectResponse(url=_success_redirect_url(provider, runtime_paths, opener_origin))
 
 
@@ -1532,6 +1586,13 @@ async def connection_status(
         account_label=oauth_account_label(credentials),
         hosted_domain=oauth_verified_claim(credentials, "hd"),
         capabilities=list(provider.status_capabilities),
+        reconnect_to_enable=[
+            capability
+            for scope, capability in provider.optional_scopes.items()
+            if credentials_usable
+            and not has_service_account_config
+            and not oauth_credentials_have_scopes(credentials, (scope,))
+        ],
     )
 
 

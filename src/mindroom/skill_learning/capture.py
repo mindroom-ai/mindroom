@@ -14,22 +14,24 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import LoopEndHook, LoopState
+    from mindroom.config.main import Config
     from mindroom.llm.provider import ModelProvider, ModelRequest
-    from mindroom.tool_system.tool_function import ToolFunction
 
 
 @dataclass(frozen=True)
 class CapturedRequest:
     """One run's last model request, its messages continued with the model's final answer.
 
-    ``functions`` are the run's offered functions, whose policy says which of the request's tools wait for a decision.
+    ``config`` is the snapshot that built the response's provider.
+    ``awaiting_decision`` names the offered tools that would wait for human approval.
     """
 
     model: ModelProvider
     model_name: str
+    config: Config
     run_id: str
     request: ModelRequest
-    functions: tuple[ToolFunction, ...]
+    awaiting_decision: frozenset[str]
 
 
 @dataclass
@@ -44,6 +46,7 @@ def capture_final_request(
     model: ModelProvider,
     *,
     model_name: str,
+    config: Config,
 ) -> LoopEndHook:
     """Return the loop-end hook that records one primary attempt's final request for the skill review.
 
@@ -59,9 +62,12 @@ def capture_final_request(
         capture.latest = CapturedRequest(
             model=model,
             model_name=model_name,
+            config=config,
             run_id=state.run.run_id,
             request=replace(request, messages=messages),
-            functions=tuple(state.offered.functions.values()),
+            awaiting_decision=frozenset(
+                function.name for function in state.offered.functions.values() if function.gate is not None
+            ),
         )
 
     return record

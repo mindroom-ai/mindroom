@@ -52,7 +52,7 @@ async def chunk_contexts(
     chunks: Sequence[str],
 ) -> list[str]:
     """Return one short context per chunk of one document, in order; the first failed model call raises."""
-    provider = provider_registry.build_model_provider(config, runtime_paths, model_name)
+    provider = provider_registry.build_model_provider(config, runtime_paths, model_name, purpose="memory")
     document = "\n".join(chunks)
     starts = [0, *accumulate(len(chunk) + 1 for chunk in chunks[:-1])]
     slots = asyncio.Semaphore(_CONCURRENCY)

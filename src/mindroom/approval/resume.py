@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import ApprovalCall
+    from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import HistoryScope, ResolvedHistorySettings, ResolvedReplayPlan
     from mindroom.llm.events import RunEvent
     from mindroom.llm.messages import Message
@@ -233,6 +234,7 @@ class ResumeRunner:
     model_name: str
     storage: RunStorage
     user_id: str | None
+    turn_recorder: TurnRecorder | None = None
     steering: bool = False
     """Whether the resumed run owns its reply, as a top-level approval's does; a delegated child's does not."""
     checkpoints: bool = False
@@ -265,6 +267,7 @@ class ResumeRunner:
                 storage=self.storage,
                 replay_plan=self._replay_plan,
                 prompt_id=None,
+                turn_recorder=self.turn_recorder,
                 checkpoints=self.checkpoints,
                 on_usage_updated=_note_usage if on_usage is not None else None,
                 pruned_tool_output_version=offered_tool_output_version(self.build.spec),

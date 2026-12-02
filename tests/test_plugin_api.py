@@ -333,7 +333,7 @@ _SIGNATURES = {
         "requester_scoped_credentials, tool_config_oauth_fallback_fields, allowed_email_domains, "
         "allowed_hosted_domains, allowed_email_domains_env, allowed_hosted_domains_env, status_capabilities, "
         "token_parser, token_exchanger, claim_validator, runtime_bootstrapper, account_claims_reader, "
-        "legacy_credentials, consent_group)"
+        "legacy_credentials, consent_group, optional_scopes)"
     ),
     "PluginContext": "(plugin_name, runtime_paths)",
     "PluginLifecycle": "(plugin_name, process_state)",
@@ -424,7 +424,7 @@ _SIGNATURES = {
     "atlassian_connection_oauth_provider": "(connection)",
     "automation": "(name, *, requires_file_memory)",
     "automation_threads": "(runtime_paths)",
-    "build_model_provider": "(config, runtime_paths, model_name, *, execution_identity)",
+    "build_model_provider": "(config, runtime_paths, model_name, *, execution_identity, purpose)",
     "build_oauth_connect_instruction": "(provider, connect_url)",
     "complete_prompt": "(provider, prompt, *, instructions, schema, overrides, run_id)",
     "config_plugins": "(config, runtime_paths)",
@@ -453,7 +453,7 @@ _SIGNATURES = {
     "is_human_user": "(user_id, config, runtime_paths)",
     "is_platform_administrator": "(user_id, config, runtime_paths)",
     "load_worker_target": "(data)",
-    "oauth_connect_url": "(provider, runtime_paths, *, worker_target)",
+    "oauth_connect_url": "(provider, runtime_paths, *, worker_target, include_optional_scopes)",
     "oauth_runtime_bootstrapper": "(config)",
     "open_directory_within_root": "(root, relative_path, *, create, mode)",
     "read_regular_file_within_root": "(root, relative_path, *, max_bytes, truncate)",
@@ -462,7 +462,8 @@ _SIGNATURES = {
     "register_google_workspace_tools": "(workspace)",
     "register_tool_with_metadata": (
         "(*, name, display_name, description, category, status, setup_type, default_execution_target, "
-        "requires_primary_runtime, consumes_workspace_paths, file_access, executes_code, requires_room_context, "
+        "requires_primary_runtime, consumes_workspace_paths, file_access, executes_code, ai_service_tool, "
+        "requires_room_context, "
         "requires_conversation, icon, icon_color, config_fields, agent_override_fields, authored_override_validator, "
         "dependencies, auth_provider, oauth_fallback_fields, docs_url, helper_text, function_names, workspace_writers, "
         "approval_aliases, action_scoped_grants, retired_functions, worker_inert_agent_functions, "
@@ -809,7 +810,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 48), "7529f45e2bffde29fe50a64cb8f7a9fda9168be47209b153157e2ae9a7e422a8")
+_PINNED_VERSION = ((1, 50), "b14292d1e1cd2fa0aa4c73191bd57fccbb10c5df2cd385e383d58843b89380f8")
 
 
 def _is_enum(obj: object) -> bool:

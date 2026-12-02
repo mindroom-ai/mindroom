@@ -1,7 +1,7 @@
 # Configuration
 
 MindRoom is configured through one `config.yaml` file, optionally split across included files, plus environment variables.
-This page covers where the file lives, a minimal working configuration, which page owns each top-level section, splitting the file, built-in prompt overrides, and the environment variable reference.
+This page covers where the file lives, a minimal working configuration, which page owns each top-level section, AI policy, splitting the file, built-in prompt overrides, and the environment variable reference.
 
 ## Configuration File
 
@@ -56,6 +56,7 @@ Keep `models.default` configured, because room topic generation and automatic th
 | --- | --- | --- |
 | `agents` | Individual AI agents | [Agents](https://docs.mindroom.chat/configuration/agents/) |
 | `models` | Model providers and IDs | [Models](https://docs.mindroom.chat/configuration/models/) |
+| `ai_policy` | Allow AI destinations by trust tag and purpose | [AI Policy](#ai-policy-ai_policy) |
 | `teams` | Multi-agent collaboration | [Teams](https://docs.mindroom.chat/configuration/teams/) |
 | `router` | Message routing | [Router](https://docs.mindroom.chat/configuration/router/) |
 | `judgments` | Named decision backends shared by routing, agent features, contact checks, and trigger triage | [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/) |
@@ -92,6 +93,45 @@ Keep `models.default` configured, because room topic generation and automatic th
 | `mindroom_user` | Internal MindRoom user account | [Internal User](https://docs.mindroom.chat/matrix/#internal-user) |
 
 Tools that stay out of the model's context until the agent searches for them are configured as described in [Dynamic Tools](https://docs.mindroom.chat/tools/dynamic-tools/), and skills in [Skills](https://docs.mindroom.chat/skills/).
+
+## AI Policy (`ai_policy`)
+
+Use `ai_policy` to limit which configured AI destinations MindRoom can use for each purpose.
+**Tags are operator trust labels that attest to a configured destination, not a hostname firewall.**
+For example, to use local Ollama models for replies and semantic memory while blocking external AI-service tools, add the following to your configuration and make both models available in Ollama:
+
+```yaml
+models:
+  default:
+    provider: ollama
+    id: qwen3.8:27b
+    tags: [local]
+
+memory:
+  backend: file
+  search:
+    mode: semantic
+  embedder:
+    provider: ollama
+    config:
+      model: nomic-embed-text
+      host: http://localhost:11434
+    tags: [local]
+
+ai_policy:
+  default: [local]
+  purposes:
+    ai_tool: []
+```
+
+Omit `ai_policy` to leave it off and unrestricted.
+When present, `default` is required: `"any"` is unrestricted (use it with at least one `purposes` entry), `[]` denies all, and `[tag, ...]` allows destinations with at least one matching tag.
+**`purposes.<purpose>` replaces `default` rather than extending it.**
+For an emergency stop, set `default: []` and remove any purpose overrides.
+
+The purposes are `chat` (including history compaction), `routing`, `judgment`, `summary`, `memory`, `embedding`, `rerank`, `speech`, and `ai_tool`.
+Use `ai_policy.tool_tags` to assign tags by toolkit name for external AI-service tools, such as `tool_tags: {gemini: [approved-cloud]}`.
+Run [`mindroom config ai-policy --strict`](https://docs.mindroom.chat/cli/#config-ai-policy) to check the configured destinations offline before applying the policy.
 
 ## Splitting the Configuration Into Multiple Files
 

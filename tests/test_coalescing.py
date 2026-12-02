@@ -2479,7 +2479,7 @@ async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_reque
     addressing: bool | None,
     active_requester_id: str | None,
 ) -> None:
-    """A handoff releases interruption notices, not the live indicators for the still-queued follow-ups."""
+    """A handoff disarms still-queued follow-ups without clearing their live indicators."""
     room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")
     key = active_follow_up_coalescing_key(room.room_id, "$thread")
     target = MessageTarget.resolve(room.room_id, key.thread_id, "$active")
@@ -2491,7 +2491,9 @@ async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_reque
     during_bob: list[tuple[dict[str, str], ...]] = []
 
     async def dispatch_batch(batch: PreparedTurn) -> None:
-        for notice in (*batch.queued_follow_up_notices, *batch.notices):
+        for notice in batch.queued_follow_up_notices:
+            notice.disarm()
+        for notice in batch.notices:
             notice.release()
         if batch.handled_turn.source_event_ids == ("$bob",):
             conversation.bind_active_requester(bob)
@@ -2504,7 +2506,6 @@ async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_reque
         is_shutting_down=lambda: False,
         wait_for_thread_response_idle=lifecycle.wait_for_thread_idle,
     )
-    lifecycle.queued_follow_up_notices = gate.queued_follow_up_notices
     snapshot = lifecycle.pending_mid_turn_callback(target)
     assert snapshot is not None
     for event_id, requester, send_mode, mentions in (
@@ -2549,7 +2550,7 @@ async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_reque
     if judge is not None:
         judge.report_stop()
     conversation.mid_turn_gate = None
-    conversation.bind_active_requester(None)  # The active reply clears this before the coalescer releases notices.
+    conversation.bind_active_requester(None)  # The active reply clears this before dispatch disarms notices.
     lifecycle._release_approval_hold("approval")
     await gate.drain_all()
 
@@ -2566,7 +2567,7 @@ async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_reque
 
 @pytest.mark.asyncio
 async def test_requester_turn_carries_no_queued_follow_up_notices() -> None:
-    """Only an active response's follow-up batch releases the notices of what still waits behind it."""
+    """Only an active response's follow-up batch disarms notices of what still waits behind it."""
     key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@alice:localhost"))
     room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")
     flushed: list[tuple[QueuedHumanNoticeReservation, ...]] = []

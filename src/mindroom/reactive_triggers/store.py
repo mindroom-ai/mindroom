@@ -194,7 +194,7 @@ class ReactiveTriggerStore:
         if control_root is None:
             msg = "Reactive trigger store requires primary control state"
             raise ReactiveTriggerStoreError(msg)
-        self._db_path = control_root / _DB_FILENAME
+        self._db_path = reactive_trigger_db_path(control_root)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize_database()
 
@@ -1443,6 +1443,29 @@ class ReactiveTriggerStore:
     def _write_transaction(self) -> Iterator[sqlite3.Connection]:
         with closing(_connect(self._db_path)) as conn, begun(conn, write=True):
             yield conn
+
+
+def reactive_trigger_db_path(control_state_root: Path) -> Path:
+    """Return the reactive trigger database path without opening it."""
+    return control_state_root / _DB_FILENAME
+
+
+def active_triage_judgments(control_state_root: Path) -> dict[str, str | None] | None:
+    """Read active triage aliases without creating or migrating a database; None means unreadable."""
+    path = reactive_trigger_db_path(control_state_root)
+    try:
+        if not path.is_file():
+            return {}
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0)) as conn:
+            rows = conn.execute(
+                "SELECT trigger_id, json_extract(spec_json, '$.triage.judgment') FROM reactive_triggers "
+                "WHERE enabled = 1 AND (expires_at IS NULL OR expires_at > ?) "
+                "AND json_type(spec_json, '$.triage') = 'object' ORDER BY trigger_id",
+                (time.time(),),
+            )
+            return dict(rows)
+    except (sqlite3.Error, OSError):
+        return None
 
 
 def _read_schema_version(conn: sqlite3.Connection) -> int | None:

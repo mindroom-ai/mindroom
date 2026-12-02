@@ -40,7 +40,7 @@ from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings
 from mindroom.providers.identity import model_identity
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import provider_route
-from mindroom.providers.openai.adapter_common import SDKClients
+from mindroom.providers.openai.adapter_common import SDKClients, uses_openai_local_tokenizer
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.chat_wire import ChatWire, deepseek_request_thinks
 from mindroom.providers.openai.codex_auth import CODEX_BASE_URL, CodexAuthError, borrow_codex_key
@@ -78,6 +78,7 @@ __all__ = [
     "ProviderRuntime",
     "accepted_extra_kwargs",
     "build_provider",
+    "configured_openai_local_tokenizer",
 ]
 
 logger = get_logger(__name__)
@@ -293,6 +294,19 @@ def _route_base_url(
     if route_key == "cerebras":
         return f"{(configured or CEREBRAS_HOST_DEFAULT).rstrip('/')}/v1"
     return configured or route.base_url or ""
+
+
+def configured_openai_local_tokenizer(model: ModelConfig, model_id: str, runtime_paths: RuntimePaths) -> bool:
+    """Make the same tokenizer decision for a model whose adapter has not been built."""
+    route = provider_route(model.provider)
+    if route not in OPENAI_FAMILY_PROVIDERS:
+        return False
+
+    def resolve_endpoint() -> str:
+        extra = model.extra_kwargs or {}
+        return _route_base_url(route, extra.get("client_params"), extra.get("base_url"), runtime_paths).rstrip("/")
+
+    return uses_openai_local_tokenizer(route, model_id, resolve_endpoint, chat=model.api != "responses")
 
 
 def _keyed_client_factory(

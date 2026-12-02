@@ -35,8 +35,9 @@ from mindroom.constants import (
 from mindroom.delegation.cost import receive_subagent_cost, stored_receipts
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, recover_interrupted_turn
 from mindroom.llm.errors import ProviderError
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import EMPTY_META, Message, MessageMeta
 from mindroom.llm.runs import RunStatus, TeamRunRecord
+from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.providers.identity import model_identity
 from mindroom.response_turn import CompletedApprovalRun, ResponsePausedForApproval, build_matrix_run_metadata
 from mindroom.timing import DispatchPipelineTiming
@@ -131,22 +132,44 @@ def _failing(message: str) -> list[ScriptStep]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wake_folded", [False, True], ids=["original", "folded"])
 async def test_an_empty_completed_attempt_is_left_out_of_history_and_retried_once_under_a_run_id_of_its_own(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    wake_folded: bool,
 ) -> None:
     """The empty run is never stored; the retry is a fresh model request the pipeline timing marks.
 
     The retry's run is the turn's final run, which the turn's record and its run metadata name.
     """
-    team = _team(tmp_path, monkeypatch, leader=[answer(""), answer("Recovered answer")])
+
+    async def record_fold() -> None:
+        # Exercise the retry envelope with the state a committed fold leaves on the turn.
+        team.recorder.record_folded_tool_calls((), prompt_folded=wake_folded)
+
+    team = _team(tmp_path, monkeypatch, leader=[[Await(record_fold), *answer("")], answer("Recovered answer")])
     timing = DispatchPipelineTiming(source_event_id=EVENT_ID, room_id=ROOM_ID)
     run_metadata: dict[str, Any] = {}
 
-    text = await team.respond(pipeline_timing=timing, run_metadata_collector=run_metadata)
+    text = await team.respond(
+        message=BACKGROUND_JOBS_FOLLOW_UP_PROMPT if wake_folded else "Hello",
+        prompt_meta=MessageMeta(runtime_event="wake") if wake_folded else EMPTY_META,
+        current_timestamp_ms=1_765_000_000_000,
+        pipeline_timing=timing,
+        run_metadata_collector=run_metadata,
+    )
 
     assert text.endswith("Recovered answer")
-    assert len(team.models["default"].requests) == 2
+    first, retry = team.models["default"].requests
+    first_prompt = first.messages[-1].get_content_string()
+    expected_retry = first_prompt.replace(
+        BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
+        "[SYSTEM NOTICE - EMPTY RESPONSE RETRY] Continue and complete your reply from the compacted history above.",
+    )
+    assert f'event_id="{EVENT_ID}"' in first_prompt
+    assert 'ts="' in first_prompt
+    assert retry.messages[-1].get_content_string() == expected_retry
+    assert retry.messages[-1].meta == EMPTY_META
     [run_id] = _team_run_ids(team)
     assert run_id != "run-1"
     assert (team.recorder.outcome, team.recorder.run_id) == ("completed", run_id)

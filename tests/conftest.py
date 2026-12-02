@@ -99,6 +99,7 @@ from mindroom.coalescing.batch import PendingEvent
 from mindroom.coalescing.gate import CoalescingDrainResult
 from mindroom.command_turn_executor import CommandTurnExecutor
 from mindroom.config import runtime as config_runtime
+from mindroom.config.ai_policy import AIPurpose
 from mindroom.config.load_attempt import ConfigLoad
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
@@ -3696,6 +3697,7 @@ def install_model_providers(monkeypatch: pytest.MonkeyPatch, providers: Mapping[
         paths: RuntimePaths,
         model_name: str = "default",
         *,
+        purpose: AIPurpose = "chat",
         execution_identity: "ToolExecutionIdentity | None" = None,
     ) -> "ModelProvider":
         if model_name in providers:
@@ -3703,7 +3705,7 @@ def install_model_providers(monkeypatch: pytest.MonkeyPatch, providers: Mapping[
         if earlier is _REAL_BUILD_MODEL_PROVIDER:
             msg = f"no provider installed for model {model_name!r}"
             raise LookupError(msg)
-        return earlier(config, paths, model_name, execution_identity=execution_identity)
+        return earlier(config, paths, model_name, execution_identity=execution_identity, purpose=purpose)
 
     monkeypatch.setattr(provider_registry, "build_model_provider", build)
 

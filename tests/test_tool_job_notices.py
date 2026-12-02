@@ -4,27 +4,42 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Never
+from unittest.mock import AsyncMock, call
 
 import pytest
 
 from mindroom import ai
+from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
+from mindroom.delegation.parent_updates import (
+    PARENT_CHANNEL_KEY,
+    ParentChannelState,
+    record_parent_update,
+    render_parent_handoff,
+    serialize_parent_channel,
+)
+from mindroom.history.summary_input import build_summary_input
 from mindroom.history.turn_recorder import TurnRecorder
+from mindroom.llm.messages import Message
+from mindroom.llm.runs import RunRecord
 from mindroom.prompts import BACKGROUND_JOBS_ENDED_NOTICE
 from mindroom.response_turn import TurnContinuationRunState
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.token_counting.counts import utf8_byte_bound
 from mindroom.tool_jobs.consumption import set_consumption_storage
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.notices import (
     JobNotices,
     _job_notice_text,
-    _turn_start_job_note,
-    append_turn_start_job_note,
+    clear_turn_start_job_notes,
     job_notice_context,
+    job_notice_hook,
+    turn_start_job_context_messages,
 )
 from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -46,10 +61,9 @@ from tests.tool_job_helpers import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
     from pathlib import Path
+    from typing import Literal
 
     from mindroom.agent_modes import AgentMode
-    from mindroom.hooks.types import EnrichmentItem
-    from mindroom.llm.runs import RunRecord
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.runtime import ToolJobRuntime
@@ -137,6 +151,14 @@ def _tool_results(record: RunRecord) -> list[str]:
     return [str(message.content) for message in record.messages or [] if message.role == "tool"]
 
 
+async def _after_tool_batch_notice(context: ToolRuntimeContext) -> str:
+    """Return the notice appended to a tool result in a fresh notice scope."""
+    result = Message(role="tool", content="tool output")
+    with tool_runtime_context(context), job_notice_context(JobNotices()):
+        await job_notice_hook(context.recipient)([result], [result])
+    return result.get_content_string()
+
+
 @pytest.mark.asyncio
 async def test_jobs_that_end_between_steps_are_reported_once_together(tmp_path: Path) -> None:
     """Two jobs ending during one tool call make one notice on its result, and the next result has none."""
@@ -192,7 +214,8 @@ async def test_a_tool_call_that_ends_the_reply_leaves_its_ended_jobs_for_the_nex
         assert _tool_results(response) == ["switched"]
         assert not (await lookup(conversation.runtime, "job_a", owner=conversation.owner, depth=0)).consumed
         with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
-            assert "`job_a` (tool_job_a) cancelled" in str(await _turn_start_job_note())
+            [note] = await turn_start_job_context_messages()
+            assert "`job_a` (tool_job_a) cancelled" in note.get_content_string()
     finally:
         await conversation.runtime.shutdown()
 
@@ -302,13 +325,116 @@ async def test_a_turn_starts_with_a_note_for_jobs_that_ended_before_it(tmp_path:
         await conversation.cancel("cancelled")
         notices = JobNotices()
         with tool_runtime_context(conversation.context), job_notice_context(notices):
-            note = await _turn_start_job_note()
-            assert note is not None
-            assert "`finished`" in note
-            assert "`cancelled` (tool_cancelled) cancelled" in note
+            [note] = await turn_start_job_context_messages()
+            assert "`finished`" in note.get_content_string()
+            assert "`cancelled` (tool_cancelled) cancelled" in note.get_content_string()
             # Every attempt of the reply opens with the same note, which its tool results then do not repeat.
-            assert await _turn_start_job_note() == note
+            [retry] = await turn_start_job_context_messages()
+            assert retry.content == note.content
         assert notices.noticed == {"finished", "cancelled"}
+    finally:
+        await conversation.runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_background_job_handoffs_survive_an_oversized_summary_input_in_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Oversized routine updates cannot bury a later blocker or reorder the parent's notices."""
+    conversation = await _conversation(tmp_path)
+    context = replace(conversation.context, storage_path=tmp_path)
+    try:
+        await conversation.start("finished")
+        await conversation.end("finished")
+        job = await lookup(conversation.runtime, "finished", owner=conversation.owner, depth=0)
+        report_path = tmp_path / "report.txt"
+        report_path.write_text("Work in progress", encoding="utf-8")
+        report = register_local_attachment(
+            tmp_path,
+            report_path,
+            kind="file",
+            room_id=context.room_id,
+            thread_id=context.resolved_thread_id,
+        )
+        assert report is not None
+        progress = [f"Progress {index}: ".ljust(4_000, "x") for index in range(4)]
+        blockers = ("Need permission to proceed.", "Please choose a destination.", "Missing input file.")
+        later_update = "Prepared everything else."
+        channels: tuple[list[tuple[Literal["update", "blocker"], str]], ...] = (
+            [*(("update", line) for line in progress), *(("blocker", line) for line in blockers[:2])],
+            [("blocker", blockers[2]), ("update", later_update)],
+        )
+        subagents = []
+        for index, updates in enumerate(channels, start=1):
+            state = ParentChannelState()
+            for kind, text in updates:
+                state, _ = record_parent_update(
+                    state,
+                    message=text,
+                    attachment_ids=[report.attachment_id] if text == blockers[0] else [],
+                    kind=kind,
+                    created_at="now",
+                )
+            assert render_parent_handoff(state.updates, []).splitlines()[1:] == [
+                f"- {kind}: {text}" for kind, text in updates
+            ]
+            subagents.append(
+                replace(
+                    job,
+                    job_id=f"job_{index}",
+                    adapter={
+                        "child": {"subagent_id": f"child_{index}"},
+                        PARENT_CHANNEL_KEY: serialize_parent_channel(state),
+                    },
+                ),
+            )
+        runtime = SimpleNamespace(
+            active_parent_update_jobs=AsyncMock(return_value=subagents),
+            acknowledge_parent_updates=AsyncMock(),
+            stopped_by_restart=lambda _key: (),
+        )
+        monkeypatch.setattr("mindroom.tool_jobs.notices.current_conversation", lambda: (runtime, None))
+
+        with tool_runtime_context(context), job_notice_context(JobNotices()):
+            handoffs = await turn_start_job_context_messages()
+
+        ended = "`finished` (tool_finished) completed"
+        expected = (ended, "\n".join(f"- update: {line}" for line in progress), *blockers, later_update)
+        handoff_texts = [handoff.get_content_string() for handoff in handoffs]
+        assert len(handoff_texts) == len(expected)
+        assert all(text in handoff for handoff, text in zip(handoff_texts, expected))
+        assert [i for i, text in enumerate(handoff_texts) if report.attachment_id in text] == [2]
+        assert context.runtime_attachment_ids == [report.attachment_id]
+        assert runtime.acknowledge_parent_updates.await_args_list == [call("job_1", 6), call("job_2", 2)]
+
+        # When the same unread updates arrive mid-turn, each subagent instead has one heading on the tool result.
+        text = await _after_tool_batch_notice(context)
+        assert [line for line in text.splitlines() if line.startswith("Running subagent")] == [
+            "Running subagent `child_1`, job `job_1` (tool_finished):",
+            "Running subagent `child_2`, job `job_2` (tool_finished):",
+        ]
+
+        # Mid-turn compaction snapshots each folded message in a separate run and sizes as many as fit at a time.
+        pending = [RunRecord(run_id=f"folded-{i}", messages=[handoff]) for i, handoff in enumerate(handoffs)]
+        history_settings = context.config.resolve_scope("leader").history_settings
+        chunks = []
+        while pending:
+            chunk, included = build_summary_input(
+                previous_summary=None,
+                compacted_runs=pending,
+                max_input_tokens=4096,
+                history_settings=history_settings,
+                token_estimator=utf8_byte_bound,
+            )
+            assert included
+            chunks.append(chunk)
+            del pending[: len(included)]
+        summary = "\n".join(chunks)
+        assert "Run truncated to fit compaction budget." in summary
+        assert BACKGROUND_JOBS_ENDED_NOTICE in summary
+        offsets = [summary.index(text) for text in (ended, "Progress 0:", *blockers, later_update)]
+        assert offsets == sorted(offsets)
     finally:
         await conversation.runtime.shutdown()
 
@@ -333,9 +459,8 @@ async def test_an_interrupted_job_is_noted_as_one_that_may_have_partly_run(tmp_p
         )
         await wait_for_status(conversation.runtime, "work", "interrupted")
         with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
-            note = await _turn_start_job_note()
-        assert note is not None
-        assert "`work` (tool_work) interrupted; it may have partly run" in note
+            [note] = await turn_start_job_context_messages()
+        assert "`work` (tool_work) interrupted; it may have partly run" in note.get_content_string()
     finally:
         await conversation.runtime.shutdown()
 
@@ -353,9 +478,9 @@ async def test_a_noticed_cancellation_waits_for_collect_like_a_finished_job(tmp_
         await conversation.start("cancelled")
         await conversation.cancel("cancelled")
         with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
-            note = str(await _turn_start_job_note())
-        assert 'job(action="collect")' in note
-        assert "cancelled jobs" not in note.lower()
+            [note] = await turn_start_job_context_messages()
+        assert 'job(action="collect")' in note.get_content_string()
+        assert "cancelled jobs" not in note.get_content_string().lower()
         assert not (await lookup(conversation.runtime, "cancelled", owner=conversation.owner, depth=0)).consumed
         assert not (await lookup(conversation.runtime, "finished", owner=conversation.owner, depth=0)).consumed
     finally:
@@ -375,7 +500,7 @@ async def test_no_notice_without_a_running_turn_context(tmp_path: Path) -> None:
         )
         assert _tool_results(response) == ["ended"]
         with tool_runtime_context(conversation.context):
-            assert await _turn_start_job_note() is None
+            assert await turn_start_job_context_messages() == ()
     finally:
         await conversation.runtime.shutdown()
 
@@ -389,23 +514,24 @@ async def test_every_attempt_of_a_reply_opens_with_the_same_note(tmp_path: Path)
         await conversation.end("finished")
 
         @owned_tool_execution(enabled=always_owned)
-        async def blocking() -> list[tuple[EnrichmentItem, ...]]:
-            return [await append_turn_start_job_note(()) for _attempt in range(2)]
+        async def blocking() -> list[tuple[Message, ...]]:
+            return [await turn_start_job_context_messages() for _attempt in range(2)]
 
         @owned_tool_execution(enabled=always_owned)
-        async def streaming() -> AsyncIterator[tuple[EnrichmentItem, ...]]:
+        async def streaming() -> AsyncIterator[tuple[Message, ...]]:
             for _attempt in range(2):
-                yield await append_turn_start_job_note(())
+                yield await turn_start_job_context_messages()
 
         with tool_runtime_context(conversation.context):
-            first, retry = await blocking()
+            [first], [retry] = await blocking()
             streamed = [items async for items in streaming()]
-        assert first == retry
-        assert [item.key for item in first] == ["background_jobs"]
-        assert "`finished`" in first[0].text
-        assert not first[0].persist
+        assert first.is_turn_context
+        assert first.meta.runtime_event == "handoff"
+        assert 'key="background_jobs"' in str(first.content)
+        assert "`finished`" in str(first.content)
         # Another reply is told again: only collecting the job acknowledges it.
-        assert streamed == [first, first]
+        assert retry.content == first.content
+        assert [[note.content for note in attempt] for attempt in streamed] == [[first.content]] * 2
     finally:
         await conversation.runtime.shutdown()
 
@@ -423,10 +549,10 @@ async def test_only_a_standard_reply_opens_with_the_job_note(
 ) -> None:
     """A minimal-mode reply cannot collect jobs, so it leaves them to the agent's next standard reply."""
     conversation = await _conversation(tmp_path)
-    seen: list[tuple[str, ...]] = []
+    seen: list[tuple[Message, ...]] = []
 
     async def prepare(turn: ResponseTurnContext, **_kwargs: object) -> Never:
-        seen.append(tuple(item.key for item in turn.transient_enrichment_items))
+        seen.append(turn.runtime_context_messages)
         raise _PreparationStoppedError
 
     monkeypatch.setattr(ai, "_prepare_agent_and_prompt", prepare)
@@ -455,6 +581,31 @@ async def test_only_a_standard_reply_opens_with_the_job_note(
                 scope_context=None,
                 turn_recorder=TurnRecorder(),
             )
-        assert ("background_jobs" in seen[0]) is (agent_mode == "standard")
+        assert [msg.meta.runtime_event for msg in seen[0]] == (["handoff"] if agent_mode == "standard" else [])
+    finally:
+        await conversation.runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_new_notice_scope_reads_jobs_after_a_previous_handoff_folded(tmp_path: Path) -> None:
+    """A committed fold clears only the current notice scope and does not open that scope again."""
+    conversation = await _conversation(tmp_path)
+    try:
+        await conversation.start("job_a")
+        await conversation.start("job_b")
+        await conversation.end("job_a")
+        with tool_runtime_context(conversation.context):
+            with job_notice_context(JobNotices()):
+                [first] = await turn_start_job_context_messages()
+                assert "`job_a`" in first.get_content_string()
+                clear_turn_start_job_notes()
+                await conversation.end("job_b")
+                assert await turn_start_job_context_messages() == ()
+            waited = await conversation.runtime.wait("job_a", owner=conversation.owner, depth=0)
+            await conversation.runtime.acknowledge_wait("job_a", waited.claim)
+            with job_notice_context(JobNotices()):
+                [resumed] = await turn_start_job_context_messages()
+                assert "`job_b`" in resumed.get_content_string()
+                assert "`job_a`" not in resumed.get_content_string()
     finally:
         await conversation.runtime.shutdown()

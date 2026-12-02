@@ -437,18 +437,18 @@ async def test_exact_local_approval_runs_shell_once_and_restart_never_replays(
     command = _run_shell(PRIVATE_COMMAND, tmp_path, request_id="request-1")
     await bridge.on_to_device_event(_event(command))
     execution = asyncio.create_task(_execute(bridge))
-    await _wait_for_pending_shell(bridge)
+    approval_id = str((await _wait_for_pending_shell(bridge))["approval_id"])
     with pytest.raises(DesktopShellError):
         bridge.decide_local_shell("another-request", approved=True, auto_approve_seconds=0)
     assert not (tmp_path / "marker").exists()
-    bridge.decide_local_shell("request-1", approved=True, auto_approve_seconds=0)
+    bridge.decide_local_shell(approval_id, approved=True, auto_approve_seconds=0)
     await execution
     await bridge.deliver_pending()
     completed = _response(transport)
     assert completed.result["exit_code"] == 0
     assert (tmp_path / "marker").read_text() == "private-shell-text"
     with pytest.raises(DesktopShellError):
-        bridge.decide_local_shell("request-1", approved=True, auto_approve_seconds=0)
+        bridge.decide_local_shell(approval_id, approved=True, auto_approve_seconds=0)
     await _handle(bridge, _event(command))
     assert _response(transport).to_content() == completed.to_content()
     await bridge.stop()
@@ -583,7 +583,7 @@ async def test_other_callers_see_shell_state_without_pending_command(transport: 
     )
     await bridge.on_to_device_event(_event(command))
     execution = asyncio.create_task(_execute(bridge))
-    await _wait_for_pending_shell(bridge)
+    pending = await _wait_for_pending_shell(bridge)
     receipt = _command(
         "request_status",
         request_id="query",
@@ -606,8 +606,8 @@ async def test_other_callers_see_shell_state_without_pending_command(transport: 
         "handles": [],
     }
     assert "private-shell-text" not in json.dumps(status.to_content())
-    assert bridge.local_status()["shell"]["pending"]["command"] == PRIVATE_COMMAND
-    bridge.decide_local_shell("request-1", approved=False, auto_approve_seconds=0)
+    assert pending["command"] == PRIVATE_COMMAND
+    bridge.decide_local_shell(str(pending["approval_id"]), approved=False, auto_approve_seconds=0)
     await execution
     assert not (tmp_path / "marker").exists()
     bridge.close()
@@ -661,13 +661,13 @@ async def test_app_input_is_refused_while_a_shell_command_awaits_approval(
     bridge = _control_shell_bridge(provider, _local_shell())
     await bridge.on_to_device_event(_event(_run_shell(PRIVATE_COMMAND, tmp_path, expires_at_ms=120_000)))
     shell_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
-    await _wait_for_pending_shell(bridge)
+    pending = await _wait_for_pending_shell(bridge)
     await _handle(bridge, _event(_app_input(action, parameters, sequence=2)))
     refused = _response(transport)
     assert not refused.ok
     assert "waiting for local approval" in str(refused.error)
     assert provider.calls == []
-    bridge.decide_local_shell("run", approved=False, auto_approve_seconds=0)
+    bridge.decide_local_shell(str(pending["approval_id"]), approved=False, auto_approve_seconds=0)
     await shell_lane
     await _handle(bridge, _event(_app_input(action, parameters, sequence=3)))
     assert _response(transport).ok
@@ -717,11 +717,11 @@ async def test_launch_app_still_works_while_a_shell_command_awaits_approval(
     bridge = _control_shell_bridge(provider, _local_shell())
     await bridge.on_to_device_event(_event(_run_shell(PRIVATE_COMMAND, tmp_path, expires_at_ms=120_000)))
     shell_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
-    await _wait_for_pending_shell(bridge)
+    pending = await _wait_for_pending_shell(bridge)
     await _handle(bridge, _event(_command("launch_app", request_id="launch", sequence=2)))
     assert _response(transport).ok
     assert provider.calls[0] == ("launch_app", APP_ID)
-    bridge.decide_local_shell("run", approved=False, auto_approve_seconds=0)
+    bridge.decide_local_shell(str(pending["approval_id"]), approved=False, auto_approve_seconds=0)
     await shell_lane
     bridge.close()
 
@@ -755,8 +755,9 @@ async def test_shell_approval_is_shown_only_after_app_input_in_progress_finishes
     finally:
         provider.release.set()
     await input_lane
-    assert (await _wait_for_pending_shell(bridge))["request_id"] == "run"
-    bridge.decide_local_shell("run", approved=False, auto_approve_seconds=0)
+    pending = await _wait_for_pending_shell(bridge)
+    assert pending["request_id"] == "run"
+    bridge.decide_local_shell(str(pending["approval_id"]), approved=False, auto_approve_seconds=0)
     await shell_lane
     await bridge.deliver_pending()
     assert _response(transport).error == "Shell command denied locally."
@@ -949,7 +950,7 @@ async def test_status_and_handle_controls_do_not_wait_behind_pending_approval(
     try:
         pending = _run_shell(PRIVATE_COMMAND, tmp_path, request_id="request-1", expires_at_ms=120_000)
         await bridge.on_to_device_event(_event(pending))
-        await _wait_for_pending_shell(bridge)
+        approval = await _wait_for_pending_shell(bridge)
         await bridge.on_to_device_event(_event(_command("status", request_id="status", sequence=2, requester_id=BOB)))
         await bridge.on_to_device_event(_event(_handle_command("check_shell", "shell:00000000", sequence=3)))
         await bridge.on_to_device_event(_event(_handle_command("kill_shell", "shell:00000000", sequence=4)))
@@ -957,7 +958,7 @@ async def test_status_and_handle_controls_do_not_wait_behind_pending_approval(
         assert [response.request_id for response in responses] == ["status", "check_shell-3", "kill_shell-4"]
         assert responses[0].result["bridge"]["shell"]["pending"] is True
         assert bridge.local_status()["shell"]["pending"]["request_id"] == "request-1"
-        bridge.decide_local_shell("request-1", approved=False, auto_approve_seconds=0)
+        bridge.decide_local_shell(str(approval["approval_id"]), approved=False, auto_approve_seconds=0)
     finally:
         await bridge.stop()
         await asyncio.wait_for(worker, timeout=2)
@@ -1185,7 +1186,7 @@ async def test_local_shell_controls_require_enabled_running_shell() -> None:
     """Local decisions and grants need an enabled shell on a bridge that is still accepting work."""
     gui_only = DesktopBridge(client=object(), provider=FakeProvider(), policy=_policy(), clock=lambda: NOW_SECONDS)
     for control in (
-        lambda: gui_only.decide_local_shell("request-1", approved=True, auto_approve_seconds=0),
+        lambda: gui_only.decide_local_shell("approval:1", approved=True, auto_approve_seconds=0),
         lambda: gui_only.grant_local_shell(60),
     ):
         with pytest.raises(ValueError, match="shell access is disabled"):
@@ -2759,6 +2760,121 @@ def _two_controller_bridge(
 
 
 @pytest.mark.asyncio
+async def test_queued_shell_request_with_same_id_needs_its_own_local_approval(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Killing the first controller's request never transfers its approval to the queued controller."""
+    monkeypatch.setattr("mindroom.desktop.bridge.authenticated_sender_matches", _match_pinned)
+    bridge, ctrl_a, ctrl_b, _, _ = _two_controller_bridge(provider=FakeProvider(), shell=_local_shell())
+    key_a, key_b = controller_journal_key(ctrl_a), controller_journal_key(ctrl_b)
+    run_a = replace(_run_shell("touch a.txt", tmp_path), agent_name="agent_a")
+    run_b = replace(_run_shell("printf second > b.txt", tmp_path, requester_id=BOB), agent_name="agent_b")
+    await bridge.on_to_device_event(_controller_event(ctrl_a, run_a))
+    await bridge.on_to_device_event(_controller_event(ctrl_b, run_b))
+    start_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+    try:
+        first = await _wait_for_pending_shell(bridge)
+        assert (first["controller_key"], first["request_id"]) == (key_a, run_a.request_id)
+        cancel = _command(
+            "kill_shell",
+            request_id="cancel",
+            sequence=2,
+            agent_name="agent_a",
+            parameters={"request_id": run_a.request_id},
+        )
+        await _handle(bridge, _controller_event(ctrl_a, cancel))
+        [cancelled] = [
+            call.kwargs["content"]
+            for call in transport.await_args_list
+            if call.kwargs["content"]["request_id"] == "cancel"
+        ]
+        assert DesktopResponse.from_content(cancelled).result["state"] == "cancelled"
+
+        second = await _wait_for_pending_shell(bridge)
+        assert (second["controller_key"], second["request_id"]) == (key_b, run_a.request_id)
+        for stale_id in (str(first["approval_id"]), run_a.request_id):
+            with pytest.raises(DesktopShellError, match="No matching pending shell command"):
+                bridge.decide_local_shell(stale_id, approved=True, auto_approve_seconds=300)
+        status = bridge.local_status()
+        assert status["shell"]["pending"] == second
+        assert status["controllers"][key_b]["shell"]["auto_approve_remaining_seconds"] == 0
+        assert not (tmp_path / "b.txt").exists()
+
+        bridge.decide_local_shell(str(second["approval_id"]), approved=True, auto_approve_seconds=0)
+        await asyncio.wait_for(start_lane, timeout=2)
+        assert (tmp_path / "b.txt").read_text() == "second"
+        assert not (tmp_path / "a.txt").exists()
+    finally:
+        await bridge.stop()
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requester", "agent", "held"),
+    [(BOB, "agent_a", False), (ALICE, "other_agent", False), (BOB, "agent_a", True), (ALICE, "agent_a", False)],
+    ids=["requester-removed", "agent-removed", "held-behind-input", "still-allowed"],
+)
+async def test_controller_update_withdraws_only_disallowed_shell_approvals(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    requester: str,
+    agent: str,
+    *,
+    held: bool,
+) -> None:
+    """A still-paired controller cannot get a withdrawn command approved after narrowing its allowlist."""
+    monkeypatch.setattr("mindroom.desktop.bridge.authenticated_sender_matches", _match_pinned)
+    shell = _local_shell()
+    bridge, ctrl_a, _, policy_a, policy_b = _two_controller_bridge(provider=FakeProvider(), shell=shell)
+    broader = replace(
+        policy_a,
+        allowed_requester_ids=frozenset({ALICE, BOB}),
+        allowed_agent_names=frozenset({"agent_a", "other_agent"}),
+    )
+    bridge.update_controllers((broader, policy_b))
+    run = replace(_run_shell("touch marker", tmp_path, requester_id=requester), agent_name=agent)
+    await bridge.on_to_device_event(_controller_event(ctrl_a, run))
+    allowed = (requester, agent) == (ALICE, "agent_a")
+    try:
+        with shell.agent_input() if held else nullcontext():
+            start_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+            if held:
+                await asyncio.sleep(0)
+                with pytest.raises(DesktopShellError, match="waiting for local approval"), shell.agent_input():
+                    pytest.fail("the request never reached the approval gate")
+                assert shell.status()["pending"] is None
+                approval_id = None
+            else:
+                approval_id = str((await _wait_for_pending_shell(bridge))["approval_id"])
+
+            status = bridge.update_controllers((policy_a, policy_b))
+            if allowed:
+                assert approval_id is not None
+                assert status["shell"]["pending"]["approval_id"] == approval_id
+                bridge.decide_local_shell(approval_id, approved=True, auto_approve_seconds=0)
+            else:
+                assert status["shell"]["pending"] is None
+                if approval_id is not None:
+                    with pytest.raises(DesktopShellError, match="No matching pending shell command"):
+                        bridge.decide_local_shell(approval_id, approved=True, auto_approve_seconds=300)
+
+        await asyncio.wait_for(start_lane, timeout=3)
+        await bridge.deliver_pending()
+        response = _response(transport)
+        assert response.ok is allowed
+        assert (tmp_path / "marker").exists() is allowed
+        if not allowed:
+            assert "cancelled before approval" in str(response.error)
+    finally:
+        await bridge.stop()
+        bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_two_controllers_per_controller_full_access_isolation(
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
@@ -2856,8 +2972,8 @@ async def test_two_controllers_per_controller_full_access_isolation(
         )
         await bridge.on_to_device_event(_controller_event(ctrl_b, bg_b))
         exec_b = asyncio.create_task(bridge.execute_pending(shell_starts=True))
-        assert (await _wait_for_pending_shell(bridge))["request_id"] == "bg-b"
-        bridge.decide_local_shell("bg-b", approved=True, auto_approve_seconds=0)
+        approval_id = str((await _wait_for_pending_shell(bridge))["approval_id"])
+        bridge.decide_local_shell(approval_id, approved=True, auto_approve_seconds=0)
         await exec_b
         await bridge.deliver_pending()
         handle_b = str(_response(transport).result["handle"])

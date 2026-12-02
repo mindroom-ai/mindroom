@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.helper_usage import record_system_usage
 from mindroom.logging_config import get_logger
 from mindroom.voice.handler import transcribe_speech
@@ -14,7 +15,6 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.voice.handler import SpeechTranscript
 
 logger = get_logger(__name__)
 
@@ -30,13 +30,16 @@ class SpeechTranscriber:
         """Return what was said, recording the speech service's usage; None when it could not be transcribed."""
         config = self.config()
         languages = config.calls.transcripts.languages
-        transcript: SpeechTranscript | None = await transcribe_speech(
-            audio,
-            config,
-            self.runtime_paths,
-            mime_type="audio/wav",
-            language=languages[0] if languages else None,
-        )
+        try:
+            transcript = await transcribe_speech(
+                audio,
+                config,
+                self.runtime_paths,
+                mime_type="audio/wav",
+                language=languages[0] if languages else None,
+            )
+        except AIPolicyError:
+            return None
         if transcript is None:
             return None
         if transcript.usage is not None:

@@ -110,16 +110,21 @@ When voice is disabled, STT is unavailable, or transcription fails, the voice me
 The audio is registered as an attachment, so responders with audio-capable models receive it directly and tool-using responders can fetch it with the `attachments` tool.
 Attachment IDs follow the context-scoping rules in [File & Video Attachments](attachments.md).
 If the audio cannot be downloaded from Matrix, the fallback text is dispatched without an attachment.
+When voice is enabled but AI policy blocks `voice.stt`, MindRoom leaves the message unprocessed rather than falling back to raw audio.
+It posts a Matrix notice explaining that AI policy blocked transcription.
 
 Without a transcript, routing has little text to work with, so use explicit `@mentions` or reply in an existing thread in rooms with several responders.
 
 ## Streaming Composer Dictation
 
 Clients with a Matrix client session can dictate directly into the message composer using the same `voice.stt` backend.
-Dictation is enabled whenever `voice.dictation` is `true`, or when `voice.dictation` is unset and `voice.enabled` is `true`, provided `voice.stt` resolves an endpoint and credential.
+Dictation is configured when `voice.dictation` is `true`, or when `voice.dictation` is unset and `voice.enabled` is `true`.
 
-- `GET /api/dictation/v1/status` (optional `?room_id=...`): returns `{"enabled": true, "maxSegmentSeconds": 30, "maxSegmentBytes": 1000000}` for authorized users, or `404` when dictation or STT is unavailable.
+- `GET /api/dictation/v1/status` (optional `?room_id=...`): returns `{"enabled": true, "maxSegmentSeconds": 30, "maxSegmentBytes": 1000000}` for authorized users when STT is available.
+  If AI policy blocks `voice.stt`, it returns the same limits with `"enabled": false`.
+  It returns `404` when dictation is off, or when policy permits `voice.stt` but STT credentials are unavailable.
 - `POST /api/dictation/v1/transcribe` (optional `?room_id=...`): accepts `multipart/form-data` with `audio` (16 kHz mono 16-bit PCM WAV, up to 30 seconds and 1,000,000 bytes) and optional `prompt` and `language`, returning `{"text": "...", "seconds": ...}`.
+  If AI policy blocks `voice.stt`, it returns `403` without reading the request body.
 
 MindRoom itself keeps dictation audio strictly in memory and never writes audio or transcripts to disk or logs (if you run behind a reverse proxy such as nginx and require zero proxy-side buffering, disable request buffering, e.g. `proxy_request_buffering off;`).
 Provider token usage is recorded under `voice_dictation` in [usage](usage.md#token-usage).

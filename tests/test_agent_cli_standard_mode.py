@@ -53,17 +53,16 @@ if TYPE_CHECKING:
 
 def _helper_runtime(
     tmp_path: Path,
-    registry: TurnToolRegistry,
+    registry: TurnToolRegistry | None = None,
     *,
     memory_backend: str = "file",
 ) -> ToolRuntimeContext:
-    runtime = _runtime_context(tmp_path)
+    runtime = _runtime_context(tmp_path, cli_registry=registry)
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         tools=["shell", "calculator"],
         memory_backend=memory_backend,
     )
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=registry, budgets=None))
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     return runtime
 
@@ -368,7 +367,7 @@ def test_a_function_whose_calls_wait_is_not_offered_to_the_cli(gate: ToolGate) -
 @pytest.mark.parametrize("jobs", [False, True], ids=["paused-run", "job-approval"])
 def test_a_shell_that_needs_approval_gets_the_cli_only_as_a_job(tmp_path: Path, *, jobs: bool) -> None:
     """A paused run resumes later without this response's CLI; a job asks first and then runs with it."""
-    runtime = _helper_runtime(tmp_path, registry=SimpleNamespace())
+    runtime = _helper_runtime(tmp_path)
     runtime.config.tool_approval = ToolApprovalConfig(
         rules=[ApprovalRuleConfig(match="run_shell_command", action="require_approval")],
     )
@@ -397,7 +396,7 @@ def test_a_shell_that_needs_approval_gets_the_cli_only_as_a_job(tmp_path: Path, 
 @pytest.mark.parametrize("managed", [False, True], ids=["excluded-shell", "managed-shell"])
 def test_a_shell_gets_the_cli_whether_or_not_it_runs_as_a_job(tmp_path: Path, *, managed: bool) -> None:
     """A shell job keeps its reply's CLI until the job settles, so both kinds of shell get it."""
-    runtime = _helper_runtime(tmp_path, registry=SimpleNamespace())
+    runtime = _helper_runtime(tmp_path)
     runtime.config.background_tool_jobs = BackgroundToolJobsConfig(
         enabled=True,
         exclude_toolkits=[] if managed else ["shell"],
@@ -433,7 +432,7 @@ def test_cli_shell_agent_needs_a_matrix_response_turn_and_the_running_api(
     response_turn: bool,
 ) -> None:
     """Without the API server, outside Matrix, or outside a response turn (teams, calls), there is no CLI or note."""
-    runtime = _helper_runtime(tmp_path, registry=SimpleNamespace())
+    runtime = _helper_runtime(tmp_path)
     identity = replace(runtime.execution_identity, channel=channel)
     if api_running:
         set_api_server_address("127.0.0.1", 8765)
@@ -464,10 +463,16 @@ async def test_team_only_workflow_child_runs_shell_without_code_mode(
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
 ) -> None:
     """The team's grant lets the workflow run the member's own copy, not advertise direct CLI authorization."""
+    runtime = _helper_runtime(tmp_path)
     runtime = replace(
-        _helper_runtime(tmp_path, running_api),
+        runtime,
         transport_agent_name="crew",
-        orchestrator=SimpleNamespace(agent_cli_registry=running_api, budgets=None, agent_bots={}),
+        orchestrator=SimpleNamespace(
+            config=runtime.config,
+            agent_cli_registry=running_api,
+            budgets=None,
+            agent_bots={},
+        ),
     )
     config, paths, owner = runtime.config, runtime.runtime_paths, runtime.execution_identity
     config.agents["helper"].tools.append(ToolConfigEntry(name="workflow"))
