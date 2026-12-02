@@ -43,7 +43,7 @@ from mindroom.shell.process import (
 from mindroom.shell.registry import ProcessRegistry
 from mindroom.shell.runner import run_foreground
 from mindroom.shell.streaming import CommandStdin
-from tests.process_helpers import assert_linux_pid_not_running
+from tests.process_helpers import assert_linux_pid_not_running, linux_pid_is_running
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -431,13 +431,6 @@ async def test_a_command_and_the_children_it_starts_run_at_the_lowest_cpu_priori
     assert message == "19 True"
 
 
-def _exited(pid: int) -> bool:
-    try:
-        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
-    except FileNotFoundError:
-        return True
-
-
 @pytest.mark.skipif(sys.platform != "linux", reason="SCHED_IDLE is Linux-only")
 @pytest.mark.asyncio
 async def test_a_process_the_command_leaves_behind_before_its_policy_could_be_set_runs_at_the_idle_policy(
@@ -454,7 +447,7 @@ async def test_a_process_the_command_leaves_behind_before_its_policy_could_be_se
     async def spawn_then_let_the_shell_exit(*args: str, **kwargs: object) -> asyncio.subprocess.Process:
         process = await original_spawn(*args, **kwargs)
         deadline = time.monotonic() + 10
-        while not _exited(process.pid):
+        while linux_pid_is_running(process.pid):
             assert time.monotonic() < deadline, "the shell never exited"
             await asyncio.sleep(0.01)
         return process

@@ -1029,7 +1029,7 @@ async def test_terminal_pr_health_recovery_survives_metadata_edit_and_redundant_
     (failure,) = store.list_due_health_notices()
     assert failure.error_code == "github_api_error"
     assert await service.drain_due_health_notices_once() == 1
-    assert "failed" in send.await_args.args[2]["body"]
+    assert "failed" in send.await_args_list[-1].args[2]["body"]
 
     fake.set_json(path, _pr("ext/repo", 7, state="closed"))
     next_poll_at = _cp(store, tid).next_poll_at
@@ -1049,7 +1049,7 @@ async def test_terminal_pr_health_recovery_survives_metadata_edit_and_redundant_
     assert disabled.disabled_reason == "pr_closed"
     assert store.list_due_health_notices() == [notice]
     assert await service.drain_due_health_notices_once() == 1
-    assert send.await_args.args[2]["body"] == f"✅ Trigger `{tid}` recovered."
+    assert send.await_args_list[-1].args[2]["body"] == f"✅ Trigger `{tid}` recovered."
 
 
 @pytest.mark.asyncio

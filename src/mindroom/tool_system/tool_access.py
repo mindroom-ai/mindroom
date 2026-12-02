@@ -144,9 +144,7 @@ def _unexpected_property_detail(schema: Mapping[str, Any], arguments: Mapping[st
         if not isinstance(key, str) or key in properties or (patterns and re.search(patterns, key)):
             continue
         detail = f"Unexpected property {_property_label(key)} at {path}"
-        if key == "timeout" and "kill_after" in properties:
-            detail += '; use "kill_after" instead'
-        elif len(key) <= _PROPERTY_PREVIEW_LIMIT:
+        if len(key) <= _PROPERTY_PREVIEW_LIMIT:
             candidates = [name for name in properties if isinstance(name, str) and len(name) <= _PROPERTY_PREVIEW_LIMIT]
             if matches := get_close_matches(key, candidates, n=1):
                 detail += f"; did you mean {_property_label(matches[0])}?"

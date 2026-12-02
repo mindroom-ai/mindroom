@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
-from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -60,7 +59,6 @@ from mindroom.tool_system.runtime_context import (
     DetachedToolRuntime,
     tool_execution_scope,
 )
-from mindroom.tool_system.tool_access import InvalidToolArgumentsError
 from mindroom.tool_system.tool_calls import sanitize_failure_text
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
@@ -722,7 +720,6 @@ class ScriptToolBroker:
                 call,
                 correlation_id,
             )
-            _reject_renamed_shell_timeout(prepared.function, request.arguments)
             with agent_ai_policy_scope(prepared.context.current_config, run.agent_name):
                 # A failed connect raises before the call starts; the close finishes before its receipt is published.
                 async with toolkit_call_lifetime(prepared.toolkit, self._cleanups):
@@ -746,16 +743,7 @@ class ScriptToolBroker:
                     or isinstance(result.error, ToolApprovalScriptError)
                     or (isinstance(result.value, ToolOutcome) and result.value.refused_by is not None)
                 )
-                arg_error = (
-                    InvalidToolArgumentsError.from_unexpected_keyword(
-                        prepared.function.parameters,
-                        request.arguments,
-                        result.error,
-                    )
-                    if result.error is not None
-                    else None
-                )
-                message = sanitize_failure_text(str(arg_error) if arg_error is not None else result.failure_text)
+                message = sanitize_failure_text(result.failure_text)
                 self._mark_script_check_tool_denied(run.run_id, when=tool_refused, reason=message)
                 error = {
                     "kind": "approval_denied" if result.status == "denied" else "tool_failure",
@@ -1218,18 +1206,6 @@ def _launch_function_owners(run: ScriptRunRecord) -> dict[str, frozenset[str]]:
 
 
 _SHELL_COMMAND = ScriptToolGrant("shell", "run_shell_command")
-
-
-def _reject_renamed_shell_timeout(function: ToolFunction, arguments: Mapping[str, object]) -> None:
-    """Catch the renamed argument before a proxy can obscure the validation error."""
-    if (
-        "timeout" in arguments
-        and isinstance(properties := function.parameters.get("properties"), Mapping)
-        and "kill_after" in properties
-        and "timeout" not in properties
-    ):
-        msg = 'Unexpected property "timeout" at $; use "kill_after" instead'
-        raise InvalidToolArgumentsError(msg)
 
 
 def _shell_exit_completes(

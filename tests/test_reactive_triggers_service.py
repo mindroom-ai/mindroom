@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field
 from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import nio
@@ -21,7 +21,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig
+from mindroom.config.models import ModelConfig, ToolConfigEntry
 from mindroom.config.triggers import GitHubEventSourceConfig, TriggersConfig
 from mindroom.constants import (
     AGENT_AUTHORED_KEY,
@@ -77,6 +77,7 @@ from tests.matrix_state_helpers import save_matrix_state
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
 
 _OWNER = "@alice:localhost"
@@ -118,7 +119,7 @@ def _make_config(
                 "research": AgentConfig(
                     display_name="Research",
                     access={"users": agent_users if agent_users is not None else [_OWNER, _OTHER]},
-                    tools=agent_tools or [],
+                    tools=[ToolConfigEntry(name=name) for name in agent_tools or ()],
                 ),
             },
             models={
@@ -1200,7 +1201,7 @@ def _seed_script_health_notice(
     service = ReactiveTriggerService(
         runtime_paths=runtime_paths,
         config_provider=lambda: config,
-        bots=lambda: {"research": bot},
+        bots=lambda: {"research": cast("AgentBot", bot)},
         memberships=AgentReplyMembershipIndex(),
         store=store,
     )
@@ -1401,9 +1402,9 @@ async def test_backed_off_recovery_blocks_next_failure_for_same_trigger(tmp_path
         assert send.await_count == 2
         now = recovery.next_retry_at
         assert await service.drain_due_health_notices_once() == 1
-        assert send.await_args.args[2]["body"] == "✅ Trigger `tr_health` recovered."
+        assert send.await_args_list[-1].args[2]["body"] == "✅ Trigger `tr_health` recovered."
         assert await service.drain_due_health_notices_once() == 1
-        assert send.await_args.args[2]["body"] == "⚠️ Trigger `tr_health` failed (`timeout`)."
+        assert send.await_args_list[-1].args[2]["body"] == "⚠️ Trigger `tr_health` failed (`timeout`)."
         assert await service.drain_due_health_notices_once() == 0
 
 
@@ -1433,11 +1434,11 @@ async def test_health_notice_survives_matrix_outage_past_backoff_cap(tmp_path: P
             assert pending.next_retry_at == now
 
         assert await service.drain_due_health_notices_once() == 1
-        assert "failed" in send.await_args.args[2]["body"]
+        assert "failed" in send.await_args_list[-1].args[2]["body"]
         assert list_due() == []
         _record_script_health_recovery(store, rule)
         assert await service.drain_due_health_notices_once() == 1
-        assert send.await_args.args[2]["body"] == "✅ Trigger `tr_health` recovered."
+        assert send.await_args_list[-1].args[2]["body"] == "✅ Trigger `tr_health` recovered."
         assert list_due() == []
 
 

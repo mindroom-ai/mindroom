@@ -42,6 +42,9 @@ _BOT_ACCOUNT = "@bridge:localhost"
 _LOST_ACCESS = "@former:localhost"
 # Omits the requester, as every release before requester attribution wrote items.
 _UNRECORDED = object()
+_POKE_HINT = (
+    "(mark blocked items `waiting`; unchanged items won't be poked again until they change or a human replies):"
+)
 
 
 def _requester_kind(requester_id: str, _agent_name: str, _room_id: str) -> TodoPokeRequesterKind:
@@ -191,10 +194,9 @@ async def test_scan_skips_malformed_unassigned_and_unconfigured_items(tmp_path: 
     assert queried_rooms == ["!room:localhost"]
     assert [entry[2] for entry in sent] == ["$thread"]
     assert sent[0][1].splitlines() == [
-        "@code **1 todo ready** — continue with this actionable item:",
+        f"@code **1 todo ready** — continue with this actionable item {_POKE_HINT}",
         "- Task ready — Medium · `ready`",
     ]
-    assert "blocked" not in sent[0][1]
     assert "removed" in idle_checks
 
 
@@ -218,7 +220,7 @@ async def test_poke_message_lists_actionable_items_by_priority_then_id(tmp_path:
     assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 1
 
     assert sent[0][1].splitlines() == [
-        "@code **4 todos ready** — continue with these actionable items:",
+        f"@code **4 todos ready** — continue with these actionable items {_POKE_HINT}",
         "- Task d — Critical · `d`",
         "- Task a — High · `a`",
         "- Task c — High · `c`",
@@ -718,10 +720,12 @@ async def test_poke_overflow_formats_singular_and_plural_and_caps_metadata(
 
     assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 1
 
-    lines = sent[0][1].splitlines()
-    assert lines[0] == f"@code **{total_items} todos ready** — continue with these actionable items:"
-    assert len(lines) == 7
-    assert lines[-1] == expected_overflow
+    # MindRoom Chat's Markdown fallback accepts only item and overflow bullets after the header.
+    assert sent[0][1].splitlines() == [
+        f"@code **{total_items} todos ready** — continue with these actionable items {_POKE_HINT}",
+        *(f"- Task {index} — Medium · `t{index}`" for index in range(1, 6)),
+        expected_overflow,
+    ]
     assert sent_metadata[0]["total_count"] == total_items
     assert [item["id"] for item in sent_metadata[0]["items"]] == ["t1", "t2", "t3", "t4", "t5"]
 
@@ -746,7 +750,7 @@ async def test_poke_escapes_markdown_prose_while_keeping_metadata_plain(tmp_path
     )
     body = sent[0][1]
     assert body.splitlines() == [
-        "@code **1 todo ready** — continue with this actionable item:",
+        f"@code **1 todo ready** — continue with this actionable item {_POKE_HINT}",
         f"- {expected_prose} — High · `t1`",
     ]
     rendered_html = markdown_to_html(body)
@@ -799,7 +803,7 @@ async def test_poke_escapes_leading_markdown_block_markers_without_mangling_pros
 
     body = sent[0][1]
     assert body.splitlines() == [
-        "@code **5 todos ready** — continue with these actionable items:",
+        f"@code **5 todos ready** — continue with these actionable items {_POKE_HINT}",
         "- \\# Documentation — Critical · `b1`",
         "- \\- nested — High · `b2`",
         "- \\+ nested — High · `b3`",
