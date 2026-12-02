@@ -9293,7 +9293,7 @@ Run `./bridge.py --help` there for every command and option.
 3. Register the bridge with the homeserver:
    - **Synapse:** `register` adds `/data/bridges/<type>/registration.yaml` to `app_service_config_files` in Synapse's `homeserver.yaml`, but you must place the generated registration file at that path in the Synapse container yourself.
      Make that copy readable only by the Synapse container's user (UID 1000), then restart Synapse with `./deploy.py restart <name> --only-matrix`.
-   - **Tuwunel:** follow the admin-room steps that `register` prints, or run `./bridge.py register-with-matrix <type> --instance <name>`.
+   - **Tuwunel:** [grant your own Matrix account server admin](https://github.com/mindroom-ai/mindroom/blob/main/local/instances/deploy/README.md#tuwunel-server-admins), then follow the admin-room steps that `register` prints.
 4. Start the bridge with `./bridge.py start <type> --instance <name>`.
 5. Check it with `./bridge.py status --instance <name>` and `./bridge.py logs <type> --instance <name>`.
 
