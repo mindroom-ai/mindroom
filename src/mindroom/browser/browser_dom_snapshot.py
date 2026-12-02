@@ -10,6 +10,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 _CSS_IDENT_SAFE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+_OPACITY_ZERO_TOGGLE_INPUT_TYPES = frozenset({"checkbox", "radio"})
+_OPACITY_ZERO_ARIA_ROLES = frozenset({"checkbox", "radio", "switch"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +36,9 @@ class _ParsedNodeAttrs:
     attr_value: str | None
     is_contenteditable: bool
     has_onclick: bool
+    role: str = ""
+    aria_hidden: bool = False
+    is_inert: bool = False
 
 
 _EMPTY_NODE_ATTRS = _ParsedNodeAttrs(
@@ -152,37 +157,43 @@ def _build_dom_selector(table: _DomSelectorTable, node_idx: int) -> str | None:
     return " > ".join(parts)
 
 
+_TRACKED_DOM_ATTRS = frozenset(
+    {"id", "type", "autocomplete", "value", "contenteditable", "onclick", "role", "aria-hidden", "inert"},
+)
+
+
 def _parse_node_attrs(raw_attrs: list[int], strings: list[str]) -> _ParsedNodeAttrs:
     if not raw_attrs:
         return _EMPTY_NODE_ATTRS
-    elem_id = ""
-    input_type = ""
-    autocomplete = ""
-    attr_value: str | None = None
-    is_contenteditable = False
-    has_onclick = False
+    vals: dict[str, str] = {}
     for pos in range(0, len(raw_attrs) - 1, 2):
         key = _safe_str(strings, raw_attrs[pos]).lower()
-        if key == "id":
-            elem_id = _safe_str(strings, raw_attrs[pos + 1])
-        elif key == "type":
-            input_type = _safe_str(strings, raw_attrs[pos + 1]).strip()
-        elif key == "autocomplete":
-            autocomplete = _safe_str(strings, raw_attrs[pos + 1]).strip()
-        elif key == "value":
-            attr_value = _safe_str(strings, raw_attrs[pos + 1])
-        elif key == "contenteditable":
-            is_contenteditable = _safe_str(strings, raw_attrs[pos + 1]).strip().lower() != "false"
-        elif key == "onclick":
-            has_onclick = True
+        if key in _TRACKED_DOM_ATTRS:
+            vals[key] = _safe_str(strings, raw_attrs[pos + 1])
+    if not vals:
+        return _EMPTY_NODE_ATTRS
+    ce_val = vals.get("contenteditable")
     return _ParsedNodeAttrs(
-        elem_id=elem_id,
-        input_type=input_type,
-        autocomplete=autocomplete,
-        attr_value=attr_value,
-        is_contenteditable=is_contenteditable,
-        has_onclick=has_onclick,
+        elem_id=vals.get("id", ""),
+        input_type=vals.get("type", "").strip(),
+        autocomplete=vals.get("autocomplete", "").strip(),
+        attr_value=vals.get("value"),
+        is_contenteditable=ce_val is not None and ce_val.strip().lower() != "false",
+        has_onclick="onclick" in vals,
+        role=vals.get("role", "").strip().lower(),
+        aria_hidden=vals.get("aria-hidden", "").strip().lower() == "true",
+        is_inert="inert" in vals,
     )
+
+
+def _zero_opacity_flags(tag: str, attrs: _ParsedNodeAttrs) -> tuple[bool, bool]:
+    """Return ``(allow_own_zero_opacity, allow_zero_size)`` for accessible custom form controls."""
+    role = attrs.role.split(None, 1)[0] if attrs.role else ""
+    if attrs.aria_hidden or attrs.is_inert or role in {"none", "presentation"}:
+        return False, False
+    input_type = attrs.input_type.lower() if tag == "input" else ""
+    is_native_toggle = input_type in _OPACITY_ZERO_TOGGLE_INPUT_TYPES
+    return is_native_toggle or input_type == "file" or role in _OPACITY_ZERO_ARIA_ROLES, is_native_toggle
 
 
 def _build_input_value_map(nodes: dict[str, Any], strings: list[str]) -> dict[int, str]:
@@ -258,22 +269,29 @@ def _make_subtree_hidden_checker(
 def _compute_node_layout(
     idx: int,
     *,
+    parent: int,
     layout_by_node: dict[int, int],
     bounds_list: list[Any],
     styles_list: list[Any],
     strings: list[str],
     offset: tuple[float, float],
     hidden_fn: Callable[[int], bool],
+    allow_own_zero_opacity: bool = False,
+    allow_zero_size: bool = False,
 ) -> tuple[tuple[float, float, float, float] | None, bool]:
     li = layout_by_node.get(idx)
     if li is None or li >= len(bounds_list) or len(bounds_list[li]) < 4:
         return None, False
     ox, oy = offset
     bx, by, bw, bh = (float(v) for v in bounds_list[li][:4])
-    vis_str = (
-        _safe_str(strings, styles_list[li][1]).lower() if li < len(styles_list) and len(styles_list[li]) > 1 else ""
-    )
-    visible = bw > 0 and bh > 0 and vis_str not in {"hidden", "collapse"} and not hidden_fn(idx)
+    st = styles_list[li] if li < len(styles_list) else ()
+    opacity = _parse_opacity(_safe_str(strings, st[0])) if len(st) > 0 else 1.0
+    vis_str = _safe_str(strings, st[1]).lower() if len(st) > 1 else ""
+    display = _safe_str(strings, st[2]).lower() if len(st) > 2 else ""
+    ancestor_hidden = parent >= 0 and hidden_fn(parent)
+    own_hidden = display == "none" or (opacity <= 0.0 and not allow_own_zero_opacity)
+    has_box = (bw >= 0 and bh >= 0) if allow_zero_size else (bw > 0 and bh > 0)
+    visible = has_box and vis_str not in {"hidden", "collapse"} and not ancestor_hidden and not own_hidden
     return (ox + bx, oy + by, bw, bh), visible
 
 
@@ -333,14 +351,18 @@ def _index_single_document(
             continue
         if 0 <= parent < len(backend_ids) and isinstance(backend_ids[parent], int):
             node_parent_bids[bid] = backend_ids[parent]
+        allow_zero_op, allow_zero_sz = _zero_opacity_flags(tag, attrs) if is_elem else (False, False)
         bounds, visible = _compute_node_layout(
             idx,
+            parent=parent,
             layout_by_node=layout_by_node,
             bounds_list=bounds_list,
             styles_list=styles_list,
             strings=strings,
             offset=offset,
             hidden_fn=_hidden,
+            allow_own_zero_opacity=allow_zero_op,
+            allow_zero_size=allow_zero_sz,
         )
         raw_val = input_val_map.get(idx, attrs.attr_value)
         can_select = selector_table is not None and not in_shadow and is_elem
@@ -393,6 +415,38 @@ def index_dom_snapshot_documents(
     return by_frame, parents_by_frame
 
 
+def extract_dom_frame_owners(snapshot_payload: dict[str, Any]) -> dict[str, tuple[str, int]]:
+    """Map each same-process child ``frame_id`` to ``(parent_frame_id, owner_backend_node_id)``."""
+    strings = snapshot_payload.get("strings")
+    documents = snapshot_payload.get("documents")
+    if not isinstance(strings, list) or not isinstance(documents, list):
+        return {}
+    doc_frame_ids = [_safe_str(strings, doc.get("frameId")) if isinstance(doc, dict) else "" for doc in documents]
+    owners: dict[str, tuple[str, int]] = {}
+    for doc_idx, doc in enumerate(documents):
+        parent_fid = doc_frame_ids[doc_idx]
+        if not parent_fid or not isinstance(doc, dict):
+            continue
+        nodes = doc.get("nodes") or {}
+        backend_ids = nodes.get("backendNodeId") or []
+        content_docs = nodes.get("contentDocumentIndex") or {}
+        for node_i, child_doc_i in zip(
+            content_docs.get("index") or [],
+            content_docs.get("value") or [],
+            strict=False,
+        ):
+            if (
+                isinstance(node_i, int)
+                and isinstance(child_doc_i, int)
+                and 0 <= node_i < len(backend_ids)
+                and 0 <= child_doc_i < len(doc_frame_ids)
+                and isinstance(backend_ids[node_i], int)
+                and doc_frame_ids[child_doc_i]
+            ):
+                owners[doc_frame_ids[child_doc_i]] = (parent_fid, backend_ids[node_i])
+    return owners
+
+
 def collect_descendant_bids(root_bid: int, parent_bids: dict[int, int]) -> set[int]:
     """Return ``root_bid`` and all descendant backend node IDs in ``parent_bids``."""
     children: dict[int, list[int]] = {}
@@ -417,12 +471,26 @@ SNAPSHOT_JS = """
   const maxItems = Math.max(1, Number.isFinite(limit) ? Number(limit) : 200);
   const maxDepth = Math.max(1, Number.isFinite(depth) ? Math.floor(depth) : 12);
 
-  const isVisible = (el) => {
-    if (!(el instanceof HTMLElement)) return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+  const isInertOrAriaHidden = (el) => el.hasAttribute("inert") || el.getAttribute("aria-hidden") === "true";
+  const opacityVal = (style) => {
+    const val = Number.parseFloat(style.opacity);
+    return Number.isFinite(val) ? val : 1;
+  };
+  const controlFlags = (el) => {
+    const role = ((el.getAttribute("role") || "").trim().toLowerCase().split(/\\s+/)[0] || "");
+    if (isInertOrAriaHidden(el) || role === "none" || role === "presentation") return [false, false];
+    const type = el.tagName.toLowerCase() === "input" ? (el.getAttribute("type") || "").trim().toLowerCase() : "";
+    const isToggle = type === "checkbox" || type === "radio";
+    return [isToggle || type === "file" || role === "checkbox" || role === "radio" || role === "switch", isToggle];
+  };
+  const isVisible = (el, computedStyle) => {
+    if (!(el instanceof HTMLElement) || isInertOrAriaHidden(el)) return false;
+    const style = computedStyle || window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") return false;
+    const [allowZeroOp, allowZeroSz] = controlFlags(el);
+    if (opacityVal(style) <= 0 && !allowZeroOp) return false;
     const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
+    return (rect.width > 0 && rect.height > 0) || (allowZeroSz && el.getClientRects().length > 0 && rect.width >= 0 && rect.height >= 0);
   };
 
   const isInteractive = (el) => {
@@ -489,19 +557,27 @@ SNAPSHOT_JS = """
     return parts.join(" > ");
   };
 
+  for (let anc = root.parentElement; anc; anc = anc.parentElement) {
+    const ancStyle = window.getComputedStyle(anc);
+    if (isInertOrAriaHidden(anc) || ancStyle.display === "none" || opacityVal(ancStyle) <= 0) return [];
+  }
+
   const stack = [[root, 0]];
   const rows = [];
   while (stack.length && rows.length < maxItems) {
     const [el, nodeDepth] = stack.pop();
+    const style = el instanceof HTMLElement ? window.getComputedStyle(el) : null;
+    const hideSubtree =
+      style !== null && (style.display === "none" || opacityVal(style) <= 0 || isInertOrAriaHidden(el));
     // Traverse through non-HTML elements (e.g. SVG foreignObject) without emitting them.
-    if (nodeDepth < maxDepth) {
+    if (!hideSubtree && nodeDepth < maxDepth) {
       for (let child = el.lastElementChild; child; child = child.previousElementSibling) {
         stack.push([child, nodeDepth + 1]);
       }
     }
     if (!(el instanceof HTMLElement)) continue;
     if (interactiveOnly && !isInteractive(el)) continue;
-    if (!isVisible(el)) continue;
+    if (!isVisible(el, style)) continue;
     const inputType = (el.getAttribute("type") || "").trim();
     const autocomplete = (el.getAttribute("autocomplete") || "").trim();
     const isSensitive =
@@ -529,4 +605,10 @@ SNAPSHOT_JS = """
 """
 
 
-__all__ = ["SNAPSHOT_JS", "DomNodeInfo", "collect_descendant_bids", "index_dom_snapshot_documents"]
+__all__ = [
+    "SNAPSHOT_JS",
+    "DomNodeInfo",
+    "collect_descendant_bids",
+    "extract_dom_frame_owners",
+    "index_dom_snapshot_documents",
+]

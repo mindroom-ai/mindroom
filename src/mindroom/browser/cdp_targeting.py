@@ -394,7 +394,7 @@ async def _oopif_offset(frame: Frame, *, timeout_s: float = CDP_ACTION_TIMEOUT_S
                     continue
                 box = await asyncio.wait_for(fe.bounding_box(), timeout=timeout_s)
                 if isinstance(box, dict):
-                    return float(box.get("x", 0.0)), float(box.get("y", 0.0))
+                    return total_x + float(box.get("x", 0.0)), total_y + float(box.get("y", 0.0))
             finally:
                 with suppress(Exception):
                     await fe.dispose()

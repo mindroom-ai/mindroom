@@ -2394,3 +2394,495 @@ async def test_drain_interrupted_task_only_reattaches_to_dialog_active_at_start(
     assert tab.active_dialog is not None
     assert tab.active_dialog.dialog is newer_dlg
     assert tab.active_dialog.interrupted_task is None
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: own opacity:0 form controls & iframes inside Shadow Roots
+# ---------------------------------------------------------------------------
+
+
+def test_dom_snapshot_own_opacity_zero_controls_vs_ancestor_and_non_controls() -> None:
+    """Own opacity:0 accessible toggles/files stay visible; ancestor opacity:0 and non-controls stay hidden."""
+    strings = [
+        "frame-1",  # 0
+        "DIV",  # 1
+        "INPUT",  # 2
+        "BUTTON",  # 3
+        "SPAN",  # 4
+        "0",  # 5
+        "1",  # 6
+        "visible",  # 7
+        "hidden",  # 8
+        "block",  # 9
+        "none",  # 10
+        "type",  # 11
+        "checkbox",  # 12
+        "radio",  # 13
+        "file",  # 14
+        "text",  # 15
+        "role",  # 16
+        "switch",  # 17
+        "presentation",  # 18
+        "aria-hidden",  # 19
+        "true",  # 20
+        "inert",  # 21
+        "",  # 22
+    ]
+    # Node indices:
+    # 0: <div style="opacity:0"> (hidden ancestor)
+    # 1:   <input type="checkbox" style="opacity:1"> (inside hidden ancestor -> False)
+    # 2:   <input type="checkbox" style="opacity:0"> (inside hidden ancestor -> False)
+    # 3: <input type="checkbox" style="opacity:0"> 40x40 (-> True)
+    # 4: <input type="radio" style="opacity:0"> 0x0 (-> True)
+    # 5: <input type="file" style="opacity:0"> 80x30 (-> True)
+    # 6: <div role="switch" style="opacity:0"> 40x24 (-> True)
+    # 7:   <span> inside own-opacity:0 switch (ancestor opacity:0 -> False)
+    # 8: <button style="opacity:0"> 80x30 (non-control -> False)
+    # 9: <input type="text" style="opacity:0"> 80x24 (non-toggle -> False)
+    # 10: <input type="checkbox" aria-hidden="true" style="opacity:0"> 40x40 (-> False)
+    # 11: <input type="checkbox" inert style="opacity:0"> 40x40 (-> False)
+    # 12: <input type="checkbox" role="presentation" style="opacity:0"> 40x40 (-> False)
+    # 13: <div role="switch" style="opacity:0"> 0x0 (non-native zero size -> False)
+    # 14: <button style="opacity:1"> 0x0 (zero-size non-toggle -> False)
+    # 15: <input type="checkbox" style="opacity:0;visibility:hidden"> 40x40 (-> False)
+    # 16: <input type="checkbox" style="opacity:0;display:none"> 40x40 (-> False)
+    payload = {
+        "strings": strings,
+        "documents": [
+            {
+                "frameId": 0,
+                "nodes": {
+                    "parentIndex": [-1, 0, 0, -1, -1, -1, -1, 6, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+                    "nodeType": [1] * 17,
+                    "nodeName": [1, 2, 2, 2, 2, 2, 1, 4, 3, 2, 2, 2, 2, 1, 3, 2, 2],
+                    "backendNodeId": list(range(100, 117)),
+                    "attributes": [
+                        [],
+                        [11, 12],
+                        [11, 12],
+                        [11, 12],
+                        [11, 13],
+                        [11, 14],
+                        [16, 17],
+                        [],
+                        [],
+                        [11, 15],
+                        [11, 12, 19, 20],
+                        [11, 12, 21, 22],
+                        [11, 12, 16, 18],
+                        [16, 17],
+                        [],
+                        [11, 12],
+                        [11, 12],
+                    ],
+                },
+                "layout": {
+                    "nodeIndex": list(range(17)),
+                    "styles": [
+                        [5, 7, 9],
+                        [6, 7, 9],
+                        [5, 7, 9],
+                        [5, 7, 9],
+                        [5, 7, 9],
+                        [5, 7, 9],
+                        [5, 7, 9],
+                        [6, 7, 9],
+                        [5, 7, 9],
+                        [5, 7, 9],
+                        [5, 7, 9],
+                        [5, 7, 9],
+                        [5, 7, 9],
+                        [5, 7, 9],
+                        [6, 7, 9],
+                        [5, 8, 9],
+                        [5, 7, 10],
+                    ],
+                    "bounds": [
+                        [0, 0, 100, 50],
+                        [0, 0, 20, 20],
+                        [0, 0, 20, 20],
+                        [0, 0, 40, 40],
+                        [0, 0, 0, 0],
+                        [0, 0, 80, 30],
+                        [0, 0, 40, 24],
+                        [0, 0, 30, 18],
+                        [0, 0, 80, 30],
+                        [0, 0, 80, 24],
+                        [0, 0, 40, 40],
+                        [0, 0, 40, 40],
+                        [0, 0, 40, 40],
+                        [0, 0, 0, 0],
+                        [0, 0, 0, 0],
+                        [0, 0, 40, 40],
+                        [0, 0, 40, 40],
+                    ],
+                },
+            },
+        ],
+    }
+    by_frame, _ = index_dom_snapshot_documents(payload)
+    nodes = by_frame["frame-1"]
+    visible_bids = {bid for bid, info in nodes.items() if info.visible}
+    assert visible_bids == {103, 104, 105, 106}
+
+
+def test_extract_ax_elements_interleaves_child_frames_and_extracts_dom_frame_owners() -> None:
+    """Child frames interleave at their owner backendDOMNodeId and honor ignored, visible, and selector filters."""
+    owner_payload = {
+        "strings": ["main-fid", "child-fid", "IFRAME", "DIV"],
+        "documents": [
+            {
+                "frameId": 0,
+                "nodes": {
+                    "nodeName": [3, 2],
+                    "backendNodeId": [10, 20],
+                    "contentDocumentIndex": {"index": [1], "value": [1]},
+                },
+            },
+            {"frameId": 1, "nodes": {"nodeName": [3], "backendNodeId": [30]}},
+        ],
+    }
+    assert bds.extract_dom_frame_owners(owner_payload) == {"child-fid": ("main-fid", 20)}
+
+    dom_nodes = {
+        1: bds.DomNodeInfo(1, "button", "", "", None, True, (0, 0, 60, 24), False),
+        20: bds.DomNodeInfo(20, "iframe", "", "", None, True, (0, 30, 200, 80), True),
+        21: bds.DomNodeInfo(21, "iframe", "", "", None, False, (0, 30, 200, 80), True),
+        22: bds.DomNodeInfo(22, "iframe", "", "", None, True, (0, 30, 200, 80), True),
+        23: bds.DomNodeInfo(23, "iframe", "", "", None, True, (0, 30, 200, 80), True),
+        2: bds.DomNodeInfo(2, "button", "", "", None, True, (0, 120, 60, 24), False),
+    }
+    ax_nodes = [
+        {"nodeId": "r", "role": {"value": "RootWebArea"}, "childIds": ["b1", "f_ok", "f_hid", "f_ign", "f_out", "b2"]},
+        {
+            "nodeId": "b1",
+            "parentId": "r",
+            "role": {"value": "button"},
+            "name": {"value": "Before"},
+            "backendDOMNodeId": 1,
+        },
+        {"nodeId": "f_ok", "parentId": "r", "role": {"value": "IframePresentational"}, "backendDOMNodeId": 20},
+        {"nodeId": "f_hid", "parentId": "r", "role": {"value": "Iframe"}, "backendDOMNodeId": 21},
+        {"nodeId": "f_ign", "parentId": "r", "role": {"value": "Iframe"}, "backendDOMNodeId": 22, "ignored": True},
+        {"nodeId": "f_out", "parentId": "r", "role": {"value": "Iframe"}, "backendDOMNodeId": 23},
+        {
+            "nodeId": "b2",
+            "parentId": "r",
+            "role": {"value": "button"},
+            "name": {"value": "After"},
+            "backendDOMNodeId": 2,
+        },
+    ]
+    child_el = SnapshotElement(ref="", role="button", name="Inside Iframe", is_main_frame=False, backend_dom_node_id=99)
+    consumed: set[int] = set()
+    ctx = FrameAXContext(
+        frame_id="main-fid",
+        frame_url="https://example.test/",
+        is_main_frame=True,
+        is_oopif=False,
+        dom_nodes=dom_nodes,
+        allowed_bids={1, 20, 21, 22, 2},
+    )
+    elements = extract_ax_elements(
+        ax_nodes,
+        ctx,
+        interactive_only=True,
+        max_depth=12,
+        remaining_limit=2,
+        child_frame_resolvers={
+            20: lambda cap: [child_el][:cap],
+            21: lambda cap: [SnapshotElement(ref="", role="button", name="Hidden Iframe")][:cap],
+            22: lambda cap: [SnapshotElement(ref="", role="button", name="Ignored Iframe")][:cap],
+            23: lambda cap: [SnapshotElement(ref="", role="button", name="OutOfSelector Iframe")][:cap],
+        },
+        consumed_owners=consumed,
+    )
+    # Limit=2 stops right after the interleaved iframe element (before "After"), never starving the iframe!
+    assert [el.name for el in elements] == ["Before", "Inside Iframe"]
+    assert consumed == {20}
+
+    # With full limit, hidden/ignored/out-of-selector frames are all marked consumed and skipped.
+    consumed_all: set[int] = set()
+    elements_all = extract_ax_elements(
+        ax_nodes,
+        ctx,
+        interactive_only=True,
+        max_depth=12,
+        remaining_limit=10,
+        child_frame_resolvers={
+            20: lambda cap: [child_el][:cap],
+            21: lambda cap: [SnapshotElement(ref="", role="button", name="Hidden Iframe")][:cap],
+            22: lambda cap: [SnapshotElement(ref="", role="button", name="Ignored Iframe")][:cap],
+            23: lambda cap: [SnapshotElement(ref="", role="button", name="OutOfSelector Iframe")][:cap],
+        },
+        consumed_owners=consumed_all,
+    )
+    assert [el.name for el in elements_all] == ["Before", "Inside Iframe", "After"]
+    assert consumed_all == {20, 21, 22, 23}
+
+
+@pytest.mark.asyncio
+async def test_chromium_todomvc_opacity_zero_controls_snapshot_and_click(tmp_path: Path) -> None:
+    """Real Chromium surfaces own-opacity:0 TodoMVC checkboxes/radios/files/switches, clicks them, and keeps hidden ones out."""
+    from mindroom.browser.cdp_targeting import dispatch_click  # noqa: PLC0415
+
+    server = _LocalHtmlServer(
+        {
+            "/": """<!doctype html><html><head><title>TodoMVC Opacity</title><style>
+              .todo-list li { position: relative; font-size: 24px; list-style: none; }
+              .todo-list li .toggle {
+                width: 40px; height: 40px; position: absolute; top: 0; bottom: 0; margin: auto 0;
+                border: none; appearance: none; opacity: 0; display: block; visibility: visible; pointer-events: auto;
+              }
+              .todo-list li label { display: block; padding: 15px 15px 15px 60px; }
+              .zero-radio { opacity: 0; width: 0; height: 0; position: absolute; }
+              #modal { position: fixed; inset: 0; z-index: 9999; background: rgba(0,0,0,0.4); display: none; }
+            </style></head><body>
+              <ul class="todo-list">
+                <li><div class="view"><input id="todo-1" class="toggle" type="checkbox" aria-label="Toggle Todo 1" /><label>Buy milk</label></div></li>
+                <li><div class="view"><input id="todo-2" class="toggle" type="checkbox" aria-label="Toggle Todo 2" /><label>Walk dog</label></div></li>
+              </ul>
+              <label style="display:inline-block;padding:8px;"><input id="plan-pro" type="radio" name="plan" class="zero-radio" /> Pro Plan</label>
+              <label style="position:relative;display:inline-block;padding:8px;">Upload Avatar
+                <input id="avatar-file" type="file" aria-label="Upload Avatar" style="opacity:0;position:absolute;inset:0;" />
+              </label>
+              <div id="dark-switch" role="switch" aria-checked="false" aria-label="Dark Mode" tabindex="0"
+                style="opacity:0;width:40px;height:24px;"
+                onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked') === 'true' ? 'false' : 'true')">
+                <span>Hidden Switch Child</span>
+              </div>
+              <div style="opacity:0"><input id="anc-cb" type="checkbox" aria-label="Ancestor Op0 Checkbox" /></div>
+              <div style="opacity:0"><input id="anc-own-cb" type="checkbox" style="opacity:0;width:40px;height:40px;" aria-label="Ancestor+Own Op0 Checkbox" /></div>
+              <input id="disp-cb" type="checkbox" style="display:none" aria-label="Disp None Checkbox" />
+              <input id="vis-cb" type="checkbox" style="visibility:hidden" aria-label="Vis Hidden Checkbox" />
+              <input id="aria-hid-cb" type="checkbox" aria-hidden="true" style="opacity:0;width:40px;height:40px;" aria-label="Aria Hidden Checkbox" />
+              <div inert><input id="inert-cb" type="checkbox" style="opacity:0;width:40px;height:40px;" aria-label="Inert Checkbox" /></div>
+              <button id="op0-btn" style="opacity:0;width:80px;height:30px;">Opacity Zero Button</button>
+              <input id="op0-text" type="text" style="opacity:0;width:80px;height:24px;" aria-label="Opacity Zero Text" />
+              <div id="modal">Blocking Modal</div>
+            </body></html>""",
+        },
+    )
+    try:
+        async with _launch_headless_chromium(tmp_path) as (_, _, page):
+            await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="networkidle")
+            tab = BrowserTabState(target_id="tab-todo", page=page)
+
+            for interactive in (True, False):
+                snap = await capture_snapshot(tab, snapshot_format="ai", interactive=interactive)
+                text = str(snap["snapshot"])
+                for expected in ("Toggle Todo 1", "Toggle Todo 2", "Pro Plan", "Upload Avatar", "Dark Mode"):
+                    assert expected in text
+                for hidden in (
+                    "Ancestor Op0",
+                    "Disp None",
+                    "Vis Hidden",
+                    "Aria Hidden",
+                    "Inert Checkbox",
+                    "Opacity Zero Button",
+                    "Opacity Zero Text",
+                    "Hidden Switch Child",
+                ):
+                    assert hidden not in text
+
+            # Fallback JS walk matches the same visibility rules.
+            rows = await page.evaluate(
+                bds.SNAPSHOT_JS,
+                {"selector": None, "limit": 100, "depth": 12, "interactiveOnly": True},
+            )
+            fb_selectors = {row["selector"] for row in rows}
+            assert {"#todo-1", "#todo-2", "#plan-pro", "#avatar-file", "#dark-switch"} <= fb_selectors
+            assert not (
+                {"#anc-cb", "#anc-own-cb", "#disp-cb", "#vis-cb", "#aria-hid-cb", "#inert-cb", "#op0-btn", "#op0-text"}
+                & fb_selectors
+            )
+
+            # Click via CDP AX ref (checkbox, zero-size radio, ARIA switch) and raw Playwright CSS selector.
+            snap = await capture_snapshot(tab, snapshot_format="ai", interactive=True)
+            snap_text = str(snap["snapshot"])
+            t1_ref = next(ref for ref in tab.ref_targets if f"[{ref}] checkbox: Toggle Todo 1" in snap_text)
+            pro_ref = next(ref for ref in tab.ref_targets if f"[{ref}] radio: Pro Plan" in snap_text)
+            sw_ref = next(ref for ref in tab.ref_targets if f"[{ref}] switch: Dark Mode" in snap_text)
+
+            await pc.execute_act(tab, {"kind": "click", "ref": t1_ref}, observation="none", on_close=lambda: None)
+            await pc.execute_act(tab, {"kind": "click", "ref": pro_ref}, observation="none", on_close=lambda: None)
+            await pc.execute_act(tab, {"kind": "click", "ref": sw_ref}, observation="none", on_close=lambda: None)
+            await dispatch_click(page, ResolvedRef(ref=None, selector="#todo-2"), {"kind": "click", "ref": "#todo-2"})
+
+            assert await page.evaluate("() => document.getElementById('todo-1').checked") is True
+            assert await page.evaluate("() => document.getElementById('todo-2').checked") is True
+            assert await page.evaluate("() => document.getElementById('plan-pro').checked") is True
+            assert (
+                await page.evaluate("() => document.getElementById('dark-switch').getAttribute('aria-checked')")
+                == "true"
+            )
+
+            # A modal overlay covering the opacity:0 TodoMVC checkbox must still block clicks cleanly.
+            await page.evaluate("() => { document.getElementById('modal').style.display = 'block'; }")
+            with pytest.raises(RuntimeError, match="intercepts pointer events"):
+                await pc.execute_act(tab, {"kind": "click", "ref": t1_ref}, observation="none", on_close=lambda: None)
+            assert await page.evaluate("() => document.getElementById('todo-1').checked") is True
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_chromium_shadow_root_same_origin_and_cross_origin_oopif_iframes(tmp_path: Path) -> None:
+    """Real Chromium pierces same-origin and cross-site OOPIF iframes inside Shadow Roots under limit & selector scoping."""
+    server_b = _LocalHtmlServer(
+        {
+            "/runner": """<!doctype html><html><body style="margin:8px">
+              <button id="fav" onclick="window.__favClicks=(window.__favClicks||0)+1">Add to favorites</button>
+              <input id="run-in" type="text" aria-label="Runner Input" />
+            </body></html>""",
+            "/closed": """<!doctype html><html><body style="margin:8px">
+              <button id="cbtn" onclick="window.__closedClicks=(window.__closedClicks||0)+1">Closed Shadow OOPIF</button>
+            </body></html>""",
+            "/nested": """<!doctype html><html><body style="margin:8px">
+              <button id="nbtn" onclick="window.__nestedClicks=(window.__nestedClicks||0)+1">Nested Shadow OOPIF</button>
+            </body></html>""",
+            "/hidden": """<!doctype html><html><body><button>Hidden Host OOPIF</button></body></html>""",
+        },
+    )
+    footer_links = "\n".join(f'<a href="/item/{idx}">Item {idx}</a>' for idx in range(240))
+    server_a = _LocalHtmlServer(
+        {
+            "/same": """<!doctype html><html><body style="margin:8px">
+              <button id="sbtn" onclick="window.__sameClicks=(window.__sameClicks||0)+1">Same Shadow Iframe</button>
+            </body></html>""",
+            "/hidden-same": """<!doctype html><html><body><button>Hidden Host Same</button></body></html>""",
+            "/": f"""<!doctype html><html><head><title>Shadow Iframes</title></head><body>
+              <header><a href="/home">Home</a></header>
+              <main>
+                <play-runner id="runner"></play-runner>
+                <div id="same-host"></div>
+                <div id="closed-host"></div>
+                <div id="nested-host"></div>
+                <div id="hidden-wrap" style="opacity:0"><div id="hidden-host"></div></div>
+              </main>
+              <aside>{footer_links}</aside>
+              <script>
+                class PlayRunner extends HTMLElement {{
+                  connectedCallback() {{
+                    const root = this.attachShadow({{ mode: "open" }});
+                    root.innerHTML = `
+                      <div style="position:relative;display:inline-block">
+                        <button id="reset">Reset</button>
+                        <iframe src="http://localhost:{server_b.port}/runner"
+                          sandbox="allow-scripts allow-same-origin" width="320" height="80"
+                          style="border:4px solid #333;padding:6px"></iframe>
+                        <div id="sh-cover" style="position:absolute;inset:0;background:rgba(0,0,0,0.4);display:none">Cover</div>
+                      </div>
+                    `;
+                    window.__toggleRunnerCover = (show) => {{
+                      root.getElementById("sh-cover").style.display = show ? "block" : "none";
+                    }};
+                  }}
+                }}
+                customElements.define("play-runner", PlayRunner);
+
+                document.getElementById("same-host").attachShadow({{ mode: "open" }}).innerHTML = `
+                  <iframe src="/same" width="260" height="70" style="border:2px solid #333"></iframe>
+                  <iframe src="/same" sandbox="allow-scripts" width="260" height="70" style="border:2px solid #333"></iframe>
+                `;
+                document.getElementById("closed-host").attachShadow({{ mode: "closed" }}).innerHTML =
+                  `<iframe src="http://localhost:{server_b.port}/closed" width="260" height="70"></iframe>`;
+                const outer = document.getElementById("nested-host").attachShadow({{ mode: "open" }});
+                outer.innerHTML = `<div id="inner"></div>`;
+                outer.getElementById("inner").attachShadow({{ mode: "open" }}).innerHTML =
+                  `<iframe src="http://localhost:{server_b.port}/nested" width="260" height="70"></iframe>`;
+                document.getElementById("hidden-host").attachShadow({{ mode: "open" }}).innerHTML = `
+                  <iframe src="/hidden-same" width="260" height="70"></iframe>
+                  <iframe src="http://localhost:{server_b.port}/hidden" width="260" height="70"></iframe>
+                `;
+              </script>
+            </body></html>""",
+        },
+    )
+    try:
+        async with _launch_headless_chromium(tmp_path) as (_, _, page):
+            await page.goto(f"http://127.0.0.1:{server_a.port}/", wait_until="networkidle")
+            tab = BrowserTabState(target_id="tab-shadow-oopif", page=page)
+
+            # 1. Default snapshot (limit=200 with 240 links after <main>) interleaves Shadow Root iframes in order.
+            snap = await capture_snapshot(tab, snapshot_format="ai")
+            text = str(snap["snapshot"])
+            for expected in (
+                "button: Reset [shadow]",
+                "button: Add to favorites [iframe]",
+                "textbox: Runner Input [iframe]",
+                "button: Closed Shadow OOPIF [iframe]",
+                "button: Nested Shadow OOPIF [iframe]",
+            ):
+                assert expected in text
+            assert text.count("button: Same Shadow Iframe [iframe]") == 2
+            assert "Hidden Host" not in text
+            assert text.index("Add to favorites") < text.index("Item 0")
+
+            # Click same-origin, closed-shadow OOPIF, and nested-shadow OOPIF refs from the default snapshot.
+            same_ref = next(
+                ref
+                for ref, target in tab.ref_targets.items()
+                if not target.is_main_frame and not target.is_oopif and f"[{ref}] button: Same Shadow Iframe" in text
+            )
+            closed_ref = next(
+                ref
+                for ref, target in tab.ref_targets.items()
+                if target.is_oopif and f"[{ref}] button: Closed Shadow OOPIF" in text
+            )
+            nested_ref = next(
+                ref
+                for ref, target in tab.ref_targets.items()
+                if target.is_oopif and f"[{ref}] button: Nested Shadow OOPIF" in text
+            )
+            for ref in (same_ref, closed_ref, nested_ref):
+                await pc.execute_act(tab, {"kind": "click", "ref": ref}, observation="none", on_close=lambda: None)
+
+            # 2. Selector-scoped snapshot on the Shadow Host pierces ONLY its Shadow Root & cross-site OOPIF.
+            scoped = await capture_snapshot(tab, snapshot_format="ai", selector="#runner")
+            scoped_text = str(scoped["snapshot"])
+            for expected in (
+                "button: Reset [shadow]",
+                "button: Add to favorites [iframe]",
+                "textbox: Runner Input [iframe]",
+            ):
+                assert expected in scoped_text
+            for excluded in ("Same Shadow Iframe", "Closed Shadow OOPIF", "Item 0"):
+                assert excluded not in scoped_text
+
+            fav_ref = next(
+                ref
+                for ref, target in tab.ref_targets.items()
+                if target.is_oopif and f"[{ref}] button: Add to favorites" in scoped_text
+            )
+            in_ref = next(
+                ref
+                for ref, target in tab.ref_targets.items()
+                if target.is_oopif and f"[{ref}] textbox: Runner Input" in scoped_text
+            )
+            await pc.execute_act(tab, {"kind": "click", "ref": fav_ref}, observation="none", on_close=lambda: None)
+            await pc.execute_act(
+                tab,
+                {"kind": "type", "ref": in_ref, "text": "shadow-oopif-ok"},
+                observation="none",
+                on_close=lambda: None,
+            )
+
+            # 3. Shadow-internal overlay covering the OOPIF cleanly refuses clicks.
+            await page.evaluate("() => window.__toggleRunnerCover(true)")
+            with pytest.raises(RuntimeError, match=r"<div#sh-cover>.*intercepts pointer events"):
+                await pc.execute_act(tab, {"kind": "click", "ref": fav_ref}, observation="none", on_close=lambda: None)
+
+            runner_frame = next(f for f in page.frames if "/runner" in f.url)
+            closed_frame = next(f for f in page.frames if "/closed" in f.url)
+            nested_frame = next(f for f in page.frames if "/nested" in f.url)
+            same_frames = [f for f in page.frames if f.url.endswith("/same")]
+            assert await runner_frame.evaluate("() => window.__favClicks") == 1
+            assert await runner_frame.evaluate("() => document.getElementById('run-in').value") == "shadow-oopif-ok"
+            assert await closed_frame.evaluate("() => window.__closedClicks") == 1
+            assert await nested_frame.evaluate("() => window.__nestedClicks") == 1
+            same_clicks = sum([await f.evaluate("() => window.__sameClicks || 0") for f in same_frames])
+            assert same_clicks == 1
+    finally:
+        server_a.close()
+        server_b.close()

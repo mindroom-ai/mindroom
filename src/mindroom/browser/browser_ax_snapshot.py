@@ -10,7 +10,12 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from mindroom.browser.browser_dom_snapshot import DomNodeInfo, collect_descendant_bids, index_dom_snapshot_documents
+from mindroom.browser.browser_dom_snapshot import (
+    DomNodeInfo,
+    collect_descendant_bids,
+    extract_dom_frame_owners,
+    index_dom_snapshot_documents,
+)
 from mindroom.browser.browser_snapshot_models import (
     REDACTED_VALUE,
     CapturedAXSnapshot,
@@ -30,7 +35,7 @@ from mindroom.browser.cdp_session import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
     from playwright.async_api import CDPSession, Frame, Page
 
@@ -80,14 +85,48 @@ class _CollectConfig:
         return min(cap, max(0.05, self.deadline - time.monotonic()))
 
 
-def _walk_frame_tree(tree_node: Mapping[str, Any], *, is_main: bool = True) -> list[tuple[str, str, bool]]:
+@dataclass(frozen=True, slots=True)
+class _RawFrame:
+    """Raw AX tree and ownership metadata captured for one frame."""
+
+    frame_id: str
+    frame_url: str
+    is_main_frame: bool
+    is_oopif: bool
+    parent_frame_id: str | None
+    owner_bid: int | None
+    ax_nodes: list[dict[str, Any]]
+
+
+@dataclass(slots=True)
+class _SnapshotState:
+    """Mutable collection state shared across main-session and OOPIF capture."""
+
+    main_fid: str | None
+    frames_by_id: dict[str, _RawFrame]
+    dom_by_frame: dict[str, dict[int, DomNodeInfo]]
+    allowed_main_bids: set[int] | None
+    rejected_frames: set[str]
+    dom_non_empty: bool
+
+
+def _walk_frame_tree(
+    tree_node: Mapping[str, Any],
+    *,
+    is_main: bool = True,
+    parent_id: str | None = None,
+) -> list[tuple[str, str, bool, str | None]]:
     frame = tree_node.get("frame")
-    result: list[tuple[str, str, bool]] = []
+    result: list[tuple[str, str, bool, str | None]] = []
+    current_id: str | None = None
     if isinstance(frame, dict) and isinstance(frame.get("id"), str):
-        result.append((frame["id"], str(frame.get("url", "")), is_main))
+        current_id = frame["id"]
+        raw_parent = frame.get("parentId")
+        resolved_parent = raw_parent if isinstance(raw_parent, str) and raw_parent else parent_id
+        result.append((current_id, str(frame.get("url", "")), is_main, resolved_parent))
     for child in tree_node.get("childFrames") or ():
         if isinstance(child, dict):
-            result.extend(_walk_frame_tree(child, is_main=False))
+            result.extend(_walk_frame_tree(child, is_main=False, parent_id=current_id or parent_id))
     return result
 
 
@@ -106,6 +145,16 @@ def _count_dom_snapshot_nodes(dom_snap: Mapping[str, Any]) -> int:
             if isinstance(node_names, list):
                 total += len(node_names)
     return total
+
+
+def _index_dom_with_owners(
+    dom_snap: dict[str, Any],
+    *,
+    base_offset: tuple[float, float],
+    is_oopif: bool,
+) -> tuple[dict[str, dict[int, DomNodeInfo]], dict[str, dict[int, int]], dict[str, tuple[str, int]]]:
+    by_frame, parents_by_frame = index_dom_snapshot_documents(dom_snap, base_offset=base_offset, is_oopif=is_oopif)
+    return by_frame, parents_by_frame, extract_dom_frame_owners(dom_snap)
 
 
 async def _dom_element_count_exceeds_limit(
@@ -140,7 +189,7 @@ async def _capture_dom_snapshot(
     base_offset: tuple[float, float],
     is_oopif: bool,
     status: _SessionStatus,
-) -> tuple[dict[str, dict[int, DomNodeInfo]], dict[str, dict[int, int]]]:
+) -> tuple[dict[str, dict[int, DomNodeInfo]], dict[str, dict[int, int]], dict[str, tuple[str, int]]]:
     """Capture and index DOMSnapshot documents, aborting early if oversized or timed out."""
     try:
         dom_snap = await asyncio.wait_for(
@@ -153,20 +202,15 @@ async def _capture_dom_snapshot(
     except Exception as exc:
         if is_session_detach_error(exc):
             raise
-        return {}, {}
+        return {}, {}, {}
 
     if not isinstance(dom_snap, dict):
-        return {}, {}
+        return {}, {}, {}
     if _count_dom_snapshot_nodes(dom_snap) > _MAX_CDP_AX_DOM_NODES:
         raise _MainFrameAXUnavailableError
     with suppress(Exception):
-        return await asyncio.to_thread(
-            index_dom_snapshot_documents,
-            dom_snap,
-            base_offset=base_offset,
-            is_oopif=is_oopif,
-        )
-    return {}, {}
+        return await asyncio.to_thread(_index_dom_with_owners, dom_snap, base_offset=base_offset, is_oopif=is_oopif)
+    return {}, {}, {}
 
 
 async def _resolve_selector_bids(
@@ -207,7 +251,7 @@ def _main_dom_appears_non_empty(
 async def _resolve_allowed_main_bids(
     cdp: CDPSession,
     cfg: _CollectConfig,
-    frames: list[tuple[str, str, bool]],
+    frames: list[tuple[str, str, bool, str | None]],
     parents_by_frame: Mapping[str, dict[int, int]],
     *,
     is_oopif: bool,
@@ -254,26 +298,75 @@ async def _fetch_frame_ax_nodes(
     return ax_nodes if isinstance(ax_nodes, list) else None
 
 
-async def _collect_session_snapshot(
+async def _get_frame_owner_bid(cdp: CDPSession, frame_id: str, *, timeout_s: float) -> int | None:
+    try:
+        owner = await asyncio.wait_for(cdp.send("DOM.getFrameOwner", {"frameId": frame_id}), timeout=timeout_s)
+    except Exception as exc:
+        if is_session_detach_error(exc):
+            raise
+        return None
+    raw_bid = owner.get("backendNodeId") if isinstance(owner, dict) else None
+    return raw_bid if isinstance(raw_bid, int) else None
+
+
+def _owner_visible_and_allowed(
+    parent_fid: str | None,
+    owner_bid: int | None,
+    *,
+    main_fid: str | None,
+    dom_by_frame: Mapping[str, Mapping[int, DomNodeInfo]],
+    allowed_main_bids: set[int] | None,
+    rejected_frames: set[str],
+    known_frames: Mapping[str, _RawFrame] | None = None,
+) -> bool:
+    if parent_fid in rejected_frames:
+        return False
+    if owner_bid is None:
+        return allowed_main_bids is None or (
+            parent_fid is not None and parent_fid != main_fid and bool(known_frames and parent_fid in known_frames)
+        )
+    if parent_fid == main_fid and allowed_main_bids is not None and owner_bid not in allowed_main_bids:
+        return False
+    parent_dom = dom_by_frame.get(parent_fid) if parent_fid is not None else None
+    if parent_dom is None:
+        return True
+    owner_dom = parent_dom.get(owner_bid)
+    return owner_dom is not None and owner_dom.visible
+
+
+async def _fetch_frame_tree(
     cdp: CDPSession,
     cfg: _CollectConfig,
     *,
-    base_offset: tuple[float, float],
     is_oopif: bool,
-    remaining_limit: int,
     status: _SessionStatus,
-) -> tuple[list[SnapshotElement], set[str], set[str], bool]:
-    if await _dom_element_count_exceeds_limit(cdp, cfg.budget(is_main=not is_oopif), status):
-        raise _MainFrameAXUnavailableError
-
+) -> list[tuple[str, str, bool, str | None]]:
     try:
         frame_tree = await asyncio.wait_for(cdp.send("Page.getFrameTree"), timeout=cfg.budget(is_main=not is_oopif))
     except TimeoutError as exc:
         status.timed_out = True
         raise _MainFrameAXUnavailableError from exc
-    frames = _walk_frame_tree(frame_tree.get("frameTree") or {}, is_main=not is_oopif)
+    return _walk_frame_tree(frame_tree.get("frameTree") or {}, is_main=not is_oopif)
 
-    dom_by_frame, parents_by_frame = await _capture_dom_snapshot(
+
+async def _collect_session_frames(
+    cdp: CDPSession,
+    cfg: _CollectConfig,
+    *,
+    base_offset: tuple[float, float],
+    is_oopif: bool,
+    status: _SessionStatus,
+    pre_frames: list[tuple[str, str, bool, str | None]] | None = None,
+    skip_frame_ids: set[str] | None = None,
+) -> _SnapshotState:
+    if await _dom_element_count_exceeds_limit(cdp, cfg.budget(is_main=not is_oopif), status):
+        raise _MainFrameAXUnavailableError
+
+    frames = (
+        pre_frames if pre_frames is not None else await _fetch_frame_tree(cdp, cfg, is_oopif=is_oopif, status=status)
+    )
+
+    dom_by_frame, parents_by_frame, frame_owners = await _capture_dom_snapshot(
         cdp,
         cfg,
         base_offset=base_offset,
@@ -288,44 +381,59 @@ async def _collect_session_snapshot(
         is_oopif=is_oopif,
         status=status,
     )
+    main_fid = frames[0][0] if (frames and not is_oopif) else None
+    frames_by_id: dict[str, _RawFrame] = {}
+    rejected_frames: set[str] = set()
 
-    collected: list[SnapshotElement] = []
-    seen_frame_ids = {fid for fid, _, _ in frames}
-    seen_urls = {url for _, url, _ in frames if url}
-    for frame_id, frame_url, is_main in frames:
-        if len(collected) >= remaining_limit or (cfg.selector is not None and not is_main):
+    for idx, (frame_id, frame_url, is_main, parent_id) in enumerate(frames):
+        if skip_frame_ids and frame_id in skip_frame_ids:
             continue
         rem = cfg.deadline - time.monotonic()
         if rem <= 0:
             if is_main:
                 raise _MainFrameAXUnavailableError
             break
+        owner = frame_owners.get(frame_id)
+        owner_parent = owner[0] if owner is not None else parent_id
+        owner_bid = owner[1] if owner is not None else None
+        if (
+            not is_main
+            and not (is_oopif and idx == 0)
+            and not _owner_visible_and_allowed(
+                owner_parent,
+                owner_bid,
+                main_fid=main_fid,
+                dom_by_frame=dom_by_frame,
+                allowed_main_bids=allowed_main_bids,
+                rejected_frames=rejected_frames,
+                known_frames=frames_by_id,
+            )
+        ):
+            rejected_frames.add(frame_id)
+            continue
         frame_cap = cfg.main_frame_timeout_s if is_main else cfg.per_frame_timeout_s
         ax_nodes = await _fetch_frame_ax_nodes(cdp, frame_id, timeout_s=min(frame_cap, rem), status=status)
         if ax_nodes is None:
             if is_main:
                 raise _MainFrameAXUnavailableError
             continue
-        ctx = FrameAXContext(
+        frames_by_id[frame_id] = _RawFrame(
             frame_id=frame_id,
             frame_url=frame_url,
             is_main_frame=is_main,
             is_oopif=is_oopif,
-            dom_nodes=dom_by_frame.get(frame_id),
-            allowed_bids=allowed_main_bids if is_main else None,
+            parent_frame_id=owner_parent,
+            owner_bid=owner_bid,
+            ax_nodes=ax_nodes,
         )
-        collected.extend(
-            await asyncio.to_thread(
-                extract_ax_elements,
-                ax_nodes,
-                ctx,
-                interactive_only=cfg.interactive_only,
-                max_depth=cfg.max_depth,
-                remaining_limit=remaining_limit - len(collected),
-            ),
-        )
-    main_fid = frames[0][0] if (frames and not is_oopif) else None
-    return collected, seen_frame_ids, seen_urls, _main_dom_appears_non_empty(dom_by_frame, main_fid)
+    return _SnapshotState(
+        main_fid=main_fid,
+        frames_by_id=frames_by_id,
+        dom_by_frame=dom_by_frame,
+        allowed_main_bids=allowed_main_bids,
+        rejected_frames=rejected_frames,
+        dom_non_empty=_main_dom_appears_non_empty(dom_by_frame, main_fid),
+    )
 
 
 def _oopif_frame_chain(frame: Frame) -> list[Frame]:
@@ -360,11 +468,78 @@ async def _frame_viewport_offset(frame: Frame, *, timeout_s: float) -> tuple[flo
                     continue
                 box = await asyncio.wait_for(fe.bounding_box(), timeout=timeout_s)
                 if isinstance(box, dict):
-                    return float(box.get("x", 0.0)), float(box.get("y", 0.0))
+                    return total_x + float(box.get("x", 0.0)), total_y + float(box.get("y", 0.0))
             finally:
                 with suppress(Exception):
                     await fe.dispose()
     return total_x, total_y
+
+
+def _find_main_process_owner_parent(
+    owner_bid: int,
+    parent_hint: str | None,
+    state: _SnapshotState,
+) -> str | None:
+    if parent_hint is not None and owner_bid in state.dom_by_frame.get(parent_hint, ()):
+        return parent_hint
+    for fid, nodes in state.dom_by_frame.items():
+        raw = state.frames_by_id.get(fid)
+        if (raw is None or not raw.is_oopif) and owner_bid in nodes:
+            return fid
+    return parent_hint or state.main_fid
+
+
+async def _collect_one_oopif(
+    frame: Frame,
+    frame_cdp: CDPSession,
+    cfg: _CollectConfig,
+    *,
+    state: _SnapshotState,
+    resolve_main_owner: Callable[[str], Awaitable[int | None]],
+    frame_refs: dict[str, weakref.ref[Frame]],
+    frame_status: _SessionStatus,
+) -> None:
+    frame_tree = await asyncio.wait_for(frame_cdp.send("Page.getFrameTree"), timeout=cfg.budget())
+    sub_frames = _walk_frame_tree(frame_tree.get("frameTree") or {}, is_main=False)
+    if not sub_frames or sub_frames[0][0] in state.frames_by_id:
+        return
+    root_fid, _, _, root_parent_id = sub_frames[0]
+    owner_bid = await resolve_main_owner(root_fid)
+    owner_parent = (
+        _find_main_process_owner_parent(owner_bid, root_parent_id, state) if owner_bid is not None else root_parent_id
+    )
+    if not _owner_visible_and_allowed(
+        owner_parent,
+        owner_bid,
+        main_fid=state.main_fid,
+        dom_by_frame=state.dom_by_frame,
+        allowed_main_bids=state.allowed_main_bids,
+        rejected_frames=state.rejected_frames,
+        known_frames=state.frames_by_id,
+    ):
+        state.rejected_frames.add(root_fid)
+        return
+    offset = await _frame_viewport_offset(frame, timeout_s=cfg.budget())
+    sub_state = await _collect_session_frames(
+        frame_cdp,
+        cfg,
+        base_offset=offset,
+        is_oopif=True,
+        status=frame_status,
+        pre_frames=sub_frames,
+        skip_frame_ids=set(state.frames_by_id),
+    )
+    state.dom_by_frame.update(sub_state.dom_by_frame)
+    state.rejected_frames.update(sub_state.rejected_frames)
+    if root_fid in sub_state.frames_by_id:
+        sub_state.frames_by_id[root_fid] = replace(
+            sub_state.frames_by_id[root_fid],
+            parent_frame_id=owner_parent,
+            owner_bid=owner_bid,
+        )
+    for fid, raw_frame in sub_state.frames_by_id.items():
+        state.frames_by_id[fid] = raw_frame
+        frame_refs[fid] = weakref.ref(frame)
 
 
 async def _collect_oopif_frames(
@@ -372,19 +547,16 @@ async def _collect_oopif_frames(
     cfg: _CollectConfig,
     *,
     new_cdp_session: Any,  # noqa: ANN401 - callable BrowserContext.new_cdp_session
-    seen_frame_ids: set[str],
-    seen_urls: set[str],
-    elements: list[SnapshotElement],
+    state: _SnapshotState,
+    resolve_main_owner: Callable[[str], Awaitable[int | None]],
     frame_refs: dict[str, weakref.ref[Frame]],
-    limit: int,
 ) -> None:
     main_frame = getattr(page, "main_frame", None)
-    for frame in getattr(page, "frames", ()) or ():
-        if frame is main_frame or len(elements) >= limit:
-            continue
-        frame_url = getattr(frame, "url", "")
-        if frame_url and frame_url in seen_urls:
-            continue
+    child_frames = [frame for frame in (getattr(page, "frames", ()) or ()) if frame is not main_frame]
+    if not child_frames or state.main_fid is None:
+        return
+    child_frames.sort(key=lambda frame: len(_oopif_frame_chain(frame)))
+    for frame in child_frames:
         rem = cfg.deadline - time.monotonic()
         if rem <= 0:
             break
@@ -399,48 +571,168 @@ async def _collect_oopif_frames(
         frame_status = _SessionStatus()
         try:
             with suppress(Exception):
-                offset = await _frame_viewport_offset(frame, timeout_s=cfg.budget())
-                sub_elements, sub_fids, _, _ = await _collect_session_snapshot(
+                await _collect_one_oopif(
+                    frame,
                     frame_cdp,
                     cfg,
-                    base_offset=offset,
-                    is_oopif=True,
-                    remaining_limit=limit - len(elements),
-                    status=frame_status,
+                    state=state,
+                    resolve_main_owner=resolve_main_owner,
+                    frame_refs=frame_refs,
+                    frame_status=frame_status,
                 )
-                elements.extend(sub_elements)
-                for fid in sub_fids:
-                    if fid not in seen_frame_ids:
-                        frame_refs[fid] = weakref.ref(frame)
         finally:
             await detach_cdp_session(frame_cdp, fast=frame_status.timed_out)
 
 
-async def _collect_main_frame_snapshot(
+def _group_child_frames(
+    main_fid: str,
+    frames_by_id: Mapping[str, _RawFrame],
+) -> tuple[dict[str, dict[int, list[str]]], dict[str, list[str]]]:
+    by_owner: dict[str, dict[int, list[str]]] = {}
+    unmapped: dict[str, list[str]] = {}
+    for fid, frame in frames_by_id.items():
+        if fid == main_fid:
+            continue
+        parent_fid = (
+            frame.parent_frame_id
+            if frame.parent_frame_id is not None and frame.parent_frame_id in frames_by_id
+            else main_fid
+        )
+        if frame.owner_bid is not None:
+            by_owner.setdefault(parent_fid, {}).setdefault(frame.owner_bid, []).append(fid)
+        else:
+            unmapped.setdefault(parent_fid, []).append(fid)
+    return by_owner, unmapped
+
+
+def _extend_from_children(
+    out: list[SnapshotElement],
+    fids: list[str],
+    cap: int,
+    extract: Callable[[str, int], list[SnapshotElement]],
+) -> None:
+    for child_fid in fids:
+        if len(out) >= cap:
+            break
+        out.extend(extract(child_fid, cap - len(out)))
+
+
+def _append_remaining_children(
+    frame: _RawFrame,
+    elements: list[SnapshotElement],
+    *,
+    budget: int,
+    owner_map: Mapping[int, list[str]] | None,
+    consumed: set[int],
+    unmapped_fids: list[str],
+    state: _SnapshotState,
+    extract: Callable[[str, int], list[SnapshotElement]],
+) -> None:
+    for owner_bid, c_fids in (owner_map or {}).items():
+        if len(elements) >= budget:
+            break
+        if owner_bid not in consumed and _owner_visible_and_allowed(
+            frame.frame_id,
+            owner_bid,
+            main_fid=state.main_fid,
+            dom_by_frame=state.dom_by_frame,
+            allowed_main_bids=state.allowed_main_bids,
+            rejected_frames=state.rejected_frames,
+        ):
+            _extend_from_children(elements, c_fids, budget, extract)
+    if not (frame.is_main_frame and state.allowed_main_bids is not None):
+        _extend_from_children(elements, unmapped_fids, budget, extract)
+
+
+def _assemble_frame_elements(
+    state: _SnapshotState,
+    *,
+    interactive_only: bool,
+    max_depth: int,
+    limit: int,
+) -> list[SnapshotElement]:
+    main_fid = state.main_fid
+    if main_fid is None or main_fid not in state.frames_by_id:
+        return []
+    by_owner, unmapped = _group_child_frames(main_fid, state.frames_by_id)
+    visited: set[str] = set()
+
+    def _resolve_group(fids: list[str], cap: int) -> list[SnapshotElement]:
+        out: list[SnapshotElement] = []
+        _extend_from_children(out, fids, cap, _extract)
+        return out
+
+    def _extract(fid: str, budget: int) -> list[SnapshotElement]:
+        if budget <= 0 or fid in visited or (frame := state.frames_by_id.get(fid)) is None:
+            return []
+        visited.add(fid)
+        owner_map = by_owner.get(fid)
+        consumed: set[int] = set()
+        resolvers = (
+            {bid: (lambda cap, fids=c_fids: _resolve_group(fids, cap)) for bid, c_fids in owner_map.items()}
+            if owner_map
+            else None
+        )
+        ctx = FrameAXContext(
+            frame_id=frame.frame_id,
+            frame_url=frame.frame_url,
+            is_main_frame=frame.is_main_frame,
+            is_oopif=frame.is_oopif,
+            dom_nodes=state.dom_by_frame.get(fid),
+            allowed_bids=state.allowed_main_bids if frame.is_main_frame else None,
+        )
+        elements = extract_ax_elements(
+            frame.ax_nodes,
+            ctx,
+            interactive_only=interactive_only,
+            max_depth=max_depth,
+            remaining_limit=budget,
+            child_frame_resolvers=resolvers,
+            consumed_owners=consumed if resolvers else None,
+        )
+        _append_remaining_children(
+            frame,
+            elements,
+            budget=budget,
+            owner_map=owner_map,
+            consumed=consumed,
+            unmapped_fids=unmapped.get(fid, []),
+            state=state,
+            extract=_extract,
+        )
+        return elements
+
+    return _extract(main_fid, limit)
+
+
+async def _resolve_owner_via_warm(warm_cdp: WarmCDPSession, frame_id: str, cfg: _CollectConfig) -> int | None:
+    with suppress(Exception):
+        return await warm_cdp.run(
+            lambda cdp: _get_frame_owner_bid(cdp, frame_id, timeout_s=cfg.budget()),
+            timeout_s=cfg.budget,
+            retry_on_detach=False,
+        )
+    return None
+
+
+async def _collect_snapshot_state(
     page: Page,
     cfg: _CollectConfig,
     *,
-    limit: int,
     warm_cdp: WarmCDPSession | None,
     new_cdp_session: Any,  # noqa: ANN401 - callable BrowserContext.new_cdp_session or None
-) -> tuple[list[SnapshotElement], set[str], set[str], bool] | None:
+    frame_refs: dict[str, weakref.ref[Frame]],
+) -> _SnapshotState | None:
     main_status = _SessionStatus()
 
-    async def _collect(cdp: CDPSession) -> tuple[list[SnapshotElement], set[str], set[str], bool]:
+    async def _collect_main(cdp: CDPSession) -> _SnapshotState:
         main_status.timed_out = False
-        return await _collect_session_snapshot(
-            cdp,
-            cfg,
-            base_offset=(0.0, 0.0),
-            is_oopif=False,
-            remaining_limit=limit,
-            status=main_status,
-        )
+        return await _collect_session_frames(cdp, cfg, base_offset=(0.0, 0.0), is_oopif=False, status=main_status)
 
     if warm_cdp is not None:
         try:
-            return await warm_cdp.run(
-                _collect,
+            state = await warm_cdp.run(
+                _collect_main,
                 timeout_s=lambda: cfg.budget(is_main=True),
                 retry_on_detach=True,
                 can_retry=lambda: (cfg.deadline - time.monotonic()) > 0.05,
@@ -449,6 +741,18 @@ async def _collect_main_frame_snapshot(
             if main_status.timed_out:
                 await warm_cdp.invalidate(fast=True)
             return None
+
+        if callable(new_cdp_session):
+            await _collect_oopif_frames(
+                page,
+                cfg,
+                new_cdp_session=new_cdp_session,
+                state=state,
+                resolve_main_owner=lambda fid: _resolve_owner_via_warm(warm_cdp, fid, cfg),
+                frame_refs=frame_refs,
+            )
+        return state
+
     if not callable(new_cdp_session):
         return None
     try:
@@ -456,9 +760,19 @@ async def _collect_main_frame_snapshot(
     except Exception:
         return None
     try:
-        return await _collect(cdp)
+        state = await _collect_main(cdp)
+        await _collect_oopif_frames(
+            page,
+            cfg,
+            new_cdp_session=new_cdp_session,
+            state=state,
+            resolve_main_owner=lambda frame_id: _get_frame_owner_bid(cdp, frame_id, timeout_s=cfg.budget()),
+            frame_refs=frame_refs,
+        )
     except Exception:
         return None
+    else:
+        return state
     finally:
         await detach_cdp_session(cdp, fast=main_status.timed_out)
 
@@ -487,31 +801,25 @@ async def capture_cdp_ax_snapshot(
         max_depth=depth,
         selector=selector,
     )
-    main_result = await _collect_main_frame_snapshot(
+    frame_refs: dict[str, weakref.ref[Frame]] = {}
+    state = await _collect_snapshot_state(
         page,
         cfg,
-        limit=limit,
         warm_cdp=warm_cdp,
         new_cdp_session=new_cdp_session,
+        frame_refs=frame_refs,
     )
-    if main_result is None:
+    if state is None:
         return None
-    elements, seen_frame_ids, seen_urls, dom_non_empty = main_result
-    frame_refs: dict[str, weakref.ref[Frame]] = {}
 
-    if selector is None and len(elements) < limit and callable(new_cdp_session):
-        await _collect_oopif_frames(
-            page,
-            cfg,
-            new_cdp_session=new_cdp_session,
-            seen_frame_ids=seen_frame_ids,
-            seen_urls=seen_urls,
-            elements=elements,
-            frame_refs=frame_refs,
-            limit=limit,
-        )
-
-    if not elements and selector is None and dom_non_empty:
+    elements = await asyncio.to_thread(
+        _assemble_frame_elements,
+        state,
+        interactive_only=cfg.interactive_only,
+        max_depth=cfg.max_depth,
+        limit=limit,
+    )
+    if not elements and selector is None and state.dom_non_empty:
         return None
 
     numbered = tuple(replace(el, ref=f"e{idx}") for idx, el in enumerate(elements, start=1))
