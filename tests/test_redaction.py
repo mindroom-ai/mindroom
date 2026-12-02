@@ -1548,7 +1548,7 @@ def test_review_copy_numbers_each_distinct_token() -> None:
         _fake_token("github_pat_", 40),
         _fake_token("AIza", 35),
         _fake_jwt(),
-        _minted_broker_token(),
+        pytest.param(_minted_broker_token(), id="broker-token"),
     ],
 )
 def test_review_copy_hides_known_token_formats(token: str) -> None:
