@@ -28,7 +28,7 @@ from mindroom.delegation import recovery as delegation_recovery
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
-from mindroom.delegation.sessions import SUBAGENT_BUSY
+from mindroom.delegation.sessions import SUBAGENT_BUSY, SubagentSessionError
 from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, TERMINAL_CHILD_STATUSES
 from mindroom.event_journal import ApprovalDecisionMetadata, BackgroundApprovalDecision, CallKey, tool_job_run_id
 from mindroom.event_journal.replies import ReplyStopped
@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.delegation.state import DelegationChild
     from mindroom.reply_scope import SpanHandle
     from mindroom.tool_jobs.runtime import BackgroundJob
     from tests.tool_job_helpers import ProcessRuntime
@@ -1920,11 +1921,24 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Of two follow-ups to one subagent in one step, the one whose job finds the other's turn running fails as busy."""
+    both_reserving, release = asyncio.Barrier(2), asyncio.Event()
+    reserve = delegation_execution.reserve_child_turn
+
+    async def reserve_new(child: DelegationChild, *, owner: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> None:
+        # Both jobs must resolve the previous turn before either claims the next one.
+        await both_reserving.wait()
+        try:
+            await reserve(child, owner=owner, runtime_paths=runtime_paths)
+        except SubagentSessionError:
+            release.set()
+            raise
+
     conversation = _Conversation(tmp_path, monkeypatch)
-    await conversation.open(answer("First answer"), answer("Follow-up answer"), answer("Never"))
+    await conversation.open(answer("First answer"), [Await(release.wait), *answer("Follow-up answer")], answer("Never"))
     try:
         first = str(answer_of(await conversation.reply(_delegate("first"), answer("Done")), "first").content)
         subagent_id = first.rsplit("Subagent ID: ", 1)[1].strip()
+        monkeypatch.setattr(delegation_execution, "reserve_child_turn", reserve_new)
         record = await conversation.reply(
             calls(
                 tool_call("continue_subagent", "again", subagent_id=subagent_id, message="And now?"),
@@ -1937,6 +1951,7 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
         assert sum(answer.startswith(f"Delegation to 'code' failed: {SUBAGENT_BUSY}") for answer in answers) == 1
         assert len(conversation.agents.models["code"].requests) == 2
     finally:
+        release.set()
         await conversation.runtime.shutdown()
 
 

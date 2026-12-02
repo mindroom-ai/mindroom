@@ -646,38 +646,37 @@ async def test_mid_turn_switch_thread_model_after_toolcall_updates_streaming_mod
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """switch_thread_model(after-toolcall) updates io.mindroom.ai_run.model on subsequent streaming edits."""
+    first_attempt_gate = asyncio.Event()
     second_attempt_gate = asyncio.Event()
+    first_attempt = calls(
+        tool_call("thread_model", "switch-1", action="switch", model_name="large", when="after-toolcall"),
+        content="Switching now. ",
+    )
+    first_attempt.insert(1, Await(first_attempt_gate.wait))  # After the text delta, before the tool call.
     turn = await _setup_turn(
         tmp_path,
         monkeypatch,
         tools=["thread_model"],
         thread_id=_THREAD,
         scripts={
-            "default": [
-                calls(
-                    tool_call(
-                        "thread_model",
-                        "switch-1",
-                        action="switch",
-                        model_name="large",
-                        when="after-toolcall",
-                    ),
-                    content="Switching now. ",
-                ),
-            ],
+            "default": [first_attempt],
             "large": [_gated_answer("Continuing on large ", second_attempt_gate, "model.")],
         },
     )
 
     task = asyncio.create_task(turn.runner.generate_response(_plain_request(_target(thread_id=_THREAD))))
     try:
-        for _ in range(200):
-            if any("Continuing on large" in str(_visible_content(w).get("body", "")) for w in turn.homeserver.writes):
-                break
-            await asyncio.sleep(0.01)
-        second_attempt_gate.set()
+        async with asyncio.timeout(10):
+            for text, gate in (("Switching now.", first_attempt_gate), ("Continuing on large", second_attempt_gate)):
+                while not any(  # noqa: ASYNC110
+                    _stream_status(w) == STREAM_STATUS_STREAMING and text in str(_visible_content(w).get("body", ""))
+                    for w in turn.homeserver.writes
+                ):
+                    await asyncio.sleep(0.01)
+                gate.set()
         assert await asyncio.wait_for(task, timeout=10) == Owned()
     finally:
+        first_attempt_gate.set()
         second_attempt_gate.set()
 
     default_model = model_payload(turn.bot.config, "default")
