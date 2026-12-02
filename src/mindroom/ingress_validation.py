@@ -429,9 +429,10 @@ def _trusted_turn_restrictions(
     thread_id = info.thread_id
     if content_owns_per_fire_thread_root(trusted_content):
         thread_id = per_fire_thread_root_event_id_from_content(trusted_content) or thread_id
-        if thread_id is None and info.can_be_thread_root:
-            root = event_id or event_source.get("event_id")
-            thread_id = root if isinstance(root, str) else None
+    if thread_id is None:
+        # An unthreaded GitHub wake can become the implicit root for a thread-mode responder.
+        root = event_id or event_source.get("event_id")
+        thread_id = root if isinstance(root, str) else None
     return restrictions.bind_thread_if_unbound(thread_id)
 
 

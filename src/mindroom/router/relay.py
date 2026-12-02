@@ -367,7 +367,7 @@ async def execute_router_relay(  # noqa: PLR0911
     message: str | None = None,
     *,
     requester_user_id: str,
-    restrictions: TurnRestrictions | None = None,
+    restrictions: TurnRestrictions,
     extra_content: dict[str, Any] | None = None,
     media_events: list[MediaDispatchEvent] | None = None,
     handled_turn: TurnRecord | None = None,
@@ -430,11 +430,7 @@ async def execute_router_relay(  # noqa: PLR0911
         extra_content=extra_content,
         requester_user_id=requester_user_id,
         thread_event_id=thread_event_id,
-        restrictions=(
-            restrictions
-            if restrictions is not None
-            else deps.ingress.classify(event, room_id=room.room_id).restrictions
-        ),
+        restrictions=restrictions,
         mid_turn_mode=mid_turn_mode,
     )
     has_media = await _router_handoff_with_attachments(

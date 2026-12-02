@@ -15,7 +15,11 @@ from mindroom.durable_write import create_directory_durable, write_json_file_dur
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
 from mindroom.script_runs.models import utc_timestamp
 from mindroom.sqlite_utils import enter_wal
-from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
+from mindroom.turn_restrictions import (
+    TurnRestrictions,
+    decode_stored_turn_restrictions,
+    encode_stored_turn_restrictions,
+)
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
     LIVE_RUN_STATES,
@@ -807,8 +811,7 @@ def _column(field_name: str, json_fields: frozenset[str]) -> str:
 
 def _json_value(value: object) -> str | None:
     if isinstance(value, TurnRestrictions):
-        payload = value.to_dict()
-        return None if payload is None else _dumps(payload)
+        return encode_stored_turn_restrictions(value)
     return _dumps(asdict(value) if isinstance(value, DispatchHandle) else value)
 
 
@@ -846,20 +849,9 @@ def _run_from_row(row: sqlite3.Row) -> WorkflowRun:
     values.update(
         state=WorkflowRunState(values["state"]),
         large=bool(values["large"]),
-        turn_restrictions=_run_turn_restrictions(row),
+        turn_restrictions=decode_stored_turn_restrictions(row),
     )
     return WorkflowRun(**values)
-
-
-def _run_turn_restrictions(row: sqlite3.Row) -> TurnRestrictions:
-    raw = row["turn_restrictions_json"]
-    if raw is None:
-        return _legacy_run_restrictions(row)
-    try:
-        payload = json.loads(str(raw))
-    except (ValueError, RecursionError):
-        payload = raw
-    return parse_turn_restrictions(raw if payload is None else payload).derived()
 
 
 def _node_from_row(row: sqlite3.Row) -> WorkflowNode:
@@ -1194,18 +1186,13 @@ def _add_log_attempt(connection: sqlite3.Connection) -> None:
 
 # LEGACY_COMPAT: Workflow schema v3 and earlier before durable turn restrictions.
 # Legacy format: No turn_restrictions_json; v3 watch runs may carry a hook_source string.
-# Last legacy release: v2026.12.80 at this base; schema v4 writes turn_restrictions_json.
+# Last legacy release: v2026.12.83; unreleased schema v4 writes turn_restrictions_json.
 # Handling: Add a nullable column in place; when null, recover legacy denials without granting a scope.
 # Coverage: tests/test_workflow_run_store.py::test_migration_preserves_run_turn_restrictions.
 def _add_run_turn_restrictions(connection: sqlite3.Connection) -> None:
     columns = {row[1] for row in connection.execute("PRAGMA table_info(workflow_runs)")}
     if "turn_restrictions_json" not in columns:
         connection.execute("ALTER TABLE workflow_runs ADD COLUMN turn_restrictions_json TEXT")
-
-
-def _legacy_run_restrictions(row: sqlite3.Row) -> TurnRestrictions:
-    source = row["hook_source"] if "hook_source" in row.keys() else None  # noqa: SIM118
-    return from_legacy_hook_source(source if isinstance(source, str) else None).derived()
 
 
 # Each entry upgrades the database by one schema version; the stored version is how many have run.

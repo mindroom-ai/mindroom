@@ -3683,7 +3683,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.script_runs.legacy_schema"
-depends_on = ["mindroom.turn_restrictions"]
+depends_on = []
 
 [[modules]]
 path = "mindroom.script_runs.worker_client"
@@ -4046,7 +4046,7 @@ depends_on = [
     "mindroom.matrix.message_builder",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.store",
-    "mindroom.budgets.pricing",
+    "mindroom.budgets.pricing", "mindroom.turn_restrictions",
 ]
 
 [[interfaces]]
@@ -4329,7 +4329,7 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.sandbox_proxy",
     "mindroom.tool_system.tool_function",
-    "mindroom.attachments.storage",
+    "mindroom.attachments.storage", "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -4347,7 +4347,7 @@ depends_on = [
     "mindroom.path_confinement",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.runtime_context",
-    "mindroom.logging_config",
+    "mindroom.logging_config", "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -4545,7 +4545,7 @@ depends_on = [
     "mindroom.thread_tags",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.events",
-    "mindroom.thread_utils",
+    "mindroom.thread_utils", "mindroom.turn_restrictions",
 ]
 
 [[modules]]

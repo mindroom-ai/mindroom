@@ -1216,6 +1216,8 @@ async def test_resume_from_watch_turn_tightens_run_and_later_human_attempts(stac
     await wait_for_status(stack.jobs, handle["job_id"], "completed")
     job = stack.jobs.retained_job(handle["job_id"])
     assert job is not None
+    assert job.adapter[job_runtime_module.JOB_TURN_RESTRICTIONS_KEY] == all_denials.to_dict()
+    assert {"turn_restrictions", "watch_hook_source"}.isdisjoint(job.adapter)
     assert follow_up_turn_restrictions((job,)) == all_denials
 
     bot = MagicMock(admit_job_follow_up=AsyncMock())

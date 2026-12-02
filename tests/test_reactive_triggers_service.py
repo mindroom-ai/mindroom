@@ -9,13 +9,14 @@ import threading
 import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import nio
 import pytest
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.attachments.storage import register_local_attachment
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
@@ -29,11 +30,17 @@ from mindroom.constants import (
     STREAM_STATUS_STREAMING,
     TURN_RESTRICTIONS_KEY,
 )
+from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.event_journal import ConversationCursor, RefreshRequest, RoomPage, VisibleMessage
+from mindroom.event_journal.identity import journal_principal_id
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.conversation_reads import ConversationReader
+from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
+from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.state import MatrixState
+from mindroom.message_target import MessageTarget
 from mindroom.orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.reactive_triggers import (
@@ -61,6 +68,7 @@ from mindroom.reactive_triggers.service import (
     ReactiveTriggerService,
 )
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
+from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
     SLACK_WRITE_CAPABILITY,
@@ -70,20 +78,26 @@ from mindroom.turn_restrictions import (
     turn_restrictions_extra_content,
     turn_restrictions_from_trusted_content,
 )
+from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     bind_runtime_paths,
     loop_runs_while_blocked,
+    make_matrix_client_mock,
+    make_relation_lookup,
     orchestrator_runtime_paths,
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.event_journal import EventJournalStore
+    from mindroom.matrix.conversation_hydration import ConversationHydrator
 
 _OWNER = "@alice:localhost"
 _OTHER = "@bob:localhost"
@@ -2813,3 +2827,116 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
         denied=frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
     )
     assert TURN_RESTRICTIONS_KEY not in by_key["$m_human"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_watch_room_inherits_denials_from_attachment_only_matrix_message(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
+    """Both media send paths leave denials on the real events that a bot-inclusive room watch sees."""
+    config, runtime_paths = _make_config(tmp_path, agent_users=[_OWNER], event_sources={})
+    config.agents["helper"] = AgentConfig(display_name="Helper")
+    ids = entity_ids(config, runtime_paths)
+    helper_id, research_id = ids["helper"].full_id, ids["research"].full_id
+    helper = make_matrix_client_mock(user_id=helper_id)
+    helper.upload.return_value = (nio.UploadResponse("mxc://localhost/upload"), None)
+    helper.room_send.side_effect = [nio.RoomSendResponse(event_id, _ROOM_A) for event_id in ("$upload", "$retained")]
+    file = tmp_path / "report.txt"
+    file.write_text("Report", encoding="utf-8")
+    record = register_local_attachment(tmp_path, file, kind="file", attachment_id="att_report")
+    assert record is not None
+    retained = RuntimeEncryptedMediaAttachment(
+        attachment_id="att_retained",
+        filename="diagram.png",
+        url="mxc://localhost/retained",
+        key="key",
+        iv="iv",
+        sha256="hash",
+        mime_type="image/png",
+        size=123,
+    )
+    scope = GitHubPRScope("github", _OWNER, "helper", _ROOM_A, _THREAD_A, "1" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}), scope)
+    hydrator = cast("ConversationHydrator", _FakeHydrator())
+    reader = ConversationReader(
+        store=journal_store.principal(journal_principal_id("helper", helper_id)),
+        hydrator=hydrator,
+    )
+    context = make_test_tool_runtime_context(
+        agent_name="helper",
+        requester_id=_OWNER,
+        target=MessageTarget.resolve(room_id=_ROOM_A, thread_id=_THREAD_A, reply_to_event_id=None),
+        client=helper,
+        config=config,
+        runtime_paths=runtime_paths,
+        conversation_reader=reader,
+        relations=make_relation_lookup(),
+        storage_path=tmp_path,
+        attachment_ids=(record.attachment_id,),
+        turn_restrictions=restrictions,
+    )
+    register_tool_runtime_media_attachment(context, retained)
+    with tool_runtime_context(context):
+        result = json.loads(
+            await MatrixMessageTools().matrix_message(
+                action="send",
+                attachments=[record.attachment_id, retained.attachment_id],
+            ),
+        )
+    assert result["status"] == "ok", result
+    assert result["attachment_event_ids"] == ["$upload", "$retained"]
+    helper.upload.assert_awaited_once()
+
+    principal = journal_store.principal(journal_principal_id("research", research_id))
+    for ts, (event_id, sent) in enumerate(
+        zip(result["attachment_event_ids"], helper.room_send.await_args_list, strict=True),
+        start=20_000,
+    ):
+        content = sent.kwargs["content"]
+        assert content[TURN_RESTRICTIONS_KEY] == restrictions.derived().to_dict()
+        views = ingestion_timeline_views(
+            room_id=_ROOM_A,
+            source={
+                "type": "m.room.message",
+                "event_id": event_id,
+                "sender": helper_id,
+                "content": content,
+                "origin_server_ts": ts,
+            },
+            self_sender=research_id,
+            provenance=nio.TimelineEventProvenance.LIVE,
+            sender_is_managed=lambda sender: sender == helper_id,
+        )
+        assert views is not None
+        assert views[1] is not None
+        await principal.admit(*views)
+
+    watcher = _make_fake_bot(joined_rooms=[_ROOM_A])
+    watcher.conversation_reader = ConversationReader(store=principal, hydrator=hydrator)
+    watcher.client = make_matrix_client_mock(user_id=research_id)
+    watcher.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [_member_state_source(user_id) for user_id in (_OWNER, helper_id, research_id)],
+        _ROOM_A,
+    )
+    watcher.client.room_send.side_effect = [nio.RoomSendResponse(f"$wake{i}", _ROOM_A) for i in range(2)]
+    store = ReactiveTriggerStore(runtime_paths)
+    store.create_trigger(
+        _room_message_rule(target_room_id=_ROOM_A, target_thread_id=None, include_bots=True),
+        initial_cursor=RoomCursor(created_ts=10_000, logical_event_id="$init"),
+    )
+    service = ReactiveTriggerService(
+        runtime_paths=runtime_paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": watcher},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    await service.poll_room_messages_once()
+    await service.drain_due_firings_once()
+    sent = [call.kwargs["content"] for call in watcher.client.room_send.await_args_list]
+    assert {content[REACTIVE_TRIGGER_DEDUPE_KEY]: content[TURN_RESTRICTIONS_KEY] for content in sent} == dict.fromkeys(
+        result["attachment_event_ids"],
+        restrictions.derived().to_dict(),
+    )

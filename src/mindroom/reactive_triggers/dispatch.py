@@ -698,7 +698,6 @@ def _build_dispatch_content(
             and registered is None
             and isinstance(source, GitHubEventSourceConfig)
             and is_source_subscriber_allowed(source, rule.owner_user_id, config, runtime_paths)
-            and (thread_event_id is not None or per_fire_root)
         ):
             scope = GitHubPRScope(
                 source_id=source_id,

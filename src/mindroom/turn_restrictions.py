@@ -12,6 +12,7 @@ from mindroom.constants import HOOK_SOURCE_KEY, TURN_RESTRICTIONS_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
+    from sqlite3 import Row
 
 AUTOMATION_WRITE_CAPABILITY = "automation:write"
 SLACK_WRITE_CAPABILITY = "slack:write"
@@ -134,6 +135,25 @@ def from_legacy_hook_source(hook_source: object) -> TurnRestrictions:
     if hook_source.startswith(("event_source:", "github_pr:")):
         return TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
     return TurnRestrictions()
+
+
+def encode_stored_turn_restrictions(restrictions: TurnRestrictions) -> str | None:
+    """Encode only denials for a durable run; no denials are stored as SQL NULL."""
+    payload = restrictions.derived().to_dict()
+    return json.dumps(payload, separators=(",", ":")) if payload is not None else None
+
+
+def decode_stored_turn_restrictions(row: Row) -> TurnRestrictions:
+    """Read a run's policy; only SQL NULL can fall back to legacy provenance."""
+    raw = row["turn_restrictions_json"]
+    if raw is None:
+        return from_legacy_hook_source(row["hook_source"] if "hook_source" in row.keys() else None)  # noqa: SIM118
+    try:
+        payload = json.loads(str(raw))
+    except (ValueError, RecursionError):
+        payload = raw
+    # JSON null in a populated column is malformed, not an unrestricted run.
+    return parse_turn_restrictions(raw if payload is None else payload).derived()
 
 
 def turn_restrictions_extra_content(restrictions: TurnRestrictions, *, derived: bool = False) -> dict[str, object]:

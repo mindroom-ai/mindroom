@@ -514,6 +514,7 @@ class TestAgentBot(AgentBotTestBase):
                 thread_id=None,
                 message="[Attached file]",
                 requester_user_id="@user:localhost",
+                restrictions=TurnRestrictions(),
                 extra_content={ORIGINAL_SENDER_KEY: "@user:localhost"},
             )
 
@@ -606,6 +607,7 @@ class TestAgentBot(AgentBotTestBase):
             thread_id=None,
             message="[Attached image]",
             requester_user_id="@user:localhost",
+            restrictions=TurnRestrictions(),
             extra_content={ORIGINAL_SENDER_KEY: "@user:localhost"},
         )
 
@@ -839,6 +841,7 @@ class TestAgentBot(AgentBotTestBase):
             event=event,
             thread_history=[],
             requester_user_id="@user:localhost",
+            restrictions=TurnRestrictions(),
         )
 
         route = bot._delivery_gateway.send_route.await_args.args[1]
@@ -876,6 +879,7 @@ class TestAgentBot(AgentBotTestBase):
                 event=event,
                 thread_history=[],
                 requester_user_id="@user:localhost",
+                restrictions=TurnRestrictions(),
             )
 
         assert not await bot._turn_store.is_handled(room.room_id, event.event_id)

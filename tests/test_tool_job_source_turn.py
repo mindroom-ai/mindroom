@@ -52,8 +52,10 @@ _SOURCE = {
 }
 _DEFAULT_SOURCE = dict.fromkeys(_SOURCE) | {"message_received_depth": 0}
 _PARTIAL_SOURCE = {name: value for name, value in _SOURCE.items() if name != "automation_origin"}
-_TYPED_SOURCE = _SOURCE | {JOB_TURN_RESTRICTIONS_KEY: None}
+_LEGACY_TYPED_KEY = "turn_restrictions"
+_LEGACY_WATCH_SOURCE = _SOURCE | {"hook_source": "event_source:slack"}
 _AUTOMATION = TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY}))
+_SLACK = TurnRestrictions(denied=frozenset({SLACK_WRITE_CAPABILITY}))
 _BOTH = TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
 _SCOPED = replace(
     _AUTOMATION,
@@ -73,7 +75,7 @@ def test_current_source_turn(tmp_path: Path) -> None:
     context = replace(_delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path)), **_SOURCE)
     assert current_source_turn() is None
     with tool_runtime_context(context):
-        assert current_source_turn() == _TYPED_SOURCE
+        assert current_source_turn() == _SOURCE
 
 
 @pytest.mark.parametrize(
@@ -151,7 +153,7 @@ def test_restore_source_turn(
     restored = restored_job_context(context, job)
     assert (restored.membership_turn_id, restored.source_kind) == (source_id, kind)
     with tool_runtime_context(restored):
-        assert current_source_turn() == (_DEFAULT_SOURCE | provenance | {JOB_TURN_RESTRICTIONS_KEY: None})
+        assert current_source_turn() == _DEFAULT_SOURCE | provenance
 
 
 @pytest.mark.parametrize(
@@ -165,18 +167,32 @@ def test_restore_source_turn(
         pytest.param({"watch_hook_source": "event_source:slack"}, _BOTH, id="outer-legacy"),
         pytest.param(
             {
-                SOURCE_TURN_KEY: _SOURCE | {"hook_source": "event_source:slack"},
-                JOB_TURN_RESTRICTIONS_KEY: _SCOPED.to_dict(),
+                SOURCE_TURN_KEY: _LEGACY_WATCH_SOURCE,
+                _LEGACY_TYPED_KEY: _SCOPED.to_dict(),
             },
             _BOTH,
             id="mixed",
         ),
-        pytest.param({JOB_TURN_RESTRICTIONS_KEY: _SCOPED.to_dict()}, _AUTOMATION, id="typed-derived"),
-        pytest.param({JOB_TURN_RESTRICTIONS_KEY: []}, _BOTH, id="malformed"),
         pytest.param(
-            {SOURCE_TURN_KEY: _TYPED_SOURCE | {"hook_source": "event_source:slack"}},
+            {
+                SOURCE_TURN_KEY: _LEGACY_WATCH_SOURCE | {_LEGACY_TYPED_KEY: _SCOPED.to_dict()},
+                _LEGACY_TYPED_KEY: _SLACK.to_dict(),
+            },
+            _BOTH,
+            id="nested-and-outer-typed",
+        ),
+        pytest.param({_LEGACY_TYPED_KEY: _SCOPED.to_dict()}, _AUTOMATION, id="typed-derived"),
+        pytest.param({_LEGACY_TYPED_KEY: []}, _BOTH, id="malformed"),
+        pytest.param(
+            {SOURCE_TURN_KEY: _LEGACY_WATCH_SOURCE | {_LEGACY_TYPED_KEY: None}},
             TurnRestrictions(),
             id="typed-unrestricted",
+        ),
+        pytest.param({JOB_TURN_RESTRICTIONS_KEY: []}, _BOTH, id="canonical-malformed"),
+        pytest.param(
+            {SOURCE_TURN_KEY: _LEGACY_WATCH_SOURCE, JOB_TURN_RESTRICTIONS_KEY: None},
+            TurnRestrictions(),
+            id="canonical-hook-label-is-only-provenance",
         ),
     ],
 )
@@ -192,6 +208,23 @@ def test_job_restrictions_restore_from_each_adapter_format(
     assert restored_job_context(context, job).turn_restrictions == expected
 
 
+def test_restored_job_context_keeps_ambient_denials_without_the_scope(tmp_path: Path) -> None:
+    """Restoring a saved job tightens the rebuilt turn without inheriting its same-turn exception."""
+    context = replace(
+        _delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path)),
+        turn_restrictions=_SCOPED,
+    )
+    job = BackgroundJob(
+        "stopped",
+        job_owner(),
+        "code",
+        0,
+        "delegation",
+        adapter={JOB_TURN_RESTRICTIONS_KEY: _SLACK.to_dict()},
+    )
+    assert restored_job_context(context, job).turn_restrictions == _BOTH
+
+
 async def _hold() -> BackgroundOutcome:
     await asyncio.Event().wait()
     raise AssertionError
@@ -200,7 +233,7 @@ async def _hold() -> BackgroundOutcome:
 @pytest.mark.asyncio
 async def test_captures_only_continuable_admissions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Only successful continuable starts retain provenance, in the exact dict admitted for execution."""
-    context = replace(_delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path)), **_SOURCE)
+    context = replace(_delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path)), **_LEGACY_WATCH_SOURCE)
     runtime = await tool_job_runtime(tmp_path, continues=_continues, source_turn=current_source_turn)
 
     def fail(_row: dict[str, object], _payload: object) -> None:
@@ -225,8 +258,14 @@ async def test_captures_only_continuable_admissions(tmp_path: Path, monkeypatch:
                 adapter = fields.copy()
                 await start_job(runtime, job_id, kind=kind, adapter=adapter, **options)
                 assert runtime.owns_execution(job_id, adapter)
-                expected = fields | ({SOURCE_TURN_KEY: _TYPED_SOURCE} if kind != "tool" else {})
-                assert adapter == (await saved_jobs(tmp_path))[job_id].adapter == expected
+                expected = (
+                    fields | {SOURCE_TURN_KEY: _LEGACY_WATCH_SOURCE, JOB_TURN_RESTRICTIONS_KEY: None}
+                    if kind != "tool"
+                    else fields
+                )
+                job = (await saved_jobs(tmp_path))[job_id]
+                assert adapter == job.adapter == expected
+                assert not job_turn_restrictions(job).is_restricted
     finally:
         await runtime.shutdown()
 
@@ -253,7 +292,7 @@ async def test_restricted_turn_is_saved_for_an_ordinary_tool_job(tmp_path: Path)
             )
         job = (await saved_jobs(tmp_path))["watch-tool"]
         assert job.kind == "tool"
-        assert job.adapter[SOURCE_TURN_KEY] == _SOURCE | {JOB_TURN_RESTRICTIONS_KEY: _AUTOMATION.to_dict()}
+        assert job.adapter == {JOB_TURN_RESTRICTIONS_KEY: _AUTOMATION.to_dict()}
     finally:
         await runtime.shutdown()
 
@@ -293,7 +332,10 @@ async def test_source_turn_survives_two_restarts(tmp_path: Path, monkeypatch: py
         "code",
         0,
         "delegation",
-        adapter={SOURCE_TURN_KEY: _SOURCE, "watch_hook_source": "event_source:slack"},
+        adapter={
+            SOURCE_TURN_KEY: _LEGACY_WATCH_SOURCE | {_LEGACY_TYPED_KEY: _AUTOMATION.to_dict()},
+            "watch_hook_source": "event_source:github:gh",
+        },
     )
     await write_saved_job(tmp_path, job.job_id, json.dumps(asdict(job)))
 
@@ -305,14 +347,16 @@ async def test_source_turn_survives_two_restarts(tmp_path: Path, monkeypatch: py
         runtime = await tool_job_runtime(tmp_path, continues=_continues)
         try:
             await runtime.recover()
-            adapter = {"step": step}
+            # The continuation supplies Slack denials on the first relaunch only. They must stick after the next one.
+            fields = {"step": step} | ({_LEGACY_TYPED_KEY: _SLACK.to_dict()} if step == 1 else {})
+            adapter = fields.copy()
             spec = JobSpec(tool_name="code", kind="delegation", adapter=adapter, operation=_hold)
 
             with monkeypatch.context() as patches:
                 intercept_job_saves(patches, before=fail)
                 with pytest.raises(OSError, match="relaunch failed"):
                     await runtime.continue_stopped(job.job_id, spec)
-            assert adapter == {"step": step}
+            assert adapter == fields
             assert not runtime.owns_execution(job.job_id, adapter)
 
             await runtime.continue_stopped(job.job_id, spec)
@@ -320,7 +364,7 @@ async def test_source_turn_survives_two_restarts(tmp_path: Path, monkeypatch: py
             assert (
                 adapter
                 == (await saved_jobs(tmp_path))[job.job_id].adapter
-                == {"step": step, SOURCE_TURN_KEY: _SOURCE, JOB_TURN_RESTRICTIONS_KEY: _BOTH.to_dict()}
+                == {"step": step, SOURCE_TURN_KEY: _LEGACY_WATCH_SOURCE, JOB_TURN_RESTRICTIONS_KEY: _BOTH.to_dict()}
             )
         finally:
             await runtime.shutdown()

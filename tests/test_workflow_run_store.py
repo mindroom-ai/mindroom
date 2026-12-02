@@ -1235,6 +1235,10 @@ def test_migration_preserves_run_turn_restrictions(open_store: OpenStore, tmp_pa
     assert open_store(path).get_run(_RUN_B).turn_restrictions == automation_denial
 
     with closing(sqlite3.connect(path)) as connection, connection:
+        assert connection.execute(
+            "SELECT turn_restrictions_json FROM workflow_runs WHERE run_id = ?",
+            (_RUN_A,),
+        ).fetchone() == (None,)
         connection.execute("UPDATE workflow_runs SET turn_restrictions_json = '{'")
     assert migrated.get_run(_RUN_A).turn_restrictions == TurnRestrictions(
         frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),

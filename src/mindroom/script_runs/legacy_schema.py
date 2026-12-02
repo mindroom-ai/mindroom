@@ -4,14 +4,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from mindroom.turn_restrictions import from_legacy_hook_source
-
 if TYPE_CHECKING:
     import sqlite3
 
-    from mindroom.turn_restrictions import TurnRestrictions
-
 _SCRIPT_RUN_COLUMN_MIGRATIONS = (
+    # LEGACY_COMPAT: Script runs before durable turn restrictions.
+    # Legacy format: No turn_restrictions_json; watch runs may carry a hook_source string.
+    # Last legacy release: v2026.12.83; the unreleased replacement writes turn_restrictions_json.
+    # Handling: Add a nullable column in place; the shared codec recovers denials from hook_source when null.
+    # Coverage: tests/test_script_run_store.py::test_run_store_migrates_turn_restrictions.
     ("turn_restrictions_json", "ALTER TABLE script_runs ADD COLUMN turn_restrictions_json TEXT"),
     # LEGACY_COMPAT: Script-run rows without a recovery signature column.
     # Legacy format: Script-run rows lacked recovery_signature.
@@ -73,14 +74,3 @@ def migrate_legacy_script_run_columns(connection: sqlite3.Connection) -> None:
         for column_name, statement in migrations:
             if column_name not in existing_columns:
                 connection.execute(statement)
-
-
-# LEGACY_COMPAT: Script runs before durable turn restrictions.
-# Legacy format: No turn_restrictions_json; watch runs may carry a hook_source string.
-# Last legacy release: v2026.12.80 at this base; the next release writes turn_restrictions_json.
-# Handling: Add a nullable column in place; when null, recover legacy denials without granting a scope.
-# Coverage: tests/test_script_run_store.py::test_run_store_migrates_turn_restrictions.
-def legacy_script_run_restrictions(row: sqlite3.Row) -> TurnRestrictions:
-    """Recover the restrictions of a pre-upgrade script run."""
-    source = row["hook_source"] if "hook_source" in row.keys() else None  # noqa: SIM118
-    return from_legacy_hook_source(source if isinstance(source, str) else None).derived()

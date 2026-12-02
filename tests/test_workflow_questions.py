@@ -10,11 +10,13 @@ import nio
 import pytest
 import pytest_asyncio
 
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.matrix.event_types import (
     WORKFLOW_ANSWER_EVENT_TYPE,
     WORKFLOW_ANSWER_REJECTED_EVENT_TYPE,
     WORKFLOW_QUESTION_CONTENT_KEY,
 )
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.workflow_runs import interactions
 from mindroom.workflow_runs.answers import (
     answer_command,
@@ -230,7 +232,12 @@ async def test_answer_event_with_invalid_run_id_skips_the_store(stack: WorkflowS
 @pytest.mark.asyncio
 async def test_answer_event_answers_the_card_and_a_rejected_one_gets_the_rejection_event(stack: WorkflowStack) -> None:
     """A client's answer event names the run, the node and the card; one that does not count is told why, once."""
+    run = stack.store.get_run(stack.run_id)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    stack.store.update_run(run.run_id, run.epoch, turn_restrictions=restrictions)
     card = await _ask(stack)
+    expected_policy = restrictions.to_dict()
+    assert _posts(stack)[0][1][TURN_RESTRICTIONS_KEY] == expected_policy
     room = nio.MatrixRoom(_ROOM, "@mindroom_watcher:example.test")
     handle = {"agent_name": stack.context.agent_name, "engine": lambda: stack.engine}
 
@@ -246,11 +253,14 @@ async def test_answer_event_answers_the_card_and_a_rejected_one_gets_the_rejecti
             "run": stack.run_id,
             "node": "n1",
             "reason": "not_an_option",
+            TURN_RESTRICTIONS_KEY: expected_policy,
             "m.relates_to": {"rel_type": "m.thread", "event_id": _THREAD, "m.in_reply_to": {"event_id": "$answer"}},
         },
     ]
     assert await handle_workflow_answer(room, _answer_event(card, {"option": "No"}), **handle) == "accepted"
     assert await stack.result("@0", "ask", _DEPLOY) == "No"
+    edit = _room(stack).events[-1][2]
+    assert edit[TURN_RESTRICTIONS_KEY] == edit["m.new_content"][TURN_RESTRICTIONS_KEY] == expected_policy
     assert await handle_workflow_answer(room, _answer_event(card, {"option": "Yes"}), **handle) == "already_answered"
 
 

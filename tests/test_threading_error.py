@@ -17,6 +17,7 @@ from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.router.relay import execute_router_relay
 from mindroom.routing_judgment import ResponderSelection
+from mindroom.turn_restrictions import TurnRestrictions
 from tests.bot_helpers import make_test_agent_bot
 from tests.conftest import (
     TEST_PASSWORD,
@@ -514,6 +515,7 @@ class TestThreadingBehavior(ThreadingBehaviorTestBase):
                 thread_history=[],
                 thread_id="$thread_root:localhost",
                 requester_user_id="@user:localhost",
+                restrictions=TurnRestrictions(),
             )
 
         mock_send.assert_awaited_once()

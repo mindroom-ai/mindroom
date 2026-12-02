@@ -18,6 +18,7 @@ from mindroom.matrix.client_delivery import build_edit_event_content, edit_messa
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_REJECTED_EVENT_TYPE, WORKFLOW_QUESTION_CONTENT_KEY
 from mindroom.matrix.large_messages import fits_one_event
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.turn_restrictions import turn_restrictions_extra_content
 from mindroom.workflow_runs.models import WorkflowNodeState, validated_workflow_run_id
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError
 
@@ -89,7 +90,11 @@ def notice(run: WorkflowRun, text: str, key: str, content: dict[str, Any]) -> di
         text,
         thread_event_id=run.thread_root_event_id,
         latest_thread_event_id=run.thread_root_event_id,
-        extra_content={"msgtype": "m.notice", key: _signable(content)},
+        extra_content={
+            "msgtype": "m.notice",
+            key: _signable(content),
+            **turn_restrictions_extra_content(run.turn_restrictions, derived=True),
+        },
     )
 
 
@@ -338,6 +343,7 @@ async def handle_workflow_answer(
             "run": run.run_id,
             "node": content.get("node"),
             "reason": outcome,
+            **turn_restrictions_extra_content(run.turn_restrictions, derived=True),
             "m.relates_to": {**relation, "m.in_reply_to": {"event_id": event.event_id}},
         }
         await send_message_result(

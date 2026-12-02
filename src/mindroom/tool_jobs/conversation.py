@@ -13,7 +13,6 @@ from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.legacy_source_turn import legacy_source_turn
 from mindroom.tool_jobs.runtime import (
-    JOB_TURN_RESTRICTIONS_KEY,
     SOURCE_TURN_FIELDS,
     SOURCE_TURN_KEY,
     get_background_runtime,
@@ -32,12 +31,7 @@ if TYPE_CHECKING:
 def current_source_turn() -> dict[str, Any] | None:
     """Snapshot the bound turn's provenance for job continuations and follow-ups."""
     context = get_tool_runtime_context()
-    if context is None:
-        return None
-    return {
-        **{name: getattr(context, name) for name in SOURCE_TURN_FIELDS},
-        JOB_TURN_RESTRICTIONS_KEY: context.turn_restrictions.derived().to_dict(),
-    }
+    return None if context is None else {name: getattr(context, name) for name in SOURCE_TURN_FIELDS}
 
 
 def restored_job_context(context: ToolRuntimeContext, job: BackgroundJob) -> ToolRuntimeContext:
@@ -54,10 +48,9 @@ def restored_job_context(context: ToolRuntimeContext, job: BackgroundJob) -> Too
         context,
         membership_turn_id=job.source_event_id,
         source_kind=job.source_kind,
+        turn_restrictions=context.turn_restrictions.derived(),
         **fields,
-    ).with_turn_restrictions(
-        job_turn_restrictions(job),
-    )
+    ).with_turn_restrictions(job_turn_restrictions(job))
 
 
 def current_approval_wait_timeout() -> float | None:

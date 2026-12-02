@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 from collections import Counter
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
@@ -687,7 +688,7 @@ def _run_job(
     """
     run_id = run.run_id
     restrictions = TurnRestrictions.combine((run.turn_restrictions, context.turn_restrictions)).derived()
-    context = context.with_turn_restrictions(restrictions)
+    context = replace(context, turn_restrictions=restrictions)
 
     async def operation() -> BackgroundOutcome:
         launch = partial(engine.launch, run_id, context, limits, owner=job_id)
@@ -706,8 +707,8 @@ def _run_job(
         return json.dumps({"job_id": job.job_id, "run_id": run_id, "status": job.status, "title": run.title})
 
     adapter = {"workflow_job": job_id, "workflow": run_id} | ({"resume": resume} if resume is not None else {})
-    if (payload := restrictions.to_dict()) is not None:
-        adapter[JOB_TURN_RESTRICTIONS_KEY] = payload
+    if (policy := restrictions.to_dict()) is not None:
+        adapter[JOB_TURN_RESTRICTIONS_KEY] = policy
     return JobSpec(
         tool_name="workflow",
         kind="workflow",

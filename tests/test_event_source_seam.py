@@ -1602,7 +1602,7 @@ def test_dispatch_stamps_github_watch_authority_only_for_yaml_github(
                 thread_id=thread_id,
                 allowed_repos_digest=github_allowed_repos_digest(["org/repo"]),
             )
-            if scoped and (thread_id is not None or per_fire_root)
+            if scoped
             else None
         )
 

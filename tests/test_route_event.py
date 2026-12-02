@@ -12,10 +12,17 @@ import pytest
 
 from mindroom import constants
 from mindroom.coalescing.batch import PendingEvent, build_prepared_turn, requester_coalescing_key
+from mindroom.config.triggers import GitHubEventSourceConfig
 from mindroom.conversation_resolver import MessageContext
+from mindroom.custom_tools.triggers import TriggersTools
 from mindroom.dispatch_handoff import PreparedIngress
-from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.dispatch_source import (
+    REACTIVE_TRIGGER_SOURCE_KIND,
+    SCHEDULED_SOURCE_KIND,
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+)
 from mindroom.journal_dispatch import _route_as_message
+from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.media import is_matrix_media_dispatch_event
 from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
 from mindroom.message_target import MessageTarget
@@ -23,6 +30,7 @@ from mindroom.mid_turn import MidTurnMode
 from mindroom.router.relay import execute_router_relay
 from mindroom.router.route_event import ParsedRoute, build_route_content, parse_route_payload
 from mindroom.routing_judgment import ResponderSelection
+from mindroom.tool_system.tool_function import check_turn_restrictions
 from mindroom.turn_policy import PreparedDispatch
 from mindroom.turn_record import PreparedVoiceSource
 from mindroom.turn_restrictions import (
@@ -30,8 +38,10 @@ from mindroom.turn_restrictions import (
     SLACK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
+    github_allowed_repos_digest,
 )
 from mindroom.turns.dispatch import _PreparedTextDispatch
+from tests.agent_tool_helpers import toolkit_offers
 from tests.conftest import parsed_route
 from tests.test_routing_regression import _router_readiness_event, _selective_router_recovery_runtime
 from tests.test_turns_focused import _thread_upload_event
@@ -216,6 +226,7 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: C
         None if case == "schedule" else "$root",
         body,
         requester_user_id="@user:localhost",
+        restrictions=steward.ingress_validator.classify(event, room_id=room.room_id).restrictions,
         extra_content=extra,
         media_events=media,
         prompt_is_structured=case == "edited-steer",
@@ -328,3 +339,80 @@ async def test_steward_relays_the_batch_policy_not_the_primary_events_policy(
     assert wire[constants.TURN_RESTRICTIONS_KEY] == expected.to_dict()
     route = _route_as_message(parsed_route(wire, sender=client.user_id))
     assert responder._ingress_validator.classify(route, room_id=room.room_id).origin.restrictions == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("room_mode", [False, True], ids=["thread-mode", "room-mode"])
+@pytest.mark.parametrize("relayed", [False, True], ids=["direct", "router-relayed"])
+async def test_room_timeline_github_exception_stays_bound_to_wake(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    room_mode: bool,
+    relayed: bool,
+) -> None:
+    """Only a response in the wake's implicit thread may set up a CI watch."""
+    steward, responder, _, room = _selective_router_recovery_runtime(tmp_path)
+    requester = "@user:localhost"
+    repos = ["org/repo"]
+    webhook_env_name = "TEST_GITHUB_SECRET"
+    responder.config.agents["healthy"].thread_mode = "room" if room_mode else "thread"
+    responder.config.triggers.enabled = responder.config.triggers.reactive_enabled = True
+    responder.config.triggers.event_sources["gh"] = GitHubEventSourceConfig(
+        secret_env=webhook_env_name,
+        allowed_repos=repos,
+        subscribers=[requester],
+    )
+    scope = GitHubPRScope("gh", requester, "healthy", room.room_id, None, github_allowed_repos_digest(repos))
+    wake = _router_readiness_event("$wake")
+    wake.sender = wake.source["sender"] = responder.matrix_id.full_id
+    wake.source["content"].update(
+        {
+            constants.SOURCE_KIND_KEY: REACTIVE_TRIGGER_SOURCE_KIND,
+            constants.ORIGINAL_SENDER_KEY: requester,
+            constants.TURN_RESTRICTIONS_KEY: TurnRestrictions(
+                frozenset({AUTOMATION_WRITE_CAPABILITY}),
+                scope,
+            ).to_dict(),
+        },
+    )
+    event = wake
+    if relayed:
+        client = steward.client
+        assert isinstance(client, AsyncMock)
+        client.room_send.return_value = nio.RoomSendResponse("$route", room.room_id)
+        monkeypatch.setattr(
+            "mindroom.router.relay.suggest_responder_for_message",
+            AsyncMock(return_value=ResponderSelection("healthy")),
+        )
+        facts = steward.ingress_validator.classify(wake, room_id=room.room_id)
+        await execute_router_relay(
+            steward._turn_dispatcher.deps,
+            room,
+            wake,
+            (),
+            requester_user_id=requester,
+            restrictions=facts.restrictions,
+        )
+        event = _route_as_message(parsed_route(client.room_send.await_args.kwargs["content"], sender=client.user_id))
+
+    resolver = responder._conversation_resolver
+    target = resolver.build_message_target(
+        room_id=room.room_id,
+        thread_id=EventInfo.from_event(event.source).thread_id,
+        reply_to_event_id=event.event_id,
+        event_source=event.source,
+    )
+    facts = responder.ingress_validator.classify(event, room_id=room.room_id)
+    assert facts.restrictions.github_pr_scope == replace(scope, thread_id=wake.event_id)
+    assert target.resolved_thread_id == (None if room_mode else wake.event_id)
+    envelope = resolver.build_envelope(event=event, facts=facts, target=target)
+    context = responder.tool_runtime_support.build_context(target, user_id=requester, source_envelope=envelope)
+    assert context is not None
+    refusal = check_turn_restrictions(
+        context.turn_restrictions,
+        function=toolkit_offers(TriggersTools(), "triggers_write"),
+        arguments={"action": "watch_pr", "repo": repos[0], "number": 1},
+        runtime_context=context,
+    )
+    assert (refusal is None) is not room_mode
