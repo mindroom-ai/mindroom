@@ -16033,6 +16033,7 @@ depends_on = [
     "mindroom.reactive_triggers.models",
     "mindroom.external_triggers.policy",
     "mindroom.logging_config",
+    "mindroom.redaction",
 ]
 
 [[modules]]
