@@ -31,7 +31,7 @@ from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context
-from mindroom.turn_restrictions import turn_restrictions_extra_content
+from mindroom.turn_restrictions import turn_restrictions_extra_content, turn_restrictions_from_trusted_content
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection
@@ -489,7 +489,8 @@ class ChatUITools(Toolkit):
         target = await self._canvas_metadata(context, requester_id, canvas_event_id, title, share_state=share_state)
         if isinstance(target, str):
             return target
-        metadata, title = target
+        metadata, title, original_restrictions = target
+        context = context.with_turn_restrictions(original_restrictions)
         body = f"Interactive panel: {title}. Open it in MindRoom Chat to respond."
         canvas = await self._canvas_field(
             context,
@@ -537,9 +538,10 @@ class ChatUITools(Toolkit):
                 action=action,
                 message=_CANVAS_EVENT_ID_ERROR,
             )
-        original = await self._canvas_target(context, requester_id, canvas_event_id, action=action)
-        if isinstance(original, str):
-            return original
+        target = await self._canvas_target(context, requester_id, canvas_event_id, action=action)
+        if isinstance(target, str):
+            return target
+        original, _ = target
         if original.get("share_state") is not True:
             return self._payload(
                 "error",
@@ -575,14 +577,15 @@ class ChatUITools(Toolkit):
         title: str,
         *,
         share_state: bool = False,
-    ) -> tuple[dict[str, object], str] | str:
-        """Return the request metadata and the title; an update without one keeps the canvas's first title."""
+    ) -> tuple[dict[str, object], str, TurnRestrictions] | str:
+        """Return the request metadata, title, and restrictions inherited on update."""
         metadata = cls._action_metadata(context, requester_id, "show_canvas", {})
         if canvas_event_id is None:
-            return metadata, title
-        original = await cls._canvas_target(context, requester_id, canvas_event_id)
-        if isinstance(original, str):
-            return original
+            return metadata, title, context.turn_restrictions
+        target = await cls._canvas_target(context, requester_id, canvas_event_id)
+        if isinstance(target, str):
+            return target
+        original, original_restrictions = target
         # Chat accepts an edit only when its authority fields equal the original request's, and
         # whether a canvas shares its state is one of them, so the user is told before anything is shared.
         metadata["thread_id"] = original.get("thread_id")
@@ -600,7 +603,7 @@ class ChatUITools(Toolkit):
                 title = first_title
         if not _canvas_title_is_valid(title):
             return cls._canvas_error(_CANVAS_TITLE_ERROR)
-        return metadata, title
+        return metadata, title, original_restrictions
 
     @classmethod
     def _canvas_input_error(
@@ -779,8 +782,8 @@ class ChatUITools(Toolkit):
         canvas_event_id: str,
         *,
         action: str = "show_canvas",
-    ) -> dict[str, object] | str:
-        """Return the original request of this agent's own canvas for the same requester and room."""
+    ) -> tuple[dict[str, object], TurnRestrictions] | str:
+        """Read the metadata and denials of the agent's own canvas for this requester and room."""
         update = action == "show_canvas"
         instead = "; call show_canvas without canvas_event_id instead." if update else "."
 
@@ -828,7 +831,8 @@ class ChatUITools(Toolkit):
                 "That canvas belongs to another conversation"
                 + ("; show a new canvas here instead." if update else "."),
             )
-        return metadata
+        # The ownership check above matches the managed sender verified by _validated_context.
+        return metadata, turn_restrictions_from_trusted_content(content).derived()
 
 
 async def _send_computer_notice(context: ToolRuntimeContext, requester_id: str, notice: _ComputerNotice) -> str:
