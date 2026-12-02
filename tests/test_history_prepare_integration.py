@@ -48,7 +48,6 @@ from mindroom.hooks import render_transient_context
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.messages import Message, MessageMeta, stable_serialize, system_text
-from mindroom.llm.prompt_cache import EXTENDED_PROMPT_CACHE
 from mindroom.llm.provider import TokenCounter, TurnCompleted
 from mindroom.llm.runs import RunStatus
 from mindroom.media_inputs import MediaInputs
@@ -1390,28 +1389,6 @@ async def test_memory_md_stays_while_the_cache_may_be_warm_and_reloads_once_it_i
 
     conversation.add_after_idling("Fact three.", 400)
     assert "Fact three." in await conversation.system_prompt_of_turn("Third prompt")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("short_write", [False, True])
-async def test_memory_snapshot_expires_at_the_last_answers_write_ttl(
-    tmp_path: Path,
-    provider: _Provider,
-    short_write: bool,
-) -> None:
-    """A saved short-write stamp expires the MEMORY.md snapshot even on a one-hour route."""
-    conversation = _MemoryConversation.start(tmp_path, provider)
-    provider.model.capabilities = replace(provider.model.capabilities, prompt_cache=EXTENDED_PROMPT_CACHE)
-    ttl = "5m" if short_write else None
-    provider.model.turns[0] = [
-        TurnCompleted(message=Message(role="assistant", content="OK", meta=MessageMeta(cache_ttl=ttl))),
-    ]
-    first = await conversation.system_prompt_of_turn("First prompt")
-    assert "Fact one." in first
-    conversation.add_after_idling("Fact two.", 600)
-    second = await conversation.system_prompt_of_turn("Follow-up")
-    assert provider.model.requests[-1].overrides.prompt_cache_ttl is None
-    assert ("Fact two." in second) is short_write
 
 
 @pytest.mark.asyncio

@@ -16,6 +16,8 @@ from tests.providers.openai_family_support import golden_provider
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.llm.provider import PromptCacheTtl
+
 _ONE_HOUR = {"type": "ephemeral", "ttl": "1h"}
 _FIVE_MINUTES = {"type": "ephemeral"}
 _SHARED = "Shared agent instructions."
@@ -174,7 +176,7 @@ async def test_an_authored_tool_marker_turns_the_automatic_markers_off(
     tools[0]["cache_control"] = marker
     messages = _conversation()
 
-    payload, turn = await _send(
+    payload, _ = await _send(
         tmp_path,
         messages,
         tools=_TOOLS,
@@ -184,14 +186,13 @@ async def test_an_authored_tool_marker_turns_the_automatic_markers_off(
 
     assert _markers(payload) == [marker]
     assert payload["messages"][0]["content"] == system_text(messages)
-    assert turn.message.meta.cache_ttl is None
 
 
 @pytest.mark.asyncio
 async def test_requests_send_markers_and_a_request_can_opt_out(tmp_path: Path) -> None:
     """Requests get the ladder, and a request without prompt caching sends none."""
-    marked, default_turn = await _send(tmp_path, _conversation(), tools=_TOOLS)
-    unmarked, disabled_turn = await _send(
+    marked, _ = await _send(tmp_path, _conversation(), tools=_TOOLS)
+    unmarked, _ = await _send(
         tmp_path / "opted-out",
         _conversation(),
         tools=_TOOLS,
@@ -200,22 +201,25 @@ async def test_requests_send_markers_and_a_request_can_opt_out(tmp_path: Path) -
 
     assert _markers(marked) == [_ONE_HOUR] * 4
     assert _markers(unmarked) == []
-    assert default_turn.message.meta.cache_ttl is disabled_turn.message.meta.cache_ttl is None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("extended", [True, False])
-async def test_the_short_write_ttl_is_stamped_only_when_it_differs_from_config(tmp_path: Path, extended: bool) -> None:
-    """All four automatic markers agree, but the default needs no per-answer stamp."""
-    body, turn = await _send(
+@pytest.mark.parametrize(("extended", "ttl", "marker"), [(True, "5m", _FIVE_MINUTES), (False, "1h", _ONE_HOUR)])
+async def test_a_write_ttl_override_changes_all_automatic_markers(
+    tmp_path: Path,
+    extended: bool,
+    ttl: PromptCacheTtl,
+    marker: dict[str, str],
+) -> None:
+    """The system, tools and message markers all use the request TTL instead of the configured one."""
+    body, _ = await _send(
         tmp_path,
         _conversation(),
         tools=_TOOLS,
-        overrides=RequestOverrides(prompt_cache_ttl="5m"),
+        overrides=RequestOverrides(prompt_cache_ttl=ttl),
         extended_cache_time=extended,
     )
-    assert _markers(body) == [_FIVE_MINUTES] * 4
-    assert turn.message.meta.cache_ttl == ("5m" if extended else None)
+    assert _markers(body) == [marker] * 4
 
 
 @pytest.mark.asyncio

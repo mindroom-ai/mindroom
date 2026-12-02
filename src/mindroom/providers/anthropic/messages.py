@@ -135,14 +135,7 @@ if TYPE_CHECKING:
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import (
-        MediaKind,
-        NativeHistoryRoute,
-        PromptCacheTtl,
-        RequestOverrides,
-        StructuredOutput,
-        TokenCounter,
-    )
+    from mindroom.llm.provider import MediaKind, NativeHistoryRoute, StructuredOutput, TokenCounter
     from mindroom.token_counting.requests import RequestParts
 
     type _AsyncClaudeClient = AsyncAnthropic | AsyncAnthropicVertex | AsyncAnthropicBedrockMantle
@@ -397,9 +390,6 @@ class ClaudeProvider:
         stamp_finished_turn(message, self.identity, timer)
         if cache_routing is not None:
             message.meta = replace(message.meta, cache_routing=cache_routing)
-        ttl = self._cache_ttl_override(request.overrides)
-        if ttl is not None and ttl != self.settings.effective_cache_ttl():
-            message.meta = replace(message.meta, cache_ttl=ttl)
         record_native_checkpoint_on(
             message,
             request.native_compaction,
@@ -620,18 +610,6 @@ class ClaudeProvider:
             static=not start,
         )
 
-    def _cache_ttl_override(self, overrides: RequestOverrides) -> PromptCacheTtl | None:
-        settings = self.settings
-        # Raw blocks can carry breakpoints too. Keep the configured ladder so we don't put a 5m marker before a 1h one.
-        if (
-            overrides.prompt_cache_ttl is not None
-            and settings.cache_system_prompt
-            and overrides.prompt_cache
-            and not contains_cache_marker(settings.request_params)
-        ):
-            return overrides.prompt_cache_ttl
-        return None
-
     def _request_body(self, request: ModelRequest) -> _RequestBody:
         """Build the wire body of one request, without its client."""
         settings, overrides = self.settings, request.overrides
@@ -665,7 +643,16 @@ class ClaudeProvider:
         body: dict[str, Any] = {"model": self.identity.id, "messages": conversation.messages, **params}
         if tools:
             body["tools"] = tools
-        effective_ttl = self._cache_ttl_override(overrides) or settings.effective_cache_ttl()
+        effective_ttl = settings.effective_cache_ttl()
+        cache_system_prompt = settings.cache_system_prompt and overrides.prompt_cache
+        # Keep the configured ladder with authored breakpoints, so a new 5m marker cannot precede a 1h marker.
+        if (
+            cache_system_prompt
+            and overrides.prompt_cache_ttl is not None
+            and not contains_cache_marker(settings.request_params)
+            and not contains_cache_marker(conversation.messages)
+        ):
+            effective_ttl = overrides.prompt_cache_ttl
         body = prepare_request_body(
             body,
             system=conversation.system,
@@ -674,7 +661,7 @@ class ClaudeProvider:
             deferred_tool_names=request.deferred_tools.names,
             tool_choice=request.tool_choice,
             extended_cache_time=effective_ttl == "1h",
-            cache_system_prompt=settings.cache_system_prompt and overrides.prompt_cache,
+            cache_system_prompt=cache_system_prompt,
             automatic_breakpoint=settings.effective_cache_control() is not None,
         )
         if output_tool:

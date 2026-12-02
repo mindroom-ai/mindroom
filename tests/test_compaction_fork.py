@@ -627,26 +627,6 @@ async def test_warm_only_fork_rechecks_routing_at_send() -> None:
         await request.on_send({"model": model.identity.id})
 
 
-@pytest.mark.asyncio
-async def test_warm_only_fork_pins_the_anchors_write_ttl() -> None:
-    active = ScriptedModel([], capabilities=Capabilities(prompt_cache=EXTENDED_PROMPT_CACHE))
-    model, fork = _warm_fork(active)
-    answer = fork.request.messages[-1]
-    answer.meta = replace(answer.meta, cache_ttl="5m")
-    request, reason = prepare_fork_request(
-        fork,
-        summary_prompt="Summarize",
-        summary_model_identity=model.identity,
-        now=_TS + 50,
-        clock=lambda: _TS + 600,
-        fork_only=True,
-    )
-    assert request is not None
-    assert reason is None
-    with pytest.raises(WarmCacheUnavailableError, match="cache_cold"):
-        await request.on_send({"model": model.identity.id})
-
-
 def test_summary_fork_can_reuse_warm_cache_even_with_aggregate_usage() -> None:
     model, fork = _warm_fork()
     newest = fork.request.messages[-1]
@@ -996,7 +976,6 @@ async def test_wire_openrouter_claude_prompt_hold_fork_is_read_only(tmp_path: Pa
     assert request_prefixes(model, fork)[len(m2)] == t2.message.meta.request_identity
     summary = await complete(model, fork)
     assert summary.content == "## Goal\nHeld fork summary"
-    assert summary.message.meta.cache_ttl == "5m"
     assert (hold_path.read_bytes(), hold_path.stat().st_mtime_ns) == before
     fork_body = bodies[2]
     assert fork_body["messages"][0]["content"][0]["text"] == "System v1."

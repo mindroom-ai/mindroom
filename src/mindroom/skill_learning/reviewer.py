@@ -29,12 +29,7 @@ from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.custom_tools.skill_manage import SkillManageTools
 from mindroom.helper_usage import HelperUsageOwner, record_run_usage
 from mindroom.llm.messages import Message
-from mindroom.llm.prompt_cache import (
-    assess_idle_prompt_cache,
-    carried_answered_audio,
-    effective_prompt_cache_policy,
-    prompt_activity_window,
-)
+from mindroom.llm.prompt_cache import assess_idle_prompt_cache, carried_answered_audio, prompt_activity_window
 from mindroom.llm.provider import DeferredTools
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.tool_search import resolve_call_tool_calls
@@ -324,7 +319,7 @@ def _fork(
             and carried_answered_audio(request.messages, len(request.messages) - 1)
         )
         or not assess_idle_prompt_cache(
-            effective_prompt_cache_policy(captured.model.capabilities.prompt_cache, final.meta.cache_ttl),
+            captured.model.capabilities.prompt_cache,
             last_touched_at=latest,
             earliest_touched_at=earliest,
             now=time.time(),

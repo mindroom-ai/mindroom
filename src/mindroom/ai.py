@@ -54,7 +54,7 @@ from mindroom.failure_text import failure_text
 from mindroom.history.interrupted_replay import TurnInput, stored_turn_input
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.native import with_native_history
-from mindroom.history.replay import compaction_marker, latest_answer, scope_visible_runs
+from mindroom.history.replay import compaction_marker
 from mindroom.history.request_messages import build_request, replayed_history
 from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import ScopeSessionContext, load_scope_session
@@ -68,7 +68,7 @@ from mindroom.hooks import (
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import ReasoningDelta, RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.messages import EMPTY_META, Message, wake_prompt_event
-from mindroom.llm.prompt_cache import PromptCachePolicy, effective_prompt_cache_policy
+from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
@@ -811,9 +811,6 @@ def _memory_conversation(
         return None
     session = scope_context.session
     compaction = compaction_marker(session) if session is not None else (None, None)
-    if session is not None and policy.fixed_ttl and (answer := latest_answer(scope_visible_runs(session))) is not None:
-        policy = effective_prompt_cache_policy(policy, answer.meta.cache_ttl)
-        assert policy is not None
     return ConversationRef(
         compaction,
         entrypoint_snapshot_path(scope_context.storage.path, scope_context.session_id),

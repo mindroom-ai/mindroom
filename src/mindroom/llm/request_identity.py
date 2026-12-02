@@ -114,9 +114,6 @@ def message_digest(message: Message, *, count_queued_notices: bool = False) -> b
             return b""
         message = replace(message, provider_data=None, meta=EMPTY_META)
     without_media = replace(message, images=None, audio=None, videos=None, files=None)
-    # The recorded write TTL is local expiry bookkeeping, not part of the replayed prefix.
-    if message.meta.cache_ttl is not None:
-        without_media.meta = replace(message.meta, cache_ttl=None)
     fields = {key: value for key, value in without_media.to_dict().items() if key not in _UNSENT_FIELDS}
     media: list[object] = []
     for kind, item in media_items(message):

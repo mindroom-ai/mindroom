@@ -48,20 +48,6 @@ FIXED_24H_PROMPT_CACHE = PromptCachePolicy.fixed(24 * 3600.0)
 ELASTIC_PROMPT_CACHE = PromptCachePolicy(warm_ttl_seconds=240.0, cold_ttl_seconds=3600.0)
 
 
-def effective_prompt_cache_policy(
-    policy: PromptCachePolicy | None,
-    cache_ttl: Literal["5m", "1h"] | None,
-) -> PromptCachePolicy | None:
-    """Apply an answer's write TTL to a fixed route policy, not the next reader's write TTL."""
-    if policy is None or cache_ttl is None or not policy.fixed_ttl:
-        return policy
-    if cache_ttl == "5m" and FIXED_5M_PROMPT_CACHE.warm_ttl_seconds < policy.warm_ttl_seconds:
-        return FIXED_5M_PROMPT_CACHE
-    if cache_ttl == "1h" and policy.warm_ttl_seconds < EXTENDED_PROMPT_CACHE.warm_ttl_seconds:
-        return EXTENDED_PROMPT_CACHE
-    return policy
-
-
 class PromptCacheStatus(StrEnum):
     """What a caller may safely assume about a route's cache."""
 
@@ -212,20 +198,11 @@ def _assess_unanchored(
             reason="routing_mismatch" if same_route else "route_mismatch",
             policy=policy,
         )
-    uncertain = None
-    for msg in candidates:
-        window = prompt_activity_window(msg)
-        idle = assess_idle_prompt_cache(
-            effective_prompt_cache_policy(policy, msg.meta.cache_ttl),
-            last_touched_at=window[1] if window is not None else None,
-            now=now,
-        )
-        if idle.status is PromptCacheStatus.UNKNOWN:
-            if uncertain is None or idle.reason == "clock_skew":
-                uncertain = idle
-        elif not idle.is_cold:
-            return PromptCacheState(status=PromptCacheStatus.UNKNOWN, reason=reason, policy=idle.policy)
-    return uncertain or PromptCacheState(status=PromptCacheStatus.COLD, reason="idle_expired", policy=policy)
+    latest = max((window[1] for msg in candidates if (window := prompt_activity_window(msg)) is not None), default=None)
+    idle = assess_idle_prompt_cache(policy, last_touched_at=latest, now=now)
+    if idle.is_cold or idle.status is PromptCacheStatus.UNKNOWN:
+        return idle
+    return PromptCacheState(status=PromptCacheStatus.UNKNOWN, reason=reason, policy=policy)
 
 
 def assess_request_prompt_cache(
@@ -267,26 +244,7 @@ def assess_request_prompt_cache(
         and not answered_audio
     ):
         earliest, latest = prompt_activity_window(newest) or (None, None)
-        effective_policy = effective_prompt_cache_policy(policy, meta.cache_ttl)
-        idle = assess_idle_prompt_cache(
-            effective_policy,
-            last_touched_at=latest,
-            earliest_touched_at=earliest,
-            now=now,
-        )
-        if idle.is_cold and meta.cache_ttl == "5m" and effective_policy != policy:
-            # A shorter write can expire before an older, still reusable prefix on the same route.
-            earlier = _assess_unanchored(
-                model,
-                policy,
-                messages[boundary + 1 : newest_index],
-                now=now,
-                routing=routing,
-                reason="prefix_unverified",
-            )
-            if earlier.should_preserve_prefix:
-                return earlier
-        return idle
+        return assess_idle_prompt_cache(policy, last_touched_at=latest, earliest_touched_at=earliest, now=now)
     reason: PromptCacheReason = (
         "prefix_mismatch"
         if not answered_audio
