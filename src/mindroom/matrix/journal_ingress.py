@@ -299,6 +299,9 @@ def _projected_event(
 
 def _ingested_kind(parsed: nio.Event, sender_is_managed: Callable[[str], bool]) -> EventKind | None:
     """Return the kind one parsed timeline event is admitted as, or None to settle it without work."""
+    if "state_key" in parsed.source and parsed.source.get("type") == "m.room.message":
+        # A state write is not a timeline message, even if nio parses it as one.
+        return None
     if parsed.decrypted and (isinstance(parsed, nio.RedactionEvent) or "state_key" in parsed.source):
         # Redactions and state are never encrypted, so a decrypted one is a sender's claim the homeserver never checked.
         return None

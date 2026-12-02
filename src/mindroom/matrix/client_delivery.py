@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import stat
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -18,6 +19,7 @@ from nio.exceptions import OlmTrustError
 from mindroom.constants import EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
 from mindroom.llm.media import named_mime_type
 from mindroom.logging_config import get_logger
+from mindroom.matrix.client_session import frozen_message_transport
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.inline_media import attach_inline_media
 from mindroom.matrix.large_messages import (
@@ -170,6 +172,7 @@ async def _send_prepared_room_message(  # noqa: PLR0911
     operation: str,
     transaction_id: str | None = None,
     write_allowed: Callable[[], bool] | None = None,
+    frozen: bool = False,
 ) -> object | None:
     """Send one prepared Matrix room message and normalize local delivery exceptions.
 
@@ -215,22 +218,23 @@ async def _send_prepared_room_message(  # noqa: PLR0911
                 data,
                 response_data=(room_id,),
             )
-        # Bots have no interactive device-verification flow, so encrypted sends
-        # always deliver to unverified devices.
-        if transaction_id is None:
+        with frozen_message_transport(content_sent) if frozen else nullcontext():
+            # Bots have no interactive device-verification flow, so encrypted sends
+            # always deliver to unverified devices.
+            if transaction_id is None:
+                return await client.room_send(
+                    room_id=room_id,
+                    message_type=message_type,
+                    content=content_sent,
+                    ignore_unverified_devices=True,
+                )
             return await client.room_send(
                 room_id=room_id,
                 message_type=message_type,
                 content=content_sent,
+                tx_id=transaction_id,
                 ignore_unverified_devices=True,
             )
-        return await client.room_send(
-            room_id=room_id,
-            message_type=message_type,
-            content=content_sent,
-            tx_id=transaction_id,
-            ignore_unverified_devices=True,
-        )
     except Exception as error:
         _log_matrix_delivery_exception(
             client,
@@ -486,6 +490,7 @@ async def send_frozen_outcome(
         transaction_id=transaction_id,
         write_allowed=write_allowed,
         transient_failure_recoverable=transient_failure_recoverable,
+        frozen=True,
     )
 
 
@@ -550,6 +555,7 @@ async def _deliver_prepared_message(
     transaction_id: str | None,
     write_allowed: Callable[[], bool] | None,
     transient_failure_recoverable: bool,
+    frozen: bool = False,
 ) -> MatrixSendOutcome:
     content_sent = prepared.content
     cache_bypass = prepared.cache_bypass
@@ -569,6 +575,7 @@ async def _deliver_prepared_message(
         operation=operation,
         transaction_id=transaction_id,
         write_allowed=write_allowed,
+        frozen=frozen,
     )
     if response is None:
         emit_timing_event(

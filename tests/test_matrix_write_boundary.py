@@ -27,6 +27,11 @@ _RAW_WRITERS = {
     ("matrix/client_room_admin.py", "_set_room_join_rule", "room_put_state"): "room join rules",
     ("matrix/client_room_admin.py", "ensure_room_name", "room_put_state"): "room name state",
     ("matrix/client_room_admin.py", "add_room_to_space", "room_put_state"): "space child state",
+    (
+        "matrix/client_session.py",
+        "MindRoomAsyncClient.room_send",
+        "room_send",
+    ): "plugin policy floor before nio encryption",
     ("matrix/personal_rooms.py", "PersonalRoomService._set_avatar", "room_put_state"): "personal room avatar",
     ("matrix/room_accounts.py", "reconcile_room_accounts", "room_put_state"): "room account bindings",
     ("matrix/room_accounts.py", "reconcile_room_router_binding", "room_put_state"): "room router binding",
@@ -56,6 +61,7 @@ _PROVENANCE_NAMES = {
 _PROVENANCE_OWNERS = {
     "constants.py",
     "ingress_validation.py",
+    "matrix/client_session.py",
     "matrix/large_messages.py",
     "matrix/provenance.py",
     "router/route_event.py",

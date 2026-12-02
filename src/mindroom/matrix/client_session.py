@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ssl as ssl_module
+from collections.abc import Mapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
@@ -14,6 +15,7 @@ from nio.client.async_client import client_session
 from nio.client.base_client import logged_in_async
 
 from mindroom.constants import (
+    TURN_RESTRICTIONS_KEY,
     RuntimePaths,
     encryption_keys_dir,
     runtime_matrix_homeserver,
@@ -24,9 +26,11 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tls_trust import verifying_ssl_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.turn_restrictions import TurnRestrictions, parse_turn_restrictions
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterator, Mapping
+    from collections.abc import AsyncGenerator, Iterator
     from pathlib import Path
 
     from nio.client.async_client import AsyncDataT
@@ -34,6 +38,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+_FROZEN_PAYLOAD: ContextVar[dict[str, Any] | None] = ContextVar("matrix_frozen_payload", default=None)
 _SINGLE_ATTEMPT_TRANSPORT: ContextVar[bool] = ContextVar("matrix_single_attempt_transport", default=False)
 
 _PERMANENT_MATRIX_STARTUP_ERROR_CODES = frozenset(
@@ -103,6 +108,35 @@ def single_attempt_transport() -> Iterator[None]:
         _SINGLE_ATTEMPT_TRANSPORT.reset(token)
 
 
+@contextmanager
+def frozen_message_transport(content: dict[str, Any]) -> Iterator[None]:
+    """Replaying a frozen transaction must not change its policy, even inside a different tool turn."""
+    token = _FROZEN_PAYLOAD.set(content)
+    try:
+        yield
+    finally:
+        _FROZEN_PAYLOAD.reset(token)
+
+
+def _apply_turn_restriction_floor(content: Mapping[Any, Any], floor: TurnRestrictions) -> dict[Any, Any]:
+    """Keep the union of denials across both layers; preserve all non-policy content."""
+    result = dict(content)
+    inner = content.get("m.new_content")
+    replacement = dict(inner) if isinstance(inner, Mapping) else None
+    restrictions = TurnRestrictions.combine(
+        (
+            floor.derived(),
+            parse_turn_restrictions(content.get(TURN_RESTRICTIONS_KEY)),
+            parse_turn_restrictions(replacement.get(TURN_RESTRICTIONS_KEY)) if replacement is not None else None,
+        ),
+    )
+    result[TURN_RESTRICTIONS_KEY] = restrictions.to_dict()
+    if replacement is not None:
+        replacement[TURN_RESTRICTIONS_KEY] = restrictions.to_dict()
+        result["m.new_content"] = replacement
+    return result
+
+
 class MindRoomAsyncClient(nio.AsyncClient):
     """Matrix client for MindRoom-specific encrypted event behavior."""
 
@@ -124,6 +158,25 @@ class MindRoomAsyncClient(nio.AsyncClient):
     def process_shutdown_transport_fenced(self) -> bool:
         """Return whether orderly shutdown permanently closed new transport."""
         return self._process_shutdown_transport_fenced
+
+    async def room_send(
+        self,
+        room_id: str,
+        message_type: str,
+        content: dict[Any, Any],
+        tx_id: str | None = None,
+        ignore_unverified_devices: bool = False,
+    ) -> nio.RoomSendResponse | nio.RoomSendError:
+        """Apply the active tool turn's policy floor before nio encrypts any direct plugin send."""
+        if (
+            message_type != "m.reaction"
+            and content is not _FROZEN_PAYLOAD.get()
+            and isinstance(content, Mapping)
+            and (context := get_tool_runtime_context()) is not None
+            and context.turn_restrictions.is_restricted
+        ):
+            content = _apply_turn_restriction_floor(content, context.turn_restrictions)
+        return await super().room_send(room_id, message_type, content, tx_id, ignore_unverified_devices)
 
     async def send(
         self,
@@ -368,6 +421,7 @@ __all__ = [
     "MindRoomAsyncClient",
     "PermanentMatrixStartupError",
     "create_matrix_http_client",
+    "frozen_message_transport",
     "login_flows",
     "matrix_client",
     "matrix_client_config",

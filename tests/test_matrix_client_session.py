@@ -11,7 +11,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
 
 import aiohttp
@@ -24,8 +24,10 @@ from nio.store.database import DefaultStore, SqliteStore
 from structlog.testing import capture_logs
 
 from mindroom.constants import (
+    ACTING_REQUESTER_KEY,
     CONFIG_CONFIRMATION_REACTION_KEY,
     STREAM_STATUS_KEY,
+    TURN_RESTRICTIONS_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     RuntimePaths,
     resolve_runtime_paths,
@@ -33,7 +35,7 @@ from mindroom.constants import (
 from mindroom.event_journal import EventJournalStore
 from mindroom.event_journal.models import IngestionConsumer
 from mindroom.matrix import _owned_session, client_session
-from mindroom.matrix.client_delivery import send_room_event_result
+from mindroom.matrix.client_delivery import send_frozen_outcome, send_room_event_result
 from mindroom.matrix.client_session import (
     MindRoomAsyncClient,
     PermanentMatrixStartupError,
@@ -43,7 +45,15 @@ from mindroom.matrix.client_session import (
     matrix_client_config,
 )
 from mindroom.matrix.large_messages import MatrixSidecarUploadError, prepare_large_message, upload_json_sidecar
+from mindroom.matrix.provenance import FrozenContent, TurnOutput, stamped
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.tool_system.context_scope import tool_runtime_context
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.conftest import legacy_default_store_client
 
 if TYPE_CHECKING:
@@ -58,6 +68,78 @@ def _runtime_paths(tmp_path: Path) -> RuntimePaths:
         env_path=tmp_path / ".env",
         storage_root=tmp_path / "data",
     )
+
+
+_TOOL_POLICY = TurnRestrictions(
+    frozenset({AUTOMATION_WRITE_CAPABILITY}),
+    GitHubPRScope("source", "@asker:example.org", "agent", "!room:example.org", "$thread", "a" * 64),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["message", "edit", "reaction"])
+async def test_direct_tool_room_send_applies_a_derived_policy_floor(kind: str) -> None:
+    """Direct plugin writes inherit the turn, keep prior denials and never stamp reactions."""
+    room_id = "!room:example.org"
+    client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")
+    if kind == "reaction":
+        content = {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$root", "key": "👍"}}
+    else:
+        content = {"body": "edited", "msgtype": "m.text", ACTING_REQUESTER_KEY: "@asker:example.org"}
+    if kind == "edit":
+        content = {
+            **content,
+            TURN_RESTRICTIONS_KEY: {"denied": ["another:write"]},
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$root"},
+            "m.new_content": {**content, TURN_RESTRICTIONS_KEY: {"denied": [SLACK_WRITE_CAPABILITY]}},
+        }
+    message_type = "m.reaction" if kind == "reaction" else "m.room.message"
+    with (
+        patch.object(nio.AsyncClient, "room_send", new_callable=AsyncMock) as parent_send,
+        tool_runtime_context(SimpleNamespace(turn_restrictions=_TOOL_POLICY)),
+    ):
+        await client.room_send(room_id, message_type, content, "tx", ignore_unverified_devices=True)
+
+    _, _, actual, _, _ = parent_send.await_args.args
+    parent_send.assert_awaited_once_with(room_id, message_type, actual, "tx", True)
+    if kind == "reaction":
+        assert actual == content
+        assert TURN_RESTRICTIONS_KEY not in actual
+        return
+    assert actual is not content
+    if kind == "edit":
+        assert actual["m.new_content"] is not content["m.new_content"]
+        expected = {AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, "another:write"}
+        for sent in (actual, actual["m.new_content"]):
+            assert sent[TURN_RESTRICTIONS_KEY] == {"denied": sorted(expected)}
+            assert sent[ACTING_REQUESTER_KEY] == "@asker:example.org"
+        assert content[TURN_RESTRICTIONS_KEY] == {"denied": ["another:write"]}
+        assert content["m.new_content"][TURN_RESTRICTIONS_KEY] == {"denied": [SLACK_WRITE_CAPABILITY]}
+    else:
+        assert actual[TURN_RESTRICTIONS_KEY] == _TOOL_POLICY.derived().to_dict()
+        assert TURN_RESTRICTIONS_KEY not in content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pre_upgrade", [False, True])
+async def test_frozen_send_replays_original_provenance_inside_a_different_tool_turn(pre_upgrade: bool) -> None:
+    """The plugin safety floor does not rewrite payloads already frozen under a transaction ID."""
+    room_id = "!room:example.org"
+    client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")
+    client.rooms[room_id] = nio.MatrixRoom(room_id, client.user_id)
+    content = {"body": "already prepared", "msgtype": "m.text"}
+    if not pre_upgrade:
+        content = stamped(content, TurnOutput(TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))))
+    with (
+        patch.object(nio.AsyncClient, "room_send", new_callable=AsyncMock) as parent_send,
+        tool_runtime_context(SimpleNamespace(turn_restrictions=_TOOL_POLICY)),
+    ):
+        parent_send.return_value = nio.RoomSendResponse("$sent", room_id)
+        await send_frozen_outcome(client, room_id, FrozenContent(content), transaction_id="tx")
+        await client.room_send(room_id, "m.room.message", content)
+
+    assert parent_send.await_args_list[0].args == (room_id, "m.room.message", content, "tx", True)
+    assert AUTOMATION_WRITE_CAPABILITY in parent_send.await_args_list[1].args[2][TURN_RESTRICTIONS_KEY]["denied"]
 
 
 def test_encryption_exposes_only_mindroom_recovery_markers(

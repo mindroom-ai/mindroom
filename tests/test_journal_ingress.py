@@ -587,6 +587,22 @@ class TestAdmissionAdapter:
 
         assert views is None
 
+    @pytest.mark.parametrize("decrypted", [False, True])
+    async def test_a_room_message_written_as_state_is_not_ingested(self, decrypted: bool) -> None:
+        """Mimicking a timeline message with put_state never dispatches a turn."""
+        source = {**text_event("$state-message", sender=BOT).source, "state_key": ""}
+        assert (
+            ingestion_timeline_views(
+                room_id=ROOM,
+                source=source,
+                self_sender=BOT,
+                provenance=nio.TimelineEventProvenance.LIVE,
+                security_metadata={"decrypted": True, "verified": True} if decrypted else None,
+                sender_is_managed=lambda _: True,
+            )
+            is None
+        )
+
     @pytest.mark.parametrize("in_content", [False, True], ids=["top-level", "content"])
     async def test_a_redaction_naming_no_event_settles_as_malformed(self, in_content: bool) -> None:
         """Nio accepts an empty redaction target, which names nothing to delete."""
