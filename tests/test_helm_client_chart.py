@@ -198,15 +198,35 @@ def test_client_chart_returns_404_for_unserved_provisioning_routes(base_path: st
             f"/usr/share/nginx/html/{asset}": "app bundle",
         },
         [*provisioning_paths, f"{prefix}/connections", f"{prefix}/{asset}"],
-        (),
+        ("content-security-policy", "x-frame-options"),
     )
 
+    frame_headers = ("frame-ancestors 'self'", "SAMEORIGIN")
     for path in provisioning_paths:
-        status, body = responses[path]
-        assert status == "404", path
+        status, csp, x_frame_options, body = responses[path]
+        assert (status, csp, x_frame_options) == ("404", *frame_headers), path
         assert "app shell" not in body, path
-    assert responses[f"{prefix}/connections"] == ("200", "app shell")
-    assert responses[f"{prefix}/{asset}"] == ("200", "app bundle")
+    assert responses[f"{prefix}/connections"] == ("200", *frame_headers, "app shell")
+    assert responses[f"{prefix}/{asset}"] == ("200", *frame_headers, "app bundle")
+
+
+@pytest.mark.parametrize("base_path", ["/", "/chat"])
+@pytest.mark.parametrize("location", ["/v1/local-mindroom/", "/v1/", "~ ^/v1/local-mindroom/"])
+def test_client_chart_allows_server_snippets_to_handle_provisioning(base_path: str, location: str) -> None:
+    """An operator's provisioning location takes precedence over the SPA and build files."""
+    payload = '{"connections":[]}'
+    snippet = f"location {location} {{ return 200 '{payload}'; }}"
+    paths = [
+        "/v1/local-mindroom/connections",
+        "/v1/local-mindroom/assets/app-1a2b.js",
+        "/v1/local-mindroom/public/element-call/index.html",
+        "/v1/local-mindroom/public/element-call/assets/call-3c4d.js",
+    ]
+    nginx_conf = _client_nginx_conf(f"basePath={base_path}", "nginx.ipv6=false", f"nginx.serverSnippet={snippet}")
+
+    responses = _serve(nginx_conf, {}, paths, ("content-security-policy", "x-frame-options"))
+
+    assert responses == dict.fromkeys(paths, ("200", "frame-ancestors 'self'", "SAMEORIGIN", payload))
 
 
 @pytest.mark.parametrize("base_path", ["/", "/chat"])
