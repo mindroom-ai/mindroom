@@ -214,7 +214,12 @@ class TurnIngress:
         async with self.deps.runtime.admission_fence():
             return await self.deps.ingress.precheck_event(room, event, facts, is_edit=is_edit)
 
-    def _mentions_another_participant(self, room: nio.MatrixRoom, source: dict[str, Any]) -> bool | None:
+    def _mentions_another_participant(
+        self,
+        room: nio.MatrixRoom,
+        source: dict[str, Any],
+        facts: IngressFacts,
+    ) -> bool | None:
         """Return whom a message mentions: ``None`` nobody, ``False`` this agent, ``True`` only other agents or people."""
         return mentions_another_participant(
             source,
@@ -222,6 +227,9 @@ class TurnIngress:
             self.deps.runtime.config,
             self.deps.runtime_paths,
             room=room,
+            requester_user_id=facts.run_requester_id,
+            membership_index=self.deps.runtime.agent_reply_memberships,
+            trust_skip_mentions=facts.sender_is_managed,
         )
 
     async def _enqueue_prepared_ingress(
@@ -243,7 +251,7 @@ class TurnIngress:
             ticket.notice = self.deps.response_runner.lifecycle_coordinator.reserve_waiting_human_message(
                 target=target,
                 response_envelope=envelope,
-                mentions_nobody=self._mentions_another_participant(room, event.source) is None,
+                mentions_nobody=self._mentions_another_participant(room, event.source, facts) is None,
                 mode=mid_turn_mode(event.source.get("content")),
                 visible_event_ids=facts.routed_event_ids or None,
             )
@@ -344,6 +352,7 @@ class TurnIngress:
             self.deps.runtime.config,
             self.deps.runtime_paths,
             room=room,
+            trust_skip_mentions=True,  # entity_final_reply verified the managed sender
         )
         return final_reply if mentions.am_i_mentioned else None
 
@@ -367,7 +376,7 @@ class TurnIngress:
             unanswered=(event.event_id,),
             or_routed=True,
         ) as allowed:
-            if not allowed or await self._edit_queued_message(room, event, event_info):
+            if not allowed or await self._edit_queued_message(room, event, event_info, facts):
                 return None
         async with self.deps.ingress.admitted_reply_decision(
             facts.lane_requester_id,
@@ -383,6 +392,7 @@ class TurnIngress:
         room: nio.MatrixRoom,
         event: nio.RoomMessageFormatted,
         event_info: EventInfo,
+        facts: IngressFacts,
     ) -> bool:
         """Give a message still waiting for its turn the text its sender edited it to; return whether one did."""
         original_event_id = event_info.original_event_id
@@ -402,7 +412,7 @@ class TurnIngress:
             sender=event.sender,
             body=body,
             new_content={**content, ROUTE_REVISION_KEY: [event.server_timestamp, event.event_id]},
-            for_another_participant=self._mentions_another_participant(room, {"content": content}),
+            for_another_participant=self._mentions_another_participant(room, {"content": content}, facts),
         )
         if edited is None:
             return False
@@ -639,7 +649,7 @@ class TurnIngress:
             event=replace(
                 event,
                 turn_dispatch_recovery=turn_dispatch_recovery_active(),
-                for_another_participant=self._mentions_another_participant(room, event.source),
+                for_another_participant=self._mentions_another_participant(room, event.source, facts),
             ),
             room=room,
             facts=facts,

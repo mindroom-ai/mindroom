@@ -109,7 +109,7 @@ if TYPE_CHECKING:
     from mindroom.response_sources import SourceFate
     from mindroom.turn_policy import DispatchPlan, TurnPolicy
     from mindroom.turn_store import TurnClaim, TurnStore
-    from mindroom.turns.facts import RunIdentity
+    from mindroom.turns.facts import IngressFacts, RunIdentity
     from mindroom.turns.interactive_selection import InteractiveSelections
     from mindroom.visible_response_reconciliation import VisibleResponseReconciler
     from mindroom.voice.visible_voice_echo import VisibleVoiceEchoLifecycle
@@ -958,7 +958,13 @@ class TurnDispatcher:
             logger=self.deps.logger,
         )
 
-    async def _for_another_participant(self, room: nio.MatrixRoom, event_id: str, source: Mapping[str, object]) -> bool:
+    async def _for_another_participant(
+        self,
+        room: nio.MatrixRoom,
+        event_id: str,
+        source: Mapping[str, object],
+        facts: IngressFacts,
+    ) -> bool:
         """Return whether a message may be for other agents or people only, so this agent may never answer it.
 
         A voice message is judged by the transcript ingress stored for this agent;
@@ -974,6 +980,9 @@ class TurnDispatcher:
             self.deps.runtime.config,
             self.deps.runtime_paths,
             room=room,
+            requester_user_id=facts.run_requester_id,
+            membership_index=self.deps.runtime.agent_reply_memberships,
+            trust_skip_mentions=facts.sender_is_managed,
         )
         if mentions is None:
             return isinstance(content, dict) and is_matrix_media_msgtype(

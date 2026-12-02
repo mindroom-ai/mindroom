@@ -171,6 +171,9 @@ class VoiceIngress:
                     self.deps.runtime.config,
                     self.deps.runtime_paths,
                     room=room,
+                    requester_user_id=envelope.requester_id,
+                    membership_index=self.deps.runtime.agent_reply_memberships,
+                    trust_skip_mentions=facts.sender_is_managed,
                 )
                 # A running response hears of a voice message only once it is transcribed, so its judge reads the
                 # transcript. Without one, what the message says and whom it mentions stay unknown.

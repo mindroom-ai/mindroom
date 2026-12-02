@@ -18,7 +18,7 @@ from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import ResponseSources, Unclaimed
 from mindroom.runtime_protocols import SupportsClientConfigMemberships  # noqa: TC001
-from mindroom.thread_utils import unjoined_mentions_in_contents
+from mindroom.thread_utils import unjoined_mentions_in_sources
 from mindroom.timestamp_formatting import normalize_timestamp_ms
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import RevisionSnapshotChangedError, canonicalize_turn_record
@@ -308,8 +308,8 @@ class EditRegenerator:
         edited_id = record.prompt_source_event_id(edited.source_event_id)
         siblings = [source_id for source_id in edited.live_source_event_ids if source_id != edited_id]
         sources = await latest_visible_sources(self._client(), room.room_id, siblings, context.thread_history)
-        mentions = unjoined_mentions_in_contents(
-            (source.content for source in sources.values()),
+        mentions = unjoined_mentions_in_sources(
+            sources.values(),
             room,
             self.deps.runtime.config,
             self.deps.runtime_paths,

@@ -2252,7 +2252,14 @@ async def test_edit_cannot_renew_notice_after_its_queued_message_flushes(tmp_pat
             key = active_follow_up_coalescing_key(room.room_id, "$thread")
             await _admit_ready(gate, key, make_pending_event(message, room, source_kind=MESSAGE_SOURCE_KIND))
             async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
-                edited = tasks.create_task(ingress._edit_queued_message(room, edit, EventInfo.from_event(edit.source)))
+                edited = tasks.create_task(
+                    ingress._edit_queued_message(
+                        room,
+                        edit,
+                        EventInfo.from_event(edit.source),
+                        ingress.deps.ingress.classify(edit, room_id=room.room_id),
+                    ),
+                )
                 await revision_started.wait()
                 signal.finish_response_turn()
                 await gate.drain_all()
@@ -2319,7 +2326,12 @@ async def test_queued_edit_uses_edited_mentions_to_classify_the_command(
         with patch.object(TurnDispatcher, "dispatch_turn", new=dispatch):
             key = requester_coalescing_key(room.room_id, "$thread", message.sender)
             await _admit_ready(gate, key, pending)
-            assert await ingress._edit_queued_message(room, edit, EventInfo.from_event(edit.source))
+            assert await ingress._edit_queued_message(
+                room,
+                edit,
+                EventInfo.from_event(edit.source),
+                ingress.deps.ingress.classify(edit, room_id=room.room_id),
+            )
             signal.finish_response_turn()
             await gate.drain_all()
     finally:

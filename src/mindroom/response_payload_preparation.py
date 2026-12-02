@@ -28,7 +28,7 @@ from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
 from mindroom.reply_turn.request import correlation_id_for_request
 from mindroom.room_settings import room_instructions_item
-from mindroom.thread_utils import unjoined_mentions_in_contents
+from mindroom.thread_utils import unjoined_mentions_in_sources
 from mindroom.timing import elapsed_ms_between, emit_elapsed_timing
 
 if TYPE_CHECKING:
@@ -148,8 +148,8 @@ class ResponsePayloadPreparer:
                     sources.clear()  # Never describe stale mentions beside the newer text the steward supplied.
                 elif source.edited_timestamp and revision > read and source.content.get("msgtype") == "m.text":
                     preparation = replace(preparation, prompt=source.body)
-            unjoined = unjoined_mentions_in_contents(
-                (source.content for source in sources.values()),
+            unjoined = unjoined_mentions_in_sources(
+                sources.values(),
                 preparation.room,
                 runtime.config,
                 deps.runtime_paths,

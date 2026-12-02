@@ -10,7 +10,6 @@ from mindroom.authorization import (
     ReplyMembershipPendingError,
     classify_responder_candidates_from_cached_room,
     configured_responder_entities_for_room,
-    filter_responders_by_sender_permissions,
     is_sender_allowed_for_agent_reply_in_room,
     is_sender_allowed_for_responder,
 )
@@ -44,6 +43,7 @@ from mindroom.thread_utils import (
     AgentResponseDecision,
     analyze_message_mentions,
     decide_agent_response,
+    explicit_team_request_members,
     get_agents_in_thread,
     has_multiple_non_agent_users_in_thread,
     thread_requires_explicit_agent_targeting,
@@ -485,31 +485,18 @@ class TurnPolicy:
         requester_user_id: str,
     ) -> list[MatrixID] | None:
         """Only a single source with two visible agent tags can ask for a team."""
-        groups = [group for group in mention_groups if len(group) >= 2]
-        if not groups:
-            return None
         config, paths = self.deps.runtime.config, self.deps.runtime_paths
-        registry = entity_identity_registry(config, paths)
         live = set(mentioned_agents)
-        for group in groups:
-            members = [
-                agent
-                for agent in dict.fromkeys(group)
-                if registry.current_entity_name_for_user_id(agent.full_id) in config.agents
-            ]
-            visible = live.union(
-                filter_responders_by_sender_permissions(
-                    [member for member in members if member not in live],
-                    requester_user_id,
-                    config,
-                    paths,
-                    self.deps.agent_reply_memberships,
-                    room_id=None,
-                ),
-            )
-            ordered = [member for member in members if member in visible]
-            if len(ordered) >= 2:
-                return ordered
+        for group in mention_groups:
+            if members := explicit_team_request_members(
+                group,
+                live,
+                requester_user_id,
+                config,
+                paths,
+                self.deps.agent_reply_memberships,
+            ):
+                return members
         return None
 
     def _context_team_mentions(self, context: MessageContext, requester_id: str) -> list[MatrixID] | None:
@@ -828,6 +815,7 @@ class TurnPolicy:
             self.deps.runtime.config,
             self.deps.runtime_paths,
             room=room,
+            trust_skip_mentions=envelope.origin.sender_entity_name is not None,
         )
         if (
             not analysis.mentioned_agents

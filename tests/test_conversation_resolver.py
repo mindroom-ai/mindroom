@@ -18,7 +18,7 @@ import pytest
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import ATTACHMENT_IDS_KEY, FORK_CONTENT_KEY, SKIP_MENTIONS_KEY
+from mindroom.constants import ATTACHMENT_IDS_KEY, FORK_CONTENT_KEY, ROUTER_AGENT_NAME, SKIP_MENTIONS_KEY
 from mindroom.conversation_resolver import ConversationResolver, ConversationResolverDeps
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
@@ -160,11 +160,11 @@ def _resolver(
     )
 
 
-def _event(content: dict[str, Any], *, event_id: str = _EVENT_ID) -> nio.RoomMessageText:
+def _event(content: dict[str, Any], *, event_id: str = _EVENT_ID, sender: str = _SENDER) -> nio.RoomMessageText:
     source = {
         "content": {"msgtype": "m.text", **content},
         "event_id": event_id,
-        "sender": _SENDER,
+        "sender": sender,
         "origin_server_ts": 1_000_000,
         "room_id": _ROOM_ID,
         "type": "m.room.message",
@@ -542,7 +542,7 @@ async def test_dispatch_context_only_counts_joined_non_agent_mentions(
 
 @pytest.mark.asyncio
 async def test_skip_mentions_metadata_suppresses_mention_extraction(config: Config) -> None:
-    """The skip-mentions content flag disables mention handling for one event."""
+    """A managed sender can suppress mention handling for its own event."""
     registry = entity_identity_registry(config, runtime_paths_for(config))
     general_id = registry.current_id("general")
     resolver = _resolver(config)
@@ -552,6 +552,7 @@ async def test_skip_mentions_metadata_suppresses_mention_extraction(config: Conf
             "m.mentions": {"user_ids": [general_id.full_id]},
             SKIP_MENTIONS_KEY: True,
         },
+        sender=registry.current_id(ROUTER_AGENT_NAME).full_id,
     )
 
     context = await resolver.extract_dispatch_context(_room(), event, thread_id=None)

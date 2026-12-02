@@ -170,6 +170,8 @@ class ConversationResolver:
                 self.deps.runtime.config,
                 self.deps.runtime_paths,
                 room=room,
+                trust_skip_mentions=isinstance(sender := event.get("sender"), str)
+                and self._sender_is_managed_entity(sender),
             )
             for event in sources
         ]

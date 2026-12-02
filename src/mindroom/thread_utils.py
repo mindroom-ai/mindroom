@@ -178,10 +178,11 @@ def analyze_message_mentions(
     runtime_paths: RuntimePaths,
     *,
     room: nio.MatrixRoom,
+    trust_skip_mentions: bool = False,
 ) -> RoomMentionAnalysis:
     """Resolve managed and human room mentions, failing closed on incomplete membership."""
     raw_content = event_source.get("content", {})
-    if skips_mentions(raw_content):
+    if trust_skip_mentions and skips_mentions(raw_content):
         return RoomMentionAnalysis.empty()
     content = visible_content_from_content(raw_content) if isinstance(raw_content, dict) else {}
     all_mentioned_ids = _extract_mentioned_user_ids(content, config, runtime_paths)
@@ -204,15 +205,24 @@ def analyze_message_mentions(
     return RoomMentionAnalysis(live, unjoined, raw, agent_id in raw, has_non_agent_mentions)
 
 
-def unjoined_mentions_in_contents(
-    contents: Iterable[dict[str, Any]],
+def unjoined_mentions_in_sources(
+    sources: Iterable[ResolvedVisibleMessage],
     room: nio.MatrixRoom,
     config: Config,
     runtime_paths: RuntimePaths,
 ) -> list[MatrixID]:
-    """Collect absent mentions from independent visible message sources, in source order."""
+    """Collect absent mentions from readable sources without trusting a user's skip marker."""
+    registry = entity_identity_registry(config, runtime_paths)
     return merge_mention_analyses(
-        analyze_message_mentions({"content": content}, None, config, runtime_paths, room=room) for content in contents
+        analyze_message_mentions(
+            {"content": source.content},
+            None,
+            config,
+            runtime_paths,
+            room=room,
+            trust_skip_mentions=registry.current_entity_name_for_user_id(source.sender) is not None,
+        )
+        for source in sources
     ).unjoined_mentioned_agents
 
 
@@ -223,6 +233,39 @@ def mentions_owner_alone(content: Mapping[str, Any], config: Config, runtime_pat
     return persisted_owner_matrix_id(runtime_paths) in user_ids and not _agents_from_user_ids(user_ids, registry)
 
 
+def explicit_team_request_members(
+    group: Sequence[MatrixID],
+    live: Collection[MatrixID],
+    requester_user_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+) -> list[MatrixID] | None:
+    """Return two or more distinct, visible agents named in a single message."""
+    if len(group) < 2:
+        return None
+    registry = entity_identity_registry(config, runtime_paths)
+    agents = [
+        agent
+        for agent in dict.fromkeys(group)
+        if registry.current_entity_name_for_user_id(agent.full_id, include_router=False) in config.agents
+    ]
+    if len(agents) < 2:
+        return None
+    visible = set(live).union(
+        authorization.filter_responders_by_sender_permissions(
+            [agent for agent in agents if agent not in live],
+            requester_user_id,
+            config,
+            runtime_paths,
+            membership_index,
+            room_id=None,
+        ),
+    )
+    members = [agent for agent in agents if agent in visible]
+    return members if len(members) >= 2 else None
+
+
 def mentions_another_participant(
     event_source: dict,
     agent_id: MatrixID,
@@ -230,28 +273,37 @@ def mentions_another_participant(
     runtime_paths: RuntimePaths,
     *,
     room: nio.MatrixRoom,
+    requester_user_id: str | None = None,
+    membership_index: AgentReplyMembershipIndex | None = None,
+    trust_skip_mentions: bool = False,
 ) -> bool | None:
-    """Return whom a message mentions: ``None`` nobody, ``False`` this agent, ``True`` only other agents or people."""
-    analysis = analyze_message_mentions(event_source, agent_id, config, runtime_paths, room=room)
+    """Return ``False`` for self, ``True`` for other participants or a visible team request, else ``None``."""
+    analysis = analyze_message_mentions(
+        event_source,
+        agent_id,
+        config,
+        runtime_paths,
+        room=room,
+        trust_skip_mentions=trust_skip_mentions,
+    )
     if analysis.am_i_mentioned:
         return False
     if analysis.mentioned_agents or analysis.has_non_agent_mentions:
         return True
-    # Admission has no requester permissions. Separate possible team requests conservatively;
-    # the turn planner will check what this requester may actually ask for.
-    if len(analysis.raw_mentioned_agents) >= 2:
-        registry = entity_identity_registry(config, runtime_paths)
-        if (
-            len(
-                {
-                    member.full_id
-                    for member in analysis.raw_mentioned_agents
-                    if registry.current_entity_name_for_user_id(member.full_id, include_router=False) in config.agents
-                },
-            )
-            >= 2
-        ):
-            return True
+    if (
+        requester_user_id is not None
+        and membership_index is not None
+        and explicit_team_request_members(
+            analysis.raw_mentioned_agents,
+            (),
+            requester_user_id,
+            config,
+            runtime_paths,
+            membership_index,
+        )
+        is not None
+    ):
+        return True
     return None
 
 

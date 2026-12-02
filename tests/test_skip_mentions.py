@@ -13,7 +13,7 @@ import pytest
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import SKIP_MENTIONS_KEY
+from mindroom.constants import ROUTER_AGENT_NAME, SKIP_MENTIONS_KEY
 from mindroom.delivery_gateway import (
     DeliveryGateway,
     DeliveryGatewayDeps,
@@ -77,7 +77,7 @@ def test_should_skip_mentions(tmp_path: Path, content: dict[str, object], *, exp
     config = bind_runtime_paths(Config(agents={"email_agent": AgentConfig(display_name="Email")}), paths)
     agent = entity_ids(config, paths)["email_agent"]
     room = nio.MatrixRoom("!room:localhost", agent.full_id)
-    analysis = analyze_message_mentions({"content": content}, agent, config, paths, room=room)
+    analysis = analyze_message_mentions({"content": content}, agent, config, paths, room=room, trust_skip_mentions=True)
     assert analysis.raw_mentioned_agents == ([] if expected else [agent])
 
 
@@ -147,63 +147,38 @@ async def test_send_response_with_skip_mentions(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_extract_context_with_skip_mentions(tmp_path: Path) -> None:
-    """Test that context extraction ignores mentions when skip_mentions is set."""
+@pytest.mark.parametrize("trusted", [True, False])
+async def test_extract_context_with_skip_mentions(tmp_path: Path, *, trusted: bool) -> None:
+    """Only a managed sender can suppress targeting in a command naming an absent agent."""
     bot = _context_bot(tmp_path)
 
-    # Create room
-    room = nio.MatrixRoom(room_id="!test:server", own_user_id="@bot:server")
-
-    # Event with skip_mentions metadata and a mention
-    event_with_skip = nio.RoomMessageText.from_dict(
+    paths = runtime_paths_for(bot.config)
+    router = entity_ids(bot.config, paths)[ROUTER_AGENT_NAME].full_id
+    room = nio.MatrixRoom("!test:server", "@general:server")
+    room.members_synced = True
+    event = nio.RoomMessageText.from_dict(
         {
             "content": {
-                "body": "✅ Scheduled task. @email_agent will handle it",
+                "body": "@email_agent !model",
                 "msgtype": "m.text",
                 SKIP_MENTIONS_KEY: True,
-                "m.mentions": {
-                    "user_ids": ["@mindroom_email_agent:localhost"],
-                },
+                "m.mentions": {"user_ids": [bot.matrix_id.full_id]},
             },
-            "sender": "@router:server",
+            "sender": router if trusted else "@user:server",
             "event_id": "$event123",
-            "room_id": "!test:server",
+            "room_id": room.room_id,
             "origin_server_ts": 123456789,
         },
     )
+    assert analyze_message_mentions(event.source, None, bot.config, paths, room=room).raw_mentioned_agents == [
+        bot.matrix_id,
+    ]
 
-    # Extract context - should not detect mentions
-    context = await bot._conversation_resolver.extract_message_context(
-        room,
-        event_with_skip,
-        thread_id=None,
-    )
+    context = await bot._conversation_resolver.extract_message_context(room, event, thread_id=None)
 
-    # Verify mentions were ignored
-    assert context.am_i_mentioned is False
+    assert context.am_i_mentioned is not trusted
     assert context.mentioned_agents == []
-
-    # Now test without skip_mentions - should detect mentions
-    event_without_skip = nio.RoomMessageText.from_dict(
-        {
-            "content": {
-                "body": "Hey @email_agent can you help?",
-                "msgtype": "m.text",
-                "m.mentions": {
-                    "user_ids": ["@mindroom_email_agent:localhost"],
-                },
-            },
-            "sender": "@user:server",
-            "event_id": "$event456",
-            "room_id": "!test:server",
-            "origin_server_ts": 123456789,
-        },
-    )
-
-    context = await bot._conversation_resolver.extract_message_context(room, event_without_skip, thread_id=None)
-
-    assert context.am_i_mentioned is True
-    assert context.mentioned_agents == [bot.matrix_id]
+    assert context.all_mentioned_agents == ([] if trusted else [bot.matrix_id])
 
 
 @pytest.mark.asyncio
