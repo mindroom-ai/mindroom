@@ -66,10 +66,8 @@ def _start_probe_server(server: _ProbeServer, servers: ExitStack) -> None:
 
 def _start_borrowed_probes(socket_holder: str | Path, detail: str, servers: ExitStack) -> None:
     try:
-        sockets = borrow_listening_sockets(socket_holder)
-        for sock in sockets:
-            servers.callback(sock.close)
-        for sock in sockets:
+        borrowed = servers.enter_context(borrow_listening_sockets(socket_holder))
+        for sock in borrowed.sockets:
             # Uvicorn leaves the underlying open file description nonblocking across restarts.
             sock.setblocking(True)
             server = _ProbeServer(sock.family, sock.getsockname(), detail)

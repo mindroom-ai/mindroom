@@ -173,7 +173,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["tini", "--", "/app/.venv/bin/python", "-P", "-s", "-m", "mindroom.api.api_socket_holder", "--listen-host", {{ .Values.runtime.apiHost | quote }}, "--listen-port", {{ .Values.runtime.apiPort | quote }}, "--control-socket", "/run/mindroom-api/holder.sock"]
           startupProbe:
-            exec: { command: ["test", "-S", "/run/mindroom-api/holder.sock"] }
+            exec: { command: ["/app/.venv/bin/python", "-P", "-s", "-m", "mindroom.api.api_socket_holder", "--probe", "/run/mindroom-api/holder.sock"] }
             periodSeconds: 1
             timeoutSeconds: 2
             failureThreshold: 30

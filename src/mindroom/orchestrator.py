@@ -279,6 +279,15 @@ class _SignalAwareUvicornServer(uvicorn.Server):
         """
         return self._shutdown_requested.is_set() or await super().on_tick(counter)
 
+    async def watch_api_socket_holder(self, lease: socket.socket) -> None:
+        """Stop serving and release the listening sockets if their holder disappears."""
+        with suppress(OSError):
+            lease.setblocking(False)
+            await asyncio.get_running_loop().sock_recv(lease, 1)
+        if not self._shutdown_requested.is_set():
+            logger.warning("api_socket_holder_disconnected", host=self.config.host, port=self.config.port)
+            self.should_exit = True
+
 
 @dataclass
 class _MultiAgentOrchestrator:
@@ -1754,7 +1763,7 @@ async def _watch_skills_task(orchestrator: _MultiAgentOrchestrator) -> None:
             logger.info("Skills changed; cache cleared")
 
 
-async def _run_api_server(
+async def _run_api_server(  # noqa: PLR0915
     host: str,
     port: int,
     log_level: str,
@@ -1786,16 +1795,25 @@ async def _run_api_server(
     )
 
     async def on_started(bound_host: str, bound_port: int) -> None:
+        nonlocal holder_watcher
         gateway_url = await optional_script_gateway_url(runtime_paths, host=bound_host, port=bound_port)
         script_runtime.bind_api(gateway_url)
+        if borrowed is not None:
+            # Start after binding; Uvicorn skips its shutdown if should_exit is set during startup.
+            holder_watcher = asyncio.create_task(
+                server.watch_api_socket_holder(borrowed.lease),
+                name="api_socket_holder_watch",
+            )
 
     server = _SignalAwareUvicornServer(config, shutdown_requested, on_started=on_started)
     logger.info("embedded_api_server_starting", **api_server.log_context())
-    sockets = None
+    borrowed = None
+    holder_watcher = None
+    stack = ExitStack()
     try:
         if api_socket_holder is not None:
             try:
-                sockets = borrow_listening_sockets(api_socket_holder)
+                borrowed = stack.enter_context(borrow_listening_sockets(api_socket_holder))
             except OSError as exc:
                 _raise_embedded_api_server_exit(
                     api_server,
@@ -1834,13 +1852,16 @@ async def _run_api_server(
                     log_level=log_level,
                 ),
             ):
-                await server.serve(sockets=sockets)
+                await server.serve(sockets=borrowed.sockets if borrowed is not None else None)
         except SystemExit as exc:
             _raise_embedded_api_server_exit(api_server, reason="server.serve() raised SystemExit", cause=exc)
     finally:
-        for sock in sockets or ():
-            with suppress(OSError):
-                sock.close()
+        try:
+            if holder_watcher is not None:
+                holder_watcher.cancel()
+                await asyncio.gather(holder_watcher, return_exceptions=True)
+        finally:
+            stack.close()
         # The script gateway's address first, so no script call reaches a broker the API no longer exposes.
         await script_runtime.unbind_api()
         unbind_room_members(api_main.app)

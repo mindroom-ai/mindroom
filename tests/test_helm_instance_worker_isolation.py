@@ -3503,7 +3503,17 @@ def test_static_runner_api_socket_is_private_to_runtime_and_native_sidecar(chart
     socket_path = "/run/mindroom-api/holder.sock"
     assert holder["restartPolicy"] == "Always"
     assert holder["startupProbe"] == {
-        "exec": {"command": ["test", "-S", socket_path]},
+        "exec": {
+            "command": [
+                "/app/.venv/bin/python",
+                "-P",
+                "-s",
+                "-m",
+                "mindroom.api.api_socket_holder",
+                "--probe",
+                socket_path,
+            ],
+        },
         "periodSeconds": 1,
         "timeoutSeconds": 2,
         "failureThreshold": 30,

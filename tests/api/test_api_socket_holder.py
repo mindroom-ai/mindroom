@@ -17,12 +17,16 @@ import pytest_asyncio
 import uvicorn
 from fastapi import FastAPI, Request
 
-from mindroom.api.api_socket_holder import borrow_listening_sockets
+from mindroom.api import main as api_main
+from mindroom.api.api_socket_holder import borrow_listening_sockets, probe_control_socket
 from mindroom.api.startup_probes import serve_startup_probes
-from mindroom.orchestrator import _SignalAwareUvicornServer
+from mindroom.config.main import Config
+from mindroom.constants import resolve_primary_runtime_paths
+from mindroom.orchestrator import _MultiAgentOrchestrator, _run_api_server, _SignalAwareUvicornServer
 from mindroom.runtime_state import clear_api_server_address, get_api_server_address
 
 _HOST = "127.0.0.1"
+_COMMAND = (sys.executable, "-P", "-s", "-m", "mindroom.api.api_socket_holder")
 pytestmark = pytest.mark.asyncio
 
 
@@ -35,11 +39,7 @@ def control_socket() -> Iterator[Path]:
 
 async def _start_holder(control_socket: Path, port: int, host: str = _HOST) -> asyncio.subprocess.Process:
     return await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-P",
-        "-s",
-        "-m",
-        "mindroom.api.api_socket_holder",
+        *_COMMAND,
         "--listen-host",
         host,
         "--listen-port",
@@ -52,11 +52,16 @@ async def _start_holder(control_socket: Path, port: int, host: str = _HOST) -> a
 
 async def _wait_for_control_socket(process: asyncio.subprocess.Process, control_socket: Path) -> None:
     async with asyncio.timeout(10):
-        while not control_socket.is_socket():
+        while True:
             if process.returncode is not None:
                 _, stderr = await process.communicate()
                 pytest.fail(stderr.decode())
-            await asyncio.sleep(0.01)
+            try:
+                probe_control_socket(control_socket)
+            except (FileNotFoundError, ConnectionRefusedError):
+                await asyncio.sleep(0.01)
+            else:
+                return
 
 
 async def _terminate(process: asyncio.subprocess.Process) -> None:
@@ -109,9 +114,8 @@ async def _serve_primary(control_socket: Path, port: int) -> AsyncIterator[None]
         shutdown,
         on_started=on_started,
     )
-    with ExitStack() as stack:
-        sockets = [stack.enter_context(sock) for sock in borrow_listening_sockets(control_socket)]
-        task = asyncio.create_task(server.serve(sockets=sockets))
+    with borrow_listening_sockets(control_socket) as borrowed:
+        task = asyncio.create_task(server.serve(sockets=borrowed.sockets))
         try:
             assert await asyncio.wait_for(published, timeout=5) == (_HOST, port)
             address = get_api_server_address()
@@ -144,15 +148,15 @@ async def test_holder_preserves_port_and_peer_across_primary_restarts(
             assert forwarded.json() == {"host": "192.0.2.1", "scheme": "https"}
         _assert_reserved(port)
 
-        [witness] = borrow_listening_sockets(control_socket)
-        with witness:
-            assert not os.get_blocking(witness.fileno())
-            with serve_startup_probes(_HOST, port, detail="Waiting for pairing", socket_holder=control_socket):
-                assert os.get_blocking(witness.fileno())
-                assert (await client.get("/api/health")).status_code == 200
-                ready = await client.get("/api/ready")
-                assert ready.status_code == 503
-                assert ready.json()["detail"] == "Waiting for pairing"
+        with borrow_listening_sockets(control_socket) as witness:
+            assert not os.get_blocking(witness.sockets[0].fileno())
+        with serve_startup_probes(_HOST, port, detail="Waiting for pairing", socket_holder=control_socket):
+            assert (await client.get("/api/health")).status_code == 200
+            ready = await client.get("/api/ready")
+            assert ready.status_code == 503
+            assert ready.json()["detail"] == "Waiting for pairing"
+        with borrow_listening_sockets(control_socket) as witness:
+            assert os.get_blocking(witness.sockets[0].fileno())
         _assert_reserved(port)
 
         async with _serve_primary(control_socket, port):
@@ -204,17 +208,84 @@ async def test_holder_replaces_stale_control_socket(control_socket: Path, unused
     stale_inode = control_socket.lstat().st_ino
     process = await _start_holder(control_socket, unused_tcp_port, host="localhost")
     try:
-        async with asyncio.timeout(10):
-            while control_socket.lstat().st_ino == stale_inode:
-                assert process.returncode is None
-                await asyncio.sleep(0.01)
-        with ExitStack() as sockets:
-            addresses = {
-                sockets.enter_context(sock).getsockname()[:2] for sock in borrow_listening_sockets(control_socket)
-            }
+        await _wait_for_control_socket(process, control_socket)
+        assert control_socket.lstat().st_ino != stale_inode
+        with borrow_listening_sockets(control_socket) as borrowed:
+            addresses = {sock.getsockname()[:2] for sock in borrowed.sockets}
             assert (_HOST, unused_tcp_port) in addresses
             if socket.has_ipv6 and any(info[0] == socket.AF_INET6 for info in socket.getaddrinfo("localhost", 0)):
                 assert ("::1", unused_tcp_port) in addresses
     finally:
         await _terminate(process)
     assert not control_socket.exists()
+
+
+async def test_holder_leases_to_one_borrower_without_blocking_probes(
+    holder: tuple[asyncio.subprocess.Process, int],
+    control_socket: Path,
+) -> None:
+    """A probe cannot steal an active lease, and the next borrower need not retry after it closes."""
+    _, port = holder
+    with borrow_listening_sockets(control_socket):
+        probe = await asyncio.create_subprocess_exec(*_COMMAND, "--probe", str(control_socket))
+        assert await asyncio.wait_for(probe.wait(), timeout=5) == 0
+        with pytest.raises(OSError, check=lambda exc: exc.errno == errno.EBUSY):
+            borrow_listening_sockets(control_socket)
+    with borrow_listening_sockets(control_socket) as borrowed:
+        assert borrowed.sockets[0].getsockname() == (_HOST, port)
+
+
+async def test_probe_cannot_succeed_on_a_dead_holder(
+    holder: tuple[asyncio.subprocess.Process, int],
+    control_socket: Path,
+) -> None:
+    """Even an existing socket file cannot satisfy the kubelet startup probe once the holder dies."""
+    process, _ = holder
+    process.kill()
+    await process.wait()
+    assert control_socket.is_socket()
+    with pytest.raises(ConnectionRefusedError):
+        probe_control_socket(control_socket)
+    probe = await asyncio.create_subprocess_exec(
+        *_COMMAND,
+        "--probe",
+        str(control_socket),
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    assert await asyncio.wait_for(probe.wait(), timeout=5) == 1
+
+
+async def test_embedded_api_releases_listener_when_holder_dies(
+    holder: tuple[asyncio.subprocess.Process, int],
+    control_socket: Path,
+    tmp_path: Path,
+) -> None:
+    """The real embedded API exits unexpectedly so a replacement holder can bind the same port."""
+    process, port = holder
+    paths = resolve_primary_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        process_env={"MINDROOM_EGRESS_BROKER_PORT": "off"},
+    )
+    api_main.initialize_api_app(api_main.app, paths)
+    runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=Config())
+    shutdown = asyncio.Event()
+    serve = _run_api_server(_HOST, port, "ERROR", runtime, shutdown, api_socket_holder=control_socket)
+    api = asyncio.create_task(serve)
+    try:
+        async with httpx.AsyncClient(trust_env=False) as client:
+            assert (await client.get(f"http://{_HOST}:{port}/api/health")).status_code == 200
+            process.kill()
+            await process.wait()
+            with pytest.raises(RuntimeError, match="returned while application shutdown was not requested"):
+                await asyncio.wait_for(api, timeout=5)
+        replacement = await _start_holder(control_socket, port)
+        try:
+            await _wait_for_control_socket(replacement, control_socket)
+            with borrow_listening_sockets(control_socket) as borrowed:
+                assert borrowed.sockets[0].getsockname() == (_HOST, port)
+        finally:
+            await _terminate(replacement)
+    finally:
+        if not api.done():
+            shutdown.set()
+            await asyncio.wait_for(api, timeout=5)

@@ -10,11 +10,12 @@ import signal
 import socket
 import sys
 from contextlib import ExitStack, suppress
+from dataclasses import dataclass
 from os.path import samestat
 from pathlib import Path
 from stat import S_ISSOCK
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 if sys.platform != "win32":
     import fcntl
@@ -23,7 +24,28 @@ if TYPE_CHECKING:
     from os import stat_result
 
 _MAX_LISTENERS = 16
-_MESSAGE = b"1"
+
+
+@dataclass(slots=True)
+class BorrowedApiSockets:
+    """TCP listener duplicates and the exclusive lease that keeps them ours."""
+
+    sockets: list[socket.socket]
+    lease: socket.socket
+
+    def __enter__(self) -> Self:
+        """Keep the listeners and lease open for the context's lifetime."""
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        """Release the TCP duplicates and lease together."""
+        self.close()
+
+    def close(self) -> None:
+        """Close our duplicates before allowing the next borrower to accept connections."""
+        for sock in (*self.sockets, self.lease):
+            with suppress(OSError):
+                sock.close()
 
 
 def _bind_listeners(host: str, port: int, stack: ExitStack) -> list[socket.socket]:
@@ -97,6 +119,55 @@ def _unlink_owned_socket(path: Path, identity: stat_result) -> None:
             path.unlink()
 
 
+def _lease_open(lease: socket.socket, flags: int) -> bool:
+    try:
+        return bool(lease.recv(1, flags))  # Extra data never releases a still-open lease.
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+
+
+async def _serve_control(listener: socket.socket, fds: list[int]) -> None:
+    loop = asyncio.get_running_loop()
+    active_lease: socket.socket | None = None
+
+    def drop_lease() -> None:
+        nonlocal active_lease
+        if active_lease is not None:
+            loop.remove_reader(active_lease)
+            active_lease.close()
+            active_lease = None
+
+    def reap_lease(flags: int = 0) -> None:
+        if active_lease is not None and not _lease_open(active_lease, flags):
+            drop_lease()
+
+    try:
+        while True:
+            conn, _ = await loop.sock_accept(listener)
+            try:
+                with suppress(OSError):  # A client that times out or disconnects cannot stop the holder.
+                    op = await asyncio.wait_for(loop.sock_recv(conn, 1), timeout=2)
+                    if op == b"P":
+                        await loop.sock_sendall(conn, b"OK")
+                    elif op == b"B":
+                        reap_lease(socket.MSG_PEEK)  # A borrow can arrive before the old lease's EOF callback.
+                        if active_lease is not None:
+                            await loop.sock_sendall(conn, b"BUSY")
+                            continue
+                        conn.settimeout(2)
+                        socket.send_fds(conn, [b"OK"], fds)
+                        conn.setblocking(False)
+                        loop.add_reader(conn, reap_lease)
+                        active_lease = conn
+            finally:
+                if conn is not active_lease:
+                    conn.close()
+    finally:
+        drop_lease()
+
+
 async def _run(host: str, port: int, path: Path) -> None:
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
@@ -109,52 +180,69 @@ async def _run(host: str, port: int, path: Path) -> None:
         listener.setblocking(False)
         identity = _publish_control_socket(listener, path)
         stack.callback(_unlink_owned_socket, path, identity)
-        try:
-            while True:
-                conn, _ = await loop.sock_accept(listener)
-                with conn, suppress(OSError):
-                    conn.settimeout(2)
-                    socket.send_fds(conn, [_MESSAGE], fds)
-        except asyncio.CancelledError:
-            return
+        with suppress(asyncio.CancelledError):
+            await _serve_control(listener, fds)
 
 
-def borrow_listening_sockets(control_socket: str | Path) -> list[socket.socket]:
-    """Borrow listening TCP sockets; callers own and close the duplicates, never shut them down."""
-    sockets: list[socket.socket] = []
+def borrow_listening_sockets(control_socket: str | Path) -> BorrowedApiSockets:
+    """Exclusively borrow listening TCP sockets until the returned lease closes."""
+    borrowed = BorrowedApiSockets([], socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+    conn = borrowed.lease
     fds: list[int] = []
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-            conn.settimeout(5)
-            conn.connect(str(control_socket))
-            cloexec = socket.MSG_CMSG_CLOEXEC if sys.platform == "linux" else 0
-            message, fds, flags, _ = socket.recv_fds(conn, 16, _MAX_LISTENERS, cloexec)
-        if message != _MESSAGE or not fds or flags & socket.MSG_CTRUNC:
+        conn.settimeout(5)
+        conn.connect(str(control_socket))
+        conn.sendall(b"B")
+        cloexec = socket.MSG_CMSG_CLOEXEC if sys.platform == "linux" else 0
+        message, fds, flags, _ = socket.recv_fds(conn, 16, _MAX_LISTENERS, cloexec)
+        if message == b"BUSY":
+            raise OSError(errno.EBUSY, "API socket holder already has an active primary")  # noqa: TRY301
+        if message != b"OK" or not fds or flags & socket.MSG_CTRUNC:
             raise OSError(errno.EPROTO, "Invalid response from the API socket holder")  # noqa: TRY301
         for fd in fds:
-            sock = socket.socket(fileno=fd)
-            sockets.append(sock)
+            try:
+                sock = socket.socket(fileno=fd)
+            except OSError as exc:
+                raise OSError(errno.EPROTO, "Invalid descriptor from the API socket holder") from exc
+            borrowed.sockets.append(sock)
             sock.set_inheritable(False)
             if sock.family not in {socket.AF_INET, socket.AF_INET6} or sock.type != socket.SOCK_STREAM:
                 raise OSError(errno.EPROTO, "API socket holder did not provide a TCP socket")  # noqa: TRY301
     except BaseException:
-        for sock in sockets:
-            with suppress(OSError):
-                sock.close()
-        for fd in fds[len(sockets) :]:
+        for fd in fds[len(borrowed.sockets) :]:
             with suppress(OSError):
                 os.close(fd)
+        borrowed.close()
         raise
-    return sockets
+    return borrowed
+
+
+def probe_control_socket(control_socket: str | Path) -> None:
+    """Check that the holder is live without taking the borrower lease."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(2)
+        conn.connect(str(control_socket))
+        conn.sendall(b"P")
+        if conn.recv(2) != b"OK":
+            raise OSError(errno.EPROTO, "Invalid response from the API socket holder")
 
 
 def _main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--listen-host", required=True)
-    parser.add_argument("--listen-port", type=int, required=True)
-    parser.add_argument("--control-socket", type=Path, required=True)
+    parser.add_argument("--listen-host")
+    parser.add_argument("--listen-port", type=int)
+    parser.add_argument("--control-socket", type=Path)
+    parser.add_argument("--probe", type=Path)
     args = parser.parse_args()
-    asyncio.run(_run(args.listen_host, args.listen_port, args.control_socket))
+    listener_args = (args.listen_host, args.listen_port, args.control_socket)
+    if args.probe is not None:
+        if any(arg is not None for arg in listener_args):
+            parser.error("--probe cannot be combined with listener options")
+        probe_control_socket(args.probe)
+    else:
+        if None in listener_args:
+            parser.error("--listen-host, --listen-port, and --control-socket are required without --probe")
+        asyncio.run(_run(*listener_args))
 
 
 if __name__ == "__main__":
