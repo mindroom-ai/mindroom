@@ -99,6 +99,14 @@ def test_mirrored_structured_content_writes_one_json_document(tmp_path: Path) ->
     assert json.loads((tmp_path / "result.json").read_text()) == payload
 
 
+def test_compact_mirror_stays_with_its_label() -> None:
+    """Replace the first mirror in place without moving other text blocks."""
+    parts = ["Current:", '{"count": 1}', "Forecast:", '{"count": 2}']
+    blocks: list[ContentBlock] = [TextContent(type="text", text=part) for part in parts]
+    result = tool_value_from_call_result("demo", CallToolResult(content=blocks, structured_content={"count": 1}))
+    assert result.content.split("\n\n") == ["Current:", '{"count":1}', "Forecast:", '{"count": 2}']
+
+
 def test_structured_json_is_decoded_once_for_multiple_text_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
     """A result with many valid JSON text blocks must not reparse the full structured payload for each one."""
     rows = [{"id": index} for index in range(5)]

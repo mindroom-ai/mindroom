@@ -78,16 +78,26 @@ def _mirrors_structured_content(text: str, structured: object) -> bool:
         return False
 
 
-def _text_lines_from_blocks(content_blocks: Iterable[object], structured: object) -> list[str]:
+def _text_lines_from_blocks(
+    content_blocks: Iterable[object],
+    structured_line: str | None,
+    comparison: object,
+) -> list[str]:
     lines: list[str] = []
     for block in content_blocks:
         if isinstance(block, TextContent):
-            if structured is None or not _mirrors_structured_content(block.text, structured):
+            if comparison is not None and _mirrors_structured_content(block.text, comparison):
+                if structured_line is not None:
+                    lines.append(structured_line)
+                    structured_line = None
+            else:
                 lines.append(block.text)
         elif isinstance(block, EmbeddedResource):
             lines.append(_summarize_embedded_resource(block))
         elif isinstance(block, ResourceLink):
             lines.append(_summarize_resource_link(block))
+    if structured_line is not None:
+        lines.append(structured_line)
     return lines
 
 
@@ -106,14 +116,11 @@ def tool_value_from_call_result(server_id: str, result: CallToolResult) -> ToolV
     except (ValueError, RecursionError):
         # An invalid structured document must not cause any text to be discarded.
         comparison = None
-    lines = _text_lines_from_blocks(result.content, comparison)
+    structured_line = f"structuredContent={structured}" if result.is_error and structured is not None else structured
+    lines = _text_lines_from_blocks(result.content, structured_line, comparison)
     if result.is_error:
-        if structured is not None:
-            lines.append(f"structuredContent={structured}")
         message = "\n".join(line for line in lines if line) or "MCP tool call failed"
         raise MCPToolCallError(server_id, message)
-    if structured is not None:
-        lines.append(structured)
     content = "\n\n".join(line for line in lines if line).strip() or "MCP tool completed successfully."
     return ToolValue(
         content=content,

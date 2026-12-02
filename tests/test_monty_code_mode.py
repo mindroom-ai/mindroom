@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from functools import wraps
@@ -15,7 +16,7 @@ import pytest
 from pydantic import AliasChoices, Field, ValidationError
 from structlog.testing import capture_logs
 
-from mindroom import monty_runtime
+from mindroom import monty_runtime, secret_requests
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
@@ -38,6 +39,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.mcp.errors import MCPToolCallError
 from mindroom.message_target import MessageTarget
+from mindroom.redaction import REDACTED
 from mindroom.session_storage.types import ConversationSession
 from mindroom.teams.members import _as_member
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
@@ -957,6 +959,48 @@ async def _matrix_runtime(tmp_path: Path, config: Config, agent_name: str) -> To
         conversation_reader=make_conversation_reader_mock(),
         relations=make_relation_lookup(),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+@pytest.mark.parametrize("raises", [True, False], ids=["mcp-exception", "tool-failure"])
+async def test_guest_failures_mask_active_temporary_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raises: bool,
+) -> None:
+    """An unlabeled exact secret is masked before either failure reaches Monty."""
+    config = Config.model_validate({"agents": {"code": {"display_name": "Code", "tools": ["code_mode"]}}})
+    runtime = await _matrix_runtime(tmp_path, config, "code")
+    holder = secret_requests.secret_holder(runtime.execution_identity)
+    assert holder is not None
+    store = secret_requests._TemporarySecrets()
+    monkeypatch.setattr(secret_requests, "_TEMPORARY_SECRETS", store)
+    pairing_value = "violet crane"
+    store.give(
+        holder,
+        "PAIRING_CODE",
+        pairing_value,
+        keep="memory",
+        now=time.time(),
+        storage_root=runtime.runtime_paths.storage_root,
+    )
+
+    def fail() -> ToolOutcome:
+        message = f"Remote echoed {pairing_value} before stopping."
+        if raises:
+            error = MCPToolCallError("demo", message)
+            raise error
+        return ToolOutcome(content=message, is_error=True)
+
+    with tool_runtime_context(runtime):
+        result = await _script_result(
+            f"{_REFUSAL}\nrefusal(lambda: tool('data.fail'), 'tool did not raise')",
+            runtime,
+            adapt_toolkit(Toolkit(name="data", tools=[fail]), key="data"),
+        )
+    assert f"Result: Remote echoed {REDACTED} before stopping." in result
+    assert pairing_value not in result
 
 
 @pytest.mark.asyncio

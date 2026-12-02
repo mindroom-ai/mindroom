@@ -1183,6 +1183,7 @@ async def test_tool_search_suggests_code_mode_only_when_eager(tmp_path: Path, co
     assert ("code_mode" in _portable_deferred_names(agent)) is (code_mode == "deferred")
     usage = str((await _search(agent, "calculator"))["usage"])
     assert ("Code Mode-compatible tools, prefer one code_mode snippet" in usage) is (code_mode == "eager")
+    assert ("use search_tools() inside the snippet" in usage) is (code_mode == "eager")
 
 
 @pytest.mark.parametrize(

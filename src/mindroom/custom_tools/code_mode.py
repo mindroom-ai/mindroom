@@ -42,6 +42,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, BoundToolRun, ToolOutcome
+from mindroom.tool_system.tool_hooks import mask_given_secret_text
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -210,18 +211,18 @@ def _guest_definition(binding: PreparedAgentToolBinding) -> dict[str, object]:
     return result
 
 
-def _guest_failure(event: AgentToolCallStep) -> str | None:
+async def _guest_failure(event: AgentToolCallStep, catalog: PreparedAgentToolCatalog) -> str | None:
     outcome = event.structured
-    if outcome is not None:
-        if isinstance(outcome.error, MCPToolCallError):
-            # Leave room for the input schema MCP may append to argument errors.
-            return redact_sensitive_text(str(outcome.error), max_length=2000)
-        # Refusal text is deliberate; arbitrary host exceptions are not guest-visible.
-        if outcome.error is not None:
-            return None
-    if event.call.is_error and event.call.result:
-        return redact_sensitive_text(event.call.result, max_length=500)
-    return None
+    error = outcome.error if outcome is not None else None
+    if isinstance(error, MCPToolCallError):
+        text, limit = str(error), 2000  # Leave room for the input schema MCP may append.
+    elif error is None and event.call.is_error and event.call.result:
+        # Mask before truncation, including when the reported call only holds a preview.
+        text, limit = (outcome.failure_text if outcome is not None else event.call.result), 500
+    else:
+        return None  # Arbitrary host exceptions are not guest-visible.
+    masked = await mask_given_secret_text(text, catalog.effective_execution_identity, catalog.runtime_paths)
+    return redact_sensitive_text(masked, max_length=limit)
 
 
 class _ScriptCalls:
@@ -332,7 +333,7 @@ class _ScriptCalls:
                                     return result
                                 failure = f"Tool {name} returned data Code Mode cannot use. Call it directly instead."
                                 break
-                        failure = _guest_failure(event) or failure
+                        failure = await _guest_failure(event, self.catalog) or failure
                         break
         except (PermissionError, UnknownToolError):
             self.calls[index] = "unavailable", "failed"

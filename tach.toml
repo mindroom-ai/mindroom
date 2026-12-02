@@ -11609,6 +11609,11 @@ visibility = ["mindroom.matrix.large_messages"]
 expose = ["build_tool_hook_middleware", "dispatch_external_tool_hooks", "owned_sync_tool_completion", "run_async_entrypoint_blocking_call", "run_sync_tool_entrypoint", "SyncToolCompletionTracker", "track_sync_tool_completion"]
 from = ["mindroom.tool_system.tool_hooks"]
 
+[[interfaces]]
+expose = ["mask_given_secret_text"]
+from = ["mindroom.tool_system.tool_hooks"]
+visibility = ["mindroom.custom_tools.code_mode"]
+
 [[modules]]
 path = "mindroom.api.mcp_gateway"
 depends_on = [
@@ -18027,6 +18032,7 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_access",
     "mindroom.tool_system.tool_function",
+    "mindroom.tool_system.tool_hooks",
 ]
 
 [[modules]]
