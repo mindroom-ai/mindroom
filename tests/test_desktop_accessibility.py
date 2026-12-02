@@ -3220,19 +3220,28 @@ def test_prepare_focused_element_keyboard_makes_non_main_window_main_and_polls_f
 def test_mac_perform_menu_shortcut_matches_modifiers_skips_disabled_guards_and_falls_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AXMenuBar dispatch matches exact modifiers/submenus, skips disabled/virtual items, guards, and falls back."""
+    """AXMenuBar dispatch matches exact character/modifiers, skips disabled items, guards, and falls back."""
     backend, services, _ = _fake_mac_backend()
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     services.attributes[("app", 42)] = {"AXMenuBar": "menubar"}
     services.attributes.update(
         {
-            "menubar": {"role": "AXMenuBar", "children": UserList(["edit-bar"])},
+            "menubar": {"role": "AXMenuBar", "children": UserList(["file-bar", "edit-bar"])},
             "edit-bar": {"role": "AXMenuBarItem", "title": "Edit", "children": UserList(["edit-menu"])},
             "edit-menu": {
                 "role": "AXMenu",
                 "children": UserList(
-                    ["undo-item", "redo-item", "opt-z-item", "cut-disabled", "virtual-a", "find-sub"],
+                    ["undo-item", "redo-item", "opt-z-item", "cut-disabled", "virtual-delete", "find-sub"],
                 ),
+            },
+            "file-bar": {"role": "AXMenuBarItem", "title": "File", "children": UserList(["file-menu"])},
+            "file-menu": {"role": "AXMenu", "children": UserList(["save-item"])},
+            "save-item": {
+                "role": "AXMenuItem",
+                "AXMenuItemCmdChar": "S",
+                "AXMenuItemCmdModifiers": 0,
+                "AXMenuItemCmdVirtualKey": 1,
+                "enabled": True,
             },
             "undo-item": {"role": "AXMenuItem", "title": "Undo", "AXMenuItemCmdChar": "z", "enabled": True},
             "redo-item": {
@@ -3250,10 +3259,9 @@ def test_mac_perform_menu_shortcut_matches_modifiers_skips_disabled_guards_and_f
                 "enabled": True,
             },
             "cut-disabled": {"role": "AXMenuItem", "title": "Cut", "AXMenuItemCmdChar": "X", "enabled": False},
-            "virtual-a": {
+            "virtual-delete": {
                 "role": "AXMenuItem",
-                "title": "Virtual A",
-                "AXMenuItemCmdChar": "A",
+                "title": "Virtual Delete",
                 "AXMenuItemCmdVirtualKey": 51,
                 "enabled": True,
             },
@@ -3272,12 +3280,14 @@ def test_mac_perform_menu_shortcut_matches_modifiers_skips_disabled_guards_and_f
         is True
     )
     assert backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "f"), target=target) is True
+    assert backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "s"), target=target) is True
     assert services.performed_actions == [
         ("undo-item", "AXPress"),
         ("redo-item", "AXPress"),
         ("find-item", "AXPress"),
+        ("save-item", "AXPress"),
     ]
-    assert len(guarded) == 3
+    assert len(guarded) == 4
 
     # Disabled item, virtual-key item, missing item, and non-command chords return False for fallback.
     services.performed_actions.clear()

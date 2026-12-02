@@ -332,8 +332,10 @@ class FakeProvider:
         text: str | None = None,
         start: int | None = None,
         end: int | None = None,
+        allow_value_change: bool = False,
     ) -> None:
         """Record one semantic text selection."""
+        del allow_value_change
         self.calls.append(("select_text", (app_id, state_id, element_index, text, start, end)))
 
     def paste(
@@ -345,10 +347,11 @@ class FakeProvider:
         fmt: str = "text",
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        allow_value_change: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record one rich paste action."""
-        del is_interrupted
+        del is_interrupted, allow_value_change
         self.calls.append(("paste", (app_id, state_id, text, fmt, element_index)))
         self.window_fallback_calls.append(("paste", allow_window_fallback))
 
@@ -385,10 +388,11 @@ class FakeProvider:
         text: str,
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        allow_value_change: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record fallback text and the element it targets, if any."""
-        del is_interrupted
+        del is_interrupted, allow_value_change
         self.calls.append(("type_text", (app_id, state_id, text, element_index)))
         self.window_fallback_calls.append(("type_text", allow_window_fallback))
 

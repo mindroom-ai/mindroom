@@ -58,6 +58,7 @@ def quartz(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         kCGMouseEventClickState=10,
         kCGHIDEventTap=0,
         kCGScrollEventUnitLine=1,
+        kCGEventFlagsChanged=12,
         kCGEventFlagMaskCommand=0x00100000,
         kCGEventFlagMaskControl=0x00040000,
         kCGEventFlagMaskShift=0x00020000,
@@ -65,6 +66,7 @@ def quartz(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         CGEventCreateKeyboardEvent=lambda _source, keycode, down: {"keycode": keycode, "down": down},
         CGEventSetIntegerValueField=set_field,
         CGEventSetFlags=set_flags,
+        CGEventSetType=lambda event, kind: event.update(kind=kind),
         CGEventSetLocation=set_location,
         CGEventKeyboardSetUnicodeString=set_unicode,
         CGEventCreateScrollWheelEvent=lambda _source, _unit, _axes, vertical, horizontal: {
@@ -346,24 +348,26 @@ def test_type_text_background_chunks_utf16_as_unicode_only_and_guards_before_act
     assert all(ev["sl_fields"] == {40: 42, 51: 99, 91: 99, 92: 99} for _, ev, _ in skylight.posts)
 
 
-def test_keypress_background_maps_keycodes_clears_command_on_up_and_falls_back(
+def test_keypress_background_brackets_chord_with_pid_local_modifier_transitions(
     quartz: SimpleNamespace,
     skylight: SimpleNamespace,
 ) -> None:
-    """Background chords include device modifier masks, stamp window fields, clear Command on up, and fall back."""
+    """Deliver the same sequence as a real chord without posting any event to global HID."""
+    command = quartz.kCGEventFlagMaskCommand | 0x00000008
+    shift = quartz.kCGEventFlagMaskShift | 0x00000002
     keypress_background(42, 99, ("command", "shift", "z"))
     assert skylight.activations == [(42, 99)]
-    assert [auth for _, _, auth in skylight.posts] == [True, True]
-    down, up = skylight.posts[0][1], skylight.posts[1][1]
-    assert (down["keycode"], up["keycode"]) == (6, 6)
-    assert down["flags"] == (quartz.kCGEventFlagMaskCommand | 0x00000008 | quartz.kCGEventFlagMaskShift | 0x00000002)
-    assert up["flags"] == (quartz.kCGEventFlagMaskShift | 0x00000002)  # Both generic & device Command cleared!
-    assert down["sl_fields"] == {40: 42, 51: 99, 91: 99, 92: 99}
-    assert up["sl_fields"] == {40: 42, 51: 99, 91: 99, 92: 99}
-
-    skylight.posts.clear()
-    keypress_background(42, 99, ("ctrl", "a"))
-    assert skylight.posts[0][1]["flags"] == (quartz.kCGEventFlagMaskControl | 0x00000001)
+    assert all(pid == 42 and auth for pid, _, auth in skylight.posts)
+    assert all(ev["sl_fields"] == {40: 42, 51: 99, 91: 99, 92: 99} for _, ev, _ in skylight.posts)
+    assert [(ev["keycode"], ev["down"], ev["flags"], ev.get("kind")) for _, ev, _ in skylight.posts] == [
+        (55, True, command, 12),
+        (56, True, command | shift, 12),
+        (6, True, command | shift, None),
+        (6, False, command | shift, None),
+        (56, False, command, 12),
+        (55, False, 0, 12),
+    ]
+    assert quartz.posted == []
 
     # Fallback to CGEventPostToPid when SkyLight is unavailable; window_id=None omits window stamping.
     skylight.post_returns = False

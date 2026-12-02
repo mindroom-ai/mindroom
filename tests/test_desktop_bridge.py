@@ -6399,12 +6399,21 @@ async def test_batch_rechecks_control_policy_app_scope_and_deadline_before_every
 
 
 @pytest.mark.asyncio
-async def test_batch_with_mac_backend_chains_set_value_then_keypress_and_blocks_post_mutation_click(
+async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_post_mutation_click(
     transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With real MacAccessibilityBackend: set_value->keypress succeeds (targeted & untargeted), while set_value->click fails safely."""
+    """Same-ref edits and keys use the exact AXTextArea; coordinate clicks still need fresh state."""
     backend, services, _ = _fake_mac_backend()
-    services.attributes["button"].update(role="AXSearchField", settable=True, value="")
+    services.attributes["button"].update(role="AXTextArea", settable=True, value="")
+    settable = services.AXUIElementIsAttributeSettable
+    monkeypatch.setattr(
+        services,
+        "AXUIElementIsAttributeSettable",
+        lambda ref, attr, unused: (0, True) if attr == "AXSelectedTextRange" else settable(ref, attr, unused),
+    )
+    monkeypatch.setattr(services, "AXValueCreate", lambda _kind, span: span, raising=False)
+    monkeypatch.setattr(services, "CFRange", lambda start, length: (start, length), raising=False)
 
     class _MacBackedProvider(FakeProvider):
         def get_app_state(
@@ -6421,6 +6430,37 @@ async def test_batch_with_mac_backend_chains_set_value_then_keypress_and_blocks_
         def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
             backend.set_value(app_id, state_id, element_index, value)
             super().set_value(app_id=app_id, state_id=state_id, element_index=element_index, value=value)
+
+        def select_text(
+            self,
+            *,
+            app_id: str,
+            state_id: str,
+            element_index: int,
+            text: str | None = None,
+            start: int | None = None,
+            end: int | None = None,
+            allow_value_change: bool = False,
+        ) -> None:
+            backend.select_text(
+                app_id,
+                state_id,
+                element_index,
+                text=text,
+                start=start,
+                end=end,
+                allow_value_change=allow_value_change,
+            )
+
+        def type_text(self, **kwargs: object) -> None:
+            target = backend.prepare_typing(
+                kwargs["app_id"],
+                kwargs["state_id"],
+                kwargs["element_index"],
+                allow_value_change=kwargs["allow_value_change"],
+            )
+            target()
+            services.attributes["button"]["value"] = kwargs["text"]
 
         def keypress(
             self,
@@ -6469,10 +6509,10 @@ async def test_batch_with_mac_backend_chains_set_value_then_keypress_and_blocks_
     provider = _MacBackedProvider()
     bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
 
-    # 1. set_value -> element-targeted keypress on same field succeeds.
+    # 1. Selection and typing see the new value without replacing the original ref.
     await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
     state1 = _response(transport).result["state"]
-    field_ref1 = next(el["ref"] for el in state1["elements"] if el["role"] == "AXSearchField")
+    field_ref1 = next(el["ref"] for el in state1["elements"] if el["role"] == "AXTextArea")
     await _send(
         bridge,
         "batch",
@@ -6482,16 +6522,20 @@ async def test_batch_with_mac_backend_chains_set_value_then_keypress_and_blocks_
         observation="tree",
         steps=[
             {"action": "set_value", "element_ref": field_ref1, "value": "first query"},
+            {"action": "select_text", "element_ref": field_ref1, "text": "query"},
+            {"action": "type_text", "element_ref": field_ref1, "text": "typed text"},
+            {"action": "select_text", "element_ref": field_ref1, "text": "text"},
             {"action": "keypress", "element_ref": field_ref1, "keys": ["return"]},
         ],
     )
     resp1 = _response(transport)
-    assert (resp1.ok, resp1.result["action_completed"], resp1.result["completed_steps"]) == (True, True, 2)
+    assert (resp1.ok, resp1.result["action_completed"], resp1.result["completed_steps"]) == (True, True, 5)
+    assert services.attributes["button"]["AXSelectedTextRange"] == (6, 4)
     assert services.focused_element == "button"
 
     # 2. set_value -> untargeted keypress succeeds via prior_mutated window binding.
     state2 = resp1.result["state"]
-    field_ref2 = next(el["ref"] for el in state2["elements"] if el["role"] == "AXSearchField")
+    field_ref2 = next(el["ref"] for el in state2["elements"] if el["role"] == "AXTextArea")
     await _send(
         bridge,
         "batch",
@@ -6509,7 +6553,7 @@ async def test_batch_with_mac_backend_chains_set_value_then_keypress_and_blocks_
 
     # 3. set_value -> coordinate click fails safely at step 1 because coordinate steps never relax _fresh_state.
     state3 = resp2.result["state"]
-    field_ref3 = next(el["ref"] for el in state3["elements"] if el["role"] == "AXSearchField")
+    field_ref3 = next(el["ref"] for el in state3["elements"] if el["role"] == "AXTextArea")
     await _send(
         bridge,
         "batch",

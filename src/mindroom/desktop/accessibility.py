@@ -583,11 +583,19 @@ class AccessibilityBackend(Protocol):
         text: str | None = None,
         start: int | None = None,
         end: int | None = None,
+        allow_value_change: bool = False,
     ) -> None:
         """Select a substring or character range inside a text element via ``AXSelectedTextRange``."""
         ...
 
-    def prepare_typing(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:
+    def prepare_typing(
+        self,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        *,
+        allow_value_change: bool = False,
+    ) -> KeyboardTarget:
         """Focus an exact editable element and return a background keyboard target and guard."""
         ...
 
@@ -1285,10 +1293,7 @@ class MacAccessibilityBackend:
             self._states.pop(observed.public.state_id, None)
             msg = "Accessibility target window title changed; request get_app_state again before acting."
             raise AccessibilityWindowChangedError(msg)
-        if _attached_sheet_signature(current.attached_sheets) != _attached_sheet_signature(observed.attached_sheets):
-            self._states.pop(observed.public.state_id, None)
-            msg = "Accessibility target window sheet changed; request get_app_state again before acting."
-            raise AccessibilityWindowChangedError(msg)
+        self._require_same_attached_sheets(observed, current)
         element = current.public.elements[current_index]
         if _is_secure_role(element.role, element.subrole):
             msg = "Secure text fields cannot be clicked through fallback coordinates."
@@ -1318,6 +1323,12 @@ class MacAccessibilityBackend:
             input_window_id=macos_skylight.ax_window_id(reference),
             allow_xpc_panel=current.allow_xpc_panel,
         )
+
+    def _require_same_attached_sheets(self, observed: _StoredMacState, current: _StoredMacState) -> None:
+        if _attached_sheet_signature(current.attached_sheets) != _attached_sheet_signature(observed.attached_sheets):
+            self._states.pop(observed.public.state_id, None)
+            msg = "Accessibility target window sheet changed; request get_app_state again before acting."
+            raise AccessibilityWindowChangedError(msg)
 
     def _native_scroll_target(
         self,
@@ -1472,9 +1483,17 @@ class MacAccessibilityBackend:
         text: str | None = None,
         start: int | None = None,
         end: int | None = None,
+        allow_value_change: bool = False,
     ) -> None:
         """Select text inside one nonsecure text element via ``AXSelectedTextRange``."""
-        current, current_index = self._current_action_state(app_id, state_id, element_index)
+        observed = self._stored_state(app_id, state_id)
+        current, current_index = self._current_action_state(
+            app_id,
+            state_id,
+            element_index,
+            allow_value_change=allow_value_change,
+        )
+        self._require_same_attached_sheets(observed, current)
         reference = self._validate_element_index(current, current_index)
         self._require_element_enabled(current, current_index)
         element = current.public.elements[current_index]
@@ -1506,13 +1525,32 @@ class MacAccessibilityBackend:
         raw_value = self._copy_attribute(reference, self._services.kAXValueAttribute)
         return len(raw_value.encode("utf-16-le")) // 2 if isinstance(raw_value, str) else None
 
-    def prepare_typing(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:
+    def prepare_typing(
+        self,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        *,
+        allow_value_change: bool = False,
+    ) -> KeyboardTarget:
         """Focus one exact nonsecure text field without raising the app and return a per-chunk guard."""
-        return self._prepare_focused_element_keyboard(app_id, state_id, element_index, typing=True)
+        return self._prepare_focused_element_keyboard(
+            app_id,
+            state_id,
+            element_index,
+            typing=True,
+            allow_value_change=allow_value_change,
+        )
 
     def prepare_element_keypress(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:
         """Focus one exact nonsecure element without raising the app, tolerating an updated value."""
-        return self._prepare_focused_element_keyboard(app_id, state_id, element_index, typing=False)
+        return self._prepare_focused_element_keyboard(
+            app_id,
+            state_id,
+            element_index,
+            typing=False,
+            allow_value_change=True,
+        )
 
     def _prepare_focused_element_keyboard(
         self,
@@ -1521,13 +1559,16 @@ class MacAccessibilityBackend:
         element_index: int,
         *,
         typing: bool,
+        allow_value_change: bool,
     ) -> KeyboardTarget:
         observed = self._stored_state(app_id, state_id)
-        current, index = self._current_action_state(app_id, state_id, element_index, allow_value_change=not typing)
-        if _attached_sheet_signature(current.attached_sheets) != _attached_sheet_signature(observed.attached_sheets):
-            self._states.pop(state_id, None)
-            msg = "Accessibility target window sheet changed; request get_app_state again before acting."
-            raise AccessibilityWindowChangedError(msg)
+        current, index = self._current_action_state(
+            app_id,
+            state_id,
+            element_index,
+            allow_value_change=allow_value_change,
+        )
+        self._require_same_attached_sheets(observed, current)
         reference = self._focusable_keyboard_target(current, index, typing=typing)
         expected_metadata = current.identities[index].metadata_fingerprint
         app_reference = self._ensure_window_main_for_focus(current)
@@ -1680,6 +1721,13 @@ class MacAccessibilityBackend:
         focused = self._copy_attribute(app_reference, self._services.kAXFocusedUIElementAttribute)
         if focused is None:
             return False
+        role = self._copy_attribute(focused, self._services.kAXRoleAttribute)
+        subrole = self._copy_attribute(focused, self._services.kAXSubroleAttribute)
+        if (
+            "AXSecureTextField" in (role, subrole)
+            or self._copy_attribute(focused, self._services.kAXEnabledAttribute) is False
+        ):
+            return False
         selected_range_attr = getattr(self._services, "kAXSelectedTextRangeAttribute", "AXSelectedTextRange")
         if not self._attribute_settable(focused, selected_range_attr):
             return False
@@ -1700,9 +1748,8 @@ class MacAccessibilityBackend:
         cmd_char = self._copy_attribute(node, cmd_char_attr)
         if not isinstance(cmd_char, str) or len(cmd_char) != 1 or cmd_char.upper() != expected_char:
             return False
-        cmd_virtual_key_attr = getattr(self._services, "kAXMenuItemCmdVirtualKeyAttribute", "AXMenuItemCmdVirtualKey")
-        if self._copy_attribute(node, cmd_virtual_key_attr) is not None:
-            return False
+        # Match the key equivalent by character (independent of keyboard layout).
+        # A virtual-key attribute can coexist with a valid character equivalent.
         cmd_modifiers_attr = getattr(self._services, "kAXMenuItemCmdModifiersAttribute", "AXMenuItemCmdModifiers")
         raw_modifiers = self._copy_attribute(node, cmd_modifiers_attr)
         if raw_modifiers is None:
@@ -1928,34 +1975,22 @@ class MacAccessibilityBackend:
             previous = observed.public.elements[element_index]
             target = current.public.elements[current_index]
             # Enumeration offsets may shift, but the selected object and its ancestry cannot.
-            if allow_value_change:
-                same_target = (
-                    replace(
-                        previous,
-                        index=target.index,
-                        parent_index=target.parent_index,
-                        value=target.value,
-                        focused=target.focused,
-                        placeholder=target.placeholder,
-                    )
-                    == target
+            same_target = (
+                replace(
+                    previous,
+                    index=target.index,
+                    parent_index=target.parent_index,
+                    focused=target.focused,
+                    value=target.value if allow_value_change else previous.value,
                 )
-                same_identity = (
-                    observed.identities[element_index].ancestors == current.identities[current_index].ancestors
-                    and observed.identities[element_index].metadata_fingerprint
-                    == current.identities[current_index].metadata_fingerprint
-                )
-            else:
-                same_target = (
-                    replace(
-                        previous,
-                        index=target.index,
-                        parent_index=target.parent_index,
-                        focused=target.focused,
-                    )
-                    == target
-                )
-                same_identity = observed.identities[element_index] == current.identities[current_index]
+                == target
+            )
+            before, after = observed.identities[element_index], current.identities[current_index]
+            same_identity = (
+                before.ancestors == after.ancestors and before.metadata_fingerprint == after.metadata_fingerprint
+                if allow_value_change
+                else before == after
+            )
             if same_target and same_identity and current.public.window == observed.public.window:
                 return current, current_index
         self._states.pop(state_id, None)
@@ -3032,13 +3067,22 @@ class ScreenshotOnlyAccessibilityBackend:
         text: str | None = None,
         start: int | None = None,
         end: int | None = None,
+        allow_value_change: bool = False,
     ) -> None:
         """Reject text selection on a screenshot-only backend."""
-        del text, start, end
+        del text, start, end, allow_value_change
         self.element_for_action(app_id, state_id, element_index)
 
-    def prepare_typing(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:  # noqa: ARG002
+    def prepare_typing(
+        self,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        *,
+        allow_value_change: bool = False,
+    ) -> KeyboardTarget:
         """Reject element typing when the platform cannot verify exact AX focus."""
+        del state_id, element_index, allow_value_change
         self._require_primary(app_id)
         msg = "Element-targeted typing requires macOS accessibility."
         raise AccessibilityError(msg)

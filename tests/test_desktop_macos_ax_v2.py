@@ -834,18 +834,17 @@ def test_select_text_via_ax_selected_text_range_and_security_guards(
     with pytest.raises(AccessibilityError, match="either text or both start and end"):
         backend.select_text("com.example.Editor", state.state_id, editor.index, text="Hello", start=0, end=5)
 
-    # Non-BMP emoji prefix uses UTF-16 code units consistently for both text substring AND start/end indices.
-    services.attributes["editor"]["value"] = "👋 hello world"
-    services.attributes["editor"]["AXNumberOfCharacters"] = 14
-    emoji_state = backend.get_app_state("com.example.Editor")
-    emoji_editor = next(el for el in emoji_state.elements if el.name == "Notes")
+    # A batch can select from its updated AXValue, with the same UTF-16 semantics.
+    backend.set_value("com.example.Editor", state.state_id, editor.index, "👋 hello world")
     services.set_attribute_calls.clear()
-    backend.select_text("com.example.Editor", emoji_state.state_id, emoji_editor.index, text="world")
+    backend.select_text("com.example.Editor", state.state_id, editor.index, text="world", allow_value_change=True)
     emoji_calls = [
         val for ref, attr, val in services.set_attribute_calls if ref == "editor" and attr == "AXSelectedTextRange"
     ]
     assert (emoji_calls[0].value.location, emoji_calls[0].value.length) == (9, 5)  # type: ignore[attr-defined]
 
+    emoji_state = backend.get_app_state("com.example.Editor")
+    emoji_editor = next(el for el in emoji_state.elements if el.name == "Notes")
     # Python character slices [8:13] ("world") and [0:1] ("👋") convert to UTF-16 ranges (9, 5) and (0, 2).
     services.set_attribute_calls.clear()
     backend.select_text("com.example.Editor", emoji_state.state_id, emoji_editor.index, start=8, end=13)
@@ -855,6 +854,30 @@ def test_select_text_via_ax_selected_text_range_and_security_guards(
     ]
     assert (range_emoji_calls[0].value.location, range_emoji_calls[0].value.length) == (9, 5)  # type: ignore[attr-defined]
     assert (range_emoji_calls[1].value.location, range_emoji_calls[1].value.length) == (0, 2)  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("drift", ["value", "identifier", "replacement", "disabled", "secure", "window"])
+def test_selection_after_edit_rejects_stale_or_replaced_target(drift: str) -> None:
+    """Only a same-target batch edit can opt into ignoring the old value fingerprint."""
+    backend, services, _ = _batched_backend()
+    services.attributes["button"].update(role="AXTextArea", identifier="body", settable=True)
+    services.settable_attributes["button"] = {"value", "focused", "AXSelectedTextRange"}
+    state = backend.get_app_state(APP_ID)
+    backend.set_value(APP_ID, state.state_id, 1, "updated")
+    if drift == "identifier":
+        services.attributes["button"]["identifier"] = "other-body"
+    elif drift == "replacement":
+        services.attributes["replacement"] = services.attributes["button"].copy()
+        services.attributes["window-1"]["children"] = UserList(["replacement", "password"])
+    elif drift == "disabled":
+        services.attributes["button"]["enabled"] = False
+    elif drift == "secure":
+        services.attributes["button"]["subrole"] = "AXSecureTextField"
+    elif drift == "window":
+        services.window = "window-2"
+    with pytest.raises(AccessibilityError):
+        backend.select_text(APP_ID, state.state_id, 1, text="updated", allow_value_change=drift != "value")
+    assert not any(attr == "AXSelectedTextRange" for _, attr, _ in services.set_attribute_calls)
 
 
 # ---------------------------------------------------------------------------
@@ -1400,7 +1423,7 @@ def test_provider_paste_enforces_focus_guard_and_sends_background_cmd_v(
 
     fake_ax = SimpleNamespace(
         all_apps=False,
-        prepare_typing=lambda _app, _sid, _idx: KeyboardTarget(
+        prepare_typing=lambda _app, _sid, _idx, **_kw: KeyboardTarget(
             guard=focus_guard,
             process_id=42,
             window_id=7,

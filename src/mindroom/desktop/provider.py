@@ -257,6 +257,7 @@ class DesktopProvider(Protocol):
         text: str,
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        allow_value_change: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Type bounded text after revalidating and focusing the app."""
@@ -286,6 +287,7 @@ class DesktopProvider(Protocol):
         text: str | None = None,
         start: int | None = None,
         end: int | None = None,
+        allow_value_change: bool = False,
     ) -> None:
         """Select text inside a state-scoped text element via ``AXSelectedTextRange``."""
         ...
@@ -299,6 +301,7 @@ class DesktopProvider(Protocol):
         fmt: str = "text",
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        allow_value_change: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Paste plain, Markdown, or HTML content into a validated app or focused text element."""
@@ -757,6 +760,7 @@ class PyAutoGuiDesktopProvider:
         text: str,
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        allow_value_change: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Type bounded text into a validated app or an exact focused text element."""
@@ -782,7 +786,12 @@ class PyAutoGuiDesktopProvider:
                 allow_window_fallback=allow_window_fallback,
             )
         else:
-            target = self._accessibility.prepare_typing(app_id, state_id, element_index)
+            target = self._accessibility.prepare_typing(
+                app_id,
+                state_id,
+                element_index,
+                allow_value_change=allow_value_change,
+            )
         if sys.platform == "darwin":
             if isinstance(target, KeyboardTarget) and target.process_id is not None:
                 self._type_text_background(
@@ -863,6 +872,7 @@ class PyAutoGuiDesktopProvider:
         text: str | None = None,
         start: int | None = None,
         end: int | None = None,
+        allow_value_change: bool = False,
     ) -> None:
         """Select text inside a state-scoped text element via ``AXSelectedTextRange``."""
         if type(element_index) is not int or element_index < 0:
@@ -871,7 +881,15 @@ class PyAutoGuiDesktopProvider:
         if text is not None and len(text) > 2000:
             msg = "text must not exceed 2000 characters."
             raise DesktopProviderError(msg)
-        self._accessibility.select_text(app_id, state_id, element_index, text=text, start=start, end=end)
+        self._accessibility.select_text(
+            app_id,
+            state_id,
+            element_index,
+            text=text,
+            start=start,
+            end=end,
+            allow_value_change=allow_value_change,
+        )
 
     def _paste_callbacks(
         self,
@@ -920,6 +938,7 @@ class PyAutoGuiDesktopProvider:
         fmt: str = "text",
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        allow_value_change: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Paste plain, Markdown, or HTML content via saved/restored ``NSPasteboard`` and background Cmd+V."""
@@ -936,7 +955,12 @@ class PyAutoGuiDesktopProvider:
                 allow_window_fallback=allow_window_fallback,
             )
             if element_index is None
-            else self._accessibility.prepare_typing(app_id, state_id, element_index)
+            else self._accessibility.prepare_typing(
+                app_id,
+                state_id,
+                element_index,
+                allow_value_change=allow_value_change,
+            )
         )
         base_before_paste, send_paste = self._paste_callbacks(app_id=app_id, state_id=state_id, target=target)
         macos_paste.paste_with_clipboard(
