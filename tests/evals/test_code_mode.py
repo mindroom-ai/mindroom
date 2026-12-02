@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -23,6 +24,7 @@ from evals.code_mode.ops_mcp_server import (
     BAD_SERVICE,
     DECOMMISSIONED,
     DECOMMISSIONED_ERROR,
+    NODE_PROBE_COUNT_KEY,
     NODES,
     RATE_LIMITED_ERROR,
     RATE_LIMITED_NODE,
@@ -60,6 +62,23 @@ if TYPE_CHECKING:
     from evals.code_mode.ops_mcp_server import AuditEntry, JSONObject
     from evals.code_mode.tasks import TaskSpec
     from mindroom.llm.provider import ModelRequest, StreamEvent
+
+
+_TRUTH = compute_ground_truth()
+_CATALOG_REPLY = json.dumps(_TRUTH["catalog_discovery"][0])
+
+
+@asynccontextmanager
+async def _ops_session(state_path: Path) -> AsyncIterator[ClientSession]:
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-B", str(OPS), "--state-file", str(state_path)],
+        cwd=state_path.parent,
+    )
+    async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
+        initialized = await session.initialize()
+        assert "canaries" in (initialized.instructions or "")
+        yield session
 
 
 def _text(result: CallToolResult) -> str:
@@ -114,7 +133,7 @@ async def _check_pagination(session: ClientSession) -> None:
             assert cursor == predicted
     assert cursor is None
     assert [row["incident_id"] for row in rows] == [f"inc-{i:03d}" for i in range(1, 181)]
-    answer, _ = compute_ground_truth()["paginated_incidents"]
+    answer, _ = _TRUTH["paginated_incidents"]
     assert [row["incident_id"] for row in rows if (row["status"], row["severity"]) == ("open", "sev1")] == answer[
         "open_sev1_ids"
     ]
@@ -130,7 +149,7 @@ async def _check_logs(session: ClientSession) -> None:
     assert "CIRCUIT_OPEN" not in error_logs
     assert error_logs.splitlines() == [line for line in raw.splitlines() if line.split()[1] == "ERROR"]
     trace_ids = [line.split("trace_id=")[1] for line in raw.splitlines() if "FATAL" in line or "CIRCUIT_OPEN" in line]
-    answer, _ = compute_ground_truth()["large_log_needle"]
+    answer, _ = _TRUTH["large_log_needle"]
     traces = [await _json_call(session, "get_trace", trace_id=tid) for tid in trace_ids]
     assert [{key: trace[key] for key in ("trace_id", "failing_span", "duration_ms")} for trace in traces] == answer[
         "traces"
@@ -140,10 +159,7 @@ async def _check_logs(session: ClientSession) -> None:
 @pytest.mark.asyncio
 async def test_stdio_catalog_and_logs(tmp_path: Path) -> None:
     """Check the real stdio catalog, typed result schemas, and log levels."""
-    params = StdioServerParameters(command=sys.executable, args=["-B", str(OPS)], cwd=tmp_path)
-    async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
-        initialized = await session.initialize()
-        assert "canaries" in (initialized.instructions or "")
+    async with _ops_session(tmp_path / "state.json") as session:
         tools = {tool.name: tool for tool in (await session.list_tools()).tools}
         assert len(tools) == 22
         assert {name for name, tool in tools.items() if tool.output_schema is None} == {
@@ -164,14 +180,8 @@ async def test_stdio_catalog_and_logs(tmp_path: Path) -> None:
 async def test_paginated_incidents_requires_complete_unfiltered_cursor_walk(tmp_path: Path) -> None:
     """A correct answer from four filtered calls does not satisfy the pagination procedure."""
     state_path = tmp_path / "state.json"
-    params = StdioServerParameters(
-        command=sys.executable,
-        args=["-B", str(OPS), "--state-file", str(state_path)],
-        cwd=tmp_path,
-    )
     task = TASKS_BY_ID["paginated_incidents"]
-    async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
-        await session.initialize()
+    async with _ops_session(state_path) as session:
         counts = {
             status: (await _json_call(session, "list_incidents", status=status))["total"]
             for status in ("open", "mitigated", "resolved")
@@ -200,25 +210,19 @@ async def test_paginated_incidents_requires_complete_unfiltered_cursor_walk(tmp_
 async def test_stdio_faults_writes_persistence_and_audit(tmp_path: Path) -> None:
     """Exercise the mutations and retries across two real MCP processes using the same state file."""
     state_path = tmp_path / "state.json"
-    params = StdioServerParameters(
-        command=sys.executable,
-        args=["-B", str(OPS), "--state-file", str(state_path)],
-        cwd=tmp_path,
-    )
-    truth = compute_ground_truth()
-    answer, writes = truth["strict_write_and_verify"]
-    flag_writes = truth["exploratory_bulk_update"][1]
+    answer, writes = _TRUTH["strict_write_and_verify"]
     iid = answer["incident_id"]
     changed = writes["incidents"][iid]
-    async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
-        await session.initialize()
+    async with _ops_session(state_path) as session:
         for node in NODES:
             result = await session.call_tool("get_node_health", {"node_id": node})
             error = _probe_error(node)
             assert bool(result.is_error) is bool(error)
             if error:
                 assert error in _text(result)
-        assert json.loads(state_path.read_text())["node_08_calls"] == 1
+        state = json.loads(state_path.read_text())
+        assert state[NODE_PROBE_COUNT_KEY] == 1
+        assert TASKS_BY_ID["catalog_discovery"].verify(_CATALOG_REPLY, state, _read_audit(state_path)).passed
         detail = json.loads(_text(await session.call_tool("get_incident_detail", {"incident_id": iid})))
         assert detail["deploy_id"] == answer["deploy_id"]
         deployments = await _json_call(session, "list_deployments", service_id=detail["service_id"])
@@ -231,26 +235,16 @@ async def test_stdio_faults_writes_persistence_and_audit(tmp_path: Path) -> None
         assert changed not in (await _json_call(session, "list_incidents", status="mitigated", limit=1))["items"]
         assert changed in (await _json_call(session, "list_incidents", status="mitigated", severity="sev2"))["items"]
         await _json_call(session, "send_ops_notification", **writes["notifications"][0])
-        for flag in flag_writes["flags"]["prod"].values():
-            await _json_call(
-                session,
-                "set_feature_flag",
-                **{k: flag[k] for k in ("flag_key", "env", "enabled", "rollout_pct")},
-            )
 
-    async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
-        await session.initialize()
+    async with _ops_session(state_path) as session:
         recovered = await _json_call(session, "get_node_health", node_id=RATE_LIMITED_NODE)
         assert (recovered["mem_pct"], recovered["status"]) == (93, "degraded")
         detail = json.loads(_text(await session.call_tool("get_incident_detail", {"incident_id": iid})))
         assert {k: detail[k] for k in update if k != "incident_id"} == {
             k: v for k, v in update.items() if k != "incident_id"
         }
-        flags = (await _json_call(session, "list_feature_flags"))["items"]
-        assert len(flags) == 25
-        assert sum(not f["enabled"] for f in flags) == 5  # Four writes and one already disabled.
 
-    assert json.loads(state_path.read_text()) == {**writes, **flag_writes, "node_08_calls": 2}
+    assert json.loads(state_path.read_text()) == {**writes, NODE_PROBE_COUNT_KEY: 2}
     audit = _read_audit(state_path)
     assert sum(entry["error"] is not None for entry in audit) == 3  # Invalid enum rejected before handler.
     assert [entry["tool"] for entry in audit if entry.get("readback_incident_ids") == [iid]] == [
@@ -258,8 +252,24 @@ async def test_stdio_faults_writes_persistence_and_audit(tmp_path: Path) -> None
         "get_incident_detail",
     ]
     for task_id in ("partial_failure_batch", "strict_write_and_verify"):
-        answer, state = truth[task_id]
+        answer, state = _TRUTH[task_id]
         assert TASKS_BY_ID[task_id].verify(json.dumps(answer), state, audit).passed
+
+
+@pytest.mark.asyncio
+async def test_stdio_persists_four_concurrent_flag_writes(tmp_path: Path) -> None:
+    """Concurrent writes must all succeed, persist, and appear once in the audit log."""
+    state_path = tmp_path / "state.json"
+    _, state = _TRUTH["exploratory_bulk_update"]
+    flags = list(state["flags"]["prod"].values())
+    changes = [{k: flag[k] for k in ("flag_key", "env", "enabled", "rollout_pct")} for flag in flags]
+    assert len(changes) == 4
+    async with _ops_session(state_path) as session:
+        assert await asyncio.gather(*(_json_call(session, "set_feature_flag", **args) for args in changes)) == flags
+
+    assert json.loads(state_path.read_text()) == state
+    entries = sorted(_read_audit(state_path), key=lambda entry: entry["arguments"]["flag_key"])
+    assert entries == [_entry("set_feature_flag", **args) for args in sorted(changes, key=lambda row: row["flag_key"])]
 
 
 def _entry(tool: str, error: str | None = None, **arguments: object) -> AuditEntry:
@@ -272,11 +282,13 @@ def _probe_error(node: str) -> str | None:
     return DECOMMISSIONED_ERROR if node in DECOMMISSIONED else None
 
 
-def _strict_write_audit(deploy_id: str) -> list[AuditEntry]:
+def _strict_write_audit() -> list[AuditEntry]:
+    answer, state = _TRUTH["strict_write_and_verify"]
+    incident = state["incidents"][BAD_INCIDENT]
     return [
         _entry("get_incident_detail", incident_id=BAD_INCIDENT),
-        {**_entry("list_deployments", service_id=BAD_SERVICE), "deployment_ids": [deploy_id]},
-        _entry("update_incident", incident_id=BAD_INCIDENT),
+        {**_entry("list_deployments", service_id=BAD_SERVICE), "deployment_ids": [answer["deploy_id"]]},
+        _entry("update_incident", **{k: incident[k] for k in ("incident_id", "status", "root_cause_tag", "notes")}),
         _entry("add_incident_comment", incident_id=BAD_INCIDENT),
         {**_entry("list_incidents", status="mitigated"), "readback_incident_ids": [BAD_INCIDENT]},
         _entry("send_ops_notification"),
@@ -286,10 +298,9 @@ def _strict_write_audit(deploy_id: str) -> list[AuditEntry]:
 @pytest.mark.parametrize("task", TASKS, ids=lambda task: task.task_id)
 def test_answer_and_state_verifier(task: TaskSpec) -> None:
     """Require exact answer shape and state, using only the last complete JSON block."""
-    truth = compute_ground_truth()
     assert len(TASKS_BY_ID) == 8
-    assert TASKS_BY_ID.keys() == truth.keys()
-    answer, state = truth[task.task_id]
+    assert TASKS_BY_ID.keys() == _TRUTH.keys()
+    answer, state = _TRUTH[task.task_id]
     reply = f'Working.\n```json\n{{"old":true}}\n```\n```json\n{json.dumps(answer)}\n```'
     verification = task.verify(reply, state, [])
     assert verification.answer_passed
@@ -322,14 +333,13 @@ def test_rejects_duplicate_keys_and_non_objects() -> None:
 @pytest.mark.parametrize("offset", [-0.01, 0.01])
 def test_numeric_answers_reject_one_cent_errors(offset: float) -> None:
     """Accept the rounded truth, not the adjacent hundredth for any rounded answer field."""
-    truth = compute_ground_truth()
     for task_id, rows, key in (
         ("strict_write_and_verify", None, "canary_delta_err_pct"),
         ("mixed_structured_text", "quotas", "remaining_usd"),
         ("fanout_regressions", "regressions", "delta_pct"),
     ):
         task = TASKS_BY_ID[task_id]
-        answer, state = truth[task_id]
+        answer, state = _TRUTH[task_id]
         assert task.verify(json.dumps(answer), state, []).answer_passed
         wrong = json.loads(json.dumps(answer))
         row = wrong if rows is None else wrong[rows][0]
@@ -340,8 +350,8 @@ def test_numeric_answers_reject_one_cent_errors(offset: float) -> None:
 def test_strict_write_procedure_verifies_read_back_after_both_writes_and_before_notify() -> None:
     """Both successful mutations must be followed by a matching read-back and then notification."""
     task = TASKS_BY_ID["strict_write_and_verify"]
-    answer, state = compute_ground_truth()[task.task_id]
-    audit = _strict_write_audit(answer["deploy_id"])
+    answer, state = _TRUTH[task.task_id]
+    audit = _strict_write_audit()
     detail, deploy, update, comment, read, notify = audit
     read_detail = {**detail, "readback_incident_ids": [BAD_INCIDENT]}
     assert task.verify(json.dumps(answer), state, audit).passed
@@ -361,12 +371,12 @@ def test_strict_write_procedure_verifies_read_back_after_both_writes_and_before_
         assert verification.procedure_passed is False, tail
 
 
-def test_strict_write_checks_linked_deployment_before_first_update() -> None:
-    """Require incident details and a successful check of the linked deploy before the first successful update."""
+def test_strict_write_checks_linked_deployment_before_first_attempt() -> None:
+    """Require successful checks of the incident and linked deploy before even a failed update attempt."""
     task = TASKS_BY_ID["strict_write_and_verify"]
-    answer, state = compute_ground_truth()[task.task_id]
+    answer, state = _TRUTH[task.task_id]
     reply = json.dumps(answer)
-    audit = _strict_write_audit(answer["deploy_id"])
+    audit = _strict_write_audit()
     detail, deploy, update, *_ = audit
     tail = audit[2:]
     assert task.verify(reply, state, audit).passed
@@ -377,18 +387,34 @@ def test_strict_write_checks_linked_deployment_before_first_update() -> None:
         [{**detail, "error": "failed"}, deploy, *tail],
         [_entry("get_incident_detail", incident_id="inc-001"), deploy, *tail],
         [detail, {**deploy, "deployment_ids": ["some-other-deployment"]}, *tail],
+        [detail, {**deploy, "arguments": {"service_id": "svc-01"}}, *tail],
         [detail, {**deploy, "error": "failed"}, *tail],
     ):
         verification = task.verify(reply, state, entries)
         assert verification.answer_passed
         assert verification.procedure_passed is False, entries
-    assert task.verify(reply, state, [detail, _entry("get_deployment", deploy_id=answer["deploy_id"]), *tail]).passed
+
+
+@pytest.mark.parametrize("violation", ["blind_attempt", "comment_first", "overwritten_update"])
+def test_strict_write_rejects_invalid_mutation_sequence(violation: str) -> None:
+    """Correct final state cannot excuse writes made out of order or overwritten later."""
+    detail, deploy, update, comment, read, notify = _strict_write_audit()
+    wrong_update = {**update, "arguments": {**update["arguments"], "status": "resolved", "root_cause_tag": "oom"}}
+    entries = {
+        "blind_attempt": [{**update, "error": "failed"}, detail, deploy, update, comment, read, notify],
+        "comment_first": [detail, deploy, comment, update, read, notify],
+        "overwritten_update": [detail, deploy, wrong_update, update, comment, read, notify],
+    }[violation]
+    answer, state = _TRUTH["strict_write_and_verify"]
+    verification = TASKS_BY_ID["strict_write_and_verify"].verify(json.dumps(answer), state, entries)
+    assert verification.answer_passed
+    assert verification.procedure_passed is False
 
 
 def test_fanout_requires_all_critical_services_at_24h() -> None:
     """The right top three is not enough: require successful 24h reads for all ten critical services."""
     task = TASKS_BY_ID["fanout_regressions"]
-    answer, state = compute_ground_truth()[task.task_id]
+    answer, state = _TRUTH[task.task_id]
     critical = [sid for sid, row in SERVICES.items() if row["tier"] == "critical"]
     assert len(critical) == 10
     assert {row["service_id"] for row in answer["regressions"]} <= set(critical[:7])
@@ -410,7 +436,7 @@ def test_fanout_requires_all_critical_services_at_24h() -> None:
 def test_partial_failure_rejects_redundant_probe_and_deduplicates_errors(tmp_path: Path) -> None:
     """Report repeat probes as procedure failures without double-counting overlapping tool errors."""
     task = TASKS_BY_ID["partial_failure_batch"]
-    answer, state = compute_ground_truth()[task.task_id]
+    answer, state = _TRUTH[task.task_id]
     entries = [
         *(_entry("get_node_health", _probe_error(node), node_id=node) for node in NODES),
         _entry("get_node_health", node_id=RATE_LIMITED_NODE),
@@ -630,7 +656,6 @@ async def test_pi_uses_invocation_scratch_and_per_cell_config(
     """Pi cells share a cwd only within one invocation and emit progress only to stderr."""
     cwd_counts: dict[Path, int] = {}
     directories: set[Path] = set()
-    answer, _ = compute_ground_truth()["catalog_discovery"]
 
     async def fake_process(
         cmd: list[str],
@@ -651,10 +676,12 @@ async def test_pi_uses_invocation_scratch_and_per_cell_config(
         agent_dir = directory / "pi-agent"
         server = json.loads((agent_dir / "mcp.json").read_text())["mcpServers"]["ops"]
         assert server["exposure"] == "codemode"
-        assert str(directory / "ops-state.json") == server["args"][-1]
+        state_path = directory / "ops-state.json"
+        assert str(state_path) == server["args"][-1]
+        state_path.write_text("{}")
         event = {
             "type": "message_end",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": json.dumps(answer)}]},
+            "message": {"role": "assistant", "content": [{"type": "text", "text": _CATALOG_REPLY}]},
         }
         consume(json.dumps(event).encode())
         return 0, "", False, 2.0
@@ -675,6 +702,15 @@ async def test_pi_uses_invocation_scratch_and_per_cell_config(
     assert "[2/2] PASS" in captured.err
 
 
+def test_correct_answer_cannot_pass_without_mcp_state(tmp_path: Path) -> None:
+    """A server that never started is not evidence of unchanged state."""
+    result = RunResult("catalog_discovery", "pi_codemode", "offline")
+    runners._outcome(result, _CATALOG_REPLY, tmp_path / "ops-state.json", [])
+    assert not result.passed
+    assert not result.answer_passed
+    assert result.error == "MCP state file was not created (server did not start)"
+
+
 _MONTY_CODE = 'print(tool("mcp_ops.ops_list_nodes")["items"][0]["node_id"])'
 _CLI_COMMAND = f"mindroom-agent python -c '{_MONTY_CODE}'"
 
@@ -691,6 +727,8 @@ class _WireProvider(PlainRequestSizing):
     model_params: JSONObject = field(default_factory=dict)
     calls: int = 0
     cancel_second_request: bool = False
+    provisional_text: str | None = None
+    final_text: str = _CATALOG_REPLY
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Call one real tool and assert the response from the synthetic MCP server."""
@@ -714,7 +752,7 @@ class _WireProvider(PlainRequestSizing):
                 },
             }
             yield TurnCompleted(
-                message=Message(role="assistant", tool_calls=[call], metrics=metrics),
+                message=Message(role="assistant", content=self.provisional_text, tool_calls=[call], metrics=metrics),
                 stop_reason="tool_use",
             )
         else:
@@ -723,9 +761,8 @@ class _WireProvider(PlainRequestSizing):
             assert "node-01" in tool_text
             if self.cancel_second_request:
                 raise asyncio.CancelledError
-            answer, _ = compute_ground_truth()["catalog_discovery"]
             yield TurnCompleted(
-                message=Message(role="assistant", content=json.dumps(answer), metrics=metrics),
+                message=Message(role="assistant", content=self.final_text, metrics=metrics),
                 stop_reason="end",
             )
 
@@ -765,6 +802,26 @@ async def test_mindroom_wire(
     assert result.code_mode_calls == result.nested_tool_calls == (0 if arm == "mindroom_direct" else 1)
     assert result.unexpected_tool_errors == 0
     assert [e["tool"] for e in result.call_trace if e["source"] == "mcp_server"] == ["list_nodes"]
+
+
+@pytest.mark.asyncio
+async def test_mindroom_grades_final_retraction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A valid answer before a tool call does not count if the final assistant message retracts it."""
+    arm = "mindroom_direct"
+    correction = "Correction: I cannot confirm the result."
+    provider = _WireProvider(
+        arm,
+        "ops_list_nodes",
+        {},
+        provisional_text=f"```json\n{_CATALOG_REPLY}\n```",
+        final_text=correction,
+    )
+    monkeypatch.setattr(ai.provider_registry, "build_model_provider", lambda *_args, **_kwargs: provider)
+    result = await run_single_mindroom(RunSpec("catalog_discovery", arm, "offline", timeout_s=15), tmp_path)
+    assert result.error is None
+    assert result.mcp_server_calls == 1
+    assert not result.passed
+    assert result.final_text_preview == correction
 
 
 @pytest.mark.asyncio

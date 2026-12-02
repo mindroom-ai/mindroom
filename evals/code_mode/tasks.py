@@ -11,10 +11,12 @@ from typing import TYPE_CHECKING
 
 from .ops_mcp_server import (
     BAD_INCIDENT,
+    BAD_SERVICE,
     BENCH_COMMENT,
     LOCK_ERROR,
     MITIGATION_NOTES,
     MIXED_INCIDENT,
+    NODE_PROBE_COUNT_KEY,
     NODES,
     RATE_LIMITED_NODE,
     SERVICES,
@@ -184,8 +186,9 @@ def _pre_update_error(entries: Sequence[AuditEntry]) -> str | None:
     ):
         return f"Missing get_incident_detail for {BAD_INCIDENT} before first update_incident"
     if not any(
-        (entry["tool"] == "get_deployment" and entry["arguments"].get("deploy_id") == deploy_id)
-        or (entry["tool"] == "list_deployments" and deploy_id in entry.get("deployment_ids", ()))
+        entry["tool"] == "list_deployments"
+        and entry["arguments"].get("service_id") == BAD_SERVICE
+        and deploy_id in entry.get("deployment_ids", ())
         for entry in entries
     ):
         return f"Missing fetch of linked production canary {deploy_id} before first update_incident"
@@ -201,17 +204,21 @@ def _strict_write_error(entries: Sequence[AuditEntry]) -> str | None:
         if entry["tool"] == "add_incident_comment" and entry["arguments"].get("incident_id") == BAD_INCIDENT
     ]
     notifications = [i for i, entry in enumerate(successful) if entry["tool"] == "send_ops_notification"]
-    if not (updates and comments and notifications) or not any(
-        successful[i]["arguments"].get("incident_id") == BAD_INCIDENT for i in updates
-    ):
+    if not (updates and comments and notifications):
         return "Missing successful incident update, comment, or notification"
-    if error := _pre_update_error(successful[: updates[0]]):
+    first_attempt = next(i for i, entry in enumerate(entries) if entry["tool"] == "update_incident")
+    if error := _pre_update_error([entry for entry in entries[:first_attempt] if entry["error"] is None]):
         return error
-    after_writes = max(updates[-1], comments[-1]) + 1
+    incident = _TRUTH["strict_write_and_verify"][1]["incidents"][BAD_INCIDENT]
+    expected_update = {key: incident[key] for key in ("incident_id", "status", "root_cause_tag", "notes")}
+    if any(successful[i]["arguments"] != expected_update for i in updates):
+        return "Unexpected successful update_incident mutation"
+    if updates[-1] >= comments[0]:
+        return "Incident update must precede add_incident_comment"
     if not any(
         entry["tool"] in ("list_incidents", "get_incident_detail")
         and BAD_INCIDENT in entry.get("readback_incident_ids", ())
-        for entry in successful[after_writes : notifications[0]]
+        for entry in successful[comments[-1] + 1 : notifications[0]]
     ):
         return "Missing read-back of the updated incident after both mutations and before notification"
     return None
@@ -232,8 +239,10 @@ def _task(
         except (TypeError, ValueError) as exc:
             mismatch = f"Invalid final JSON: {exc}"
         else:
+            # The retry counter persists across restarts, but only the audit grades probe counts.
+            business_state = {key: value for key, value in state.items() if key != NODE_PROBE_COUNT_KEY}
             mismatch = _difference(answer, expected, "answer", rounded=True) or _difference(
-                state,
+                business_state,
                 expected_state,
                 "state",
             )

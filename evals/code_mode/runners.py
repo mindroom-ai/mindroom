@@ -117,8 +117,12 @@ class RunResult:
 
 
 def _outcome(result: RunResult, final_text: str, state_file: Path, entries: list[AuditEntry]) -> None:
-    state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
     result.final_text_preview = final_text[:1600]
+    if not state_file.exists():
+        result.error = result.error or "MCP state file was not created (server did not start)"
+        result.passed = False
+        return
+    state = json.loads(state_file.read_text(encoding="utf-8"))
     verification = TASKS_BY_ID[result.task_id].verify(final_text, state, entries)
     result.answer_passed = verification.answer_passed
     result.answer_notes = verification.answer_notes
@@ -604,11 +608,18 @@ async def _mindroom_turn(spec: RunSpec, state_file: Path, result: RunResult) -> 
                 turn = await ai.ai_response(ctx, paths, config)
             metadata = turn.run_metadata.get(AI_RUN_METADATA_KEY, {})
             # This is a brand-new session for each cell; use its stored runs for turns and nested tool counts.
-            store = create_session_storage("bench", config, paths, execution_identity=ctx.execution_identity)
-            _mindroom_metrics(result, turn, store.list_runs(target.session_id), metadata)
+            records = create_session_storage(
+                "bench",
+                config,
+                paths,
+                execution_identity=ctx.execution_identity,
+            ).list_runs(target.session_id)
+            _mindroom_metrics(result, turn, records, metadata)
             if metadata.get("status") != "completed":
                 result.error = f"MindRoom {metadata.get('status', 'did not complete')}: {turn.text[:600]}"
-            return turn.text
+            # Like Pi, grade the terminal assistant message, not the concatenated display text.
+            messages = records[-1].messages if records else ()
+            return next((m.get_content_string() for m in reversed(messages) if m.role == "assistant"), turn.text)
         finally:
             await manager.shutdown()
 

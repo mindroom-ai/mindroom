@@ -9,6 +9,7 @@ import re
 from datetime import date
 from functools import wraps
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 from mcp.server.mcpserver import MCPServer
@@ -83,6 +84,7 @@ DECOMMISSIONED = ("node-04", "node-11")
 RATE_LIMITED_NODE = "node-08"
 DECOMMISSIONED_ERROR = "NodeNotFound: node decommissioned"
 RATE_LIMITED_ERROR = "RateLimited: temporary 429, retry once"
+NODE_PROBE_COUNT_KEY = "node_08_calls"
 
 SERVICES: dict[str, dict[str, Any]] = {}
 for i in range(1, 41):
@@ -288,6 +290,7 @@ INSTRUCTIONS = (
     "Follow next_cursor until it is null; use IDs from the catalog. Timestamps are UTC. Writes affect this run only."
 )
 server = MCPServer("ops", instructions=INSTRUCTIONS, log_level="ERROR")
+_state_lock = Lock()
 _state: dict[str, Any] = {}
 _state_file: Path | None = None
 _issued_cursors: dict[tuple[tuple[str | None, ...], int, str], int] = {}
@@ -328,14 +331,16 @@ def ops_tool[**P, R](*, structured: bool = True) -> Callable[[Callable[P, R]], C
         @wraps(function)
         def execute(*args: P.args, **kwargs: P.kwargs) -> R:
             arguments = dict(kwargs)
-            try:
-                result = function(*args, **kwargs)
-            except (ValueError, RuntimeError) as exc:
-                _audit(name, arguments, str(exc))
-                # MCP 2.x hides unexpected exception messages. These synthetic faults are intentional.
-                raise ToolError(str(exc)) from exc
-            _audit(name, arguments, None, result)
-            return result
+            # Stdio dispatches sync handlers on worker threads; the audit must reflect the same order as state.
+            with _state_lock:
+                try:
+                    result = function(*args, **kwargs)
+                except (ValueError, RuntimeError) as exc:
+                    _audit(name, arguments, str(exc))
+                    # MCP 2.x hides unexpected exception messages. These synthetic faults are intentional.
+                    raise ToolError(str(exc)) from exc
+                _audit(name, arguments, None, result)
+                return result
 
         name = execute.__name__
         server.tool(structured_output=structured)(execute)
@@ -495,9 +500,10 @@ def get_node_health(node_id: str) -> dict[str, Any]:
         raise ValueError(DECOMMISSIONED_ERROR)
     result = _require(HEALTH, node_id, "node")
     if node_id == RATE_LIMITED_NODE:
-        _state["node_08_calls"] = _state.get("node_08_calls", 0) + 1
+        calls = _state.get(NODE_PROBE_COUNT_KEY, 0) + 1
+        _state[NODE_PROBE_COUNT_KEY] = calls
         _save()
-        if _state["node_08_calls"] == 1:
+        if calls == 1:
             raise RuntimeError(RATE_LIMITED_ERROR)
     return result
 
@@ -699,7 +705,7 @@ def compute_ground_truth() -> dict[str, tuple[JSONObject, JSONObject]]:
                 "decommissioned_ids": list(DECOMMISSIONED),
                 "degraded": [pick(h, "node_id", "mem_pct") for h in HEALTH.values() if h["status"] == "degraded"],
             },
-            {"node_08_calls": 2},
+            {},
         ),
         "exploratory_bulk_update": ({"disabled_flag_keys": sorted(flags)}, {"flags": {"prod": flags}}),
         "large_log_needle": (
