@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
 import nio
 import pytest
 
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.mid_turn import MidTurnConfig
-from mindroom.constants import ROUTER_AGENT_NAME, VOICE_PREFIX
+from mindroom.constants import AGENT_AUTHORED_KEY, ROUTER_AGENT_NAME, VOICE_PREFIX
 from mindroom.dispatch_source import (
     EDIT_SOURCE_KIND,
     HOOK_DISPATCH_SOURCE_KIND,
@@ -21,26 +23,32 @@ from mindroom.dispatch_source import (
 )
 from mindroom.event_journal import EventClass, EventKind
 from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME
+from mindroom.hooks import EVENT_REACTION_RECEIVED, hook
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
+from mindroom.owner_run_options import restore_owner_run
 from mindroom.reply_scope import current_span
 from mindroom.response_sources import Owned
 from mindroom.turn_origin import classify_turn_origin
 from mindroom.turn_policy import ResponseAction
-from mindroom.turn_record import FixedReply, SourceDisposition, TurnRecord
+from mindroom.turn_record import FixedReply, SourceDisposition, SourceEventMetadata, TurnRecord
 from mindroom.turn_store import TurnClaim
 from mindroom.turns.dispatch import run_response_action
 from mindroom.turns.facts import source_disposition_for
-from tests.conftest import unwrap_extracted_collaborator
+from tests.access_schema_support import with_responder_access
+from tests.conftest import SETTLE_TIMEOUT_SECONDS, drain_coalescing, unwrap_extracted_collaborator
 from tests.fakes.scripted_model import Await, answer, calls, tool_call
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _plain_request
 from tests.test_queued_message_notify import _bot
-from tests.test_reply_endings_characterization import _turn
+from tests.test_reply_endings_characterization import _blocks, _dispatch_room_message, _turn
 from tests.test_response_payload_preparation import _held, _preparation, _request, _target
+from tests.test_turn_lifecycle_events import _publish_hooks
+from tests.test_turn_rerun import _emit
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.hooks import ReactionReceivedContext
     from mindroom.reply_turn.request import ResponseRequest
 
 
@@ -81,7 +89,14 @@ def test_only_surviving_classified_sources_enable_a_modifier() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sender", ["@user:localhost", "@other:localhost"])
+@pytest.mark.parametrize(
+    ("sender", "marker"),
+    [
+        pytest.param("@user:localhost", {}, id="requester"),
+        pytest.param("@other:localhost", {}, id="different-sender"),
+        pytest.param("@user:localhost", {AGENT_AUTHORED_KEY: None}, id="agent-authored"),
+    ],
+)
 @pytest.mark.parametrize(
     ("edited", "expected"),
     [
@@ -93,21 +108,23 @@ def test_only_surviving_classified_sources_enable_a_modifier() -> None:
 async def test_route_picks_prompt_and_disposition_from_the_same_authorized_revision(
     tmp_path: Path,
     sender: str,
+    marker: dict[str, object],
     edited: str,
     expected: SourceDisposition | None,
 ) -> None:
-    """A newer edit replaces both fields only when its sender owns the routed source."""
+    """A newer edit replaces both fields only when the requester wrote it themselves."""
     bot = _bot(tmp_path)
     target = _target(thread_id="$thread")
     commit = AsyncMock(return_value={"test": "new revision"})
     preparation = replace(_preparation(target), human_route=True, commit_routed_edit=commit)
     source = replace(_held("$first", edited, revision="$edit"), sender=sender)
+    source.content.update(marker)
     request = replace(
         _request(target, preparation, thread_history=[source], prompt_source_event_ids=("$first",)),
         disposition=SourceDisposition.GOAL if expected is not SourceDisposition.GOAL else None,
     )
     refreshed = await bot._request_payload_preparer.refresh_route(request)
-    if sender == "@user:localhost":
+    if sender == "@user:localhost" and not marker:
         assert refreshed.prompt == edited
         assert refreshed.disposition is expected
         commit.assert_awaited_once_with(prompt=edited, revision=(2000, "$edit"), disposition=expected)
@@ -115,6 +132,70 @@ async def test_route_picks_prompt_and_disposition_from_the_same_authorized_revis
         assert refreshed.prompt == "raw prompt"
         assert refreshed.disposition is request.disposition
         commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_recovery_does_not_apply_a_goal_receipt_to_a_newer_routed_revision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A committed edit keeps the delivery identity but opens a new goal obligation."""
+    reached = asyncio.Event()
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        scripts={"default": [calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish")), [_blocks(reached)]]},
+    )
+    target = _target()
+    store = turn.bot._turn_store
+    pending = await store.record_pending_turn(
+        TurnRecord.create(
+            ("$event",),
+            discovery_event_ids=("$first",),
+            conversation_target=target,
+            source_event_prompts={"$event": "/goal inspect the draft"},
+            source_dispositions={"$event": SourceDisposition.GOAL},
+            source_event_metadata={"$event": SourceEventMetadata("@user:localhost", discovery_event_id="$first")},
+        ),
+    )
+    assert pending is not None
+    dispatcher = unwrap_extracted_collaborator(turn.bot._turn_dispatcher)
+    preparation = replace(
+        _preparation(target, prompt="/goal inspect the draft"),
+        human_route=True,
+        commit_routed_edit=partial(dispatcher._commit_routed_edit, pending.record, "$first"),
+    )
+    request = replace(
+        _request(target, preparation, thread_history=[], prompt_source_event_ids=("$first",)),
+        disposition=SourceDisposition.GOAL,
+        matrix_run_metadata=store.build_run_metadata(pending.record),
+    )
+    task = asyncio.create_task(turn.runner.generate_response(replace(request, payload_preparation=None)))
+    await asyncio.wait_for(reached.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+    request_task_cancel(task, process_shutdown=True)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    [run] = turn.agent_runs()
+    assert request.owner_run is not None
+    assert restore_owner_run(run) == replace(request.owner_run, fulfilled=True)
+
+    edited = _held("$first", "/goal inspect the revised report", revision="$edit")
+    refreshed = await turn.bot._request_payload_preparer.refresh_route(replace(request, thread_history=[edited]))
+    assert refreshed.prompt == edited.body
+    assert refreshed.sources.delivery_id == request.sources.delivery_id
+    assert refreshed.owner_run is not None
+    recovery = await turn.runner.deps.state_writer.recover_interrupted_turn(
+        execution_identity=None,
+        scope=turn.runner.deps.state_writer.history_scope(),
+        session_id=target.session_id,
+        event_ids={"$event"},
+        natively=True,
+        owner_run=refreshed.owner_run,
+    )
+    assert recovery.attempts == [run.run_id]
+    assert not recovery.owner_run_fulfilled
+    assert refreshed.owner_run.invocation != request.owner_run.invocation
 
 
 @pytest.mark.asyncio
@@ -211,20 +292,26 @@ async def test_a_route_edited_from_bare_goal_installs_its_mid_turn_judge(
 
 
 @pytest.mark.asyncio
-async def test_rejection_claim_is_replayed_once_and_the_original_is_editable(
+async def test_goal_usage_claim_is_replayed_once_and_the_original_is_editable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A policy rejection owns one final event; editing the source regenerates on that event."""
+    """A disposition usage reply owns one final event; editing the source regenerates on that event."""
     turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": [answer("Edited answer.")]})
     target = _target()
-    request = _plain_request(target)
-    action = ResponseAction(kind="reject", rejection_message="Unavailable team.")
+    base = _plain_request(target)
+    request = replace(
+        base,
+        prompt="/goal",
+        response_envelope=replace(base.response_envelope, body="/goal"),
+        disposition=SourceDisposition.GOAL_USAGE,
+    )
+    action = ResponseAction(kind="individual")
     claim = await turn.bot._turn_store.get_turn_record("$event")
     assert claim is not None
     handle = await turn.bot._turn_store.claim(claim)
     assert isinstance(handle, TurnClaim)
-    turn.homeserver.hold_text = "Unavailable team."
+    turn.homeserver.hold_text = "Usage: /goal <task>."
     task = turn.runner.inbox.track_inbox_response(
         run_response_action(turn.runner, request, action),
         name="fixed-reply",
@@ -242,7 +329,7 @@ async def test_rejection_claim_is_replayed_once_and_the_original_is_editable(
     assert first.event_id is not None
     assert turn.models["default"].requests == []
     await run_response_action(turn.runner, request, action)
-    assert turn.homeserver.bodies == ["Unavailable team."]
+    assert turn.homeserver.bodies == ["Usage: /goal <task>."]
 
     room = nio.MatrixRoom(target.room_id, turn.bot.matrix_id.full_id)
     edit = nio.RoomMessageText.from_dict(
@@ -269,3 +356,67 @@ async def test_rejection_claim_is_replayed_once_and_the_original_is_editable(
     assert (await turn.reply()).event_id == first.event_id
     assert turn.homeserver.bodies[-1] == "Edited answer."
     assert turn.homeserver.writes[-1]["m.relates_to"]["event_id"] == first.event_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("follow_up", ["edit", "rerun", "bare-goal"])
+async def test_unlisted_room_mention_stays_a_policy_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    follow_up: str,
+) -> None:
+    """A joined but unlisted agent refuses the source without offering a way to run it later."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, seed_source=False, scripts={"default": [answer("Oops")]})
+    bot = turn.bot
+    room = bot.client.rooms[_target().room_id]
+    bot.config.agents["general"].rooms = []
+    bot.config.agents["writer"].rooms = [room.room_id]
+    with_responder_access(bot.config, "general", users=["@user:localhost"])
+    for member in (bot.matrix_id.full_id, "@mindroom_writer:localhost", "@user:localhost"):
+        room.add_member(member, None, None)
+    room.members_synced = True
+    bot._journal_dispatcher.release_turn_replay()
+
+    body = "/goal" if follow_up == "bare-goal" else "Please answer."
+    await _dispatch_room_message(
+        turn,
+        "$event",
+        2,
+        {"msgtype": "m.text", "body": body, "m.mentions": {"user_ids": [bot.matrix_id.full_id]}},
+    )
+    await drain_coalescing(bot)
+    refusal = await turn.reply()
+    assert refusal.event_id is not None
+    [notice] = turn.homeserver.bodies
+    assert "I'm not one of its agents" in notice
+
+    if follow_up == "edit":
+        await _dispatch_room_message(
+            turn,
+            "$edit",
+            3,
+            {
+                "msgtype": "m.text",
+                "body": "* Please answer this instead.",
+                "m.new_content": {"msgtype": "m.text", "body": "Please answer this instead."},
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$event"},
+            },
+        )
+        await drain_coalescing(bot)
+    elif follow_up == "rerun":
+        statuses: list[str] = []
+
+        @hook(EVENT_REACTION_RECEIVED)
+        async def rerun(ctx: ReactionReceivedContext) -> None:
+            statuses.append((await ctx.request_rerun()).status)
+
+        _publish_hooks(bot, [rerun])
+        await _emit(bot, refusal.event_id, journal=True)
+        assert statuses == ["unsupported_target"]
+
+    await turn.runner.inbox.wait_for_source_owned_inbox_responses()
+    assert turn.models["default"].requests == []
+    assert turn.homeserver.bodies == [notice]
+    record = await bot._turn_store.get_turn_record("$event")
+    assert record is not None
+    assert record.history_scope is None

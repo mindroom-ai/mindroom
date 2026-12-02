@@ -806,19 +806,20 @@ class TurnDispatcher:
         # Orderly shutdown has closed task ownership, so no response is planned after it.
         if self.deps.runtime.phase is RunPhase.SHUTTING_DOWN:
             raise ResponseAdmissionRefusedError
-        response_action = self.deps.turn_policy.effective_response_action(response_action)
-        disposition = prepared.handled_turn.disposition_for()
-        fixed = response_action.kind == "reject" or (disposition is not None and disposition.fixed_reply is not None)
-        if plan.kind == "route" and not fixed:
-            self._queue_prompt_summary(prepared, response_action)
+        # Keep a configured team's scope even if its execution action rejects because a member is unavailable.
         response_history_scope = (
             self.deps.turn_store.response_history_scope(
                 response_action,
                 requester_user_id=prepared.dispatch.requester_user_id,
             )
-            if response_action.kind != "skip"
+            if response_action.kind in {"individual", "team"}
             else None
         )
+        response_action = self.deps.turn_policy.effective_response_action(response_action)
+        disposition = prepared.handled_turn.disposition_for()
+        fixed = response_action.kind == "reject" or (disposition is not None and disposition.fixed_reply is not None)
+        if plan.kind == "route" and not fixed:
+            self._queue_prompt_summary(prepared, response_action)
 
         payload_inputs = DispatchPayloadInputs(
             message_attachment_ids=tuple(message_attachment_ids),

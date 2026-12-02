@@ -87,25 +87,12 @@ class OwnerRunEffects:
 NO_OWNER_EFFECTS = OwnerRunEffects()
 
 
-@dataclass(frozen=True, slots=True)
-class _Completion:
-    offer: OwnerToolOffer
-    instructions: str
-    notice: str
-
-
-_GOAL_COMPLETION = _Completion(GOAL_TOOL_OFFER, GOAL_INSTRUCTIONS, GOAL_CONTINUATION_NOTICE_TEXT)
-
-
 def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | None = None) -> OwnerRunEffects:
     """Resolve one active option into its native offer, volatile instructions, and prose continuation policy."""
     if record is not None:
         owner = restore_owner_run(record) if owner is None else owner.observe(record)
     if owner is None or owner.fulfilled:
         return NO_OWNER_EFFECTS
-    match owner.option:
-        case OwnerRunOption.GOAL:
-            completion = _GOAL_COMPLETION
 
     async def continue_after_text(state: LoopState, turn: TurnCompleted) -> TextContinuation:
         if (
@@ -116,11 +103,11 @@ def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | N
             or owner.observe(state.record).fulfilled
         ):
             return PassText()
-        return ContinueText(continuation_notice_message(completion.notice))
+        return ContinueText(continuation_notice_message(GOAL_CONTINUATION_NOTICE_TEXT))
 
-    toolkit = completion.offer.toolkit
+    toolkit = GOAL_TOOL_OFFER.toolkit
     offer = replace(
-        completion.offer,
+        GOAL_TOOL_OFFER,
         toolkit=replace(
             toolkit,
             functions=tuple(
@@ -131,6 +118,6 @@ def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | N
     )
     return OwnerRunEffects(
         (offer,),
-        (EnrichmentItem(key=owner.option.value, text=completion.instructions, persist=False, minimal_required=True),),
+        (EnrichmentItem(key=owner.option.value, text=GOAL_INSTRUCTIONS, persist=False, minimal_required=True),),
         (continue_after_text,),
     )

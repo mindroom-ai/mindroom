@@ -62,6 +62,14 @@ def _upgrade_turn_media_provenance(transaction: Transaction, inspector: SchemaIn
         transaction.execute("ALTER TABLE turns ADD COLUMN has_media BOOLEAN")
 
 
+# LEGACY_COMPAT: turn sources written without a disposition column.
+# Legacy format: turn_sources rows from before goal mode record no classified disposition.
+# Last legacy release: all releases before goal mode; the replacement adds nullable disposition.
+# Handling: keep existing sources unclassified; do not infer an option from their stored prompt.
+# Coverage: tests/test_turn_rows_conversion.py::test_every_oracle_legacy_input_converts_to_its_recorded_observables
+# (legacy records remain unclassified; the column addition is not exercised directly.)
+
+
 def _upgrade_source_disposition(transaction: Transaction, inspector: SchemaInspector) -> None:
     columns = inspector.columns("turn_sources")
     if columns and "disposition" not in columns:

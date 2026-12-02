@@ -120,9 +120,6 @@ async def _select_responder(
     if not responder_candidates:
         deps.logger.debug("No responders to route to in this room for sender", sender=requester_user_id)
         return ResponderSelection()
-    if fixed_reply:
-        candidate = min(responder_candidates, key=lambda candidate: candidate.full_id)
-        return ResponderSelection(deps.ingress.managed_entity_name_for_sender(candidate.full_id))
     with bound_log_context(room_id=room.room_id, thread_id=thread_id):
         config, paths = deps.runtime.config, deps.runtime_paths
         if thread_id is not None and not has_multiple_non_agent_users_in_thread(
@@ -133,30 +130,31 @@ async def _select_responder(
             room_id=room.room_id,
         ):
             eligible = set(responder_candidates)
-            registry = entity_identity_registry(config, paths)
             participants = get_agents_in_thread(thread_history, config, paths, room_id=room.room_id)
-            names = [registry.entity_name_or_username(agent) for agent in participants if agent in eligible]
-            if len(participants) >= 2 and len(names) == 1:
-                return ResponderSelection(names[0])
-            if len(names) >= 2:
-                last_responder = get_last_thread_responder(
-                    thread_history,
-                    config,
-                    paths,
-                    room_id=room.room_id,
-                    eligible_agent_names=names,
-                )
-                return await judge_thread_responder(
-                    message or event.body,
-                    names,
-                    last_responder,
-                    config,
-                    paths,
-                    thread_history,
-                    room_id=room.room_id,
-                    thread_id=thread_id,
-                )
-        if len(responder_candidates) > 1:
+            thread_candidates = [agent for agent in participants if agent in eligible]
+            if len(participants) >= 2 and thread_candidates:
+                responder_candidates = thread_candidates
+                if len(thread_candidates) >= 2 and not fixed_reply:
+                    registry = entity_identity_registry(config, paths)
+                    names = [registry.entity_name_or_username(agent) for agent in thread_candidates]
+                    last_responder = get_last_thread_responder(
+                        thread_history,
+                        config,
+                        paths,
+                        room_id=room.room_id,
+                        eligible_agent_names=names,
+                    )
+                    return await judge_thread_responder(
+                        message or event.body,
+                        names,
+                        last_responder,
+                        config,
+                        paths,
+                        thread_history,
+                        room_id=room.room_id,
+                        thread_id=thread_id,
+                    )
+        if not fixed_reply and len(responder_candidates) > 1:
             deps.logger.info("Handling AI routing", event_id=event.event_id)
             selection = await suggest_responder_for_message(
                 message or event.body,

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -10,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room
-from mindroom.constants import ATTACHMENT_IDS_KEY
+from mindroom.constants import ATTACHMENT_IDS_KEY, MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.matrix.typing import typing_indicator
 from mindroom.mid_turn import MidTurnMode
@@ -181,7 +183,12 @@ class ResponseRequest:
         """Start a new obligation for the selected authored revision or reuse this invocation's fulfillment."""
         if not self.requires_model_loop:
             return None
-        return OwnerRun(OwnerRunOption.GOAL, self.sources.delivery_id, self.owner_run_fulfilled)
+        invocation = self.sources.delivery_id
+        if revisions := (self.matrix_run_metadata or {}).get(MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY):
+            # A routed edit can change the task without changing the reply's delivery identity.
+            digest = hashlib.sha256(json.dumps(revisions, sort_keys=True).encode()).hexdigest()
+            invocation = f"{invocation}:{digest}"
+        return OwnerRun(OwnerRunOption.GOAL, invocation, self.owner_run_fulfilled)
 
     @property
     def room_id(self) -> str:

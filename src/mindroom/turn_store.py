@@ -641,7 +641,7 @@ class TurnStore:
         requester_user_id: str | None = None,
     ) -> HistoryScope:
         """Return the persisted history scope used by one response action."""
-        if response_action.kind in {"individual", "reject"}:
+        if response_action.kind == "individual":
             return self.deps.state_writer.history_scope()
         if response_action.kind == "team":
             assert response_action.form_team is not None

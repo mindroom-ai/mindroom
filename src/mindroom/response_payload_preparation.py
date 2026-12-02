@@ -23,6 +23,7 @@ from mindroom.inbound_turn_normalizer import (
     BatchMediaAttachmentRequest,
     DispatchPayloadWithAttachmentsRequest,
 )
+from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import latest_visible_sources
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
@@ -173,6 +174,8 @@ class ResponsePayloadPreparer:
         source: ResolvedVisibleMessage,
         revision: SourceEventRevision,
     ) -> tuple[ResponseRequest, ResponsePayloadPreparation]:
+        if carries_agent_authored_marker(source.content):
+            return request, preparation
         facts = self.ingress.classify_source(source.sender, {"content": source.content}, room_id=request.room_id)
         if (
             facts.run_requester_id != request.response_envelope.requester_id

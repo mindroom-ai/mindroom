@@ -1949,7 +1949,7 @@ class ResponseRunner:
             if not isinstance(refreshed, ResponseRequest):
                 return refreshed
             request = refreshed
-        reply = (request.disposition.fixed_reply if request.disposition is not None else None) or fixed_reply
+        reply = fixed_reply or (request.disposition.fixed_reply if request.disposition is not None else None)
         if reply is not None:
             activate_run(None)
             await self._settle_fixed_reply(request, reply, response_kind=response_kind)

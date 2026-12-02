@@ -9635,6 +9635,36 @@ async def test_goal_follows_an_authenticated_steward_handoff(
 
 
 @pytest.mark.asyncio
+async def test_bare_goal_routes_deterministically_within_the_threads_eligible_agents(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The lowest room ID is irrelevant when an existing thread restricts the routing pool."""
+    config = _two_agent_config(tmp_path)
+    config.agents["editor"] = AgentConfig(display_name="Editor")
+    persist_entity_accounts(config, runtime_paths_for(config))
+    history = thread_history_result(
+        [
+            make_visible_message(sender=_SENDER, body="Check the report", event_id=_THREAD_ROOT),
+            make_visible_message(sender=_entity_user_id(config, "research"), body="I have it."),
+            make_visible_message(sender=_entity_user_id(config, "general"), body="I can review it."),
+        ],
+        is_full_history=True,
+    )
+    steward = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME, thread_history=history)
+    room = _room_with_members(config, ROUTER_AGENT_NAME, "editor", "general", "research")
+    select = AsyncMock()
+    monkeypatch.setattr("mindroom.router.relay.suggest_responder_for_message", select)
+    monkeypatch.setattr("mindroom.router.relay.judge_thread_responder", select)
+
+    await steward.deliver(room, _text_event("/goal", thread_id=_THREAD_ROOT))
+
+    [route] = steward.gateway.routes
+    assert route[constants.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "general")
+    select.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body", "spoofed", "expected"),
     [
@@ -9676,15 +9706,20 @@ async def test_a_route_too_large_to_read_gets_no_title_and_posts_only_its_fixed_
     config.defaults.thread_summary_first_threshold = 1
     harness = _build_harness(config, tmp_path)
     room = _room_with_members(config, "general", "research")
-    content = _route_content(config, thread_id="$question:localhost", body="Say something else.")
+    content = _route_content(config, thread_id="$question:localhost", body="/goal")
     content[constants.ROUTE_TOO_LARGE_KEY] = True
+    content[constants.ROUTE_DISPOSITION_KEY] = SourceDisposition.GOAL_USAGE.value
 
     with patch("mindroom.turns.dispatch.maybe_generate_prompt_summary", new=AsyncMock()) as early_title:
-        await harness.deliver(room, _route_as_delivered(config, content, steward="research"))
+        route = _route_as_delivered(config, content, steward="research")
+        await harness.deliver(room, route)
 
     early_title.assert_not_called()
     assert harness.runner.requests == []
     assert [reply.text for _, reply in harness.runner.fixed_replies] == [_TOO_LONG]
+    record = await harness.turn_store.get_turn_record(route.event_id)
+    assert record is not None
+    assert record.history_scope is None
 
 
 def replace_event_id(event: nio.RoomMessageText) -> nio.RoomMessageText:

@@ -741,6 +741,7 @@ visibility = [
     "mindroom.listening.service",
     "mindroom.matrix.journal_ingress",
     "mindroom.reactive_triggers.service",
+    "mindroom.response_payload_preparation",
 ]
 
 [[modules]]
@@ -9884,6 +9885,7 @@ visibility = ["mindroom.turns.ingress"]
 path = "mindroom.response_payload_preparation"
 depends_on = [
     "mindroom.turns.facts",
+    "mindroom.matrix.agent_authored",
     "mindroom.matrix.client_visible_messages",
     "mindroom.thread_utils",
     "mindroom.reply_turn.enrichment",
