@@ -131,6 +131,7 @@ def _client(
 def _bot(**overrides: object) -> MagicMock:
     bot = MagicMock()
     bot.running = overrides.get("running", True)
+    bot.first_sync_complete = overrides.get("first_sync_complete", True)
     if "client" in overrides:
         bot.client = overrides["client"]
     else:
@@ -746,6 +747,27 @@ async def test_adapters_skip_when_runtime_is_unavailable(tmp_path: Path) -> None
             "$thread",
             None,
         )
+
+
+@pytest.mark.asyncio
+async def test_adapters_wait_for_first_sync(tmp_path: Path) -> None:
+    """A running replacement bot cannot read its journal, query Matrix, or send before first sync."""
+    config = _config(tmp_path)
+    bot = _bot(running=True, first_sync_complete=False)
+    bot.conversation_reader = make_conversation_reader_mock()
+    bot.hook_context.send_message = AsyncMock(return_value="$poke")
+    coordinator = _coordinator(runtime_paths_for(config), config, {"code": bot})
+    room_id, thread_id = "!room:localhost", "$thread"
+
+    assert await coordinator._thread_activity_query("code", room_id, thread_id, None, 0) is None
+    assert await coordinator._suppressed_threads_query(room_id, ("code",)) is None
+    with pytest.raises(TodoPokeDeliveryUnavailableError):
+        await coordinator._send_poke("code", room_id, "@code Todo work is ready.", thread_id, None)
+
+    bot.conversation_reader.read.assert_not_awaited()
+    bot.client.joined_rooms.assert_not_awaited()
+    bot.client.room_get_state.assert_not_awaited()
+    bot.hook_context.send_message.assert_not_awaited()
 
 
 @pytest.mark.asyncio

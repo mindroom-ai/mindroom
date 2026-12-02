@@ -114,7 +114,7 @@ class TodoPokeRuntimeCoordinator:
     def _agent_bot(self, agent_name: str) -> AgentBot | None:
         """Return the assigned agent bot when todo poke I/O is ready."""
         agent_bot = self.bot_provider(agent_name)
-        if agent_bot is None or not agent_bot.running or agent_bot.client is None:
+        if agent_bot is None or not agent_bot.running or not agent_bot.first_sync_complete or agent_bot.client is None:
             return None
         return agent_bot
 

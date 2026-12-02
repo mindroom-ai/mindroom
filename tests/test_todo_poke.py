@@ -1700,7 +1700,7 @@ async def test_legacy_poke_adopts_current_work_and_keeps_delivery_boundary(
     tmp_path: Path,
     first_scan_busy: bool,
 ) -> None:
-    """Adopt despite pre-upgrade todo churn, and never move the delivery baseline back to repaired history."""
+    """Migrate exact matches before eligibility, ignoring later todo churn and pre-delivery backfill."""
     items = [
         _item("ready", priority="high"),
         _item("later", depends_on=["ready"]),
@@ -1716,11 +1716,6 @@ async def test_legacy_poke_adopts_current_work_and_keeps_delivery_boundary(
     }
     state_path = tmp_path / "poke_state.json"
     state_path.write_text(json.dumps({"scopes": {key: old_record}}), encoding="utf-8")
-    unrelated = _item("unrelated", assigned_agent="reviewer", depends_on=["ready"])
-    items.append(unrelated)
-    _write_thread(tmp_path, "scope", items=items)
-    unrelated["status"] = "cancelled"
-    _write_thread(tmp_path, "scope", items=items)
 
     now = _NOW + (timedelta(seconds=1) if first_scan_busy else timedelta(hours=3))
     idle_check = Mock(return_value=not first_scan_busy)
@@ -1746,6 +1741,13 @@ async def test_legacy_poke_adopts_current_work_and_keeps_delivery_boundary(
 
     now = _NOW + timedelta(hours=3)
     idle_check.return_value = True
+    unrelated = _item("unrelated", assigned_agent="reviewer", depends_on=["ready"])
+    items.append(unrelated)
+    for status in ("open", "cancelled"):
+        unrelated["status"] = status
+        _write_thread(tmp_path, "scope", items=items)
+        assert await scan_todo_pokes(policy, deps) == 0
+
     activity_query.return_value = ThreadHumanActivity((ts - 1000, "$repaired"))
     assert await scan_todo_pokes(policy, deps) == 0
     assert rooms == []
@@ -1765,6 +1767,44 @@ async def test_legacy_poke_adopts_current_work_and_keeps_delivery_boundary(
     now += timedelta(hours=3)
     assert await scan_todo_pokes(policy, deps) == 0
     assert len(sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_failed_send_keeps_undelivered_work_eligible(tmp_path: Path) -> None:
+    """A failed pre-upgrade attempt can be newer than an actionable item it never delivered."""
+    a = _item("a")
+    _write_thread(tmp_path, "scope", items=[a])
+    key = '["code","!room:localhost","$thread"]'
+    state_path = tmp_path / "poke_state.json"
+    record = {
+        # v2026.12.85's fingerprint for A alone, before B was added to the same scope.
+        "last_fingerprint": "9779a81cec38477e3cbf40ef3cf9ea38852c8baba96586085ab914b5f3835a31",
+        "last_poked_at": _NOW.timestamp(),
+        "unchanged_repoke_count": 0,
+    }
+    state = {"scopes": {key: record}}
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    policy = TodoPokePolicy()
+    added_at = _NOW + timedelta(minutes=1)
+    _write_thread(tmp_path, "scope", items=[a, _item("b", updated_at=added_at)])
+    failed_at = added_at + timedelta(seconds=policy.quiet_seconds)
+    record["last_poked_at"] = failed_at.timestamp()
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    now = failed_at + timedelta(seconds=policy.cooldown_seconds - 1)
+    deps, _, sent = _deps(tmp_path, clock=lambda: now)
+    assert await scan_todo_pokes(policy, deps) == 0
+    assert json.loads(state_path.read_bytes()) == state
+
+    now += timedelta(seconds=1)
+    assert await scan_todo_pokes(policy, deps) == 1
+    body = sent[0][1]
+    assert "`a`" in body
+    assert "`b`" in body
+    delivered = json.loads(state_path.read_bytes())["scopes"][key]
+    assert delivered["last_fingerprint"] != record["last_fingerprint"]
+    assert delivered["last_delivered_at"] == now.timestamp()
 
 
 @pytest.mark.asyncio
@@ -1813,8 +1853,9 @@ async def test_legacy_poke_leaves_newly_unblocked_work_eligible(tmp_path: Path) 
     dependent = _item("dependent", depends_on=["prerequisite"])
     _write_thread(tmp_path, "scope", items=[prerequisite, dependent])
     key = '["code","!room:localhost","$thread"]'
+    old_hash = "70f8567696ff5c81bf28b1cecde294c7b7ae6cdfef7d9489f228f89fe02087ef"
     (tmp_path / "poke_state.json").write_text(
-        json.dumps({"scopes": {key: {"last_poked_at": _NOW.timestamp(), "last_fingerprint": "old-prerequisite"}}}),
+        json.dumps({"scopes": {key: {"last_poked_at": _NOW.timestamp(), "last_fingerprint": old_hash}}}),
         encoding="utf-8",
     )
     now = _NOW + timedelta(minutes=5)
