@@ -108,7 +108,10 @@ from mindroom.workers.backends.legacy_docker_worker_metadata import (
     legacy_docker_worker_keys,
 )
 from mindroom.workers.backends.local import LocalWorkerStatePaths, local_worker_state_paths_for_root
-from mindroom.workers.backends.worker_security import docker_worker_security_options
+from mindroom.workers.backends.worker_security import (
+    docker_worker_default_security_options,
+    docker_worker_security_options,
+)
 from mindroom.workers.compatibility import WorkerProtocolMismatch, ready_worker_protocol_mismatch
 from mindroom.workers.models import (
     LABEL_TAILNET_SSH,
@@ -163,12 +166,31 @@ if TYPE_CHECKING:
 
         def pull(self, name: str) -> _DockerImage: ...
 
+    class _DockerNetwork(Protocol):
+        attrs: dict[str, object]
+        id: str
+
+        def remove(self) -> None: ...
+
+    class _DockerNetworksApi(Protocol):
+        def get(self, name: str) -> _DockerNetwork: ...
+
+        def create(
+            self,
+            name: str,
+            *,
+            driver: str,
+            options: dict[str, str],
+            labels: dict[str, str],
+        ) -> _DockerNetwork: ...
+
     class _DockerApiClient(Protocol):
         timeout: float
 
     class _DockerClient(Protocol):
         containers: _DockerContainersApi
         images: _DockerImagesApi
+        networks: _DockerNetworksApi
         api: _DockerApiClient
 
     class _DockerErrors(Protocol):
@@ -234,6 +256,8 @@ _DEDICATED_WORKER_KEY_ENV = SANDBOX_RUNTIME_ENV_BY_KEY["dedicated_worker_key"]
 _WORKER_TMPFS = {"/tmp": "rw,nosuid,nodev,mode=1777,size=1g"}  # noqa: S108
 # Minimal-mode shells call the MindRoom API back, which usually listens on the Docker host.
 _WORKER_EXTRA_HOSTS = {DOCKER_HOST_ALIAS: "host-gateway"}
+_WORKER_NETWORK_ICC_OPTION = "com.docker.network.bridge.enable_icc"
+_WORKER_NETWORK_BRIDGE_NAME_OPTION = "com.docker.network.bridge.name"
 # Only the image command is replaced, so the image's init entrypoint stays PID 1 and reaps orphaned children.
 _WORKER_COMMAND = ["/app/run-sandbox-runner.sh"]
 
@@ -556,6 +580,7 @@ class DockerWorkerBackend(WorkerBackendDefaults):
         config.validate_runtime_security(self._runtime_paths)
         self._client, self._docker_errors = _load_docker_client_and_errors(runtime_paths=self._runtime_paths)
         self._worker_locks = WorkerLocks()
+        self._network_lock = threading.Lock()
         self._metadata_lock = threading.Lock()
         self._ready_workers: dict[str, _ReadyWorkerCacheEntry] = {}
         self._ready_workers_lock = threading.Lock()
@@ -576,7 +601,7 @@ class DockerWorkerBackend(WorkerBackendDefaults):
         self._adopt_legacy_worker_records()
 
     def shutdown(self) -> None:
-        """Remove backend-owned containers before discarding this Docker manager."""
+        """Remove backend-owned containers, then their network, before discarding this Docker manager."""
         with self._ready_workers_lock:
             self._ready_workers.clear()
         failures: list[str] = []
@@ -596,6 +621,17 @@ class DockerWorkerBackend(WorkerBackendDefaults):
                     continue
                 metadata.lifecycle = mark_worker_idle(metadata.lifecycle)
                 self._save_metadata(paths, metadata)
+        if not failures:
+            name = self._worker_network_name()
+            try:
+                with self._network_lock:
+                    network = self._read_worker_network(name)
+                    if network is not None and self._owns_worker_network(network):
+                        network.remove()
+            except self._docker_errors.NotFound:
+                pass
+            except self._docker_errors.DockerException as exc:
+                failures.append(f"Failed to remove Docker worker network '{name}': {exc}")
         if failures:
             failure_text = "; ".join(failures)
             msg = f"Failed to shut down Docker workers: {failure_text}"
@@ -1000,6 +1036,75 @@ class DockerWorkerBackend(WorkerBackendDefaults):
             raise WorkerBackendError(msg)
         return container
 
+    def _worker_network_name(self) -> str:
+        return f"{_container_name_prefix(self.config.name_prefix)}-net-{self._runtime_namespace}"
+
+    def _worker_network_labels(self) -> dict[str, str]:
+        return {
+            LABEL_COMPONENT: "worker-network",
+            LABEL_MANAGED_BY: "mindroom",
+            LABEL_RUNTIME_NAMESPACE: self._runtime_namespace,
+        }
+
+    def _owns_worker_network(self, network: _DockerNetwork) -> bool:
+        labels = network.attrs.get("Labels")
+        return isinstance(labels, dict) and all(
+            labels.get(name) == value for name, value in self._worker_network_labels().items()
+        )
+
+    def _read_worker_network(self, name: str) -> _DockerNetwork | None:
+        try:
+            return self._client.networks.get(name)
+        except self._docker_errors.NotFound:
+            return None
+
+    def _ensure_worker_network(self) -> _DockerNetwork:
+        """Reuse or create this runtime's bridge, with direct inter-container communication disabled."""
+        name = self._worker_network_name()
+        # Keep the firewall's interface name stable even when Docker assigns a new network ID.
+        expected_options = {
+            _WORKER_NETWORK_ICC_OPTION: "false",
+            _WORKER_NETWORK_BRIDGE_NAME_OPTION: f"mr-{hashlib.sha256(name.encode()).hexdigest()[:12]}",
+        }
+        with self._network_lock:
+            try:
+                network = self._read_worker_network(name)
+                if network is None:
+                    try:
+                        network = self._client.networks.create(
+                            name,
+                            driver="bridge",
+                            options=expected_options,
+                            labels=self._worker_network_labels(),
+                        )
+                    except self._docker_errors.DockerException:
+                        # Another manager may have created it since the initial lookup.
+                        network = self._read_worker_network(name)
+                        if network is None:
+                            raise
+            except self._docker_errors.DockerException as exc:
+                msg = f"Failed to ensure Docker worker network '{name}': {exc}"
+                raise WorkerBackendError(msg) from exc
+            if not self._owns_worker_network(network):
+                msg = f"Docker worker network '{name}' is not owned by this MindRoom worker runtime."
+                raise WorkerBackendError(msg)
+            options = network.attrs.get("Options")
+            if (
+                network.attrs.get("Driver") != "bridge"
+                or not isinstance(options, dict)
+                or any(options.get(option) != value for option, value in expected_options.items())
+            ):
+                expected = ", ".join(f"{option}={value}" for option, value in expected_options.items())
+                msg = f"Docker worker network '{name}' must be a bridge with {expected}."
+                raise WorkerBackendError(msg)
+        return network
+
+    def _container_uses_worker_network(self, container: _DockerContainer, network: _DockerNetwork) -> bool:
+        settings = container.attrs.get("NetworkSettings")
+        networks = settings.get("Networks") if isinstance(settings, dict) else None
+        attachment = networks.get(self._worker_network_name()) if isinstance(networks, dict) else None
+        return isinstance(attachment, dict) and attachment.get("NetworkID") == network.id
+
     def _worker_container_state(
         self,
         paths: _DockerWorkerPaths,
@@ -1009,9 +1114,9 @@ class DockerWorkerBackend(WorkerBackendDefaults):
     ) -> _WorkerContainerState:
         """Evaluate once whether the worker's container was run with the launch rendered now.
 
-        When the configured image is not local, the container's own image may only prove reuse, so an idle-stopped
-        worker restarts without the registry: the launch is rendered from it, so its configured-image label still has
-        to match. Any replacement starts from the configured image, pulled when it is not local.
+        When the configured image is not local, the launch can be rendered from the container's own image to prove
+        reuse, so an idle-stopped worker can restart without the registry. A stale launch still needs the configured
+        image, pulled when it is not local.
         """
         container = self._require_owned_container(spec.worker_key)
         image_id = self._configured_image_id()
@@ -1075,10 +1180,14 @@ class DockerWorkerBackend(WorkerBackendDefaults):
             "tmpfs": _WORKER_TMPFS,
             "extra_hosts": _WORKER_EXTRA_HOSTS,
             "runtime": self.config.runtime,
+            "network": self._worker_network_name(),
+            "cap_drop": ["ALL"],
+            "security_opt": (
+                docker_worker_security_options()
+                if self.config.security_policy == "computer"
+                else docker_worker_default_security_options()
+            ),
         }
-        if self.config.security_policy == "computer":
-            arguments["cap_drop"] = ["ALL"]
-            arguments["security_opt"] = docker_worker_security_options()
         launch_hash = _launch_hash(image_id, arguments)
         labels[LABEL_LAUNCH_CONFIG_HASH] = launch_hash
         return _DockerLaunch(image=image_id, arguments=arguments, launch_hash=launch_hash)
@@ -1097,6 +1206,12 @@ class DockerWorkerBackend(WorkerBackendDefaults):
             self._remove_container(container)
             return self._create_container(paths, spec=spec, launch=launch, image_id=state.image_id)
         if not self._container_is_running(container):
+            network = self._ensure_worker_network()
+            if not self._container_uses_worker_network(container, network):
+                # A pruned bridge is recreated with a new ID, but the stopped container still records the old one.
+                image_id = state.image_id or self._container_image_id(container)
+                self._remove_container(container)
+                return self._create_container(paths, spec=spec, launch=launch, image_id=image_id)
             # Docker resolves every bind destination again on start, through whatever worker code left in its root.
             self._prepare_nested_storage_mount_targets(paths, (mount[1] for mount in state.mounts))
             try:
@@ -1115,6 +1230,7 @@ class DockerWorkerBackend(WorkerBackendDefaults):
         image_id: str | None,
     ) -> _DockerContainer:
         """Write what a new container boots from, then run it from ``image_id``, or the configured image pulled now."""
+        self._ensure_worker_network()
         if image_id is None:
             image_id = self._pull_configured_image()
         startup_manifest_hash = self._write_startup_manifest(paths, spec=spec, launch=launch)

@@ -1058,7 +1058,7 @@ async def prepare_agent_execution_context(
     if not outside_matrix:
         response_sender_id = entity_identity_registry(config, runtime_paths).current_ids.get(agent_name)
         response_sender = response_sender_id.full_id if response_sender_id is not None else None
-    offered = PreparedTools(functions=build.spec.functions).specs()
+    offered = PreparedTools(functions=build.spec.model_functions).specs()
     tools = offered_definitions(build.tool_jobs, offered) if build.tool_jobs is not None else offered
     frame = partial(RequestFrame, replace(build.request_template, tools=tools), tuple(system_messages))
     sizer = request_sizer(build.spec.model, config, resolved_runtime_model.model_name)

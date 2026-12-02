@@ -160,6 +160,7 @@ def _create_room_initial_state(
     *,
     encrypted: bool,
     creators: frozenset[str],
+    invite_power_level: int | None = None,
 ) -> list[dict[str, Any]]:
     """Build the initial state events for one managed room creation.
 
@@ -170,6 +171,8 @@ def _create_room_initial_state(
         "state_default": _DEFAULT_STATE_EVENT_POWER_LEVEL,
         "events": dict(_MANAGED_ROOM_EVENT_POWER_LEVELS),
     }
+    if invite_power_level is not None:
+        power_level_content["invite"] = invite_power_level
     users: dict[str, int] = {}
     if power_users:
         users.update(dict.fromkeys(power_users, _POWER_USER_POWER_LEVEL))
@@ -224,6 +227,7 @@ async def create_room(
     *,
     encrypted: bool = False,
     initial_state: list[dict[str, Any]] | None = None,
+    invite_power_level: int | None = None,
 ) -> str | None:
     """Create a new Matrix room."""
     room_config: dict[str, Any] = {"name": name}
@@ -244,6 +248,7 @@ async def create_room(
         admin_users,
         encrypted=encrypted,
         creators=creators,
+        invite_power_level=invite_power_level,
     )
     if initial_state:
         room_config["initial_state"].extend(initial_state)

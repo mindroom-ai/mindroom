@@ -125,17 +125,20 @@ def test_a_stored_choice_naming_filesystem_by_an_old_name_is_dropped(tmp_path: P
     assert [entry["name"] for entry in data["tools"]] == ["shell"]
 
 
-def test_chosen_tools_are_copied_whole_from_the_effective_list(tmp_path: Path) -> None:
+@pytest.mark.parametrize("flags", [{"defer": True, "initial": True}, {"defer": "code_mode"}])
+def test_chosen_tools_are_copied_whole_from_the_effective_list(tmp_path: Path, flags: dict[str, object]) -> None:
     """A chosen tool keeps the creator's merged settings and lazy-loading flags, and the child no longer merges defaults."""
     data, dropped = _generated_agent_data(_config(tmp_path), "creator", GeneratedAgentEdits(tools=["shell"]))
     assert dropped == []
     assert data["tools"] == [{"name": "shell", "overrides": MERGED_SHELL}]
     assert data["include_default_tools"] is False
     raw = deepcopy(BASE)
-    raw["agents"]["creator"]["tools"][0] = {"calculator": {"defer": True, "initial": True}}
+    raw["agents"]["creator"]["tools"][0] = {"calculator": flags}
     config = validate_config_with_runtime(raw, test_runtime_paths(tmp_path))
     data, _ = _generated_agent_data(config, "creator", GeneratedAgentEdits(tools=["calculator"]))
-    assert data["tools"] == [{"name": "calculator", "overrides": {}, "defer": True, "initial": True}]
+    assert data["tools"] == [{"name": "calculator", "overrides": {}, **flags}]
+    child = _validated_child(data, tmp_path)
+    assert authored_tool_entries(child, "child")[0].defer == flags["defer"]
 
 
 def test_chosen_tools_turn_defaults_off(tmp_path: Path) -> None:

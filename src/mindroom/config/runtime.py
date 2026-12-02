@@ -18,7 +18,6 @@ from mindroom.config.legacy_access import (
 from mindroom.config.legacy_fields import (
     RETIRED_CONSOLIDATED_FUNCTIONS,
     approval_rule_a_file_rename_escapes,
-    dynamic_workflow_deprecation_warning,
     retired_action_argument_approval_error,
     retired_builtin_approval_error,
     retired_consolidated_approval_error,
@@ -86,11 +85,10 @@ def validate_config_with_runtime(
         runtime_paths,
         tolerate_plugin_load_errors=tolerate_plugin_load_errors,
     )
-    probe_config: Config | None = None
     if expansion.probe_data is not None:
         # A template or override nobody uses yet must fail now, not at a later reload that onboards someone.
         try:
-            probe_config = _validate_runtime_data(
+            _validate_runtime_data(
                 expansion.probe_data,
                 runtime_paths,
                 tolerate_plugin_load_errors=tolerate_plugin_load_errors,
@@ -108,9 +106,6 @@ def validate_config_with_runtime(
         )
         raise ConfigRuntimeValidationError(msg)
     config.record_personal_agent_expansion(expansion.instances, expansion.call_templates, expansion.call_agents)
-    alias_usage = [config.dynamic_workflow_alias_usage()]
-    if probe_config is not None:
-        alias_usage.append(probe_config.dynamic_workflow_alias_usage())
     # Pass two builds every generated agent from pass one, so a creator's own edits never change what it grants.
     generated_data, generated = expand_generated_agents(config, cast("dict[str, Any]", expansion.data), roster)
     if generated_data is not None:
@@ -126,14 +121,7 @@ def validate_config_with_runtime(
             # Edits and created agents wait for a fix; the owners keep their agents and loading never breaks.
             logger.warning("generated_agents_invalid", error=str(exc))
         config.record_personal_agent_expansion(expansion.instances, expansion.call_templates, expansion.call_agents)
-        alias_usage.append(config.dynamic_workflow_alias_usage())
     config.record_generated_agents(generated, added_agents_section=isinstance(data, dict) and "agents" not in data)
-    if any(used for used, _ignored in alias_usage):
-        logger.warning(
-            dynamic_workflow_deprecation_warning(
-                ignored_allowed_tools=any(ignored for _used, ignored in alias_usage),
-            ),
-        )
     return config
 
 
@@ -143,10 +131,7 @@ def _validate_runtime_data(
     *,
     tolerate_plugin_load_errors: bool,
 ) -> Config:
-    config = Config.model_validate(
-        data,
-        context={"runtime_paths": runtime_paths, "suppress_deprecation_warnings": True},
-    )
+    config = Config.model_validate(data, context={"runtime_paths": runtime_paths})
     # A sandbox runner runs tool calls, never a model, and its config snapshot carries no models.
     if not runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]):
         _validate_model_references(config)
@@ -315,20 +300,6 @@ def _validate_tool_registry(config: Config, tools: ToolRegistry) -> None:
         ) is not None:
             msg = f"{escaped}, which another rule or the default now decides; rewrite the rules for the new names."
             raise ToolConfigOverrideError(msg)
-    if (
-        any(entry.aliased_from_dynamic_workflow for _, entry in entries)
-        and (
-            workflow_error := retired_builtin_approval_error(
-                "dynamic_workflow",
-                config.tool_approval.rules,
-                config.tool_approval.default,
-                config.tool_approval.timeout_days,
-                agent_names=config.agents.keys(),
-            )
-        )
-        is not None
-    ):
-        raise ToolConfigOverrideError(workflow_error)
     if config.tool_approval.rules:
         _validate_retired_consolidated_approval_rules(config, enabled_toolkits, tools)
 

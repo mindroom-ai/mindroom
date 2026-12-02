@@ -22,7 +22,6 @@ from mindroom.config.legacy_fields import (
     RETIRED_IDLE_SWEEP_FIELDS,
     drop_retired_fields,
     reject_legacy_defaults_fields,
-    strip_legacy_dynamic_workflow_overrides,
 )
 from mindroom.config.mid_turn import MidTurnConfig  # noqa: TC001
 from mindroom.config.participation import ParticipationConfig  # noqa: TC001
@@ -52,6 +51,9 @@ from mindroom.model_defaults import OPENAI_EMBEDDING_SMALL
 from mindroom.providers.names import PROVIDER_ROUTES, provider_route
 from mindroom.tool_system.worker_routing import WorkerScope  # noqa: TC001
 
+FileAccess = Literal["workspace", "unrestricted"]
+ToolDeferMode = Literal["code_mode"] | bool
+
 
 @dataclass(frozen=True)
 class EffectiveToolConfig:
@@ -59,13 +61,12 @@ class EffectiveToolConfig:
 
     name: str
     tool_config_overrides: dict[str, object]
-    defer: bool = False
+    defer: ToolDeferMode = False
     initial: bool = False
     authored_order: int = 0
     authored_name: str | None = None
 
 
-FileAccess = Literal["workspace", "unrestricted"]
 _LargeMessageStrategy = Literal["sidecar", "split"]
 _DEFAULT_DEFAULT_TOOLS = ("scheduler",)
 _TOOL_CONFIG_CONTROL_KEYS = frozenset({"defer", "initial"})
@@ -198,6 +199,15 @@ class BackgroundToolJobsConfig(BaseModel):
         ),
     )
 
+    @field_validator("exclude_toolkits")
+    @classmethod
+    def reject_retired_workflow_exclusion(cls, names: list[str]) -> list[str]:
+        """Reject the retired alias rather than silently dropping its exclusion."""
+        if "dynamic_workflow" in names:
+            msg = "'dynamic_workflow' was removed; use 'workflow' to preserve the exclusion or remove the entry."
+            raise ValueError(msg)
+        return names
+
 
 _DEBUG_POLICY_GENERATIONS = itertools.count(1)
 
@@ -307,33 +317,21 @@ class ToolConfigEntry(BaseModel):
         default_factory=dict,
         description="Values for the tool's override fields; defaults.tools entries apply them to every agent",
     )
-    defer: bool = Field(
+    defer: ToolDeferMode = Field(
         default=False,
-        description="Keep the tool's function definitions out of the model's context until the agent searches for them",
+        description='Use true for tool search, or "code_mode" to offer the tool only through Code Mode or mindroom-agent',
     )
     initial: bool = Field(
         default=False,
-        description="Send a deferred tool as an ordinary tool on every request; requires defer",
+        description="Send a deferred tool as an ordinary tool on every request; requires defer=true",
     )
     # Every name this entry's layer authored it under when one is an alias, so no spelling is read as another's layer.
     _spellings: tuple[str, ...] = PrivateAttr(default=())
-    _ignored_allowed_tools: bool = PrivateAttr(default=False)
-    _aliased_from_dynamic_workflow: bool = PrivateAttr(default=False)
 
     @property
     def spellings(self) -> tuple[str, ...]:
         """Return every name this entry's layer authored it under, which may be aliases of ``name``."""
         return self._spellings or (self.name,)
-
-    @property
-    def ignored_legacy_allowed_tools(self) -> bool:
-        """Return whether retired `allowed_tools` was stripped from a legacy `dynamic_workflow` spelling."""
-        return self._ignored_allowed_tools
-
-    @property
-    def aliased_from_dynamic_workflow(self) -> bool:
-        """Return whether this entry (or a merged duplicate) was authored under `dynamic_workflow`."""
-        return self._aliased_from_dynamic_workflow
 
     @model_validator(mode="before")
     @classmethod
@@ -361,10 +359,13 @@ class ToolConfigEntry(BaseModel):
 
     @model_validator(mode="after")
     def validate_lazy_flags(self) -> Self:
-        """Reject lazy-loading flags, even false ones, on tools that cannot be deferred, and initial without defer."""
+        """Reject flags on non-deferable tools, self-deferral through Code Mode, and initial without defer=true."""
         if self.model_fields_set & _TOOL_CONFIG_CONTROL_KEYS and (reason := lazy_loading_prohibited_reason(self.name)):
             raise ValueError(reason)
-        if self.initial and not self.defer:
+        if self.defer == "code_mode" and canonical_tool_name(self.name) == "code_mode":
+            msg = "'code_mode' cannot use defer='code_mode'"
+            raise ValueError(msg)
+        if self.initial and self.defer is not True:
             msg = "Tool entry initial=true requires defer=true"
             raise ValueError(msg)
         return self
@@ -382,26 +383,6 @@ class ToolConfigEntry(BaseModel):
         return {self.name: data}
 
 
-def _is_plain_dynamic_workflow_entry(entry: ToolConfigEntry) -> bool:
-    """Return whether ``entry`` was authored solely as `dynamic_workflow` with no remaining settings or lazy flags."""
-    return (
-        entry.spellings == ("dynamic_workflow",)
-        and not entry.overrides
-        and not entry.defer
-        and not entry.initial
-        and not (entry.model_fields_set & _TOOL_CONFIG_CONTROL_KEYS)
-    )
-
-
-def _plain_dynamic_workflow_pair(first: ToolConfigEntry, other: ToolConfigEntry) -> ToolConfigEntry | None:
-    """Return the canonical `workflow` entry when paired with a plain `dynamic_workflow`-only alias entry."""
-    if _is_plain_dynamic_workflow_entry(first) and "workflow" in other.spellings:
-        return other
-    if _is_plain_dynamic_workflow_entry(other) and "workflow" in first.spellings:
-        return first
-    return None
-
-
 def validate_unique_tool_entries(
     tools: list[ToolConfigEntry],
     *,
@@ -411,54 +392,22 @@ def validate_unique_tool_entries(
     validate_unique_entries([entry.name for entry in tools], field_name=f"{scope_name} tools")
     kept: dict[str, ToolConfigEntry] = {}
     for entry in tools:
-        cleaned_overrides, stripped_allowed_tools = strip_legacy_dynamic_workflow_overrides(
-            entry.name,
-            entry.overrides,
-        )
-        normalized = entry.model_copy(update={"overrides": cleaned_overrides}) if stripped_allowed_tools else entry
-        name = canonical_tool_name(normalized.name)
+        name = canonical_tool_name(entry.name)
         first = kept.get(name)
-        merged_plain_dynamic_workflow = False
         if first is not None:
-            reject_unmergeable_spellings(first, normalized, scope=f"{scope_name} tools")
-            plain_pair = _plain_dynamic_workflow_pair(first, normalized)
-            if plain_pair is not None:
-                preferred = plain_pair
-                merged_plain_dynamic_workflow = True
-            else:
-                preferred = first
+            reject_unmergeable_spellings(first, entry, scope=f"{scope_name} tools")
+        spellings = tuple(dict.fromkeys((*(first.spellings if first is not None else ()), *entry.spellings)))
+        if spellings == (name,):
+            kept[name] = entry
         else:
-            preferred = normalized
-        spellings: tuple[str, ...] = (
-            ("workflow",)
-            if merged_plain_dynamic_workflow
-            else tuple(dict.fromkeys((*(first.spellings if first is not None else ()), *normalized.spellings)))
-        )
-        ignored_allowed_tools = (
-            (first._ignored_allowed_tools if first is not None else False)
-            or entry._ignored_allowed_tools
-            or stripped_allowed_tools
-        )
-        aliased_from_dynamic_workflow = (
-            (first._aliased_from_dynamic_workflow if first is not None else False)
-            or entry._aliased_from_dynamic_workflow
-            or "dynamic_workflow" in normalized.spellings
-        )
-        if spellings == (name,) and not ignored_allowed_tools and not aliased_from_dynamic_workflow:
-            kept[name] = normalized
-        else:
-            merged = preferred.model_copy(update={"name": name})
+            merged = (first or entry).model_copy(update={"name": name})
             merged._spellings = spellings
-            merged._ignored_allowed_tools = ignored_allowed_tools
-            merged._aliased_from_dynamic_workflow = aliased_from_dynamic_workflow
             kept[name] = merged
     return list(kept.values())
 
 
 def reject_unmergeable_spellings(first: ToolConfigEntry, other: ToolConfigEntry, *, scope: str) -> None:
     """Fail unless two entries naming one toolkit by different names are plain and agree on lazy loading."""
-    if _plain_dynamic_workflow_pair(first, other) is not None:
-        return
     if first.overrides or other.overrides or (first.defer, first.initial) != (other.defer, other.initial):
         mine, theirs = next((a, b) for a in first.spellings for b in other.spellings if a != b)
         msg = (

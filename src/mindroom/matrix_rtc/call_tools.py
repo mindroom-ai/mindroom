@@ -73,7 +73,6 @@ from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.types import ConversationSession
 from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope
 from mindroom.tool_jobs.execution import agent_tool_middleware
-from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.invocation import CallResult, ToolCallContext, client_tool_result, run_tool_call
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import (
@@ -362,6 +361,7 @@ class CallAgentTooling:
     finalize_spoken_response: Callable[[str | None, str, bool], Awaitable[None] | None] | None = None
     close: Callable[[], Awaitable[None]] | None = None
     get_system_prompt: Callable[[], Awaitable[str]] | None = None
+    matrix_message_available: bool = False
 
 
 @dataclass(frozen=True)
@@ -620,6 +620,7 @@ async def build_call_tools(
     voice_instructions: str | None = None,
     active_model_name: str | None = None,
     origin_brief: Callable[[TokenCounter], str] | None = None,
+    handoff_note: str | None = None,
     instructions_room_id: str | None = None,
     set_speaking_rate: Callable[[float], None] | None = None,
     speaking_rate_bounds: tuple[float, float] = REALTIME_SPEAKING_RATE_BOUNDS,
@@ -656,11 +657,8 @@ async def build_call_tools(
         TurnBudget(monitor=context.budget_monitor, requester_id=requester_id),
     )
     active_model_name = turn_model.model_name
-    context = replace(
-        context,
-        active_model_name=active_model_name,
-        tool_function_filter=functools.partial(_function_available_during_call, config=config, agent_name=agent_name),
-    )
+    call_function_filter = functools.partial(_function_available_during_call, config=config, agent_name=agent_name)
+    context = replace(context, active_model_name=active_model_name, tool_function_filter=call_function_filter)
     execution_identity = context.execution_identity
     resolved_instructions_room_id = instructions_room_id or room_id
     speaking_rate_toolkit = _speaking_rate_toolkit(
@@ -708,6 +706,7 @@ async def build_call_tools(
             requester_id=requester_id,
             session_id=session_id,
             voice_enrichment_items=voice_enrichment_items,
+            handoff_note=handoff_note,
             response_tracker=response_tracker,
             agent_cache=agent_cache,
             active_model_name=requested_model_name,
@@ -754,7 +753,7 @@ async def build_call_tools(
                 knowledge=knowledge_resolution.knowledge,
                 plugins=context.plugins,
                 include_interactive_questions=False,
-                tool_function_filter=context.tool_function_filter,
+                tool_function_filter=lambda fn: not fn.requires_native_run and call_function_filter(fn),
                 refresh_scheduler=refresh_scheduler,
                 eager_deferred_tools=True,
                 inline_tools=True,
@@ -784,8 +783,8 @@ async def build_call_tools(
     connections = _CallConnections()
     middleware = agent_tool_middleware(build)
     tools: list[RawFunctionTool] = []
-    for toolkit in build.spec.toolkits:
-        # Realtime provider tools dispatch directly, outside the native agent run.
+    # Realtime provider tools dispatch directly, outside the native agent run.
+    for toolkit in (toolkit for toolkit in build.spec.toolkits if toolkit.model_visible):
         for function in (fn for fn in toolkit.functions if not fn.requires_native_run):
             # The build applied the call's function filter to the functions it built, not to ones added beside them.
             if _function_requires_text_chat(function, config, agent_name=agent_name):
@@ -811,6 +810,7 @@ async def build_call_tools(
         instructions=_call_instructions(build, room_enrichment),
         execution_identity=execution_identity,
         close=connections.close,
+        matrix_message_available=_matrix_message_available_during_call(build),
     )
 
 
@@ -860,6 +860,7 @@ async def _run_call_agent(
     requester_id: str,
     session_id: str,
     voice_enrichment_items: tuple[EnrichmentItem, ...],
+    handoff_note: str | None,
     response_tracker: _CallResponseTracker,
     agent_cache: _CallAgentCache,
     active_model_name: str | None,
@@ -884,6 +885,7 @@ async def _run_call_agent(
             requester_id=requester_id,
             session_id=session_id,
             voice_enrichment_items=voice_enrichment_items,
+            handoff_note=handoff_note,
             response_tracker=response_tracker,
             agent_cache=agent_cache,
             active_model_name=active_model_name,
@@ -904,6 +906,7 @@ async def _run_authorized_call_agent(
     requester_id: str,
     session_id: str,
     voice_enrichment_items: tuple[EnrichmentItem, ...],
+    handoff_note: str | None,
     response_tracker: _CallResponseTracker,
     agent_cache: _CallAgentCache,
     active_model_name: str | None,
@@ -984,9 +987,13 @@ async def _run_authorized_call_agent(
                 context,
                 tool_function_filter=lambda fn: fn.name not in refused and (available is None or available(fn)),
             )
+            prepared = replace(turn, reusable_build=build)
+            if handoff_note and _matrix_message_available_during_call(build, native_responder=True, refused=refused):
+                note = EnrichmentItem(key="call_origin_handoff", text=handoff_note, cache_policy="stable")
+                prepared = replace(prepared, system_enrichment_items=(*system_enrichment_items, note))
             with tool_runtime_context(runtime):
                 return await ai_response(
-                    replace(turn, reusable_build=build),
+                    prepared,
                     runtime_paths,
                     config,
                     # The call stores what it spoke of an interrupted reply itself.
@@ -1199,12 +1206,23 @@ def _refuse_text_chat_functions(
     return build, frozenset(refused)
 
 
-def matrix_message_available_during_call(config: Config, agent_name: str) -> bool:
-    """Return whether the call agent can send Matrix messages; tools that may need approval are unavailable in calls."""
-    return room_turn_offers(config, agent_name, "matrix_message") and not tool_may_require_approval(
-        config,
-        "matrix_message",
-        agent_name=agent_name,
+def _matrix_message_available_during_call(
+    build: AgentBuild,
+    *,
+    native_responder: bool = False,
+    refused: frozenset[str] = frozenset(),
+) -> bool:
+    """Check the built call tools, including the native responder's Monty route but not voice refusals."""
+    functions = build.spec.model_functions
+    message = build.spec.functions.get("matrix_message")
+    if message is None or message.registered_toolkit != "matrix_message" or "matrix_message" in refused:
+        return False
+    code_mode = functions.get("code_mode")
+    return "matrix_message" in functions or (
+        native_responder
+        and code_mode is not None
+        and code_mode.registered_toolkit == "code_mode"
+        and "code_mode" not in refused
     )
 
 

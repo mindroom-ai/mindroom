@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
@@ -12,6 +14,7 @@ import pytest
 
 import mindroom.tools  # noqa: F401
 from mindroom.agents import AgentBuild, create_agent
+from mindroom.approval.manager import ApprovalManager
 from mindroom.authorization import ensure_room_membership_synced
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -19,10 +22,12 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import SILENT_SCHEDULE_NO_REPLY_TOKEN
 from mindroom.custom_tools.scheduler import SchedulerTools
+from mindroom.event_journal import ScheduledCall, ScheduledCallClaim
 from mindroom.hooks import HookBindings
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling.errors import ScheduledTaskNotFoundError, SchedulingError
 from mindroom.scheduling.tasks import _extract_mentioned_agents_from_text
+from mindroom.tool_approval_grants import EXACT_ARGUMENTS
 from mindroom.tool_system.invocation import CallResult, ToolCallContext, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import (
@@ -45,7 +50,14 @@ from tests.conftest import (
 )
 from tests.fakes.scripted_model import ScriptedModel
 from tests.identity_helpers import entity_ids
+from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
+from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
+from tests.test_agent_cli_standard_mode import _call_and_wait, _helper_runtime, _respond, _tool_outputs
 from tests.turn_model_helpers import turn_model
+
+if TYPE_CHECKING:
+    from mindroom.agent_cli.session import TurnToolRegistry
+    from mindroom.config.models import ToolDeferMode
 
 
 def _bind_runtime_paths(config: Config) -> Config:
@@ -657,6 +669,253 @@ def test_scheduled_call_helpers_hidden_without_schedulable_gated_tools(
     assert "schedule_tool_call" not in build.spec.functions
     assert "run_scheduled_call" not in build.spec.functions
     assert all(mw.__name__ != "bind_live_functions" for mw in build.tool_policy)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_include", [False, True], ids=["pruned", "forced-visible"])
+async def test_hidden_gated_tool_cannot_be_scheduled(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    explicit_include: bool,
+) -> None:
+    """A nested-only gated function cannot add scheduler helpers or be scheduled if the helper stays visible."""
+    config = _bind_runtime_paths(
+        Config(
+            agents={
+                "general": AgentConfig(
+                    display_name="General Agent",
+                    tools=[
+                        {"scheduler": {"include_tools": ["schedule_tool_call"]}} if explicit_include else "scheduler",
+                        {"calculator": {"defer": "code_mode"}},
+                    ],
+                    include_default_tools=False,
+                ),
+            },
+            models={"default": ModelConfig(provider="openai", id="test-model")},
+            tool_approval=ToolApprovalConfig(
+                rules=[ApprovalRuleConfig(match="calculate", action="require_approval")],
+            ),
+        ),
+    )
+    build = _build_agent(config, monkeypatch)
+
+    assert build.spec.functions["calculate"].gate is not None
+    schedule = build.spec.model_functions.get("schedule_tool_call")
+    if not explicit_include:
+        assert schedule is None
+        return
+    assert schedule is not None
+    with tool_runtime_context(_make_context(config)):
+        result = await run_tool_call(
+            schedule,
+            {
+                "tool_name": "calculate",
+                "arguments_json": '{"action": "add", "a": 2, "b": 3}',
+                "execute_at": "2030-01-02T09:00:00+00:00",
+                "description": "Add two and three",
+            },
+            ToolCallContext(run_id="run", session_id="session", call_id="call-1", user_id=None),
+            middleware=build.tool_policy,
+        )
+    assert result.status == "failed"
+    assert "`calculate` is not one of this agent's tools" in (result.failure_text or "")
+
+
+@pytest.mark.asyncio
+async def test_hidden_scheduler_cannot_request_approval_without_a_runner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a CLI shell, Monty gets ordinary schedules, not pre-approval that it cannot spend."""
+    paths = test_runtime_paths(tmp_path)
+    paths = replace(
+        paths,
+        process_env={
+            **paths.process_env,
+            "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token",
+        },
+    )
+    config = bind_runtime_paths(
+        Config(
+            agents={
+                "general": AgentConfig(
+                    display_name="General Agent",
+                    tools=[
+                        "code_mode",
+                        {"scheduler": {"defer": "code_mode"}},
+                        "calculator",
+                        {"sleep": {"defer": "code_mode"}},
+                        {"filesystem": {"defer": "code_mode"}},
+                    ],
+                    include_default_tools=False,
+                    worker_tools=["calculator", "filesystem"],
+                    worker_scope="user_agent",
+                ),
+            },
+            models={"default": ModelConfig(provider="openai", id="test-model")},
+            tool_approval=ToolApprovalConfig(
+                rules=[ApprovalRuleConfig(match=name, action="require_approval") for name in ("calculate", "sleep")],
+            ),
+        ),
+        paths,
+    )
+    config.background_tool_jobs.enabled = False
+    build = _build_agent(config, monkeypatch)
+    assert build.spec.model_functions["calculate"].gate is ToolGate.POLICY
+    assert build.spec.functions["sleep"].gate is ToolGate.POLICY
+    assert "scheduler" in build.spec.functions
+    assert {"schedule_tool_call", "run_scheduled_call"}.isdisjoint(build.spec.functions)
+    assert all(mw.__name__ != "bind_live_functions" for mw in build.tool_policy)
+    role = build.prompt.role or ""
+    assert "Local tools (primary MindRoom runtime): `code_mode`, `scheduler`." in role
+    assert "Worker-routed tools: `calculator`." in role
+
+    # Even invoking a stale helper with the current run's policy cannot post an approval card.
+    with (
+        tool_runtime_context(_make_context(config)),
+        patch("mindroom.custom_tools.scheduler.schedule_approved_tool_call", new=AsyncMock()) as backend,
+    ):
+        result = await run_tool_call(
+            toolkit_offers(SchedulerTools(), "schedule_tool_call"),
+            {
+                "tool_name": "calculate",
+                "arguments_json": '{"action": "add", "a": 2, "b": 3}',
+                "execute_at": "2030-01-02T09:00:00+00:00",
+                "description": "Add two and three",
+            },
+            ToolCallContext(run_id="run", session_id="session", call_id="call-1", user_id=None),
+            middleware=build.tool_policy,
+        )
+    assert result.status == "failed"
+    assert "`calculate` is not one of this agent's tools" in (result.failure_text or "")
+    backend.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_hidden_scheduler_schedules_in_monty_and_runs_through_the_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Monty schedules a visible target but not a hidden one; a later shell call spends the approval."""
+    pytest.importorskip("pydantic_monty")
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime = replace(runtime, room=nio.MatrixRoom(runtime.room_id, runtime.requester_id))
+    config = runtime.config
+    config.agents["helper"].tools = [
+        "shell",
+        "code_mode",
+        {"scheduler": {"defer": "code_mode"}},
+        "calculator",
+        {"sleep": {"defer": "code_mode"}},
+    ]
+    config.tool_approval = ToolApprovalConfig(
+        rules=[ApprovalRuleConfig(match=name, action="require_approval") for name in ("calculate", "sleep")],
+    )
+    config.background_tool_jobs.enabled = False
+    code = """\
+assert sorted([row['name'] for row in describe_tool('scheduler')]) == ['schedule_tool_call', 'scheduler']
+schedule = 'scheduler.schedule_tool_call'
+when = '2030-01-02T09:00:00+00:00'
+try:
+    tool(schedule, tool_name='sleep', arguments_json='{"seconds": 10}', execute_at=when, description='Sleep')
+except RuntimeError:
+    pass  # Code Mode masks the inner failure; the test checks what reached the approval backend.
+else:
+    assert False, 'a nested-only target must not be schedulable'
+tool(schedule, tool_name='calculate', arguments_json='{"action": "add", "a": 2, "b": 3}',
+     execute_at=when, description='Add two and three')
+"""
+    provider = ScriptedProvider(steps=[[("code_mode", {"code": code})], "scheduled"])
+    provider.install(monkeypatch)
+    with patch(
+        "mindroom.custom_tools.scheduler.schedule_approved_tool_call",
+        new=AsyncMock(return_value="Scheduled"),
+    ) as backend:
+        assert "scheduled" in await _respond(runtime)
+
+    assert {"scheduler", "schedule_tool_call", "run_scheduled_call", "sleep"}.isdisjoint(
+        offered_tools(provider.requests[0]),
+    )
+    assert "Result: Scheduled" in _tool_outputs(provider)[0]
+    backend.assert_awaited_once()
+    scheduled = backend.await_args.kwargs
+    assert scheduled["tool_name"] == "calculate"
+    thread_id = runtime.resolved_thread_id
+    assert thread_id is not None
+    stored = ScheduledCall(
+        task_id="task-1",
+        room_id=runtime.room_id,
+        thread_id=thread_id,
+        requester_id=runtime.requester_id,
+        agent_name=runtime.agent_name,
+        toolkit_name=scheduled["call"].toolkit_name,
+        tool_name=scheduled["tool_name"],
+        arguments_json=json.dumps(scheduled["arguments"]),
+        execute_at_ns=0,
+        approved_scope=EXACT_ARGUMENTS,
+    )
+    store = AsyncMock(spec=ApprovalManager)
+    store.scheduled_call.return_value = stored
+    store.claim_scheduled_call.return_value = ScheduledCallClaim(
+        toolkit_name=stored.toolkit_name,
+        tool_name=stored.tool_name,
+        arguments_json=stored.arguments_json,
+        provenance={},
+    )
+    command = (
+        "mindroom-agent python -c 'import json; "
+        'json.loads(tool("scheduler.run_scheduled_call", task_id="task-1"))["result"]'
+        "'"
+    )
+    provider.steps = [[("run_shell_command", {"args": command})], "ran"]
+    with patch("mindroom.approval.manager.get_approval_store", return_value=store):
+        assert "ran" in await _respond(runtime)
+
+    assert _tool_outputs(provider, request=len(provider.requests) - 1)[-1] == "5.0"
+    store.record_scheduled_call_outcome.assert_awaited_once_with("task-1", "completed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defer", [True, "code_mode"], ids=["deferred", "code-mode-only"])
+async def test_minimal_cli_schedules_a_live_target_through_a_deferred_scheduler(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    defer: ToolDeferMode,
+) -> None:
+    """A scheduler materialized on demand sees the eager tools of its minimal turn."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime = replace(runtime, room=nio.MatrixRoom(runtime.room_id, runtime.requester_id))
+    config = runtime.config
+    config.agents["helper"].tools = ["shell", "calculator", {"scheduler": {"defer": defer}}]
+    config.tool_approval = ToolApprovalConfig(rules=[ApprovalRuleConfig(match="calculate", action="require_approval")])
+    arguments = {"action": "add", "a": 2, "b": 3}
+    command = _call_and_wait(
+        "00000000-0000-4000-8000-000000000001",
+        "scheduler",
+        "schedule_tool_call",
+        {
+            "tool_name": "calculate",
+            "arguments_json": json.dumps(arguments),
+            "execute_at": "2030-01-02T09:00:00+00:00",
+            "description": "Add two and three",
+        },
+    )
+    provider = ScriptedProvider(steps=[[("bash", {"command": command})], "scheduled"])
+    provider.install(monkeypatch)
+    with patch(
+        "mindroom.custom_tools.scheduler.schedule_approved_tool_call",
+        new=AsyncMock(return_value="Scheduled with approval"),
+    ) as backend:
+        assert "scheduled" in await _respond(runtime, agent_mode="minimal")
+
+    output = _tool_outputs(provider)[0]
+    assert "Scheduled with approval" in output, output
+    backend.assert_awaited_once()
+    assert backend.await_args.kwargs["call"].function.name == "calculate"
+    assert backend.await_args.kwargs["arguments"] == arguments
 
 
 def test_scheduled_call_helpers_included_when_agent_has_policy_gated_tool(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1107,6 +1107,7 @@ depends_on = [
     "mindroom.agent_descriptions",
     "mindroom.constants",
     "mindroom.custom_tools.attachments",
+    "mindroom.custom_tools.code_mode",
     "mindroom.custom_tools.computer_announcement",
     "mindroom.custom_tools.job",
     "mindroom.custom_tools.workflow_peers",
@@ -1778,6 +1779,7 @@ depends_on = [
     "mindroom.approval.receipt_readers",
     "mindroom.approval.response",
     "mindroom.constants",
+    "mindroom.contacts.turns",
     "mindroom.delivery_gateway",
     "mindroom.event_journal",
     "mindroom.hooks",
@@ -4422,6 +4424,7 @@ path = "mindroom.custom_tools.matrix_message"
 depends_on = [
     "mindroom.delegation.lifecycle",
     "mindroom.contacts.parties",
+    "mindroom.contacts.store",
     "mindroom.contacts.turns",
     "mindroom.custom_tools.attachment_helpers",
     "mindroom.custom_tools.matrix_agent_discovery",
@@ -4585,6 +4588,7 @@ depends_on = [
 path = "mindroom.custom_tools.matrix_agent_discovery"
 depends_on = [
     "mindroom.agent_descriptions",
+    "mindroom.contacts.store",
     "mindroom.contacts.turns",
     "mindroom.entity_resolution",
     "mindroom.responder_availability",
@@ -7869,7 +7873,6 @@ depends_on = [
     "mindroom.room_settings",
     "mindroom.session_storage.types",
     "mindroom.tool_jobs.execution",
-    "mindroom.tool_system.agent_tools",
     "mindroom.turn_model",
     "mindroom.history.storage",
     "mindroom.session_storage.lanes",
@@ -9624,6 +9627,7 @@ depends_on = [
     "mindroom.ai_policy",
     "mindroom.helper_usage",
     "mindroom.constants",
+    "mindroom.contacts.turns",
     "mindroom.entity_resolution",
     "mindroom.llm",
     "mindroom.providers.registry",
@@ -9633,6 +9637,7 @@ depends_on = [
     "mindroom.matrix.identity",
     "mindroom.matrix.media",
     "mindroom.matrix.mentions",
+    "mindroom.matrix.room_membership",
     "mindroom.attachments.storage",
     "mindroom.authorization",
     "mindroom.dispatch_source",
@@ -14358,10 +14363,9 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.cli_shell_agent"
 depends_on = [
+    "mindroom.agent_cli.cli_shell_window",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.response_owner",
-    "mindroom.custom_tools.job",
-    "mindroom.delegation.state",
     "mindroom.tool_system.runtime_context",
     "mindroom.logging_config",
 ]
@@ -14374,10 +14378,12 @@ depends_on = [
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.shell_access",
     "mindroom.agent_cli.shell_contract",
+    "mindroom.custom_tools.job",
+    "mindroom.delegation.state",
     "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.tool_function",
 ]
-visibility = ["mindroom.agents"]
+visibility = ["mindroom.agent_cli.cli_shell_agent", "mindroom.agents"]
 
 [[modules]]
 path = "mindroom.agent_cli.minimal_agent"
@@ -14458,7 +14464,7 @@ depends_on = [
 
 visibility = [
     "mindroom.custom_tools.code_mode",
-    "mindroom.agent_cli.cli_shell_agent",
+    "mindroom.agent_cli.cli_shell_window",
     "mindroom.agents",
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.tool_jobs.execution",
@@ -15736,6 +15742,7 @@ depends_on = [
 path = "mindroom.config.contacts"
 depends_on = [
     "mindroom.config.judgment",
+    "mindroom.config.legacy_fields",
     "mindroom.config.schema_hints",
     "mindroom.config.tool_aliases",
     "mindroom.config.validation",

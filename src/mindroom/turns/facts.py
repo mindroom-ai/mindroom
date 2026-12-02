@@ -59,8 +59,7 @@ class IngressFacts:
     mention_names: tuple[str, ...] = ()
     # Whether this event's mentions name the owner account and no agent or team: it is aimed at nobody who answers.
     aimed_at_owner: bool = False
-    # Whether this is a contact room of the responder that refuses the sender: only the counterparty and the
-    # responder's owner start an active contact's turns, and a removed contact's room starts none.
+    # Whether contact admission refused the event; only an active contact's agents can take turns in its room.
     contact_refused: bool = False
 
     @property

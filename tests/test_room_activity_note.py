@@ -13,6 +13,7 @@ from structlog.testing import capture_logs
 
 from mindroom.ai import ai_response
 from mindroom.config.agent import AgentConfig
+from mindroom.config.models import ToolConfigEntry
 from mindroom.config.resolution import room_activity
 from mindroom.config.room_activity import AgentRoomActivityConfig, RoomActivityConfig
 from mindroom.hooks.enrichment import is_transient_context
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.config.main import Config
+    from mindroom.config.models import ToolDeferMode
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import EventJournalStore
     from mindroom.event_journal.store import PrincipalStore
@@ -261,7 +263,7 @@ def _config(
     tmp_path: Path,
     agent_settings: AgentRoomActivityConfig | None,
     *,
-    tools: list[str],
+    tools: list[str | ToolConfigEntry],
 ) -> tuple[Config, RuntimePaths]:
     config, runtime_paths = _make_config(tmp_path)
     config.agents["test_agent"] = AgentConfig(display_name="Helper", tools=tools, room_activity=agent_settings)
@@ -276,12 +278,16 @@ async def _turn_note(
     thread_id: str | None = "$current",
     agent_mode: AgentMode = "standard",
     reader: ConversationReader | None = None,
+    eager_deferred_tools: bool = False,
+    tool_names: tuple[str, ...] | None = None,
 ) -> Message | None:
     ctx = replace(
         make_turn_context("test_agent", room_id=ROOM, thread_id=thread_id),
         thread_history=_history((AGENT, 30)),
         member_display_names=NAMES,
         agent_mode=agent_mode,
+        eager_deferred_tools=eager_deferred_tools,
+        tool_names=tool_names,
     )
     with patch("mindroom.room_activity.note.time.time", return_value=NOW / 1000):
         return await room_activity_context_message(
@@ -314,6 +320,47 @@ async def test_the_turn_gets_the_note_only_when_the_setting_is_on(tmp_path: Path
 
     config, runtime_paths = _config(tmp_path, AgentRoomActivityConfig(enabled=True), tools=[])
     assert await _turn_note(principal, config, runtime_paths) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("defer", "other_tools", "eager", "tool_names", "emits_note"),
+    [
+        pytest.param(True, [], False, None, True, id="tool-search"),
+        pytest.param("code_mode", [], False, None, False, id="no-nested-tools"),
+        pytest.param("code_mode", ["code_mode"], False, None, False, id="code-mode"),
+        pytest.param("code_mode", ["shell"], False, None, False, id="shell"),
+        pytest.param("code_mode", ["code_mode", "shell"], False, None, False, id="both-nested-tools"),
+        pytest.param("code_mode", [], True, None, False, id="eager"),
+        pytest.param("code_mode", [], False, ("matrix_message",), False, id="explicit-toolkit"),
+        pytest.param(False, [], False, ("matrix_room",), False, id="narrowed-away"),
+    ],
+)
+async def test_the_note_does_not_point_to_a_code_mode_only_tool(
+    tmp_path: Path,
+    principal: PrincipalStore,
+    defer: ToolDeferMode,
+    other_tools: list[str],
+    *,
+    eager: bool,
+    tool_names: tuple[str, ...] | None,
+    emits_note: bool,
+) -> None:
+    """The standard footer is useful only when the turn can call ``matrix_message`` outside Code Mode."""
+    await _busy_room(principal)
+    config, paths = _config(
+        tmp_path,
+        AgentRoomActivityConfig(enabled=True),
+        tools=[ToolConfigEntry(name="matrix_message", defer=defer), *other_tools],
+    )
+
+    note = await _turn_note(principal, config, paths, eager_deferred_tools=eager, tool_names=tool_names)
+
+    if emits_note:
+        assert note is not None
+        assert FOOTER in str(note.content)
+    else:
+        assert note is None
 
 
 @pytest.mark.asyncio

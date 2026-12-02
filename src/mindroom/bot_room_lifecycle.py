@@ -21,7 +21,7 @@ from mindroom.contacts.federation import (
 )
 from mindroom.contacts.flow import withdraw_removed_contact_invites
 from mindroom.contacts.parties import agent_party
-from mindroom.contacts.store import contact_room_ids, remove_kept_contacts
+from mindroom.contacts.store import contact_room_ids, is_contact_room, remove_kept_contacts
 from mindroom.managed_room_notice import managed_room_join_notice
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, edit_message_outcome
 from mindroom.matrix.client_room_admin import get_joined_rooms, names_canonical_parent
@@ -266,14 +266,20 @@ class BotRoomLifecycle:
     def invited_room_ids(self) -> frozenset[str]:
         """Return the rooms this entity keeps across restarts because it accepted their invites or followed their listing.
 
-        A personal agent's contact rooms never count, though it may have accepted their invites: it keeps a contact
-        room only while the contact is active and the agent has contacts.
+        Contact rooms are retained only by the contact lifecycle, never by an invite or room listing.
         """
-        config, paths = self._config(), self.deps.runtime_paths
-        invited = read_invited_rooms(paths, config, self.deps.agent_name)
+        config, paths, name = self._config(), self.deps.runtime_paths, self.deps.agent_name
+        invited = read_invited_rooms(paths, config, name)
         if not invited:
             return invited
-        return invited - contact_room_ids(config, paths, self.deps.agent_name, any_status=True)
+        invited -= contact_room_ids(config, paths, name, any_status=True)
+        try:
+            return frozenset(
+                room_id for room_id in invited if not is_contact_room(paths, room_id, include_unaccepted_inbound=False)
+            )
+        except (OSError, ValueError):
+            self._logger().warning("invited_contact_room_filter_failed", exc_info=True)
+            return invited
 
     async def _invited_room_ids_after_joined_invites(self) -> frozenset[str]:
         """Return invited rooms once every pending invite this client already joined is persisted.
@@ -743,9 +749,15 @@ class BotRoomLifecycle:
             await self._forget_pending_room_invite(room.room_id, expected_sender=sender)
 
     async def _is_contact_room(self, room_id: str) -> bool:
-        """Return whether a contact this agent has or had uses the room."""
+        """Return whether contact handling owns this bot's use of the room, or cannot be ruled out."""
         config, paths, name = self._config(), self.deps.runtime_paths, self.deps.agent_name
-        return room_id in await asyncio.to_thread(contact_room_ids, config, paths, name, any_status=True)
+        try:
+            if room_id in await asyncio.to_thread(contact_room_ids, config, paths, name, any_status=True):
+                return True
+            return await asyncio.to_thread(is_contact_room, paths, room_id, include_unaccepted_inbound=False)
+        except (OSError, ValueError):
+            self._logger().warning("contact_room_invite_check_failed", room_id=room_id, exc_info=True)
+            return True
 
     async def _join_current_invitation(self, room_id: str, sender: str) -> bool:
         """Authorize a new join at the point Nio takes command ownership."""
@@ -821,6 +833,8 @@ class BotRoomLifecycle:
             # The synced list decides, so a removal handled since the listing was read keeps the bot out.
             if self._client_has_joined_room(room_id) or parent is None or room_id not in parent.children:
                 return
+            if await self._is_contact_room(room_id):
+                return
             # Kept as an accepted invitation is, and before the join, so a cleanup pass meanwhile never leaves it.
             await self._remember_invited_room(room_id)
             joined = await self._join_room_with_decrypt_notice_fence(room_id)
@@ -848,6 +862,8 @@ class BotRoomLifecycle:
         except TimeoutError:
             return False
         try:
+            if await self._is_contact_room(room_id):
+                return False
             client = self._client()
             for parent_id in parent_ids:
                 parent = client.rooms.get(parent_id)

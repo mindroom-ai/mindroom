@@ -167,7 +167,7 @@ class AgentTools:
 
         ``deferred`` limits which authored deferred toolkits attach, and None attaches all of them; deferred toolkits
         marked ``initial`` always attach. ``room_tools`` keeps the toolkits that need a room, and ``portable_search``
-        adds the deferred-tool search when anything defers.
+        adds the deferred-tool search when a toolkit defers to tool search.
         Which candidates a build actually offers also depends on filters and construction, which the build owns.
         """
         deferred_entries = [entry for entry in self._available_authored() if entry.defer]
@@ -190,7 +190,7 @@ class AgentTools:
             for entry in self._visible_authored(attached)
         ]
         injected = list(self.facts.injected)
-        if portable_search and deferred_names:
+        if portable_search and any(entry.defer is True for entry in deferred_entries):
             injected.append("dynamic_tools")
         names = [entry.name for entry in entries]
         for tool_name in injected:
@@ -285,16 +285,18 @@ def offered_without_room(tool_name: str, function_name: str) -> bool:
     return functions is None or function_name in functions
 
 
-def room_turn_offers(config: Config, agent_name: str, tool_name: str) -> bool:
-    """Return whether a room turn of ``agent_name`` offers the built-in ``tool_name``.
+def room_turn_offers(config: Config, agent_name: str, tool_name: str, *, include_code_mode_only: bool = True) -> bool:
+    """Return whether a room turn can offer the built-in ``tool_name``.
 
-    Invalid tool settings offer nothing.
+    Invalid tool settings offer nothing. Set ``include_code_mode_only`` to False to ignore Code Mode-only candidates.
     """
     try:
         candidates = resolve_agent_tools(config, agent_name, builtin_tool_registry()).candidates()
     except ValueError:
         return False
-    return any(entry.name == tool_name for entry in candidates)
+    return any(
+        entry.name == tool_name and (include_code_mode_only or entry.defer != "code_mode") for entry in candidates
+    )
 
 
 def resolve_agent_tools(config: Config, agent_name: str, tools: ToolRegistry) -> AgentTools:

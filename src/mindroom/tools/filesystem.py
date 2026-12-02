@@ -80,6 +80,7 @@ def with_view_file_hint(
     if views is None or not any(
         function.name == "view_file" and function.registered_toolkit == "attachments"
         for toolkit in toolkits
+        if toolkit.model_visible
         for function in toolkit.functions
     ):
         return list(toolkits)

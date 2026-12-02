@@ -1525,6 +1525,30 @@ def test_strict_audits_zoned_room_overrides(
     assert (blocked[site]["purpose"], blocked[site]["destination"]) == (purpose, "models.cloud")
 
 
+def test_strict_audits_zoned_voice_stt_but_not_optional_normalization(tmp_path: Path) -> None:
+    """Each zone must permit STT, while the normalizer may fall back to the raw transcript."""
+    source = _audit_source()
+    source.pop("ai_policy")
+    source["models"]["cloud"].update(provider="openai", tags=["cloud"])
+    source["agents"]["mind"]["allow_ai_tags"] = ["local"]
+    source["teams"] = {"pair": {"display_name": "Pair", "role": "Help", "agents": ["mind"]}}
+    source["voice"] = {
+        "enabled": True,
+        "stt": {"model": "whisper-1", "tags": ["cloud"]},
+        "intelligence": {"model": "cloud"},
+    }
+
+    sites = {"agents.mind.voice.stt", "teams.pair.voice.stt"}
+    blocked = _primary_by_site(_strict_report(_write_config(tmp_path, source), exit_code=1, blocked_only=True))
+    assert set(blocked) == sites
+    assert {(row["purpose"], row["destination"]) for row in blocked.values()} == {("speech", "whisper-1")}
+
+    source["voice"]["stt"]["tags"] = ["local"]
+    allowed = _primary_by_site(_strict_report(_write_config(tmp_path, source)))
+    assert all(allowed[site]["verdict"] == "ALLOW" for site in sites)
+    assert allowed["voice.intelligence.model"]["destination"] == "models.cloud"
+
+
 def test_strict_audits_explicit_auto_flush_model_under_the_file_memory_agents_zone(tmp_path: Path) -> None:
     """The extractor runs as the file-memory agent even when the model is explicitly configured."""
     source = _audit_source()

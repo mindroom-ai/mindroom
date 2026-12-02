@@ -149,7 +149,9 @@ Use `ai_policy: {default: any, tool_tags: {gemini: [approved-cloud]}}` to tag AI
 
 This is an execution policy, not a data isolation boundary: another authorized agent reading Matrix history or a completed job or workflow report uses its own live zone.
 Zones don't label, redact, or filter saved data and don't track the ancestry of persisted jobs or histories; for strict data isolation use a separate room or instance.
-Call speech transport, router judgments, voice-message STT and voice intelligence, call-transcript notes, room topics, and shared background knowledge-base refreshes use global `ai_policy` only.
+Inbound Matrix voice messages apply the intersection of the zones of all agents and teams available to the sender in the room as well as global `ai_policy`.
+If `voice.stt` is blocked, the voice message is not processed; if only `voice.intelligence.model` is blocked, MindRoom uses the raw transcript.
+Call speech transport, router judgments, composer dictation, call-transcript notes, room topics, and shared background knowledge-base refreshes use global `ai_policy` only.
 Agent turns and tools inside a call still use the agent's zone.
 
 ## Splitting the Configuration Into Multiple Files

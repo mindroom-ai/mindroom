@@ -169,6 +169,13 @@ _SAVED_OUTPUT = "{storage}/agents/coder/workspace/mindroom_tool_outputs/board.pn
             image_bytes(),
             "Error: board.png is an image (image/png), not text.",
         ),
+        (
+            ["file", {"attachments": {"defer": "code_mode"}}],
+            "read_file",
+            "board.png",
+            image_bytes(),
+            "Error: board.png is an image (image/png), not text.",
+        ),
     ],
     ids=[
         "offered",
@@ -179,6 +186,7 @@ _SAVED_OUTPUT = "{storage}/agents/coder/workspace/mindroom_tool_outputs/board.pn
         "text-in-a-png",
         "no-attachments",
         "view-file-excluded",
+        "view-file-code-mode-only",
     ],
 )
 async def test_reading_an_image_says_so_and_names_view_file_when_it_can_open_it(

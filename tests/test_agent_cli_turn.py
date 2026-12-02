@@ -2421,7 +2421,7 @@ async def test_describe_without_function_resolves_singletons_and_dedups_overflow
         [_toolkit("eager", _named_tool("solo")), adapt_toolkit(Toolkit(name="big", tools=[big_fn]))],
     )
     catalog.add_deferred(_deferred_toolkit("attachments", [_named_tool("attachment")], loaded))
-    catalog.add_deferred(_deferred_toolkit("workflow", [_named_tool("run_workflow")], loaded))
+    catalog.add_deferred(_deferred_toolkit("workflow", [_named_tool("workflow_write")], loaded))
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
         catalog=catalog,
@@ -2433,13 +2433,19 @@ async def test_describe_without_function_resolves_singletons_and_dedups_overflow
             for toolkit, expected in (
                 ("eager", ("eager", "solo")),
                 ("attachments", ("attachments", "attachment")),
-                ("dynamic_workflow", ("workflow", "run_workflow")),
+                ("workflow", ("workflow", "workflow_write")),
             ):
                 op = ToolDescribeOperation(operation="tools.describe", toolkit=toolkit)
                 described = await owner.operation(window=window, operation=op)
                 assert (described["toolkit"], described["function"]) == expected
                 assert "output_schema" not in described
                 assert "returns" not in described
+
+            with pytest.raises(CliOperationError, match=r"^No toolkit 'dynamic_workflow'$"):
+                await owner.operation(
+                    window=window,
+                    operation=ToolDescribeOperation(operation="tools.describe", toolkit="dynamic_workflow"),
+                )
 
             short = await owner.operation(
                 window=window,
