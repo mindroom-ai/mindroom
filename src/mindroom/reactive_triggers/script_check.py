@@ -13,6 +13,7 @@ from mindroom.reactive_triggers.models import (
     ScriptCheckCheckpoint,
     TriggerEvent,
 )
+from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id
 from mindroom.script_runs.manager import (
     unsupported_private_script_worker_scope_message,
@@ -30,6 +31,8 @@ if TYPE_CHECKING:
 _MAX_SCRIPT_CHECK_SOURCE_BYTES = 64 * 1024
 MAX_SCRIPT_CHECK_STATE_BYTES = 32 * 1024
 MAX_SCRIPT_CHECK_RESULT_BYTES = 64 * 1024
+MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS = 500
+SCRIPT_CHECK_TOOL_SIGNATURE_ERROR = "Use tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs)."
 _SCRIPT_CHECK_EVENT_KIND = "script_check.match"
 
 _ENVELOPE_STR_LIMITS = {"title": 500, "summary": 2000, "text": 8000, "actor": 256, "dedupe_key": 256}
@@ -38,6 +41,27 @@ _ENVELOPE_KEYS = frozenset(_ENVELOPE_STR_LIMITS) | {"data"}
 
 def _reject(msg: str) -> NoReturn:
     raise ValueError(msg)
+
+
+def parse_script_check_tool_target(args: tuple[object, ...]) -> tuple[str, str]:
+    """Resolve the positional target of a script_check tool call."""
+    match args:
+        case (str(target),):
+            toolkit, _, function = target.rpartition(".")
+        case (str(toolkit), str(function)):
+            pass
+        case _:
+            _reject(SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)
+    if not toolkit.strip() or not function.strip():
+        _reject(SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)
+    return toolkit, function
+
+
+def sanitize_script_check_error_message(message: str | None) -> str | None:
+    """Redact and bound a private tick diagnostic before it is stored or logged."""
+    if message is None or not (text := message.strip()):
+        return None
+    return redact_sensitive_text(text, max_length=MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS)
 
 
 def validate_script_check_source(source_bytes: bytes) -> tuple[str, str]:
@@ -58,6 +82,7 @@ def validate_script_check_source(source_bytes: bytes) -> tuple[str, str]:
         msg = f"Invalid Python syntax in script_check source: {exc}"
         raise ValueError(msg) from exc
     _validate_check_function(tree)
+    _validate_tool_calls(tree)
     return source_text, hashlib.sha256(source_bytes).hexdigest()
 
 
@@ -74,6 +99,103 @@ def _validate_check_function(tree: ast.Module) -> None:
         case ast.FunctionDef(args=args):
             if args.posonlyargs or args.args or any(d is None for d in args.kw_defaults):
                 _reject("script_check check() must take no required or positional arguments; use global tool()/state")
+
+
+@dataclass(slots=True)
+class _ToolScope:
+    parent: _ToolScope | None = None
+    class_body: bool = False
+    walrus_scope: _ToolScope | None = None
+    bound: bool = False
+    global_tool: bool = False
+
+    def shadows_tool(self, module: _ToolScope) -> bool:
+        if self.bound:
+            return True
+        parent = module if self.global_tool and self is not module else self.parent
+        return parent is not None and parent.shadows_tool(module)
+
+
+def _validate_tool_calls(tree: ast.Module) -> None:  # noqa: C901 - lexical-scope AST walk
+    module = _ToolScope()
+    calls: list[tuple[ast.Call, _ToolScope]] = []
+
+    def visit(node: ast.AST, scope: _ToolScope) -> None:  # noqa: C901, PLR0912 - AST dispatch
+        # Class locals are visible in the class body, but are not captured by nested scopes.
+        parent = scope.parent if scope.class_body else scope
+        match node:
+            case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.Lambda() | ast.ClassDef():
+                body = {node.body} if isinstance(node, ast.Lambda) else set(node.body)
+                if not isinstance(node, ast.Lambda) and node.name == "tool":
+                    scope.bound = True
+                inner = _ToolScope(parent, class_body=isinstance(node, ast.ClassDef))
+                if not isinstance(node, ast.ClassDef):
+                    inner.bound = any(
+                        arg.arg == "tool" for arg in ast.iter_child_nodes(node.args) if isinstance(arg, ast.arg)
+                    )
+                # Decorators, defaults and bases are evaluated in the enclosing scope.
+                for child in ast.iter_child_nodes(node):
+                    visit(child, inner if child in body else scope)
+                return
+            case ast.ListComp() | ast.SetComp() | ast.DictComp() | ast.GeneratorExp():
+                first, *rest = node.generators
+                visit(first.iter, scope)
+                inner = _ToolScope(parent, walrus_scope=scope.walrus_scope or scope)
+                for child in (first.target, *first.ifs, *rest):
+                    visit(child, inner)
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, ast.expr):
+                        visit(child, inner)
+                return
+            case ast.NamedExpr(target=ast.Name(id="tool"), value=value):
+                (scope.walrus_scope or scope).bound = True
+                visit(value, scope)
+                return
+            case (
+                ast.Name(id="tool", ctx=ast.Store() | ast.Del())
+                | ast.ExceptHandler(name="tool")
+                | ast.MatchAs(name="tool")
+                | ast.MatchStar(name="tool")
+                | ast.MatchMapping(rest="tool")
+            ):
+                scope.bound = True
+            case ast.alias(name=name, asname=alias) if (alias or name.partition(".")[0]) == "tool":
+                scope.bound = True
+            case ast.Global(names=names) if "tool" in names:
+                scope.global_tool = True
+            case ast.Call(func=ast.Name(id="tool")):
+                calls.append((node, scope))
+        for child in ast.iter_child_nodes(node):
+            visit(child, scope)
+
+    visit(tree, module)
+    for call, scope in calls:
+        if not scope.shadows_tool(module) and not any(isinstance(arg, ast.Starred) for arg in call.args):
+            _validate_tool_call_signature(call)
+
+
+def _validate_tool_call_signature(call: ast.Call) -> None:
+    message = f"Line {call.lineno}: {SCRIPT_CHECK_TOOL_SIGNATURE_ERROR}"
+    match call.args:
+        case [ast.Constant(value=value)]:
+            try:
+                parse_script_check_tool_target((value,))
+            except ValueError as exc:
+                msg = (
+                    f"{message} Single-function action tools repeat the name: "
+                    "tool('thread_tags', 'thread_tags', ...) or tool('thread_tags.thread_tags', ...)."
+                )
+                raise ValueError(msg) from exc
+        case [_]:
+            pass  # A dynamic target is validated at runtime.
+        case [_, _]:
+            if any(
+                isinstance(arg, ast.Constant) and not (isinstance(arg.value, str) and arg.value.strip())
+                for arg in call.args
+            ):
+                _reject(message)
+        case _:
+            _reject(message)
 
 
 def _ensure_json_str_keys(value: object, *, label: str) -> None:
@@ -185,6 +307,7 @@ def script_check_health_summary(checkpoint: ScriptCheckCheckpoint | None) -> dic
     return {
         "consecutive_errors": checkpoint.consecutive_errors,
         "last_error_code": checkpoint.last_error_code,
+        "last_error_message": checkpoint.last_error_message,
         "last_run_at": checkpoint.last_run_at,
     }
 
@@ -409,6 +532,7 @@ from mindroom.script_runs.transport import ScriptGatewayTransport
 from mindroom.script_sdk import MindRoomTools
 
 _MODULE_LOAD_TOOL_ERROR = {SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR!r}
+_TOOL_SIGNATURE_ERROR = {SCRIPT_CHECK_TOOL_SIGNATURE_ERROR!r}
 _AGENT_ERROR = {SCRIPT_CHECK_AGENT_ERROR!r}
 """
     + """\
@@ -427,8 +551,15 @@ def _main():
     in_check, tools = False, MindRoomTools(http_timeout_seconds=10.0, poll_interval_seconds=0.1)
     state = _CheckState(initial_state)
 
-    def tool(toolkit_name, function_name, /, **arguments):
+    def tool(*args, **arguments):
         if not in_check: raise RuntimeError(_MODULE_LOAD_TOOL_ERROR)
+        if len(args) == 1 and isinstance(args[0], str):
+            toolkit_name, _, function_name = args[0].rpartition(".")
+        elif len(args) == 2 and all(isinstance(arg, str) for arg in args):
+            toolkit_name, function_name = args
+        else:
+            raise RuntimeError(_TOOL_SIGNATURE_ERROR)
+        if not toolkit_name.strip() or not function_name.strip(): raise RuntimeError(_TOOL_SIGNATURE_ERROR)
         return tools.call(toolkit_name, function_name, **arguments)
 
     def agent(*_args, **_kwargs):

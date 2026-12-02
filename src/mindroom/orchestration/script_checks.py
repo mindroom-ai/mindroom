@@ -26,6 +26,7 @@ from mindroom.reactive_triggers.script_check import (
     SCRIPT_CHECK_BOOTSTRAP_SOURCE,
     check_script_check_access,
     is_owner_joined_in_state,
+    sanitize_script_check_error_message,
 )
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckTickOutcome, ScriptCheckTickRunner
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError, ScriptRuntimeNotReadyError
@@ -44,6 +45,8 @@ from mindroom.tool_system.worker_routing import (
 )
 
 if TYPE_CHECKING:
+    from typing import Literal
+
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
@@ -118,6 +121,25 @@ async def _retire_and_prune(
         raise
 
 
+def _tail_excerpt(output: str) -> str | None:
+    return next((line for line in reversed(output.splitlines()) if line.strip()), None)
+
+
+def _failed_tick(
+    code: str,
+    message: str | None,
+    *,
+    run_id: str,
+    status: Literal["error", "unauthorized"] = "error",
+) -> ScriptCheckTickOutcome:
+    return ScriptCheckTickOutcome(
+        status=status,
+        run_id=run_id,
+        error_code=code,
+        error_message=sanitize_script_check_error_message(message),
+    )
+
+
 def _evaluate_outcome(
     run_id: str,
     slot: ScriptCheckTickSlot,
@@ -141,7 +163,14 @@ def _evaluate_outcome(
         else "nonzero_exit"
     )
     if error_code is not None:
-        return ScriptCheckTickOutcome(status="error", run_id=run_id, error_code=error_code)
+        raw_error = slot.error
+        if error_code in {"approval_required", "tool_denied"}:
+            raw_error = slot.denial_error or raw_error
+        elif error_code == "timeout":
+            raw_error = raw_error or "Script check exceeded its time limit."
+        elif error_code in {"process_exited_without_result", "nonzero_exit"} and final is not None:
+            raw_error = raw_error or final.error or _tail_excerpt(final.output)
+        return _failed_tick(error_code, raw_error, run_id=run_id)
     return ScriptCheckTickOutcome(
         status="ok",
         run_id=run_id,
@@ -336,7 +365,7 @@ class _ScriptCheckRunner:
             owner_user_id=rule.owner_user_id,
             require_placement=source_spec.requires_placement,
         ):
-            return ScriptCheckTickOutcome(status="unauthorized", error_code=failure.code)
+            return _failed_tick(failure.code, failure.message, run_id=run_id, status="unauthorized")
         manager, agent_bot = self.manager_provider(), self.bots().get(source_spec.agent)
         if manager is None or not (agent_bot and agent_bot.running and agent_bot.client):
             return ScriptCheckTickOutcome(status="deferred", error_code="runtime_unavailable")
@@ -353,13 +382,13 @@ class _ScriptCheckRunner:
     ) -> ScriptCheckTickOutcome:
         run_id = run.run_id
         if hashlib.sha256(slot.source.encode("utf-8")).hexdigest() != run.source_digest:
-            return ScriptCheckTickOutcome(status="error", run_id=run_id, error_code="script_error")
+            return _failed_tick("script_error", "script_check source digest mismatch.", run_id=run_id)
         try:
             await run_coroutine_until_complete(asyncio.to_thread(manager.store.create_run, run))
             try:
                 output = await run_monty_script_check(run, slot.source, slot.initial_state, self.broker)
-            except MontyScriptCheckUnavailableError:
-                return ScriptCheckTickOutcome(status="error", run_id=run_id, error_code="monty_unavailable")
+            except MontyScriptCheckUnavailableError as exc:
+                return _failed_tick("monty_unavailable", str(exc), run_id=run_id)
             except MontyScriptCheckError as exc:
                 slot.error = str(exc)
             else:
@@ -409,15 +438,14 @@ class _ScriptCheckRunner:
             raise
         if not done:
             await self._revoke_and_cleanup(manager, run_id, reason=MAX_RUNTIME_EXCEEDED, launch_task=launch_task)
-            return ScriptCheckTickOutcome(status="error", run_id=run_id, error_code="launch_timeout")
+            return _failed_tick("launch_timeout", "Script check worker launch timed out.", run_id=run_id)
         try:
             await launch_task
         except ScriptRuntimeNotReadyError:
             return ScriptCheckTickOutcome(status="deferred", run_id=run_id, error_code="runtime_unavailable")
         except ScriptRunManagerError as exc:
-            logger.warning("script_check launch failed", trigger_id=rule.trigger_id, run_id=run_id, error=str(exc))
             await self._revoke_and_cleanup(manager, run_id, reason=OWNER_CANCELLATION)
-            return ScriptCheckTickOutcome(status="error", run_id=run_id, error_code="launch_failed")
+            return _failed_tick("launch_failed", str(exc), run_id=run_id)
         return None
 
     async def _wait_for_tick(
@@ -459,7 +487,7 @@ class _ScriptCheckRunner:
                 timeout=min(_PREPARE_TIMEOUT_SECONDS, float(timeout_seconds)),
             )
         except TimeoutError:
-            return ScriptCheckTickOutcome(status="error", run_id=run_id, error_code="timeout")
+            return _failed_tick("timeout", "Script check preparation timed out.", run_id=run_id)
         if isinstance(prepared, ScriptCheckTickOutcome):
             return prepared
         manager, context, source_spec = prepared

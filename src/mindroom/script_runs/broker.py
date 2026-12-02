@@ -114,9 +114,10 @@ _INDETERMINATE_ERROR = {
     "message": "The call was accepted, but its terminal result cannot be determined safely.",
     "retryable": False,
 }
+_REVOKED_GRANT_MESSAGE = "The requested tool is no longer available to this script run."
 _REVOKED_GRANT_ERROR = {
     "kind": "capability_revoked",
-    "message": "The requested tool is no longer available to this script run.",
+    "message": _REVOKED_GRANT_MESSAGE,
     "retryable": False,
 }
 _INVALID_RESULT_ERROR = {
@@ -244,6 +245,7 @@ class ScriptCheckTickSlot:
     error: str | None = None
     approval_denied: bool = False
     tool_denied: bool = False
+    denial_error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -541,8 +543,8 @@ class ScriptToolBroker:
             raise ScriptBrokerAuthenticationError(_CALL_UNAVAILABLE)
         try:
             return await self._execute_trusted_call(ScriptToolCallRequest(run.run_id, call_id, grant, arguments))
-        except (ScriptCapabilityError, ScriptBrokerAuthenticationError):
-            self._mark_script_check_tool_denied(run.run_id)
+        except (ScriptCapabilityError, ScriptBrokerAuthenticationError) as exc:
+            self._mark_script_check_tool_denied(run.run_id, reason=str(exc))
             raise
 
     async def _execute_trusted_call(self, request: ScriptToolCallRequest) -> ScriptCallRecord:
@@ -596,12 +598,14 @@ class ScriptToolBroker:
         """Return whether an active script_check tick runner currently owns *run_id*."""
         return run_id in self._check_ticks
 
-    def _mark_script_check_tool_denied(self, run_id: str, *, when: bool = True) -> None:
+    def _mark_script_check_tool_denied(self, run_id: str, *, when: bool = True, reason: str | None = None) -> None:
         if not when:
             return
         slot = self._check_ticks.get(run_id)
         if slot is not None and not slot.approval_denied:
             slot.tool_denied = True
+            if reason is not None and slot.denial_error is None:
+                slot.denial_error = reason
 
     def _authenticate_script_check(self, run_id: str, authorization: str | None) -> ScriptCheckTickSlot:
         run = self.authenticate(run_id, authorization)
@@ -683,7 +687,7 @@ class ScriptToolBroker:
                 try:
                     durable_run = await asyncio.to_thread(self.store.require_call_dispatch_allowed, call.run_id)
                 except ScriptCapabilityError:
-                    self._mark_script_check_tool_denied(call.run_id)
+                    self._mark_script_check_tool_denied(call.run_id, reason=_REVOKED_GRANT_MESSAGE)
                     return await self._publish_async(
                         call,
                         state=ScriptCallState.FAILED,
@@ -737,10 +741,11 @@ class ScriptToolBroker:
                     or isinstance(result.error, ToolApprovalScriptError)
                     or (isinstance(result.value, ToolOutcome) and result.value.refused_by is not None)
                 )
-                self._mark_script_check_tool_denied(run.run_id, when=tool_refused)
+                message = sanitize_failure_text(result.failure_text)
+                self._mark_script_check_tool_denied(run.run_id, when=tool_refused, reason=message)
                 error = {
                     "kind": "approval_denied" if result.status == "denied" else "tool_failure",
-                    "message": sanitize_failure_text(result.failure_text),
+                    "message": message,
                     "retryable": False,
                 }
                 if metadata is not None and metadata.get("not_started") is True:
@@ -753,7 +758,7 @@ class ScriptToolBroker:
         except asyncio.CancelledError:
             raise
         except _CurrentGrantRevokedError:
-            self._mark_script_check_tool_denied(run.run_id)
+            self._mark_script_check_tool_denied(run.run_id, reason=_REVOKED_GRANT_MESSAGE)
             return await self._publish_async(call, state=ScriptCallState.FAILED, error=_REVOKED_GRANT_ERROR)
         except _InvalidToolResultError:
             return await self._publish_async(
@@ -763,13 +768,15 @@ class ScriptToolBroker:
                 metadata=metadata,
             )
         except (TypeError, ValueError) as exc:
-            self._mark_script_check_tool_denied(run.run_id, when=isinstance(exc, _AuthorityMismatchError))
+            message = sanitize_failure_text(failure_text(exc))
+            authority_mismatch = isinstance(exc, _AuthorityMismatchError)
+            self._mark_script_check_tool_denied(run.run_id, when=authority_mismatch, reason=message)
             return await self._publish_async(
                 call,
                 state=ScriptCallState.FAILED,
                 error={
                     "kind": "call_rejected",
-                    "message": sanitize_failure_text(failure_text(exc)),
+                    "message": message,
                     "retryable": False,
                 },
             )
@@ -1069,8 +1076,9 @@ async def _request_approval(runtime_resolver: ScriptRuntimeResolver, **request: 
 
 
 def _deny_script_check_approval(tick_slot: ScriptCheckTickSlot | None, reason: str) -> ToolApprovalDecision:
-    if tick_slot is not None:
+    if tick_slot is not None and not tick_slot.approval_denied:
         tick_slot.approval_denied = True
+        tick_slot.denial_error = reason
     return ToolApprovalDecision(approved=False, reason=reason)
 
 
