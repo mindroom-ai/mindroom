@@ -93,9 +93,10 @@ jobs:
           # tests/conftest.py collects only the test files whose path hashes to this 1-based shard.
           MINDROOM_TEST_SHARD: ${{ matrix.shard }}
         run: |
+          # -n auto counts only physical cores, underutilizing hyperthreaded fallback runners.
           # Ubuntu's AppArmor profile permits the installed Chrome sandbox.
           MINDROOM_TEST_BROWSER_EXECUTABLE="$(command -v google-chrome)" \
-            uv run pytest
+            uv run pytest -n logical
 
       # Guards Python 3.14 regressions where synchronous tools could execute successfully and then be recorded as failed during cleanup,
       # and where sandboxed tools lost argument validation behind the output-file wrapper.
