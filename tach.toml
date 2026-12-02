@@ -15572,6 +15572,7 @@ depends_on = [
     "mindroom.history.summary_message",
     "mindroom.history.types",
     "mindroom.hooks",
+    "mindroom.hooks.enrichment",
     "mindroom.llm",
     "mindroom.session_storage.summary_rows",
     "mindroom.usage.storage",

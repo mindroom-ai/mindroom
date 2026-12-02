@@ -71,7 +71,12 @@ from mindroom.hooks import (
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import File, Image
 from mindroom.llm.messages import EMPTY_META, Message, MessageMeta, is_consumable_runtime_event
-from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE
+from mindroom.llm.prompt_cache import (
+    ELASTIC_PROMPT_CACHE,
+    FIXED_5M_PROMPT_CACHE,
+    PromptCacheState,
+    PromptCacheStatus,
+)
 from mindroom.llm.provider import (
     Capabilities,
     ModelRequest,
@@ -86,6 +91,7 @@ from mindroom.media_inputs import MediaInputs
 from mindroom.model_usage import message_context_tokens
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
+from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.response_turn import TurnSinks
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
@@ -2858,6 +2864,114 @@ async def test_mid_turn_tier1_prunes_only_stored_results_and_skips_guarded_turns
         assert any(m.tool_call_id == "live" and m.content == "pong" and not m.from_history for m in after)
         stored = next(m for run in saved.runs for m in run.messages if m.id == "old-result")
         assert stored.content == raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("surface", "cache", "cache_label"),
+    [
+        (
+            "standard",
+            PromptCacheState(status=PromptCacheStatus.WARM, reason="warm", policy=FIXED_5M_PROMPT_CACHE),
+            "warm (5m TTL)",
+        ),
+        (
+            "deferred",
+            PromptCacheState(status=PromptCacheStatus.WARM, reason="warm", policy=ELASTIC_PROMPT_CACHE),
+            "warm (elastic",
+        ),
+        ("standard", PromptCacheState(status=PromptCacheStatus.COLD, reason="idle_expired"), "cold"),
+        ("absent", PromptCacheState(status=PromptCacheStatus.COLD, reason="idle_expired"), None),
+        ("auto-disabled", PromptCacheState(status=PromptCacheStatus.COLD, reason="idle_expired"), None),
+    ],
+    ids=["fixed-ttl", "deferred-elastic", "cold", "no-tool", "auto-disabled"],
+)
+async def test_context_gauge_is_append_only_and_rearms_after_a_fold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+    surface: str,
+    cache: PromptCacheState,
+    cache_label: str | None,
+) -> None:
+    config, paths = _config(tmp_path, enabled=surface != "auto-disabled", context_window=48_000)
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.threshold_tokens = 20_000
+    config.memory.backend = "none"
+    config.agents["test_agent"].tools = {
+        "standard": ["calculator", "compact_context"],
+        "deferred": ["calculator", {"compact_context": {"defer": True}}],
+        "absent": ["calculator"],
+        "auto-disabled": ["calculator", "compact_context"],
+    }[surface]
+
+    def calc(call_id: str) -> dict[str, Any]:
+        return tool_call("calculate", call_id, action="add", a=1, b=2)
+
+    def notices(request: ModelRequest) -> list[Message]:
+        return [
+            m for m in request.messages if m.meta.runtime_event == "notice" and 'key="context_budget"' in str(m.content)
+        ]
+
+    async def inspect_prefix() -> None:
+        first, second = model.requests
+        assert second.messages[: len(first.messages)] == first.messages
+        if cache_label is not None:
+            [notice] = notices(second)
+            assert second.messages[-1] is notice
+            assert second.messages[-2].role == "tool"
+            wire = format_claude_messages(
+                second.messages,
+                append_trailing_user_message=True,
+                earlier_thinking=False,
+                provider="anthropic",
+            )
+            assert [block["type"] for block in wire.messages[-1]["content"]] == ["tool_result", "text"]
+
+    fold_call = (
+        tool_call("call_tool", "fold", name="compact_context", arguments={})
+        if surface == "deferred"
+        else tool_call("compact_context", "fold")
+    )
+    turns = [
+        calls(calc("one")),
+        [Await(inspect_prefix), *calls(calc("two"))],
+        calls(calc("never-fold") if surface == "absent" else fold_call),
+        calls(calc("three")),
+        answer("Done"),
+    ]
+    model = ScriptedModel(turns)
+    install_model_providers(monkeypatch, {"default": model})
+    sizes_after_tools: list[ModelRequest] = []
+
+    def size(_self: RequestSizer, request: ModelRequest, **_kwargs: object) -> RequestSize:
+        after_tool = any(m.role == "tool" and not m.from_history for m in request.messages)
+        if after_tool:
+            sizes_after_tools.append(request)
+        return RequestSize(10_000 if after_tool else 9_999, reported=False, cache=cache)
+
+    monkeypatch.setattr(RequestSizer, "size", size)
+    runtime, _observed = _observed_compaction_hooks(config, paths)
+    turn = make_turn_context("test_agent", session_id=runtime.session_id)
+    ctx = replace(turn, execution_identity=runtime.execution_identity)
+    with tool_runtime_context(runtime):
+        result = await ai_response(ctx, paths, config)
+    assert result.text.endswith("Done")
+    seen = [notices(request) for request in model.requests]
+    if cache_label is None:
+        assert not any(seen)
+        if surface == "auto-disabled":
+            assert len(sizes_after_tools) == 1  # Only the requested fold, not the gauge, sizes the request.
+    else:
+        assert [len(messages) for messages in seen] == [0, 1, 1, 0, 1]
+        assert seen[1][0] == seen[2][0]
+        assert seen[1][0].id != seen[4][0].id
+        for notice in (seen[1][0], seen[4][0]):
+            assert "~10,000 / 20,000 tokens (50% of auto-compaction trigger; limit 47,500)" in str(notice.content)
+            assert f"Prompt cache: {cache_label}" in str(notice.content)
+            assert "compact_context(focus=...)" in str(notice.content)
+        [summary] = summary_calls.inputs
+        assert "context_budget" not in summary
 
 
 @pytest.mark.asyncio
