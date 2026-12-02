@@ -190,6 +190,16 @@ class ExtensionBrowserController:
                 self._pending_bind_chrome_tab_id = None
                 self._pending_page_future = None
 
+    async def activate_tab(self, target_id: str) -> None:
+        """Activate the underlying Chrome tab and window for ``target_id`` when attached."""
+        chrome_tab_id = self._target_id_to_chrome_tab.get(target_id)
+        if chrome_tab_id is None or self.relay is None:
+            return
+        try:
+            await self.relay.activate_tab(chrome_tab_id)
+        except ExtensionRPCError as exc:
+            raise PlaywrightBrowserError(str(exc)) from exc
+
     async def close_unattached_tab(self, target_id: str) -> bool:
         """Close an unattached tab directly without attaching the Chrome debugger."""
         chrome_tab_id = self.unattached_tab_ids.pop(target_id, None)

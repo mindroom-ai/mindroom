@@ -98,6 +98,7 @@ class ScriptCheckSummary:
     last_run_at: int | None = None
     consecutive_errors: int | None = None
     last_error_code: str | None = None
+    last_error_message: str | None = None
 
 
 @dataclass(frozen=True)
@@ -514,6 +515,7 @@ def _build_trigger_row(
                 ),
                 consecutive_errors=checkpoint.consecutive_errors if can_manage and checkpoint is not None else None,
                 last_error_code=checkpoint.last_error_code if can_manage and checkpoint is not None else None,
+                last_error_message=checkpoint.last_error_message if can_manage and checkpoint is not None else None,
             )
         source_id = (
             record.source.source_id if not redacted and isinstance(record.source, ExternalEventSourceSpec) else None

@@ -8,7 +8,7 @@ Run `mindroom-agent python` in an eligible [standard-mode or minimal-mode](#stan
 | Mode | Tool or command | Calls MindRoom tools | Lifetime and replay | Use when |
 | --- | --- | --- | --- | --- |
 | Code mode (inline Python) | `mindroom-agent python` in `shell` | Yes, through the current shell's CLI grant | Lives with the shell command; no durable replay | Batch and filter tool results for the current reply |
-| [Code mode (Monty sandbox)](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) | `code_mode` | Yes, eligible non-shell, non-approval tools offered in the current native run | Fresh Monty sandbox per call; 30s Python compute limit; no saved state | Batch and filter tool results in one reply without shell access |
+| [Code mode (Monty sandbox)](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) | `code_mode` | Yes, eligible non-shell, non-approval tools offered in the current native run | Fresh Monty sandbox per call; 30s Python compute limit; in-memory JSON `state` persists within the turn | Batch and filter tool results in one reply without shell access |
 | [Sandboxed Python](https://docs.mindroom.chat/tools/execution-and-coding/#python_sandbox) | `python_sandbox` | No | Fresh sandbox per call; no saved state | Parse or compute on data already in hand without shell access |
 | [Scheduled Python checks](https://docs.mindroom.chat/external-triggers/#scheduled-python-checks-actionwatch_script) | `triggers_write(action="watch_script")` | Yes, through the check's permitted tools | Fresh `check()` each tick; JSON `state` persists across ticks and restarts | Poll on a schedule and wake an agent only when needed |
 | [Durable workflows](https://docs.mindroom.chat/tools/workflows/) | `workflow` | Yes, including agent calls through the workflow SDK | Resumes after interruption and reuses saved calls | Orchestrate multiple steps or agents without repeating saved calls |
@@ -175,11 +175,13 @@ For shared CLI call budgets, receipt limits, and shell lifetimes, see [Approvals
 
 ## Shell-Free Code Mode (`code_mode`)
 
-Unlike `mindroom-agent python`, [`code_mode(code)`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) runs each snippet in a fresh Monty sandbox without a shell grant.
+Unlike `mindroom-agent python`, [`code_mode(code, reset_state=False)`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) runs each snippet in a fresh Monty sandbox without a shell grant.
 The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
 Discover tools with `list_tools()`, `search_tools()`, or `describe_tool()`, call one with `tool("toolkit.function", **arguments)`, or call several concurrently with `batch()`.
 Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct shell or filesystem access.
 The guest catalog excludes the `shell` and `filesystem` toolkits, approval-gated tools, and tools that wait for human input.
+An in-memory JSON-serializable `state` dict persists across calls within the current turn and resets when the turn finishes or pauses for approval (pass `reset_state=True` to start a call with an empty dict).
+Media returned by successful inner tool calls attaches natively to the `code_mode` result.
 Nested calls leave summaries in history, not their arguments or raw results.
 
 ### Keep Toolkit Schemas Out Of Standard Requests

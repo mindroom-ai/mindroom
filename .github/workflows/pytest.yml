@@ -18,14 +18,14 @@ jobs:
   test:
     # The 3.13 full suite is split by test file into three shards so a lost runner loses only a third of the run.
     name: test (${{ matrix.python-version }}${{ matrix.shard && format(', shard {0}', matrix.shard) || '' }})
-    # 3.13 full-suite shards use ephemeral 8-vCPU AWS Spot only upstream with trusted code.
+    # 3.13 full-suite shards use ephemeral 16-vCPU AWS On-Demand runners only upstream with trusted code.
     # Fork runs, external PRs, and 3.14 use GitHub-hosted ubuntu-latest.
     runs-on: >-
       ${{
       matrix.python-version == '3.13' &&
       github.repository == 'mindroom-ai/mindroom' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      fromJSON('["self-hosted", "linux", "x64", "aws-8vcpu"]') ||
+      fromJSON('["self-hosted", "linux", "x64", "aws-16vcpu"]') ||
       'ubuntu-latest'
       }}
     timeout-minutes: 60
@@ -93,9 +93,10 @@ jobs:
           # tests/conftest.py collects only the test files whose path hashes to this 1-based shard.
           MINDROOM_TEST_SHARD: ${{ matrix.shard }}
         run: |
+          # -n auto counts only physical cores, underutilizing hyperthreaded fallback runners.
           # Ubuntu's AppArmor profile permits the installed Chrome sandbox.
           MINDROOM_TEST_BROWSER_EXECUTABLE="$(command -v google-chrome)" \
-            uv run pytest
+            uv run pytest -n logical
 
       # Guards Python 3.14 regressions where synchronous tools could execute successfully and then be recorded as failed during cleanup,
       # and where sandboxed tools lost argument validation behind the output-file wrapper.

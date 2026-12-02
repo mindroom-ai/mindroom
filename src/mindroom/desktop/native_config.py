@@ -55,7 +55,7 @@ MAX_JPEG_QUALITY = 95
 type NativeBrowserMode = Literal["extension", "profile", "cdp"]
 NATIVE_BROWSER_MODES = frozenset({"extension", "profile", "cdp"})
 _BROWSER_REQUIRED_KEYS = frozenset({"enabled", "executable_path", "user_data_dir", "timeout_seconds"})
-_BROWSER_OPTIONAL_KEYS = frozenset({"mode", "cdp_url", "profile_dir", "allow_private_networks"})
+_BROWSER_OPTIONAL_KEYS = frozenset({"mode", "cdp_url", "profile_dir", "allow_private_networks", "allow_loopback"})
 _BROWSER_ALLOWED_KEYS = _BROWSER_REQUIRED_KEYS | _BROWSER_OPTIONAL_KEYS
 _CDP_SCHEMES = frozenset({"http", "https", "ws", "wss"})
 _LOCAL_CDP_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -127,9 +127,10 @@ class NativeBrowserConfig:
     cdp_url: str | None = None
     profile_dir: Path | None = None
     allow_private_networks: bool = False
+    allow_loopback: bool = False
 
     def __post_init__(self) -> None:
-        """Validate browser mode, optional local CDP endpoint, and private-network flag."""
+        """Validate browser mode, optional local CDP endpoint, and network access flags."""
         if self.mode not in NATIVE_BROWSER_MODES:
             raise NativeConfigError(
                 "invalid_request",
@@ -139,6 +140,11 @@ class NativeBrowserConfig:
             raise NativeConfigError(
                 "invalid_request",
                 "Native desktop browser allow_private_networks must be a boolean.",
+            )
+        if not isinstance(self.allow_loopback, bool):
+            raise NativeConfigError(
+                "invalid_request",
+                "Native desktop browser allow_loopback must be a boolean.",
             )
         if self.cdp_url is not None:
             validate_local_cdp_url(self.cdp_url)
@@ -790,12 +796,6 @@ def _browser_from_payload(raw: object, *, validate_browser_paths: bool) -> Nativ
     profile_dir = _optional_absolute_path(browser_raw.get("profile_dir"), "browser profile_dir")
     if profile_dir is not None and (".." in profile_dir.parts or "\x00" in str(profile_dir)):
         raise NativeConfigError("invalid_request", "Native desktop browser profile_dir must be a clean absolute path.")
-    allow_private = browser_raw.get("allow_private_networks", False)
-    if not isinstance(allow_private, bool):
-        raise NativeConfigError(
-            "invalid_request",
-            "Native desktop browser allow_private_networks must be a boolean.",
-        )
     browser = NativeBrowserConfig(
         enabled=browser_enabled,
         executable_path=_optional_absolute_path(browser_raw.get("executable_path"), "browser executable_path"),
@@ -809,7 +809,8 @@ def _browser_from_payload(raw: object, *, validate_browser_paths: bool) -> Nativ
         mode=cast("NativeBrowserMode", raw_mode),
         cdp_url=cdp_url,
         profile_dir=profile_dir,
-        allow_private_networks=allow_private,
+        allow_private_networks=cast("bool", browser_raw.get("allow_private_networks", False)),
+        allow_loopback=cast("bool", browser_raw.get("allow_loopback", False)),
     )
     if validate_browser_paths and browser.executable_path is not None and not browser.executable_path.is_file():
         raise NativeConfigError("invalid_request", "Native desktop browser executable_path must be a file.")
@@ -840,6 +841,8 @@ def _browser_to_payload(browser: NativeBrowserConfig) -> dict[str, object]:
         payload["profile_dir"] = str(browser.profile_dir)
     if browser.allow_private_networks:
         payload["allow_private_networks"] = True
+    if browser.allow_loopback:
+        payload["allow_loopback"] = True
     return payload
 
 

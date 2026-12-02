@@ -15979,6 +15979,7 @@ path = "mindroom.reactive_triggers.script_check"
 depends_on = [
     "mindroom.approval.tool_approval",
     "mindroom.reactive_triggers.models",
+    "mindroom.redaction",
     "mindroom.requester_identity",
     "mindroom.script_runs.manager",
 ]
@@ -18030,6 +18031,7 @@ depends_on = [
     "mindroom.tool_system.call_record",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.invocation",
+    "mindroom.tool_system.media_transport",
     "mindroom.tool_system.progress",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_access",
@@ -18732,10 +18734,20 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.browser.cdp_session"
+depends_on = []
+visibility = [
+    "mindroom.browser.browser_ax_snapshot",
+    "mindroom.browser.cdp_targeting",
+    "mindroom.browser.page_snapshot",
+]
+
+[[modules]]
 path = "mindroom.browser.browser_ax_snapshot"
 depends_on = [
     "mindroom.browser.browser_dom_snapshot",
     "mindroom.browser.browser_snapshot_models",
+    "mindroom.browser.cdp_session",
 ]
 visibility = [
     "mindroom.browser.page_snapshot",
@@ -18750,7 +18762,10 @@ visibility = [
 
 [[modules]]
 path = "mindroom.browser.cdp_targeting"
-depends_on = ["mindroom.browser.page_forms"]
+depends_on = [
+    "mindroom.browser.cdp_session",
+    "mindroom.browser.page_forms",
+]
 visibility = [
     "mindroom.browser.page_act",
     "mindroom.browser.page_snapshot",
@@ -18763,6 +18778,7 @@ depends_on = [
     "mindroom.browser.browser_dom_snapshot",
     "mindroom.browser.browser_snapshot_models",
     "mindroom.browser.browser_state_diff",
+    "mindroom.browser.cdp_session",
     "mindroom.browser.cdp_targeting",
 ]
 visibility = [

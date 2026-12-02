@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import re
+import shutil
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -466,7 +469,14 @@ def _make_fake_relay_with_announced_tab() -> tuple[Any, Any, Any, list[tuple[str
         ) -> dict[str, Any]:
             _ = timeout_seconds
             rpc_calls.append((method, dict(params)))
-            res: dict[str, Any] = {"ok": True}
+            if method == "tabs.create":
+                tid = 8 + len(rpc_calls)
+                res = {
+                    "tabId": tid,
+                    "targetInfo": {"targetId": f"t-{tid}", "type": "page", "url": params.get("url", "about:blank")},
+                }
+            else:
+                res = {"ok": True}
             if on_response is not None:
                 on_response(res, None)
             return res
@@ -640,3 +650,139 @@ async def test_extension_e2e_cdp_ax_snapshot_shadow_dom_and_oopif_targeting(tmp_
     finally:
         await parent_runner.cleanup()
         await child_runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_extension_background_open_focus_emulation_no_focus_steal_and_explicit_focus(tmp_path: Path) -> None:
+    """Extension tabs open in background with focus emulation, never steal focus implicitly, and activate only on focus."""
+    # 1. ExtensionCDPRelay._cdp_create_target defaults active=False unless background is explicitly False; activate_tab sends tabs.activate.
+    relay, _peer, _session, rpc_calls = _make_fake_relay_with_announced_tab()
+    created_bg = await relay._handle_root_command("Target.createTarget", {"url": "https://bg.example"})
+    assert created_bg["targetId"]
+    assert rpc_calls[-1] == ("tabs.create", {"url": "https://bg.example", "active": False})
+
+    await relay._handle_root_command("Target.createTarget", {"url": "https://fg.example", "background": False})
+    assert rpc_calls[-1] == ("tabs.create", {"url": "https://fg.example", "active": True})
+
+    await relay.activate_tab(7)
+    assert rpc_calls[-1] == ("tabs.activate", {"tabId": 7})
+
+    # 2. Verify actual background.js behavior (focus emulation on attach, background tabs.create default, no focus steal on Page.bringToFront, explicit tabs.activate).
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        bg_js = Path(__file__).resolve().parents[1] / "src/mindroom/desktop/browser_extension/background.js"
+        harness = r"""
+const fs = require("fs"), vm = require("vm");
+const calls = { create: [], updateTab: [], updateWin: [], sendCmd: [] };
+const noop = () => {};
+const fakeEvent = () => ({ addListener: noop });
+const sandbox = {
+  TextEncoder, TextDecoder, URL, crypto, btoa, atob, setTimeout, clearTimeout,
+  setInterval: () => 0, clearInterval: noop, navigator: { userAgent: "Chrome/130" },
+  chrome: {
+    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} },
+    alarms: { get: async () => ({}), create: async () => {}, onAlarm: fakeEvent() },
+    debugger: {
+      attach: async () => {},
+      detach: async () => {},
+      sendCommand: async (d, method, params) => {
+        calls.sendCmd.push({ d, method, params });
+        if (method === "Target.getTargetInfo") return { targetInfo: { targetId: "t-" + d.tabId, type: "page" } };
+        return {};
+      },
+      onEvent: fakeEvent(), onDetach: fakeEvent(),
+    },
+    tabs: {
+      create: async (opts) => { calls.create.push(opts); return { id: 10 + calls.create.length, windowId: 1 }; },
+      update: async (id, opts) => { calls.updateTab.push({ id, opts }); return { id, windowId: 1 }; },
+      get: async (id) => ({ id, windowId: 1, url: "https://example.org" }),
+      query: async () => [],
+      remove: async () => {},
+      onCreated: fakeEvent(), onUpdated: fakeEvent(), onRemoved: fakeEvent(),
+    },
+    windows: { update: async (id, opts) => calls.updateWin.push({ id, opts }) },
+    runtime: {
+      getManifest: () => ({ version: "1.0.0" }),
+      connectNative: () => ({ onMessage: fakeEvent(), onDisconnect: fakeEvent(), postMessage: noop }),
+      sendMessage: async () => {},
+      onMessage: fakeEvent(), onStartup: fakeEvent(), onInstalled: fakeEvent(),
+    },
+  },
+};
+const src = fs.readFileSync(process.argv[1], "utf8");
+vm.runInNewContext(src + "\n;globalThis.__handleRpc = handleRpc;", sandbox);
+(async () => {
+  const bg = await sandbox.__handleRpc("tabs.create", { url: "https://bg.example" });
+  const fg = await sandbox.__handleRpc("tabs.create", { url: "https://fg.example", active: true });
+  await sandbox.__handleRpc("debugger.sendCommand", { tabId: bg.tabId, method: "Page.bringToFront", params: {} });
+  const afterBringToFront = { tabs: calls.updateTab.length, wins: calls.updateWin.length };
+  await sandbox.__handleRpc("tabs.activate", { tabId: bg.tabId });
+  console.log(JSON.stringify({ calls, afterBringToFront, bgTabId: bg.tabId, fgTabId: fg.tabId }));
+})();
+"""
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            [node_bin, "-e", harness, str(bg_js)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out = json.loads(proc.stdout)
+        assert out["calls"]["create"] == [
+            {"url": "https://bg.example", "active": False},
+            {"url": "https://fg.example", "active": True},
+        ]
+        focus_cmds = [c for c in out["calls"]["sendCmd"] if c["method"] == "Emulation.setFocusEmulationEnabled"]
+        assert focus_cmds == [
+            {
+                "d": {"tabId": out["bgTabId"]},
+                "method": "Emulation.setFocusEmulationEnabled",
+                "params": {"enabled": True},
+            },
+            {
+                "d": {"tabId": out["fgTabId"]},
+                "method": "Emulation.setFocusEmulationEnabled",
+                "params": {"enabled": True},
+            },
+        ]
+        assert out["afterBringToFront"] == {"tabs": 0, "wins": 0}
+        assert out["calls"]["updateTab"] == [{"id": out["bgTabId"], "opts": {"active": True}}]
+        assert out["calls"]["updateWin"] == [{"id": 1, "opts": {"focused": True}}]
+
+    # 3. End-to-end extension harness: open defaults to background (no tabs.activate), open(focus=True) and focus activate explicitly.
+    runner, port = await start_fixture_http_server(
+        {
+            "/a": "<!doctype html><html><head><title>Tab A</title></head><body><button id='a'>A</button></body></html>",
+            "/b": "<!doctype html><html><head><title>Tab B</title></head><body><button id='b'>B</button></body></html>",
+        },
+    )
+    try:
+        async with extension_e2e_harness(tmp_path, initial_url=f"http://127.0.0.1:{port}/a") as (
+            _hub,
+            _sim,
+            provider,
+        ):
+            await provider.execute("tabs", {})
+            assert provider._extension is not None
+            assert provider._extension.relay is not None
+            activated_tabs: list[int] = []
+            orig_activate = provider._extension.relay.activate_tab
+
+            async def _spy_activate(chrome_tab_id: int) -> None:
+                activated_tabs.append(chrome_tab_id)
+                await orig_activate(chrome_tab_id)
+
+            provider._extension.relay.activate_tab = _spy_activate  # type: ignore[method-assign]
+
+            bg_open = await provider.execute("open", {"targetUrl": f"http://127.0.0.1:{port}/b"})
+            assert activated_tabs == []
+            assert "snapshot" in bg_open.payload
+
+            fg_open = await provider.execute("open", {"targetUrl": f"http://127.0.0.1:{port}/a", "focus": True})
+            assert len(activated_tabs) == 1
+            assert fg_open.payload["targetId"]
+
+            await provider.execute("focus", {"targetId": str(bg_open.payload["targetId"])})
+            assert len(activated_tabs) == 2
+    finally:
+        await runner.cleanup()
