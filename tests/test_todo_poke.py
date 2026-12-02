@@ -622,7 +622,7 @@ async def test_scan_rejects_unsafe_assignee_identifiers_before_idle_check(tmp_pa
     )
 
     assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 1
-    assert idle_checks == ["code"]
+    assert idle_checks == ["code", "code"]
     assert "@code **1 todo ready**" in sent[0][1]
     assert "unsafe" not in sent[0][1]
 
@@ -1331,7 +1331,7 @@ async def test_failed_attempt_preserves_delivered_fingerprint_lineage(tmp_path: 
     """A failed re-poke preserves every delivery field and retries the same human wake after cooldown."""
     _write_thread(tmp_path, "scope")
     now = _NOW
-    deps, _, sent = _deps(tmp_path, clock=lambda: now, send_results=["$event-1", None, "$event-2"])
+    deps, _, sent = _deps(tmp_path, clock=lambda: now, send_results=["$event-1", None])
     first_human = (int(now.timestamp() * 1000) - 1000, "$human-1")
     activity_query = AsyncMock(return_value=ThreadHumanActivity(first_human))
     deps = replace(deps, thread_activity_query=activity_query)
@@ -1351,9 +1351,18 @@ async def test_failed_attempt_preserves_delivered_fingerprint_lineage(tmp_path: 
     assert len(sent) == 2
 
     now += timedelta(seconds=policy.cooldown_seconds)
-    assert await scan_todo_pokes(policy, deps) == 1
+    later_human = (int(now.timestamp() * 1000), "$human-3")
+
+    def deliver_with_concurrent_message(*_args: object) -> str:
+        activity_query.return_value = ThreadHumanActivity(later_human)
+        return "$event-2"
+
+    in_flight = replace(deps, sender=AsyncMock(side_effect=deliver_with_concurrent_message))
+    assert await scan_todo_pokes(policy, in_flight) == 1
     retried = next(iter(json.loads(state_path.read_bytes())["scopes"].values()))
     assert retried["last_human_cursor"] == list(new_human)
+    now += timedelta(seconds=policy.cooldown_seconds)
+    assert await scan_todo_pokes(policy, deps) == 1
 
 
 @pytest.mark.asyncio

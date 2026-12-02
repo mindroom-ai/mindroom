@@ -961,7 +961,7 @@ class TodoTools(Toolkit):
         if dep_ids and not path.exists():
             return f"Dependency `{dep_ids[0]}` not found."
 
-        result = locked_update_json(path, create_item)
+        result: dict[str, Any] | str = locked_update_json(path, create_item)
         if isinstance(result, str):
             return result
 

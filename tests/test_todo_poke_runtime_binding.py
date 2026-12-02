@@ -561,6 +561,9 @@ async def test_one_room_snapshot_suppresses_schedules_and_lifecycle_tags(tmp_pat
         return {
             "type": THREAD_TAGS_EVENT_TYPE,
             "state_key": json.dumps([thread_id, name]),
+            "event_id": f"$tag-{thread_id[1:]}",
+            "sender": "@user:localhost",
+            "origin_server_ts": int(now.timestamp() * 1000),
             "content": {
                 "set_by": "@user:localhost",
                 "set_at": now.isoformat(),
@@ -581,7 +584,14 @@ async def test_one_room_snapshot_suppresses_schedules_and_lifecycle_tags(tmp_pat
             tag("$expired", SNOOZED_THREAD_TAG, until=now),
             tag("$resolved", RESOLVED_THREAD_TAG),
             tag("$pinned", RESOLVED_THREAD_TAG),
-            {"type": "m.room.pinned_events", "state_key": "", "content": {"pinned": ["$pinned"]}},
+            {
+                "type": "m.room.pinned_events",
+                "state_key": "",
+                "event_id": "$pins",
+                "sender": "@user:localhost",
+                "origin_server_ts": int(now.timestamp() * 1000),
+                "content": {"pinned": ["$pinned"]},
+            },
         ],
     )
     coordinator = _coordinator(
