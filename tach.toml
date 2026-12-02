@@ -3804,14 +3804,6 @@ expose = [
 ]
 
 [[modules]]
-path = "mindroom.workflow_runs.faults"
-depends_on = []
-
-[[interfaces]]
-from = ["mindroom.workflow_runs.faults"]
-expose = ["capture", "hold"]
-
-[[modules]]
 path = "mindroom.workflow_runs.recovery"
 depends_on = [
     "mindroom.workflow_runs.models",
@@ -3969,7 +3961,6 @@ depends_on = [
     "mindroom.workers.models",
     "mindroom.workers.named",
     "mindroom.workflow_runs.agent_nodes",
-    "mindroom.workflow_runs.faults",
     "mindroom.workflow_runs.graph",
     "mindroom.workflow_runs.interactions",
     "mindroom.workflow_runs.limits",
@@ -3978,6 +3969,7 @@ depends_on = [
     "mindroom.workflow_runs.replay",
     "mindroom.workflow_runs.saved",
     "mindroom.workflow_runs.store",
+    "mindroom.script_runs.faults",
     "mindroom.script_runs.models",
     "mindroom.script_runs.store",
     "mindroom.script_runs.broker",
@@ -4087,8 +4079,8 @@ depends_on = [
     "mindroom.live_frames.subagents",
     "mindroom.live_frames.workflow",
     "mindroom.matrix.event_types",
+    "mindroom.script_runs.faults",
     "mindroom.workflow_runs.answers",
-    "mindroom.workflow_runs.faults",
     "mindroom.workflow_runs.graph",
     "mindroom.workflow_runs.interactions",
     "mindroom.workflow_runs.limits",
@@ -9656,6 +9648,7 @@ depends_on = [
     "mindroom.matrix.large_messages",
     "mindroom.matrix.mentions",
     "mindroom.matrix.message_builder",
+    "mindroom.matrix.utf16",
     "mindroom.live_frames.frames",
     "mindroom.live_frames.publisher",
     "mindroom.live_frames.transport",
@@ -12548,7 +12541,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.live_frames.frames"
-depends_on = ["mindroom.redaction"]
+depends_on = ["mindroom.matrix.utf16", "mindroom.redaction"]
 
 [[modules]]
 path = "mindroom.live_frames.publisher"
@@ -12576,7 +12569,7 @@ path = "mindroom.live_frames.workflow"
 depends_on = [
     "mindroom.live_frames.subagents",
     "mindroom.matrix.event_types",
-    "mindroom.workflow_runs.faults",
+    "mindroom.script_runs.faults",
     "mindroom.workflow_runs.graph",
     "mindroom.workflow_runs.models",
     "mindroom.live_frames.frames",
@@ -15998,6 +15991,7 @@ path = "mindroom.reactive_triggers.script_check"
 depends_on = [
     "mindroom.approval.tool_approval",
     "mindroom.reactive_triggers.models",
+    "mindroom.redaction",
     "mindroom.requester_identity",
     "mindroom.script_runs.manager",
 ]
@@ -18049,6 +18043,7 @@ depends_on = [
     "mindroom.tool_system.call_record",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.invocation",
+    "mindroom.tool_system.media_transport",
     "mindroom.tool_system.progress",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_access",
@@ -18345,11 +18340,16 @@ depends_on = [
     "mindroom.matrix.inline_media",
     "mindroom.matrix.media",
     "mindroom.matrix.message_builder",
+    "mindroom.matrix.utf16",
     "mindroom.matrix_identifiers",
     "mindroom.tool_system.events",
-    "mindroom.live_frames.frames",
     "mindroom.logging_config",
 ]
+
+[[modules]]
+path = "mindroom.matrix.utf16"
+depends_on = []
+visibility = ["mindroom.live_frames.frames", "mindroom.matrix.large_messages", "mindroom.streaming"]
 
 [[modules]]
 path = "mindroom.matrix.legacy_media_edits"
@@ -18752,10 +18752,20 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.browser.cdp_session"
+depends_on = []
+visibility = [
+    "mindroom.browser.browser_ax_snapshot",
+    "mindroom.browser.cdp_targeting",
+    "mindroom.browser.page_snapshot",
+]
+
+[[modules]]
 path = "mindroom.browser.browser_ax_snapshot"
 depends_on = [
     "mindroom.browser.browser_dom_snapshot",
     "mindroom.browser.browser_snapshot_models",
+    "mindroom.browser.cdp_session",
 ]
 visibility = [
     "mindroom.browser.page_snapshot",
@@ -18770,7 +18780,10 @@ visibility = [
 
 [[modules]]
 path = "mindroom.browser.cdp_targeting"
-depends_on = ["mindroom.browser.page_forms"]
+depends_on = [
+    "mindroom.browser.cdp_session",
+    "mindroom.browser.page_forms",
+]
 visibility = [
     "mindroom.browser.page_act",
     "mindroom.browser.page_snapshot",
@@ -18783,6 +18796,7 @@ depends_on = [
     "mindroom.browser.browser_dom_snapshot",
     "mindroom.browser.browser_snapshot_models",
     "mindroom.browser.browser_state_diff",
+    "mindroom.browser.cdp_session",
     "mindroom.browser.cdp_targeting",
 ]
 visibility = [
@@ -19178,6 +19192,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.failure_text",
     "mindroom.runtime_resolution",
+    "mindroom.script_runs.faults",
     "mindroom.script_runs.launch_contract",
     "mindroom.script_runs.models",
     "mindroom.script_runs.policy",
@@ -19194,8 +19209,21 @@ depends_on = [
     "mindroom.tool_system.toolkits",
     "mindroom.tool_system.worker_proxy_client",
     "mindroom.tool_system.worker_routing",
-    "mindroom.workflow_runs.faults",
 ]
+
+[[modules]]
+path = "mindroom.script_runs.faults"
+depends_on = []
+visibility = [
+    "mindroom.live_frames.workflow",
+    "mindroom.script_runs.broker",
+    "mindroom.workflow_runs.nodes",
+    "mindroom.workflow_runs.view",
+]
+
+[[interfaces]]
+from = ["mindroom.script_runs.faults"]
+expose = ["capture", "hold"]
 
 [[modules]]
 path = "mindroom.script_runs.manager"

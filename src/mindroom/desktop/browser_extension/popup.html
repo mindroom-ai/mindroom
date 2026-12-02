@@ -18,7 +18,7 @@
 
       <section class="meta">
         <span id="browser-label">Chromium</span>
-        <span id="version-label">v1.0.0</span>
+        <span id="version-label">v1.1.0</span>
       </section>
 
       <p id="error-banner" class="error hidden" role="alert"></p>
@@ -34,7 +34,10 @@
       <section class="tabs-section">
         <div class="section-head">
           <h2>Attached Tabs (<span id="attached-count">0</span>)</h2>
-          <button id="detach-all-btn" class="link-btn hidden" type="button">Detach all</button>
+          <div class="section-actions">
+            <button id="close-agent-tabs-btn" class="link-btn link-btn-danger hidden" type="button">Close agent tabs</button>
+            <button id="detach-all-btn" class="link-btn hidden" type="button">Detach all</button>
+          </div>
         </div>
         <ul id="attached-list" class="tab-list"></ul>
         <p id="empty-tabs" class="muted">No tabs currently attached.</p>

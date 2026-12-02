@@ -1896,8 +1896,12 @@ async def test_a_stop_before_the_create_is_acknowledged_applies_when_it_is(tmp_p
         assert pending is not None
         assert not pending.completed
 
-    assert (await bot._delivery_gateway.recover_deliveries()).complete
+    first_recovery = await bot._delivery_gateway.recover_deliveries()
+    assert first_recovery.recovered >= 1
+    # Recovering the create applies the Stop, so the live response may already be sending the final edit.
+    assert first_recovery.failed_deliveries <= {("$event", DeliveryStage.FINAL)}
     await asyncio.wait_for(response, timeout=5)
+    assert (await bot._delivery_gateway.recover_deliveries()).complete
     reply = await _reply(bot)
     assert reply.event_id == "$sent1"
     assert reply.state is rl.ReplyState.CANCELLED

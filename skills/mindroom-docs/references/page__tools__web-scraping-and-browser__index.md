@@ -35,6 +35,7 @@ Private, loopback, link-local, multicast, reserved, and cloud-metadata targets a
 Unless a worker egress proxy is set, DNS answers that change after a URL is checked cannot redirect the connection to an internal service.
 Only the `browser` tool can opt into private networks, with [`allow_private_networks`](#browser-configuration).
 In Computer mode, the `browser` tool also opens worker-local loopback previews such as `http://localhost:5173` without that option; see [Preview a local web app](https://docs.mindroom.chat/tools/worker-computer/#preview-a-local-web-app).
+On a paired desktop bridge with stable targeting, local loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) are governed locally by `browser.allow_loopback` in the desktop native config (default `false`, separate from `allow_private_networks` so LAN and private ranges stay blocked); changing it requires restarting the desktop bridge.
 
 ### Egress Proxy for Browsers
 
@@ -347,11 +348,14 @@ Call `browser_read(action="help")` or `browser_read(action="actions")` to list t
 | `browser_read` | `status`, `profiles`, `tabs`, `snapshot`, `screenshot`, `console`, `help`, `actions` | Yes | Yes |
 | `browser_control` | `start`, `stop`, `open`, `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act` | Yes | Yes |
 
-On both targets, `snapshot()` returns `ai` or `aria` format with element refs that later `act()` and `screenshot()` calls can use, and `tabs()` returns stable `targetId` handles for tab-bound actions (`snapshot`, `screenshot`, `console`, `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act`).
-`act()` takes `request.kind` set to `click`, `type`, `press`, `hover`, `drag`, `select`, `fill`, `resize`, `wait`, `evaluate`, `batch`, or `close`.
-`batch` runs up to 10 pre-validated steps (`click`, `fill`, `type`, `press`, `select`, `wait`, `hover`) in one tool call and stops on the first error with partial progress and a fresh snapshot.
-Pass `observation="snapshot"` on `act` or `navigate` (or inside `request` for `act`) to settle the page and receive `snapshot`, `refCount`, `url`, and `title` in the same tool response.
+On both targets, `snapshot()` returns `ai` or `aria` format with a full element ref list by default (pass `diff=True` for a compact incremental diff against the previous snapshot) that later `act()` and `screenshot()` calls can use, and `tabs()` returns stable `targetId` handles for tab-bound actions (`snapshot`, `screenshot`, `console`, `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act`).
+`act()` takes `request.kind` set to `click`, `type`, `press`, `hover`, `drag`, `select`, `fill`, `scroll`, `resize`, `wait`, `evaluate`, `batch`, or `close`.
+`scroll` accepts `direction` (`up`, `down`, `left`, or `right`), optional `pages` (default `1`, up to `10`), and an optional container `ref` (scrolling the nearest scrollable ancestor when needed).
+`batch` runs up to 10 pre-validated steps (`click`, `fill`, `type`, `press`, `select`, `scroll`, `wait`, `hover`) in one tool call and stops on the first error with partial progress and a fresh snapshot.
+`open`, `navigate`, and interactive `act` calls default to `observation="snapshot"`, settling the page and returning `snapshot`, `refCount`, `url`, `title`, `diff`, and `revision` in the same tool response — full snapshots on `open` and `navigate`, and compact incremental diffs on `act` (pass `observation="none"` to omit; `evaluate` and `close` default to `observation="none"`, and `evaluate` still accepts explicit `observation="snapshot"`).
+On `target="desktop"`, `open` creates new tabs in the background by default without stealing active tab or window focus; pass `focus=True` on `open` (or call `action="focus"`) to bring a tab to the foreground.
 When a ref-based `act` fails because a ref is stale, missing, or detached, MindRoom refreshes the page snapshot and attaches the current refs directly to the error so the agent can recover on the next call.
+When a JavaScript dialog (`alert`, `confirm`, `prompt`, or `beforeunload`) opens, MindRoom returns immediately with the dialog details and synthetic snapshot refs so you can answer it via `act()` (`click`, `fill`/`type`, or `press` `Enter`/`Escape`) or `browser_control(action="dialog")` (which also still pre-arms the next dialog when none is open).
 Form interactions automatically handle controlled inputs, `contenteditable` editors, visually hidden checkboxes and radios, and open `<select>` menus.
 A host-target call that has not finished after 120 seconds fails with an error and the reply continues, but work it already sent to the page, such as a running script or a pending upload, may keep going.
 After such a failure, check the tab with `tabs()`: close it with `close()` if it is marked unresponsive, and otherwise take a new `snapshot()` before acting on it again.
@@ -361,7 +365,7 @@ To show the worker browser to the user, see [Agent Chat UI Actions](https://docs
 
 #### Browser Safety and Efficiency
 
-Prefer `batch` and `observation="snapshot"` on `act` and `navigate` to cut round trips, and verify page mutations visibly.
+Prefer `batch` to cut round trips (`open`, `navigate`, and interactive `act` already include post-action snapshots by default; pass `observation="none"` when you do not need updated refs), and verify page mutations visibly.
 Avoid loops: do not reload the current URL or repeat unchanged snapshots, and stop on the first authoritative signal.
 Follow the 4-tier confirmation policy when driving a live browser:
 
@@ -419,6 +423,8 @@ Chromium is taken from `BROWSER_EXECUTABLE_PATH`, `chromium`, or `google-chrome-
 | `device_id` | `text` | `null` | Required for the desktop target: device ID printed by `mindroom desktop login`. |
 | `device_ed25519` | `text` | `null` | Required for the desktop target: Ed25519 fingerprint of that device. |
 | `timeout_seconds` | `number` | `90` | Desktop-target timeout, from 1 to 120 seconds. |
+
+For loopback-only access on a paired desktop bridge (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) without enabling `allow_private_networks`, set `browser.allow_loopback: true` in the desktop native config (default `false`; requires restarting the desktop bridge) or toggle **Allow localhost & loopback** in **Settings -> This Mac -> Browser Control**.
 
 ```yaml
 agents:

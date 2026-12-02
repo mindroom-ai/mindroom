@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Literal
@@ -11,6 +12,7 @@ from mindroom.browser.page_snapshot import (
     BrowserTabState,
     capture_snapshot,
     clean_str,
+    dialog_interrupt_payload,
     is_playwright_error,
     resolve_ref,
     within_seconds,
@@ -29,15 +31,20 @@ ACT_REQUEST_KINDS = (
     "drag",
     "select",
     "fill",
+    "scroll",
     "resize",
     "wait",
     "evaluate",
     "batch",
     "close",
 )
-BATCH_STEP_KINDS = ("click", "fill", "type", "press", "select", "wait", "hover")
+BATCH_STEP_KINDS = ("click", "fill", "type", "press", "select", "scroll", "wait", "hover")
 CLICK_BUTTONS = frozenset({"left", "right", "middle"})
+SCROLL_DIRECTIONS = frozenset({"up", "down", "left", "right"})
+MAX_SCROLL_PAGES = 10.0
 MAX_BATCH_STEPS = 10
+_NO_AUTO_OBSERVATION_ACT_KINDS = frozenset({"close", "evaluate"})
+_OBSERVATION_SNAPSHOT_TIMEOUT_SECONDS = 5.0
 _SNAPSHOT_REF_RE = re.compile(r"^e[1-9]\d*$")
 _STALE_REF_SNAPSHOT_TIMEOUT_SECONDS = 3.0
 _DETACHED_REF_ERROR_MARKERS = (
@@ -87,10 +94,14 @@ class BrowserRefError(ValueError):
         super().__init__(message)
 
 
-def normalize_observation(value: object) -> Literal["none", "snapshot"]:
+def normalize_observation(
+    value: object,
+    *,
+    default: Literal["none", "snapshot"] = "snapshot",
+) -> Literal["none", "snapshot"]:
     """Validate an optional post-action observation mode (``'none'`` or ``'snapshot'``)."""
     if value is None:
-        return "none"
+        return default
     if isinstance(value, str):
         cleaned = value.strip().lower()
         if cleaned == "none":
@@ -120,6 +131,8 @@ def resolve_act_options(
     settle_ms: int | None,
 ) -> tuple[Literal["none", "snapshot"], int]:
     """Resolve ``observation`` and ``settle_ms`` from outer params and ``request``, rejecting conflicts."""
+    kind = clean_str(request.get("kind"))
+    default_obs: Literal["none", "snapshot"] = "none" if kind in _NO_AUTO_OBSERVATION_ACT_KINDS else "snapshot"
     req_obs = request.get("observation")
     if (
         observation is not None
@@ -128,7 +141,7 @@ def resolve_act_options(
     ):
         msg = "Conflicting observation values in act parameters and request."
         raise ValueError(msg)
-    resolved_obs = normalize_observation(observation if observation is not None else req_obs)
+    resolved_obs = normalize_observation(observation if observation is not None else req_obs, default=default_obs)
     req_settle = _extract_request_settle_ms(request)
     if settle_ms is not None and req_settle is not None and normalize_settle_ms(settle_ms) != req_settle:
         msg = "Conflicting settle_ms values in act parameters and request."
@@ -154,29 +167,59 @@ async def capture_observation_snapshot(
     tab: BrowserTabState,
     *,
     max_chars: int | None = None,
-    timeout_seconds: float | None = None,
+    timeout_seconds: float | None = _OBSERVATION_SNAPSHOT_TIMEOUT_SECONDS,
+    diff: bool = True,
 ) -> dict[str, Any] | None:
-    """Capture a compact post-action snapshot dict (``snapshot``, ``refCount``, ``url``, ``title``)."""
+    """Capture a compact post-action snapshot dict (``snapshot``, ``refCount``, ``url``, ``title``, ``diff``, ``revision``)."""
     is_closed = getattr(tab.page, "is_closed", None)
     if callable(is_closed) and is_closed():
         return None
-    call = capture_snapshot(tab, max_chars=max_chars)
-    payload = await (within_seconds(timeout_seconds, call) if timeout_seconds is not None else call)
-    return {
+    call = capture_snapshot(tab, max_chars=max_chars, diff=diff)
+    try:
+        payload = await (within_seconds(timeout_seconds, call) if timeout_seconds is not None else call)
+    except Exception:
+        if tab.active_dialog is None:
+            raise
+        payload = await capture_snapshot(tab, max_chars=max_chars, diff=diff)
+    obs: dict[str, Any] = {
         "snapshot": str(payload.get("snapshot", "")),
         "refCount": int(payload.get("count", 0)),
         "url": str(payload.get("url", "")),
         "title": str(payload.get("title", "")),
+        "diff": bool(payload.get("diff", False)),
+        "revision": int(payload.get("revision", 1)),
     }
+    if "dialog" in payload:
+        obs["dialog"] = payload["dialog"]
+    return obs
+
+
+async def capture_post_action_observation(
+    tab: BrowserTabState,
+    *,
+    observation: str | None = "snapshot",
+    max_chars: int | None = None,
+) -> dict[str, Any]:
+    """Capture optional post-action snapshot and dialog interrupt metadata without raising on snapshot errors."""
+    want_snapshot = normalize_observation(observation) == "snapshot"
+    interrupt = dialog_interrupt_payload(tab)
+    if not want_snapshot and not interrupt:
+        return {}
+    try:
+        obs = await capture_observation_snapshot(tab, max_chars=max_chars)
+    except Exception as exc:
+        obs = {"snapshotError": str(exc) or type(exc).__name__}
+    return {**(obs or {}), **(dialog_interrupt_payload(tab) or interrupt)}
 
 
 async def best_effort_snapshot(tab: BrowserTabState, *, max_chars: int | None = None) -> dict[str, Any] | None:
-    """Capture a fresh snapshot with a short timeout, returning ``None`` if the page cannot respond."""
+    """Capture a fresh full snapshot with a short timeout, returning ``None`` if the page cannot respond."""
     with suppress(Exception):
         return await capture_observation_snapshot(
             tab,
             max_chars=max_chars,
             timeout_seconds=_STALE_REF_SNAPSHOT_TIMEOUT_SECONDS,
+            diff=False,
         )
     return None
 
@@ -184,7 +227,7 @@ async def best_effort_snapshot(tab: BrowserTabState, *, max_chars: int | None = 
 def step_raw_refs(request: Mapping[str, Any]) -> list[str]:
     """Return raw ref strings referenced by one non-batch ``act`` request."""
     kind = clean_str(request.get("kind"))
-    if kind in {"click", "type", "hover", "select", "evaluate"}:
+    if kind in {"click", "type", "hover", "select", "evaluate", "scroll"}:
         ref = clean_str(request.get("ref"))
         return [ref] if ref is not None else []
     if kind == "drag":
@@ -293,6 +336,29 @@ def _validate_resize(width: object, height: object) -> None:
         raise ValueError(msg)
 
 
+def _validate_scroll(tab: BrowserTabState, request: Mapping[str, Any]) -> None:
+    direction = clean_str(request.get("direction"))
+    if direction not in SCROLL_DIRECTIONS:
+        msg = "scroll requires request.direction ('up', 'down', 'left', or 'right')"
+        raise ValueError(msg)
+    pages = request.get("pages")
+    if pages is not None and (
+        isinstance(pages, bool)
+        or not isinstance(pages, int | float)
+        or not math.isfinite(pages)
+        or pages <= 0
+        or pages > MAX_SCROLL_PAGES
+    ):
+        msg = f"scroll request.pages must be a number with 0 < pages <= {int(MAX_SCROLL_PAGES)}"
+        raise ValueError(msg)
+    if request.get("ref") is not None:
+        _require_targetable_ref(
+            tab,
+            clean_str(request.get("ref")),
+            missing_message="scroll requires a valid request.ref",
+        )
+
+
 def validate_act_request(  # noqa: C901, PLR0912
     tab: BrowserTabState,
     request: Mapping[str, Any],
@@ -343,6 +409,8 @@ def validate_act_request(  # noqa: C901, PLR0912
         )
     elif kind == "fill":
         _validate_fill_fields(tab, request.get("fields"))
+    elif kind == "scroll":
+        _validate_scroll(tab, request)
     elif kind == "resize":
         _validate_resize(request.get("width"), request.get("height"))
     elif kind == "evaluate":
@@ -362,9 +430,12 @@ __all__ = [
     "BATCH_STEP_KINDS",
     "CLICK_BUTTONS",
     "MAX_BATCH_STEPS",
+    "MAX_SCROLL_PAGES",
+    "SCROLL_DIRECTIONS",
     "BrowserRefError",
     "best_effort_snapshot",
     "capture_observation_snapshot",
+    "capture_post_action_observation",
     "first_missing_snapshot_ref",
     "is_stale_ref_error",
     "normalize_observation",

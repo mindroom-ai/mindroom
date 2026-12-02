@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -14,13 +14,25 @@ if TYPE_CHECKING:
 _HIDDEN_TOGGLE_PROBE_TIMEOUT_MS = 1_000
 _POINTER_INTERCEPT_MARKERS = ("intercepts pointer events", "another element would receive the click")
 
-_DOM_HIT_HELPERS_JS = """
+DOM_POINTER_HELPERS_JS = """
   const doc = el.ownerDocument || document;
   const win = doc.defaultView || window;
-  const tag = (el.tagName || "").toLowerCase();
-  const type = (el.getAttribute("type") || "").toLowerCase();
-  const isToggle = tag === "input" && (type === "checkbox" || type === "radio");
-  const isToggleReady = isToggle && el.isConnected && !el.disabled && el.getAttribute("aria-disabled") !== "true";
+  const walkUp = (node, pred) => {
+    for (let n = node; n; n = n.parentNode || n.host || null) {
+      if (pred(n)) return true;
+    }
+    return false;
+  };
+  const isInert = (node) => walkUp(node, (n) => n.nodeType === 1 && Boolean(n.hasAttribute?.("inert")));
+  const hasDisplayNone = (node) => walkUp(node, (n) => n.nodeType === 1 && win.getComputedStyle(n).display === "none");
+  const isDisabled = (node) => Boolean(
+    node.disabled || node.matches?.(":disabled") || node.getAttribute?.("aria-disabled") === "true"
+  );
+  const isIn = (hit, target) => walkUp(hit, (n) => n === target);
+  const isLabelFor = (hit) => walkUp(
+    hit,
+    (n) => n.nodeType === 1 && (n.tagName || "").toLowerCase() === "label" && n.control === el,
+  );
   const pickRect = (node) => {
     if (!node || !node.isConnected) return null;
     const rects = (typeof node.getClientRects === "function" ? Array.from(node.getClientRects()) : [])
@@ -30,104 +42,133 @@ _DOM_HIT_HELPERS_JS = """
     const b = node.getBoundingClientRect();
     return b.width > 0 && b.height > 0 ? b : null;
   };
-  const isOffscreen = (r) => r.bottom <= 0 || r.top >= win.innerHeight || r.right <= 0 || r.left >= win.innerWidth;
   const clampedCenter = (r) => {
     const l = Math.max(0, r.left), ri = Math.min(win.innerWidth, r.right);
     const t = Math.max(0, r.top), b = Math.min(win.innerHeight, r.bottom);
     return ri > l && b > t ? [(l + ri) / 2, (t + b) / 2] : null;
   };
   const scrollInstant = (node) => node.scrollIntoView?.({ block: "center", inline: "center", behavior: "instant" });
-  const topHitInRoot = (node, cx, cy) => {
-    const root = typeof node.getRootNode === "function" ? node.getRootNode() : doc;
-    const hitRoot = root && typeof root.elementsFromPoint === "function" ? root : doc;
-    const hits = hitRoot.elementsFromPoint?.(cx, cy) ?? (doc.elementFromPoint(cx, cy) ? [doc.elementFromPoint(cx, cy)] : []);
-    return [root, hits[0] ?? null];
+  const desc = (n) => (n ? `<${(n.tagName || "").toLowerCase() || "node"}${n.id ? "#" + n.id : ""}>` : "unknown element");
+  const pierceTopHit = (cx, cy, targetNode) => {
+    const closedRoots = new Map();
+    for (let r = targetNode.getRootNode?.(); r && r !== doc && r.host; r = r.host.getRootNode?.()) {
+      closedRoots.set(r.host, r);
+    }
+    let root = doc, top = null;
+    const seen = new Set();
+    for (let guard = 0; guard < 16; guard++) {
+      const next = typeof root.elementsFromPoint === "function"
+        ? (root.elementsFromPoint(cx, cy)[0] ?? null)
+        : (typeof root.elementFromPoint === "function" ? root.elementFromPoint(cx, cy) : null);
+      if (!next) break;
+      top = next;
+      const nextRoot = next.shadowRoot || closedRoots.get(next) || null;
+      if (nextRoot && !seen.has(nextRoot) && next !== targetNode) {
+        seen.add(nextRoot);
+        root = nextRoot;
+        continue;
+      }
+      break;
+    }
+    return top;
+  };
+  const tag = (el.tagName || "").toLowerCase();
+  const inputType = (el.getAttribute?.("type") || "").toLowerCase();
+  const isToggle = tag === "input" && (inputType === "checkbox" || inputType === "radio");
+  const hiddenToggleKind = () => {
+    if (!isToggle) return null;
+    const st = win.getComputedStyle(el), r = el.getBoundingClientRect();
+    if (st.display === "none" || st.visibility === "hidden" || r.width <= 1 || r.height <= 1
+        || st.clip === "rect(0px, 0px, 0px, 0px)" || st.clipPath === "inset(50%)") return "unclickable";
+    return Number.parseFloat(st.opacity) === 0 ? "transparent" : null;
+  };
+  const probeHiddenToggle = () => {
+    const rootNode = el.getRootNode?.() || doc;
+    const label = el.labels?.[0]
+      || (el.id && typeof rootNode.querySelector === "function" ? rootNode.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null)
+      || el.closest?.("label");
+    if (label && isInert(label)) return { status: "inert", label };
+    const isVis = (n) => {
+      if (!n || !n.isConnected) return false;
+      const st = win.getComputedStyle(n);
+      return st.display !== "none" && st.visibility !== "hidden" && Number.parseFloat(st.opacity) > 0 && st.pointerEvents !== "none";
+    };
+    const probeTarget = (label && isVis(label) && pickRect(label)) ? label
+      : pickRect(el) ? el
+      : (el.parentElement && isVis(el.parentElement) && pickRect(el.parentElement)) ? el.parentElement
+      : null;
+    if (!probeTarget) return { status: "hidden", label };
+    const probeIsLabel = probeTarget === label;
+    const test = () => {
+      const r = pickRect(probeTarget);
+      const center = r ? clampedCenter(r) : null;
+      if (!center) return { status: r ? "outside_viewport" : "hidden", label };
+      const topHit = pierceTopHit(center[0], center[1], probeTarget);
+      const ok = Boolean(topHit && (
+        isIn(topHit, el) || (probeIsLabel && isIn(topHit, label)) || (!probeIsLabel && isIn(el, topHit))
+      ));
+      return ok
+        ? { status: "hidden_toggle", localX: center[0], localY: center[1], label }
+        : { status: "obscured", blocker: desc(topHit), label };
+    };
+    let res = test();
+    if (res.status !== "hidden_toggle") { scrollInstant(probeTarget); res = test(); }
+    return res;
+  };
+  const probePointerTarget = () => {
+    const style = win.getComputedStyle(el);
+    if (style.visibility === "hidden" || style.visibility === "collapse" || hasDisplayNone(el)) {
+      return { status: "hidden" };
+    }
+    let rect = pickRect(el);
+    if (!rect) return { status: "hidden" };
+    const test = () => {
+      const center = rect ? clampedCenter(rect) : null;
+      if (!center) return { status: rect ? "outside_viewport" : "hidden" };
+      const topHit = pierceTopHit(center[0], center[1], el);
+      const slotted = Boolean(el.assignedSlot && topHit && isIn(topHit, el.assignedSlot));
+      if (!topHit || (!isIn(topHit, el) && !isLabelFor(topHit) && !slotted)) {
+        return { status: "obscured", blocker: desc(topHit) };
+      }
+      return { status: "ok", cx: center[0], cy: center[1] };
+    };
+    let res = test();
+    if (res.status !== "ok") { scrollInstant(el); rect = pickRect(el); res = test(); }
+    return res;
   };
 """
 
 _INSPECT_POINTER_TARGET_JS = (
     "(el, opts) => {"
-    + _DOM_HIT_HELPERS_JS
+    + DOM_POINTER_HELPERS_JS
     + """
-  let hiddenToggle = null;
-  if (opts && opts.checkHiddenToggle && isToggleReady) {
-    const st = win.getComputedStyle(el), r = el.getBoundingClientRect();
-    if (st.display === "none" || st.visibility === "hidden" || r.width <= 1 || r.height <= 1
-        || st.clip === "rect(0px, 0px, 0px, 0px)" || st.clipPath === "inset(50%)") hiddenToggle = "unclickable";
-    else if (Number.parseFloat(st.opacity) === 0) hiddenToggle = "transparent";
-  }
+  const hiddenToggle = (opts && opts.checkHiddenToggle && el.isConnected && !isDisabled(el))
+    ? hiddenToggleKind() : null;
   if (!doc.hidden) return { documentHidden: false, hiddenToggle };
   if (!el.isConnected) return { documentHidden: true, status: "detached" };
-  if (typeof el.closest === "function" && el.closest("[inert]")) return { documentHidden: true, status: "inert" };
+  if (isInert(el)) return { documentHidden: true, status: "inert" };
   if (hiddenToggle !== null) return { documentHidden: true, hiddenToggle };
-  if (opts && opts.requireEnabled && (el.disabled || (typeof el.matches === "function" && el.matches(":disabled"))
-      || el.getAttribute("aria-disabled") === "true")) return { documentHidden: true, status: "disabled" };
-  const style = win.getComputedStyle(el);
-  if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") return { documentHidden: true, status: "hidden" };
-  let rect = pickRect(el), scrolled = false;
-  if (!rect) return { documentHidden: true, status: "hidden" };
-  const scrollTarget = () => {
-    if (scrolled) return false;
-    scrolled = true; scrollInstant(el); rect = pickRect(el); return Boolean(rect);
-  };
-  if (isOffscreen(rect) && !scrollTarget()) return { documentHidden: true, status: "hidden" };
-  const isIn = (hit, target) => { for (let n = hit; n; n = n.parentNode || n.host || null) if (n === target) return true; return false; };
-  const isAssociatedLabel = (hit) => Boolean(hit && typeof hit.closest === "function" && hit.closest("label")?.control === el);
-  const desc = (n) => (n ? `<${(n.tagName || "").toLowerCase() || "node"}${n.id ? "#" + n.id : ""}>` : "unknown element");
-  const hitTest = () => {
-    const center = rect ? clampedCenter(rect) : null;
-    if (!center) return { status: rect ? "outside_viewport" : "hidden" };
-    const [cx, cy] = center;
-    const [root, topHit] = topHitInRoot(el, cx, cy);
-    if (root && root !== doc && root.host) {
-      let host = root.host;
-      while (host.getRootNode && host.getRootNode() !== doc && host.getRootNode().host) host = host.getRootNode().host;
-      const docTop = (typeof doc.elementsFromPoint === "function" ? doc.elementsFromPoint(cx, cy) : [])[0] ?? null;
-      if (!docTop || !isIn(docTop, host)) return { status: "obscured", blocker: desc(docTop) };
-    }
-    if (!topHit || (!isIn(topHit, el) && !isAssociatedLabel(topHit))) return { status: "obscured", blocker: desc(topHit) };
-    return { status: "ok", cx, cy };
-  };
-  let res = hitTest();
-  if (res.status !== "ok" && !scrolled && scrollTarget()) res = hitTest();
-  return { documentHidden: true, ...res };
+  if (opts && opts.requireEnabled && isDisabled(el)) return { documentHidden: true, status: "disabled" };
+  return { documentHidden: true, ...probePointerTarget() };
 }"""
 )
 
 _ACTIVATE_HIDDEN_TOGGLE_JS = (
     "(el) => {"
-    + _DOM_HIT_HELPERS_JS
+    + DOM_POINTER_HELPERS_JS
     + """
-  if (!isToggleReady || (typeof el.closest === "function" && el.closest("[inert]"))) return false;
-  const label = el.labels?.[0] || (el.id ? doc.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null) || el.closest("label");
-  if (label && typeof label.closest === "function" && label.closest("[inert]")) return false;
-  const isVis = (n) => {
-    if (!n || !n.isConnected) return false;
-    const st = win.getComputedStyle(n);
-    return st.display !== "none" && st.visibility !== "hidden" && Number.parseFloat(st.opacity) > 0 && st.pointerEvents !== "none";
-  };
-  let probeTarget = null, probeIsLabel = false;
-  if (label && isVis(label) && pickRect(label)) { probeTarget = label; probeIsLabel = true; }
-  else if (pickRect(el)) { probeTarget = el; }
-  else if (el.parentElement && isVis(el.parentElement) && pickRect(el.parentElement)) { probeTarget = el.parentElement; }
-  let rect = pickRect(probeTarget);
-  if (!rect) return false;
-  if (isOffscreen(rect)) { scrollInstant(probeTarget); rect = pickRect(probeTarget); if (!rect) return false; }
-  const center = clampedCenter(rect);
-  if (!center) return false;
-  const [, topHit] = topHitInRoot(probeTarget, center[0], center[1]);
-  if (!topHit) return false;
-  const unobstructed = topHit === el || el.contains(topHit)
-    || (probeIsLabel && (topHit === label || label.contains(topHit)))
-    || (!probeIsLabel && topHit.contains(el));
-  if (!unobstructed) return false;
+  if (!isToggle || !el.isConnected || isDisabled(el) || isInert(el)) return false;
+  const probed = probeHiddenToggle();
+  if (probed.status !== "hidden_toggle") return false;
+  const { label } = probed;
   if (label && !label.querySelector("a, button")) {
     const prev = Boolean(el.checked);
     label.click();
-    if ((type === "checkbox" && Boolean(el.checked) === prev) || (type === "radio" && !prev && !el.checked)) el.click();
+    if ((inputType === "checkbox" && Boolean(el.checked) === prev) || (inputType === "radio" && !prev && !el.checked)) el.click();
     return true;
   }
-  el.click(); return true;
+  el.click();
+  return true;
 }"""
 )
 
@@ -197,12 +238,23 @@ _BLUR_OPEN_SELECT_JS = """() => {
   } catch {}
 }"""
 
-_HIDDEN_STATUS_ERRORS: dict[str, str] = {
-    "detached": "Element is not attached to the DOM: {selector!r}",
-    "inert": "Element {selector!r} is inside an inert subtree and cannot receive pointer events",
-    "disabled": "Element {selector!r} is not enabled",
-    "outside_viewport": "Element {selector!r} is outside of the viewport",
+_POINTER_STATUS_ERRORS: dict[str, str] = {
+    "detached": "Element is not attached to the DOM: {label!r}",
+    "inert": "Element {label!r} is inside an inert subtree and cannot receive pointer events",
+    "disabled": "Element {label!r} is not enabled",
+    "outside_viewport": "Element {label!r} is outside of the viewport",
 }
+
+
+def raise_pointer_probe_error(label: str, probe: Mapping[str, Any]) -> NoReturn:
+    """Raise a descriptive ``RuntimeError`` when a pointer-target probe fails."""
+    status = str(probe.get("status") or "hidden")
+    if status == "obscured":
+        blocker = probe.get("blocker") or "another element"
+        msg = f"Element {label!r} is obscured by {blocker}, which intercepts pointer events"
+        raise RuntimeError(msg)
+    template = _POINTER_STATUS_ERRORS.get(status, "Element {label!r} is not visible")
+    raise RuntimeError(template.format(label=label))
 
 
 def _is_pointer_intercept_error(exc: BaseException) -> bool:
@@ -271,15 +323,9 @@ async def _probe_pointer_target(
 
 
 def _extract_hidden_pointer_point(selector: str, probe: Mapping[str, Any]) -> tuple[float, float]:
-    status = probe.get("status")
-    if status == "ok":
+    if probe.get("status") == "ok":
         return float(probe["cx"]), float(probe["cy"])
-    if status == "obscured":
-        blocker = probe.get("blocker") or "another element"
-        msg = f"Element {selector!r} is obscured by {blocker}, which intercepts pointer events"
-        raise RuntimeError(msg)
-    template = _HIDDEN_STATUS_ERRORS.get(str(status), "Element {selector!r} is not visible")
-    raise RuntimeError(template.format(selector=selector))
+    raise_pointer_probe_error(selector, probe)
 
 
 async def _click_hidden_tab_target(
@@ -474,7 +520,9 @@ async def resilient_select(page: Page, selector: str, values: list[str]) -> None
 
 
 __all__ = [
+    "DOM_POINTER_HELPERS_JS",
     "dispatch_mouse_click",
+    "raise_pointer_probe_error",
     "resilient_click",
     "resilient_drag",
     "resilient_fill",

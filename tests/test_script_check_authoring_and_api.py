@@ -322,6 +322,17 @@ async def test_watch_script_create_source_path_team_target_and_authoring_guards(
     assert "Invalid Python syntax" in err_compile["message"]
     assert bad_store.list_triggers(include_disabled=True) == []
     assert bad_store.get_script_check_checkpoint("sc_bad_compile") is None
+    err_tool = await _call(
+        tool,
+        ctx,
+        action="watch_script",
+        prompt="Alert",
+        source='def check():\n    tool("thread_tags", action="list")',
+    )
+    assert err_tool["status"] == "error"
+    assert "Line 2:" in err_tool["message"]
+    assert "tool('thread_tags', 'thread_tags', ...) or tool('thread_tags.thread_tags', ...)" in err_tool["message"]
+    assert notify.call_count == 2
 
 
 @pytest.mark.asyncio
@@ -472,6 +483,7 @@ async def test_metadata_only_update_list_redaction_history_and_test(tmp_path: Pa
                 "state": {"secret_cursor": "tok-1"},
                 "consecutive_errors": 2,
                 "last_error_code": "timeout",
+                "last_error_message": "Script check exceeded its time limit.",
                 "last_run_at": 900.0,
             },
         ),
@@ -504,7 +516,9 @@ async def test_metadata_only_update_list_redaction_history_and_test(tmp_path: Pa
     assert (cp_after.revision, cp_after.state) == (3, {"secret_cursor": "tok-1"})
 
     owner_list = await _call(tool, ctx, action="list")
-    assert owner_list["reactive_triggers"][0]["health"]["consecutive_errors"] == 2
+    owner_health = owner_list["reactive_triggers"][0]["health"]
+    assert owner_health["consecutive_errors"] == 2
+    assert owner_health["last_error_message"] == "Script check exceeded its time limit."
     assert "tok-1" not in json.dumps(owner_list)
     assert "def check" not in json.dumps(owner_list)
 
@@ -516,7 +530,15 @@ async def test_metadata_only_update_list_redaction_history_and_test(tmp_path: Pa
 
     owner_hist = await _call(tool, ctx, action="history", trigger_id="sc_u")
     dry = await _call(tool, ctx, action="test", trigger_id="sc_u", text="urgent", sample_data={"hits": 3})
-    assert (owner_hist["firings"][0]["event"]["event_id"], dry["status"]) == ("sc:r1", "ok")
+    assert (owner_hist["firings"][0]["event"]["event_id"], dry["status"], dry["health"]) == (
+        "sc:r1",
+        "ok",
+        owner_health,
+    )
+    admin_dry = await _call(tool, admin_ctx, action="test", trigger_id="sc_u", text="urgent", sample_data={"hits": 3})
+    assert admin_dry["status"] == "ok"
+    assert "health" not in admin_dry
+    assert store.get_script_check_checkpoint("sc_u") == cp_after
 
     ctx_left, _ = _make_ctx(tmp_path, joined_users=())
     denied_hist = await _call(tool, ctx_left, action="history", trigger_id="sc_u")

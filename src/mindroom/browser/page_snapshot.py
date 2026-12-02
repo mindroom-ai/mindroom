@@ -7,6 +7,7 @@ import io
 import os
 import re
 import sys
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, Protocol
@@ -16,15 +17,18 @@ from mindroom.browser.browser_dom_snapshot import SNAPSHOT_JS
 from mindroom.browser.browser_snapshot_models import (
     REDACTED_VALUE,
     SnapshotElement,
+    build_dialog_snapshot_elements,
+    format_dialog_snapshot_text,
     is_sensitive_field,
     redact_secrets,
 )
 from mindroom.browser.browser_state_diff import SnapshotBaseline, compute_snapshot_diff
+from mindroom.browser.cdp_session import WarmCDPSession
 from mindroom.browser.cdp_targeting import ResolvedRef, cdp_screenshot, cdp_set_input_files
 
 if TYPE_CHECKING:
     import weakref
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
     from contextlib import AbstractContextManager
     from tempfile import TemporaryDirectory
 
@@ -65,12 +69,33 @@ class UploadSource(Protocol):
         ...
 
 
+INTERRUPTED_TASK_DRAIN_SECONDS = 0.5
+_DIALOG_TEARDOWN_TIMEOUT_SECONDS = 1.0
+_PARKED_DIALOG_TASKS: set[asyncio.Task[Any]] = set()
+
+
 @dataclass(frozen=True, slots=True)
 class PendingDialog:
     """How a tab answers its next dialog."""
 
     accept: bool
     prompt_text: str | None
+
+
+@dataclass(slots=True)
+class ActiveDialog:
+    """Live JavaScript dialog currently open on a browser tab."""
+
+    dialog: Any
+    dialog_type: str
+    message: str
+    default_value: str
+    staged_prompt_text: str | None = None
+    interrupted_task: asyncio.Task[Any] | None = None
+
+    def to_payload(self) -> dict[str, str]:
+        """Serialize redacted dialog metadata for JSON tool payloads."""
+        return {"type": self.dialog_type, "message": self.message, "defaultValue": self.default_value}
 
 
 @dataclass
@@ -83,11 +108,220 @@ class BrowserTabState:
     ref_targets: dict[str, ResolvedRef] = field(default_factory=dict)
     snapshot_baseline: SnapshotBaseline | None = None
     pending_dialog: PendingDialog | None = None
+    active_dialog: ActiveDialog | None = None
+    dialog_opened_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
     console: list[dict[str, Any]] = field(default_factory=list)
     upload_staging: list[TemporaryDirectory[str]] = field(default_factory=list)
     upload_staged_bytes: int = 0
-    dialog_listener_attached: bool = False
-    _armed_dialog_handler: Callable[[Dialog], Any] | None = field(default=None, repr=False, compare=False)
+    owns_tab: bool = True
+    cdp_session: WarmCDPSession = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Initialize the tab's lazy warm CDP session holder."""
+        self.cdp_session = WarmCDPSession(self.page)
+
+
+def cached_tab_title(tab: BrowserTabState) -> str:
+    """Return the last cached snapshot title for ``tab`` without touching the renderer."""
+    return tab.snapshot_baseline.title if tab.snapshot_baseline is not None else ""
+
+
+def dialog_interrupt_payload(tab: BrowserTabState) -> dict[str, Any]:
+    """Return ``interruptedByDialog`` and ``dialog`` payload fields when ``tab`` has an active dialog."""
+    if (active := tab.active_dialog) is None:
+        return {}
+    return {"interruptedByDialog": True, "dialog": active.to_payload()}
+
+
+def _page_closed(page: Page) -> bool:
+    is_closed = getattr(page, "is_closed", None)
+    return bool(is_closed()) if callable(is_closed) else False
+
+
+def _sanitize_dialog_value(value: object) -> str:
+    return redact_secrets(str(value or "").replace("\r", " ").replace("\n", " "))
+
+
+def _suppress_task_exc(task: asyncio.Task[Any]) -> None:
+    _PARKED_DIALOG_TASKS.discard(task)
+    if not task.cancelled():
+        with suppress(Exception):
+            task.exception()
+
+
+def _track_parked_task(task: asyncio.Task[Any], *, cancel: bool = False) -> None:
+    _PARKED_DIALOG_TASKS.add(task)
+    task.add_done_callback(_suppress_task_exc)
+    if cancel and not task.done():
+        task.cancel()
+
+
+def spawn_dialog_task(coro: Coroutine[Any, Any, None]) -> bool:
+    """Schedule one tracked background dialog helper task when an event loop is running."""
+    try:
+        task = asyncio.get_running_loop().create_task(coro)
+    except RuntimeError:
+        coro.close()
+        return False
+    _track_parked_task(task)
+    return True
+
+
+async def _drain_interrupted_task(
+    task: asyncio.Task[Any] | None,
+    *,
+    tab: BrowserTabState,
+    timeout_s: float = INTERRUPTED_TASK_DRAIN_SECONDS,
+) -> None:
+    if task is None or task.done():
+        if task is not None and not task.cancelled():
+            with suppress(Exception):
+                task.exception()
+        return
+    if (active := tab.active_dialog) is not None:
+        active.interrupted_task = active.interrupted_task or task
+        return
+    dialog_wait = asyncio.create_task(tab.dialog_opened_event.wait())
+    try:
+        await asyncio.wait({task, dialog_wait}, timeout=timeout_s, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        dialog_wait.cancel()
+        with suppress(asyncio.CancelledError):
+            await dialog_wait
+    if not task.done():
+        task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await task
+    elif not task.cancelled():
+        with suppress(Exception):
+            task.exception()
+
+
+def record_active_dialog(tab: BrowserTabState, dialog: Dialog) -> ActiveDialog:
+    """Record an unarmed JavaScript dialog on ``tab`` and wake any waiting action race."""
+    raw_type = dialog.type.strip().lower() if isinstance(dialog.type, str) else ""
+    active = ActiveDialog(
+        dialog=dialog,
+        dialog_type=raw_type or "alert",
+        message=redact_secrets(" ".join(str(dialog.message or "").split())),
+        default_value=_sanitize_dialog_value(dialog.default_value),
+    )
+    tab.active_dialog = active
+    tab.dialog_opened_event.set()
+    return active
+
+
+def _detach_active_dialog(tab: BrowserTabState, active: ActiveDialog) -> asyncio.Task[Any] | None:
+    interrupted_task, active.interrupted_task = active.interrupted_task, None
+    tab.active_dialog = None
+    tab.dialog_opened_event.clear()
+    tab.ref_targets = {ref: target for ref, target in tab.ref_targets.items() if target.dialog_action is None}
+    return interrupted_task
+
+
+def clear_active_dialog(
+    tab: BrowserTabState,
+    *,
+    expected_dialog: object | None = None,
+    cancel_interrupted: bool = False,
+) -> ActiveDialog | None:
+    """Clear ``tab.active_dialog`` (when matching ``expected_dialog``) and drain/cancel any parked task."""
+    active = tab.active_dialog
+    if active is None or (expected_dialog is not None and active.dialog is not expected_dialog):
+        return None
+    interrupted_task = _detach_active_dialog(tab, active)
+    if interrupted_task is not None and (
+        cancel_interrupted or not spawn_dialog_task(_drain_interrupted_task(interrupted_task, tab=tab))
+    ):
+        _track_parked_task(interrupted_task, cancel=True)
+    return active
+
+
+async def resolve_active_dialog(
+    tab: BrowserTabState,
+    *,
+    accept: bool,
+    prompt_text: str | None = None,
+) -> ActiveDialog:
+    """Accept or dismiss ``tab.active_dialog`` and cleanly drain any parked interrupted action."""
+    active = tab.active_dialog
+    if active is None:
+        msg = "No active JavaScript dialog on this tab."
+        raise ValueError(msg)
+    interrupted_task = _detach_active_dialog(tab, active)
+    try:
+        if accept:
+            resolved_prompt = prompt_text if prompt_text is not None else active.staged_prompt_text
+            await (active.dialog.accept(resolved_prompt) if resolved_prompt is not None else active.dialog.accept())
+        else:
+            await active.dialog.dismiss()
+    finally:
+        await _drain_interrupted_task(interrupted_task, tab=tab)
+    return active
+
+
+async def run_interruptible_by_dialog[T](
+    tab: BrowserTabState,
+    coro: Coroutine[Any, Any, T],
+) -> tuple[T | None, ActiveDialog | None]:
+    """Run ``coro`` racing against ``tab.dialog_opened_event`` without cancelling parked actions."""
+    if tab.active_dialog is not None:
+        coro.close()
+        return None, tab.active_dialog
+    tab.dialog_opened_event.clear()
+    action_task: asyncio.Task[T] = asyncio.create_task(coro)
+    dialog_wait: asyncio.Task[bool] = asyncio.create_task(tab.dialog_opened_event.wait())
+    try:
+        done, _ = await asyncio.wait({action_task, dialog_wait}, return_when=asyncio.FIRST_COMPLETED)
+    except BaseException:
+        dialog_wait.cancel()
+        action_task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await asyncio.gather(dialog_wait, action_task, return_exceptions=True)
+        raise
+    dialog_wait.cancel()
+    with suppress(asyncio.CancelledError):
+        await dialog_wait
+    if action_task in done:
+        return action_task.result(), tab.active_dialog
+    _track_parked_task(action_task)
+    if (active := tab.active_dialog) is not None:
+        active.interrupted_task = action_task
+        return None, active
+    return await action_task, tab.active_dialog
+
+
+async def dismiss_dialog_best_effort(dialog: Any) -> None:  # noqa: ANN401 - Playwright Dialog
+    """Dismiss one dangling dialog with a short timeout during tab or session teardown."""
+    with suppress(Exception):
+        await asyncio.wait_for(dialog.dismiss(), timeout=_DIALOG_TEARDOWN_TIMEOUT_SECONDS)
+
+
+async def close_tab_page(tab: BrowserTabState) -> None:
+    """Dismiss any active dialog on an explicitly closed tab, close its warm CDP session, and close the page."""
+    active = clear_active_dialog(tab, cancel_interrupted=True)
+    if active is not None and not _page_closed(tab.page):
+        await dismiss_dialog_best_effort(active.dialog)
+    await tab.cdp_session.close(fast=True)
+    await tab.page.close()
+
+
+async def close_tabs_for_teardown(tabs: Iterable[BrowserTabState]) -> None:
+    """Safely close per-tab dialogs and warm CDP sessions during browser/profile teardown."""
+
+    async def _teardown_one(tab: BrowserTabState) -> None:
+        active = clear_active_dialog(tab, cancel_interrupted=True)
+        if active is not None and not tab.owns_tab:
+            # User tab with open dialog: never auto-dismiss and never block waiting on cdp.detach().
+            tab.cdp_session.schedule_close(fast=True)
+            return
+        if active is not None and not _page_closed(tab.page):
+            await dismiss_dialog_best_effort(active.dialog)
+        await tab.cdp_session.close(fast=True)
+
+    tab_list = tuple(tabs)
+    if tab_list:
+        await asyncio.gather(*(_teardown_one(tab) for tab in tab_list), return_exceptions=True)
 
 
 def clean_str(value: object) -> str | None:
@@ -315,6 +549,69 @@ async def _capture_dom_fallback(
     return str(tab.page.url), title, _fallback_rows_to_elements(rows if isinstance(rows, list) else [])
 
 
+async def _capture_page_elements(
+    tab: BrowserTabState,
+    *,
+    limit: int,
+    depth: int,
+    interactive_only: bool,
+    selector: str | None,
+) -> tuple[str, str, tuple[SnapshotElement, ...], dict[str, weakref.ref[Frame]]] | None:
+    try:
+        cdp_snap = await capture_cdp_ax_snapshot(
+            tab.page,
+            limit=limit,
+            depth=depth,
+            interactive_only=interactive_only,
+            selector=selector,
+            warm_cdp=tab.cdp_session,
+        )
+        if tab.active_dialog is not None:
+            return None
+        if cdp_snap is not None:
+            return cdp_snap.url, cdp_snap.title, cdp_snap.elements, cdp_snap.frame_refs
+        url, title, raw_elements = await _capture_dom_fallback(
+            tab,
+            limit=limit,
+            depth=depth,
+            interactive_only=interactive_only,
+            selector=selector,
+        )
+    except Exception:
+        if tab.active_dialog is not None:
+            return None
+        raise
+    return None if tab.active_dialog is not None else (url, title, raw_elements, {})
+
+
+def _capture_active_dialog_snapshot(
+    tab: BrowserTabState,
+    active: ActiveDialog,
+    *,
+    compact: bool,
+) -> tuple[str, str, tuple[SnapshotElement, ...], str, int, dict[str, str]]:
+    url, title = str(tab.page.url), cached_tab_title(tab)
+    prompt_val = (
+        _sanitize_dialog_value(active.staged_prompt_text)
+        if active.staged_prompt_text is not None
+        else active.default_value
+    )
+    entries = build_dialog_snapshot_elements(active.dialog_type, prompt_value=prompt_val)
+    elements = tuple(el for el, _ in entries)
+    tab.refs = {}
+    tab.ref_targets = {el.ref: ResolvedRef(ref=el.ref, selector=None, dialog_action=action) for el, action in entries}
+    text = format_dialog_snapshot_text(
+        url=url,
+        title=title,
+        dialog_type=active.dialog_type,
+        message=active.message,
+        elements=elements,
+        compact=compact,
+    )
+    revision = tab.snapshot_baseline.revision if tab.snapshot_baseline is not None else 0
+    return url, title, elements, text, revision, active.to_payload()
+
+
 async def capture_snapshot(
     tab: BrowserTabState,
     *,
@@ -331,71 +628,82 @@ async def capture_snapshot(
 ) -> dict[str, Any]:
     """Capture a CDP AX + DOMSnapshot (or DOM fallback) snapshot and refresh tab ref targets."""
     fmt = "aria" if snapshot_format == "aria" else "ai"
+    interactive_only = interactive if interactive is not None else True
     resolved_limit = limit if limit is not None and limit > 0 else DEFAULT_SNAPSHOT_LIMIT
     resolved_depth = depth if depth is not None and depth > 0 else 12
-    interactive_only = interactive if interactive is not None else True
 
-    cdp_snap = await capture_cdp_ax_snapshot(
-        tab.page,
-        limit=resolved_limit,
-        depth=resolved_depth,
-        interactive_only=interactive_only,
-        selector=selector,
-    )
-    frame_refs: dict[str, weakref.ref[Frame]] = {}
-    if cdp_snap is not None:
-        url, title, raw_elements, frame_refs = cdp_snap.url, cdp_snap.title, cdp_snap.elements, cdp_snap.frame_refs
-    else:
-        url, title, raw_elements = await _capture_dom_fallback(
+    captured = (
+        None
+        if tab.active_dialog is not None
+        else await _capture_page_elements(
             tab,
             limit=resolved_limit,
             depth=resolved_depth,
             interactive_only=interactive_only,
             selector=selector,
         )
-
-    diff_result = compute_snapshot_diff(
-        tab.snapshot_baseline,
-        url=url,
-        title=title,
-        elements=raw_elements,
-        snapshot_format=fmt,
-        interactive=interactive_only,
-        compact=bool(compact),
-        selector=selector,
-        limit=resolved_limit,
-        depth=resolved_depth,
-        diff_enabled=diff,
     )
-    tab.snapshot_baseline = diff_result.baseline
-    tab.refs = {el.ref: el.selector for el in diff_result.elements if el.selector is not None}
-    tab.ref_targets = {
-        el.ref: ResolvedRef.from_element(el, oopif_frame=frame_refs.get(el.frame_id or ""))
-        for el in diff_result.elements
-    }
+    dialog_meta: dict[str, str] | None = None
+    is_diff = False
+    diff_baseline: SnapshotBaseline | None = None
+    if (active := tab.active_dialog) is not None or captured is None:
+        assert active is not None
+        url, title, elements, snapshot_text, revision, dialog_meta = _capture_active_dialog_snapshot(
+            tab,
+            active,
+            compact=bool(compact),
+        )
+    else:
+        url, title, raw_elements, frame_refs = captured
+        diff_result = compute_snapshot_diff(
+            tab.snapshot_baseline,
+            url=url,
+            title=title,
+            elements=raw_elements,
+            snapshot_format=fmt,
+            interactive=interactive_only,
+            compact=bool(compact),
+            selector=selector,
+            limit=resolved_limit,
+            depth=resolved_depth,
+            diff_enabled=diff,
+        )
+        tab.snapshot_baseline = diff_baseline = diff_result.baseline
+        tab.refs = {el.ref: el.selector for el in diff_result.elements if el.selector is not None}
+        tab.ref_targets = {
+            el.ref: ResolvedRef.from_element(el, oopif_frame=frame_refs.get(el.frame_id or ""))
+            for el in diff_result.elements
+        }
+        elements, snapshot_text, revision, is_diff = (
+            diff_result.elements,
+            diff_result.text,
+            diff_result.revision,
+            diff_result.is_diff,
+        )
 
     payload: dict[str, Any] = {
         "action": "snapshot",
-        "count": len(diff_result.elements),
-        "diff": diff_result.is_diff,
+        "count": len(elements),
+        "diff": is_diff,
         "format": fmt,
         "interactive": interactive_only,
-        "refCount": len(diff_result.elements),
+        "refCount": len(elements),
         "refs": refs_mode or "role",
-        "revision": diff_result.revision,
+        "revision": revision,
         "status": "ok",
         "targetId": tab.target_id,
         "title": title,
         "url": url,
     }
+    if dialog_meta is not None:
+        payload["dialog"] = dialog_meta
     if fmt == "aria":
-        return {**payload, "elements": [el.to_aria_dict() for el in diff_result.elements]}
-
-    snapshot_text = diff_result.text
+        return {**payload, "elements": [el.to_aria_dict() for el in elements]}
     resolved_max_chars = resolve_snapshot_max_chars(max_chars=max_chars, mode=mode)
     if resolved_max_chars is not None and len(snapshot_text) > resolved_max_chars:
         snapshot_text = snapshot_text[:resolved_max_chars].rstrip() + "\n…"
-        tab.snapshot_baseline = replace(diff_result.baseline, truncated=True)
+        if diff_baseline is not None:
+            tab.snapshot_baseline = replace(diff_baseline, truncated=True)
     return {**payload, "snapshot": snapshot_text}
 
 
@@ -435,6 +743,12 @@ def downscale_screenshot(
         return image_bytes
 
 
+def _require_no_active_dialog(tab: BrowserTabState, action_label: str) -> None:
+    if (active := tab.active_dialog) is not None:
+        msg = f"Cannot {action_label} while an active JavaScript {active.dialog_type} dialog is open; resolve it first."
+        raise ValueError(msg)
+
+
 async def capture_screenshot(
     tab: BrowserTabState,
     *,
@@ -445,13 +759,14 @@ async def capture_screenshot(
     max_width: int | None = DEFAULT_SCREENSHOT_MAX_WIDTH,
 ) -> tuple[bytes, str, str | None]:
     """Capture a viewport, full-page, or element screenshot from one bound tab."""
+    _require_no_active_dialog(tab, "take a screenshot")
     resolved_type: Literal["png", "jpeg"] = "jpeg" if image_type == "jpeg" else "png"
     target = resolve_ref(tab, element or ref)
     if target is None:
         image_bytes = await tab.page.screenshot(type=resolved_type, full_page=full_page)
         display_target: str | None = None
     elif target.needs_cdp_targeting:
-        image_bytes = await cdp_screenshot(tab.page, target, image_type=resolved_type)
+        image_bytes = await cdp_screenshot(tab.page, target, image_type=resolved_type, warm_cdp=tab.cdp_session)
         display_target = target.display_target
     elif target.selector is None:
         msg = f"ref {target.ref!r} is not targetable (missing DOM node and CSS selector)"
@@ -472,6 +787,7 @@ async def capture_screenshot(
 
 async def capture_pdf(tab: BrowserTabState) -> bytes:
     """Render one bound tab as PDF bytes."""
+    _require_no_active_dialog(tab, "render a PDF")
     return await tab.page.pdf()
 
 
@@ -523,8 +839,9 @@ async def attach_staged_upload(
 ) -> None:
     """Apply staged paths to a file input and retain staging until tab/session teardown."""
     try:
+        _require_no_active_dialog(tab, "upload files")
         if target is not None and target.needs_cdp_targeting:
-            await cdp_set_input_files(tab.page, target, staged_paths)
+            await cdp_set_input_files(tab.page, target, staged_paths, warm_cdp=tab.cdp_session)
         else:
             resolved_selector = target.selector if target is not None else selector
             if not resolved_selector:
@@ -548,34 +865,46 @@ __all__ = [
     "DEFAULT_SCREENSHOT_MAX_WIDTH",
     "DEFAULT_SNAPSHOT_LIMIT",
     "DEFAULT_TIMEOUT_MS",
+    "INTERRUPTED_TASK_DRAIN_SECONDS",
     "MAX_CONSOLE_ENTRIES",
     "MAX_STAGED_UPLOAD_BYTES",
     "PLAYWRIGHT_INSTALL_COMMAND",
     "SNAPSHOT_JS",
     "VIEWPORT_HEIGHT",
     "VIEWPORT_WIDTH",
+    "ActiveDialog",
     "BrowserTabState",
     "PendingDialog",
     "ResolvedRef",
     "UploadSource",
     "append_console",
     "attach_staged_upload",
+    "cached_tab_title",
     "capture_pdf",
     "capture_screenshot",
     "capture_snapshot",
     "clean_str",
+    "clear_active_dialog",
+    "close_tab_page",
+    "close_tabs_for_teardown",
     "collect_console",
     "copy_within_limit",
+    "dialog_interrupt_payload",
+    "dismiss_dialog_best_effort",
     "downscale_screenshot",
     "friendly_playwright_browser_error_message",
     "give_chromium_a_short_tmpdir",
     "is_playwright_error",
     "playwright_error_types",
+    "record_active_dialog",
     "record_console",
     "record_page_error",
+    "resolve_active_dialog",
     "resolve_ref",
     "resolve_selector",
     "resolve_snapshot_max_chars",
+    "run_interruptible_by_dialog",
+    "spawn_dialog_task",
     "stage_upload_files",
     "within_seconds",
 ]

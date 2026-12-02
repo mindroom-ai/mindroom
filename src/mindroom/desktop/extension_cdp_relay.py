@@ -145,15 +145,19 @@ class ExtensionCDPRelay:
         ]
         return self.ws_url
 
-    async def stop(self) -> None:
-        """Detach attached tabs best-effort, close any WebSocket, and stop the HTTP server."""
+    async def stop(self, *, close_agent_tabs: bool = False) -> None:
+        """Detach attached tabs best-effort (optionally closing unmarked agent tabs), close WS, and stop HTTP."""
         if self._stopped:
             return
         self._stopped = True
         self._clear_unsubs()
         if self._peer.connected:
             with suppress(Exception):
-                await self._peer.request("tabs.detachAll", {}, timeout_seconds=_DETACH_ALL_STOP_TIMEOUT_SECONDS)
+                await self._peer.request(
+                    "tabs.detachAll",
+                    {"closeAgentTabs": close_agent_tabs},
+                    timeout_seconds=_DETACH_ALL_STOP_TIMEOUT_SECONDS,
+                )
         self._pending_events.clear()
         tasks = [*self._background_tasks, *([self._event_drain_task] if self._event_drain_task else ())]
         self._event_drain_task = None
@@ -197,6 +201,10 @@ class ExtensionCDPRelay:
             if self._auto_attach:
                 self._emit_attached(session)
             return dict(session.target_info)
+
+    async def activate_tab(self, chrome_tab_id: int) -> None:
+        """Bring ``chrome_tab_id`` and its browser window to the foreground."""
+        await self._rpc("tabs.activate", {"tabId": chrome_tab_id})
 
     async def remove_tab(self, chrome_tab_id: int) -> None:
         """Close ``chrome_tab_id`` directly via Chrome Tabs API without attaching the debugger."""
@@ -442,7 +450,7 @@ class ExtensionCDPRelay:
         async with self._attach_gate:
             rpc_params = {
                 "url": params.get("url") or "about:blank",
-                "active": not bool(params.get("background", False)),
+                "active": params.get("background") is False,
             }
             created = await self._rpc("tabs.create", rpc_params)
             raw_info = created.get("targetInfo") if isinstance(created, dict) else {}

@@ -580,8 +580,7 @@ async def test_stale_and_removed_ref_error_attaches_fresh_snapshot_and_updates_r
         opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
         target_id = str(opened.payload["targetId"])
         _set_tab_timeout(provider, target_id, 1_500)
-        snap = await provider.execute("snapshot", {"targetId": target_id})
-        old_ref = _ref_for_name(str(snap.payload["snapshot"]), "Old Button")
+        old_ref = _ref_for_name(str(opened.payload["snapshot"]), "Old Button")
 
         # Case 1: Unknown snapshot ref e999 fails immediately with fresh snapshot attached.
         t0 = time.monotonic()
@@ -742,9 +741,8 @@ async def test_act_settle_waits_for_delayed_spa_dom_mutation_and_keeps_static_cl
     ):
         opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
         target_id = str(opened.payload["targetId"])
-        snap = await provider.execute("snapshot", {"targetId": target_id})
-        load_ref = _ref_for_name(str(snap.payload["snapshot"]), "Load Async")
-        static_ref = _ref_for_name(str(snap.payload["snapshot"]), "Static Ping")
+        load_ref = _ref_for_name(str(opened.payload["snapshot"]), "Load Async")
+        static_ref = _ref_for_name(str(opened.payload["snapshot"]), "Static Ping")
 
         res = await provider.execute(
             "act",
@@ -866,9 +864,7 @@ async def test_batch_and_settle_integrate_with_cdp_shadow_dom_refs_and_untargeta
         opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
         target_id = str(opened.payload["targetId"])
         _set_tab_timeout(provider, target_id, 1_500)
-
-        snap = await provider.execute("snapshot", {"targetId": target_id})
-        snap_text = str(snap.payload["snapshot"])
+        snap_text = str(opened.payload["snapshot"])
         tab = provider.registry.tabs[target_id]
 
         main_note_ref = _ref_for_name(snap_text, "Main Note")
@@ -1087,8 +1083,7 @@ async def test_batch_prevalidation_rejects_malformed_fill_fields_and_invalid_cli
     async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
         opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
         target_id = str(opened.payload["targetId"])
-        snap = await provider.execute("snapshot", {"targetId": target_id})
-        snap_text = str(snap.payload["snapshot"])
+        snap_text = str(opened.payload["snapshot"])
         tab = provider.registry.tabs[target_id]
 
         first_ref = _ref_for_name(snap_text, "First Field")
@@ -1621,3 +1616,822 @@ async def test_hidden_tab_drag_missing_end_ref_triggers_stale_ref_recovery_and_t
                 settle_ms=0,
             )
         assert stale_exc.value.snapshot_obs is not None
+
+
+@pytest.mark.asyncio
+async def test_cdp_click_shadow_root_hit_test_modal_obstruction_and_user_gesture_fallback(
+    tmp_path: Path,
+) -> None:
+    """Warm CDP click pierces open/closed ShadowRoots, refuses modal/ancestor-hidden blockers, and uses userGesture fallback."""
+    html = """<!doctype html><html><head><title>CDP Click Hit Test</title><style>
+      #modal { position: fixed; inset: 0; z-index: 9999; background: rgba(0, 0, 0, 0.5); display: none; }
+      #hidden-cb { display: none; }
+      #zero-btn { width: 0; height: 0; padding: 0; border: 0; overflow: hidden; }
+    </style></head><body>
+      <button id="main-btn" type="button" style="padding:10px 20px;">Main Action</button>
+      <div id="open-host"></div>
+      <div id="closed-host"></div>
+      <label for="hidden-cb" style="display:inline-block;padding:8px;">Hidden Toggle Label</label>
+      <input id="hidden-cb" type="checkbox" />
+      <button id="zero-btn" type="button">Zero Size</button>
+      <div id="hidden-parent" style="display:none;"><button id="inside-hidden" type="button">Inside Hidden</button></div>
+      <div id="modal">Modal Blocker</div>
+      <script>
+        window.__clicks = { main: 0, open: 0, closed: 0, zero: 0, zeroActive: false, insideHidden: 0 };
+        document.getElementById("main-btn").addEventListener("click", (e) => { if (e.isTrusted) window.__clicks.main += 1; });
+        const openRoot = document.getElementById("open-host").attachShadow({ mode: "open" });
+        openRoot.innerHTML = `
+          <div style="position:relative;display:inline-block;">
+            <button id="open-btn" type="button" style="padding:10px 20px;">Open Shadow Button</button>
+            <div id="shadow-cover" style="position:absolute;inset:0;display:none;">Cover</div>
+          </div>`;
+        openRoot.getElementById("open-btn").addEventListener("click", (e) => {
+          if (e.isTrusted) window.__clicks.open += 1;
+        });
+        window.__toggleShadowCover = (show) => { openRoot.getElementById("shadow-cover").style.display = show ? "block" : "none"; };
+        const closedRoot = document.getElementById("closed-host").attachShadow({ mode: "closed" });
+        closedRoot.innerHTML = `<button id="closed-btn" type="button" style="padding:10px 20px;">Closed Shadow Button</button>`;
+        closedRoot.getElementById("closed-btn").addEventListener("click", (e) => {
+          if (e.isTrusted) window.__clicks.closed += 1;
+        });
+        document.getElementById("zero-btn").addEventListener("click", () => {
+          window.__clicks.zero += 1;
+          window.__clicks.zeroActive = Boolean(navigator.userActivation?.isActive);
+        });
+        document.getElementById("inside-hidden").addEventListener("click", () => { window.__clicks.insideHidden += 1; });
+      </script>
+    </body></html>"""
+
+    async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
+        opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
+        target_id = str(opened.payload["targetId"])
+        snap_text = str(opened.payload["snapshot"])
+        tab = provider.registry.tabs[target_id]
+
+        main_ref = _ref_for_name(snap_text, "Main Action")
+        open_ref = _ref_for_name(snap_text, "Open Shadow Button")
+        closed_ref = _ref_for_name(snap_text, "Closed Shadow Button")
+        assert tab.ref_targets[main_ref].needs_cdp_targeting is False
+        assert tab.ref_targets[main_ref].has_cdp_target is True
+        assert tab.ref_targets[open_ref].needs_cdp_targeting is True
+        assert tab.ref_targets[closed_ref].needs_cdp_targeting is True
+
+        # Spy on warm CDP Runtime.callFunctionOn to confirm userGesture=True on fallback clicks.
+        session, _ = await tab.cdp_session.acquire(timeout_s=5.0)
+        orig_send = session.send
+        user_gesture_calls: list[dict[str, Any]] = []
+
+        async def _spy_send(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            if method == "Runtime.callFunctionOn" and params and params.get("userGesture") is True:
+                user_gesture_calls.append(dict(params))
+            return await (orig_send(method, params) if params is not None else orig_send(method))
+
+        session.send = _spy_send  # type: ignore[method-assign]
+
+        # 1. Unobstructed light-DOM, open ShadowRoot, and closed ShadowRoot clicks all dispatch trusted mouse clicks.
+        for ref in (main_ref, open_ref, closed_ref):
+            await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": ref}})
+
+        # 2. Resolve CDP backendNodeIds for hidden toggle, zero-size button, and display:none-ancestor button.
+        for ref_key, selector in (("e90", "#hidden-cb"), ("e91", "#zero-btn"), ("e92", "#inside-hidden")):
+            ev = await orig_send("Runtime.evaluate", {"expression": f"document.querySelector({selector!r})"})
+            obj_id = ev["result"]["objectId"]
+            try:
+                bid = int((await orig_send("DOM.describeNode", {"objectId": obj_id}))["node"]["backendNodeId"])
+            finally:
+                await orig_send("Runtime.releaseObject", {"objectId": obj_id})
+            tab.ref_targets[ref_key] = pc.ResolvedRef(ref=ref_key, selector=selector, backend_dom_node_id=bid)
+
+        # Unobstructed hidden checkbox succeeds via userGesture=True fallback; unpositioned plain left-click is refused.
+        await provider.execute(
+            "act",
+            {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": "e90"}},
+        )
+        assert len(user_gesture_calls) == 1
+        assert await tab.page.evaluate("() => document.getElementById('hidden-cb').checked") is True
+
+        # Unpositioned zero-size button (plain or non-plain) & display:none-ancestor button are refused.
+        for bad_req in (
+            {"kind": "click", "ref": "e91"},
+            {"kind": "click", "ref": "e91", "button": "right"},
+        ):
+            with pytest.raises(PlaywrightBrowserError, match="not visible"):
+                await provider.execute(
+                    "act",
+                    {"targetId": target_id, "observation": "none", "request": bad_req},
+                )
+        with pytest.raises(PlaywrightBrowserError, match="not visible"):
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": "e92"}},
+            )
+
+        # 3. Shadow-internal overlay blocks open shadow button.
+        await tab.page.evaluate("() => window.__toggleShadowCover(true)")
+        with pytest.raises(PlaywrightBrowserError, match="intercepts pointer events"):
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": open_ref}},
+            )
+        await tab.page.evaluate("() => window.__toggleShadowCover(false)")
+
+        # 4. Light-DOM modal overlay refuses clicks on main button, open/closed shadow buttons, and hidden toggle!
+        await tab.page.evaluate(
+            """() => {
+              document.getElementById("hidden-cb").checked = false;
+              document.getElementById("modal").style.display = "block";
+            }""",
+        )
+        for blocked_ref in (main_ref, open_ref, closed_ref, "e90"):
+            with pytest.raises(PlaywrightBrowserError, match="intercepts pointer events"):
+                await provider.execute(
+                    "act",
+                    {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": blocked_ref}},
+                )
+        clicks = await tab.page.evaluate("() => window.__clicks")
+        assert clicks == {"main": 1, "open": 1, "closed": 1, "zero": 0, "zeroActive": False, "insideHidden": 0}
+        assert await tab.page.evaluate("() => document.getElementById('hidden-cb').checked") is False
+
+
+@pytest.mark.asyncio
+async def test_scroll_act_viewport_container_validation_and_batch(tmp_path: Path) -> None:
+    """First-class scroll supports viewport, container/ancestor refs, batch steps, and strict schema validation."""
+    html = """<!doctype html><html><head><title>Scrollable Page</title><style>
+      body { margin: 0; width: 2200px; height: 2400px; }
+      #pane { width: 320px; height: 180px; overflow: auto; border: 1px solid #999; }
+      #pane-inner { width: 900px; height: 1000px; padding: 12px; }
+      #visible-wrap { height: 40px; overflow: visible; }
+      #visible-wrap-tall { height: 240px; }
+    </style></head><body>
+      <div id="pane"><div id="pane-inner">
+        <button id="pane-btn" type="button">Pane Item</button>
+        <div id="visible-wrap"><div id="visible-wrap-tall"><button id="wrap-btn" type="button">Wrapped Item</button></div></div>
+      </div></div>
+      <div style="margin-top: 1500px;"><button id="bottom-btn" type="button">Bottom Button</button></div>
+    </body></html>"""
+
+    async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
+        opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
+        target_id = str(opened.payload["targetId"])
+        pane_btn_ref = _ref_for_name(str(opened.payload["snapshot"]), "Pane Item")
+
+        # 1. Viewport vertical + horizontal scroll returns metrics and default observation snapshot.
+        down = await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "scroll", "direction": "down"}},
+        )
+        assert down.payload["direction"] == "down"
+        assert down.payload["pages"] == 1.0
+        assert int(str(down.payload["scrollY"])) > 0
+        assert down.payload["atTop"] is False
+        assert "snapshot" in down.payload
+
+        right = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "observation": "none",
+                "request": {"kind": "scroll", "direction": "right", "pages": 0.5},
+            },
+        )
+        assert int(str(right.payload["scrollX"])) > 0
+        assert "snapshot" not in right.payload
+
+        up = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "observation": "none",
+                "request": {"kind": "scroll", "direction": "up", "pages": 2},
+            },
+        )
+        assert up.payload["atTop"] is True
+        assert up.payload["scrollY"] == 0
+
+        # 2. Ref pointing to a child inside a scrollable container walks up and scrolls that container.
+        pane_scroll = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "observation": "none",
+                "request": {"kind": "scroll", "direction": "down", "ref": pane_btn_ref},
+            },
+        )
+        assert int(str(pane_scroll.payload["scrollY"])) > 0
+        assert int(str(pane_scroll.payload["maxScrollY"])) > 500
+        page = provider.registry.tabs[target_id].page
+        assert await page.evaluate("() => window.scrollY") == 0
+
+        # 2b. Element with overflowing content but overflow:visible (and its child) walks up to the scrollable ancestor.
+        assert await page.evaluate(
+            """() => {
+              const w = document.getElementById("visible-wrap");
+              document.getElementById("pane").scrollTop = 0;
+              return (w.scrollHeight - w.clientHeight) > 1 && getComputedStyle(w).overflowY === "visible";
+            }""",
+        )
+        wrap_btn_ref = _ref_for_name(str(opened.payload["snapshot"]), "Wrapped Item")
+        for scroll_target in ("#visible-wrap", wrap_btn_ref):
+            await page.evaluate("() => { document.getElementById('pane').scrollTop = 0; }")
+            wrap_scroll = await provider.execute(
+                "act",
+                {
+                    "targetId": target_id,
+                    "observation": "none",
+                    "request": {"kind": "scroll", "direction": "down", "ref": scroll_target},
+                },
+            )
+            assert int(str(wrap_scroll.payload["scrollY"])) > 0
+            assert await page.evaluate("() => document.getElementById('pane').scrollTop") > 0
+            assert await page.evaluate("() => window.scrollY") == 0
+
+        # 3. Scroll inside batch succeeds.
+        batch = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {
+                    "kind": "batch",
+                    "steps": [
+                        {"kind": "scroll", "direction": "down", "pages": 0.5},
+                        {"kind": "scroll", "direction": "left", "pages": 1},
+                    ],
+                },
+            },
+        )
+        assert batch.payload["completedSteps"] == 2
+        assert "snapshot" in batch.payload
+
+        # 4. Validation rejects bad direction, out-of-range/bool/NaN pages, empty ref, and stale ref.
+        for bad_req, pattern in (
+            ({"kind": "scroll", "direction": "diagonal"}, "direction"),
+            ({"kind": "scroll", "direction": "down", "pages": 0}, "pages"),
+            ({"kind": "scroll", "direction": "down", "pages": 11}, "pages"),
+            ({"kind": "scroll", "direction": "down", "pages": True}, "pages"),
+            ({"kind": "scroll", "direction": "down", "pages": float("nan")}, "pages"),
+            ({"kind": "scroll", "direction": "down", "ref": "  "}, "valid request.ref"),
+        ):
+            with pytest.raises(PlaywrightBrowserError, match=pattern):
+                await provider.execute("act", {"targetId": target_id, "request": bad_req})
+
+        with pytest.raises(PlaywrightBrowserError, match="Fresh page snapshot"):
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "request": {"kind": "scroll", "direction": "down", "ref": "e999"}},
+            )
+
+
+@pytest.mark.asyncio
+async def test_default_auto_observation_on_open_navigate_act_opt_out_and_evaluate_default_none(
+    tmp_path: Path,
+) -> None:
+    """open/navigate/interactive act auto-return snapshots (diff=True after baseline), evaluate defaults to 'none', and opt-out works."""
+    html_a = """<!doctype html><html><head><title>Page A</title></head><body>
+      <button id="add" onclick="const b=document.createElement('button');b.textContent='Added';document.body.appendChild(b);">Add</button>
+      <button id="k1">Keep 1</button>
+      <button id="k2">Keep 2</button>
+      <button id="k3">Keep 3</button>
+      <button id="k4">Keep 4</button>
+    </body></html>"""
+    html_b = """<!doctype html><html><head><title>Page B</title></head><body>
+      <button id="next">Next Page Button</button>
+    </body></html>"""
+
+    async with _loopback_app({"/a": html_a, "/b": html_b}) as base_url, _local_browser(tmp_path) as provider:
+        # open returns full snapshot by default; observation="none" omits snapshot.
+        open_no_obs = await provider.execute("open", {"targetUrl": f"{base_url}/a", "observation": "none"})
+        assert "snapshot" not in open_no_obs.payload
+
+        opened = await provider.execute("open", {"targetUrl": f"{base_url}/a"})
+        tid = str(opened.payload["targetId"])
+        assert opened.payload["diff"] is False
+        assert opened.payload["revision"] == 1
+        add_ref = _ref_for_name(str(opened.payload["snapshot"]), "Add")
+
+        # Interactive act auto-returns incremental diff snapshot by default with full-list hint.
+        clicked = await provider.execute("act", {"targetId": tid, "request": {"kind": "click", "ref": add_ref}})
+        assert clicked.payload["diff"] is True
+        assert "+ [" in str(clicked.payload["snapshot"])
+        assert "Added" in str(clicked.payload["snapshot"])
+        assert "Pass diff=false for full element list." in str(clicked.payload["snapshot"])
+
+        # Explicit snapshot defaults to full element list (diff=False); diff=True opts into compact delta.
+        explicit_full = await provider.execute("snapshot", {"targetId": tid})
+        assert explicit_full.payload["diff"] is False
+        assert "Keep 1" in str(explicit_full.payload["snapshot"])
+        explicit_diff = await provider.execute("snapshot", {"targetId": tid, "diff": True})
+        assert explicit_diff.payload["diff"] is True
+        assert "no changes" in str(explicit_diff.payload["snapshot"])
+        assert "Pass diff=false for full element list." in str(explicit_diff.payload["snapshot"])
+
+        # observation="none" omits snapshot on interactive act.
+        clicked_no_obs = await provider.execute(
+            "act",
+            {"targetId": tid, "observation": "none", "request": {"kind": "click", "ref": add_ref}},
+        )
+        assert "snapshot" not in clicked_no_obs.payload
+
+        # evaluate defaults to observation="none", but allows explicit observation="snapshot".
+        eval_default = await provider.execute(
+            "act",
+            {"targetId": tid, "request": {"kind": "evaluate", "fn": "document.title"}},
+        )
+        assert eval_default.payload["result"] == "Page A"
+        assert "snapshot" not in eval_default.payload
+
+        eval_snap = await provider.execute(
+            "act",
+            {"targetId": tid, "observation": "snapshot", "request": {"kind": "evaluate", "fn": "document.title"}},
+        )
+        assert "snapshot" in eval_snap.payload
+
+        # navigate resets baseline and returns full snapshot by default; observation="none" omits it.
+        nav = await provider.execute("navigate", {"targetId": tid, "targetUrl": f"{base_url}/b"})
+        assert nav.payload["diff"] is False
+        assert nav.payload["revision"] == 1
+        assert "Next Page Button" in str(nav.payload["snapshot"])
+
+        nav_no_obs = await provider.execute(
+            "navigate",
+            {"targetId": tid, "targetUrl": f"{base_url}/a", "observation": "none"},
+        )
+        assert "snapshot" not in nav_no_obs.payload
+
+        # act(kind="close") omits snapshot and closes warm CDP session.
+        tab = provider.registry.tabs[tid]
+        closed = await provider.execute("act", {"targetId": tid, "request": {"kind": "close"}})
+        assert "snapshot" not in closed.payload
+        assert tab.cdp_session._session is None
+        assert tab.cdp_session._closed is True
+
+
+@pytest.mark.asyncio
+async def test_cdp_click_same_site_cross_origin_iframe_coordinates_and_parent_modal_obstruction(
+    tmp_path: Path,
+) -> None:
+    """Real Chromium: same-site cross-origin iframe (127.0.0.1:A -> 127.0.0.1:B) clicks inner button accurately and refuses parent modal overlays."""
+    inner_html = """<!doctype html><html><head><title>Inner Frame</title><style>
+      body { margin: 0; padding: 0; }
+      #inner-btn { position: absolute; left: 10px; top: 10px; width: 120px; height: 40px; }
+      #inner-cb { position: absolute; left: 10px; top: 70px; width: 1px; height: 1px; clip-path: inset(50%); }
+      #inner-cb-label { position: absolute; left: 10px; top: 70px; display: inline-block; padding: 8px; }
+    </style></head><body>
+      <button id="inner-btn" type="button"><span>Inner Action</span></button>
+      <label id="inner-cb-label" for="inner-cb">Inner Toggle</label>
+      <input id="inner-cb" type="checkbox" />
+      <script>
+        window.__innerClicks = 0;
+        document.getElementById("inner-btn").addEventListener("click", (e) => {
+          if (e.isTrusted) window.__innerClicks += 1;
+          window.parent.postMessage({ type: "inner-clicked", count: window.__innerClicks }, "*");
+        });
+      </script>
+    </body></html>"""
+
+    async with _loopback_app({"/": inner_html}) as inner_url:
+        parent_html = f"""<!doctype html><html><head><title>Parent Frame</title><style>
+          body {{ margin: 0; padding: 0; height: 1800px; }}
+          #decoy-btn {{ position: absolute; left: 0; top: 0; width: 160px; height: 90px; }}
+          #child-frame {{
+            position: absolute;
+            left: 300px;
+            top: 300px;
+            width: 260px;
+            height: 180px;
+            border: 8px solid #333;
+            padding: 12px;
+          }}
+          #parent-modal {{
+            position: fixed;
+            inset: 0;
+            z-index: 9999;
+            background: rgba(0, 0, 0, 0.4);
+            display: none;
+          }}
+        </style></head><body>
+          <button id="decoy-btn" type="button">Decoy Top Left</button>
+          <iframe id="child-frame" src="{inner_url}/"></iframe>
+          <div id="parent-modal">Parent Modal Overlay</div>
+          <script>
+            window.__decoyClicks = 0;
+            window.__innerCount = 0;
+            document.getElementById("decoy-btn").addEventListener("click", () => {{ window.__decoyClicks += 1; }});
+            window.addEventListener("message", (ev) => {{
+              if (ev.data && ev.data.type === "inner-clicked") window.__innerCount = ev.data.count;
+            }});
+          </script>
+        </body></html>"""
+
+        async with _loopback_app({"/": parent_html}) as parent_url, _local_browser(tmp_path) as provider:
+            opened = await provider.execute("open", {"targetUrl": f"{parent_url}/"})
+            target_id = str(opened.payload["targetId"])
+            snap_text = str(opened.payload["snapshot"])
+            tab = provider.registry.tabs[target_id]
+
+            inner_ref = _ref_for_name(snap_text, "Inner Action")
+            inner_target = tab.ref_targets[inner_ref]
+            # Same-site cross-origin (127.0.0.1:A -> 127.0.0.1:B) shares the main renderer process (not OOPIF)
+            # while window.frameElement is null inside the child frame!
+            assert inner_target.is_main_frame is False
+            assert inner_target.is_oopif is False
+            child_frame = next(frame for frame in tab.page.frames if frame is not tab.page.main_frame)
+            assert await child_frame.evaluate("() => window !== window.top && window.frameElement === null") is True
+
+            # 1. Clicking Inner Action hits the inner button at ~(300+, 300+), NOT the decoy button at (0, 0)!
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": inner_ref}},
+            )
+            assert await child_frame.evaluate("() => window.__innerClicks") == 1
+            assert await tab.page.evaluate("() => window.__decoyClicks") == 0
+
+            # 2. Works even when the parent page is scrolled vertically (DOM.getNodeForLocation uses document coords)!
+            await tab.page.evaluate("() => window.scrollTo(0, 120)")
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": inner_ref}},
+            )
+            assert await child_frame.evaluate("() => window.__innerClicks") == 2
+            assert await tab.page.evaluate("() => window.__decoyClicks") == 0
+
+            # 3. Visually hidden checkbox inside the cross-origin iframe succeeds when uncovered.
+            cb_ref = _ref_for_name(snap_text, "Inner Toggle")
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": cb_ref}},
+            )
+            assert await child_frame.evaluate("() => document.getElementById('inner-cb').checked") is True
+
+            # 4. Parent modal overlay covering the cross-origin iframe MUST refuse both regular and hidden-toggle clicks!
+            await child_frame.evaluate("() => { document.getElementById('inner-cb').checked = false; }")
+            await tab.page.evaluate("() => { document.getElementById('parent-modal').style.display = 'block'; }")
+            for blocked_ref in (inner_ref, cb_ref):
+                with pytest.raises(PlaywrightBrowserError, match="intercepts pointer events"):
+                    await provider.execute(
+                        "act",
+                        {
+                            "targetId": target_id,
+                            "observation": "none",
+                            "request": {"kind": "click", "ref": blocked_ref},
+                        },
+                    )
+            assert await child_frame.evaluate("() => window.__innerClicks") == 2
+            assert await child_frame.evaluate("() => document.getElementById('inner-cb').checked") is False
+            assert await tab.page.evaluate("() => window.__decoyClicks") == 0
+
+
+@pytest.mark.asyncio
+async def test_cdp_click_oopif_regular_and_hidden_toggle_parent_modal_obstruction(
+    tmp_path: Path,
+) -> None:
+    """Real Chromium OOPIF (127.0.0.1 parent -> localhost child): parent fixed modal blocks both regular and hidden-toggle clicks."""
+    child_html = """<!doctype html><html><head><title>OOPIF Child</title><style>
+      body { margin: 0; padding: 0; }
+      #oopif-btn { position: absolute; left: 10px; top: 10px; width: 140px; height: 40px; }
+      #oopif-cb { position: absolute; left: 10px; top: 70px; width: 1px; height: 1px; clip-path: inset(50%); }
+      #oopif-cb-label { position: absolute; left: 10px; top: 70px; display: inline-block; padding: 8px; }
+    </style></head><body>
+      <button id="oopif-btn" type="button">OOPIF Action</button>
+      <label id="oopif-cb-label" for="oopif-cb">OOPIF Toggle</label>
+      <input id="oopif-cb" type="checkbox" />
+      <script>
+        window.__oopifClicks = 0;
+        document.getElementById("oopif-btn").addEventListener("click", (e) => {
+          if (e.isTrusted) window.__oopifClicks += 1;
+        });
+      </script>
+    </body></html>"""
+
+    async with _loopback_app({"/": child_html}) as child_loopback_url:
+        child_localhost_url = child_loopback_url.replace("127.0.0.1", "localhost")
+        parent_html = f"""<!doctype html><html><head><title>OOPIF Parent</title><style>
+          body {{ margin: 0; padding: 0; height: 1800px; }}
+          #oopif-frame {{
+            position: absolute;
+            left: 240px;
+            top: 260px;
+            width: 260px;
+            height: 180px;
+            border: 8px solid #333;
+            padding: 12px;
+          }}
+          #parent-modal {{
+            position: fixed;
+            inset: 0;
+            z-index: 9999;
+            background: rgba(0, 0, 0, 0.45);
+            display: none;
+          }}
+        </style></head><body>
+          <iframe id="oopif-frame" src="{child_localhost_url}/"></iframe>
+          <div id="parent-modal">Parent Modal Overlay</div>
+          <script>
+            window.__modalClicks = 0;
+            document.getElementById("parent-modal").addEventListener("click", () => {{ window.__modalClicks += 1; }});
+          </script>
+        </body></html>"""
+
+        async with _loopback_app({"/": parent_html}) as parent_url, _local_browser(tmp_path) as provider:
+            opened = await provider.execute("open", {"targetUrl": f"{parent_url}/"})
+            target_id = str(opened.payload["targetId"])
+            snap_text = str(opened.payload["snapshot"])
+            tab = provider.registry.tabs[target_id]
+
+            btn_ref = _ref_for_name(snap_text, "OOPIF Action")
+            cb_ref = _ref_for_name(snap_text, "OOPIF Toggle")
+            assert tab.ref_targets[btn_ref].is_oopif is True
+            assert tab.ref_targets[cb_ref].is_oopif is True
+            oopif_frame = next(frame for frame in tab.page.frames if "localhost" in frame.url)
+
+            # (a) Regular OOPIF button works unobstructed (including when the parent page is scrolled).
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": btn_ref}},
+            )
+            assert await oopif_frame.evaluate("() => window.__oopifClicks") == 1
+            await tab.page.evaluate("() => window.scrollTo(0, 140)")
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": btn_ref}},
+            )
+            assert await oopif_frame.evaluate("() => window.__oopifClicks") == 2
+            assert await tab.page.evaluate("() => window.__modalClicks") == 0
+
+            # (b) Visually hidden checkbox inside OOPIF toggles unobstructed.
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": cb_ref}},
+            )
+            assert await oopif_frame.evaluate("() => document.getElementById('oopif-cb').checked") is True
+
+            # Parent fixed modal covering the OOPIF MUST refuse BOTH regular button and hidden checkbox!
+            await oopif_frame.evaluate("() => { document.getElementById('oopif-cb').checked = false; }")
+            await tab.page.evaluate("() => { document.getElementById('parent-modal').style.display = 'block'; }")
+            for blocked_ref in (btn_ref, cb_ref):
+                with pytest.raises(PlaywrightBrowserError, match=r"<div#parent-modal>.*intercepts pointer events"):
+                    await provider.execute(
+                        "act",
+                        {
+                            "targetId": target_id,
+                            "observation": "none",
+                            "request": {"kind": "click", "ref": blocked_ref},
+                        },
+                    )
+            assert await oopif_frame.evaluate("() => window.__oopifClicks") == 2
+            assert await oopif_frame.evaluate("() => document.getElementById('oopif-cb').checked") is False
+            assert await tab.page.evaluate("() => window.__modalClicks") == 0
+
+            # Dismissing the parent modal restores both OOPIF button and hidden checkbox clicks.
+            await tab.page.evaluate("() => { document.getElementById('parent-modal').style.display = 'none'; }")
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": btn_ref}},
+            )
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": cb_ref}},
+            )
+            assert await oopif_frame.evaluate("() => window.__oopifClicks") == 3
+            assert await oopif_frame.evaluate("() => document.getElementById('oopif-cb').checked") is True
+            assert await tab.page.evaluate("() => window.__modalClicks") == 0
+
+
+@pytest.mark.asyncio
+async def test_chromium_live_js_dialogs_alert_confirm_prompt_batch_and_teardown(tmp_path: Path) -> None:  # noqa: PLR0915
+    """Real Chromium E2E: alert, confirm, prompt (batch/type/press/action=dialog/pre-arm), stale-ref rejection, diff resume, safe teardown."""
+    html = """<!doctype html><html><head><title>Dialog Lab</title></head><body>
+      <input id="note" aria-label="Note" type="text" value="" />
+      <button id="alert-btn" type="button" onclick="alert('Saved Bearer tok_secret_987654'); document.getElementById('out').textContent='alert-ok';">Trigger Alert</button>
+      <button id="confirm-btn" type="button" onclick="document.getElementById('out').textContent='confirm:' + confirm('Delete item?');">Trigger Confirm</button>
+      <button id="prompt-btn" type="button" onclick="document.getElementById('out').textContent='prompt:' + prompt('Your name?', 'Ada');">Trigger Prompt</button>
+      <button id="other-btn" type="button" onclick="window.__otherClicks = (window.__otherClicks || 0) + 1; document.getElementById('out').textContent='other:' + window.__otherClicks;">Other Action</button>
+      <button id="keep-a" type="button">Keep Alpha</button>
+      <button id="keep-b" type="button">Keep Beta</button>
+      <button id="keep-c" type="button">Keep Gamma</button>
+      <div id="out" role="status">idle</div>
+    </body></html>"""
+
+    async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
+        opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
+        target_id = str(opened.payload["targetId"])
+        tab = provider.registry.tabs[target_id]
+        snap0 = str(opened.payload["snapshot"])
+        note_ref = _ref_for_name(snap0, "Note")
+        alert_ref = _ref_for_name(snap0, "Trigger Alert")
+        confirm_ref = _ref_for_name(snap0, "Trigger Confirm")
+        prompt_ref = _ref_for_name(snap0, "Trigger Prompt")
+        other_ref = _ref_for_name(snap0, "Other Action")
+        baseline_rev = int(opened.payload["revision"])
+
+        # 1. Unexpected alert interrupts click cleanly, redacts secret, reports in tabs(), and rejects stale refs fast.
+        t0 = time.monotonic()
+        alert_res = await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "click", "ref": alert_ref}},
+        )
+        assert (time.monotonic() - t0) < 2.0
+        assert alert_res.payload["interruptedByDialog"] is True
+        assert alert_res.payload["dialog"]["type"] == "alert"
+        assert "tok_secret_987654" not in alert_res.payload["dialog"]["message"]
+        assert "[e1] button: OK (accept alert)" in str(alert_res.payload["snapshot"])
+
+        tabs_res = await provider.execute("tabs", {})
+        tab_entry = next(entry for entry in tabs_res.payload["tabs"] if entry["targetId"] == target_id)
+        assert tab_entry["title"] == "Dialog Lab"
+        assert tab_entry["dialog"]["type"] == "alert"
+        assert "unresponsive" not in tab_entry
+
+        t_stale = time.monotonic()
+        with pytest.raises(PlaywrightBrowserError) as stale_exc:
+            await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": other_ref}})
+        assert (time.monotonic() - t_stale) < 1.0
+        assert "Active JavaScript dialog (alert)" in str(stale_exc.value)
+        assert "[e1] button: OK (accept alert)" in str(stale_exc.value)
+
+        # Accepting alert unparks the click and resumes incremental diffing against the preserved baseline.
+        accepted_alert = await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "click", "ref": "e1"}},
+        )
+        assert accepted_alert.payload["dialogResolved"] is True
+        assert accepted_alert.payload["diff"] is True
+        assert int(accepted_alert.payload["revision"]) > baseline_rev
+        assert await tab.page.evaluate("() => document.getElementById('out').textContent") == "alert-ok"
+
+        # 2. Confirm: dismiss via click e2, accept via press(Enter), dismiss via press(Escape).
+        conf1 = await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": confirm_ref}})
+        assert conf1.payload["dialog"]["type"] == "confirm"
+        assert "[e2] button: Cancel (dismiss confirm)" in str(conf1.payload["snapshot"])
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "e2"}})
+        assert await tab.page.evaluate("() => document.getElementById('out').textContent") == "confirm:false"
+
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": confirm_ref}})
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "press", "key": "Enter"}})
+        assert await tab.page.evaluate("() => document.getElementById('out').textContent") == "confirm:true"
+
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": confirm_ref}})
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "press", "key": "Escape"}})
+        assert await tab.page.evaluate("() => document.getElementById('out').textContent") == "confirm:false"
+
+        # 3. Prompt: fill + click OK in one batch, type(submit=True), dismiss, immediate action='dialog', and pre-arming.
+        p1 = await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": prompt_ref}})
+        assert '[e1] textbox: Prompt input = "Ada"' in str(p1.payload["snapshot"])
+        batch_resolve = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {
+                    "kind": "batch",
+                    "steps": [
+                        {"kind": "fill", "fields": [{"ref": "e1", "value": "Grace"}]},
+                        {"kind": "click", "ref": "e2"},
+                    ],
+                },
+            },
+        )
+        assert batch_resolve.payload["completedSteps"] == 2
+        assert await tab.page.evaluate("() => document.getElementById('out').textContent") == "prompt:Grace"
+
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": prompt_ref}})
+        await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "type", "ref": "e1", "text": "Linus", "submit": True}},
+        )
+        assert await tab.page.evaluate("() => document.getElementById('out').textContent") == "prompt:Linus"
+
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": prompt_ref}})
+        resolved_via_action = await provider.execute(
+            "dialog",
+            {"targetId": target_id, "accept": True, "promptText": "DirectAction"},
+        )
+        assert resolved_via_action.payload["resolved"] is True
+        assert resolved_via_action.payload["armed"] is False
+        assert await tab.page.evaluate("() => document.getElementById('out').textContent") == "prompt:DirectAction"
+
+        pre_armed = await provider.execute("dialog", {"targetId": target_id, "accept": True, "promptText": "PreArmed"})
+        assert pre_armed.payload["armed"] is True
+        no_interrupt = await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "click", "ref": prompt_ref}},
+        )
+        assert no_interrupt.payload.get("interruptedByDialog") is not True
+        assert await tab.page.evaluate("() => document.getElementById('out').textContent") == "prompt:PreArmed"
+
+        # 4. Batch interrupted mid-way by a dialog stops cleanly after the interrupting step.
+        interrupted_batch = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {
+                    "kind": "batch",
+                    "steps": [
+                        {"kind": "fill", "fields": [{"ref": note_ref, "value": "before-alert"}]},
+                        {"kind": "click", "ref": alert_ref},
+                        {"kind": "click", "ref": other_ref},
+                    ],
+                },
+            },
+        )
+        assert interrupted_batch.payload["interruptedByDialog"] is True
+        assert interrupted_batch.payload["completedSteps"] == 2
+        assert interrupted_batch.payload["totalSteps"] == 3
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "e1"}})
+        assert await tab.page.evaluate("() => window.__otherClicks || 0") == 0
+
+        # 5. Leave an alert open right before closing provider: bridge-owned teardown dismisses cleanly without hanging.
+        open_before_close = await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "click", "ref": alert_ref}},
+        )
+        assert open_before_close.payload["interruptedByDialog"] is True
+        assert tab.active_dialog is not None
+
+
+@pytest.mark.asyncio
+async def test_chromium_live_beforeunload_and_external_dialogclosed(tmp_path: Path) -> None:  # noqa: PLR0915
+    """Real Chromium E2E: beforeunload interrupts navigate cleanly (cancel + accept) and external dismissal clears state."""
+    start_html = """<!doctype html><html><head><title>Start Page</title></head><body>
+      <button id="dirty-btn" type="button" onclick="window.__dirty = true;">Mark Dirty</button>
+      <button id="alert-btn" type="button" onclick="alert('External close me'); window.__afterExternal = true;">Open Alert</button>
+      <script>
+        window.addEventListener("beforeunload", (e) => {
+          if (window.__dirty) { e.preventDefault(); e.returnValue = ""; }
+        });
+      </script>
+    </body></html>"""
+    next_html = "<!doctype html><html><head><title>Next Page</title></head><body><button id='arrived'>Arrived</button></body></html>"
+    chain_html = (
+        "<!doctype html><html><head><title>Chain</title></head><body>"
+        "<script>alert('Chain One'); alert('Chain Two');</script>"
+        "<button id='done'>Chain Done</button></body></html>"
+    )
+
+    async with (
+        _loopback_app({"/start": start_html, "/next": next_html, "/chain": chain_html}) as base_url,
+        _local_browser(tmp_path) as provider,
+    ):
+        opened = await provider.execute("open", {"targetUrl": f"{base_url}/start"})
+        target_id = str(opened.payload["targetId"])
+        tab = provider.registry.tabs[target_id]
+        snap0 = str(opened.payload["snapshot"])
+        dirty_ref = _ref_for_name(snap0, "Mark Dirty")
+        alert_ref = _ref_for_name(snap0, "Open Alert")
+
+        # User activation is required by Chromium before beforeunload prompts.
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": dirty_ref}})
+
+        # 1. Navigate triggers beforeunload; dismissing keeps us on /start.
+        nav_blocked = await provider.execute("navigate", {"targetId": target_id, "targetUrl": f"{base_url}/next"})
+        assert nav_blocked.payload["interruptedByDialog"] is True
+        assert nav_blocked.payload["dialog"]["type"] == "beforeunload"
+        assert "[e1] button: OK (accept beforeunload)" in str(nav_blocked.payload["snapshot"])
+        assert "[e2] button: Cancel (dismiss beforeunload)" in str(nav_blocked.payload["snapshot"])
+
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "e2"}})
+        assert tab.page.url.endswith("/start")
+
+        # 2. Simulate external/human dismissal of an open alert -> dialogclosed clears active_dialog & unparks click.
+        alert_open = await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "click", "ref": alert_ref}},
+        )
+        assert alert_open.payload["interruptedByDialog"] is True
+        assert tab.active_dialog is not None
+        parked_task = tab.active_dialog.interrupted_task
+        assert parked_task is not None
+        await tab.active_dialog.dialog.dismiss()
+        await asyncio.sleep(0.1)
+        assert tab.active_dialog is None
+        assert not tab.dialog_opened_event.is_set()
+        assert parked_task.done()
+        assert await tab.page.evaluate("() => window.__afterExternal") is True
+
+        # 3. Navigate again and accept beforeunload -> lands on /next cleanly.
+        nav_again = await provider.execute("navigate", {"targetId": target_id, "targetUrl": f"{base_url}/next"})
+        assert nav_again.payload["interruptedByDialog"] is True
+        assert nav_again.payload["dialog"]["type"] == "beforeunload"
+        after_accept = await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "e1"}})
+        assert tab.page.url.endswith("/next")
+        assert "Arrived" in str(after_accept.payload["snapshot"])
+
+        # 4. Spontaneous dialog while pre-dialog DOM ref e1 is cached rejects e1 (never accidentally accepts!).
+        await tab.page.evaluate("() => { setTimeout(() => alert('Spontaneous!'), 10); }")
+        await asyncio.wait_for(tab.dialog_opened_event.wait(), timeout=2.0)
+        assert tab.ref_targets["e1"].dialog_action is None
+        with pytest.raises(PlaywrightBrowserError, match=r"Active JavaScript dialog \(alert\)"):
+            await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "e1"}})
+        assert tab.active_dialog is not None
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "e1"}})
+        assert tab.active_dialog is None
+
+        # 5. Inline dialog during open() + chained dialogs (alert 1 -> alert 2) resolve sequentially cleanly.
+        chain_open = await provider.execute("open", {"targetUrl": f"{base_url}/chain"})
+        chain_tid = str(chain_open.payload["targetId"])
+        assert chain_open.payload["interruptedByDialog"] is True
+        assert chain_open.payload["dialog"]["message"] == "Chain One"
+        step1 = await provider.execute("act", {"targetId": chain_tid, "request": {"kind": "click", "ref": "e1"}})
+        assert step1.payload["interruptedByDialog"] is True
+        assert step1.payload["dialog"]["message"] == "Chain Two"
+        step2 = await provider.execute("act", {"targetId": chain_tid, "request": {"kind": "click", "ref": "e1"}})
+        assert step2.payload.get("interruptedByDialog") is not True
+        assert "Chain Done" in str(step2.payload["snapshot"])

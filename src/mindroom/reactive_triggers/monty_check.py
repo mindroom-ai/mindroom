@@ -14,6 +14,7 @@ from mindroom.reactive_triggers.script_check import (
     SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR,
     SCRIPT_CHECK_STATE_PRELUDE,
     check_script_check_access,
+    parse_script_check_tool_target,
     validate_script_check_source,
 )
 from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
@@ -65,11 +66,8 @@ class MontyScriptCheckUnavailableError(MontyScriptCheckError):
 
 
 async def _call_tool(snapshot: monty.AsyncFunctionSnapshot, call: _ToolCall) -> monty.ExternalResult:
-    positional = snapshot.args
-    if len(positional) != 2 or not all(isinstance(arg, str) for arg in positional):
-        return {"exception": RuntimeError("tool() requires two positional strings: toolkit and function names.")}
-    toolkit, function = positional
     try:
+        toolkit, function = parse_script_check_tool_target(snapshot.args)
         value = await call(str(snapshot.call_id), ScriptToolGrant(toolkit, function), snapshot.kwargs)
     except (TypeError, ValueError, RuntimeError) as exc:
         return {"exception": RuntimeError(str(exc))}
@@ -139,7 +137,8 @@ async def _run_monty(
     except (monty.MontySyntaxError, monty.MontyRuntimeError) as exc:
         if isinstance(exc.exception(), TimeoutError):
             raise TimeoutError from exc
-        raise MontyScriptCheckError(exc.display(format="traceback")) from exc
+        # Diagnostics retained after a tick must not contain traceback source lines.
+        raise MontyScriptCheckError(exc.display(format="traceback" if call is None else "type-msg")) from exc
     except monty.MontyCrashedError as exc:
         if exc.timed_out:
             raise TimeoutError from exc

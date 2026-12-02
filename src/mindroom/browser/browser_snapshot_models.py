@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     import weakref
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Iterator, Mapping, Sequence
 
     from playwright.async_api import Frame
 
@@ -222,6 +222,9 @@ def _element_state_flags(element: SnapshotElement) -> list[str]:
     ]
 
 
+type DialogActionKind = Literal["prompt_input", "accept", "dismiss"]
+
+
 def format_snapshot_element_line(element: SnapshotElement) -> str:
     """Render one ``SnapshotElement`` as a compact AI-snapshot text line."""
     role_or_tag = element.role or element.tag or "element"
@@ -232,6 +235,48 @@ def format_snapshot_element_line(element: SnapshotElement) -> str:
         base = f'{base} = "{element.value}"'
     flags = _element_state_flags(element)
     return f"{base} [{', '.join(flags)}]" if flags else base
+
+
+def build_dialog_snapshot_elements(
+    dialog_type: str,
+    *,
+    prompt_value: str | None = None,
+) -> tuple[tuple[SnapshotElement, DialogActionKind], ...]:
+    """Build synthetic snapshot elements and dialog actions for an active JavaScript dialog."""
+    normalized = dialog_type.strip().lower() or "alert"
+    if normalized == "alert":
+        return ((SnapshotElement(ref="e1", role="button", name="OK (accept alert)"), "accept"),)
+    if normalized == "prompt":
+        display_val = "" if prompt_value is None else prompt_value
+        return (
+            (SnapshotElement(ref="e1", role="textbox", name="Prompt input", value=display_val), "prompt_input"),
+            (SnapshotElement(ref="e2", role="button", name="OK (accept prompt)"), "accept"),
+            (SnapshotElement(ref="e3", role="button", name="Cancel (dismiss prompt)"), "dismiss"),
+        )
+    return (
+        (SnapshotElement(ref="e1", role="button", name=f"OK (accept {normalized})"), "accept"),
+        (SnapshotElement(ref="e2", role="button", name=f"Cancel (dismiss {normalized})"), "dismiss"),
+    )
+
+
+def format_dialog_snapshot_text(
+    *,
+    url: str,
+    title: str,
+    dialog_type: str,
+    message: str,
+    elements: Sequence[SnapshotElement],
+    compact: bool = False,
+) -> str:
+    """Render an active JavaScript dialog snapshot in compact AI text format."""
+    header = [f"URL: {url}", f"Title: {title}", f'Active JavaScript dialog ({dialog_type}): "{message}"']
+    if not compact:
+        header.append("Elements:")
+    lines = [
+        f'[{el.ref}] {el.role}: {el.name} = ""' if el.value == "" else format_snapshot_element_line(el)
+        for el in elements
+    ]
+    return "\n".join([*header, *lines])
 
 
 def _ax_str(field_obj: object) -> str:
@@ -466,9 +511,12 @@ __all__ = [
     "REDACTED_VALUE",
     "SKIPPED_CONTENT_ROLES",
     "CapturedAXSnapshot",
+    "DialogActionKind",
     "FrameAXContext",
     "SnapshotElement",
+    "build_dialog_snapshot_elements",
     "extract_ax_elements",
+    "format_dialog_snapshot_text",
     "format_snapshot_element_line",
     "is_luhn_valid",
     "is_sensitive_field",

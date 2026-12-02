@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
@@ -148,6 +149,7 @@ def _setup(
     """Personal agents of Alice, Bob, and Carol with contacts and skill learning; ``sleep`` always needs approval."""
     data: dict[str, Any] = {
         **BASE,
+        "defaults": {**BASE["defaults"], "thread_summary_first_threshold": sys.maxsize},
         "memory": {"backend": memory_backend},
         "plugins": list(plugins),
         "tool_approval": {"rules": [{"match": "sleep", "action": "require_approval"}]},

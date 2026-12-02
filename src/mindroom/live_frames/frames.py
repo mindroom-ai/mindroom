@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 from functools import lru_cache
 
+from mindroom.matrix.utf16 import utf16_length
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_data
 
 LIVE_EVENT_TYPE = "io.mindroom.live"
@@ -196,11 +197,6 @@ def _clipped(text: str) -> str:
     if len(text) <= _FRAME_PREVIEW_CHARACTERS:
         return text
     return f"{text[: _FRAME_PREVIEW_CHARACTERS - 1]}…"
-
-
-def utf16_length(text: str) -> int:
-    """Return the length of ``text`` in UTF-16 code units, as clients count it."""
-    return len(text.encode("utf-16-le")) // 2
 
 
 def _utf16_splice(before: str, after: str) -> dict[str, object] | None:

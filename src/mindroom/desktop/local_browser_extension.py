@@ -190,6 +190,16 @@ class ExtensionBrowserController:
                 self._pending_bind_chrome_tab_id = None
                 self._pending_page_future = None
 
+    async def activate_tab(self, target_id: str) -> None:
+        """Activate the underlying Chrome tab and window for ``target_id`` when attached."""
+        chrome_tab_id = self._target_id_to_chrome_tab.get(target_id)
+        if chrome_tab_id is None or self.relay is None:
+            return
+        try:
+            await self.relay.activate_tab(chrome_tab_id)
+        except ExtensionRPCError as exc:
+            raise PlaywrightBrowserError(str(exc)) from exc
+
     async def close_unattached_tab(self, target_id: str) -> bool:
         """Close an unattached tab directly without attaching the Chrome debugger."""
         chrome_tab_id = self.unattached_tab_ids.pop(target_id, None)
@@ -210,7 +220,7 @@ class ExtensionBrowserController:
         bound_tabs = await self._registry.list_tabs()
         bound_by_id = {str(entry["targetId"]): entry for entry in bound_tabs}
         if self.relay is None:
-            return [{**entry, "attached": True} for entry in bound_tabs]
+            return [{**entry, "attached": True, "owned": False} for entry in bound_tabs]
 
         try:
             raw_tabs = await self.relay.list_tabs()
@@ -225,10 +235,11 @@ class ExtensionBrowserController:
             if isinstance(tab_id, bool) or not isinstance(tab_id, int):
                 continue
             seen_chrome_ids.add(tab_id)
+            owned = bool(raw.get("agentCreated", False))
             existing_tid = self._chrome_tab_to_target_id.get(tab_id)
             if existing_tid is not None and existing_tid in bound_by_id:
                 emitted_bound_ids.add(existing_tid)
-                combined.append({**bound_by_id[existing_tid], "attached": True})
+                combined.append({**bound_by_id[existing_tid], "attached": True, "owned": owned})
                 continue
             if not raw.get("attachable", False):
                 continue
@@ -243,6 +254,7 @@ class ExtensionBrowserController:
                 {
                     "active": bool(raw.get("active", False)),
                     "attached": False,
+                    "owned": owned,
                     "targetId": tid,
                     "title": str(raw.get("title") or ""),
                     "url": str(raw.get("url") or ""),
@@ -257,7 +269,9 @@ class ExtensionBrowserController:
                 self._registry.retired_target_ids.add(stale_tid)
 
         combined.extend(
-            {**entry, "attached": True} for entry in bound_tabs if str(entry["targetId"]) not in emitted_bound_ids
+            {**entry, "attached": True, "owned": False}
+            for entry in bound_tabs
+            if str(entry["targetId"]) not in emitted_bound_ids
         )
         return combined
 
@@ -310,6 +324,18 @@ class ExtensionBrowserController:
         self._target_id_to_chrome_tab.clear()
         relay, self.relay = self.relay, None
         return relay
+
+    async def stop(
+        self,
+        *,
+        close_agent_tabs: bool = False,
+        relay: ExtensionCDPRelay | None = None,
+    ) -> None:
+        """Stop the active or detached extension relay, optionally closing unmarked agent tabs."""
+        active_relay = relay if relay is not None else self.reset_session_state()
+        if active_relay is not None:
+            with suppress(Exception):
+                await active_relay.stop(close_agent_tabs=close_agent_tabs)
 
     async def stop_owned_hub(self) -> None:
         """Stop the fallback ``BrowserExtensionHub`` if this controller created it."""
