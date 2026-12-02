@@ -338,7 +338,12 @@ class ClaudeProvider:
                     yield ending
                 return
             beta = body.beta or "betas" in kwargs
-            manager = client.beta.messages.stream(**kwargs) if beta else client.messages.stream(**kwargs)
+            # Vertex and Bedrock rebind the first-party stream method onto their own resource classes.
+            manager = (
+                client.beta.messages.stream(**kwargs)  # ty: ignore[invalid-argument-type]
+                if beta
+                else client.messages.stream(**kwargs)
+            )
             async with manager as events:
                 async for event in events:
                     if event.type in _USAGE_EVENT_TYPES:

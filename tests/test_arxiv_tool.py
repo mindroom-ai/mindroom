@@ -91,6 +91,9 @@ def test_read_arxiv_papers_downloads_and_reads_the_pdf(arxiv_http: list[str], tm
 
     articles = json.loads(toolkit.arxiv_read_papers(["math/0211159v1"], pages_to_read=1))
 
+    # pypdf versions differ on whether extraction includes a final newline.
+    (page,) = articles[0]["content"]
+    page["text"] = page["text"].rstrip("\n")
     assert articles == [
         {
             "title": "The entropy formula: for the Ricci flow",
@@ -104,7 +107,7 @@ def test_read_arxiv_papers_downloads_and_reads_the_pdf(arxiv_http: list[str], tm
             "links": ["http://arxiv.org/abs/math/0211159v1", "http://arxiv.org/pdf/math/0211159v1"],
             "summary": "We present a monotonic expression.",
             "comment": "7 pages",
-            "content": [{"page": 1, "text": "First page text\n"}],
+            "content": [{"page": 1, "text": "First page text"}],
         },
     ]
     api_url, pdf_url = arxiv_http
@@ -161,7 +164,8 @@ def test_default_downloads_use_a_temporary_directory(tmp_path: Path, monkeypatch
 
     articles = json.loads(arxiv_tools()().arxiv_read_papers(["math/0211159v1"], pages_to_read=1))
 
-    assert articles[0]["content"] == [{"page": 1, "text": "First page text\n"}]
+    (page,) = articles[0]["content"]
+    assert {**page, "text": page["text"].rstrip("\n")} == {"page": 1, "text": "First page text"}
     assert list(tmp_path.iterdir()) == []
 
 

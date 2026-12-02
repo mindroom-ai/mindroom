@@ -100,10 +100,11 @@ def _new_url_store() -> UrlStore:
 
 @dataclass
 class _Call:
-    """One batch extract or crawl: when it started, whether its crawl has fetched its start page, and its crawl state."""
+    """The deadline and crawl progress for one batch extract or crawl."""
 
     started: float
     crawl_started: bool = False
+    visiting_homepage: bool = False
     url_store: UrlStore = field(default_factory=_new_url_store)
 
 
@@ -166,32 +167,52 @@ def _fetch_url(url: str, config: ConfigParser | None = None) -> str | None:
     return None if response is None else response.html
 
 
-def _crawl_fetch_response(url: str, *, decode: bool = False, config: ConfigParser | None = None) -> Response | None:
-    """Download one crawled page; a refused start page fails the crawl, and a refused link after it is skipped."""
-    del config
+def _crawl_budget_spent() -> bool:
+    left = _seconds_left(_CRAWL_SHARE)
+    if left is None or left > 0:
+        return False
     call = _call.get()
-    start_page = call is None or not call.crawl_started
+    if call is not None and not call.crawl_started:
+        # Extraction would fetch the still-queued homepage, bypassing the delay after robots.txt.
+        msg = "Crawl time limit reached before fetching the homepage"
+        raise TimeoutError(msg)
+    return True
+
+
+def _crawl_fetch_response(url: str, *, decode: bool = False, config: ConfigParser | None = None) -> Response | None:
+    """Download a page within the crawl budget; only later visits skip a refused URL."""
+    del config
+    # A meta refresh can wait inside a visit, after _crawl_page has already checked the budget.
+    if _crawl_budget_spent():
+        return None
+    call = _call.get()
     if call is not None:
         call.crawl_started = True
     try:
         return _fetch_response(url, decode=decode)
     except PublicFetchError as error:
-        if start_page:
+        if call is None or call.visiting_homepage:
             raise
         logger.warning("trafilatura_crawl_skipped_link", url=url, error=str(error))
         return None
 
 
 def _crawl_page(params: CrawlParameters, initial: bool = False) -> CrawlParameters:
-    """Visit the crawl's next page, or end the crawl, leaving its unvisited pages, once its share of time is spent."""
-    left = _seconds_left(_CRAWL_SHARE)
-    if left is not None and left <= 0:
+    """Visit the next page within the crawl budget, or stop once it is spent."""
+    if _crawl_budget_spent():
         params.is_on = False
         return params
     if _visit_page is None:
         msg = "Trafilatura spider guard was not initialized"
         raise RuntimeError(msg)
-    return _visit_page(params, initial)
+    call = _call.get()
+    if call is None or not initial:
+        return _visit_page(params, initial)
+    call.visiting_homepage = True
+    try:
+        return _visit_page(params, initial)
+    finally:
+        call.visiting_homepage = False
 
 
 def _pause(seconds: float) -> None:
@@ -490,11 +511,12 @@ class _TrafilaturaTools(Toolkit):
                             extracted_content[url] = f"Error extracting content: {exc}"
                     crawl_results["extracted_content"] = extracted_content
 
-                trafilatura.reset_caches()
                 return json.dumps(crawl_results, indent=2, default=str)
             except Exception as exc:
                 logger.warning("trafilatura_crawl_website_failed", homepage_url=homepage_url, error=str(exc))
                 return f"Error crawling website {homepage_url}: {exc}"
+            finally:
+                trafilatura.reset_caches()
 
 
 @register_tool_with_metadata(

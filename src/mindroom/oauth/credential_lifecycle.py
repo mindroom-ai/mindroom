@@ -165,10 +165,7 @@ class _OAuthTransactionLoop:
         if threading.get_ident() == self._thread.ident:
             msg = "OAuth transactions cannot synchronously submit to their own event loop"
             raise RuntimeError(msg)
-        return cast(
-            "ConcurrentFuture[Result]",
-            copy_context().run(asyncio.run_coroutine_threadsafe, coroutine, self._loop),
-        )
+        return copy_context().run(asyncio.run_coroutine_threadsafe, coroutine, self._loop)
 
     def submit_cancellable[Result](
         self,

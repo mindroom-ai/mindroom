@@ -9,6 +9,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -21,7 +22,7 @@ from mindroom.tools.trafilatura import trafilatura_tools
 from tests.public_fetch_helpers import TrickleBody, public_dns, serve, serve_routes
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 _DENIED = "The URL is not allowed for a public fetch"
 _ARTICLE_HTML = """
@@ -391,22 +392,34 @@ def test_trafilatura_batch_stops_downloading_at_its_time_limit(monkeypatch: pyte
     assert len(requests) == 1
 
 
-def test_trafilatura_crawl_stops_visiting_pages_at_half_its_time_limit_and_extracts_what_it_found(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A long robots.txt crawl delay ends the crawl's visits at half the time limit, and the other half extracts."""
-    elapsed = [0.0]
+@pytest.fixture
+def crawl_clock(monkeypatch: pytest.MonkeyPatch) -> Callable[[], float]:
+    """Move the crawl clock only when the spider pauses, independently of machine speed."""
+    elapsed = 0.0
+
+    def monotonic() -> float:
+        return elapsed
 
     def pause(seconds: float) -> None:
-        elapsed[0] += seconds
+        nonlocal elapsed
+        elapsed += seconds
 
-    # The call's clock moves only while the crawl pauses, so how fast the machine runs changes nothing.
-    monkeypatch.setattr(trafilatura_module, "time", SimpleNamespace(monotonic=lambda: elapsed[0], sleep=pause))
+    monkeypatch.setattr(trafilatura_module, "time", SimpleNamespace(monotonic=monotonic, sleep=pause))
+    return monotonic
+
+
+def test_trafilatura_crawl_stops_visiting_pages_at_half_its_time_limit_and_extracts_what_it_found(
+    monkeypatch: pytest.MonkeyPatch,
+    crawl_clock: Callable[[], float],
+) -> None:
+    """A long robots.txt crawl delay ends the crawl's visits at half the time limit, and the other half extracts."""
     homepage = "https://example.com/"
+    # Trafilatura also waits after fetching robots.txt. Allow the homepage, but not the whole crawl.
+    crawl_delay = int(trafilatura_module.CALL_SECONDS / 4)
     serve_routes(
         monkeypatch,
         {
-            "https://example.com/robots.txt": httpx.Response(200, text="User-agent: *\nCrawl-delay: 3600\n"),
+            "https://example.com/robots.txt": httpx.Response(200, text=f"User-agent: *\nCrawl-delay: {crawl_delay}\n"),
             homepage: httpx.Response(200, text=_HOMEPAGE_HTML),
             "https://example.com/docs": httpx.Response(200, text=_DOCS_HTML),
             "https://example.com/guide": httpx.Response(200, text=_DOCS_HTML),
@@ -416,10 +429,87 @@ def test_trafilatura_crawl_stops_visiting_pages_at_half_its_time_limit_and_extra
 
     crawl = json.loads(toolkit.trafilatura_crawl_website(homepage, extract_content=True))
 
-    assert elapsed[0] == trafilatura_module.CALL_SECONDS / 2
-    (unvisited,) = crawl["to_visit"]
-    assert unvisited in {"https://example.com/docs", "https://example.com/guide"}
-    assert "Configure a bridge" in crawl["extracted_content"][unvisited]
+    assert crawl_clock() == trafilatura_module.CALL_SECONDS / 2
+    assert crawl["to_visit"]
+    assert set(crawl["to_visit"]) <= {"https://example.com/docs", "https://example.com/guide"}
+    for unvisited in crawl["to_visit"]:
+        assert "Configure a bridge" in crawl["extracted_content"][unvisited]
+
+
+def test_trafilatura_crawl_times_out_before_fetching_homepage(
+    monkeypatch: pytest.MonkeyPatch,
+    crawl_clock: Callable[[], float],
+) -> None:
+    """If the delay after robots.txt spends the crawl budget, content extraction must not fetch the seed."""
+    reset_caches = Mock()
+    monkeypatch.setattr("trafilatura.meta.reset_caches", reset_caches)
+    homepage = "https://example.com/"
+    robots_url = f"{homepage}robots.txt"
+    requests = serve_routes(
+        monkeypatch,
+        {
+            robots_url: httpx.Response(200, text="User-agent: *\nCrawl-delay: 3600\n"),
+            homepage: httpx.Response(200, text=_HOMEPAGE_HTML),
+        },
+    )
+
+    result = trafilatura_tools()().trafilatura_crawl_website(homepage, extract_content=True)
+
+    assert crawl_clock() == trafilatura_module.CALL_SECONDS / 2
+    assert [str(request.url) for request in requests] == [robots_url]
+    assert result == f"Error crawling website {homepage}: Crawl time limit reached before fetching the homepage"
+    reset_caches.assert_called_once_with()
+
+
+def _refresh_page(target: str) -> httpx.Response:
+    return httpx.Response(200, text=f'<html><head><meta http-equiv="refresh" content="0; url={target}"></head></html>')
+
+
+def test_trafilatura_crawl_fails_if_homepage_refresh_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A meta refresh destination is still part of the initial visit, not a discovered link."""
+    homepage = "https://example.com/"
+    requests = serve_routes(monkeypatch, {homepage: _refresh_page("http://127.0.0.1/")})
+
+    result = trafilatura_tools()().trafilatura_crawl_website(homepage, extract_content=False)
+
+    assert result.startswith(f"Error crawling website {homepage}:")
+    assert _DENIED in result
+    assert [str(request.url) for request in requests] == [f"{homepage}robots.txt", homepage]
+
+
+def test_trafilatura_crawl_does_not_fetch_homepage_refresh_after_crawl_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    crawl_clock: Callable[[], float],
+) -> None:
+    """A delay inside the initial visit can spend the remaining crawl budget before the refresh fetch."""
+    homepage = "https://example.com/"
+    robots_url = f"{homepage}robots.txt"
+    requests = serve_routes(
+        monkeypatch,
+        {
+            robots_url: httpx.Response(200, text="User-agent: *\nCrawl-delay: 60\n"),
+            homepage: _refresh_page("/docs"),
+            f"{homepage}docs": httpx.Response(200, text=_DOCS_HTML),
+        },
+    )
+
+    result = trafilatura_tools()().trafilatura_crawl_website(homepage, extract_content=False)
+
+    assert crawl_clock() == trafilatura_module.CALL_SECONDS / 2
+    assert [str(request.url) for request in requests] == [robots_url, homepage]
+    assert json.loads(result)["homepage"] == homepage
+
+
+def test_trafilatura_crawl_disallowed_homepage_is_not_a_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A robots.txt disallow can leave no fetches without spending the crawl budget."""
+    homepage = "https://example.com/"
+    robots_url = f"{homepage}robots.txt"
+    requests = serve_routes(monkeypatch, {robots_url: httpx.Response(200, text="User-agent: *\nDisallow: /\n")})
+
+    result = trafilatura_tools()().trafilatura_crawl_website(homepage)
+
+    assert json.loads(result)["to_visit"] == []
+    assert [str(request.url) for request in requests] == [robots_url]
 
 
 def test_trafilatura_factory_installs_guarded_fetchers() -> None:
