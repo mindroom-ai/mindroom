@@ -522,7 +522,7 @@ def test_dedicated_runner_startup_requires_nonroot_effective_identity(
     """Actual worker identity covers named/image users before any requests are prepared."""
     process = SimpleNamespace(name=platform, environ=sandbox_runner.os.environ)
     if platform == "posix":
-        process.geteuid = lambda: effective_uid
+        process.geteuid = lambda: 1000
     monkeypatch.setattr(sandbox_runner, "os", process)
     prepared = []
 
@@ -543,6 +543,8 @@ def test_dedicated_runner_startup_requires_nonroot_effective_identity(
     )
     app = FastAPI(lifespan=sandbox_runner_app._lifespan)
     initialize_sandbox_runner_app(app, paths, config=Config(), runner_token=RUNNER_TOKEN)
+    if platform == "posix":
+        process.geteuid = lambda: effective_uid
     if scope is not None and platform == "posix" and effective_uid == 0:
         with pytest.raises(RuntimeError, match="non-root"), TestClient(app):
             pass

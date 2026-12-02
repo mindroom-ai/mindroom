@@ -1114,9 +1114,9 @@ class DockerWorkerBackend(WorkerBackendDefaults):
     ) -> _WorkerContainerState:
         """Evaluate once whether the worker's container was run with the launch rendered now.
 
-        When the configured image is not local, the container's own image may only prove reuse, so an idle-stopped
-        worker restarts without the registry: the launch is rendered from it, so its configured-image label still has
-        to match. Any replacement starts from the configured image, pulled when it is not local.
+        When the configured image is not local, the launch can be rendered from the container's own image to prove
+        reuse, so an idle-stopped worker can restart without the registry. A stale launch still needs the configured
+        image, pulled when it is not local.
         """
         container = self._require_owned_container(spec.worker_key)
         image_id = self._configured_image_id()
@@ -1209,8 +1209,9 @@ class DockerWorkerBackend(WorkerBackendDefaults):
             network = self._ensure_worker_network()
             if not self._container_uses_worker_network(container, network):
                 # A pruned bridge is recreated with a new ID, but the stopped container still records the old one.
+                image_id = state.image_id or self._container_image_id(container)
                 self._remove_container(container)
-                return self._create_container(paths, spec=spec, launch=launch, image_id=state.image_id)
+                return self._create_container(paths, spec=spec, launch=launch, image_id=image_id)
             # Docker resolves every bind destination again on start, through whatever worker code left in its root.
             self._prepare_nested_storage_mount_targets(paths, (mount[1] for mount in state.mounts))
             try:

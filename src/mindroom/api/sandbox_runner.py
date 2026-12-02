@@ -452,6 +452,7 @@ def initialize_sandbox_runner_app(
     sandbox_mount: _PinnedSandboxMount | None = None,
 ) -> None:
     """Attach one explicit runtime context to a sandbox-runner app instance."""
+    require_non_root_dedicated_worker(runtime_paths)
     if sandbox_mount is not None:
         _verify_pinned_sandbox_mount(sandbox_mount)
     committed_config = config or _runtime_config_or_empty(runtime_paths)

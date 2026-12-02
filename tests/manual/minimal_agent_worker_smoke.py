@@ -48,17 +48,13 @@ from mindroom.runtime_state import clear_api_server_address, set_api_server_addr
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workers.backends.docker import DockerWorkerBackend
+from mindroom.workers.backends.docker_config import DOCKER_HOST_ALIAS
 from mindroom.workers.runtime import bind_worker_launch_config_source, shutdown_primary_worker_manager
 from tests.approval_continuation_helpers import answered_calls
 from tests.conftest import bind_runtime_paths
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import PLUGIN, ScriptedProvider, offered_tools
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
-
-
-def _ip(container):
-    container.reload()
-    return container.attrs["NetworkSettings"]["Networks"]["bridge"]["IPAddress"]
 
 
 def _call(toolkit, function, arguments):
@@ -238,18 +234,22 @@ async def smoke(image, evidence_dir) -> None:  # noqa: C901, PLR0912, PLR0915 - 
         primary_conf.write_text(
             "events {}\nhttp { access_log off; upstream api { server unix:/smoke/api.sock; } server { listen 8080; location / { proxy_pass http://api; } } }\n",
         )
+        # Publish only on Docker's default host gateway, which host.docker.internal resolves to in workers.
+        host_gateway = client.networks.get("bridge").attrs["IPAM"]["Config"][0]["Gateway"]
         primary = client.containers.run(
             "nginx:1.28-alpine",
             name=f"{prefix}-primary",
             detach=True,
+            ports={"8080/tcp": (host_gateway, None)},
             volumes={
                 str(primary_dir): {"bind": "/smoke", "mode": "ro"},
                 str(primary_conf): {"bind": "/etc/nginx/nginx.conf", "mode": "ro"},
             },
         )
-        primary_url = f"http://{_ip(primary)}:8080"
-        # Like `mindroom run`, record where the API is served; workers reach it there.
-        set_api_server_address(_ip(primary), 8080)
+        primary.reload()
+        host_port = int(primary.ports["8080/tcp"][0]["HostPort"])
+        primary_url = f"http://{DOCKER_HOST_ALIAS}:{host_port}"
+        set_api_server_address(host_gateway, host_port)
         plugin_dir = data / "plugin"
         plugin_dir.mkdir()
         (plugin_dir / "mindroom.plugin.json").write_text(

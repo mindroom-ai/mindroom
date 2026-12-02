@@ -475,7 +475,8 @@ Unsupported resources or oversized results produce a tool error.
   They share one bridge per runtime with direct container-to-container traffic disabled; the primary still uses published ports.
   If your host firewall only allows workers through `docker0`, update it to allow the [stable worker bridge interface](egress-broker.md#docker-workers) instead.
   Worker Computer additionally requires `MINDROOM_DOCKER_WORKER_SECURITY_POLICY=computer`; see [Browser and container sandboxing](../tools/worker-computer.md#browser-and-container-sandboxing).
-- Dedicated runners refuse to start as root on POSIX. If the primary runs as root, set `MINDROOM_DOCKER_WORKER_USER` to a non-root user or leave it explicitly empty to use the image's non-root default.
+- Dedicated runners refuse to start as root on POSIX. Run the primary as a non-root user that owns its storage so the default worker UID can access bind-mounted files, including credentials in `0700` directories.
+  `MINDROOM_DOCKER_WORKER_USER` can override the worker user; set it explicitly empty to use the image's non-root default. This does not change ownership of existing host files.
 - Dedicated Docker workers share the host kernel, so a kernel bug can let worker code escape its container.
   To keep worker code off the host kernel, install a sandboxed runtime for the Docker daemon and set `MINDROOM_DOCKER_WORKER_RUNTIME` to it, such as `runsc` for gVisor or `io.containerd.kata.v2` for Kata Containers, which runs each worker in its own virtual machine and needs KVM.
   With gVisor 20261005 or earlier, do not register `runsc` with `--oci-seccomp`, because workers then cannot start threads and fail to start.

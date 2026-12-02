@@ -247,7 +247,8 @@ class DockerWorkerBackendConfig:
             if not uid_part or re.fullmatch(r"root|[+-]?0+", uid_part):
                 msg = (
                     f"Docker workers require a non-root user; got {self.user!r}. "
-                    f"Run MindRoom as a non-root user or set {_USER_ENV} to a non-root user."
+                    "Run the primary as a non-root user that owns its storage. "
+                    f"If overriding {_USER_ENV}, ensure the non-root worker user can access its bind mounts."
                 )
                 raise WorkerBackendError(msg)
         validate_docker_extra_labels(self.extra_labels)

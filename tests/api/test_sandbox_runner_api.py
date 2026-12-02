@@ -447,6 +447,8 @@ def test_startup_manifest_rewritten_after_startup_changes_nothing(
 
     A Kubernetes primary rewrites the manifest for a replacement pod before the old pod stops serving.
     """
+    if os.name == "posix":
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
     payload_runtime = _dedicated_worker_manifest_runtime(tmp_path)
     manifest_path = _write_startup_manifest(runtime_paths=payload_runtime, public_runtime=True)
     _set_startup_manifest(monkeypatch, manifest_path=manifest_path)
@@ -576,14 +578,9 @@ def test_dedicated_lifespan_rejects_root_before_loading_config_or_plugins(
     *,
     initialized: bool,
 ) -> None:
-    """Neither manifest startup nor an existing app context can run plugin code as root."""
+    """Neither manifest startup nor explicit app initialization can run plugin code as root."""
     paths = _dedicated_worker_manifest_runtime(tmp_path)
     app = FastAPI(lifespan=sandbox_runner_app_module._lifespan)
-    if initialized:
-        sandbox_runner_module.initialize_sandbox_runner_app(app, paths, config=Config(), runner_token=SANDBOX_TOKEN)
-    else:
-        _set_startup_manifest(monkeypatch, manifest_path=_write_startup_manifest(runtime_paths=paths))
-        monkeypatch.setenv("MINDROOM_SANDBOX_PROXY_TOKEN", SANDBOX_TOKEN)
 
     def unexpected_load(*_args: object, **_kwargs: object) -> None:
         pytest.fail("Root dedicated runner reached config or plugin loading")
@@ -591,8 +588,14 @@ def test_dedicated_lifespan_rejects_root_before_loading_config_or_plugins(
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setattr(sandbox_runner_module, "_runtime_config_or_empty", unexpected_load)
     monkeypatch.setattr(sandbox_runner_module, "refresh_plugins", unexpected_load)
-    with pytest.raises(RuntimeError, match="non-root"), TestClient(app):
-        pass
+    if initialized:
+        with pytest.raises(RuntimeError, match="non-root"):
+            sandbox_runner_module.initialize_sandbox_runner_app(app, paths, runner_token=SANDBOX_TOKEN)
+    else:
+        _set_startup_manifest(monkeypatch, manifest_path=_write_startup_manifest(runtime_paths=paths))
+        monkeypatch.setenv("MINDROOM_SANDBOX_PROXY_TOKEN", SANDBOX_TOKEN)
+        with pytest.raises(RuntimeError, match="non-root"), TestClient(app):
+            pass
 
 
 def test_lifespan_reuses_initialized_runner_context_without_reloading_disk_config(tmp_path: Path) -> None:

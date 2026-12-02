@@ -1237,6 +1237,7 @@ def test_docker_worker_host_config_path_resolves_relative_to_runtime_config_dir(
             "MINDROOM_WORKER_BACKEND": "docker",
             "MINDROOM_DOCKER_WORKER_IMAGE": "ghcr.io/mindroom-ai/mindroom:latest",
             "MINDROOM_DOCKER_WORKER_HOST_CONFIG_PATH": "./docker-host-config.yaml",
+            "MINDROOM_DOCKER_WORKER_USER": "1000:1000",
         },
     )
 
@@ -4872,9 +4873,11 @@ def test_docker_backend_recreates_stopped_worker_only_after_bridge_is_pruned(
 
     container.stop()
     network.remove()
+    del client.images.by_name[backend.config.image]
     backend.ensure_worker(spec, now=30.0)
     assert container.started == 1
     assert container.removed == 1
+    assert client.images.pulls == []
     new_container = client.containers.get(handle.worker_id)
     new_network = client.networks.get(name)
     assert new_network.id != network.id
