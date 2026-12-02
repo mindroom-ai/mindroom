@@ -262,6 +262,12 @@ See [`browser`](https://docs.mindroom.chat/tools/web-scraping-and-browser/#brows
 Localhost and loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) are blocked by default on the desktop browser target. To allow local development servers without enabling `allow_private_networks` for LAN addresses, turn on **Allow localhost & loopback** in **Settings -> This Mac -> Browser Control** or set `browser.allow_loopback: true` in the desktop native config (default `false`) and restart the desktop bridge.
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
 
+For independent browser calls in a parallel tool batch, list tabs first with `browser_read(action="tabs", target="desktop")`, then pass a different explicit `targetId` to each call.
+Keep calls on the same tab in order, including snapshots and actions that use their refs, and run tab or browser lifecycle commands, resize, evaluate, and native desktop actions separately.
+On a helper that does not advertise `parallel_explicit_targets: true`, send browser calls one at a time or update the helper.
+Explicit `navigate` and `act` calls do not change the default tab for calls without a `targetId`; use `open` or `focus` to select it.
+If physical `Esc` interrupts a browser action, wait for the interrupted calls to return and take a fresh browser snapshot before resuming; a browser-side effect may already have happened, so do not retry it automatically.
+
 ## Security Model
 
 - **Control is local**: Applications are observe-only until a person at the computer grants a control lease in the macOS app's **Computer access** section or the local terminal, or turns on [full control](#full-control) in the macOS app.

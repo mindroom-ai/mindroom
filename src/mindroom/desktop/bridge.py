@@ -29,6 +29,7 @@ from mindroom.desktop.accessibility import (
     state_fingerprint,
 )
 from mindroom.desktop.browser_contract import (
+    BROWSER_INPUT_GUARD,
     PARALLEL_EXPLICIT_TARGETS,
     BrowserImage,
     BrowserProvider,
@@ -578,32 +579,34 @@ class DesktopBridge:
         async with asyncio.TaskGroup() as group:
             while True:
                 self._work_available.clear()
-                if self._accepting:
-                    for entry in self._journal.queued(all_controllers=True):
-                        command = entry.command
-                        assert command is not None
-                        entry_key = (entry.controller_key, command.request_id)
-                        if command.action == "run_shell" or entry_key in active.values():
-                            continue
-                        target = parallel_browser_target(command)
-                        # A recovery snapshot waits until interrupted controls have exited.
-                        if command.parameters.get("browser_action") == "snapshot" and self._is_controller_interrupted(
-                            entry.controller_key,
-                        ):
-                            target = None
-                        if target is None:
-                            if not active:
-                                await self._execute_entry(entry)
-                                self._work_available.set()
+                for entry in self._journal.queued(all_controllers=True):
+                    if not self._accepting:
+                        break
+                    command = entry.command
+                    assert command is not None
+                    entry_key = (entry.controller_key, command.request_id)
+                    if command.action == "run_shell" or entry_key in active.values():
+                        continue
+                    target = parallel_browser_target(command)
+                    # A recovery snapshot waits until interrupted controls have exited.
+                    if command.parameters.get("browser_action") == "snapshot" and self._is_controller_interrupted(
+                        entry.controller_key,
+                    ):
+                        target = None
+                    if target is None:
+                        if active:
                             break  # The first global entry is a barrier, even while it cannot start.
-                        if target not in active:
-                            active[target] = entry_key
-                            group.create_task(execute_tab(entry, target), name=f"desktop_tab:{target}")
+                        await self._execute_entry(entry)
+                    elif target not in active:
+                        active[target] = entry_key
+                        group.create_task(execute_tab(entry, target), name=f"desktop_tab:{target}")
                 if not active and not self._work_available.is_set():
                     break
                 await self._work_available.wait()  # Admission or completion can make a tab runnable.
 
     async def _execute_entry(self, entry: DesktopCommandJournalEntry) -> None:
+        if not self._accepting:
+            return
         command = entry.command
         assert command is not None
         controller_key = entry.controller_key
@@ -1660,38 +1663,64 @@ class DesktopBridge:
         return await self._execute_desktop(prepared, controller_key)
 
     async def _execute_browser(self, command: DesktopCommand, controller_key: str) -> _Execution | DesktopResponse:
-        action, parameters = browser_command_parameters(command.parameters)
         browser = self.browser_provider
         assert browser is not None  # Checked by _browser_policy_error.
         if command.action == "browser_control":
             if self.provider is None:
                 msg = "Desktop GUI is unavailable for browser control."
                 raise DesktopProtocolError(msg)
-            result = None
-            task = asyncio.create_task(browser.execute(action, parameters), name="desktop_browser_control")
-            with self._active_control_scope(controller_key, task):
-                try:
-                    result = await task
-                except asyncio.CancelledError as exc:
-                    owner = asyncio.current_task()
-                    if exc.args != (_BROWSER_ESCAPE,) or (owner is not None and owner.cancelling()):
-                        raise
-                if result is None or self._is_controller_interrupted(controller_key):
-                    return self._user_interrupted_response(
-                        command,
-                        extra={"action": command.action, "action_outcome": "unknown"},
-                    )
+            result = await self._run_browser_control(browser, command, controller_key)
+            if result is None or self._is_controller_interrupted(controller_key):
+                return self._user_interrupted_response(
+                    command,
+                    extra={"action": command.action, "action_outcome": "unknown"},
+                )
         else:
+            action, parameters = browser_command_parameters(command.parameters)
             reobserve = action == "snapshot" and self._is_controller_interrupted(controller_key)
             if reobserve:
                 with self._control_lock:
                     if self._interrupted_controllers.intersection(self._active_controls.values()):
                         return self._user_interrupted_response(command)
             result = await browser.execute(action, parameters)
-            if reobserve:
+            if reobserve and result.payload.get("status") == "ok":
                 with self._control_lock:
                     self._interrupted_controllers.discard(controller_key)
         return _Execution({**result.payload, PARALLEL_EXPLICIT_TARGETS: True}, browser_image=result.image)
+
+    async def _run_browser_control(
+        self,
+        browser: BrowserProvider,
+        command: DesktopCommand,
+        controller_key: str,
+    ) -> BrowserProviderResult | None:
+        action, parameters = browser_command_parameters(command.parameters)
+
+        def check_escape() -> None:
+            if self._is_controller_interrupted(controller_key):
+                raise asyncio.CancelledError(_BROWSER_ESCAPE)
+
+        async def run_control() -> BrowserProviderResult:
+            check_escape()
+            # The provider task may start on a later turn of the event loop.
+            if (error := self._policy_error(command, controller_key)) is not None:
+                raise DesktopProtocolError(error)
+            token = BROWSER_INPUT_GUARD.set(check_escape)
+            try:
+                return await browser.execute(action, parameters)
+            finally:
+                BROWSER_INPUT_GUARD.reset(token)
+
+        result = None
+        task = asyncio.create_task(run_control(), name="desktop_browser_control")
+        with self._active_control_scope(controller_key, task):
+            try:
+                result = await task
+            except asyncio.CancelledError as exc:
+                owner = asyncio.current_task()
+                if exc.args != (_BROWSER_ESCAPE,) or (owner is not None and owner.cancelling()):
+                    raise
+        return result
 
     def _gui_permission_error(self, command: DesktopCommand, *, mode: DesktopObservationMode) -> str | None:
         missing = missing_macos_desktop_permissions()

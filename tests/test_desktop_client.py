@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import gc
 import weakref
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 
+from mindroom.desktop.browser_contract import parallel_browser_target
 from mindroom.desktop.client import (
     _ROUTERS,
     DesktopRequestError,
@@ -55,6 +57,77 @@ def _event(response: DesktopResponse) -> AuthenticatedToDeviceEvent:
         type=DESKTOP_RESPONSE_EVENT_TYPE,
         authenticated_sender=AuthenticatedDevice(TARGET.user_id, TARGET.device_id, "curve", TARGET.ed25519),
     )
+
+
+@pytest.mark.parametrize(
+    ("action", "verb", "params", "expected"),
+    [
+        ("browser_observe", "snapshot", {"targetId": " a "}, "a"),
+        ("browser_observe", "snapshot", {}, None),
+        ("browser_observe", "console", {"targetId": True}, None),
+        ("browser_observe", "navigate", {"targetId": "a"}, None),
+        ("browser_control", "navigate", {"targetId": "a"}, "a"),
+        ("browser_control", "focus", {"targetId": "a"}, None),
+        ("browser_control", "act", {"request": {"targetId": "a", "kind": " click "}}, "a"),
+        ("browser_control", "act", {"targetId": "b", "request": {"targetId": "a", "kind": "click"}}, None),
+        ("browser_control", "act", {"targetId": "a", "request": {"targetId": 1, "kind": "click"}}, None),
+        ("browser_control", "act", {"targetId": "a", "request": {"kind": " close "}}, None),
+        ("browser_control", "act", {"targetId": "a", "request": {"kind": "resize"}}, None),
+        ("browser_control", "act", {"targetId": "a", "request": {"kind": "unknown"}}, None),
+        ("browser_control", "act", {"targetId": "a", "request": {"kind": "batch", "steps": [{"kind": "close"}]}}, None),
+    ],
+)
+def test_browser_wire_scheduling_key_fails_closed(
+    action: str,
+    verb: str,
+    params: dict[str, object],
+    expected: str | None,
+) -> None:
+    """Both the helper and router must see the same canonical target and deny global or ambiguous effects."""
+    command = replace(_command(action=action), parameters={"browser_action": verb, "browser_parameters": params})
+    assert parallel_browser_target(command) == expected
+
+
+@pytest.mark.asyncio
+async def test_router_keeps_same_tab_observations_and_global_requests_exclusive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tabs can overlap, but two reads of one tab cannot and journal receipts can still get through."""
+    client = FakeClient()
+    router = DesktopResponseRouter(client)
+    entered = asyncio.Event()
+    monkeypatch.setattr("mindroom.desktop.client.authenticated_sender_matches", lambda *_args: True)
+    router.capabilities.set(TARGET, DeviceCapabilities(parallel_explicit_targets=True))
+
+    async def send(_client: object, _target: object, *, event_type: str, content: dict[str, object]) -> None:
+        del event_type
+        command = DesktopCommand.from_content(content)
+        if command.request_id == "first":
+            entered.set()
+        else:
+            router.on_to_device_event(_event(DesktopResponse(command.request_id, command.session_id, True)))
+
+    monkeypatch.setattr("mindroom.desktop.client.send_encrypted_to_device", send)
+
+    def snapshot(request_id: str, target: str) -> DesktopCommand:
+        return replace(
+            _command(request_id=request_id, action="browser_observe"),
+            parameters={
+                "browser_action": "snapshot",
+                "browser_parameters": {"targetId": target},
+            },
+        )
+
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        task = group.create_task(router.request(TARGET, snapshot("first", "a"), timeout_seconds=2))
+        await entered.wait()
+        for conflict in (snapshot("same", " a "), _command(action="list_apps")):
+            with pytest.raises(DesktopRequestError, match="already in progress"):
+                await router.request(TARGET, conflict, timeout_seconds=1)
+        assert (await router.request(TARGET, snapshot("different", "b"), timeout_seconds=1)).ok
+        assert (await router.request(TARGET, _command(action="request_status"), timeout_seconds=1)).ok
+        assert not task.done()
+        router.on_to_device_event(_event(DesktopResponse("first", "session-1", True)))
 
 
 @pytest.mark.asyncio

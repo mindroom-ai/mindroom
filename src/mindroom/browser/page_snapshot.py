@@ -273,15 +273,15 @@ async def run_interruptible_by_dialog[T](
     dialog_wait: asyncio.Task[bool] = asyncio.create_task(tab.dialog_opened_event.wait())
     try:
         done, _ = await asyncio.wait({action_task, dialog_wait}, return_when=asyncio.FIRST_COMPLETED)
+        dialog_wait.cancel()
+        # Return cancellation of the waiter as data, but let owner cancellation stop the input task.
+        await asyncio.gather(dialog_wait, return_exceptions=True)
     except BaseException:
         dialog_wait.cancel()
         action_task.cancel()
         with suppress(asyncio.CancelledError, Exception):
             await asyncio.gather(dialog_wait, action_task, return_exceptions=True)
         raise
-    dialog_wait.cancel()
-    with suppress(asyncio.CancelledError):
-        await dialog_wait
     if action_task in done:
         return action_task.result(), tab.active_dialog
     _track_parked_task(action_task)

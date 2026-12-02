@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -14,7 +15,7 @@ from mindroom.desktop.command_parameters import (
 from mindroom.desktop.protocol import DesktopProtocolError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from mindroom.desktop.protocol import DesktopCommand
 
@@ -47,10 +48,10 @@ _PARALLEL_BROWSER_ACTIONS = {
 }
 # Do not automatically admit new kinds. resize may change a shared Chromium window;
 # close changes lifecycle, and evaluate can run arbitrary page scripts including window operations.
-_PARALLEL_ACT_KINDS = frozenset(
-    {"click", "type", "press", "hover", "drag", "select", "fill", "scroll", "wait", "batch"},
-)
+_PARALLEL_BATCH_STEPS = frozenset({"click", "fill", "type", "press", "select", "scroll", "wait", "hover"})
+_PARALLEL_ACT_KINDS = _PARALLEL_BATCH_STEPS | {"drag", "batch"}
 PARALLEL_EXPLICIT_TARGETS = "parallel_explicit_targets"
+BROWSER_INPUT_GUARD: ContextVar[Callable[[], None] | None] = ContextVar("desktop_browser_input_guard", default=None)
 
 
 def browser_command_parameters(parameters: dict[str, object]) -> tuple[str, dict[str, object]]:
@@ -86,8 +87,11 @@ def parallel_browser_target(command: DesktopCommand) -> str | None:
             if not isinstance(raw_request, dict):
                 return None
             request = cast("dict[str, object]", raw_request)
-            if optional_browser_str(request, "kind") not in _PARALLEL_ACT_KINDS or (
-                "targetId" in request and request["targetId"] is None
+            kind = optional_browser_str(request, "kind")
+            if (
+                kind not in _PARALLEL_ACT_KINDS
+                or ("targetId" in request and request["targetId"] is None)
+                or (kind == "batch" and not _has_parallel_batch_steps(request.get("steps")))
             ):
                 return None
             target = browser_act_target(parameters, request)
@@ -96,6 +100,19 @@ def parallel_browser_target(command: DesktopCommand) -> str | None:
     except (DesktopProtocolError, PlaywrightBrowserError):
         return None
     return target if target is not None and not any(c.isspace() for c in target) else None
+
+
+def _has_parallel_batch_steps(steps: object) -> bool:
+    return (
+        isinstance(steps, list)
+        and bool(steps)
+        and all(
+            isinstance(step, dict)
+            and optional_browser_str(step, "kind") in _PARALLEL_BATCH_STEPS
+            and step.get("targetId") is None
+            for step in steps
+        )
+    )
 
 
 class PlaywrightBrowserError(RuntimeError):
@@ -257,6 +274,7 @@ def json_string_size(value: str) -> int:
 
 __all__ = [
     "ALL_BROWSER_ACTIONS",
+    "BROWSER_INPUT_GUARD",
     "MAX_IMAGE_BYTES",
     "MAX_RESULT_CHARS",
     "MAX_RESULT_JSON_BYTES",

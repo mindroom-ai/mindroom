@@ -2008,8 +2008,8 @@ async def test_bridge_guards_select_text_and_paste_for_screen_lock_sleep_asserti
         assert _response(transport).ok is False
         assert "protected macOS security app" in (_response(transport).error or "")
 
-        # Once user_interrupted is set, both select_text and paste fail with interrupted_by_user.
-        bridge._user_interrupted_event.set()
+        # A controller's interruption persists after the native input scope has exited.
+        bridge._interrupted_controllers.add(bridge._primary_controller_key())
         transport.reset_mock()
         await _handle(
             bridge,

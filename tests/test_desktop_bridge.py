@@ -23,6 +23,7 @@ import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 
 from mindroom import __version__
+from mindroom.browser import page_controller as pc
 from mindroom.desktop import bridge as desktop_bridge_module
 from mindroom.desktop.accessibility import (
     AccessibilityActionOutcomeUnknownError,
@@ -43,6 +44,7 @@ from mindroom.desktop.bridge import (
     _run_macos_application_events,
 )
 from mindroom.desktop.browser_contract import (
+    BROWSER_INPUT_GUARD,
     BrowserImage,
     BrowserProviderResult,
     PlaywrightActionOutcomeUnknownError,
@@ -55,6 +57,7 @@ from mindroom.desktop.command_journal import (
 )
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media
+from mindroom.desktop.os_safety import EscapeInterruptMonitor
 from mindroom.desktop.protocol import (
     DESKTOP_COMMAND_EVENT_TYPE,
     DESKTOP_SHELL_PROTOCOL_VERSION,
@@ -132,16 +135,16 @@ class FakeBrowserProvider:
         """Satisfy the provider lifecycle contract."""
 
 
-def _event(command: DesktopCommand) -> AuthenticatedToDeviceEvent:
+def _event(command: DesktopCommand, controller: PinnedMatrixDevice = CONTROLLER) -> AuthenticatedToDeviceEvent:
     return AuthenticatedToDeviceEvent(
         source={"content": command.to_content()},
-        sender=CONTROLLER.user_id,
+        sender=controller.user_id,
         type=DESKTOP_COMMAND_EVENT_TYPE,
         authenticated_sender=AuthenticatedDevice(
-            CONTROLLER.user_id,
-            CONTROLLER.device_id,
+            controller.user_id,
+            controller.device_id,
             "controller-curve-key",
-            CONTROLLER.ed25519,
+            controller.ed25519,
         ),
     )
 
@@ -1771,14 +1774,17 @@ def _browser_command(
     target: str,
     *,
     kind: str = "batch",
-    session_id: str = "session-1",
+    steps: list[dict[str, str]] | None = None,
 ) -> DesktopCommand:
     control = action == "act"
-    params = {"request": {"kind": kind, "targetId": target}} if control else {"targetId": target}
+    params = (
+        {"request": {"kind": kind, "targetId": target, **({"steps": steps} if steps is not None else {})}}
+        if control
+        else {"targetId": target}
+    )
     return _command(
         "browser_control" if control else "browser_observe",
         request_id=f"request-{sequence}",
-        session_id=session_id,
         sequence=sequence,
         parameters={"browser_action": action, "browser_parameters": params},
     )
@@ -1843,6 +1849,201 @@ async def test_browser_executor_admits_staggered_tabs_but_never_crosses_a_global
         await bridge.stop()
         await asyncio.wait_for(worker, 3)
         bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_reobservation(  # noqa: PLR0915
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A physical Esc cancels browser provider work, not the executor or the other caller's recovery."""
+    second = PinnedMatrixDevice("@second:example.org", "SECOND", "second-fingerprint")
+    monkeypatch.setattr(
+        "mindroom.desktop.bridge.authenticated_sender_matches",
+        lambda _client, event, pin: event.sender == pin.user_id,
+    )
+    key_a, key_b = (controller_journal_key(pin) for pin in (CONTROLLER, second))
+    armed: list[str] = []
+    entered = {tab: asyncio.Event() for tab in ("a", "b")}
+    unwinding, release = asyncio.Event(), asyncio.Event()
+    steps: list[tuple[object, str]] = []
+    replies: asyncio.Queue[DesktopResponse] = asyncio.Queue()
+    transport.side_effect = lambda *_, content, **_kw: replies.put_nowait(DesktopResponse.from_content(content))
+
+    class Monitor(EscapeInterruptMonitor):
+        def start(self) -> bool:
+            armed.append("start")
+            return True
+
+        def stop(self, *, wait: bool = False) -> None:
+            armed.append(f"stop:{wait}")
+
+    class Browser(FakeBrowserProvider):
+        async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
+            self.calls.append((action, parameters))
+            if action != "act":
+                assert not unwinding.is_set() or release.is_set()
+                return self.result
+            request = parameters["request"]
+            target = request["targetId"]
+
+            async def press(key: str) -> None:
+                steps.append((target, key))
+                if key == "first":
+                    entered[target].set()
+                    try:
+                        await asyncio.Future()
+                    finally:
+                        if target == "a":
+                            unwinding.set()
+                            await release.wait()
+
+            tab = pc.BrowserTabState(target, SimpleNamespace(keyboard=SimpleNamespace(press=press)))
+            _, result = await pc.execute_act(
+                tab,
+                request,
+                on_close=lambda: None,
+                observation="none",
+                settle_ms=0,
+                before_step=BROWSER_INPUT_GUARD.get(),
+            )
+            return BrowserProviderResult(result)
+
+    browser = Browser()
+    policy = _policy(allow_control=True, browser_enabled=True)
+    bridge = DesktopBridge(
+        object(),
+        FakeProvider(),
+        replace(
+            policy,
+            controllers=(
+                DesktopControllerPolicy(CONTROLLER, frozenset({ALICE}), frozenset({"computer"})),
+                DesktopControllerPolicy(second, frozenset({ALICE}), frozenset({"computer"})),
+            ),
+        ),
+        browser,
+        clock=lambda: NOW_SECONDS,
+        escape_monitor_factory=Monitor,
+    )
+    worker = asyncio.create_task(bridge.run())
+
+    def batch(sequence: int, target: str) -> DesktopCommand:
+        return _browser_command(
+            "act",
+            sequence,
+            target,
+            steps=[
+                {"kind": "press", "key": "first"},
+                {"kind": "press", "key": "must-not-run"},
+            ],
+        )
+
+    try:
+        async with asyncio.timeout(3):
+            await bridge.on_to_device_event(_event(batch(1, "a")))
+            await bridge.on_to_device_event(_event(batch(2, "b"), second))
+            await bridge.on_to_device_event(
+                _event(batch(3, "a")),
+            )  # Already admitted before Esc, blocked by the first batch.
+            await asyncio.gather(*(event.wait() for event in entered.values()))
+            assert armed == ["start"]
+            await asyncio.to_thread(bridge._on_physical_escape)
+            await unwinding.wait()
+            interrupted_b = await replies.get()
+            assert interrupted_b.request_id == "request-2"
+            assert interrupted_b.result["action_outcome"] == "unknown"
+            assert interrupted_b.result["interrupted_by_user"] is True
+            assert armed == ["start"]  # The first operation is still unwinding.
+            with pytest.raises(ValueError, match="Wait for interrupted"):
+                bridge.grant_local_control(60, controller_key=key_a)
+            await bridge.on_to_device_event(_event(_browser_command("snapshot", 4, "a")))
+            await bridge.on_to_device_event(
+                _event(
+                    _command("request_status", request_id="status", sequence=5, parameters={"request_id": "request-1"}),
+                ),
+            )
+            assert (await replies.get()).result["state"] == "running"
+            assert len(browser.calls) == 2  # Snapshot cannot clear the gate while interrupted work is pending.
+            release.set()
+            a, queued, snapshot = [await replies.get() for _ in range(3)]
+            assert (a.request_id, a.result["action_outcome"], a.result["requires_requery"]) == (
+                "request-1",
+                "unknown",
+                True,
+            )
+            assert (queued.request_id, queued.result["interrupted_by_user"]) == ("request-3", True)
+            assert (snapshot.request_id, snapshot.ok) == ("request-4", True)
+            assert sorted(steps) == [("a", "first"), ("b", "first")]
+            assert not bridge._is_controller_interrupted(key_a)
+            assert bridge._is_controller_interrupted(key_b)
+            assert armed == ["start", "stop:False"]
+    finally:
+        release.set()
+        worker.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker
+        await bridge.stop()
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", ["stop", "cancel"])
+async def test_browser_workers_drain_or_leave_started_receipts_without_replay(
+    transport: AsyncMock,
+    tmp_path: Path,
+    shutdown: str,
+) -> None:
+    """Stop waits for active replies; cancellation leaves started receipts that restart marks unknown."""
+    started: asyncio.Queue[None] = asyncio.Queue()
+    release = asyncio.Event()
+
+    class Browser(FakeBrowserProvider):
+        async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
+            self.calls.append((action, parameters))
+            started.put_nowait(None)
+            await release.wait()
+            return self.result
+
+    browser = Browser()
+    options = {"clock": lambda: NOW_SECONDS, "journal_path": tmp_path / "commands.sqlite3"}
+    policy = _policy(allow_control=True, browser_enabled=True)
+    bridge = DesktopBridge(object(), FakeProvider(), policy, browser, **options)
+    worker = asyncio.create_task(bridge.run())
+    try:
+        async with asyncio.timeout(3):
+            for sequence, target in enumerate(("a", "b"), 1):
+                await bridge.on_to_device_event(_event(_browser_command("act", sequence, target, kind="wait")))
+            await started.get()
+            await started.get()
+            if shutdown == "stop":
+                stop = asyncio.create_task(bridge.stop())
+                await asyncio.sleep(0)
+                assert not stop.done()
+                release.set()
+                await stop
+                await worker
+                assert len(transport.await_args_list) == 2
+            else:
+                worker.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await worker
+                transport.assert_not_awaited()
+    finally:
+        release.set()
+        await bridge.stop()
+        bridge.close()
+
+    transport.reset_mock()
+    restarted = DesktopBridge(object(), FakeProvider(), policy, browser, **options)
+    try:
+        restarted.recover_interrupted()
+        for sequence in (1, 2):
+            await _handle(restarted, _event(_browser_command("act", sequence, "ab"[sequence - 1], kind="wait")))
+            assert _response(transport).result.get("action_outcome") == ("unknown" if shutdown == "cancel" else None)
+            assert "interrupted_by_user" not in _response(transport).result
+        assert len(browser.calls) == 2
+    finally:
+        restarted.close()
 
 
 @pytest.mark.asyncio

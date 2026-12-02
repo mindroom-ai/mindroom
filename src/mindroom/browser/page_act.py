@@ -196,7 +196,10 @@ async def _execute_single_act(
     *,
     on_close: Callable[[], None],
     snapshot_max_chars: int | None = None,
+    before_step: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
+    if before_step is not None:
+        before_step()
     if kind == "close":
         await close_tab_page(tab)
         on_close()
@@ -355,6 +358,7 @@ async def _execute_batch(
     on_close: Callable[[], None],
     settle_ms: int,
     snapshot_max_chars: int | None,
+    before_step: Callable[[], None] | None,
 ) -> tuple[bool, dict[str, Any]]:
     has_mutating = any(clean_str(step.get("kind")) in _SETTLING_ACT_KINDS for step in steps)
     completed: list[dict[str, Any]] = []
@@ -375,6 +379,7 @@ async def _execute_batch(
                     step,
                     on_close=on_close,
                     snapshot_max_chars=snapshot_max_chars,
+                    before_step=before_step,
                 )
             except Exception as exc:
                 failed = (index, step_kind, exc)
@@ -419,6 +424,7 @@ async def execute_act(
     observation: str | None = None,
     settle_ms: int | None = None,
     snapshot_max_chars: int | None = None,
+    before_step: Callable[[], None] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Validate and execute one ``act`` request (including ``batch``) with settle and optional snapshot."""
     kind = validate_act_request(tab, request)
@@ -436,6 +442,7 @@ async def execute_act(
             on_close=on_close,
             settle_ms=resolved_settle,
             snapshot_max_chars=snapshot_max_chars,
+            before_step=before_step,
         )
         if not ok:
             return kind, extra
@@ -451,6 +458,7 @@ async def execute_act(
                 request,
                 on_close=on_close,
                 snapshot_max_chars=snapshot_max_chars,
+                before_step=before_step,
             )
 
     if tab.active_dialog is not prior_dialog:

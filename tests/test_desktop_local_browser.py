@@ -642,6 +642,14 @@ async def test_cdp_mode_attaches_existing_tabs_preserves_ids_and_does_not_disrup
     assert ("bring_to_front",) in page_b.actions
     assert ("bring_to_front",) not in page_a.actions
 
+    # Cross-tab explicit commands never retarget a later implicit call.
+    await provider.execute(
+        "navigate",
+        {"targetId": id_a, "targetUrl": "https://example.com/new", "observation": "none"},
+    )
+    await provider.execute("act", {"request": {"targetId": id_a, "kind": "wait", "timeMs": 1}, "observation": "none"})
+    assert (await provider.execute("tabs", {})).payload["activeTargetId"] == id_b
+
     # Stop disconnects CDP client (browser.close) WITHOUT closing the user's browser context.
     await provider.execute("stop", {})
     assert browser.close_calls == 1

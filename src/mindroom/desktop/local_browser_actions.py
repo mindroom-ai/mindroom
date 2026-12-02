@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.browser import page_controller as pc
 from mindroom.desktop.browser_contract import (
+    BROWSER_INPUT_GUARD,
     MAX_RESULT_CHARS,
     BrowserProviderResult,
     PlaywrightActionOutcomeUnknownError,
@@ -572,6 +573,7 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
             observation=observation,
             settle_ms=settle_ms,
             snapshot_max_chars=MAX_RESULT_CHARS,
+            before_step=BROWSER_INPUT_GUARD.get(),
         )
 
     try:

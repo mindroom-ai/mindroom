@@ -228,8 +228,17 @@ class _PendingDesktopResponse:
         if self.action in DESKTOP_BROWSER_ACTIONS or action in DESKTOP_BROWSER_ACTIONS:
             if "request_status" in {self.action, action}:
                 return False
-            if parallel and self.action not in _HANDLE_ACTIONS and action not in _HANDLE_ACTIONS:
-                return self.browser_target is None or browser_target is None or self.browser_target == browser_target
+            if (
+                self.action not in _HANDLE_ACTIONS
+                and action not in _HANDLE_ACTIONS
+                and (parallel or self.browser_target is not None or browser_target is not None)
+            ):
+                return not (
+                    parallel
+                    and self.browser_target is not None
+                    and browser_target is not None
+                    and self.browser_target != browser_target
+                )
         return _actions_conflict(self.action, self.handle, action, handle)
 
 
