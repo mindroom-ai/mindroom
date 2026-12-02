@@ -680,7 +680,7 @@ async def test_watch_pr_reports_seeded_ci_without_replaying_it(
     monkeypatch: pytest.MonkeyPatch,
     already_failing: bool,
 ) -> None:
-    """Report the existing CI snapshot (#4689), then fire only for new transitions."""
+    """Report the existing CI snapshot at seed time, then fire only for new transitions."""
     fake = _FakeGitHub()
     fake.seed_open("ext/repo", 4689)
     check_path = "/repos/ext/repo/commits/sha1/check-runs?per_page=100&page=1"
