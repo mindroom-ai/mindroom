@@ -59,6 +59,7 @@ from mindroom.tool_system.runtime_context import (
     DetachedToolRuntime,
     tool_execution_scope,
 )
+from mindroom.tool_system.tool_access import InvalidToolArgumentsError
 from mindroom.tool_system.tool_calls import sanitize_failure_text
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
@@ -743,7 +744,16 @@ class ScriptToolBroker:
                     or isinstance(result.error, ToolApprovalScriptError)
                     or (isinstance(result.value, ToolOutcome) and result.value.refused_by is not None)
                 )
-                message = sanitize_failure_text(result.failure_text)
+                arg_error = (
+                    InvalidToolArgumentsError.from_unexpected_keyword(
+                        prepared.function.parameters,
+                        request.arguments,
+                        result.error,
+                    )
+                    if result.error is not None
+                    else None
+                )
+                message = sanitize_failure_text(str(arg_error) if arg_error is not None else result.failure_text)
                 self._mark_script_check_tool_denied(run.run_id, when=tool_refused, reason=message)
                 error = {
                     "kind": "approval_denied" if result.status == "denied" else "tool_failure",

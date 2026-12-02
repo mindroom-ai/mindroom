@@ -789,6 +789,102 @@ async def test_poller_rate_limit_buckets_adaptive_backoff_and_unreadable_pat(
 
 
 @pytest.mark.asyncio
+async def test_pr_health_notices_survive_rate_limit_revocation_and_terminal_recovery(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One sanitized failure and recovery survive a PR poll that auto-disables the watch."""
+    fake = _FakeGitHub()
+    fake.seed_open("org/owned", 7, tag="watch")
+    http = _patch_github(monkeypatch, fake)
+    cfg, paths = _config(tmp_path, event_sources={"gh": _gh_source(["org/owned"])})
+    revoked, _ = _config(tmp_path, event_sources={"gh": _gh_source(["org/owned"], subscribers=[_OTHER])})
+    active = cfg
+    store = ReactiveTriggerStore(paths)
+    tid = "pr-health"
+    with tool_runtime_context(_tool_ctx(cfg, paths)):
+        assert (await _watch(TriggersTools(), repo="org/owned", number=7, trigger_id=tid, events=["activity"]))[
+            "delivery_mode"
+        ] == "webhook"
+    wake = MagicMock()
+    poller = GitHubPRPoller(
+        store=store,
+        config_provider=lambda: active,
+        runtime_paths=paths,
+        client=http,
+        on_enqueued=wake,
+    )
+    path = "/repos/org/owned/pulls/7"
+    start = time.time()
+
+    async def poll(offset: float) -> None:
+        store.nudge_github_pr_checkpoints([tid], now=start + offset)
+        assert await poller.poll_due_once(now=start + offset) == 0
+
+    active = revoked
+    await poll(0)
+    active = cfg
+    fake.set_json(path, {}, status=429, headers={"Retry-After": "60"})
+    await poll(1)
+    assert store.list_due_health_notices() == []
+    assert _cp(store, tid).active_error_streak_id is None
+
+    async def fail_with_secret(_path: str) -> None:
+        if not _cp(store, tid).consecutive_errors:
+            store.nudge_github_pr_checkpoints([tid], now=start + 70.5)
+        msg = "connection failed: api_key=placeholder-secret"
+        raise httpx.ConnectError(msg)
+
+    fake.on_request = fail_with_secret
+    await poll(70)
+    (failure,) = store.list_due_health_notices()
+    assert failure.error_code == "network_error"
+    assert failure.error_message is not None
+    assert "placeholder-secret" not in failure.error_message
+    assert _cp(store, tid).last_error_message == failure.error_message
+    assert _cp(store, tid).next_poll_at == start + 70.5
+    await poll(71)
+    assert _cp(store, tid).consecutive_errors == 2
+    fake.on_request = None
+    fake.set_json(path, {}, status=429, headers={"Retry-After": "60"})
+    await poll(72)
+    active = revoked
+    await poll(73)
+    assert _cp(store, tid).active_error_streak_id == failure.streak_id
+    assert store.list_due_health_notices() == [failure]
+    wake.assert_called_once()
+
+    active = cfg
+    fake.set_json(path, _pr("org/owned", 7, state="closed"), etag='"closed"')
+    await poll(140)
+    (recovery,) = store.list_due_health_notices()
+    assert (recovery.id, recovery.recovered_at) == (failure.id, start + 140)
+    assert _cp(store, tid).active_error_streak_id is None
+    assert _rule(store, tid).disabled_reason == "pr_closed"
+    assert wake.call_count == 2
+
+    reader = SimpleNamespace(latest_thread_event_id=AsyncMock(return_value="$latest"))
+    bot = SimpleNamespace(running=True, client=_room_client(), agent_name="dev", conversation_reader=reader)
+    send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$health", content_sent={}))
+    monkeypatch.setattr("mindroom.reactive_triggers.dispatch.send_matrix_message", send)
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: cfg,
+        bots=lambda: {"dev": cast("Any", bot)},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    with monkeypatch.context() as stale_snapshot:
+        stale_snapshot.setattr(store, "list_due_health_notices", lambda: [failure])
+        assert await service.drain_due_health_notices_once() == 0
+    assert store.list_due_health_notices() == [recovery]
+    assert await service.drain_due_health_notices_once() == 2
+    assert send.await_args_list[0].args[2]["msgtype"] == "m.notice"
+    assert send.await_args_list[1].args[2]["body"] == "✅ Trigger `pr-health` recovered."
+    assert store.list_due_health_notices() == []
+
+
+@pytest.mark.asyncio
 async def test_terminal_pr_close_lifecycle_reopen_thread_and_auto_disable_false(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

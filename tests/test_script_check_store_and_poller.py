@@ -339,9 +339,9 @@ def test_validate_source_with_deep_expression() -> None:
     assert validate_script_check_source(source.encode())[0] == source
 
 
-@pytest.mark.parametrize("legacy_version", [1, 2, 3, 4])
-def test_sqlite_migration_to_v5_preserves_existing_data(tmp_path: Path, legacy_version: int) -> None:
-    """Auto-migration adds the diagnostic column without overwriting existing checkpoint data."""
+@pytest.mark.parametrize("legacy_version", [1, 2, 3, 4, 5])
+def test_sqlite_migration_to_v6_preserves_existing_data(tmp_path: Path, legacy_version: int) -> None:
+    """Auto-migration adds health tracking without rewriting existing checkpoint data."""
     paths = _paths(tmp_path)
     store = ReactiveTriggerStore(paths)
     store.create_trigger(
@@ -368,14 +368,21 @@ def test_sqlite_migration_to_v5_preserves_existing_data(tmp_path: Path, legacy_v
         )
     if legacy_version >= 3:
         store.import_triggers_once("slack_watches_v1", [], now=1000.0)
-        assert store.has_migration("slack_watches_v1") is True
     checkpoint = _sc_cp(state={"cursor": 3}, errors=2, code="timeout")
-    if legacy_version == 4:
+    checkpoint.last_error_message = "Time limit exceeded." if legacy_version == 5 else None
+    if legacy_version >= 4:
         store.create_trigger(_sc_rule(), initial_script_check_checkpoint=checkpoint)
 
     with closing(sqlite3.connect(store.db_path)) as conn:
-        if legacy_version == 4:
-            conn.execute("ALTER TABLE script_check_checkpoints DROP COLUMN last_error_message")
+        conn.execute("DROP TABLE trigger_health_notices")
+        conn.execute(
+            "UPDATE github_pr_checkpoints SET checkpoint_json=json_remove(checkpoint_json, "
+            "'$.active_error_streak_id', '$.last_error_code', '$.last_error_message')",
+        )
+        if legacy_version >= 4:
+            conn.execute("ALTER TABLE script_check_checkpoints DROP COLUMN active_error_streak_id")
+            if legacy_version == 4:
+                conn.execute("ALTER TABLE script_check_checkpoints DROP COLUMN last_error_message")
         else:
             conn.execute("DROP TABLE script_check_checkpoints")
         if legacy_version < 3:
@@ -387,26 +394,47 @@ def test_sqlite_migration_to_v5_preserves_existing_data(tmp_path: Path, legacy_v
 
     upgraded = ReactiveTriggerStore(paths)
     with closing(sqlite3.connect(upgraded.db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 5
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 6
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        assert {"github_pr_checkpoints", "applied_migrations", "script_check_checkpoints"} <= tables
+        assert {
+            "github_pr_checkpoints",
+            "applied_migrations",
+            "script_check_checkpoints",
+            "trigger_health_notices",
+        } <= tables
     assert upgraded.get_trigger("legacy_room") is not None
     if legacy_version >= 2:
         assert upgraded.get_github_pr_checkpoint("legacy_pr") is not None
-    if legacy_version >= 3:
-        assert upgraded.has_migration("slack_watches_v1") is True
-    if legacy_version == 4:
-        assert _req_cp(upgraded, "sc_1") == checkpoint
-        updated = checkpoint.model_copy(update={"last_error_message": "Time limit exceeded."})
-        upgraded.upsert_script_check_checkpoint("sc_1", updated)
-        reopened = ReactiveTriggerStore(paths)
-        assert reopened.list_due_script_check_triggers(now=1000.0)[0][1] == updated
+    assert upgraded.has_migration("slack_watches_v1") == (legacy_version >= 3)
+    if legacy_version >= 4:
+        _assert_legacy_script_health(upgraded, checkpoint)
 
     with closing(sqlite3.connect(upgraded.db_path)) as conn:
         conn.execute("UPDATE schema_version SET version = 99")
         conn.commit()
     with pytest.raises(ReactiveTriggerStoreError, match="Unsupported reactive triggers schema version: 99"):
         ReactiveTriggerStore(paths)
+
+
+def _assert_legacy_script_health(store: ReactiveTriggerStore, original: ScriptCheckCheckpoint) -> None:
+    ((rule, migrated),) = store.list_due_script_check_triggers(now=1000.0)
+    assert migrated == original
+    store.update_script_check_checkpoint_and_enqueue(
+        rule.trigger_id,
+        migrated,
+        expected_rule_uid=rule.rule_uid,
+        expected_revision=migrated.revision,
+    )
+    assert store.list_due_health_notices() == []
+    store.upsert_script_check_checkpoint(rule.trigger_id, migrated)  # Exercise a failed first post-upgrade tick too.
+    assert store.record_script_check_error(
+        rule.trigger_id,
+        migrated,
+        error_code="timeout",
+        error_message=migrated.last_error_message,
+        expected_rule_uid=rule.rule_uid,
+        expected_revision=migrated.revision,
+    )
 
 
 def test_store_script_check_quotas_atomic_revision_and_interval_race(tmp_path: Path) -> None:
@@ -520,8 +548,8 @@ def test_store_script_check_quotas_atomic_revision_and_interval_race(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_script_check_poller_outcomes_concurrency_and_live_recheck(tmp_path: Path) -> None:
-    """Poller handles all tick outcomes, deferred error codes, per-owner serialization, and live recheck after slot wait."""
+async def test_script_check_poller_outcomes_and_health_streaks(tmp_path: Path) -> None:  # noqa: PLR0915
+    """Deferrals and access denials don't change streaks; errors and healthy polls do."""
     paths = _paths(tmp_path, allow_local=True)
     store = ReactiveTriggerStore(paths)
     cfg = _cfg(paths, allow_local=True)
@@ -538,6 +566,7 @@ async def test_script_check_poller_outcomes_concurrency_and_live_recheck(tmp_pat
                 error_code="runtime_unavailable",
                 error_message="Worker unavailable.",
             ),
+            ScriptCheckTickOutcome(status="unauthorized", error_code="owner_not_authorized"),
             ScriptCheckTickOutcome(
                 status="error",
                 run_id="r4",
@@ -545,12 +574,14 @@ async def test_script_check_poller_outcomes_concurrency_and_live_recheck(tmp_pat
                 error_message="  Timed out: api_key=placeholder-secret " + "x" * 700,
             ),
             ScriptCheckTickOutcome(status="unauthorized", run_id="r5", error_code="owner_not_authorized"),
+            ScriptCheckTickOutcome(status="deferred"),
             ScriptCheckTickOutcome(
                 status="unauthorized",
                 error_code="owner_not_authorized",
                 error_message="Access denied.",
             ),
             ScriptCheckTickOutcome(status="ok"),
+            ScriptCheckTickOutcome(status="error", error_code="timeout"),
         ],
     )
 
@@ -594,18 +625,28 @@ async def test_script_check_poller_outcomes_concurrency_and_live_recheck(tmp_pat
         1430.0,
     )
     assert cp_def.last_error_message == "Worker unavailable."
+    assert cp_def.active_error_streak_id is None
+    assert await poller.poll_due_once(now=1450.0) == 0
+    assert store.list_due_health_notices() == []
 
     with capture_logs() as logs:
-        assert await poller.poll_due_once(now=1500.0) == 0
+        assert await poller.poll_due_once(now=1600.0) == 0
     cp_err = _req_cp(store, "sc_ok")
     assert (cp_err.consecutive_errors, cp_err.last_error_code) == (1, "timeout")
     assert cp_err.next_poll_at is not None
-    assert cp_err.next_poll_at >= 1500.0 + 120.0 * 1.5
+    assert cp_err.next_poll_at >= 1600.0 + 120.0 * 1.5
     message = cp_err.last_error_message
     assert message is not None
     assert message.startswith("Timed out: api_key=")
     assert "placeholder-secret" not in message
     assert len(message) <= _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS
+    (failure,) = store.list_due_health_notices()
+    assert (failure.streak_id, failure.error_code, failure.error_message) == (
+        cp_err.active_error_streak_id,
+        "timeout",
+        message,
+    )
+    assert enqueued_cb.call_count == 2
     assert {
         "event": "script_check tick failed",
         "log_level": "warning",
@@ -618,13 +659,68 @@ async def test_script_check_poller_outcomes_concurrency_and_live_recheck(tmp_pat
 
     assert await poller.poll_due_once(now=5000.0) == 0
     cp_unauth = _req_cp(store, "sc_ok")
+    assert cp_unauth.active_error_streak_id == failure.streak_id
+    assert store.list_due_health_notices() == [failure]
     assert (cp_unauth.consecutive_errors, cp_unauth.last_error_code) == (1, "owner_not_authorized")
     assert cp_unauth.last_error_message is None  # A new code must not inherit the previous message.
     assert await poller.poll_due_once(now=5300.0) == 0
+    assert _req_cp(store, "sc_ok").active_error_streak_id == failure.streak_id
+    assert await poller.poll_due_once(now=5400.0) == 0
     assert _req_cp(store, "sc_ok").last_error_message == "Access denied."
     assert await poller.poll_due_once(now=5600.0) == 0
     recovered = _req_cp(store, "sc_ok")
-    assert (recovered.consecutive_errors, recovered.last_error_code, recovered.last_error_message) == (0, None, None)
+    assert recovered.consecutive_errors == 0
+    assert recovered.last_error_code is recovered.last_error_message is recovered.active_error_streak_id is None
+    (recovery,) = store.list_due_health_notices()
+    assert (recovery.id, recovery.recovered_at, enqueued_cb.call_count) == (failure.id, 5600.0, 3)
+
+    assert await poller.poll_due_once(now=6000.0) == 0
+    first, second = store.list_due_health_notices()
+    assert first == recovery
+    assert second.streak_id != first.streak_id
+    assert second.recovered_at is None
+    assert enqueued_cb.call_count == 4
+
+
+@pytest.mark.parametrize("renew", [False, True], ids=["disable-and-reenable", "expiry-renewal"])
+def test_script_health_streak_resets_when_a_watch_reactivates(tmp_path: Path, renew: bool) -> None:
+    """Reactivation clears health state but preserves the check's private state."""
+    store = ReactiveTriggerStore(_paths(tmp_path))
+    rule = _sc_rule().model_copy(update={"expires_at": 1010.0 if renew else None})
+    original = _sc_cp(state={"cursor": 5}, errors=1, code="timeout")
+    tid = rule.trigger_id
+    store.create_trigger(rule, initial_script_check_checkpoint=original)
+
+    def record_error() -> bool:
+        return store.record_script_check_error(
+            tid,
+            original,
+            error_code="timeout",
+            error_message=None,
+            expected_rule_uid=rule.rule_uid,
+            expected_revision=original.revision,
+        )
+
+    assert record_error()
+    (notice,) = store.list_due_health_notices()
+    failed = _req_cp(store, tid)
+    assert not record_error()
+    assert store.list_due_health_notices() == [notice]
+    assert _req_cp(store, tid) == failed
+
+    if renew:
+        renewed = rule.model_copy(update={"updated_at": 1020.0, "expires_at": 2000.0})
+        assert store.update_trigger(renewed) is not None
+    else:
+        assert store.set_enabled(tid, False) is not None
+        assert store.list_due_health_notices() == []
+        assert store.set_enabled(tid, True) is not None
+    assert store.list_due_health_notices() == []
+    reset = _req_cp(store, tid)
+    assert reset.state == original.state
+    assert reset.revision == original.revision + 1
+    assert reset.consecutive_errors == 0
+    assert reset.active_error_streak_id is reset.last_error_code is reset.last_error_message is None
 
 
 @pytest.mark.asyncio

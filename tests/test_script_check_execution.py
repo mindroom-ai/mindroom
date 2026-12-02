@@ -493,6 +493,31 @@ async def test_policy_gateway_routes_and_manager_isolation(tmp_path: Path) -> No
 
 @_LINUX_ONLY
 @pytest.mark.asyncio
+async def test_watch_script_reports_the_shell_timeout_rename(tmp_path: Path) -> None:
+    """An obsolete shell keyword gets a safe broker error and the same advice in the health notice."""
+    source = 'def check():\n    return tool("shell", "run_shell_command", args="echo ok", timeout=2)\n'
+    async with _live_harness(
+        tmp_path,
+        tools=["triggers", "script", "shell"],
+        policy={"script_check_allowed_tools": ["shell"]},
+        runtime="monty",
+    ) as h:
+        _create_live_rule(h, "sc_old_timeout", source, runtime="monty")
+        with patch.object(h.broker, "execute_for_script_check", wraps=h.broker.execute_for_script_check) as execute:
+            assert await h.service.poll_script_checks_once() == 0
+        execute.assert_awaited_once()
+        args, kwargs = execute.await_args
+        receipt = h.script_store.get_call(args[0].run_id, kwargs["call_id"])
+        expected = 'Invalid tool arguments: Unexpected property "timeout" at $; use "kill_after" instead'
+        assert receipt.error["message"] == expected
+        (notice,) = h.trig_store.list_due_health_notices()
+        assert notice.error_code == "script_error"
+        assert expected in notice.error_message
+        assert await h.service.drain_due_health_notices_once() == 1
+        assert expected in h.send_log[-1]["content"]["body"]
+
+
+@pytest.mark.asyncio
 async def test_live_script_check_receives_structured_shell_result(tmp_path: Path) -> None:
     """A scheduled check can use shell() output and a nonzero exit code from an allowed command."""
     source = """\

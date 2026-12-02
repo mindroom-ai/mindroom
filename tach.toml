@@ -16022,6 +16022,7 @@ depends_on = [
     "mindroom.reactive_triggers.models",
     "mindroom.external_triggers.policy",
     "mindroom.logging_config",
+    "mindroom.redaction",
 ]
 
 [[modules]]
@@ -19245,6 +19246,7 @@ depends_on = [
     "mindroom.tool_system.invocation",
     "mindroom.tool_system.progress",
     "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.tool_access",
     "mindroom.tool_system.tool_calls",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.tool_hooks",

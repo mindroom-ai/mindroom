@@ -1,4 +1,4 @@
-"""Owner-scoped Matrix wake-agent dispatch for reactive triggers."""
+"""Owner-scoped Matrix delivery of reactive trigger firings and health notices."""
 
 from __future__ import annotations
 
@@ -12,7 +12,13 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
 from mindroom.config.triggers import GitHubEventSourceConfig
-from mindroom.constants import HOOK_SOURCE_KEY, ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SOURCE_KIND_KEY
+from mindroom.constants import (
+    HOOK_SOURCE_KEY,
+    ORIGINAL_SENDER_KEY,
+    PER_FIRE_THREAD_ROOT_KEY,
+    SKIP_MENTIONS_KEY,
+    SOURCE_KIND_KEY,
+)
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.entity_resolution import configured_routable_entity_names_for_room
 from mindroom.event_sources import (
@@ -56,17 +62,23 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_sources import EventSourceRegistry
-    from mindroom.reactive_triggers.models import FiringRecord, ReactiveTriggerRecord, TriggerEvent
+    from mindroom.reactive_triggers.models import (
+        FiringRecord,
+        ReactiveTriggerRecord,
+        TriggerEvent,
+        TriggerHealthNoticeRecord,
+    )
 
 logger = get_logger(__name__)
 
 _MAX_DISPATCH_TEXT_CHARS = 8_000
 _MAX_DISPATCH_DATA_CHARS = 8_000
+_HealthNoticeKind = Literal["failed", "recovered"]
 
 
 @dataclass(frozen=True, slots=True)
 class DispatchResult:
-    """Outcome of attempting one Matrix wake-agent delivery."""
+    """Outcome of attempting one reactive trigger Matrix delivery."""
 
     status: Literal["delivered", "retry", "skipped"]
     matrix_event_id: str | None = None
@@ -77,6 +89,12 @@ def build_reactive_trigger_transaction_id(firing: FiringRecord) -> str:
     """Build a deterministic Matrix transaction ID for crash-safe firing delivery deduplication."""
     digest = hashlib.sha256(f"{firing.id}:{firing.rule_uid}:{firing.dedupe_key}".encode()).hexdigest()[:32]
     return f"rt_{digest}"
+
+
+def build_reactive_trigger_health_notice_transaction_id(rule_uid: str, streak_id: str, kind: _HealthNoticeKind) -> str:
+    """Deduplicate each failure and recovery independently across delivery retries."""
+    digest = hashlib.sha256(f"{rule_uid}:{streak_id}:{kind}".encode()).hexdigest()[:32]
+    return f"rt_health_{digest}"
 
 
 def build_reactive_trigger_body(
@@ -168,6 +186,7 @@ async def check_reactive_source_access(
             runtime_paths=runtime_paths,
             memberships=memberships,
             known_room_states=known_room_states,
+            require_placement=source.requires_placement,
         )
 
     if isinstance(source, (RoomMessageSourceSpec, ThreadTagSourceSpec)):
@@ -193,13 +212,14 @@ async def _check_script_check_source_access(
     runtime_paths: RuntimePaths,
     memberships: AgentReplyMembershipIndex,
     known_room_states: Mapping[str, RoomStateSnapshot] | None,
+    require_placement: bool,
 ) -> DispatchResult | None:
     if failure := check_script_check_access(
         config,
         runtime_paths,
         source.agent,
         owner_user_id=rule.owner_user_id,
-        require_placement=source.requires_placement,
+        require_placement=require_placement,
     ):
         return DispatchResult(status="skipped", reason=failure.code)
     room_state = await _resolve_source_room_state(
@@ -467,22 +487,12 @@ async def dispatch_reactive_trigger(
     thread_event_id, thread_key = resolved_thread
     per_fire_root = rule.target.new_thread and thread_event_id is None
 
-    latest_thread_event_id: str | None = None
-    if thread_event_id is not None:
-        latest_thread_event_id = (
-            await target_bot.conversation_reader.latest_thread_event_id(
-                room_id=rule.target.room_id,
-                thread_id=thread_event_id,
-            )
-            or thread_event_id
-        )
-
     content = _build_dispatch_content(
         rule=rule,
         firing=firing,
         triage_reason=triage_reason,
         thread_event_id=thread_event_id,
-        latest_thread_event_id=latest_thread_event_id,
+        latest_thread_event_id=await _latest_thread_event_id(target_bot, rule.target.room_id, thread_event_id),
         per_fire_root=per_fire_root,
         config=config,
         runtime_paths=runtime_paths,
@@ -526,6 +536,93 @@ async def dispatch_reactive_trigger(
         )
 
     return DispatchResult(status="delivered", matrix_event_id=delivered.event_id)
+
+
+async def dispatch_reactive_trigger_health_notice(
+    *,
+    rule: ReactiveTriggerRecord,
+    notice: TriggerHealthNoticeRecord,
+    kind: _HealthNoticeKind,
+    target_bot: AgentBot | None,
+    source_bot: AgentBot | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    memberships: AgentReplyMembershipIndex,
+) -> DispatchResult:
+    """Post a passive health notice after rechecking owner access to the target and source."""
+    room_states: dict[str, RoomStateSnapshot] = {}
+    rejection = await check_reactive_target_access(
+        rule=rule,
+        target_bot=target_bot,
+        config=config,
+        runtime_paths=runtime_paths,
+        memberships=memberships,
+        room_states=room_states,
+    )
+    if rejection is not None:
+        return rejection
+    assert target_bot is not None
+    assert target_bot.client is not None
+
+    source = rule.source
+    if isinstance(source, ScriptCheckSourceSpec):
+        rejection = await _check_script_check_source_access(
+            rule=rule,
+            source=source,
+            source_bot=source_bot if source_bot is not None else target_bot,
+            config=config,
+            runtime_paths=runtime_paths,
+            memberships=memberships,
+            known_room_states=room_states,
+            require_placement=False,
+        )
+        if rejection is not None:
+            return rejection
+    elif isinstance(source, GitHubPRSourceSpec):
+        reason = check_github_pr_source_access(
+            owner_user_id=rule.owner_user_id,
+            source_spec=source,
+            config=config,
+            runtime_paths=runtime_paths,
+        )
+        if reason is not None:
+            return DispatchResult(status="skipped", reason=reason)
+    else:
+        return DispatchResult(status="skipped", reason="unsupported_health_notice_source")
+
+    body = f"✅ Trigger `{rule.trigger_id}` recovered."
+    if kind == "failed":
+        body = f"⚠️ Trigger `{rule.trigger_id}` failed (`{notice.error_code}`)"
+        if detail := " ".join((notice.error_message or "").split()):
+            body += f": {detail}"
+    thread_id = None if rule.target.new_thread else rule.target.thread_id
+    content = build_message_content(
+        body=body,
+        formatted_body=markdown_to_html(body),
+        thread_event_id=thread_id,
+        latest_thread_event_id=await _latest_thread_event_id(target_bot, rule.target.room_id, thread_id),
+        extra_content={
+            "msgtype": "m.notice",
+            SKIP_MENTIONS_KEY: True,
+            "m.mentions": {},
+            REACTIVE_TRIGGER_ID_KEY: rule.trigger_id,
+        },
+    )
+    delivered = await send_matrix_message(
+        target_bot.client,
+        rule.target.room_id,
+        content,
+        transaction_id=build_reactive_trigger_health_notice_transaction_id(rule.rule_uid, notice.streak_id, kind),
+    )
+    if delivered is None:
+        return DispatchResult(status="retry", reason="matrix_send_failed")
+    return DispatchResult(status="delivered", matrix_event_id=delivered.event_id)
+
+
+async def _latest_thread_event_id(bot: AgentBot, room_id: str, thread_id: str | None) -> str | None:
+    if thread_id is None:
+        return None
+    return await bot.conversation_reader.latest_thread_event_id(room_id=room_id, thread_id=thread_id) or thread_id
 
 
 async def check_reactive_target_access(

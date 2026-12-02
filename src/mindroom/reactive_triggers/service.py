@@ -31,6 +31,7 @@ from mindroom.reactive_triggers.dispatch import (
     check_reactive_target_access,
     check_room_source_owner_authorization,
     dispatch_reactive_trigger,
+    dispatch_reactive_trigger_health_notice,
 )
 from mindroom.reactive_triggers.github_pr import GitHubPRPoller
 from mindroom.reactive_triggers.matching import is_reactive_trigger_event_content, matches_room_message
@@ -66,6 +67,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.context import HookBindings
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+    from mindroom.reactive_triggers.models import TriggerHealthNoticeRecord
 
 logger = get_logger(__name__)
 
@@ -247,6 +249,8 @@ class ReactiveTriggerService:
 
         self._in_flight_firing_ids: set[int] = set()
         self._in_flight_trigger_ids: set[str] = set()
+        self._in_flight_health_notice_ids: set[int] = set()
+        self._in_flight_health_notice_trigger_ids: set[str] = set()
         self.event_sources = EventSourceRegistry(
             config_provider=self.config_provider,
             emit_handler=self.emit_event,
@@ -489,7 +493,7 @@ class ReactiveTriggerService:
             logger.exception(error_message)
 
     async def _run(self) -> None:
-        """Poll room messages and GitHub PRs on a fixed cadence, drain due firings on wakeup, and prune hourly."""
+        """Poll trigger sources, drain due firings and health notices on wakeup, and prune hourly."""
         self._running_loop = asyncio.get_running_loop()
         next_poll_at = 0.0
         next_github_pr_poll_at = 0.0
@@ -516,6 +520,10 @@ class ReactiveTriggerService:
                     next_script_check_poll_at = time.monotonic() + self._script_check_poll_interval_seconds
 
                 await self._run_guarded(self.drain_due_firings_once, "Reactive trigger firing drain failed")
+                await self._run_guarded(
+                    self.drain_due_health_notices_once,
+                    "Reactive trigger health notice drain failed",
+                )
 
                 now_mono = time.monotonic()
                 if now_mono >= next_prune_at:
@@ -1252,6 +1260,68 @@ class ReactiveTriggerService:
                 self._in_flight_firing_ids.discard(firing.id)
                 self._in_flight_trigger_ids.discard(firing.trigger_id)
 
+    async def drain_due_health_notices_once(self) -> int:
+        """Deliver due failure and recovery notices in order and return the number delivered."""
+        store = self._store
+        if store is None:
+            return 0
+        sent = 0
+        for notice in await asyncio.to_thread(store.list_due_health_notices):
+            if (
+                notice.id in self._in_flight_health_notice_ids
+                or notice.trigger_id in self._in_flight_health_notice_trigger_ids
+            ):
+                continue
+            self._in_flight_health_notice_ids.add(notice.id)
+            self._in_flight_health_notice_trigger_ids.add(notice.trigger_id)
+            try:
+                sent += await self._process_health_notice(store, notice)
+            except Exception:
+                logger.exception("Reactive trigger health notice processing failed", trigger_id=notice.trigger_id)
+                await self._run_store_update_safe(store.defer_health_notice, notice.id)
+            finally:
+                self._in_flight_health_notice_ids.discard(notice.id)
+                self._in_flight_health_notice_trigger_ids.discard(notice.trigger_id)
+        return sent
+
+    async def _process_health_notice(self, store: ReactiveTriggerStore, notice: TriggerHealthNoticeRecord) -> int:
+        sent = 0
+        for kind in ("failed", "recovered"):
+            if kind == "failed" and notice.failure_sent_at is not None:
+                continue
+            if kind == "recovered" and notice.recovered_at is None:
+                break
+            rule = await asyncio.to_thread(store.get_trigger, notice.trigger_id)
+            if rule is None or rule.rule_uid != notice.rule_uid or _is_rule_expired(rule, time.time()):
+                await self._run_store_update_safe(store.delete_health_notice, notice.id)
+                break
+            terminal = rule.disabled_reason in ("once_consumed", "pr_closed")
+            if not rule.enabled and (not terminal or notice.recovered_at is None):
+                # A terminal poll can commit recovery after the drain took its snapshot.
+                await self._run_store_update_safe(store.delete_health_notice, notice.id, unless_recovered=terminal)
+                break
+            result = await dispatch_reactive_trigger_health_notice(
+                rule=rule,
+                notice=notice,
+                kind=kind,
+                target_bot=self.bots().get(rule.target.agent),
+                source_bot=self._pick_bot_for_source(rule),
+                config=self.config_provider(),
+                runtime_paths=self.runtime_paths,
+                memberships=self.memberships,
+            )
+            if result.status == "retry":
+                await self._run_store_update_safe(store.defer_health_notice, notice.id)
+                break
+            delivered = result.status == "delivered"
+            sent += int(delivered)
+            if not delivered or kind == "recovered":
+                await self._run_store_update_safe(store.delete_health_notice, notice.id, shield=delivered)
+                break
+            if not await self._run_store_update_safe(store.mark_health_notice_failure_sent, notice.id, shield=True):
+                break
+        return sent
+
     async def _load_firing_rule(
         self,
         store: ReactiveTriggerStore,
@@ -1491,19 +1561,20 @@ class ReactiveTriggerService:
         else:
             await self._run_store_update_safe(store.mark_delivery_retry, firing_id, result.reason or "retry")
 
-    async def _run_store_update_safe(
+    async def _run_store_update_safe[Result](
         self,
-        fn: Callable[..., object],
+        fn: Callable[..., Result],
         *args: object,
         shield: bool = False,
         **kwargs: object,
-    ) -> None:
+    ) -> Result | None:
         try:
             coro = asyncio.to_thread(fn, *args, **kwargs)
-            await (asyncio.shield(coro) if shield else coro)
+            return await (asyncio.shield(coro) if shield else coro)
         except _STORE_PERSIST_ERRORS:
             logger.warning(
-                "Failed to persist reactive trigger firing update",
+                "Failed to persist reactive trigger update",
                 operation=getattr(fn, "__name__", "store_update"),
                 exc_info=True,
             )
+            return None

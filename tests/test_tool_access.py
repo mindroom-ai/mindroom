@@ -288,6 +288,17 @@ def test_unexpected_keyword_error_ignores_other_failures() -> None:
     assert InvalidToolArgumentsError.from_unexpected_keyword({}, {}, RuntimeError("internal")) is None
 
 
+def test_timeout_hints_at_kill_after_only_when_offered() -> None:
+    """The shell timeout rename is a hint, not an accepted alias or a global rule."""
+    schema = {"type": "object", "properties": {"kill_after": {"type": "integer"}}, "additionalProperties": False}
+    arguments = {"timeout": 10}
+    with pytest.raises(InvalidToolArgumentsError) as exc:
+        validate_tool_arguments(schema, arguments)
+    assert str(exc.value) == 'Invalid tool arguments: Unexpected property "timeout" at $; use "kill_after" instead'
+    schema["properties"]["timeout"] = {"type": "integer"}
+    validate_tool_arguments(schema, arguments)
+
+
 def test_validate_tool_arguments_does_not_echo_large_values_or_keys() -> None:
     """Property names may be truncated, but submitted values must never appear in diagnostics."""
     secret = "private-value" * 10_000

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -23,6 +25,8 @@ from mindroom.config.models import ModelConfig
 from mindroom.config.triggers import GitHubEventSourceConfig, TriggersConfig
 from mindroom.constants import (
     AGENT_AUTHORED_KEY,
+    PER_FIRE_THREAD_ROOT_KEY,
+    SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
     STREAM_STATUS_KEY,
     STREAM_STATUS_STREAMING,
@@ -43,6 +47,8 @@ from mindroom.reactive_triggers import (
     ReactiveTriggerStore,
     RoomCursor,
     RoomMessageSourceSpec,
+    ScriptCheckCheckpoint,
+    ScriptCheckSourceSpec,
     ThreadCheckpoint,
     ThreadTagSourceSpec,
     TriageOutcome,
@@ -89,6 +95,7 @@ def _make_config(
     enabled: bool = True,
     reactive_enabled: bool = True,
     agent_users: list[str] | None = None,
+    agent_tools: list[str] | None = None,
     bot_accounts: list[str] | None = None,
     max_fires_per_hour: int = 60,
     event_sources: dict[str, Any] | None = None,
@@ -111,6 +118,7 @@ def _make_config(
                 "research": AgentConfig(
                     display_name="Research",
                     access={"users": agent_users if agent_users is not None else [_OWNER, _OTHER]},
+                    tools=agent_tools or [],
                 ),
             },
             models={
@@ -1178,6 +1186,185 @@ async def test_drain_retry_reuses_claimed_triage_and_delivers_on_retry(tmp_path:
     assert f_done is not None
     assert f_done.status == "delivered"
     assert f_done.matrix_event_id == "$delivered_retry"
+
+
+def _seed_script_health_notice(
+    tmp_path: Path,
+    *,
+    new_thread: bool = False,
+    detail: str = "  worker\n is   offline ",
+) -> tuple[ReactiveTriggerService, SimpleNamespace, ReactiveTriggerRecord]:
+    config, runtime_paths = _make_config(tmp_path, agent_tools=["triggers", "script"])
+    store = ReactiveTriggerStore(runtime_paths)
+    bot = _make_fake_bot()
+    service = ReactiveTriggerService(
+        runtime_paths=runtime_paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": bot},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    now = time.time()
+    src = "def check():\n    return None\n"
+    rule = ReactiveTriggerRecord(
+        trigger_id="tr_health",
+        owner_user_id=_OWNER,
+        source=ScriptCheckSourceSpec(
+            agent="research",
+            room_id=_ROOM_A,
+            source_digest=hashlib.sha256(src.encode()).hexdigest(),
+        ),
+        target=TriggerTargetSpec(
+            agent="research",
+            room_id=_ROOM_B,
+            thread_id=None if new_thread else _THREAD_B,
+            new_thread=new_thread,
+            thread_key="group" if new_thread else None,
+            reopen_on_fire=True,
+            prompt="Investigate changes",
+        ),
+        once=True,
+        cooldown_seconds=3600,
+        created_at=now,
+        updated_at=now,
+    )
+    checkpoint = ScriptCheckCheckpoint(source_utf8=src, updated_at=now)
+    store.create_trigger(rule, initial_script_check_checkpoint=checkpoint)
+    store.record_script_check_error(
+        rule.trigger_id,
+        checkpoint.model_copy(
+            update={"consecutive_errors": 1, "last_error_code": "placement_unavailable", "last_error_message": detail},
+        ),
+        error_code="placement_unavailable",
+        error_message=detail,
+        expected_rule_uid=rule.rule_uid,
+        expected_revision=checkpoint.revision,
+    )
+    return service, bot, rule
+
+
+def _record_script_health_recovery(store: ReactiveTriggerStore, rule: ReactiveTriggerRecord) -> None:
+    checkpoint = store.get_script_check_checkpoint(rule.trigger_id)
+    assert checkpoint is not None
+    store.update_script_check_checkpoint_and_enqueue(
+        rule.trigger_id,
+        checkpoint.model_copy(
+            update={
+                "consecutive_errors": 0,
+                "last_error_code": None,
+                "last_error_message": None,
+                "updated_at": time.time(),
+            },
+        ),
+        expected_rule_uid=rule.rule_uid,
+        expected_revision=checkpoint.revision,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_thread", [False, True], ids=["fixed-thread", "room-timeline"])
+async def test_drain_script_health_notices_posts_passive_failure_before_recovery(
+    tmp_path: Path,
+    new_thread: bool,
+) -> None:
+    """Notices report failure before recovery without waking the target or altering the once rule."""
+    service, bot, rule = _seed_script_health_notice(tmp_path, new_thread=new_thread)
+    store = service.store
+    assert store is not None
+    if new_thread:
+        assert store.save_thread_key_binding(rule.trigger_id, "group", "$existing_thread")
+    else:
+        _record_script_health_recovery(store, rule)
+    (notice,) = store.list_due_health_notices()
+
+    with (
+        patch(
+            "mindroom.reactive_triggers.dispatch.send_matrix_message",
+            new=AsyncMock(return_value=DeliveredMatrixEvent(event_id="$health_notice", content_sent={})),
+        ) as send,
+        patch("mindroom.reactive_triggers.dispatch.reopen_thread_if_resolved", new_callable=AsyncMock) as reopen,
+        patch.object(bot.conversation_reader, "latest_thread_event_id", return_value="$thread_tip") as latest,
+    ):
+        if new_thread:
+            assert await service.drain_due_health_notices_once() == 1
+            assert store.list_due_health_notices() == []
+            _record_script_health_recovery(store, rule)
+        assert await service.drain_due_health_notices_once() == (1 if new_thread else 2)
+        assert await service.drain_due_health_notices_once() == 0
+
+    reopen.assert_not_awaited()
+    if new_thread:
+        latest.assert_not_awaited()
+        assert store.get_thread_key_binding(rule.trigger_id, "group") == "$existing_thread"
+    else:
+        assert latest.await_count == 2
+    assert send.await_count == 2
+    for call, kind, body in zip(
+        send.await_args_list,
+        ("failed", "recovered"),
+        (
+            "⚠️ Trigger `tr_health` failed (`placement_unavailable`): worker is offline",
+            "✅ Trigger `tr_health` recovered.",
+        ),
+        strict=True,
+    ):
+        _, room_id, content = call.args
+        assert room_id == _ROOM_B
+        assert content["body"] == body
+        assert "<code>tr_health</code>" in content["formatted_body"]
+        assert content["msgtype"] == "m.notice"
+        assert content[SKIP_MENTIONS_KEY] is True
+        assert content["m.mentions"] == {}
+        assert content[REACTIVE_TRIGGER_ID_KEY] == rule.trigger_id
+        assert SOURCE_KIND_KEY not in content
+        assert PER_FIRE_THREAD_ROOT_KEY not in content
+        if new_thread:
+            assert "m.relates_to" not in content
+        else:
+            assert content["m.relates_to"]["rel_type"] == "m.thread"
+            assert content["m.relates_to"]["event_id"] == _THREAD_B
+            assert content["m.relates_to"]["m.in_reply_to"] == {"event_id": "$thread_tip"}
+        digest = hashlib.sha256(f"{rule.rule_uid}:{notice.streak_id}:{kind}".encode()).hexdigest()[:32]
+        assert call.kwargs["transaction_id"] == f"rt_health_{digest}"
+    assert store.get_trigger(rule.trigger_id) == rule
+    assert store.list_firings(trigger_id=rule.trigger_id) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_leaves", [False, True], ids=["retry-delivered", "owner-left-source"])
+async def test_drain_script_health_notices_rechecks_source_on_retry(tmp_path: Path, owner_leaves: bool) -> None:
+    """A send retries with the same transaction ID, but revoked source membership drops both notices."""
+    service, bot, rule = _seed_script_health_notice(tmp_path, detail=" \n ")
+    store = service.store
+    assert store is not None
+    delivered = DeliveredMatrixEvent(event_id="$health_notice", content_sent={})
+    send = AsyncMock(side_effect=[None, delivered, delivered])
+    list_due = store.list_due_health_notices
+    with patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send):
+        assert await service.drain_due_health_notices_once() == 0
+        (deferred,) = list_due(now=time.time() + 3600)
+        assert deferred.attempt_count == 1
+        assert deferred.failure_sent_at is None
+        assert deferred.next_retry_at is not None
+        assert send.await_args_list[0].args[2]["body"] == "⚠️ Trigger `tr_health` failed (`placement_unavailable`)"
+
+        _record_script_health_recovery(store, rule)
+        if owner_leaves:
+            bot.client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
+                [_member_state_source(membership="leave" if room_id == _ROOM_A else "join")],
+                room_id,
+            )
+        retry_due_at = max(deferred.next_retry_at, time.time())
+        with patch.object(store, "list_due_health_notices", new=partial(list_due, now=retry_due_at)):
+            assert await service.drain_due_health_notices_once() == (0 if owner_leaves else 2)
+
+    if owner_leaves:
+        assert send.await_count == 1
+    else:
+        assert send.await_count == 3
+        assert send.await_args_list[0].kwargs["transaction_id"] == send.await_args_list[1].kwargs["transaction_id"]
+        assert send.await_args_list[2].args[2]["body"] == "✅ Trigger `tr_health` recovered."
+    assert list_due(now=time.time() + 3600) == []
 
 
 @pytest.mark.asyncio
