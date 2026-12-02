@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import math
+import re
 from collections import Counter
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -71,6 +72,8 @@ logger = get_logger(__name__)
 
 _COMPUTE_TIMEOUT_SECONDS = 30.0
 _MAX_CALLS = 64
+_MAX_ERROR_BYTES = 2048
+_MAX_NAME_CHARS = 128
 _MAX_STATE_BYTES = 65_536
 _MAX_STATE_DEPTH = 32
 _STATE_EXPORT_FEED = f"""\
@@ -353,8 +356,8 @@ def _bind_code_mode_run(host: NestedToolHost) -> BoundToolRun:
 
 
 def _name(value: object) -> str:
-    if not isinstance(value, str) or not 1 <= len(value) <= 128:
-        msg = "Expected a non-empty toolkit or function name (at most 128 characters)."
+    if not isinstance(value, str) or not 1 <= len(value) <= _MAX_NAME_CHARS:
+        msg = f"Expected a non-empty toolkit or function name (at most {_MAX_NAME_CHARS} characters)."
         raise RuntimeError(msg)
     return value
 
@@ -495,6 +498,25 @@ class _ScriptCalls:
             if binding.key.toolkit == toolkit and await self._available(binding)
         ]
 
+    async def script_error(self, exc: monty_runtime.MontyExecutionError) -> str:
+        """Fit the traceback and hint without revealing unavailable toolkits."""
+        if exc.worker_failed or not (
+            match := re.search(r"(?m)^NameError: name '([A-Za-z_][A-Za-z0-9_]*)' is not defined\.?$", str(exc))
+        ):
+            return exc.bounded_message(_MAX_ERROR_BYTES)
+        symbol = match[1]
+        if len(symbol) <= _MAX_NAME_CHARS and await self._available_bindings(symbol):
+            hint = (
+                f"Hint: {symbol!r} is a toolkit, not a Python object. "
+                f"Call tool('{symbol}.<function>', **kwargs) or describe_tool({symbol!r})."
+            )
+        else:
+            hint = (
+                "Hint: each code_mode call runs in a fresh namespace (local variables and imports do not persist). "
+                "Store values to reuse across calls in state['key']."
+            )
+        return f"{exc.bounded_message(_MAX_ERROR_BYTES - len(hint.encode('utf-8')) - 1)}\n{hint}"
+
     async def _finish_step(
         self,
         index: int,
@@ -592,7 +614,10 @@ class _ScriptCalls:
         if not isinstance(calls, list):
             msg = "batch() requires a list of (toolkit, function, kwargs) triples."
             raise RuntimeError(msg)  # noqa: TRY004 - catchable script error
-        slots = asyncio.Semaphore(_limit(max_concurrent, 8))
+        if type(max_concurrent) is not int or max_concurrent < 1:
+            msg = "Expected max_concurrent to be a positive integer (clamped to 8)."
+            raise RuntimeError(msg)
+        slots = asyncio.Semaphore(min(max_concurrent, 8))
         first = self._reserve(len(calls))
 
         async def item(index: int, call: object) -> dict[str, object]:
@@ -615,7 +640,12 @@ class _ScriptCalls:
             raise RuntimeError(msg)
         return await self._search_tools("", None, _limit(limit, 100), offset=offset)
 
-    async def search_tools(self, query: str, toolkit: str | None = None, limit: int = 20) -> list[dict[str, object]]:
+    async def search_tools(
+        self,
+        query: str = "",
+        toolkit: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, object]]:
         if not isinstance(query, str) or len(query) > 256:
             msg = "Expected a search query of at most 256 characters."
             raise RuntimeError(msg)
@@ -743,15 +773,16 @@ class CodeModeTools(Toolkit):
     async def code_mode(self, code: str, reset_state: StrictBool = False) -> ToolOutcome:
         """Use sandboxed Python for pagination, parallel calls, or filtering large tool results. Only prints and the final value are shown.
 
-        Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs); action-dispatched <toolkit>(action=...) tools repeat toolkit as function. Failed calls raise RuntimeError.
-        Tools may return structured dicts or lists, or JSON strings you can parse with json.loads(...) when needed.
-        Discover callable tools with list_tools(limit=100, offset=0), search_tools(query, toolkit=None, limit=20), and
-        describe_tool(toolkit, function=None). The latter returns one schema for a function or a list for a toolkit.
-        batch(calls, max_concurrent=8) runs a list of (toolkit, function, kwargs) triples concurrently, returning one
-        {"ok": True, "result": ...} or {"ok": False, "error": ...} per item in input order. Failures don't undo other calls.
-        An in-memory JSON-serializable `state` dict (up to 64 KiB) persists across `code_mode` calls within the current
-        execution turn and resets when the turn finishes or pauses for approval (never written to disk/storage).
-        Pass reset_state=True to start a call with an empty dict.
+        Each call runs in a fresh namespace; local variables and imports do not persist. Save reusable values in
+        the JSON-serializable `state` dict (up to 64 KiB). It persists within this turn, resets when the turn finishes
+        or pauses for approval, and is never written to disk/storage. Pass reset_state=True to clear it.
+        Toolkits are not Python objects. Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs).
+        For <toolkit>(action=...) tools, repeat the toolkit as function. Failed calls raise RuntimeError.
+        Tools may return dicts, lists, or JSON strings; json.loads(...) requires import json.
+        Discover tools with list_tools(limit=100, offset=0), search_tools(query="", toolkit=None, limit=20)
+        (rows: toolkit, function, description), and describe_tool(toolkit, function=None) (one schema or a toolkit's list).
+        batch(calls, max_concurrent=8) runs (toolkit, function, kwargs) triples concurrently, clamping max_concurrent to 8.
+        It returns {"ok": True, "result": ...} or {"ok": False, "error": ...} per item in input order without undoing other calls.
         Media from inner tools (images, audio, video, files; up to 8 items / 20 MiB) attaches natively to the result.
         No direct OS access, shell, or approval-gated tools.
         """
@@ -796,12 +827,12 @@ class CodeModeTools(Toolkit):
                 is_error=True,
             )
         except monty_runtime.MontyExecutionError as exc:
-            error, worker_failed = exc.bounded_message(2048), exc.worker_failed
+            error, worker_failed = await calls.script_error(exc), exc.worker_failed
         if not error and completed_script:
             try:
                 await code_session.commit_state(base_state, _decode_state(raw_state), base_epoch, reset=reset_state)
             except _StateError as exc:
-                error = monty_runtime.bounded_sandbox_text((str(exc),), 2048)
+                error = monty_runtime.bounded_sandbox_text((str(exc),), _MAX_ERROR_BYTES)
         include_media = not worker_failed
         images, audios, videos, files = calls.media() if include_media else ((), (), (), ())
         summary = monty_runtime.bounded_sandbox_text((calls.summary(include_media=include_media),), 4096)

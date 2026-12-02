@@ -177,7 +177,8 @@ For shared CLI call budgets, receipt limits, and shell lifetimes, see [Approvals
 
 Unlike `mindroom-agent python`, [`code_mode(code, reset_state=False)`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) runs each snippet in a fresh Monty sandbox without a shell grant.
 The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
-Discover tools with `list_tools()`, `search_tools()`, or `describe_tool()`, call one with `tool("toolkit.function", **arguments)`, or call several concurrently with `batch()`.
+Discover tools with `list_tools()`, `search_tools(query="", toolkit=None, limit=20)`, or `describe_tool()`.
+Call one with `tool("toolkit.function", **arguments)`, or call several with `batch(calls, max_concurrent=8)`, which clamps concurrency to 8.
 Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct shell or filesystem access.
 The guest catalog excludes the `shell` and `filesystem` toolkits, approval-gated tools, and tools that wait for human input.
 An in-memory JSON-serializable `state` dict persists across calls within the current turn and resets when the turn finishes or pauses for approval (pass `reset_state=True` to start a call with an empty dict).
