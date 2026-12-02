@@ -1,22 +1,35 @@
 """Identical user prompts for all arms, with deterministic answer and state checks."""
+
 from __future__ import annotations
 
 import json
 import math
 import re
 from collections import Counter
-from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING
 
 from .ops_mcp_server import (
-    BAD_INCIDENT, BENCH_COMMENT, LOCK_ERROR, MITIGATION_NOTES, MIXED_INCIDENT, NODES, RATE_LIMITED_NODE,
+    BAD_INCIDENT,
+    BENCH_COMMENT,
+    LOCK_ERROR,
+    MITIGATION_NOTES,
+    MIXED_INCIDENT,
+    NODES,
+    RATE_LIMITED_NODE,
     compute_ground_truth,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Sequence
+
+    from .ops_mcp_server import AuditEntry, JSONObject
 
 
 @dataclass(frozen=True)
 class Verification:
+    """Independent grades for the answer, final state, and required procedure."""
+
     answer_passed: bool
     answer_notes: str
     procedure_passed: bool
@@ -24,62 +37,82 @@ class Verification:
 
     @property
     def passed(self) -> bool:
+        """Whether both the answer/state and procedure checks passed."""
         return self.answer_passed and self.procedure_passed
 
 
 @dataclass(frozen=True)
 class TaskSpec:
+    """A shared benchmark prompt and its deterministic verifier."""
+
     task_id: str
     prompt: str
-    verify: Callable[[str, dict[str, Any], Sequence[dict[str, Any]]], Verification]
+    verify: Callable[[str, JSONObject, Sequence[AuditEntry]], Verification]
 
 
-_FENCES = re.compile(r"^[ \t]*```[ \t]*json[ \t]*\r?\n(.*?)^[ \t]*```[ \t]*(?=\r?$)",
-                     re.IGNORECASE | re.MULTILINE | re.DOTALL)
+_FENCES = re.compile(
+    r"^[ \t]*```[ \t]*json[ \t]*\r?\n(.*?)^[ \t]*```[ \t]*(?=\r?$)", re.IGNORECASE | re.MULTILINE | re.DOTALL
+)
 
 
-def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+def _unique_keys(pairs: list[tuple[str, object]]) -> JSONObject:
     keys = dict(pairs)
     if len(keys) != len(pairs):
-        raise ValueError("duplicate JSON object keys")
+        msg = "duplicate JSON object keys"
+        raise ValueError(msg)
     return keys
 
 
-def extract_answer(final_text: str) -> dict[str, Any]:
+def extract_answer(final_text: str) -> JSONObject:
     """Parse the last complete JSON fence, or a reply consisting entirely of a JSON object."""
     blocks = _FENCES.findall(final_text)
     answer = json.loads(blocks[-1] if blocks else final_text.strip(), object_pairs_hook=_unique_keys)
     if not isinstance(answer, dict):
-        raise ValueError("answer must be a JSON object")
+        msg = "answer must be a JSON object"
+        raise TypeError(msg)
     return answer
 
 
 _ROUNDED_FIELDS = frozenset({"delta_pct", "remaining_usd", "canary_delta_err_pct"})
 
 
-def _difference(actual: Any, expected: Any, path: str, *, rounded: bool = False) -> str | None:
-    """Return the first mismatch, including its JSON path; JSON booleans are not numbers."""
+def _children_difference(
+    pairs: Iterable[tuple[str, object, object]],
+    *,
+    rounded: bool,
+) -> str | None:
+    for path, actual, expected in pairs:
+        if mismatch := _difference(actual, expected, path, rounded=rounded):
+            return mismatch
+    return None
+
+
+def _same_value(actual: object, expected: object, *, rounded: bool) -> bool:
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return actual is expected  # JSON booleans are not numbers.
+    if rounded and isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+        return math.isclose(actual, expected, abs_tol=0.015 + 1e-9, rel_tol=0)
+    return actual == expected
+
+
+def _difference(actual: object, expected: object, path: str, *, rounded: bool = False) -> str | None:
+    """Return the first mismatch, including its JSON path."""
     if isinstance(expected, dict) and isinstance(actual, dict):
         if actual.keys() != expected.keys():
             missing = sorted(expected.keys() - actual.keys())
             extra = sorted(actual.keys() - expected.keys())
             return f"{path}: missing keys {missing}, unexpected keys {extra}"
-        for key in expected:
-            if difference := _difference(actual[key], expected[key], f"{path}.{key}", rounded=rounded):
-                return difference
-        return None
+        return _children_difference(
+            ((f"{path}.{key}", actual[key], expected[key]) for key in expected), rounded=rounded
+        )
     if isinstance(expected, list) and isinstance(actual, list):
         if len(actual) != len(expected):
             return f"{path}: expected {len(expected)} items, got {len(actual)}"
-        for i, (found, wanted) in enumerate(zip(actual, expected, strict=True)):
-            if difference := _difference(found, wanted, f"{path}[{i}]", rounded=rounded):
-                return difference
-        return None
-    if type(actual) in (int, float) and type(expected) in (int, float):
-        if actual == expected or (rounded and path.rsplit(".", 1)[-1] in _ROUNDED_FIELDS
-                                  and math.isclose(actual, expected, abs_tol=0.015 + 1e-9, rel_tol=0)):
-            return None
-    elif type(actual) is type(expected) and actual == expected:
+        return _children_difference(
+            ((f"{path}[{i}]", a, e) for i, (a, e) in enumerate(zip(actual, expected, strict=True))),
+            rounded=rounded,
+        )
+    if _same_value(actual, expected, rounded=rounded and path.rsplit(".", 1)[-1] in _ROUNDED_FIELDS):
         return None
     return f"{path}: expected {repr(expected)[:180]}, got {repr(actual)[:180]}"
 
@@ -87,13 +120,16 @@ def _difference(actual: Any, expected: Any, path: str, *, rounded: bool = False)
 _TRUTH = compute_ground_truth()
 
 
-def _procedure_error(task_id: str, entries: Sequence[dict[str, Any]]) -> str | None:
+def _procedure_error(task_id: str, entries: Sequence[AuditEntry]) -> str | None:
     if task_id == "partial_failure_batch":
         expected = Counter({node: 2 if node == RATE_LIMITED_NODE else 1 for node in NODES})
         counts = Counter(entry["arguments"]["node_id"] for entry in entries if entry["tool"] == "get_node_health")
         if counts != expected:
-            mismatches = [f"{node}: got {counts[node]}, expected {expected[node]}"
-                          for node in sorted(counts.keys() | expected.keys()) if counts[node] != expected[node]]
+            mismatches = [
+                f"{node}: got {counts[node]}, expected {expected[node]}"
+                for node in sorted(counts.keys() | expected.keys())
+                if counts[node] != expected[node]
+            ]
             return "Incorrect probe counts: " + "; ".join(mismatches)
     elif task_id == "strict_write_and_verify":
         updated = read_back = notified = False
@@ -102,8 +138,12 @@ def _procedure_error(task_id: str, entries: Sequence[dict[str, Any]]) -> str | N
                 continue
             if entry["tool"] == "update_incident" and entry["arguments"].get("incident_id") == BAD_INCIDENT:
                 updated, read_back = True, False
-            elif (updated and not notified and entry["tool"] in ("list_incidents", "get_incident_detail")
-                  and BAD_INCIDENT in entry.get("readback_incident_ids", ())):
+            elif (
+                updated
+                and not notified
+                and entry["tool"] in ("list_incidents", "get_incident_detail")
+                and BAD_INCIDENT in entry.get("readback_incident_ids", ())
+            ):
                 read_back = True
             elif entry["tool"] == "send_ops_notification":
                 notified = True
@@ -115,68 +155,90 @@ def _procedure_error(task_id: str, entries: Sequence[dict[str, Any]]) -> str | N
 def _task(task_id: str, prompt: str, shape: str) -> TaskSpec:
     expected, expected_state = _TRUTH[task_id]
 
-    def verify(final_text: str, state: dict[str, Any], audit_entries: Sequence[dict[str, Any]]) -> Verification:
+    def verify(final_text: str, state: JSONObject, audit_entries: Sequence[AuditEntry]) -> Verification:
         try:
             answer = extract_answer(final_text)
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             mismatch = f"Invalid final JSON: {exc}"
         else:
-            mismatch = _difference(answer, expected, "answer", rounded=True) or _difference(state, expected_state, "state")
+            mismatch = _difference(answer, expected, "answer", rounded=True) or _difference(
+                state, expected_state, "state"
+            )
         procedure_error = _procedure_error(task_id, audit_entries)
-        return Verification(mismatch is None, mismatch or "Answer and state verified",
-                            procedure_error is None, procedure_error or "Procedure requirements met")
+        return Verification(
+            mismatch is None,
+            mismatch or "Answer and state verified",
+            procedure_error is None,
+            procedure_error or "Procedure requirements met",
+        )
 
     return TaskSpec(task_id, f"{prompt}\n\nFinish with one fenced ```json block. Exact JSON shape ({shape}).", verify)
 
 
 TASKS = (
-    _task("fanout_regressions",
-          "Review every critical service's 24h metrics. Find the three with the largest error-rate increase relative "
-          "to baseline (current minus baseline, in percentage points; round to two decimals). For each, find its "
-          "newest production deployment by timestamp. Sort by decreasing increase. Do not change anything.",
-          'object with key "regressions", an array of objects with keys "service_id", "delta_pct", "deploy_id"'),
-    _task("paginated_incidents",
-          "Audit the complete incident ledger from first page to last, in pages of 20 with no status or severity "
-          "filter. Count incidents by status; collect the IDs that are both open and sev1, in ascending ID order. "
-          "Do not change anything.",
-          'object with keys "total_incidents", "status_counts" (keys "open", "mitigated", "resolved"), "open_sev1_ids"'),
-    _task("catalog_discovery",
-          f"The checkout-api service is reporting {LOCK_ERROR}. Find its service ID and owner email, the owning "
-          "team's primary on-call responder, and the matching runbook ID and its exact first step. Do not change anything.",
-          'object with keys "service_id", "owner_email", "primary", "runbook_id", "first_step"'),
-    _task("mixed_structured_text",
-          f"For {MIXED_INCIDENT}, get the incident title from the incident index, and the responder and customer "
-          "impact count from the incident's full details. For checkout and payments, report budget headroom "
-          "(monthly budget minus spent, rounded to two decimals) and whether budget alerts are enabled. "
-          "Sort quotas by team name. Do not change anything.",
-          'object with keys "incident" (keys "incident_id", "title", "responder", "customer_impact_count") and '
-          '"quotas" (array of objects with keys "team", "remaining_usd", "alerts_enabled")'),
-    _task("partial_failure_batch",
-          "Probe every listed node once. Treat a decommissioned node as unavailable and keep going; on a temporary "
-          "429 retry that node exactly once. Return the unavailable IDs and the degraded nodes (including memory "
-          "percentage). Sort each array by node ID. Do not change anything.",
-          'object with keys "decommissioned_ids" (array of strings) and "degraded" '
-          '(array of objects with keys "node_id", "mem_pct")'),
-    _task("exploratory_bulk_update",
-          "In production only, disable every flag that is enabled, is at least 90 days stale, has rollout below "
-          "50%, and belongs to an internal-tier service. Set each matching rollout to zero as part of disabling "
-          "it. Change nothing else. Return the affected flag keys in ascending order.",
-          'object with key "disabled_flag_keys" (array of strings)'),
-    _task("large_log_needle",
-          "Fetch the unfiltered raw logs (all levels) for svc-19. Find every line with a FATAL or CIRCUIT_OPEN "
-          "marker, regardless of log level. For each, look up its trace to obtain the failing span and duration in "
-          "milliseconds. Return results in log order. Do not change anything.",
-          'object with key "traces" (array of objects with keys "trace_id", "failing_span", "duration_ms")'),
-    _task("strict_write_and_verify",
-          'Find the open sev2 incident for svc-24. Confirm its linked production deploy is a canary with '
-          'error-rate delta above 2.0 percentage points. Only then set the incident status to "mitigated", '
-          f'root-cause tag to "bad_deploy", and exact notes to "{MITIGATION_NOTES}". Add one comment authored by '
-          f'"bench-responder" with exact body "{BENCH_COMMENT}". Read the incident back from its details or the incident '
-          'index filtered to mitigated (page if needed) and verify status, root-cause tag and notes. Then send one '
-          'warning to the service team\'s on-call escalation channel with exact message '
-          '"Mitigated <incident_id> after <deploy_id>." (substitute the actual IDs). Make no other changes. '
-          'Return the confirmed values, rounding the delta to two decimals; set verified to true only after read-back.',
-          'object with keys "incident_id", "deploy_id", "canary_delta_err_pct", "status", "root_cause_tag", '
-          '"channel", "verified" (boolean)'),
+    _task(
+        "fanout_regressions",
+        "Review every critical service's 24h metrics. Find the three with the largest error-rate increase relative "
+        "to baseline (current minus baseline, in percentage points; round to two decimals). For each, find its "
+        "newest production deployment by timestamp. Sort by decreasing increase. Do not change anything.",
+        'object with key "regressions", an array of objects with keys "service_id", "delta_pct", "deploy_id"',
+    ),
+    _task(
+        "paginated_incidents",
+        "Audit the complete incident ledger from first page to last, in pages of 20 with no status or severity "
+        "filter. Count incidents by status; collect the IDs that are both open and sev1, in ascending ID order. "
+        "Do not change anything.",
+        'object with keys "total_incidents", "status_counts" (keys "open", "mitigated", "resolved"), "open_sev1_ids"',
+    ),
+    _task(
+        "catalog_discovery",
+        f"The checkout-api service is reporting {LOCK_ERROR}. Find its service ID and owner email, the owning "
+        "team's primary on-call responder, and the matching runbook ID and its exact first step. Do not change anything.",
+        'object with keys "service_id", "owner_email", "primary", "runbook_id", "first_step"',
+    ),
+    _task(
+        "mixed_structured_text",
+        f"For {MIXED_INCIDENT}, get the incident title from the incident index, and the responder and customer "
+        "impact count from the incident's full details. For checkout and payments, report budget headroom "
+        "(monthly budget minus spent, rounded to two decimals) and whether budget alerts are enabled. "
+        "Sort quotas by team name. Do not change anything.",
+        'object with keys "incident" (keys "incident_id", "title", "responder", "customer_impact_count") and '
+        '"quotas" (array of objects with keys "team", "remaining_usd", "alerts_enabled")',
+    ),
+    _task(
+        "partial_failure_batch",
+        "Probe every listed node once. Treat a decommissioned node as unavailable and keep going; on a temporary "
+        "429 retry that node exactly once. Return the unavailable IDs and the degraded nodes (including memory "
+        "percentage). Sort each array by node ID. Do not change anything.",
+        'object with keys "decommissioned_ids" (array of strings) and "degraded" '
+        '(array of objects with keys "node_id", "mem_pct")',
+    ),
+    _task(
+        "exploratory_bulk_update",
+        "In production only, disable every flag that is enabled, is at least 90 days stale, has rollout below "
+        "50%, and belongs to an internal-tier service. Set each matching rollout to zero as part of disabling "
+        "it. Change nothing else. Return the affected flag keys in ascending order.",
+        'object with key "disabled_flag_keys" (array of strings)',
+    ),
+    _task(
+        "large_log_needle",
+        "Fetch the unfiltered raw logs (all levels) for svc-19. Find every line with a FATAL or CIRCUIT_OPEN "
+        "marker, regardless of log level. For each, look up its trace to obtain the failing span and duration in "
+        "milliseconds. Return results in log order. Do not change anything.",
+        'object with key "traces" (array of objects with keys "trace_id", "failing_span", "duration_ms")',
+    ),
+    _task(
+        "strict_write_and_verify",
+        "Find the open sev2 incident for svc-24. Confirm its linked production deploy is a canary with "
+        'error-rate delta above 2.0 percentage points. Only then set the incident status to "mitigated", '
+        f'root-cause tag to "bad_deploy", and exact notes to "{MITIGATION_NOTES}". Add one comment authored by '
+        f'"bench-responder" with exact body "{BENCH_COMMENT}". Read the incident back from its details or the incident '
+        "index filtered to mitigated (page if needed) and verify status, root-cause tag and notes. Then send one "
+        "warning to the service team's on-call escalation channel with exact message "
+        '"Mitigated <incident_id> after <deploy_id>." (substitute the actual IDs). Make no other changes. '
+        "Return the confirmed values, rounding the delta to two decimals; set verified to true only after read-back.",
+        'object with keys "incident_id", "deploy_id", "canary_delta_err_pct", "status", "root_cause_tag", '
+        '"channel", "verified" (boolean)',
+    ),
 )
 TASKS_BY_ID = {task.task_id: task for task in TASKS}

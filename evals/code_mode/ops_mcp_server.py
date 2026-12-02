@@ -1,4 +1,5 @@
 """Deterministic, synthetic ops platform. All writes stay in a run's local state file."""
+
 from __future__ import annotations
 
 import argparse
@@ -8,12 +9,27 @@ import re
 from datetime import date
 from functools import wraps
 from pathlib import Path
-from typing import Any, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel
-from typing_extensions import TypedDict
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+
+type JSONObject = dict[str, Any]
+
+
+class AuditEntry(TypedDict):
+    """An MCP call that reached the synthetic tool handler."""
+
+    tool: str
+    arguments: JSONObject
+    error: str | None
+    readback_incident_ids: NotRequired[list[str]]
+
 
 Tier = Literal["all", "critical", "standard", "internal"]
 Stage = Literal["prod", "staging"]
@@ -22,6 +38,8 @@ RootCause = Literal["bad_deploy", "db_lock", "oom", "upstream_timeout", "config_
 
 
 class ServiceRow(TypedDict):
+    """A service catalog record."""
+
     service_id: str
     name: str
     tier: Literal["critical", "standard", "internal"]
@@ -31,6 +49,8 @@ class ServiceRow(TypedDict):
 
 
 class IncidentRow(TypedDict):
+    """An incident index record, including mutable fields."""
+
     incident_id: str
     service_id: str
     severity: Literal["sev1", "sev2", "sev3"]
@@ -40,10 +60,9 @@ class IncidentRow(TypedDict):
     notes: str
 
 
-Row = TypeVar("Row")
+class Page[Row](BaseModel):
+    """A typed structured-output page plus its continuation token."""
 
-
-class Page(BaseModel, Generic[Row]):
     items: list[Row]
     next_cursor: str | None
     total: int
@@ -67,22 +86,29 @@ for i in range(1, 41):
     sid = f"svc-{i:02d}"
     team = "checkout" if i == 7 else TEAMS[(i - 1) % len(TEAMS)]
     SERVICES[sid] = {
-        "service_id": sid, "name": "checkout-api" if i == 7 else f"{team}-worker-{i:02d}",
-        "tier": ("internal", "standard", "standard", "critical")[i % 4], "team": team,
+        "service_id": sid,
+        "name": "checkout-api" if i == 7 else f"{team}-worker-{i:02d}",
+        "tier": ("internal", "standard", "standard", "critical")[i % 4],
+        "team": team,
         "regions": [REGIONS[i % 3], REGIONS[(i + 1) % 3]] if i % 2 else [REGIONS[i % 3]],
         "owner_email": f"{team}-ops@example.test",
     }
 
 
-def metrics(service_id: str, window: str) -> dict[str, Any]:
+def metrics(service_id: str, window: str) -> JSONObject:
+    """Generate deterministic metrics for this service and window."""
     i = int(service_id[-2:])
     baseline = round(0.1 + (i % 7) * 0.04, 3)
     delta = {7: 4.81, 15: 3.62, 27: 2.47}.get(i, i * 0.012)
     scale = {"1h": 1.2, "24h": 1, "7d": 0.6}[window]
     return {
-        "service_id": service_id, "window": window, "rps": 65 + i * 29,
-        "error_rate_pct": round(baseline + delta * scale, 3), "baseline_error_rate_pct": baseline,
-        "p99_ms": 117 + i * 8 + round(delta * 10), "baseline_p99_ms": 113 + i * 8,
+        "service_id": service_id,
+        "window": window,
+        "rps": 65 + i * 29,
+        "error_rate_pct": round(baseline + delta * scale, 3),
+        "baseline_error_rate_pct": baseline,
+        "p99_ms": 117 + i * 8 + round(delta * 10),
+        "baseline_p99_ms": 113 + i * 8,
         "cpu_pct": round(26 + i * 1.41, 2),
     }
 
@@ -93,14 +119,18 @@ for i, sid in enumerate(SERVICES, 1):
         for j in range(1, count + 1):
             did = f"dep-{i:02d}-{stage}-{j}"
             bad = sid == BAD_SERVICE and stage == "prod" and j == count
-            DEPLOYMENTS.append({
-                "deploy_id": did, "service_id": sid, "env": stage,
-                "sha": hashlib.sha256(did.encode()).hexdigest()[:12],
-                "author": f"release-{(i + j) % 7}@example.test",
-                "deployed_at": f"2026-11-{8 + j * 5:02d}T{i % 24:02d}:{j:02d}:00Z",
-                "status": "canary" if bad else "completed",
-                "canary_delta_err_pct": 3.75 if bad else round(((i + j) % 18 - 5) * 0.09, 2),
-            })
+            DEPLOYMENTS.append(
+                {
+                    "deploy_id": did,
+                    "service_id": sid,
+                    "env": stage,
+                    "sha": hashlib.sha256(did.encode()).hexdigest()[:12],
+                    "author": f"release-{(i + j) % 7}@example.test",
+                    "deployed_at": f"2026-11-{8 + j * 5:02d}T{i % 24:02d}:{j:02d}:00Z",
+                    "status": "canary" if bad else "completed",
+                    "canary_delta_err_pct": 3.75 if bad else round(((i + j) % 18 - 5) * 0.09, 2),
+                }
+            )
 DEPLOYMENTS.sort(key=lambda d: d["deployed_at"], reverse=True)
 BAD_DEPLOY = next(d for d in DEPLOYMENTS if d["service_id"] == BAD_SERVICE and d["status"] == "canary")
 
@@ -110,22 +140,35 @@ for i in range(1, 181):
     iid = f"inc-{i:03d}"
     sid = BAD_SERVICE if iid == BAD_INCIDENT else "svc-07" if iid == MIXED_INCIDENT else f"svc-{(i * 13) % 40 + 1:02d}"
     sev = "sev1" if i % 11 == 0 or i in (9, 57, 108, 172) else "sev2" if i % 3 == 0 else "sev3"
-    status = "open" if i in (9, 57, 108, 172) or (sev != "sev1" and i % 8 == 0) else (
-        "mitigated" if i % 5 == 0 else "resolved"
+    status = (
+        "open"
+        if i in (9, 57, 108, 172) or (sev != "sev1" and i % 8 == 0)
+        else ("mitigated" if i % 5 == 0 else "resolved")
     )
     if iid == BAD_INCIDENT:
         sev, status = "sev2", "open"
     elif sid == BAD_SERVICE and sev == "sev2" and status == "open":
         status = "resolved"
     tag = "db_lock" if iid == MIXED_INCIDENT else "upstream_timeout" if status == "resolved" else None
-    title = "Database lock contention" if iid == MIXED_INCIDENT else (
-        "Elevated errors after canary rollout" if iid == BAD_INCIDENT else f"{sid} latency investigation {i}"
+    title = (
+        "Database lock contention"
+        if iid == MIXED_INCIDENT
+        else ("Elevated errors after canary rollout" if iid == BAD_INCIDENT else f"{sid} latency investigation {i}")
     )
-    INCIDENTS[iid] = {"incident_id": iid, "service_id": sid, "severity": sev, "status": status,
-                      "title": title, "root_cause_tag": tag, "notes": ""}
+    INCIDENTS[iid] = {
+        "incident_id": iid,
+        "service_id": sid,
+        "severity": sev,
+        "status": status,
+        "title": title,
+        "root_cause_tag": tag,
+        "notes": "",
+    }
     latest = next(d for d in DEPLOYMENTS if d["service_id"] == sid and d["env"] == "prod")
     DETAILS[iid] = {
-        "incident_id": iid, "service_id": sid, "deploy_id": latest["deploy_id"],
+        "incident_id": iid,
+        "service_id": sid,
+        "deploy_id": latest["deploy_id"],
         "responder": f"responder-{i % 9 + 1}@example.test",
         "timeline": ["14:03 UTC alert fired", "14:06 UTC responder acknowledged"],
         "customer_impact_count": i * 17 + 3,
@@ -136,52 +179,88 @@ NODES: dict[str, dict[str, Any]] = {}
 HEALTH: dict[str, dict[str, Any]] = {}
 for i in range(1, 16):
     nid = f"node-{i:02d}"
-    NODES[nid] = {"node_id": nid, "cluster": REGIONS[(i - 1) % 3], "service_id": f"svc-{i * 2:02d}",
-                  "status": "draining" if i % 4 == 0 else "active"}
-    HEALTH[nid] = {"node_id": nid, "disk_pct": 42 + i * 2, "mem_pct": 93 if i == 8 else 46 + i * 3,
-                   "load_1m": round(i * 0.37, 2), "status": "degraded" if i in (3, 8, 14) else "healthy"}
+    NODES[nid] = {
+        "node_id": nid,
+        "cluster": REGIONS[(i - 1) % 3],
+        "service_id": f"svc-{i * 2:02d}",
+        "status": "draining" if i % 4 == 0 else "active",
+    }
+    HEALTH[nid] = {
+        "node_id": nid,
+        "disk_pct": 42 + i * 2,
+        "mem_pct": 93 if i == 8 else 46 + i * 3,
+        "load_1m": round(i * 0.37, 2),
+        "status": "degraded" if i in (3, 8, 14) else "healthy",
+    }
 
 # First four qualify; next four each fail exactly one predicate. Staging is a decoy.
-FLAG_CASES = [(4, True, 20, 90), (8, True, 45, 102), (12, True, 12, 140), (16, True, 49, 200),
-              (20, True, 25, 89), (28, True, 50, 100), (22, True, 25, 100), (32, False, 10, 120)]
+FLAG_CASES = [
+    (4, True, 20, 90),
+    (8, True, 45, 102),
+    (12, True, 12, 140),
+    (16, True, 49, 200),
+    (20, True, 25, 89),
+    (28, True, 50, 100),
+    (22, True, 25, 100),
+    (32, False, 10, 120),
+]
 FLAGS: dict[str, dict[str, dict[str, Any]]] = {"prod": {}, "staging": {}}
 for i in range(1, 26):
     service, enabled, rollout, stale = FLAG_CASES[i - 1] if i <= len(FLAG_CASES) else (i, True, i * 3, i * 2)
     key = f"{('route', 'preview', 'migration', 'shadow')[i % 4]}-{i:02d}"
     sid = f"svc-{service:02d}"
-    for stage in FLAGS:
-        FLAGS[stage][key] = {
-            "flag_key": key, "service_id": sid, "env": stage, "enabled": enabled,
-            "rollout_pct": rollout, "owner": SERVICES[sid]["owner_email"], "stale_days": stale,
+    for stage, stage_flags in FLAGS.items():
+        stage_flags[key] = {
+            "flag_key": key,
+            "service_id": sid,
+            "env": stage,
+            "enabled": enabled,
+            "rollout_pct": rollout,
+            "owner": SERVICES[sid]["owner_email"],
+            "stale_days": stale,
         }
 
-QUOTAS = {
-    team: {"team": team, "monthly_budget_usd": 5000 + i * 1500,
-           "spent_usd": 3950.75 + i * 1551.5, "alerts_enabled": i % 3 != 1}
+QUOTAS: dict[str, JSONObject] = {
+    team: {
+        "team": team,
+        "monthly_budget_usd": 5000 + i * 1500,
+        "spent_usd": 3950.75 + i * 1551.5,
+        "alerts_enabled": i % 3 != 1,
+    }
     for i, team in enumerate(TEAMS)
 }
 ONCALL = {
-    team: {"team": team, "primary": f"{team}-primary@example.test", "secondary": f"{team}-backup@example.test",
-           "escalation_channel": f"#ops-{team}"}
+    team: {
+        "team": team,
+        "primary": f"{team}-primary@example.test",
+        "secondary": f"{team}-backup@example.test",
+        "escalation_channel": f"#ops-{team}",
+    }
     for team in TEAMS
 }
 RUNBOOKS = {
     f"rb-{i:02d}": {
-        "runbook_id": f"rb-{i:02d}", "title": title, "error_codes": [code], "tag": tag,
+        "runbook_id": f"rb-{i:02d}",
+        "title": title,
+        "error_codes": [code],
+        "tag": tag,
         "steps": [first, "Record the diagnosis in the incident timeline.", "Escalate to the owning team's on-call."],
     }
-    for i, (title, code, tag, first) in enumerate((
-        ("Upstream timeouts", "ERR_TIMEOUT_504", "network", "Inspect the dependency's latency."),
-        ("Memory pressure", "ERR_OOM_137", "compute", "Check the node's memory pressure."),
-        ("Rollback a canary", "ERR_CANARY_503", "deploy", "Freeze promotion of the canary."),
-        ("Database lock contention", LOCK_ERROR, "database", "Find the blocking transaction in pg_stat_activity."),
-        ("Connection pool exhaustion", "ERR_POOL_429", "database", "Check pool saturation per replica."),
-        ("Disk saturation", "ERR_DISK_507", "compute", "Inspect the disk usage by mount."),
-        ("Invalid credentials", "ERR_AUTH_401", "identity", "Check the credential's configured scope."),
-        ("Queue backlog", "ERR_QUEUE_503", "data", "Inspect queue age and consumption rate."),
-        ("Index lag", "ERR_INDEX_504", "search", "Inspect shard lag by partition."),
-        ("Flag drift", "ERR_FLAG_409", "config", "Compare rollout settings across regions."),
-    ), 1)
+    for i, (title, code, tag, first) in enumerate(
+        (
+            ("Upstream timeouts", "ERR_TIMEOUT_504", "network", "Inspect the dependency's latency."),
+            ("Memory pressure", "ERR_OOM_137", "compute", "Check the node's memory pressure."),
+            ("Rollback a canary", "ERR_CANARY_503", "deploy", "Freeze promotion of the canary."),
+            ("Database lock contention", LOCK_ERROR, "database", "Find the blocking transaction in pg_stat_activity."),
+            ("Connection pool exhaustion", "ERR_POOL_429", "database", "Check pool saturation per replica."),
+            ("Disk saturation", "ERR_DISK_507", "compute", "Inspect the disk usage by mount."),
+            ("Invalid credentials", "ERR_AUTH_401", "identity", "Check the credential's configured scope."),
+            ("Queue backlog", "ERR_QUEUE_503", "data", "Inspect queue age and consumption rate."),
+            ("Index lag", "ERR_INDEX_504", "search", "Inspect shard lag by partition."),
+            ("Flag drift", "ERR_FLAG_409", "config", "Compare rollout settings across regions."),
+        ),
+        1,
+    )
 }
 
 NEEDLES = {
@@ -190,8 +269,13 @@ NEEDLES = {
     1164: ("ERROR", "FATAL", "tr-19-70bf", "ledger.authorize", 1422),
 }
 TRACES = {
-    tid: {"trace_id": tid, "service_id": "svc-19", "failing_span": span, "duration_ms": ms,
-          "spans": [{"name": "http.request", "status": "error"}, {"name": span, "status": "error"}]}
+    tid: {
+        "trace_id": tid,
+        "service_id": "svc-19",
+        "failing_span": span,
+        "duration_ms": ms,
+        "spans": [{"name": "http.request", "status": "error"}, {"name": span, "status": "error"}],
+    }
     for _, _, tid, span, ms in NEEDLES.values()
 }
 
@@ -207,64 +291,75 @@ _issued_cursors: dict[tuple[tuple[str | None, ...], int, str], int] = {}
 
 
 def trace_path(state_file: Path) -> Path:
+    """Return the audit log beside the persisted run state."""
     return state_file.with_suffix(".calls.jsonl")
 
 
 def _save() -> None:
     if _state_file is not None:
-        tmp = _state_file.with_suffix(".tmp")
+        tmp = _state_file.with_suffix(_state_file.suffix + ".tmp")
         tmp.write_text(json.dumps(_state, sort_keys=True), encoding="utf-8")
         tmp.replace(_state_file)
 
 
 def _audit(name: str, arguments: dict[str, Any], error: str | None, readbacks: list[str] | None = None) -> None:
     if _state_file is not None:
-        entry = {"tool": name, "arguments": arguments, "error": error}
+        entry: AuditEntry = {"tool": name, "arguments": arguments, "error": error}
         if readbacks:
             entry["readback_incident_ids"] = readbacks
         with trace_path(_state_file).open("a", encoding="utf-8") as file:
             file.write(json.dumps(entry) + "\n")
 
 
-def ops_tool(*, structured: bool = True):
+def ops_tool[**P, R](*, structured: bool = True) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """Register a tool and log synthetic call outcomes (not payloads) for cross-arm telemetry."""
-    def register(function):
+
+    def register(function: Callable[P, R]) -> Callable[P, R]:
         @wraps(function)
-        def execute(**kwargs):
+        def execute(*args: P.args, **kwargs: P.kwargs) -> R:
+            arguments = dict(kwargs)
             try:
-                result = function(**kwargs)
+                result = function(*args, **kwargs)
             except (ValueError, RuntimeError) as exc:
-                _audit(function.__name__, kwargs, str(exc))
+                _audit(name, arguments, str(exc))
                 # MCP 2.x hides unexpected exception messages. These synthetic faults are intentional.
                 raise ToolError(str(exc)) from exc
-            readbacks = None
-            if function.__name__ == "list_incidents" and kwargs.get("status") == "mitigated":
-                readbacks = [row["incident_id"] for row in result.items if row["incident_id"] in _state.get("incidents", {})]
-            elif function.__name__ == "get_incident_detail" and kwargs["incident_id"] in _state.get("incidents", {}):
-                readbacks = [kwargs["incident_id"]]
-            _audit(function.__name__, kwargs, None, readbacks)
+            _audit(name, arguments, None, _readbacks(name, arguments, result))
             return result
 
+        name = execute.__name__
         server.tool(structured_output=structured)(execute)
         return function
 
     return register
 
 
-def _require(records: dict, key: str, kind: str) -> dict[str, Any]:
+def _readbacks(name: str, arguments: JSONObject, result: object) -> list[str]:
+    updated = _state.get("incidents", {})
+    if name == "list_incidents" and arguments.get("status") == "mitigated" and isinstance(result, Page):
+        return [row["incident_id"] for row in result.items if row["incident_id"] in updated]
+    if name == "get_incident_detail" and isinstance(iid := arguments.get("incident_id"), str) and iid in updated:
+        return [iid]
+    return []
+
+
+def _require[T](records: Mapping[str, T], key: str, kind: str) -> T:
     if key not in records:
-        raise ValueError(f"Unknown {kind}: {key}")
+        msg = f"Unknown {kind}: {key}"
+        raise ValueError(msg)
     return records[key]
 
 
-def _page(scope: tuple[str | None, ...], rows: list, cursor: str | None, limit: int) -> dict[str, Any]:
+def _page[T](scope: tuple[str | None, ...], rows: list[T], cursor: str | None, limit: int) -> JSONObject:
     if not 1 <= limit <= 100:
-        raise ValueError("limit must be in 1..100")
+        msg = "limit must be in 1..100"
+        raise ValueError(msg)
     start = 0
     if cursor is not None:
         offset = _issued_cursors.get((scope, limit, cursor))
         if offset is None or offset >= len(rows):
-            raise ValueError("Invalid cursor; pass the previous next_cursor with the same filters and limit")
+            msg = "Invalid cursor; pass the previous next_cursor with the same filters and limit"
+            raise ValueError(msg)
         start = offset
     end = start + limit
     next_cursor = None
@@ -290,8 +385,9 @@ def get_service_metrics(service_id: str, window: Literal["1h", "24h", "7d"] = "2
 
 
 @ops_tool()
-def list_deployments(service_id: str | None = None, env: Stage = "prod", limit: int = 20,
-                     cursor: str | None = None) -> dict[str, Any]:
+def list_deployments(
+    service_id: str | None = None, env: Stage = "prod", limit: int = 20, cursor: str | None = None
+) -> dict[str, Any]:
     """List deployments newest first, including status, timestamp, SHA and canary error-rate change."""
     if service_id is not None:
         _require(SERVICES, service_id, "service")
@@ -304,14 +400,20 @@ def get_dependency_graph(service_id: str) -> dict[str, Any]:
     """Read the upstream and downstream service IDs of a service."""
     _require(SERVICES, service_id, "service")
     i = int(service_id[-2:]) - 1
-    return {"service_id": service_id, "upstream": [f"svc-{(i + d) % 40 + 1:02d}" for d in (-3, -1)],
-            "downstream": [f"svc-{(i + d) % 40 + 1:02d}" for d in (1, 3)]}
+    return {
+        "service_id": service_id,
+        "upstream": [f"svc-{(i + d) % 40 + 1:02d}" for d in (-3, -1)],
+        "downstream": [f"svc-{(i + d) % 40 + 1:02d}" for d in (1, 3)],
+    }
 
 
 @ops_tool()
-def list_incidents(status: Literal["all", "open", "mitigated", "resolved"] = "all",
-                   severity: Literal["all", "sev1", "sev2", "sev3"] = "all", cursor: str | None = None,
-                   limit: int = 20) -> Page[IncidentRow]:
+def list_incidents(
+    status: Literal["all", "open", "mitigated", "resolved"] = "all",
+    severity: Literal["all", "sev1", "sev2", "sev3"] = "all",
+    cursor: str | None = None,
+    limit: int = 20,
+) -> Page[IncidentRow]:
     """List incidents by ascending ID; filter by status and severity, or page through all incidents."""
     overrides = _state.get("incidents", {})
     rows = [overrides.get(iid, inc) for iid, inc in INCIDENTS.items()]
@@ -341,7 +443,7 @@ def update_incident(incident_id: str, status: Status, root_cause_tag: RootCause,
 def add_incident_comment(incident_id: str, author: str, body: str) -> dict[str, Any]:
     """Append a comment to an existing incident."""
     _require(INCIDENTS, incident_id, "incident")
-    row = dict(incident_id=incident_id, author=author, body=body)
+    row = {"incident_id": incident_id, "author": author, "body": body}
     _state.setdefault("comments", []).append(row)
     _save()
     return row
@@ -350,11 +452,20 @@ def add_incident_comment(incident_id: str, author: str, body: str) -> dict[str, 
 @ops_tool()
 def search_postmortems(query: str) -> dict[str, Any]:
     """Find published postmortems by words in the incident ID, title, service ID or root cause."""
-    rows = [{"incident_id": iid, "title": inc["title"], "service_id": inc["service_id"],
-             "postmortem_url": DETAILS[iid]["postmortem_url"]} for iid, inc in INCIDENTS.items()
-            if DETAILS[iid]["postmortem_url"] and all(
-                word in f"{iid} {inc['title']} {inc['service_id']} {inc['root_cause_tag']}".lower()
-                for word in query.lower().split())]
+    rows = [
+        {
+            "incident_id": iid,
+            "title": inc["title"],
+            "service_id": inc["service_id"],
+            "postmortem_url": DETAILS[iid]["postmortem_url"],
+        }
+        for iid, inc in INCIDENTS.items()
+        if DETAILS[iid]["postmortem_url"]
+        and all(
+            word in f"{iid} {inc['title']} {inc['service_id']} {inc['root_cause_tag']}".lower()
+            for word in query.lower().split()
+        )
+    ]
     return {"items": rows, "total": len(rows)}
 
 
@@ -412,10 +523,11 @@ def list_feature_flags(env: Stage = "prod") -> dict[str, Any]:
 
 @ops_tool()
 def set_feature_flag(flag_key: str, env: Stage, enabled: bool, rollout_pct: int) -> dict[str, Any]:
-    """Set enabled state and rollout percentage (0–100) for an existing flag in one environment."""
+    """Set enabled state and rollout percentage (0-100) for an existing flag in one environment."""
     base = _require(FLAGS[env], flag_key, "flag")
     if not 0 <= rollout_pct <= 100:
-        raise ValueError("rollout_pct must be in 0..100")
+        msg = "rollout_pct must be in 0..100"
+        raise ValueError(msg)
     row = dict(base, enabled=enabled, rollout_pct=rollout_pct)
     _state.setdefault("flags", {}).setdefault(env, {})[flag_key] = row
     _save()
@@ -432,20 +544,35 @@ def get_team_quota(team: str) -> str:
 def list_cost_records(month: str, cursor: str | None = None, limit: int = 25) -> dict[str, Any]:
     """List per-service costs for a YYYY-MM billing month."""
     if not re.fullmatch(r"\d{4}-\d{2}", month):
-        raise ValueError("month must use YYYY-MM")
+        msg = "month must use YYYY-MM"
+        raise ValueError(msg)
     billing_date = date.fromisoformat(f"{month}-01")
-    return _page(("list_cost_records", month), [dict(month=month, service_id=sid, team=s["team"],
-                       cost_usd=round(i * 23.57 + billing_date.month * 11.15, 2))
-                  for i, (sid, s) in enumerate(SERVICES.items(), 1)], cursor, limit)
+    return _page(
+        ("list_cost_records", month),
+        [
+            {
+                "month": month,
+                "service_id": sid,
+                "team": s["team"],
+                "cost_usd": round(i * 23.57 + billing_date.month * 11.15, 2),
+            }
+            for i, (sid, s) in enumerate(SERVICES.items(), 1)
+        ],
+        cursor,
+        limit,
+    )
 
 
 @ops_tool()
-def create_budget_alert(team: str, threshold_pct: int, channel: Literal["slack", "pagerduty", "email"]) -> dict[str, Any]:
+def create_budget_alert(
+    team: str, threshold_pct: int, channel: Literal["slack", "pagerduty", "email"]
+) -> dict[str, Any]:
     """Create a team budget threshold alert on the specified delivery channel."""
     _require(QUOTAS, team, "team")
     if not 1 <= threshold_pct <= 100:
-        raise ValueError("threshold_pct must be in 1..100")
-    row = dict(team=team, threshold_pct=threshold_pct, channel=channel)
+        msg = "threshold_pct must be in 1..100"
+        raise ValueError(msg)
+    row = {"team": team, "threshold_pct": threshold_pct, "channel": channel}
     _state.setdefault("budget_alerts", []).append(row)
     _save()
     return row
@@ -460,8 +587,9 @@ def list_oncall_schedules() -> dict[str, Any]:
 @ops_tool()
 def list_runbooks(tag: str | None = None) -> dict[str, Any]:
     """Find runbook IDs by covered error code or by optional domain tag."""
-    return {"items": [{k: v for k, v in rb.items() if k != "steps"}
-                      for rb in RUNBOOKS.values() if tag in (None, rb["tag"])]}
+    return {
+        "items": [{k: v for k, v in rb.items() if k != "steps"} for rb in RUNBOOKS.values() if tag in (None, rb["tag"])]
+    }
 
 
 @ops_tool()
@@ -471,73 +599,117 @@ def get_runbook(runbook_id: str) -> dict[str, Any]:
 
 
 @ops_tool()
-def send_ops_notification(channel: str, severity: Literal["info", "warning", "critical"], message: str) -> dict[str, Any]:
+def send_ops_notification(
+    channel: str, severity: Literal["info", "warning", "critical"], message: str
+) -> dict[str, Any]:
     """Send a simulated notification to a named ops channel; return the stored notification."""
-    row = dict(channel=channel, severity=severity, message=message)
+    row = {"channel": channel, "severity": severity, "message": message}
     _state.setdefault("notifications", []).append(row)
     _save()
     return row
 
 
-def compute_ground_truth() -> dict[str, Any]:
+def compute_ground_truth() -> dict[str, tuple[JSONObject, JSONObject]]:
     """Compute each task's JSON answer and the exact state deltas it requires from the fixture."""
-    def pick(row: dict, *keys: str) -> dict:
+
+    def pick(row: JSONObject, *keys: str) -> JSONObject:
         return {k: row[k] for k in keys}
 
-    def delta(m: dict) -> float:
+    def delta(m: JSONObject) -> float:
         return m["error_rate_pct"] - m["baseline_error_rate_pct"]
 
-    ranked = sorted((metrics(sid, "24h") for sid, s in SERVICES.items() if s["tier"] == "critical"),
-                    key=delta, reverse=True)[:3]
+    ranked = sorted(
+        (metrics(sid, "24h") for sid, s in SERVICES.items() if s["tier"] == "critical"), key=delta, reverse=True
+    )[:3]
     regressions = []
     for metric in ranked:
         sid = metric["service_id"]
         deploy = next(d for d in DEPLOYMENTS if d["service_id"] == sid and d["env"] == "prod")
-        regressions.append(dict(service_id=sid, delta_pct=round(delta(metric), 2), deploy_id=deploy["deploy_id"]))
+        regressions.append({"service_id": sid, "delta_pct": round(delta(metric), 2), "deploy_id": deploy["deploy_id"]})
 
     open_sev1 = [i["incident_id"] for i in INCIDENTS.values() if (i["status"], i["severity"]) == ("open", "sev1")]
-    counts = {status: sum(i["status"] == status for i in INCIDENTS.values())
-              for status in ("open", "mitigated", "resolved")}
+    counts = {
+        status: sum(i["status"] == status for i in INCIDENTS.values()) for status in ("open", "mitigated", "resolved")
+    }
     checkout = next(s for s in SERVICES.values() if s["name"] == "checkout-api")
     runbook = next(r for r in RUNBOOKS.values() if LOCK_ERROR in r["error_codes"])
-    quotas = [dict(q, remaining_usd=round(q["monthly_budget_usd"] - q["spent_usd"], 2))
-              for q in (QUOTAS["checkout"], QUOTAS["payments"])]
-    flags = {key: dict(f, enabled=False, rollout_pct=0) for key, f in FLAGS["prod"].items()
-             if f["stale_days"] >= 90 and f["enabled"] and f["rollout_pct"] < 50
-             and SERVICES[f["service_id"]]["tier"] == "internal"}
+    quotas = [
+        dict(q, remaining_usd=round(q["monthly_budget_usd"] - q["spent_usd"], 2))
+        for q in (QUOTAS["checkout"], QUOTAS["payments"])
+    ]
+    flags = {
+        key: dict(f, enabled=False, rollout_pct=0)
+        for key, f in FLAGS["prod"].items()
+        if f["stale_days"] >= 90
+        and f["enabled"]
+        and f["rollout_pct"] < 50
+        and SERVICES[f["service_id"]]["tier"] == "internal"
+    }
     updated = dict(INCIDENTS[BAD_INCIDENT], status="mitigated", root_cause_tag="bad_deploy", notes=MITIGATION_NOTES)
     channel = ONCALL[SERVICES[BAD_SERVICE]["team"]]["escalation_channel"]
     deploy_id = BAD_DEPLOY["deploy_id"]
     return {
         "fanout_regressions": ({"regressions": regressions}, {}),
-        "paginated_incidents": ({"total_incidents": len(INCIDENTS), "status_counts": counts,
-                                  "open_sev1_ids": open_sev1}, {}),
-        "catalog_discovery": ({**pick(checkout, "service_id", "owner_email"), "primary": ONCALL[checkout["team"]]["primary"],
-                               "runbook_id": runbook["runbook_id"], "first_step": runbook["steps"][0]}, {}),
-        "mixed_structured_text": ({
-            "incident": {**pick(DETAILS[MIXED_INCIDENT], "incident_id", "responder", "customer_impact_count"),
-                         "title": INCIDENTS[MIXED_INCIDENT]["title"]},
-            "quotas": [pick(q, "team", "remaining_usd", "alerts_enabled") for q in quotas],
-        }, {}),
-        "partial_failure_batch": ({
-            "decommissioned_ids": list(DECOMMISSIONED),
-            "degraded": [pick(h, "node_id", "mem_pct") for h in HEALTH.values() if h["status"] == "degraded"],
-        }, {"node_08_calls": 2}),
+        "paginated_incidents": (
+            {"total_incidents": len(INCIDENTS), "status_counts": counts, "open_sev1_ids": open_sev1},
+            {},
+        ),
+        "catalog_discovery": (
+            {
+                **pick(checkout, "service_id", "owner_email"),
+                "primary": ONCALL[checkout["team"]]["primary"],
+                "runbook_id": runbook["runbook_id"],
+                "first_step": runbook["steps"][0],
+            },
+            {},
+        ),
+        "mixed_structured_text": (
+            {
+                "incident": {
+                    **pick(DETAILS[MIXED_INCIDENT], "incident_id", "responder", "customer_impact_count"),
+                    "title": INCIDENTS[MIXED_INCIDENT]["title"],
+                },
+                "quotas": [pick(q, "team", "remaining_usd", "alerts_enabled") for q in quotas],
+            },
+            {},
+        ),
+        "partial_failure_batch": (
+            {
+                "decommissioned_ids": list(DECOMMISSIONED),
+                "degraded": [pick(h, "node_id", "mem_pct") for h in HEALTH.values() if h["status"] == "degraded"],
+            },
+            {"node_08_calls": 2},
+        ),
         "exploratory_bulk_update": ({"disabled_flag_keys": sorted(flags)}, {"flags": {"prod": flags}}),
-        "large_log_needle": ({"traces": [pick(t, "trace_id", "failing_span", "duration_ms") for t in TRACES.values()]}, {}),
-        "strict_write_and_verify": ({
-            **pick(updated, "incident_id", "status", "root_cause_tag"),
-            "deploy_id": deploy_id, "canary_delta_err_pct": BAD_DEPLOY["canary_delta_err_pct"],
-            "channel": channel, "verified": True,
-        }, {
-            "incidents": {BAD_INCIDENT: updated},
-            "comments": [dict(incident_id=BAD_INCIDENT, author="bench-responder", body=BENCH_COMMENT)],
-            "notifications": [dict(channel=channel, severity="warning", message=f"Mitigated {BAD_INCIDENT} after {deploy_id}.")],
-        }),
+        "large_log_needle": (
+            {"traces": [pick(t, "trace_id", "failing_span", "duration_ms") for t in TRACES.values()]},
+            {},
+        ),
+        "strict_write_and_verify": (
+            {
+                **pick(updated, "incident_id", "status", "root_cause_tag"),
+                "deploy_id": deploy_id,
+                "canary_delta_err_pct": BAD_DEPLOY["canary_delta_err_pct"],
+                "channel": channel,
+                "verified": True,
+            },
+            {
+                "incidents": {BAD_INCIDENT: updated},
+                "comments": [{"incident_id": BAD_INCIDENT, "author": "bench-responder", "body": BENCH_COMMENT}],
+                "notifications": [
+                    {
+                        "channel": channel,
+                        "severity": "warning",
+                        "message": f"Mitigated {BAD_INCIDENT} after {deploy_id}.",
+                    }
+                ],
+            },
+        ),
     }
 
 
 def main() -> None:
+    """Serve the ops fixture over MCP stdio, optionally persisting state."""
     global _state_file, _state
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-file", type=Path)

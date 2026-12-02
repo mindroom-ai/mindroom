@@ -668,6 +668,13 @@ per-file-ignores."src/mindroom/tools/__init__.py" = [
   "F401", # the package imports each registration only so it registers its tool
 ]
 
+per-file-ignores."evals/code_mode/*" = [
+  "COM812", # Ruff format owns trailing commas in this evaluation package
+]
+per-file-ignores."tests/evals/test_code_mode.py" = [
+  "COM812", # Ruff format owns trailing commas in these benchmark tests
+]
+
 [tool.vulture]
 paths = [ "src/mindroom", "vulture_whitelist.py" ]
 ignore_decorators = [ "@register_tool_with_metadata" ]
@@ -700,7 +707,7 @@ rules = { import-not-found = "ignore", unused-ignore-comment = "ignore" }
 [tool.ty.rules]
 deprecated = "ignore"  # FastAPI on_event deprecation; refactor to lifespan separately
 [tool.ty.src]
-include = [ "src", "tests" ]
+include = [ "src", "tests", "evals/code_mode" ]
 [tool.ty.terminal]
 error-on-warning = true
 
