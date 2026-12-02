@@ -284,6 +284,65 @@ async def test_extension_e2e_dialog_protection_oopif_child_sessions_and_private_
 
 
 @pytest.mark.asyncio
+async def test_extension_e2e_restores_owned_tab_guards_after_driver_restart(tmp_path: Path) -> None:
+    """Reattaching the same agent-created tab restores ownership and both network guards."""
+    server_hits: list[bytes] = []
+    server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    probe_url = f"http://127.0.0.1:{port}/probe"
+    try:
+        async with extension_e2e_harness(tmp_path, allow_private_networks=False) as (_hub, _sim, provider):
+            assert provider.capabilities()["allow_loopback"] is False
+            started = await provider.execute("start", {})
+            user_id = started.payload["tabs"][0]["targetId"]
+            await provider.execute("snapshot", {"targetId": user_id})
+            assert await _probe_page_fetch(provider.registry.tabs[user_id].page, probe_url) == "ok:200:ok"
+            server_hits.clear()
+
+            # Creates a real agent-owned tab through tabs.create; leave it blank under the strict URL policy.
+            page = await (await provider.primary_context()).new_page()
+            provider.owned_pages.add(page)
+            target_id = provider.registry.register(page, attach_dialog_handler=True)
+            await provider.install_page_route(page)
+            tabs = (await provider.execute("tabs", {})).payload["tabs"]
+            assert next(tab for tab in tabs if tab["targetId"] == target_id)["owned"] is True
+            assert (await _probe_page_fetch(page, probe_url)).startswith("blocked:")
+            assert server_hits == []
+
+            assert provider._playwright is not None
+            await provider._playwright.stop()
+            await wait_for_condition(lambda: not provider.running)
+            assert not provider.owned_pages
+
+            probe = await provider.execute(
+                "act",
+                {
+                    "targetId": target_id,
+                    "request": {
+                        "kind": "evaluate",
+                        "fn": f"() => fetch({json.dumps(probe_url)}).then(() => 'reachable', () => 'blocked')",
+                    },
+                },
+            )
+            assert probe.payload["result"] == "blocked"
+            snapshot = await provider.execute("snapshot", {"targetId": target_id})
+            assert snapshot.payload["targetId"] == target_id
+            tab = provider.registry.tabs[target_id]
+            assert tab.page is not page
+            assert tab.page in provider.owned_pages
+            assert tab.owns_tab is True
+            assert await _probe_page_websocket(tab.page, f"ws://127.0.0.1:{port}/ws") == {
+                "event": "close",
+                "code": 1008,
+                "reason": "Destination blocked",
+            }
+            assert server_hits == []
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
 async def test_extension_relay_security_user_attach_id_reuse_and_peer_disconnect(tmp_path: Path) -> None:
     """Relay rejects Origin/wrong-token/json-version/concurrent-WS, preserves ID on user attach, and recovers after peer disconnect."""
     runner, http_port = await start_fixture_http_server(
@@ -1557,26 +1616,34 @@ async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path
                 sim.tab_groups[sim.tab_group_id(temp_cid)]["color"],
             ) == ("MindRoom", "blue")
 
-            sim.simulate_tab_updated(kept_cid, group_id=-1)
-            by_id = {str(t["targetId"]): t for t in (await provider.execute("tabs", {})).payload["tabs"]}
-            assert kept_cid in sim.user_kept_tab_ids
-            assert (by_id[kept_id]["owned"], by_id[temp_id]["owned"]) == (False, True)
-
             await sim.disconnect_uds()
             await wait_for_condition(lambda: not provider.running)
             await sim.connect_uds()
             await wait_for_condition(lambda: hub.active_peer is not None)
-            assert any("/agent-temp" in str(t["url"]) for t in (await provider.execute("tabs", {})).payload["tabs"])
+            tabs = (await provider.execute("tabs", {})).payload["tabs"]
+            temp_tab = next(t for t in tabs if t["targetId"] == temp_id)
+            assert (temp_tab["owned"], temp_tab["attached"]) == (True, False)
+            await provider.execute("snapshot", {"targetId": user_id})
+            await provider.execute("snapshot", {"targetId": kept_id})
+
+            # The browser can promote a live agent tab without the provider listing tabs before stop.
+            sim.simulate_tab_updated(kept_cid, group_id=-1)
+            assert kept_cid in sim.user_kept_tab_ids
 
             await provider.execute("stop", {})
             assert sim.detach_all_close_flags[-1] is True
             await wait_for_condition(
                 lambda: not any("/agent-temp" in str(i.get("url")) for i in sim._target_infos.values()),
             )
-            await provider.execute("start", {})
-            stop_paths = {urlsplit(str(t["url"])).path for t in (await provider.execute("tabs", {})).payload["tabs"]}
-            assert {"/user", "/agent-kept"} <= stop_paths
-            assert "/agent-temp" not in stop_paths
+            assert temp_id in provider.registry.retired_target_ids
+            assert not {user_id, kept_id} & provider.registry.retired_target_ids
+            started = await provider.execute("start", {})
+            by_id = {str(t["targetId"]): t for t in started.payload["tabs"]}
+            assert (by_id[user_id]["owned"], by_id[kept_id]["owned"]) == (False, False)
+            for target_id in (user_id, kept_id):
+                assert (await provider.execute("snapshot", {"targetId": target_id})).payload["targetId"] == target_id
+            with pytest.raises(PlaywrightBrowserError, match="not found or is already closed"):
+                await provider.execute("snapshot", {"targetId": temp_id})
 
             await provider.execute("open", {"targetUrl": f"{base}/agent-teardown"})
             await provider.close()

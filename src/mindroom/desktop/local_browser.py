@@ -115,6 +115,8 @@ class LocalPlaywrightDesktopBrowser:
         self._destination_proxy: BrowserDestinationProxy | None = None
         self._watched_context_ids: set[int] = set()
         self.owned_pages: WeakSet[Page] = WeakSet()
+        self._guarded_pages: WeakSet[Page] = WeakSet()
+        self._page_guard_lock = asyncio.Lock()
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._reset_cleanup: asyncio.Task[None] | None = None
         self.registry = pc.BrowserTabRegistry(
@@ -275,7 +277,7 @@ class LocalPlaywrightDesktopBrowser:
                 # The old relay may still be detaching tabs on this peer.
                 await asyncio.shield(self._reset_cleanup)
                 self._reset_cleanup = None
-            await self._teardown_handles(retire_tabs=self._extension is None)
+            await self._teardown_handles()
             await self._launch_or_connect_locked()
 
     async def _launch_or_connect_locked(self) -> None:
@@ -303,7 +305,7 @@ class LocalPlaywrightDesktopBrowser:
                 assert resolved_cdp_ws is not None
                 await self._connect_cdp_locked(playwright, resolved_cdp_ws)
         except BaseException as exc:
-            await self._teardown_handles(retire_tabs=self._extension is None)
+            await self._teardown_handles()
             if isinstance(exc, asyncio.CancelledError | PlaywrightBrowserError):
                 raise
             friendly = (
@@ -374,7 +376,7 @@ class LocalPlaywrightDesktopBrowser:
         await self.sync_contexts()
 
     def _reset_after_external_exit(self) -> None:
-        _, _, dead_playwright, dead_proxy, dead_relay = self._clear_live_handles(retire_tabs=self._extension is None)
+        _, _, dead_playwright, dead_proxy, dead_relay = self._clear_live_handles()
         if dead_playwright is not None or dead_proxy is not None or dead_relay is not None:
             self._reset_cleanup = self._spawn_background_task(
                 self._close_resources(playwright=dead_playwright, relay=dead_relay, proxy=dead_proxy),
@@ -409,18 +411,19 @@ class LocalPlaywrightDesktopBrowser:
             with suppress(Exception):
                 await proxy.close()
 
-    def _clear_live_handles(self, *, retire_tabs: bool = True) -> tuple[Any, ...]:
+    def _clear_live_handles(self) -> tuple[Any, ...]:
         handles = (
             self._context,
             self._browser,
             self._playwright,
             self._destination_proxy,
-            self._extension.reset_session_state(retire_tabs=retire_tabs) if self._extension is not None else None,
+            self._extension.reset_session_state() if self._extension is not None else None,
         )
         self._context = self._browser = self._playwright = self._destination_proxy = None
         self._watched_context_ids.clear()
         self.owned_pages.clear()
-        self.registry.clear(retire=retire_tabs)
+        self._guarded_pages.clear()
+        self.registry.clear(retire=self._extension is None)
         return handles
 
     async def _stop_session(self, *, permanent: bool) -> None:
@@ -435,9 +438,11 @@ class LocalPlaywrightDesktopBrowser:
             finally:
                 self._stopping = False
 
-    async def _teardown_handles(self, *, close_agent_tabs: bool = False, retire_tabs: bool = True) -> None:
+    async def _teardown_handles(self, *, close_agent_tabs: bool = False) -> None:
         await pc.close_tabs_for_teardown(self.registry.tabs.values())
-        context, browser, playwright, proxy, relay = self._clear_live_handles(retire_tabs=retire_tabs)
+        if close_agent_tabs and self._extension is not None:
+            await self._extension.retire_owned_tabs()
+        context, browser, playwright, proxy, relay = self._clear_live_handles()
         target = context if self._mode == "profile" else browser
         try:
             if target is not None:
@@ -461,12 +466,16 @@ class LocalPlaywrightDesktopBrowser:
 
     async def install_page_route(self, page: Page) -> None:
         """Install the private-network and loopback fetch/WebSocket guards on one bridge-owned page."""
-        await install_browser_page_guards(
-            page,
-            allow_private_networks=self._allow_private_networks,
-            allow_loopback=self._allow_loopback,
-            resolve_hostnames=True,
-        )
+        async with self._page_guard_lock:
+            if page in self._guarded_pages:
+                return
+            await install_browser_page_guards(
+                page,
+                allow_private_networks=self._allow_private_networks,
+                allow_loopback=self._allow_loopback,
+                resolve_hostnames=True,
+            )
+            self._guarded_pages.add(page)
 
     async def _attach_profile_context(self, context: BrowserContext) -> None:
         if id(context) not in self._watched_context_ids:
@@ -491,7 +500,11 @@ class LocalPlaywrightDesktopBrowser:
     def _handle_cdp_new_page(self, page: Page) -> None:
         owned = page in self.owned_pages
         if self._extension is not None:
-            self._extension.bind_new_page(page, attach_dialog_handler=owned)
+            target_id = self._extension.bind_new_page(page, attach_dialog_handler=owned)
+            if self._extension.is_target_owned(target_id):
+                owned = True
+                self.owned_pages.add(page)
+                self.registry.tabs[target_id].owns_tab = True
         else:
             self.registry.register(page, attach_dialog_handler=owned)
         if not owned and self.owned_pages and callable(getattr(page, "opener", None)):
@@ -610,6 +623,16 @@ class LocalPlaywrightDesktopBrowser:
         msg = "Local desktop browser context is unavailable."
         raise PlaywrightBrowserError(msg)
 
+    async def _ensure_bound_tab_guards(self, tab: pc.BrowserTabState) -> None:
+        if self._mode in {"cdp", "extension"} and (
+            tab.page in self.owned_pages
+            or (self._extension is not None and self._extension.is_target_owned(tab.target_id))
+        ):
+            self.owned_pages.add(tab.page)
+            tab.owns_tab = True
+            # Reattachment creates a fresh Page; do not dispatch until its guards are installed.
+            await self.install_page_route(tab.page)
+
     async def require_bound_tab(
         self,
         target_id: str | None,
@@ -655,6 +678,7 @@ class LocalPlaywrightDesktopBrowser:
             self.registry.remove(tab.target_id, retire=self._extension is None)
             msg = f"Desktop browser tab {tab.target_id!r} closed before dispatch."
             raise PlaywrightBrowserError(msg)
+        await self._ensure_bound_tab_guards(tab)
         return tab.target_id, tab
 
     async def validate_url(self, raw_url: str) -> str:
