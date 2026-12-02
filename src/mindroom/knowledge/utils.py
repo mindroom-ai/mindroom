@@ -130,7 +130,8 @@ def file_memory_refresh_allowed(agent_name: str, config: Config) -> bool:
     """Return whether an agent's own file-memory overlay may schedule a semantic refresh."""
     with agent_ai_policy_scope(config, agent_name):
         return (
-            check_tags_allowed(
+            restricted_ai_policy_scope() is None
+            or check_tags_allowed(
                 config.ai_policy,
                 purpose="embedding",
                 destination="memory.embedder",
@@ -158,7 +159,7 @@ def _agent_refresh_scheduler(
     if model := config.get_knowledge_base_config(base_id).chunk_context_model:
         # The refresh child does not inherit the agent scope, including for model fallbacks.
         with agent_ai_policy_scope(config, agent_name):
-            if any(
+            if restricted_ai_policy_scope() is not None and any(
                 not is_model_allowed(config.ai_policy, config.models, ref, purpose="memory")
                 for ref in (model, *fallback_references(config.models, model))
             ):
