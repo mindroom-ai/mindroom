@@ -229,6 +229,8 @@ See [Worker Computer](tools/worker-computer.md#watch-take-control-and-resume).
   <source src="https://github.com/user-attachments/assets/6fbc2440-7954-40f1-b483-071352a484c2" type="video/mp4">
 </video>
 
+<a id="your-morning-already-handled"></a>
+
 ### A brief on schedule
 
 A user asks for a brief in two minutes, and a scheduled task posts it on time.
