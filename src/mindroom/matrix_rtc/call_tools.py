@@ -796,7 +796,7 @@ async def build_call_tools(
         instructions=_call_instructions(build, room_enrichment),
         execution_identity=execution_identity,
         close=connections.close,
-        matrix_message_available=matrix_message_available_during_call(build),
+        matrix_message_available=_matrix_message_available_during_call(build),
     )
 
 
@@ -972,7 +972,7 @@ async def _run_authorized_call_agent(
                 tool_function_filter=lambda fn: fn.name not in refused and (available is None or available(fn)),
             )
             prepared = replace(turn, reusable_build=build)
-            if handoff_note and matrix_message_available_during_call(build, native_responder=True, refused=refused):
+            if handoff_note and _matrix_message_available_during_call(build, native_responder=True, refused=refused):
                 note = EnrichmentItem(key="call_origin_handoff", text=handoff_note, cache_policy="stable")
                 prepared = replace(prepared, system_enrichment_items=(*system_enrichment_items, note))
             with tool_runtime_context(runtime):
@@ -1190,7 +1190,7 @@ def _refuse_text_chat_functions(
     return build, frozenset(refused)
 
 
-def matrix_message_available_during_call(
+def _matrix_message_available_during_call(
     build: AgentBuild,
     *,
     native_responder: bool = False,
