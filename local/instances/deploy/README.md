@@ -215,6 +215,22 @@ Synapse also keeps its default registration rate limit and limits login attempts
 Create your own Synapse account with `docker exec -it {instance_name}-synapse register_new_matrix_user -c /data/homeserver.yaml http://localhost:8008`.
 On Tuwunel, register in a Matrix client with `MATRIX_REGISTRATION_TOKEN` as the registration token; anyone you give that token can register too.
 
+### Tuwunel Server Admins
+The Compose template sets `grant_admin_to_first_user = false`, so neither MindRoom's token-registered accounts nor any other account automatically becomes a homeserver admin at registration.
+It sets `admin_escape_commands = false`, so escaped `\!admin` commands outside `#admins:<server>` are ignored.
+
+Register your own Matrix account first, then run these commands in Bash from `local/instances/deploy/`, replacing `myapp` with your instance name and `alice` with your Matrix username:
+```bash
+compose=(docker compose --env-file envs/myapp.env -f docker-compose.yml -f docker-compose.tuwunel.yml -p myapp)
+"${compose[@]}" stop tuwunel  # Release the RocksDB lock before opening the same database
+"${compose[@]}" run --rm --no-deps --interactive=false tuwunel -c /etc/tuwunel.toml --maintenance \
+  --execute "users make-user-admin alice" --execute "server shutdown"
+"${compose[@]}" start tuwunel
+```
+Accept the invitation to `#admins:<server>` in your Matrix client.
+On an existing instance, restart Tuwunel after updating the template (`./deploy.py restart myapp --only-matrix`) to apply the new settings; this does not revoke existing admins.
+From your admin account in `#admins:<server>`, send `!admin users revoke-admin <username>` to remove any unintended admin.
+
 ### Synapse Federation
 Synapse instances on a public domain keep Synapse's default refusal to send federation, `.well-known`, and identity server requests to loopback, private, and link-local addresses, so a remote server cannot point them at services inside the host's networks.
 Their `homeserver.yaml` allows one private address, Docker's default host gateway `172.17.0.1`, through which they reach peer instances on the same host; change it there if your Docker daemon sets a different `bip` or `host-gateway-ip`.
@@ -381,7 +397,7 @@ Without `MINDROOM_SANDBOX_PROXY_TOKEN` the sandbox runner rejects every tool cal
 
 ### Upgrading Instances Created by Older Versions
 
-No manual steps are required, except closing registration and federation to private addresses on Synapse instances as described below.
+Check the [Tuwunel server admin](#tuwunel-server-admins) steps above if an account already received unintended admin privileges, and see below for closing registration and federation to private addresses on older Synapse instances.
 `start` and `restart` add a random `MINDROOM_API_KEY` and `MINDROOM_SANDBOX_PROXY_TOKEN` to an env file that lacks them and print the file path, after which the dashboard asks for that key.
 On Tuwunel instances they also add a random `MATRIX_REGISTRATION_TOKEN`, after which registration requires that token.
 Compose then creates `sandbox-network` and the relay, recreates the runner on the new network, and reuses the existing `mindroom-network`, so attached bridges stay connected.
