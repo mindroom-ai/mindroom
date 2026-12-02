@@ -600,9 +600,11 @@ def _format_poke_message(scope: _TodoPokeScope) -> str:
     ordered_items = _ordered_actionable_items(scope)
     total_count = len(ordered_items)
     header = (
-        f"@{scope.assigned_agent} **1 todo ready** — continue with this actionable item:"
+        f"@{scope.assigned_agent} **1 todo ready** — continue with this actionable item "
+        "(mark blocked items `waiting`; unchanged items won't be poked again until they change or a human replies):"
         if total_count == 1
-        else f"@{scope.assigned_agent} **{total_count} todos ready** — continue with these actionable items:"
+        else f"@{scope.assigned_agent} **{total_count} todos ready** — continue with these actionable items "
+        "(mark blocked items `waiting`; unchanged items won't be poked again until they change or a human replies):"
     )
     lines = [header]
     lines.extend(

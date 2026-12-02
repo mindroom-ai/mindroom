@@ -160,11 +160,7 @@ class TokenSigner:
 
         mac = self._mac(payload_bytes)
 
-        # Encode without padding
-        payload_b64 = base64.urlsafe_b64encode(payload_bytes).rstrip(b"=").decode("ascii")
-        mac_b64 = base64.urlsafe_b64encode(mac).rstrip(b"=").decode("ascii")
-
-        return f"{_TOKEN_PREFIX}.{payload_b64}.{mac_b64}"
+        return f"{_TOKEN_PREFIX}.{_b64encode_unpadded(payload_bytes)}.{_b64encode_unpadded(mac)}"
 
     def verify(self, token: str, *, now: float | None = None) -> WorkerClaims | None:
         """Verify a token and return claims, or None if invalid/expired.
@@ -191,12 +187,21 @@ class TokenSigner:
         return hmac.new(self._key, _TOKEN_VERSION_TAG + payload_bytes, hashlib.sha256).digest()
 
 
+def _b64encode_unpadded(raw: bytes) -> str:
+    """Encode bytes as unpadded base64url."""
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
 def _b64decode_unpadded(segment: str) -> bytes | None:
-    """Decode an unpadded base64url token segment, or return None when it is not base64."""
+    """Decode a canonical unpadded base64url token segment, or return None."""
+    if not segment or len(segment) % 4 == 1:
+        return None
     try:
-        return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+        raw = base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
     except ValueError:  # binascii.Error for bad padding, plain ValueError for non-ASCII text
         return None
+    # The decoder accepts alternate alphabets, padding, ignored characters, and nonzero pad bits.
+    return raw if _b64encode_unpadded(raw) == segment else None
 
 
 def _parse_token(token: str) -> tuple[bytes, bytes] | None:

@@ -16027,6 +16027,7 @@ depends_on = [
     "mindroom.reactive_triggers.models",
     "mindroom.external_triggers.policy",
     "mindroom.logging_config",
+    "mindroom.redaction",
 ]
 
 [[modules]]
@@ -18077,6 +18078,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.custom_tools.job",
     "mindroom.delegation.state",
+    "mindroom.desktop.client",
     "mindroom.logging_config",
     "mindroom.mcp.errors",
     "mindroom.monty_runtime",
