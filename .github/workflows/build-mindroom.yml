@@ -56,7 +56,7 @@ jobs:
           - linux/amd64
           - linux/arm64
         include:
-          # AMD64 builds on standard runners
+          # GitHub-hosted fallback for AMD64 builds
           - platform: linux/amd64
             platform_suffix: amd64
             runner: ubuntu-latest
@@ -65,7 +65,14 @@ jobs:
             platform_suffix: arm64
             runner: ubuntu-24.04-arm
 
-    runs-on: ${{ matrix.runner }}
+    runs-on: >-
+      ${{
+        matrix.platform_suffix == 'amd64'
+        && github.repository == 'mindroom-ai/mindroom'
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        && fromJSON('["self-hosted", "linux", "x64", "aws-8vcpu"]')
+        || matrix.runner
+      }}
 
     steps:
     - name: Checkout code
