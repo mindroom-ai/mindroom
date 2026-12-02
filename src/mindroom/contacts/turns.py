@@ -15,8 +15,8 @@ from mindroom.config.contacts import CONTACT_CONTROL_TOOLS
 from mindroom.config.resolution import authored_tool_entries
 from mindroom.contacts.parties import agent_party, party_matrix_ids, party_reference, personal_room_of
 from mindroom.contacts.policy import NO_CONTACT_RULES, effective_rules
-from mindroom.contacts.store import agent_contacts, contact_room_ids, read_contacts
-from mindroom.entity_resolution import current_entity_id
+from mindroom.contacts.store import agent_contacts, contact_room_ids, is_contact_room, read_contacts
+from mindroom.entity_resolution import current_entity_id, entity_identity_registry
 from mindroom.hooks import EnrichmentItem
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.session_ids import session_in_room
@@ -88,16 +88,27 @@ def contact_admission(
     room_id: str,
     agent_name: str,
     sender_ids: Iterable[str],
+    self_echo: bool = False,
 ) -> _ContactAdmission | None:
-    """Return who a turn of this agent in its contact room runs as, or None when the room is no contact room of it.
+    """Return who can run a contact turn, refusing non-parties in any recorded contact room.
 
     Every such turn runs as the agent's owner, but only the counterparty and the owner may start one.
     ``sender_ids`` are every identity the event speaks for: its sender, a relayed original sender, and an acting
     requester; any one of them that is the counterparty or the owner admits it.
     A removed contact's room admits nobody, so a message there starts no turn even when the agent's leave failed.
     """
-    found = contact_room(config, runtime_paths, room_id, agent_name)
-    if found is None:
+    try:
+        found = contact_room(config, runtime_paths, room_id, agent_name)
+        if found is None:
+            return _ContactAdmission(None) if is_contact_room(runtime_paths, room_id) else None
+    except (OSError, ValueError):
+        # Do not treat managed traffic as ordinary ingress if the room could be a contact room.
+        # Unrelated agents can still handle ordinary requests while the store is unreadable.
+        if config.personal_agent_instance(agent_name) is not None:
+            return _ContactAdmission(None)
+        registry = entity_identity_registry(config, runtime_paths)
+        return _ContactAdmission(None) if any(map(registry.is_managed_user_id, sender_ids)) else None
+    if self_echo:
         return None
     record, side = found
     if record.status != "active":

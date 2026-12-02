@@ -10,6 +10,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 from mindroom.contacts.parties import personal_room_of
+from mindroom.contacts.store import is_contact_room
 from mindroom.contacts.turns import contact_room
 from mindroom.custom_tools import matrix_conversation_operations
 from mindroom.custom_tools.attachment_helpers import (
@@ -69,7 +70,7 @@ def _contact_target_error(
         if idempotency_key is not None
         else (_CONTACT_ROOM_TITLE_ERROR if title is not None else None)
     )
-    if blocked_error is not None and contact_room(config, paths, room_id, context.agent_name) is not None:
+    if blocked_error is not None and is_contact_room(paths, room_id):
         return blocked_error
     contact = contact_room(config, paths, context.room_id, context.agent_name)
     if contact is None or room_id == context.room_id:

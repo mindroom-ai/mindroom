@@ -21,7 +21,7 @@ from mindroom.contacts.federation import (
 )
 from mindroom.contacts.flow import withdraw_removed_contact_invites
 from mindroom.contacts.parties import agent_party
-from mindroom.contacts.store import contact_room_ids, remove_kept_contacts
+from mindroom.contacts.store import contact_room_ids, is_contact_room, remove_kept_contacts
 from mindroom.managed_room_notice import managed_room_join_notice
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, edit_message_outcome
 from mindroom.matrix.client_room_admin import get_joined_rooms, names_canonical_parent
@@ -743,9 +743,12 @@ class BotRoomLifecycle:
             await self._forget_pending_room_invite(room.room_id, expected_sender=sender)
 
     async def _is_contact_room(self, room_id: str) -> bool:
-        """Return whether a contact this agent has or had uses the room."""
-        config, paths, name = self._config(), self.deps.runtime_paths, self.deps.agent_name
-        return room_id in await asyncio.to_thread(contact_room_ids, config, paths, name, any_status=True)
+        """Return whether any recorded contact uses the room, or cannot be ruled out."""
+        try:
+            return await asyncio.to_thread(is_contact_room, self.deps.runtime_paths, room_id)
+        except (OSError, ValueError):
+            self._logger().warning("contact_room_invite_check_failed", room_id=room_id, exc_info=True)
+            return True
 
     async def _join_current_invitation(self, room_id: str, sender: str) -> bool:
         """Authorize a new join at the point Nio takes command ownership."""
@@ -820,6 +823,8 @@ class BotRoomLifecycle:
             parent = self._client().rooms.get(parent_id)
             # The synced list decides, so a removal handled since the listing was read keeps the bot out.
             if self._client_has_joined_room(room_id) or parent is None or room_id not in parent.children:
+                return
+            if await self._is_contact_room(room_id):
                 return
             # Kept as an accepted invitation is, and before the join, so a cleanup pass meanwhile never leaves it.
             await self._remember_invited_room(room_id)

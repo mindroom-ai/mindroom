@@ -4422,6 +4422,7 @@ path = "mindroom.custom_tools.matrix_message"
 depends_on = [
     "mindroom.delegation.lifecycle",
     "mindroom.contacts.parties",
+    "mindroom.contacts.store",
     "mindroom.contacts.turns",
     "mindroom.custom_tools.attachment_helpers",
     "mindroom.custom_tools.matrix_agent_discovery",
@@ -4585,6 +4586,7 @@ depends_on = [
 path = "mindroom.custom_tools.matrix_agent_discovery"
 depends_on = [
     "mindroom.agent_descriptions",
+    "mindroom.contacts.store",
     "mindroom.contacts.turns",
     "mindroom.entity_resolution",
     "mindroom.responder_availability",
