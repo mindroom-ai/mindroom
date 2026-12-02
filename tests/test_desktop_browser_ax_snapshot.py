@@ -1971,7 +1971,8 @@ def _make_fake_warm_cdp_factory(
 
 
 def _make_fake_warm_page(new_cdp: Any) -> Any:  # noqa: ANN401
-    return SimpleNamespace(
+    # Playwright Page handles are hashable by identity, unlike SimpleNamespace.
+    return MagicMock(
         context=SimpleNamespace(new_cdp_session=new_cdp),
         evaluate=AsyncMock(return_value=[]),
         title=AsyncMock(return_value="Warm"),
