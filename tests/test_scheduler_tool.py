@@ -380,11 +380,12 @@ async def test_scheduler_tool_edit_calls_backend() -> None:
 
 
 @pytest.mark.asyncio
-async def test_scheduler_tool_list_calls_backend() -> None:
+@pytest.mark.parametrize("hook_source", [None, "event_source:gh"])
+async def test_scheduler_tool_list_calls_backend(hook_source: str | None) -> None:
     """List action should call list_scheduled_tasks with correct arguments."""
     tools = SchedulerTools()
     config = _general_config()
-    context = _make_context(config)
+    context = replace(_make_context(config), hook_source=hook_source)
 
     with (
         patch(
@@ -403,6 +404,27 @@ async def test_scheduler_tool_list_calls_backend() -> None:
         thread_id=context.resolved_thread_id,
         config=context.config,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("backend", "args"),
+    [
+        ("schedule_task", {"action": "create", "message": "Check CI", "new_thread": False, "delay_seconds": 60}),
+        ("edit_scheduled_task", {"action": "edit", "task_id": "task", "message": "Check CI"}),
+        ("cancel_scheduled_task", {"action": "cancel", "task_id": "task"}),
+    ],
+)
+async def test_scheduler_watch_turn_refuses_mutation_before_backend(backend: str, args: dict[str, object]) -> None:
+    """A PR watch firing cannot create, edit, or cancel a task."""
+    context = replace(_make_context(_general_config()), hook_source="github_pr:poll")
+    with (
+        patch(f"mindroom.custom_tools.scheduler.{backend}", new_callable=AsyncMock) as mutate,
+        tool_runtime_context(context),
+        pytest.raises(SchedulingError, match="Ask me in a new message to change or run scheduled tasks"),
+    ):
+        await SchedulerTools().scheduler(**args)
+    mutate.assert_not_awaited()
 
 
 @pytest.mark.asyncio

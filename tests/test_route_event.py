@@ -111,7 +111,21 @@ def test_malformed_route_payload_keeps_its_validation_error(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["schedule", "voice", "raw-voice", "attachment", "edited-steer", "team", "too-large"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "schedule",
+        "voice",
+        "raw-voice",
+        "attachment",
+        "edited-steer",
+        "team",
+        "too-large",
+        "watch",
+        "untrusted",
+        "non-watch",
+    ],
+)
 async def test_steward_writer_context_survives_journal_normalization(  # noqa: PLR0915 - scenarios share one writer and decoder
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -147,6 +161,12 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: P
             constants.PER_FIRE_THREAD_ROOT_KEY: True,
             constants.PER_FIRE_THREAD_ROOT_EVENT_ID_KEY: event.event_id,
         }
+    elif case in {"watch", "untrusted", "non-watch"}:
+        event.sender = event.source["sender"] = event.sender if case == "untrusted" else healthy.matrix_id.full_id
+        hook = "my_hook" if case == "non-watch" else "event_source:gh"
+        event.source["content"][constants.HOOK_SOURCE_KEY] = hook
+        extra[constants.HOOK_SOURCE_KEY] = "github_pr:spoofed"
+        expected.update({constants.HOOK_SOURCE_KEY: hook} if case == "watch" else {})
     elif case in {"voice", "raw-voice"}:
         flag = constants.VOICE_TRANSCRIPT_KEY if case == "voice" else constants.VOICE_RAW_AUDIO_FALLBACK_KEY
         extra[flag] = expected[flag] = True
@@ -193,6 +213,8 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: P
     assert message.body == (constants.ROUTE_TOO_LARGE_NOTICE if case == "too-large" else body)
     normalized = message.source["content"]
     assert {key: normalized.get(key) for key in expected} == expected
+    assert (constants.HOOK_SOURCE_KEY in wire) is (case == "watch")
+    assert (constants.HOOK_SOURCE_KEY in normalized) is (case == "watch")
     assert normalized[constants.ROUTE_PROMPT_STRUCTURED_KEY] is (case == "edited-steer")
     assert normalized[constants.ORIGINAL_SENDER_KEY] == "@user:localhost"
     assert message.source[constants.ROUTE_HAS_MEDIA_KEY] is (case == "attachment")

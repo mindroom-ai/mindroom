@@ -129,6 +129,19 @@ def test_mint_callback_writes_one_bound_script(tmp_path: Path) -> None:
     assert "mrt_" not in store.store_path.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("hook_source", ["event_source:gh", "github_pr:poll", "slack-watch/w1"])
+def test_watch_turn_cannot_mint_callbacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook_source: str) -> None:
+    """Watch turns must refuse before creating a store record or touching the workspace."""
+    context = replace(_context(tmp_path), hook_source=hook_source)
+    store = Mock(wraps=ExternalTriggerStore)
+    monkeypatch.setattr(callback_manager, "ExternalTriggerStore", store)
+    with tool_runtime_context(context):
+        payload = _payload(CallbackManagerTools().mint_callback("Background check"))
+    assert (payload["status"], payload.get("message")) == ("error", "Ask me in a new message to create callbacks.")
+    store.assert_not_called()
+    assert not _workspace(tmp_path).exists()
+
+
 def test_a_private_agent_writes_its_callback_script_into_the_requester_workspace(tmp_path: Path) -> None:
     """A private agent's script lands in its requester's workspace, which that requester's worker mounts."""
     context = _context(tmp_path)

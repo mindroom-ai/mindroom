@@ -45,6 +45,7 @@ from mindroom.event_sources import (
     EventSourceInactiveError,
     EventSourceRegistry,
     ValidatedSubscription,
+    is_event_source_watch_turn,
 )
 from mindroom.integrations import _SLACK_INTEGRATION
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
@@ -72,6 +73,8 @@ from mindroom.reactive_triggers import (
     matches_external_event,
 )
 from mindroom.reactive_triggers import store as store_mod
+from mindroom.reactive_triggers.dispatch import _build_dispatch_content
+from mindroom.reactive_triggers.models import GitHubPRSourceSpec
 from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY, PluginInactiveError
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
@@ -1458,6 +1461,39 @@ async def test_triggers_tool_registered_event_source_paused_test_history_and_wat
         assert (await env.call("test", hook_source=watch_hook, trigger_id="sl_1"))["status"] == "ok"
 
     assert (await env.call("delete", trigger_id="sl_1"))["status"] == "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("webhook_id", "expected_hook"), [("gh", "github_pr:gh"), (None, "github_pr:poll")])
+async def test_pr_dispatch_is_a_leaf_turn(tmp_path: Path, webhook_id: str | None, expected_hook: str) -> None:
+    """The provenance stamped on PR deliveries prevents every subsequent trigger mutation."""
+    env = _seam_env(tmp_path)
+    rule = _make_rule().model_copy(
+        update={"source": GitHubPRSourceSpec(repo="org/repo", number=7, webhook_source_id=webhook_id)},
+    )
+    event = TriggerEvent(
+        source_type="github_pr",
+        source_id="org/repo#7",
+        kind="pr.ci_passed",
+        event_id="pr7",
+        timestamp=1000,
+    )
+    content = _build_dispatch_content(
+        rule=rule,
+        firing=_make_firing(rule, event),
+        triage_reason=None,
+        thread_event_id="$root",
+        latest_thread_event_id="$latest",
+        per_fire_root=False,
+        config=env.config,
+        runtime_paths=env.runtime_paths,
+    )
+    hook = content.get(HOOK_SOURCE_KEY)
+    assert hook == expected_hook
+    assert is_event_source_watch_turn(hook)
+    for action in sorted(_WRITE_ALLOWED_PARAMS):
+        res = await env.call(action, hook_source=hook)
+        assert (res["status"], res["message"]) == ("error", "Ask me in a new message to change your triggers.")
 
 
 def test_event_source_descriptor_default_max_fires_validation() -> None:

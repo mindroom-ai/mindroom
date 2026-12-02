@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import Strict
 
+from mindroom.event_sources import is_event_source_watch_turn
 from mindroom.scheduling.errors import SchedulingError
 from mindroom.scheduling.scheduled_tool_calls import prepare_scheduled_call, run_scheduled_call
 from mindroom.scheduling.tasks import (
@@ -21,13 +22,17 @@ from mindroom.tool_system.runtime_context import (
     get_tool_runtime_context,
 )
 
+_WATCH_TURN_SCHEDULER_ERROR = "Ask me in a new message to change or run scheduled tasks."
 
-def _scheduling_context(*, needs_room: bool = True) -> ToolRuntimeContext:
+
+def _scheduling_context(*, needs_room: bool = True, write: bool = True) -> ToolRuntimeContext:
     """Return this call's runtime context, or fail the call where scheduling cannot run.
 
     A scheduling operation fails the call by raising ``SchedulingError``, whose text is what the model reads.
     """
     context = get_tool_runtime_context()
+    if context is not None and write and is_event_source_watch_turn(context.hook_source):
+        raise SchedulingError(_WATCH_TURN_SCHEDULER_ERROR)
     if context is None or (needs_room and context.room is None):
         msg = "Scheduler tool is unavailable in this context."
         raise SchedulingError(msg)
@@ -166,7 +171,7 @@ class SchedulerTools(Toolkit):
                     "model": model is not None,
                 },
             )
-            context = _scheduling_context(needs_room=False)
+            context = _scheduling_context(needs_room=False, write=False)
             return await list_scheduled_tasks(
                 client=context.client,
                 room_id=context.room_id,

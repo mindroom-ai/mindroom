@@ -14,7 +14,7 @@ from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowe
 from mindroom.constants import HOOK_SOURCE_KEY, ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.entity_resolution import configured_routable_entity_names_for_room
-from mindroom.event_sources import EventSourceContext, event_source_hook_source
+from mindroom.event_sources import EventSourceContext, event_source_hook_source, github_pr_hook_source
 from mindroom.hooks.sender import send_matrix_message
 from mindroom.logging_config import get_logger
 from mindroom.matrix.mentions import format_entity_mention
@@ -664,6 +664,8 @@ def _build_dispatch_content(
     }
     if isinstance(rule.source, ExternalEventSourceSpec):
         extra_content[HOOK_SOURCE_KEY] = event_source_hook_source(rule.source.source_id)
+    elif isinstance(rule.source, GitHubPRSourceSpec):
+        extra_content[HOOK_SOURCE_KEY] = github_pr_hook_source(rule.source.webhook_source_id)
     if per_fire_root:
         extra_content[PER_FIRE_THREAD_ROOT_KEY] = True
 

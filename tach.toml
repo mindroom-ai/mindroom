@@ -17626,6 +17626,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.custom_tools.external_trigger_context",
     "mindroom.custom_tools.tool_payloads",
+    "mindroom.event_sources",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.placement",
@@ -18099,6 +18100,7 @@ depends_on = ["mindroom.tool_system.authoring", "mindroom.tool_system.invocation
 [[modules]]
 path = "mindroom.custom_tools.scheduler"
 depends_on = [
+    "mindroom.event_sources",
     "mindroom.scheduling.tasks",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.runtime_context",
@@ -19182,6 +19184,7 @@ depends_on = [
     "mindroom.dispatch_handoff",
     "mindroom.dispatch_source",
     "mindroom.entity_resolution",
+    "mindroom.event_sources",
     "mindroom.logging_config",
     "mindroom.matrix.media",
     "mindroom.matrix.message_content",
