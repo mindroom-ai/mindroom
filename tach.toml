@@ -3836,8 +3836,10 @@ depends_on = [
     "mindroom.delegation.state",
     "mindroom.delegation.targets",
     "mindroom.delegation.workers",
+    "mindroom.event_sources",
     "mindroom.llm",
     "mindroom.runtime_resolution",
+    "mindroom.tool_jobs.follow_ups",
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.output_files",
     "mindroom.tool_system.runtime_context",
@@ -14569,6 +14571,7 @@ visibility = [
     "mindroom.bot",
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.response_runner",
+    "mindroom.workflow_runs.agent_nodes",
 ]
 
 [[modules]]
@@ -15980,6 +15983,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.reactive_triggers.dispatch"
 depends_on = [
+    "mindroom.config.triggers",
     "mindroom.constants",
     "mindroom.entity_resolution",
     "mindroom.hooks.sender",

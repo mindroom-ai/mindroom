@@ -129,7 +129,7 @@ def test_mint_callback_writes_one_bound_script(tmp_path: Path) -> None:
     assert "mrt_" not in store.store_path.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("hook_source", ["event_source:gh", "github_pr:poll", "slack-watch/w1"])
+@pytest.mark.parametrize("hook_source", ["event_source:github:gh", "github_pr:poll", "slack-watch/w1"])
 def test_watch_turn_cannot_mint_callbacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook_source: str) -> None:
     """Watch turns must refuse before creating a store record or touching the workspace."""
     context = replace(_context(tmp_path), hook_source=hook_source)

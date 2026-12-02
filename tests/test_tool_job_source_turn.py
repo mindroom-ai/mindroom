@@ -169,7 +169,7 @@ async def test_captures_only_continuable_admissions(tmp_path: Path, monkeypatch:
 @pytest.mark.asyncio
 async def test_watch_turn_is_saved_for_an_ordinary_tool_job(tmp_path: Path) -> None:
     """A tool with no continuation still needs watch provenance for its follow-up."""
-    source = _SOURCE | {"hook_source": "event_source:github"}
+    source = _SOURCE | {"hook_source": "event_source:github:gh"}
     context = replace(_delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path)), **source)
     runtime = await tool_job_runtime(tmp_path, continues=_continues, source_turn=current_source_turn)
     try:

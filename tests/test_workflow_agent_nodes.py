@@ -29,6 +29,7 @@ from mindroom.event_journal import BackgroundApprovalDecision
 from mindroom.llm.errors import ProviderError
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
+from mindroom.script_runs import manager as script_manager
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED
@@ -36,6 +37,7 @@ from mindroom.tool_jobs import runtime as tool_job_runtime
 from mindroom.tool_jobs.client_cancel import conversation_jobs
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.publication import _jobs_state_content
+from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.workflow_runs import agent_nodes, peers
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
@@ -103,6 +105,55 @@ async def test_agent_node_runs_a_child_job_and_saves_the_raw_answer_and_usage(st
     assert [shown["links"] for shown in listed] == [node.links]
     totals = stack.store.usage_summary(stack.run_id).totals
     assert (totals["input_tokens"], totals["output_tokens"]) == (11, 3)
+
+
+@pytest.mark.asyncio
+async def test_watch_workflow_blocks_direct_writes_and_passes_provenance_to_its_self_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A workflow's reconstructed context must not let a tool node or a self-copy escape a watch turn."""
+    monkeypatch.setattr(script_manager, "background_script_supervision_supported", lambda: True)
+    denied = [
+        tool_args("triggers", "triggers_write", action="delete", trigger_id="old-watch"),
+        tool_args("scheduler", "scheduler", action="cancel", task_id="old-task"),
+        tool_args("callback_manager", "mint_callback", label="old-task"),
+    ]
+    hook_source = "event_source:github:gh"
+    turns: list[tuple[str | None, str | None]] = []
+
+    async def observe() -> None:
+        context = get_tool_runtime_context()
+        assert context is not None
+        turns.append((context.hook_source, context.parent_turn_id))
+
+    with workflow_stack(
+        tmp_path,
+        extra_tools=("workflow", "triggers", "scheduler", "callback_manager"),
+        require_approval=(),
+    ) as stack:
+        await stack.open_jobs()
+        try:
+            stack.script_agents(monkeypatch)
+            context = replace(stack.context, hook_source=hook_source, turn_id="watch-turn")
+            handle = json.loads(
+                await stack.call(
+                    "workflow_write",
+                    action="start",
+                    source="def main(args):\n    return 1\n",
+                    context=context,
+                ),
+            )
+            stack.run_id = handle["run_id"]
+            await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING)
+            for index, args in enumerate(denied):
+                with pytest.raises(NodeFailed, match="no longer available"):
+                    await stack.result(f"@{index}", "tool", args)
+            stack.child_script([Await(observe), *answer("Done")])
+            assert await stack.result("@3", "agent", _PROMPT) == "Done"
+            assert turns == [(hook_source, f"workflow:{stack.run_id}")]
+        finally:
+            await stack.close()
 
 
 @pytest_asyncio.fixture

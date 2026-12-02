@@ -945,10 +945,12 @@ class ResponseRunner:
         jobs_hook = None
         if runtime is not None:
             active = follow_up_jobs(await runtime.active_blocker_jobs(key))
+            # Ordinary parent updates are reported even when their jobs cannot wake a follow-up on their own.
+            update_jobs = await runtime.active_parent_update_jobs(key)
             ended = follow_up_jobs(await runtime.ended_jobs(key, include_cancelled=False))
             # The child can finish before the queued turn runs; then the normal collect prompt applies.
             blocker = bool(active) and (blocker or not ended)
-            jobs_hook = follow_up_watch_hook_source((*active, *ended))
+            jobs_hook = follow_up_watch_hook_source((*active, *update_jobs, *ended))
         journal_hook = event.source.get("hook_source")
         hook_source = combine_watch_hook_sources((journal_hook if isinstance(journal_hook, str) else None, jobs_hook))
         # Persist restrictions from late jobs before the turn can collect them and then be replayed.

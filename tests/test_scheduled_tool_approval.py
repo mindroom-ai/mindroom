@@ -1281,7 +1281,7 @@ async def test_schedule_tool_call_stores_the_call_and_keeps_its_arguments_out_of
         _responders(context.config, "general", task_runtime=task_runtime),
     ):
         with (
-            tool_runtime_context(replace(context, hook_source="event_source:gh")),
+            tool_runtime_context(replace(context, hook_source="event_source:github:gh")),
             pytest.raises(SchedulingError, match="Ask me in a new message to change or run scheduled tasks"),
         ):
             await _schedule_from_tool()

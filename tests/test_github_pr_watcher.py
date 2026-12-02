@@ -1045,7 +1045,7 @@ async def test_github_event_source_turn_can_watch_ci_in_its_own_thread(
     fake = _FakeGitHub()
     fake.seed_open("org/owned", 1)
     cfg, paths = _config(tmp_path, event_sources={"gh": _gh_source(["ORG/Owned"], allowed_events=allowed_events)})
-    context = replace(_tool_ctx(cfg, paths), hook_source="event_source:gh")
+    context = replace(_tool_ctx(cfg, paths), hook_source="event_source:github:gh")
     async with _patch_github(monkeypatch, fake):
         with tool_runtime_context(context):
             result = await _watch(
@@ -1078,7 +1078,10 @@ async def test_github_event_source_turn_can_watch_ci_in_its_own_thread(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source_id", ["private", "gone", "", "hmac", "ed25519", "delegated", "room-level"])
+@pytest.mark.parametrize(
+    "source_id",
+    ["private", "gone", "", "hmac", "ed25519", "delegated", "workflow-copy", "room-level"],
+)
 async def test_watch_pr_checks_source_eligibility_before_arguments(tmp_path: Path, source_id: str) -> None:
     """Ineligible watch turns get the ordinary mutation refusal even without PR arguments."""
     cfg, paths = _config(
@@ -1094,14 +1097,40 @@ async def test_watch_pr_checks_source_eligibility_before_arguments(tmp_path: Pat
         },
     )
     context = _tool_ctx(cfg, paths)
+    hook_id = "gh" if source_id in {"delegated", "workflow-copy", "room-level"} else source_id
+    prefix = "event_source:" if source_id in {"hmac", "ed25519"} else "event_source:github:"
     context = replace(
         context,
-        hook_source=f"event_source:{'gh' if source_id in {'delegated', 'room-level'} else source_id}",
-        parent_turn_id="parent" if source_id == "delegated" else None,
+        hook_source=prefix + hook_id,
+        parent_turn_id="parent" if source_id in {"delegated", "workflow-copy"} else None,
+        _delegated_child=False if source_id == "workflow-copy" else None,
         target=MessageTarget.resolve(room_id=_ROOM, thread_id=None, reply_to_event_id=None)
         if source_id == "room-level"
         else context.target,
     )
+    with tool_runtime_context(context):
+        result = await _watch(TriggersTools())
+    assert (result["status"], result["message"]) == ("error", "Ask me in a new message to change your triggers.")
+
+
+@pytest.mark.asyncio
+async def test_plain_event_source_marker_cannot_gain_github_authority_after_reload(tmp_path: Path) -> None:
+    """A shared source ID can change kinds, but old deliveries do not become GitHub turns."""
+    cfg, paths = _config(tmp_path, event_sources={"shared": _gh_source(["org/owned"])})
+    with tool_runtime_context(replace(_tool_ctx(cfg, paths), hook_source="event_source:shared")):
+        result = await _watch(TriggersTools())
+    assert (result["status"], result["message"]) == ("error", "Ask me in a new message to change your triggers.")
+
+
+@pytest.mark.asyncio
+async def test_github_marker_does_not_keep_authority_after_source_kind_changes(tmp_path: Path) -> None:
+    """A GitHub marker identifies the delivery but does not replace the current configuration check."""
+    cfg, paths = _config(tmp_path, event_sources={"shared": _gh_source(["org/owned"])})
+    live, _ = _config(
+        tmp_path,
+        event_sources={"shared": HmacEventSourceConfig(secret_env=_GH_ENV_NAME, subscribers=[_OWNER])},
+    )
+    context = replace(_tool_ctx(cfg, paths), hook_source="event_source:github:shared", config_provider=lambda: live)
     with tool_runtime_context(context):
         result = await _watch(TriggersTools())
     assert (result["status"], result["message"]) == ("error", "Ask me in a new message to change your triggers.")
@@ -1133,7 +1162,7 @@ async def test_github_watch_turn_refuses_out_of_scope_watch_before_io(
     lookup_client = thread_reply_client("$elsewhere", "$another-root")
     context = replace(
         _tool_ctx(cfg, paths),
-        hook_source="event_source:gh",
+        hook_source="event_source:github:gh",
         relations=make_relation_lookup(client=lookup_client),
     )
     fake = _FakeGitHub()

@@ -32,7 +32,12 @@ from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.config.triggers import GitHubEventSourceConfig, TriggersConfig
+from mindroom.config.triggers import (
+    Ed25519EventSourceConfig,
+    GitHubEventSourceConfig,
+    HmacEventSourceConfig,
+    TriggersConfig,
+)
 from mindroom.constants import HOOK_SOURCE_KEY, PER_FIRE_THREAD_ROOT_KEY, SOURCE_KIND_KEY
 from mindroom.custom_tools.triggers import _READ_ALLOWED_PARAMS, _WRITE_ALLOWED_PARAMS, TriggersTools
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, hook_source_from_content
@@ -1475,6 +1480,44 @@ async def test_watch_turn_mutation_refusal_precedes_parameter_validation(tmp_pat
     assert (result["status"], result["message"]) == ("error", "Ask me in a new message to change your triggers.")
     unknown = await env.call("bogus", hook_source=hook_source)
     assert unknown["message"].startswith("Unsupported triggers_write action 'bogus'.")
+
+
+def test_dispatch_stamps_github_watch_authority_only_for_yaml_github(tmp_path: Path) -> None:
+    """The source kind is fixed at delivery, and registered names never inherit YAML authority."""
+    config, paths = _make_config(tmp_path)
+    registry = EventSourceRegistry(lambda: config, AsyncMock())
+    registry.register(_SimpleSource(), owner_plugin="acme")
+    webhook_env_name = "TEST_WEBHOOK"
+    github = GitHubEventSourceConfig(secret_env=webhook_env_name, allowed_repos=["org/repo"], subscribers=[_OWNER])
+    config.triggers.event_sources.update(
+        {
+            "gh": github,
+            "hmac": HmacEventSourceConfig(secret_env=webhook_env_name, subscribers=[_OWNER]),
+            "ed25519": Ed25519EventSourceConfig(public_key=_SAMPLE_PUBLIC_KEY, subscribers=[_OWNER]),
+            # A later config publication collides with the already registered source.
+            "acme_builds": github,
+        },
+    )
+    for source_id, origin, expected in (
+        ("gh", "yaml", "event_source:github:gh"),
+        ("hmac", "yaml", "event_source:hmac"),
+        ("ed25519", "yaml", "event_source:ed25519"),
+        ("acme_builds", "registered", "event_source:acme_builds"),
+        ("acme_builds", "yaml", "event_source:acme_builds"),
+    ):
+        rule = _make_rule(source_id=source_id, source_origin=origin)
+        content = _build_dispatch_content(
+            rule=rule,
+            firing=_make_firing(rule, _ext_event(source_id, "delivery")),
+            triage_reason=None,
+            thread_event_id=None,
+            latest_thread_event_id=None,
+            per_fire_root=True,
+            config=config,
+            runtime_paths=paths,
+            event_sources=registry,
+        )
+        assert content[HOOK_SOURCE_KEY] == expected
 
 
 @pytest.mark.asyncio

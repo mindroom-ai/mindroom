@@ -380,7 +380,7 @@ async def test_scheduler_tool_edit_calls_backend() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hook_source", [None, "event_source:gh"])
+@pytest.mark.parametrize("hook_source", [None, "event_source:github:gh"])
 async def test_scheduler_tool_list_calls_backend(hook_source: str | None) -> None:
     """List action should call list_scheduled_tasks with correct arguments."""
     tools = SchedulerTools()

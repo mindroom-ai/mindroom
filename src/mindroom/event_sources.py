@@ -27,6 +27,7 @@ logger = get_logger(__name__)
 _RESERVED_BUILTIN_SOURCE_IDS: frozenset[str] = frozenset({"slack"})
 
 _EVENT_SOURCE_HOOK_PREFIX = "event_source:"
+GITHUB_EVENT_SOURCE_HOOK_PREFIX = "event_source:github:"
 GITHUB_PR_WATCH_HOOK_PREFIX = "github_pr:"
 # LEGACY_COMPAT: Turns emitted by legacy slack/watches.py carried `slack-watch/<watch_id>` hook sources.
 # Legacy format: `hook_source` starting with `"slack-watch/"` on queued or resumed runs across upgrade.
@@ -50,10 +51,15 @@ def github_pr_hook_source(webhook_source_id: str | None) -> str:
     return f"{GITHUB_PR_WATCH_HOOK_PREFIX}{webhook_source_id or 'poll'}"
 
 
-def event_source_id_from_hook_source(hook_source: str | None) -> str | None:
-    """Extract the source ID only from canonical external event-source provenance."""
-    if hook_source and hook_source.startswith(_EVENT_SOURCE_HOOK_PREFIX):
-        return hook_source.removeprefix(_EVENT_SOURCE_HOOK_PREFIX).strip() or None
+def github_event_source_hook_source(source_id: str) -> str:
+    """Stamp a YAML GitHub event source's kind and ID at delivery."""
+    return f"{GITHUB_EVENT_SOURCE_HOOK_PREFIX}{source_id}"
+
+
+def github_event_source_id_from_hook_source(hook_source: str | None) -> str | None:
+    """Extract the source ID only when delivery established GitHub provenance."""
+    if hook_source and hook_source.startswith(GITHUB_EVENT_SOURCE_HOOK_PREFIX):
+        return hook_source.removeprefix(GITHUB_EVENT_SOURCE_HOOK_PREFIX).strip() or None
     return None
 
 

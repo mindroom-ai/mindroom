@@ -577,7 +577,9 @@ External event-source watch turns cannot change triggers, create or change sched
 The exception is `watch_pr` in a non-delegated turn from a configured GitHub event source the requester may subscribe to: the repository must be on that source's allowlist, the watch must stay with the current agent in the same room and thread, expire within 720 hours, and auto-disable on close.
 Leave `target_thread_id` unset or use the current thread's root event ID, not a reply event ID.
 Both webhook and poll deliveries from `watch_pr` are leaf watch turns (`github_pr:*`), so they cannot create another watch.
-Automatic follow-ups to background jobs keep these restrictions, even when they also report jobs from a human turn; jobs from distinct watch sources do not inherit the GitHub exception.
+Delegated children, including workflow agent turns, keep the write restrictions and cannot use the GitHub exception.
+Automatic follow-ups to background jobs keep watch restrictions, even when they also report jobs from a human turn; jobs from distinct watch sources do not inherit the GitHub exception.
+Direct script and workflow tool calls cannot use `triggers`, `scheduler`, `callback_manager`, or `slack`.
 
 ## Sending Events
 

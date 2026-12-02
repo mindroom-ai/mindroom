@@ -42,6 +42,7 @@ from mindroom.delegation.workers import (
     subagent_sandbox_worker_key,
     validate_sandbox_target,
 )
+from mindroom.event_sources import combine_watch_hook_sources
 from mindroom.llm.messages import is_own_model_message
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import TokenCounts
@@ -49,6 +50,7 @@ from mindroom.logging_config import get_logger
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import utc_timestamp
+from mindroom.tool_jobs.follow_ups import follow_up_watch_hook_source
 from mindroom.tool_jobs.runtime import TERMINAL_STATUSES, JobAccessError
 from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_execution_scope
@@ -84,7 +86,7 @@ from mindroom.workflow_runs.structured import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
     from contextlib import AbstractContextManager
 
     from mindroom.config.main import Config
@@ -382,28 +384,44 @@ def _prepare_turn_spec(
     return target, child, spec
 
 
-def _workflow_source_kind(
+def _retained_workflow_jobs(
     run: WorkflowRun,
     *,
     store: WorkflowRunStore,
     jobs: ToolJobRuntime,
-    fallback: str | None,
-) -> str | None:
-    """Return the owning workflow job's ``source_kind``, walking nested runs when needed."""
+) -> Iterator[BackgroundJob]:
+    """Yield the jobs that started or resumed the workflow and any enclosing runs, nearest first."""
     current: WorkflowRun | None = run
     seen: set[str] = set()
     while current is not None and current.run_id not in seen:
         seen.add(current.run_id)
         for job_id in (current.job_id, current.origin_job_id):
             if job_id is not None and (job := jobs.retained_job(job_id)) is not None:
-                return job.source_kind
+                yield job
         if current.parent_run_id is None:
             break
         try:
             current = store.get_run(current.parent_run_id)
         except ValueError:
             break
-    return fallback
+
+
+def _workflow_turn_context(
+    context: ToolRuntimeContext,
+    run: WorkflowRun,
+    store: WorkflowRunStore,
+    job_runtime: ToolJobRuntime,
+) -> tuple[ToolRuntimeContext, str | None]:
+    owning_jobs = tuple(_retained_workflow_jobs(run, store=store, jobs=job_runtime))
+    source_kind = owning_jobs[0].source_kind if owning_jobs else context.source_kind
+    hook_source = combine_watch_hook_sources((context.hook_source, follow_up_watch_hook_source(owning_jobs)))
+    # Rebuilt contexts have no caller turn ID. Even a workflow self-copy has a parent on a watch turn.
+    return replace(
+        context,
+        source_kind=source_kind if source_kind is not None else context.source_kind,
+        hook_source=hook_source if hook_source is not None else context.hook_source,
+        turn_id=context.turn_id or (f"workflow:{run.run_id}" if hook_source is not None else None),
+    ), source_kind
 
 
 async def launch_child(
@@ -455,9 +473,7 @@ async def launch_child(
         prompt = f"{first_prompt(node)}\n\n{correction}"
     source_kind = None
     if isinstance(context, ToolRuntimeContext):
-        source_kind = _workflow_source_kind(run, store=store, jobs=job_runtime, fallback=context.source_kind)
-        if source_kind is not None and source_kind != context.source_kind:
-            context = replace(context, source_kind=source_kind)
+        context, source_kind = _workflow_turn_context(context, run, store, job_runtime)
 
     job_id = _turn_job_id(run, node.key, node.generation, turn)
     with (

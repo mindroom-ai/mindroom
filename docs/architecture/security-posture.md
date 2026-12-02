@@ -356,6 +356,7 @@ The route's own log lines name the method, the path's kind (such as `/repos/{own
 Their outbound ETag REST polls stay pinned to `https://api.github.com` with at most 3 same-host redirects (no userinfo or non-default port), webhook-nudged watches recheck their bound webhook source grant fail-closed without falling back to periodic polling, and observed PR facts are delivered inside `<untrusted_event_data>` boundaries only to Matrix rooms and agents the trigger owner is authorized to address.
 Background-job follow-ups keep the watch restrictions of the jobs that prompted them, even when a replay runs after those jobs were collected.
 Slack provenance takes precedence when jobs are combined, and distinct watch sources fail closed on the same-thread GitHub `watch_pr` exception.
+The exception requires both GitHub provenance stamped at delivery and an authorized YAML GitHub source in the live config, so changing a source's kind cannot upgrade older turns.
 
 A plugin's `origin_module` router answers every request on its hosts, `<label>.<plugin>.<MINDROOM_PLUGIN_ORIGIN_DOMAIN>`, on the listener `MINDROOM_PLUGIN_ORIGIN_PORT` turns on, beside the API; MindRoom adds no authentication there, only the API's request body limit, so the plugin's router decides who sees each page, and a plugin reaches only hosts with its own name, which comes from the host, never from the request's path or query.
 Each host is an origin of its own, so its pages share no origin with the dashboard, the API's client routes, or another plugin's hosts; they do share a site with every other host of the domain, which is why the docs put the domain on a registrable domain of its own, and MindRoom's cookie-authenticated API changes require the API's own `Origin`.
@@ -536,7 +537,7 @@ Do not report or "fix" these; they are deliberate.
   Slack text is delivered as a fenced block that is never parsed for Matrix mentions, so it cannot wake other agents.
   Only messages in the agent's listed channels wake it, and only while Slack confirms at that moment that the app is still a member there, never in a direct message.
 - A personal Slack watch delivers only into a room where the owner is the only human, nobody is invited, and people who join later cannot read earlier messages; the turn runs as the owner, and the toolkit refuses Slack writes in it.
-  The turn and its automatic background-job follow-ups cannot write to Slack, change triggers, change or run scheduled tasks, or mint callbacks, but delegated work still runs as the owner, so `tool_approval` rules for Slack's write functions (`slack_send` and `slack_manage`) are the boundary there.
+  Delegated children and automatic background-job follow-ups inherit the watch restrictions on Slack writes, trigger changes, scheduled work, and callback minting.
 - The MCP gateway runs an agent's tools without its instructions, so it withholds agents whose worker scope is `shared` or unset unless `mcp_gateway_shared_credentials` opts one in; an opted-in agent's users can call its tools directly with its shared accounts and worker, and the shared workspace and browser profiles of a non-private `user` or `user_agent` agent stay reachable through the gateway as they are in chat.
 
 ## Reviewing security findings

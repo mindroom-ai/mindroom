@@ -37,7 +37,7 @@ from mindroom.entity_rooms import get_rooms_for_entity
 from mindroom.event_sources import (
     EventSourceContext,
     delivery_pause_reason,
-    event_source_id_from_hook_source,
+    github_event_source_id_from_hook_source,
     is_event_source_watch_turn,
     safe_describe_event_source,
 )
@@ -863,17 +863,20 @@ class TriggersTools(Toolkit):
     ) -> str:
         try:
             context = require_external_trigger_owner_context(self._CONTEXT_LABEL)
+            watch_github_source = None
             if (
                 write
-                and action in handlers
+                and action in allowed_by_action
                 and is_event_source_watch_turn(context.hook_source)
-                and (action != "watch_pr" or _watch_turn_github_source(context) is None)
+                and (action != "watch_pr" or (watch_github_source := _watch_turn_github_source(context)) is None)
             ):
                 return self._payload("error", message=_WATCH_TURN_MUTATION_ERROR)
             if (
                 error := validate_action_params(function_name, action, allowed_by_action, args, sibling=sibling)
             ) is not None:
                 return self._payload("error", message=error)
+            if write and action == "watch_pr":
+                return await self._watch_pr(context, args, watch_github_source=watch_github_source)
             return await handlers[action](self, context, args)
         except OAuthConnectionRequired as exc:
             return self._payload("error", **oauth_connection_required_payload(exc))
@@ -1102,7 +1105,13 @@ class TriggersTools(Toolkit):
             **extra,
         )
 
-    async def _watch_pr(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
+    async def _watch_pr(
+        self,
+        context: ToolRuntimeContext,
+        args: _TriggerParams,
+        *,
+        watch_github_source: GitHubEventSourceConfig | None,
+    ) -> str:
         resolved_repo = _require_non_empty_arg(args["repo"], "repo", "watch_pr")
         raw_number = args["number"]
         if raw_number is None:
@@ -1117,10 +1126,7 @@ class TriggersTools(Toolkit):
         exp = _validate_expires_in_hours(raw_expires, now=now)
         src = _build_github_pr_source_spec(args, repo=resolved_repo, number=raw_number, policy=pol)
         current_room_id = None
-        if is_event_source_watch_turn(context.hook_source):
-            watch_github_source = _watch_turn_github_source(context)
-            if watch_github_source is None:
-                raise ReactiveTriggerStoreError(_WATCH_TURN_MUTATION_ERROR)
+        if watch_github_source is not None:
             current_room_id = _require_watch_pr_scope(context, args, src, watch_github_source, raw_expires)
         webhook_lookup = (context.requester_id, src.repo, src.events, context.config, context.runtime_paths)
         wh_id = ghpr.find_covering_github_webhook_source(*webhook_lookup)
@@ -1863,7 +1869,6 @@ class TriggersTools(Toolkit):
     ] = {
         "watch_room": _watch_room,
         "watch_thread": _watch_thread,
-        "watch_pr": _watch_pr,
         "watch_script": _watch_script,
         "subscribe_event": _subscribe_event,
         "create": _create_trigger,
@@ -2046,16 +2051,17 @@ def _resolve_event_source(
 
 def _watch_turn_github_source(context: ToolRuntimeContext) -> GitHubEventSourceConfig | None:
     """Only a threaded, non-delegated watch turn from an authorized YAML GitHub source may author a PR watch."""
-    if context.is_delegated_child or (source_id := event_source_id_from_hook_source(context.hook_source)) is None:
+    source_id = github_event_source_id_from_hook_source(context.hook_source)
+    if source_id is None or context.is_delegated_child or context.parent_turn_id is not None:
         return None
-    try:
-        source, registered = _resolve_event_source(context, source_id)
-    except ValueError:
-        # A YAML/registry conflict does not establish eligible provenance.
+    config = context.current_config
+    source = config.triggers.event_sources.get(source_id)
+    registry = _event_sources_registry(context)
+    if not isinstance(source, GitHubEventSourceConfig) or (
+        registry is not None and registry.get(source_id) is not None
+    ):
         return None
-    if registered is not None or not isinstance(source, GitHubEventSourceConfig):
-        return None
-    if not is_source_subscriber_allowed(source, context.requester_id, context.config, context.runtime_paths):
+    if not is_source_subscriber_allowed(source, context.requester_id, config, context.runtime_paths):
         return None
     thread_id = context.resolved_thread_id
     return source if isinstance(thread_id, str) and thread_id.strip() else None

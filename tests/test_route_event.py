@@ -163,7 +163,7 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: P
         }
     elif case in {"watch", "untrusted", "non-watch"}:
         event.sender = event.source["sender"] = event.sender if case == "untrusted" else healthy.matrix_id.full_id
-        hook = "my_hook" if case == "non-watch" else "event_source:gh"
+        hook = "my_hook" if case == "non-watch" else "event_source:github:gh"
         event.source["content"][constants.HOOK_SOURCE_KEY] = hook
         extra[constants.HOOK_SOURCE_KEY] = "github_pr:spoofed"
         expected.update({constants.HOOK_SOURCE_KEY: hook} if case == "watch" else {})

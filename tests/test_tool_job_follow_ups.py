@@ -791,20 +791,32 @@ async def test_a_job_ending_with_no_reply_running_posts_one_follow_up(tmp_path: 
         pytest.param([None], None, None, None, id="human"),
         pytest.param(
             [None, "event_source:slack"],
-            "event_source:gh",
+            "event_source:github:gh",
             "event_source:slack",
             "event_source:slack",
             id="slack-wins",
         ),
-        pytest.param(["event_source:gh"] * 2, None, "event_source:gh", "event_source:gh", id="pure-github"),
         pytest.param(
-            ["event_source:gh", "github_pr:gh"],
+            ["event_source:github:gh"] * 2,
+            None,
+            "event_source:github:gh",
+            "event_source:github:gh",
+            id="pure-github",
+        ),
+        pytest.param(
+            ["event_source:github:gh", "github_pr:gh"],
             None,
             "github_pr:poll",
             "github_pr:poll",
             id="github-and-leaf",
         ),
-        pytest.param(["event_source:gh"], "event_source:hmac", "event_source:gh", "github_pr:poll", id="late-hmac"),
+        pytest.param(
+            ["event_source:github:gh"],
+            "event_source:hmac",
+            "event_source:github:gh",
+            "github_pr:poll",
+            id="late-hmac",
+        ),
     ],
 )
 async def test_a_follow_up_runs_a_model_turn_that_posts_its_reply(
@@ -858,6 +870,76 @@ async def test_a_follow_up_runs_a_model_turn_that_posts_its_reply(
         reply = await principal.replies.for_sources((follow_up_id,))
         assert reply is not None
         assert reply.state is rl.ReplyState.COMPLETED
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.parametrize("streak", [0, _FOLLOW_UP_LIMIT], ids=["ordinary", "capped"])
+async def test_follow_up_inherits_provenance_from_unread_parent_update(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    streak: int,
+) -> None:
+    """A regular child update tightens a human job's follow-up before the notice acknowledges it."""
+    bot = _bot(tmp_path)
+    await bot._take_over_replies()
+    unique_room_send_responses(bot.client)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    principal, key = bot.journal_principal(), _runner_key(bot)
+    owner = _runner_owner(key)
+    runtime = await _runner_runtime(bot, tmp_path)
+    hook_source, follow_up_id = "event_source:slack", "job-follow-up:1"
+
+    async def child() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    acknowledge = runtime.acknowledge_parent_updates
+
+    async def check_before_ack(job_id: str, up_to_seq: int) -> None:
+        tool_context = get_tool_runtime_context()
+        assert tool_context is not None
+        assert tool_context.hook_source == hook_source
+        stored = await principal.load_event(follow_up_id)
+        assert stored is not None
+        assert stored.source.get("hook_source") == hook_source
+        await acknowledge(job_id, up_to_seq)
+
+    try:
+        with tool_runtime_context(replace(job_context(tmp_path, owner), hook_source=hook_source)):
+            await start_job(
+                runtime,
+                "running",
+                owner=owner,
+                depth=0,
+                kind="delegation",
+                tool_name="helper",
+                adapter={"child": {"delegation_id": "child", "subagent_id": "helper-id"}},
+                operation=child,
+                source_event_id=_follow_up_event_id(key, (), streak),
+            )
+        await runtime.record_parent_update(
+            "running",
+            delegation_id="child",
+            message="Work in progress",
+            attachment_ids=(),
+            kind="update",
+        )
+        assert await runtime.active_blocker_jobs(key) == ()
+        await _ended(runtime, "work", BackgroundOutcome("completed", "done"), owner=owner)
+        event = await _follow_up(principal, key, follow_up_id)
+        model = ScriptedModel([answer("The job finished.")])
+        install_model_providers(monkeypatch, {"default": model})
+        with (
+            patch.object(runtime, "acknowledge_parent_updates", side_effect=check_before_ack) as observed,
+            patch_response_runner_module(typing_indicator=_noop_typing),
+        ):
+            await runner._run_job_follow_up(event)
+        observed.assert_awaited_once_with("running", 1)
+        prompt = str([m.content for m in model.requests[0].messages])
+        assert "Work in progress" in prompt
+        assert "A still-running subagent sent a blocker" not in prompt
+        assert await runtime.active_parent_update_jobs(key) == ()
     finally:
         await runtime.shutdown()
 
@@ -1249,7 +1331,7 @@ async def test_a_follow_up_a_restart_cut_short_answers_again(tmp_path: Path, *, 
     principal = bot.journal_principal()
     try:
         await _ended(runtime, "work", BackgroundOutcome("completed", "done"), owner=owner)
-        hook_source = "event_source:gh"
+        hook_source = "event_source:github:gh"
         await bot.admit_job_follow_up(key, "job-follow-up:1", hook_source=hook_source)
         _, span = await _claim_reply(principal, key, "job-follow-up:1")
         if not waiting:
@@ -1307,7 +1389,7 @@ async def test_follow_up_replay_keeps_tighter_provenance_from_a_collected_late_j
         return Owned()
 
     try:
-        await bot.admit_job_follow_up(key, source_id, hook_source="event_source:gh")
+        await bot.admit_job_follow_up(key, source_id, hook_source="event_source:github:gh")
         context = replace(job_context(tmp_path, owner), hook_source="event_source:hmac")
         with tool_runtime_context(context):
             await _ended(runtime, "late", BackgroundOutcome("completed", "done"), owner=owner)

@@ -58,6 +58,7 @@ from mindroom.script_runs.reasons import (
 )
 from mindroom.script_runs.store import ScriptRunStore, mint_script_capability
 from mindroom.session_storage import store as session_store
+from mindroom.tool_jobs.conversation import current_source_turn
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.results import read_result_payload
@@ -972,6 +973,7 @@ class WorkflowStack:
             # What the coordinator's runtime does for a job whose own handler is gone or declined.
             cancel=coordinator._interrupt,
             continues=lambda job: self.continues(job),
+            source_turn=current_source_turn,
         )
         start = self.jobs.start
 

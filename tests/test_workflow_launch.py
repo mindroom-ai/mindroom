@@ -363,6 +363,17 @@ def test_workflow_refuses_plain_script_toolkit(tmp_path: Path) -> None:
     )
 
 
+def test_workflow_excludes_toolkits_that_require_watch_provenance(tmp_path: Path) -> None:
+    """Rebuilding a workflow tool context must not grant tools that rely on the caller's watch marker."""
+    grants = {"triggers": "triggers_write", "scheduler": "scheduler", "callback_manager": "mint_callback"}
+    context = _owner_context(tmp_path, ["calculator", *grants])
+    entries = policy_module._visible_script_tool_entries(context, context.config, run_kind="workflow")
+
+    assert {entry.name for entry in entries}.isdisjoint(grants)
+    for name, function in grants.items():
+        assert resolve_current_script_tool(context, ScriptToolGrant(name, function), run_kind="workflow") is None
+
+
 def test_tool_removed_after_launch_is_refused_at_the_call(tmp_path: Path) -> None:
     """A workflow's call is resolved from the owner's live tools at every call, in both directions."""
 
