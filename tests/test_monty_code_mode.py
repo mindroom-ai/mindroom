@@ -34,6 +34,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ToolConfigEntry
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, resolve_runtime_paths
 from mindroom.custom_tools import code_mode
+from mindroom.custom_tools.browser import BrowserTools
 from mindroom.custom_tools.code_mode import _SESSION, CodeModeTools
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
@@ -72,7 +73,7 @@ from mindroom.tool_system.runtime_context import (
     member_tool_scope,
     tool_runtime_context,
 )
-from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import CallerSafeToolError, ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.tool_schema import validated_entrypoint
 from mindroom.tool_system.toolkits import adapt_toolkit
@@ -907,6 +908,7 @@ async def test_describe_tool_compact_schemas_are_display_only(authority: Detache
         key: {"title": number} for key in ("$defs", "definitions", "patternProperties", "dependentSchemas")
     }
     literal = {"title": "literal data", "additionalProperties": True}
+    evaluated = {"type": "object", "additionalProperties": True, "unevaluatedProperties": False}
     parameters = {
         "type": "object",
         "title": "Arguments",
@@ -916,6 +918,7 @@ async def test_describe_tool_compact_schemas_are_display_only(authority: Detache
             "mixed": {"anyOf": [null, {"type": ["integer", "boolean"]}]},
             "payload": {"type": "object", "additionalProperties": False, "default": literal},
             "ratings": {"type": "object", "additionalProperties": number},
+            "evaluated": evaluated,
             **keep,
         },
         **named_subschemas,
@@ -947,6 +950,7 @@ async def test_describe_tool_compact_schemas_are_display_only(authority: Detache
             "mixed": {"type": ["integer", "boolean", "null"]},
             "payload": {"type": "object", "additionalProperties": False, "default": literal},
             "ratings": {"type": "object", "additionalProperties": {"type": "integer"}},
+            "evaluated": evaluated,
             **keep,
         },
         **{key: {"title": {"type": "integer"}} for key in named_subschemas},
@@ -1090,7 +1094,7 @@ print(refusal(lambda: tool('data.fail'), 'invalid arguments did not raise'))
             id="mcp-error",
         ),
         pytest.param(
-            ValueError(
+            CallerSafeToolError(
                 "Desktop control is disabled; this bridge is observe-only.\nAuthorization: Bearer secret\n"
                 + "diagnostic " * 100,
             ),
@@ -1102,10 +1106,19 @@ print(refusal(lambda: tool('data.fail'), 'invalid arguments did not raise'))
             "A desktop request is already in progress for this device.",
             id="desktop-busy",
         ),
+        pytest.param(
+            DesktopRequestError(
+                "Desktop delivery failed: secret Matrix transport diagnostic.",
+                guest_message="Desktop delivery failed. The action outcome is unknown; do not repeat automatically.",
+            ),
+            "Desktop delivery failed. The action outcome is unknown; do not repeat automatically.",
+            id="desktop-guest-message",
+        ),
         pytest.param(ServerFetchUrlError(reason="loopback"), "URL is not allowed for server-side fetching", id="fetch"),
-        pytest.param(ValueError(""), None, id="empty-value-error"),
-        pytest.param(ValueError(" \t\n"), None, id="whitespace-value-error"),
+        pytest.param(CallerSafeToolError(""), None, id="empty-caller-safe-error"),
+        pytest.param(CallerSafeToolError(" \t\n"), None, id="whitespace-caller-safe-error"),
         pytest.param(DesktopRequestError(""), None, id="empty-desktop-error"),
+        pytest.param(ValueError("missing /home/secret/workspace/file.html"), None, id="host-value-error"),
         pytest.param(
             ValidationError.from_exception_data("Tool input", [{"type": "int_parsing", "input": "secret"}]),
             None,
@@ -1150,6 +1163,30 @@ async def test_guest_failure_details_surface_actionable_errors_and_refusals(
     assert "secret" not in result
     if mcp_error:
         assert "Input schema of 'fail':" in result
+
+
+@pytest.mark.asyncio
+async def test_guest_browser_keeps_file_access_errors_opaque(
+    authority: DetachedRequesterContext,
+    tmp_path: Path,
+) -> None:
+    """Browser argument help is guest-visible, but a missing file's resolved host path is not."""
+    browser = BrowserTools(authority.runtime_paths, tool_output_workspace_root=tmp_path)
+    with pytest.raises(ValueError, match="must be an existing file inside the agent workspace") as caught:
+        await browser.browser_control(action="open", paths=["missing.html"])
+    assert str(tmp_path.resolve() / "missing.html") in str(caught.value)
+
+    result = await _script_result(
+        f"""{_REFUSAL}
+print(refusal(lambda: tool('browser.browser_control', action='open'), 'accepted empty open'))
+refusal(lambda: tool('browser.browser_control', action='open', paths=['missing.html']), 'opened missing file')
+""",
+        authority,
+        adapt_toolkit(browser, key="browser"),
+    )
+    assert "targetUrl required for action=open" in result
+    assert "Result: Tool browser.browser_control failed or rejected its arguments" in result
+    assert str(tmp_path.resolve()) not in result
 
 
 @pytest.mark.asyncio
@@ -1413,8 +1450,8 @@ async def _matrix_runtime(tmp_path: Path, config: Config, agent_name: str) -> To
 @pytest.mark.usefixtures("monty")
 @pytest.mark.parametrize(
     "make_exception",
-    [partial(MCPToolCallError, "demo"), ValueError, DesktopRequestError, None],
-    ids=["mcp-exception", "value-error", "desktop-exception", "tool-failure"],
+    [partial(MCPToolCallError, "demo"), CallerSafeToolError, DesktopRequestError, None],
+    ids=["mcp-exception", "caller-safe-error", "desktop-exception", "tool-failure"],
 )
 async def test_guest_failures_mask_active_temporary_secrets(
     tmp_path: Path,

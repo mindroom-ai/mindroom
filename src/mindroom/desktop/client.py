@@ -36,12 +36,13 @@ if TYPE_CHECKING:
 
 
 class DesktopRequestError(RuntimeError):
-    """One remote desktop request failed before producing a valid result."""
+    """A failed desktop request; supply guest_message separately if diagnostics aren't caller-safe."""
 
-    def __init__(self, message: str, *, request_id: str | None = None) -> None:
+    def __init__(self, message: str, *, request_id: str | None = None, guest_message: str | None = None) -> None:
         super().__init__(message)
         self.request_id = request_id
         self.action_outcome = "unknown" if request_id is not None else "not_sent"
+        self.guest_message = message if guest_message is None else guest_message
 
 
 _HANDLE_ACTIONS = frozenset({"check_shell", "kill_shell"})
@@ -283,11 +284,13 @@ class DesktopResponseRouter:
                 msg = _timeout_message(command, timeout_seconds=timeout_seconds)
                 raise DesktopRequestError(msg, request_id=command.request_id) from exc
             except OlmToDeviceError as exc:
-                msg = (
-                    f"Desktop delivery failed: {exc}. The action outcome is unknown; do not repeat automatically. "
+                recovery = (
+                    "The action outcome is unknown; do not repeat automatically. "
                     f"Query request_status with request_id={command.request_id!r}."
                 )
-                raise DesktopRequestError(msg, request_id=command.request_id) from exc
+                msg = f"Desktop delivery failed: {exc}. {recovery}"
+                guest_msg = f"Desktop delivery failed. {recovery}"
+                raise DesktopRequestError(msg, request_id=command.request_id, guest_message=guest_msg) from exc
         finally:
             self._pending.pop(command.request_id, None)
             if not any(entry.target == target for entry in self._pending.values()):

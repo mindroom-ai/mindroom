@@ -60,7 +60,7 @@ from mindroom.tool_system.declarations import ToolManagedInitArg
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
-from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.tool_function import CallerSafeToolError, ToolValue
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.toolkit_builder import build_agent_toolkit
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
@@ -1114,6 +1114,30 @@ def _desktop_browser(
         device_id="DESKTOP",
         device_ed25519="fingerprint",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "error_type"),
+    [
+        ("Desktop control is disabled; this bridge is observe-only.", CallerSafeToolError),
+        ("Desktop provider could not open /Users/private/workspace/page.html", ValueError),
+    ],
+)
+async def test_desktop_browser_only_marks_known_policy_refusals_caller_safe(
+    monkeypatch: pytest.MonkeyPatch,
+    message: str,
+    error_type: type[ValueError],
+) -> None:
+    """A bridge policy refusal is safe to relay; other provider text is not opted in."""
+    request = AsyncMock(return_value=DesktopResponse("request", "session", ok=False, error=message))
+    tool = _desktop_browser(monkeypatch, request)
+
+    with pytest.raises(error_type) as caught:
+        await tool.browser_control(action="start")
+
+    assert type(caught.value) is error_type
+    assert str(caught.value) == message
 
 
 @pytest.mark.asyncio
