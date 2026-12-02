@@ -2386,7 +2386,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
 
             await self._enqueue_ready_in_another_room(alice, client)
             outcome = await asyncio.wait_for(gateway.recover_deliveries(), timeout=SETTLE_TIMEOUT_SECONDS)
-            assert outcome == RecoveryOutcome(recovered=1, failed=1)
+            assert outcome == RecoveryOutcome(recovered=1, failed=1, skipped_busy=1)
             assert outcome.failed_deliveries == {("$cause", DeliveryStage.FINAL)}
             assert (await _turn_row(alice, DeliveryStage.FINAL, "$ready")).acknowledged_event_id == "$ready-sent"
             assert await _turn_row(alice, DeliveryStage.FINAL) == busy

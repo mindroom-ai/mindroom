@@ -274,6 +274,7 @@ class AgentBot:
     _delivery_recovery_wake: asyncio.Event
     _delivery_projection_progress: asyncio.Event
     _delivery_projection_pass: int
+    _last_delivery_recovery_skipped_busy: bool
     _delivery_recovery_task: asyncio.Task[None] | None
     _next_handled_turn_cleanup_at: float
     _ingestion_session: DurableSync | None
@@ -342,6 +343,7 @@ class AgentBot:
         self._delivery_recovery_wake = asyncio.Event()
         self._delivery_projection_progress = asyncio.Event()
         self._delivery_projection_pass = 0
+        self._last_delivery_recovery_skipped_busy = False
         self._delivery_recovery_task = None
         # Jitter the first pass so bots started together do not all prune at once.
         self._next_handled_turn_cleanup_at = time.monotonic() + _HANDLED_TURN_CLEANUP_INTERVAL_SECONDS * (
@@ -898,7 +900,8 @@ class AgentBot:
         )
 
     def _reply_row_resolved(self, reply_id: str) -> None:
-        """Wake claims that waited for this reply's rows, and settle any debt its rows left."""
+        """Wake ingestion and claims waiting for this reply, and settle any debt its rows left."""
+        self._delivery_projection_progress.set()
         self._reply_runtime.claim_may_proceed(reply_id)
         self._settle_reply_debt_later(reply_id)
 
@@ -1571,6 +1574,7 @@ class AgentBot:
         except Exception:
             self.logger.exception("Delivery recovery failed")
             return False
+        self._last_delivery_recovery_skipped_busy = outcome.skipped_busy > 0
         if outcome.recovered:
             self.logger.info("Resent unacknowledged deliveries", deliveries=outcome.recovered)
         if not outcome.complete:
@@ -1606,7 +1610,8 @@ class AgentBot:
             self._schedule_delivery_recovery()
         await self._delivery_projection_progress.wait()
         self._delivery_projection_progress.clear()
-        return self._delivery_projection_pass > pass_before and self.accepting_work
+        # Source-only quiescence still allows recovery to project, but must retain unresolved input.
+        return self._delivery_projection_pass > pass_before and self._accepting_work and not self.ingestion_quiesced
 
     async def _run_scheduled_delivery_recovery(self) -> None:
         """Recover outbox debt without making Matrix receive progress wait."""
@@ -1615,8 +1620,10 @@ class AgentBot:
             while self._accepting_work:
                 self._delivery_recovery_wake.clear()
                 self._delivery_projection_progress.clear()
+                self._last_delivery_recovery_skipped_busy = False
                 complete = await self._recover_unacknowledged_matrix_deliveries()
-                self._delivery_projection_pass += 1
+                if not self._last_delivery_recovery_skipped_busy:
+                    self._delivery_projection_pass += 1
                 self._delivery_projection_progress.set()
                 if complete:
                     retry_delay = _DELIVERY_RECOVERY_RETRY_INITIAL_DELAY_SECONDS

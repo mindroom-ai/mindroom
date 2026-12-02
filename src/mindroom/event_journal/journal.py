@@ -958,9 +958,9 @@ def _snapshot_interactive_source(
         return
     target_event_id, _key = candidate
     membership_epoch = current_membership_epoch(transaction, principal_id, event.room_id)
-    oldest_question_event_id = None
+    text_prompt = None
     if target_event_id is None:
-        oldest_question_event_id = interactive_questions.oldest_open_text_prompt_id(
+        text_prompt = interactive_questions.oldest_open_text_prompt(
             transaction,
             principal_id,
             room_id=event.room_id,
@@ -974,13 +974,19 @@ def _snapshot_interactive_source(
         membership_epoch=membership_epoch,
         target_event_id=target_event_id,
         thread_id=event.thread_id,
-        oldest_question_event_id=oldest_question_event_id,
+        oldest_question_event_id=None if text_prompt is None else str(text_prompt["question_event_id"]),
     ):
         if allow_unresolved_prompt_delivery:
             return  # Admit the event without binding it to a possibly stale revision.
         msg = f"Matrix delivery projection is pending in room {event.room_id!r}"
         raise DeliveryProjectionPendingError(msg)
-    interactive_questions.snapshot_source_candidate(transaction, principal_id, event, candidate)
+    interactive_questions.snapshot_source_candidate(
+        transaction,
+        principal_id,
+        event,
+        candidate,
+        text_prompt=text_prompt,
+    )
 
 
 def _project_with_redactions(

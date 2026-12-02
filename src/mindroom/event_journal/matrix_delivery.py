@@ -54,6 +54,7 @@ class RecoveryOutcome:
     recovered: int
     failed: int
     failed_deliveries: frozenset[tuple[str, DeliveryStage]] = field(default_factory=frozenset, compare=False)
+    skipped_busy: int = 0
 
     @property
     def complete(self) -> bool:
@@ -84,6 +85,7 @@ class _FlushOutcome:
     retry_required: bool = False
     blocked_by_initial: bool = False
     reply_effects: tuple[PostCommitEffect, ...] = ()
+    skipped_busy: bool = False
 
 
 @dataclass(slots=True)
@@ -759,7 +761,7 @@ class MatrixDeliveryWorker:
         lock_key = delivery.delivery_id if reply_id is None else _reply_lock_key(reply_id)
         lock = self._delivery_lock(lock_key)
         if lock.locked():
-            return _FlushOutcome(event_id=None, retry_required=True)
+            return _FlushOutcome(event_id=None, retry_required=True, skipped_busy=True)
         async with lock:
             if reply_id is not None and not await self._flush_reply_rows(
                 reply_id,
@@ -798,6 +800,7 @@ class MatrixDeliveryWorker:
         """
         cancellation = _DeliveryPass(self.process_shutdown_requested, for_recovery=True)
         recovered = 0
+        skipped_busy = 0
         failed_deliveries = cancellation.failed_deliveries
         # A failure leaves the row unacknowledged, so it stays in the query's
         # window. Filtering it in memory is not enough: a whole page of
@@ -811,6 +814,7 @@ class MatrixDeliveryWorker:
                     recovered=recovered,
                     failed=len(failed_deliveries),
                     failed_deliveries=frozenset(failed_deliveries),
+                    skipped_busy=skipped_busy,
                 )
             cursor = (batch[-1].created_at_ns, batch[-1].delivery_id, batch[-1].stage.value)
             for delivery in batch:
@@ -844,6 +848,7 @@ class MatrixDeliveryWorker:
                 if sent is None:
                     if outcome.retry_required:
                         failed_deliveries.add((delivery.delivery_id, delivery.stage))
+                        skipped_busy += int(outcome.skipped_busy)
                         continue
                     # The row was retired, permanently failed, or superseded.
                     # Nothing remains for a later recovery pass.

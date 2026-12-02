@@ -405,13 +405,15 @@ def has_open_text_prompt(
     )
 
 
-def _oldest_open_text_prompt(
+def oldest_open_text_prompt(
     transaction: Transaction,
     principal_id: str,
+    *,
     room_id: str,
     thread_id: str | None,
     membership_epoch: int,
 ) -> Row | None:
+    """Load the prompt a numeric answer would select in this membership."""
     return transaction.fetchone(
         _OPEN_TEXT_PROMPTS
         + " AND iq.principal_id = ? AND vm.membership_epoch = ? "
@@ -421,44 +423,25 @@ def _oldest_open_text_prompt(
     )
 
 
-def oldest_open_text_prompt_id(
-    transaction: Transaction,
-    principal_id: str,
-    *,
-    room_id: str,
-    thread_id: str | None,
-    membership_epoch: int,
-) -> str | None:
-    """Return the prompt a numeric answer would select in this membership."""
-    row = _oldest_open_text_prompt(transaction, principal_id, room_id, thread_id, membership_epoch)
-    return None if row is None else str(row["question_event_id"])
-
-
 def _snapshot_text_candidate(
     transaction: Transaction,
     principal_id: str,
     event: InboundEvent,
     selection_key: str,
+    question_row: Row | None,
 ) -> None:
     """Snapshot one numeric answer's oldest prompt, if any."""
+    if question_row is None or (selection := _selection_from_row(question_row, selection_key)) is None:
+        return
     source = transaction.fetchone(
         """
-        SELECT membership_epoch
+        SELECT 1 AS present
         FROM journal_events
         WHERE principal_id = ? AND event_id = ? AND state = ?
         """,
         (principal_id, event.event_id, PENDING_STATE),
     )
     if source is None:
-        return
-    question_row = _oldest_open_text_prompt(
-        transaction,
-        principal_id,
-        event.room_id,
-        event.thread_id,
-        int(source["membership_epoch"]),
-    )
-    if question_row is None or (selection := _selection_from_row(question_row, selection_key)) is None:
         return
     _snapshot_selection(
         transaction,
@@ -474,11 +457,13 @@ def snapshot_source_candidate(
     principal_id: str,
     event: InboundEvent,
     candidate: tuple[str | None, str],
+    *,
+    text_prompt: Row | None,
 ) -> None:
     """Freeze the visible prompt for an eligible source."""
     target, key = candidate
     if target is None:
-        _snapshot_text_candidate(transaction, principal_id, event, key)
+        _snapshot_text_candidate(transaction, principal_id, event, key, text_prompt)
     else:
         _snapshot_reaction_candidate(transaction, principal_id, event, target, key)
 

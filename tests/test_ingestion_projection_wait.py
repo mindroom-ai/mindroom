@@ -14,10 +14,16 @@ import pytest
 from nio import TimelineEventProvenance
 from nio.durable import RecordKind, SyncBatch, SyncRecord
 
+from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.event_journal import DeliveryStage
 from mindroom.event_journal.identity import journal_principal_id
-from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
+from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker, RecoveryOutcome
+from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch, run_ingestion_pump
+from mindroom.reply_lifecycle import ReplyState
+from mindroom.reply_presentation import Presentation
+from mindroom.reply_scope import terminal_write
+from tests.reply_span_helpers import reply_span
 from tests.test_bot_ready_hook import _agent_bot
 from tests.test_durable_ingestion_admission import ACCOUNT as ACCOUNT_ID
 from tests.test_durable_ingestion_admission import ROOM as ROOM_ID
@@ -435,6 +441,102 @@ async def test_bot_projection_wait_reuses_recovery_and_shields_pump_cancellation
             waiting.cancel()
             with suppress(asyncio.CancelledError):
                 await waiting
+
+
+@pytest.mark.asyncio
+async def test_recovery_skip_waits_for_the_live_prompt_edit_to_project(
+    journal_database: Callable[[], EventJournalStore],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A live ACK must wake the pump without waiting for recovery to retry.
+    monkeypatch.setattr("mindroom.bot._DELIVERY_RECOVERY_RETRY_INITIAL_DELAY_SECONDS", 30.0)
+    bot = _agent_bot(tmp_path)
+    monkeypatch.setattr(bot, "_settle_reply_debt_later", lambda _reply_id: None)
+    principal, edit, batch = await _projection_case(journal_database(), attempt_edit=False)
+    session = ScriptedSession([batch])
+    observing, release, rechecked = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    outcomes: list[RecoveryOutcome] = []
+
+    async def observe(_delivery: MatrixDelivery, event_id: str) -> tuple[ProjectedEvent, ...]:
+        observing.set()
+        await release.wait()
+        return (projection(event_id, sender=ACCOUNT_ID, ts=2_500, content=edit),)
+
+    worker = MatrixDeliveryWorker(
+        store=principal,
+        send=AsyncMock(return_value="$edit-event"),
+        observe_delivered=observe,
+        reply_row_resolved=bot._reply_row_resolved,
+    )
+
+    async def recover() -> RecoveryOutcome:
+        outcome = await worker.recover()
+        outcomes.append(outcome)
+        return outcome
+
+    async def wait_for_projection() -> bool:
+        if outcomes:
+            rechecked.set()
+        return await bot._wait_for_delivery_projection()
+
+    async def wait_for_work() -> None:
+        rechecked.set()
+        await session.wait_for_work()
+
+    async def deliver() -> None:
+        async with reply_span(
+            principal,
+            source_event_id="$turn",
+            room_id=ROOM_ID,
+            placeholder_event_id="$prompt",
+        ) as handle:
+            await worker.deliver_reply_row(
+                ReplyRowRequest(
+                    reply_id=handle.reply_id,
+                    span_id=handle.span_id,
+                    decide=terminal_write(handle, Presentation(), state=ReplyState.COMPLETED).decide,
+                    stage=DeliveryStage.FINAL,
+                ),
+                PreparedReplyRow(payload=edit),
+                on_enqueued=lambda row: handle.note(row.applied),
+            )
+
+    async def pump() -> None:
+        await observing.wait()
+        await run_ingestion_pump(
+            session,
+            principal,
+            account_id=ACCOUNT_ID,
+            wait_for_work=wait_for_work,
+            wake_semantic_dispatch=lambda: None,
+            wait_for_delivery_projection=wait_for_projection,
+        )
+
+    monkeypatch.setattr(DeliveryGateway, "recover_deliveries", AsyncMock(side_effect=recover))
+    live, pumping = asyncio.create_task(deliver()), asyncio.create_task(pump())
+    try:
+        await asyncio.wait_for(rechecked.wait(), timeout=5)
+        assert session.acked == []
+        [outcome] = outcomes
+        assert outcome.skipped_busy == 1
+        assert not outcome.complete
+
+        release.set()
+        await asyncio.wait_for(session.idle.wait(), timeout=5)
+        selection = await principal.claim_interactive_reaction(source_event_id="$reaction")
+        assert selection is not None
+        assert selection.selected_value == "new"
+    finally:
+        release.set()
+        pumping.cancel()
+        with suppress(asyncio.CancelledError):
+            await pumping
+        await asyncio.wait_for(live, timeout=5)
+        bot._runtime_view.begin_draining()
+        bot._delivery_recovery_wake.set()
+        if bot._delivery_recovery_task is not None:
+            await asyncio.wait_for(bot._delivery_recovery_task, timeout=5)
 
 
 @pytest.mark.asyncio
