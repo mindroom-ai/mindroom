@@ -89,10 +89,10 @@ def test_browser_wire_scheduling_key_fails_closed(
 
 
 @pytest.mark.asyncio
-async def test_router_keeps_same_tab_observations_and_global_requests_exclusive(
+async def test_router_allows_same_tab_reads_but_keeps_same_tab_input_and_global_requests_exclusive(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Tabs can overlap, but two reads of one tab cannot and journal receipts can still get through."""
+    """Compatible helpers queue explicit same-tab reads, but overlapping input still conflicts."""
     client = FakeClient()
     router = DesktopResponseRouter(client)
     entered = asyncio.Event()
@@ -105,26 +105,41 @@ async def test_router_keeps_same_tab_observations_and_global_requests_exclusive(
         if command.request_id == "first":
             entered.set()
         else:
-            router.on_to_device_event(_event(DesktopResponse(command.request_id, command.session_id, True)))
+            router.on_to_device_event(
+                _event(
+                    DesktopResponse(
+                        command.request_id,
+                        command.session_id,
+                        True,
+                        result={"parallel_explicit_targets": True},
+                    ),
+                ),
+            )
 
     monkeypatch.setattr("mindroom.desktop.client.send_encrypted_to_device", send)
 
-    def snapshot(request_id: str, target: str) -> DesktopCommand:
+    def browser_read(request_id: str, target: str, action: str = "snapshot") -> DesktopCommand:
         return replace(
             _command(request_id=request_id, action="browser_observe"),
-            parameters={
-                "browser_action": "snapshot",
-                "browser_parameters": {"targetId": target},
-            },
+            parameters={"browser_action": action, "browser_parameters": {"targetId": target}},
         )
 
+    same_tab_input = replace(
+        _command(request_id="navigate", action="browser_control"),
+        parameters={
+            "browser_action": "navigate",
+            "browser_parameters": {"targetId": " a ", "targetUrl": "https://example.org/"},
+        },
+    )
+
     async with asyncio.timeout(3), asyncio.TaskGroup() as group:
-        task = group.create_task(router.request(TARGET, snapshot("first", "a"), timeout_seconds=2))
+        task = group.create_task(router.request(TARGET, browser_read("first", "a"), timeout_seconds=2))
         await entered.wait()
-        for conflict in (snapshot("same", " a "), _command(action="list_apps")):
+        for conflict in (same_tab_input, _command(action="list_apps")):
             with pytest.raises(DesktopRequestError, match="already in progress"):
                 await router.request(TARGET, conflict, timeout_seconds=1)
-        assert (await router.request(TARGET, snapshot("different", "b"), timeout_seconds=1)).ok
+        assert (await router.request(TARGET, browser_read("same", " a ", "screenshot"), timeout_seconds=1)).ok
+        assert (await router.request(TARGET, browser_read("different", "b"), timeout_seconds=1)).ok
         assert (await router.request(TARGET, _command(action="request_status"), timeout_seconds=1)).ok
         assert not task.done()
         router.on_to_device_event(_event(DesktopResponse("first", "session-1", True)))

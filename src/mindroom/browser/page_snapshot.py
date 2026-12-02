@@ -80,6 +80,7 @@ class PendingDialog:
 
     accept: bool
     prompt_text: str | None
+    may_answer: Callable[[], bool] | None = None
 
 
 @dataclass(slots=True)

@@ -75,16 +75,19 @@ if TYPE_CHECKING:
 TAB_TITLE_TIMEOUT_SECONDS = 2.0
 
 
-async def _answer_pending_dialog(dialog: Dialog, behavior: PendingDialog) -> None:
+async def _answer_pending_dialog(tab: BrowserTabState, dialog: Dialog, behavior: PendingDialog) -> None:
+    if behavior.may_answer is not None and not behavior.may_answer():
+        record_active_dialog(tab, dialog)
+        return
     if behavior.accept:
         await (dialog.accept(behavior.prompt_text) if behavior.prompt_text is not None else dialog.accept())
         return
     await dialog.dismiss()
 
 
-async def _answer_pending_dialog_safe(dialog: Dialog, behavior: PendingDialog) -> None:
+async def _answer_pending_dialog_safe(tab: BrowserTabState, dialog: Dialog, behavior: PendingDialog) -> None:
     with suppress(Exception):
-        await _answer_pending_dialog(dialog, behavior)
+        await _answer_pending_dialog(tab, dialog, behavior)
 
 
 async def _dismiss_then_close_cdp(tab: BrowserTabState, active: ActiveDialog) -> None:
@@ -97,7 +100,7 @@ def _on_page_dialog(tab: BrowserTabState, dialog: Dialog) -> None:
         record_active_dialog(tab, dialog)
         return
     tab.pending_dialog = None
-    spawn_dialog_task(_answer_pending_dialog_safe(dialog, behavior))
+    spawn_dialog_task(_answer_pending_dialog_safe(tab, dialog, behavior))
 
 
 def _on_page_dialog_closed(tab: BrowserTabState, dialog: Dialog) -> None:
@@ -375,7 +378,7 @@ async def handle_dialog(tab: BrowserTabState, dialog: Dialog) -> None:
         record_active_dialog(tab, dialog)
         return
     tab.pending_dialog = None
-    await _answer_pending_dialog(dialog, behavior)
+    await _answer_pending_dialog(tab, dialog, behavior)
 
 
 async def resolve_dialog_and_settle(
@@ -391,9 +394,15 @@ async def resolve_dialog_and_settle(
     return resolved
 
 
-def arm_dialog(tab: BrowserTabState, *, accept: bool, prompt_text: str | None) -> None:
+def arm_dialog(
+    tab: BrowserTabState,
+    *,
+    accept: bool,
+    prompt_text: str | None,
+    may_answer: Callable[[], bool] | None = None,
+) -> None:
     """Arm how the next browser dialog on one tab should be handled."""
-    tab.pending_dialog = PendingDialog(accept=accept, prompt_text=prompt_text)
+    tab.pending_dialog = PendingDialog(accept=accept, prompt_text=prompt_text, may_answer=may_answer)
 
 
 __all__ = [

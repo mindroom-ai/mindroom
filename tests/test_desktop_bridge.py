@@ -59,7 +59,7 @@ from mindroom.desktop.command_journal import (
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media
-from mindroom.desktop.os_safety import EscapeInterruptMonitor
+from mindroom.desktop.os_safety import DisplaySleepAssertion, EscapeInterruptMonitor
 from mindroom.desktop.protocol import (
     DESKTOP_COMMAND_EVENT_TYPE,
     DESKTOP_SHELL_PROTOCOL_VERSION,
@@ -101,6 +101,7 @@ from tests.test_desktop_accessibility import _fake_mac_backend
 from tests.test_desktop_local_browser import (
     _FakeBrowser,
     _FakeContext,
+    _FakePage,
     _FakePlaywrightManager,
     _install_public_url_validator,
 )
@@ -1826,7 +1827,7 @@ async def test_browser_executor_admits_staggered_tabs_but_never_crosses_a_global
         async with asyncio.timeout(3):
             await bridge.on_to_device_event(_event(first))
             await entered.wait()
-            await bridge.on_to_device_event(_event(_browser_command("snapshot", 2, "tab-a")))
+            await bridge.on_to_device_event(_event(_browser_command("screenshot", 2, "tab-a")))
             await bridge.on_to_device_event(_event(_browser_command("snapshot", 3, "tab-b")))
             assert (await replies.get()).request_id == "request-3"
             await bridge.on_to_device_event(_event(_command("list_apps", request_id="barrier", sequence=4)))
@@ -2058,6 +2059,148 @@ async def test_browser_esc_recovers_from_empty_tabs_but_requires_snapshot_if_a_t
         with suppress(asyncio.CancelledError):
             await runner
         await bridge.stop()
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fence", ["stop", "escape", "regrant"])
+async def test_prearmed_browser_dialog_uses_live_control_at_dispatch(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fence: str,
+) -> None:
+    """A dialog response must still have the authority that armed it when actually sent."""
+
+    class Monitor(EscapeInterruptMonitor):
+        def start(self) -> bool:
+            return True
+
+        def stop(self, *, wait: bool = False) -> None:
+            del wait
+
+    page = _FakePage()
+    manager = _FakePlaywrightManager(profile_context=_FakeContext([page]))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+    browser = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    bridge = DesktopBridge(
+        object(),
+        FakeProvider(),
+        _policy(allow_control=True, browser_enabled=True),
+        browser,
+        clock=lambda: NOW_SECONDS,
+        escape_monitor_factory=Monitor,
+        display_sleep_assertion=DisplaySleepAssertion(create_assertion=lambda _reason: None),
+    )
+    try:
+        started = await browser.execute("start", {})
+        target = str(started.payload["activeTargetId"])
+        for sequence in (1, 2):
+            await _handle(
+                bridge,
+                _event(
+                    _command(
+                        "browser_control",
+                        request_id=f"arm-{sequence}",
+                        sequence=sequence,
+                        parameters={
+                            "browser_action": "dialog",
+                            "browser_parameters": {"targetId": target, "accept": True, "promptText": "fixture-answer"},
+                        },
+                    ),
+                ),
+            )
+            assert _response(transport).result["armed"] is True
+            dialog = SimpleNamespace(
+                type="prompt",
+                message="Fixture prompt",
+                default_value="",
+                accept=AsyncMock(),
+                dismiss=AsyncMock(),
+            )
+            if sequence == 1 or fence != "escape":
+                page.emit("dialog", dialog)
+            if sequence == 1:
+                await asyncio.sleep(0)
+                dialog.accept.assert_awaited_once_with("fixture-answer")
+                page.emit("dialogclosed", dialog)
+                continue
+            if fence == "stop":
+                await bridge.stop()
+            elif fence == "escape":
+                with bridge._active_control_scope(controller_journal_key(CONTROLLER), "browser_setup"):
+                    bridge._on_physical_escape()
+                await _handle(bridge, _event(_browser_command("snapshot", 3, target)))
+                assert _response(transport).ok
+                page.emit("dialog", dialog)  # Re-observation must not resurrect old consent.
+            else:
+                bridge.revoke_local_control()
+                bridge.grant_local_control(60)
+            await asyncio.sleep(0)
+            dialog.accept.assert_not_awaited()
+            dialog.dismiss.assert_not_awaited()
+            tab = browser.registry.tabs[target]
+            assert tab.active_dialog is not None
+            assert tab.active_dialog.dialog is dialog
+            page.emit("dialogclosed", dialog)  # The human can still dismiss it in the browser.
+            assert tab.active_dialog is None
+    finally:
+        await bridge.stop()
+        await browser.close()
+        bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_stop_access_drains_stalled_open_validation_with_no_browser_dispatch(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """URL validation consumes the existing open budget without turning a refusal into unknown input."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def validate(url: str) -> str:
+        entered.set()
+        await release.wait()
+        return url
+
+    browser = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path, call_timeout_seconds=1)
+    open_tab = AsyncMock(side_effect=AssertionError("browser setup must not run"))
+    monkeypatch.setattr(browser, "validate_url", validate)
+    monkeypatch.setattr(browser, "open_tab", open_tab)
+    bridge = DesktopBridge(
+        object(),
+        FakeProvider(),
+        _policy(allow_control=True, browser_enabled=True),
+        browser,
+        clock=lambda: NOW_SECONDS,
+        display_sleep_assertion=DisplaySleepAssertion(create_assertion=lambda _reason: None),
+    )
+    command = _command(
+        "browser_control",
+        parameters={
+            "browser_action": "open",
+            "browser_parameters": {"targetUrl": "https://example.org/"},
+        },
+    )
+    active = asyncio.create_task(_handle(bridge, _event(command)))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        stopped = asyncio.create_task(bridge.stop())
+        done, _ = await asyncio.wait({stopped}, timeout=3)
+        assert stopped in done, "URL validation outlived the browser setup deadline"
+        await stopped
+        await active
+        response = _response(transport)
+        assert not response.ok
+        assert "did not finish within 1 seconds" in (response.error or "")
+        assert "action_outcome" not in response.result
+        open_tab.assert_not_awaited()
+    finally:
+        release.set()
+        await active
+        await bridge.stop()
+        await browser.close()
         bridge.close()
 
 

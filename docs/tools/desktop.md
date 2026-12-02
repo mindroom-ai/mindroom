@@ -267,11 +267,13 @@ Localhost and loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
 
 For independent browser calls in a parallel tool batch, list tabs first with `browser_read(action="tabs", target="desktop")`, then pass a different explicit `targetId` to each call.
-Keep calls on the same tab in order, including snapshots and actions that use their refs, and run tab or browser lifecycle commands, resize, evaluate, and native desktop actions separately.
+A compatible helper queues explicit reads of the same tab in arrival order; for example, you can submit a snapshot and screenshot together, but the helper runs them one at a time.
+Wait for each reply before sending input on that tab, including actions that use snapshot refs. Run tab or browser lifecycle commands, resize, evaluate, and native desktop actions separately.
 On a helper that does not advertise `parallel_explicit_targets: true`, send browser calls one at a time or update the helper.
 Sequential `navigate` and `act` calls select the tab they use as the default, but overlapping calls have no guaranteed completion order; after a parallel batch, keep passing `targetId` or `focus` the tab before sending a call without a target.
 If physical `Esc` interrupts a browser action, wait for the interrupted calls to return and take a fresh browser snapshot before resuming (or list tabs if no tab is open); a browser-side effect may already have happened, so do not retry it automatically.
 Esc also blocks further input during browser startup or tab setup, but lets the helper settle that setup within its existing browser timeout.
+A pre-armed JavaScript dialog answer only runs under the same live control grant. Esc, revoke, and Stop Access invalidate the answer; if the tab stays open, you can handle the dialog yourself.
 
 ## Security Model
 

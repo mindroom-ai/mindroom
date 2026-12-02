@@ -244,7 +244,7 @@ class _PendingDesktopResponse:
                     parallel
                     and self.browser_target is not None
                     and browser_target is not None
-                    and self.browser_target != browser_target
+                    and (self.browser_target != browser_target or actions == {"browser_observe"})
                 )
         return _actions_conflict(self.action, self.handle, action, handle)
 

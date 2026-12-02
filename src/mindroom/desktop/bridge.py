@@ -450,6 +450,8 @@ class DesktopBridge:
             if not self._escape_kill_switch_armed:
                 return
             self._user_interrupted_event.set()
+            # Keep the leases but invalidate dialog consent, even after re-observation clears the latch.
+            self._control_grants = {key: replace(grant) for key, grant in self._control_grants.items()}
             for operation, key in self._active_controls.items():
                 if isinstance(operation, asyncio.Task) and self._accepting and key not in self._interrupted_controllers:
                     operation.get_loop().call_soon_threadsafe(operation.cancel, _BROWSER_ESCAPE)
@@ -1709,6 +1711,25 @@ class DesktopBridge:
                     self._interrupted_controllers.discard(controller_key)
         return _Execution({**result.payload, PARALLEL_EXPLICIT_TARGETS: True}, browser_image=result.image)
 
+    def _browser_dialog_guard(self, command: DesktopCommand, controller_key: str) -> Callable[[], bool]:
+        """Bind a deferred reply to the same live local grant that armed it."""
+        with self._control_lock:
+            armed_grant = self._control_grants.get(controller_key)
+
+        def may_answer_dialog() -> bool:
+            with self._control_lock:
+                controller = self._controllers.get(controller_key)
+                return (
+                    self._accepting
+                    and armed_grant is not None
+                    and self._control_grants.get(controller_key) is armed_grant
+                    and self._grant_active(armed_grant)
+                    and controller is not None
+                    and controller.caller_allowed(command)
+                )
+
+        return may_answer_dialog
+
     async def _run_browser_control(
         self,
         browser: BrowserProvider,
@@ -1734,7 +1755,8 @@ class DesktopBridge:
             check_input()
             return result
 
-        token = BROWSER_INPUT_GUARD.set(BrowserInputGuard(check_input, lambda: not self._accepting))
+        may_answer = self._browser_dialog_guard(command, controller_key) if action == "dialog" else None
+        token = BROWSER_INPUT_GUARD.set(BrowserInputGuard(check_input, lambda: not self._accepting, may_answer))
         try:
             # These exclusive commands acquire handles under the provider's setup deadline.
             # Fence their next input, but do not cancel acquisition before the owner receives its handles.

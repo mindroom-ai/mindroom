@@ -59,6 +59,7 @@ class BrowserInputGuard:
 
     check: Callable[[], None]
     stopping: Callable[[], bool]
+    may_answer_dialog: Callable[[], bool] | None = None
 
 
 BROWSER_INPUT_GUARD: ContextVar[BrowserInputGuard | None] = ContextVar("desktop_browser_input_guard", default=None)
