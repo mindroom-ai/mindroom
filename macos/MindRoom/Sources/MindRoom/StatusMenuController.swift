@@ -110,7 +110,7 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
         } else if shellState != .askEachTime, let label = shellState.label {
             menu.addItem(disabledItem(label))
         }
-        if desktop.status.authority.controlAvailable {
+        if desktop.canRevokeControl {
             menu.addItem(actionItem("Revoke Computer Control", symbol: "hand.raised", action: #selector(revokeComputerControl)))
         }
         if desktop.status.isBridgeOnline, desktop.status.shell.hasRevocableWork {

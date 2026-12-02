@@ -38,7 +38,7 @@ struct DesktopPermissionStatus: Codable, Equatable {
 }
 
 struct DesktopControllerConfigStatus: Codable, Equatable {
-    let controllerKey: String
+    let controllerKey: String?
     let userID: String
     let deviceID: String
     let ed25519: String
@@ -66,7 +66,7 @@ struct DesktopConfigStatus: Codable, Equatable {
     let allowedAppIDs: [String]?
     var fileRoots: [String] = []
     var shellEnabled = false
-    var controllers: [DesktopControllerConfigStatus] = []
+    var controllers: [DesktopControllerConfigStatus]? = nil
 
     enum CodingKeys: String, CodingKey {
         case state, revision, enabled, controllers
@@ -94,7 +94,7 @@ extension DesktopConfigStatus {
         // Absent folder and shell fields mean those capabilities are off.
         fileRoots = try container.decodeIfPresent([String].self, forKey: .fileRoots) ?? []
         shellEnabled = try container.decodeIfPresent(Bool.self, forKey: .shellEnabled) ?? false
-        controllers = try container.decodeIfPresent([DesktopControllerConfigStatus].self, forKey: .controllers) ?? []
+        controllers = try container.decodeIfPresent([DesktopControllerConfigStatus].self, forKey: .controllers)
     }
 }
 

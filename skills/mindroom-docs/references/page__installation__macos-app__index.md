@@ -160,13 +160,14 @@ Optional browser settings and redacted diagnostics are in expandable sections; s
 
 ### Full Control of This Mac
 
-**Full control of this Mac**, at the top of **Computer access**, lets the paired agent see and use every app and the primary screen, with no expiry, the way Codex computer use works.
-Turning it on asks once for confirmation, naming the controller, requester, and agent, adds the primary screen to the saved apps if it is missing, makes MindRoom open at login, and starts access; the status reads **Full control** while it runs.
+**Full control of this Mac**, at the top of **Computer access**, lets the primary controller's allowed agents see and use every app and the primary screen with no expiry.
+Turning it on asks once for confirmation, names the primary controller's agents and shows all paired controllers and their allowlists, adds the primary screen to the saved apps if needed, makes MindRoom open at login, and starts access.
+The status reads **Full control** while the grant is live.
 If macOS needs approval for the login item, the app says so under the switch; allow it under System Settings > General > Login Items.
 While full control is on, **Settings** > **Open menu bar app at login** stays on and cannot be changed there.
 If the connection changes while the confirmation is open, full control is not turned on; review the connection and confirm again.
-At every later launch, including after a restart or reboot, MindRoom starts access by itself and grants full control again while the switch is on.
-The switch is a preference of the app on this Mac; the bridge itself never saves control.
+At later launches, including after a restart or reboot, MindRoom starts access by itself and grants full control again if it has consent for the unchanged pairing.
+MindRoom stores consent in macOS Keychain, bound to the signed and provisioned release; unsigned or unprovisioned builds cannot enable Full Control.
 
 Full control gives the agent your own authority over everything you can do at this Mac: Terminal, scripting apps, System Settings, password managers, and browsers and chat apps signed in as you.
 It does not add folder or shell access, which stay separate, and it never targets MindRoom's own app by name, though the agent can still click MindRoom's windows through the primary screen.
