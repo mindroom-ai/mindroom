@@ -86,10 +86,13 @@ def _text_lines_from_blocks(
     lines: list[str] = []
     for block in content_blocks:
         if isinstance(block, TextContent):
-            if comparison is not None and _mirrors_structured_content(block.text, comparison):
-                if structured_line is not None:
-                    lines.append(structured_line)
-                    structured_line = None
+            if (
+                structured_line is not None
+                and comparison is not None
+                and _mirrors_structured_content(block.text, comparison)
+            ):
+                lines.append(structured_line)
+                structured_line = None
             else:
                 lines.append(block.text)
         elif isinstance(block, EmbeddedResource):

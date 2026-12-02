@@ -86,10 +86,10 @@ def test_mcp_explicit_payload_requires_opt_in_at_projection(payload: dict[str, o
 
 
 def test_mirrored_structured_content_writes_one_json_document(tmp_path: Path) -> None:
-    """SDK-style pretty JSON mirrors stay out of the presentation and its redirected file."""
+    """A pretty JSON mirror is compacted, not repeated, in the presentation and redirected file."""
     payload = {"ok": True, "items": [{"name": "東京 ☕", "count": 1}]}
     mirror = TextContent(type="text", text=json.dumps(payload, indent=2, ensure_ascii=False))
-    result = tool_value_from_call_result("demo", CallToolResult(content=[mirror, mirror], structured_content=payload))
+    result = tool_value_from_call_result("demo", CallToolResult(content=[mirror], structured_content=payload))
 
     assert result.content == '{"items":[{"count":1,"name":"東京 ☕"}],"ok":true}'
     assert result.structured_content == payload
@@ -99,12 +99,14 @@ def test_mirrored_structured_content_writes_one_json_document(tmp_path: Path) ->
     assert json.loads((tmp_path / "result.json").read_text()) == payload
 
 
-def test_compact_mirror_stays_with_its_label() -> None:
-    """Replace the first mirror in place without moving other text blocks."""
-    parts = ["Current:", '{"count": 1}', "Forecast:", '{"count": 2}']
+@pytest.mark.parametrize("forecast_count", [1, 2])
+def test_compact_mirror_stays_with_its_label(forecast_count: int) -> None:
+    """Replace only the first mirror, leaving a later section intact even if its value also matches."""
+    forecast = json.dumps({"count": forecast_count})
+    parts = ["Current:", '{"count": 1}', "Forecast:", forecast]
     blocks: list[ContentBlock] = [TextContent(type="text", text=part) for part in parts]
     result = tool_value_from_call_result("demo", CallToolResult(content=blocks, structured_content={"count": 1}))
-    assert result.content.split("\n\n") == ["Current:", '{"count":1}', "Forecast:", '{"count": 2}']
+    assert result.content.split("\n\n") == ["Current:", '{"count":1}', "Forecast:", forecast]
 
 
 def test_structured_json_is_decoded_once_for_multiple_text_blocks(monkeypatch: pytest.MonkeyPatch) -> None:

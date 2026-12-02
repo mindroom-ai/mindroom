@@ -157,7 +157,7 @@ class DynamicToolsToolkit(Toolkit):
         if self._code_mode_offered is not None and self._code_mode_offered():
             usage += (
                 " For multi-step, batched, or large-output workflows with Code Mode-compatible tools,"
-                " prefer one code_mode snippet; use search_tools() inside the snippet for the guest's tool names."
+                " prefer one code_mode snippet; use search_tools(query) inside the snippet for the guest's tool names."
             )
         if any_stubbed:
             usage += (
