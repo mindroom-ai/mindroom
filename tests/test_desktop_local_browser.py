@@ -1870,20 +1870,22 @@ async def test_real_chromium_cdp_open_background_preserves_tab1_active_and_focus
         await tcp_server.wait_closed()
 
 
-@pytest.mark.asyncio
-async def test_real_chromium_cdp_background_tab_scrolled_oopif_first_click_and_modal_block(
-    tmp_path: Path,
-) -> None:
-    """Real Chromium (--headless=new CDP mode): background tab scrolled to cross-site OOPIF delivers first click directly and honors parent modal obstruction."""
+@asynccontextmanager
+async def _bg_oopif_fixture_servers() -> AsyncIterator[int]:
+    """Serve a cross-site (localhost inside 127.0.0.1) below-the-fold OOPIF fixture and yield the parent HTTP port."""
     child_html = """<!doctype html><html><head><title>OOPIF Child</title><style>
       body { margin: 0; padding: 0; }
       #inner-btn { position: absolute; left: 20px; top: 20px; width: 140px; height: 40px; }
-      #inner-input { position: absolute; left: 20px; top: 80px; width: 140px; height: 30px; }
+      #inner-input { position: absolute; left: 20px; top: 75px; width: 140px; height: 30px; }
+      #inner-hover { position: absolute; left: 20px; top: 120px; width: 140px; height: 36px; }
     </style></head><body>
       <button id="inner-btn" type="button">Inner Action</button>
       <input id="inner-input" type="text" aria-label="Inner Input" />
+      <button id="inner-hover" type="button">Inner Hover</button>
       <script>
         window.__innerClicks = 0;
+        window.__innerHovers = 0;
+        window.__hoverSpurious = [];
         window.__events = [];
         const btn = document.getElementById("inner-btn");
         btn.addEventListener("click", (e) => {
@@ -1900,6 +1902,13 @@ async def test_real_chromium_cdp_background_tab_scrolled_oopif_first_click_and_m
           e.preventDefault();
           window.__events.push({ type: "contextmenu", trusted: e.isTrusted, button: e.button });
         });
+        const hoverBtn = document.getElementById("inner-hover");
+        hoverBtn.addEventListener("mouseover", (e) => {
+          if (e.isTrusted) window.__innerHovers += 1;
+        });
+        for (const ev of ["mousedown", "mouseup", "pointerdown", "pointerup", "click"]) {
+          hoverBtn.addEventListener(ev, () => { window.__hoverSpurious.push(ev); });
+        }
       </script>
     </body></html>"""
 
@@ -1932,72 +1941,93 @@ async def test_real_chromium_cdp_background_tab_scrolled_oopif_first_click_and_m
         0,
     )
     try:
-        parent_port = parent_server.sockets[0].getsockname()[1]
-        async with _real_cdp_chromium(tmp_path, f"http://127.0.0.1:{parent_port}/tab1", name="bg-oopif") as provider:
-            tab1 = next(iter(provider.registry.tabs.values()))
-            assert await _wait_for_visibility(tab1.page, "visible") == "visible"
-
-            bg_open = await provider.execute("open", {"targetUrl": f"http://127.0.0.1:{parent_port}/"})
-            target_id = str(bg_open.payload["targetId"])
-            snap_text = str(bg_open.payload["snapshot"])
-            tab2 = provider.registry.tabs[target_id]
-            assert await _wait_for_visibility(tab2.page, "hidden") == "hidden"
-
-            btn_ref = _ref_for_snapshot_name(snap_text, "Inner Action")
-            input_ref = _ref_for_snapshot_name(snap_text, "Inner Input")
-            assert tab2.ref_targets[btn_ref].is_oopif is True
-            oopif_frame = next(frame for frame in tab2.page.frames if "localhost" in frame.url)
-
-            # 1. Very first click into below-the-fold OOPIF succeeds without dropping or hitting parent decoy.
-            await provider.execute(
-                "act",
-                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": btn_ref}},
-            )
-            assert await oopif_frame.evaluate("() => window.__innerClicks") == 1
-            assert await tab2.page.evaluate("() => window.__decoyClicks") == 0
-            assert await tab1.page.evaluate("() => document.visibilityState") == "visible"
-            assert await tab2.page.evaluate("() => document.visibilityState") == "hidden"
-
-            # 2. Double-click, right-click, modifier-click, and text input focus work directly on OOPIF CDP.
-            for req in (
-                {"kind": "click", "ref": btn_ref, "doubleClick": True},
-                {"kind": "click", "ref": btn_ref, "button": "right"},
-                {"kind": "click", "ref": btn_ref, "modifiers": ["Alt", "Control", "Meta", "Shift"]},
-            ):
-                await provider.execute("act", {"targetId": target_id, "observation": "none", "request": req})
-            events = await oopif_frame.evaluate("() => window.__events")
-            assert any(ev.get("type") == "dblclick" and ev.get("trusted") is True for ev in events)
-            assert any(ev.get("type") == "contextmenu" and ev.get("trusted") and ev.get("button") == 2 for ev in events)
-            assert any(
-                ev.get("type") == "click"
-                and ev.get("trusted")
-                and ev.get("alt")
-                and ev.get("ctrl")
-                and ev.get("meta")
-                and ev.get("shift")
-                for ev in events
-            )
-
-            await provider.execute(
-                "act",
-                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": input_ref}},
-            )
-            assert await oopif_frame.evaluate("() => document.activeElement?.id") == "inner-input"
-            await tab2.page.keyboard.type("bg-oopif-ok")
-            assert await oopif_frame.evaluate("() => document.getElementById('inner-input').value") == "bg-oopif-ok"
-
-            # 3. Parent position:fixed modal covering the OOPIF still refuses the click with "obscured by".
-            clicks_before = await oopif_frame.evaluate("() => window.__innerClicks")
-            await tab2.page.evaluate("() => { document.getElementById('parent-modal').style.display = 'block'; }")
-            with pytest.raises(PlaywrightBrowserError, match=r"obscured by <div#parent-modal>"):
-                await provider.execute(
-                    "act",
-                    {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": btn_ref}},
-                )
-            assert await oopif_frame.evaluate("() => window.__innerClicks") == clicks_before
-            assert await tab2.page.evaluate("() => window.__modalClicks") == 0
+        yield parent_server.sockets[0].getsockname()[1]
     finally:
         parent_server.close()
         child_server.close()
         await parent_server.wait_closed()
         await child_server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_real_chromium_cdp_background_tab_scrolled_oopif_first_click_and_modal_block(
+    tmp_path: Path,
+) -> None:
+    """Real Chromium (--headless=new CDP mode): background tab scrolled to cross-site OOPIF delivers click and hover directly and honors parent modal obstruction."""
+    async with (
+        _bg_oopif_fixture_servers() as parent_port,
+        _real_cdp_chromium(tmp_path, f"http://127.0.0.1:{parent_port}/tab1", name="bg-oopif") as provider,
+    ):
+        tab1 = next(iter(provider.registry.tabs.values()))
+        assert await _wait_for_visibility(tab1.page, "visible") == "visible"
+
+        bg_open = await provider.execute("open", {"targetUrl": f"http://127.0.0.1:{parent_port}/"})
+        target_id = str(bg_open.payload["targetId"])
+        snap_text = str(bg_open.payload["snapshot"])
+        tab2 = provider.registry.tabs[target_id]
+        assert await _wait_for_visibility(tab2.page, "hidden") == "hidden"
+
+        btn_ref = _ref_for_snapshot_name(snap_text, "Inner Action")
+        input_ref = _ref_for_snapshot_name(snap_text, "Inner Input")
+        hover_ref = _ref_for_snapshot_name(snap_text, "Inner Hover")
+        assert tab2.ref_targets[btn_ref].is_oopif is True
+        assert tab2.ref_targets[hover_ref].is_oopif is True
+        oopif_frame = next(frame for frame in tab2.page.frames if "localhost" in frame.url)
+
+        async def _act(request: dict[str, Any]) -> None:
+            await provider.execute("act", {"targetId": target_id, "observation": "none", "request": request})
+
+        # 1. Very first click into below-the-fold OOPIF succeeds without dropping or hitting parent decoy.
+        await _act({"kind": "click", "ref": btn_ref})
+        assert await oopif_frame.evaluate("() => window.__innerClicks") == 1
+        assert await tab2.page.evaluate("() => window.__decoyClicks") == 0
+        assert await tab1.page.evaluate("() => document.visibilityState") == "visible"
+        assert await tab2.page.evaluate("() => document.visibilityState") == "hidden"
+
+        # 2. Double-click, right-click, modifier-click, and text input focus work directly on OOPIF CDP.
+        for req in (
+            {"kind": "click", "ref": btn_ref, "doubleClick": True},
+            {"kind": "click", "ref": btn_ref, "button": "right"},
+            {"kind": "click", "ref": btn_ref, "modifiers": ["Alt", "Control", "Meta", "Shift"]},
+        ):
+            await _act(req)
+        events = await oopif_frame.evaluate("() => window.__events")
+        assert any(ev.get("type") == "dblclick" and ev.get("trusted") is True for ev in events)
+        assert any(ev.get("type") == "contextmenu" and ev.get("trusted") and ev.get("button") == 2 for ev in events)
+        assert any(
+            ev.get("type") == "click"
+            and ev.get("trusted")
+            and ev.get("alt")
+            and ev.get("ctrl")
+            and ev.get("meta")
+            and ev.get("shift")
+            for ev in events
+        )
+
+        await _act({"kind": "click", "ref": input_ref})
+        assert await oopif_frame.evaluate("() => document.activeElement?.id") == "inner-input"
+        await tab2.page.keyboard.type("bg-oopif-ok")
+        assert await oopif_frame.evaluate("() => document.getElementById('inner-input').value") == "bg-oopif-ok"
+
+        # 3. Hover into the below-the-fold background OOPIF delivers trusted mouseover directly and fast.
+        await tab2.page.evaluate("() => window.scrollTo(0, 0)")
+        assert await oopif_frame.evaluate("() => window.__innerHovers") == 0
+        hover_started = time.monotonic()
+        await _act({"kind": "hover", "ref": hover_ref})
+        assert time.monotonic() - hover_started < 2.0
+        assert await oopif_frame.evaluate("() => window.__innerHovers") == 1
+        assert await oopif_frame.evaluate("() => document.getElementById('inner-hover').matches(':hover')") is True
+        assert await oopif_frame.evaluate("() => window.__hoverSpurious") == []
+        assert await tab1.page.evaluate("() => document.visibilityState") == "visible"
+        assert await tab2.page.evaluate("() => document.visibilityState") == "hidden"
+
+        # 4. Parent position:fixed modal covering the OOPIF refuses both click and hover with "obscured by".
+        clicks_before = await oopif_frame.evaluate("() => window.__innerClicks")
+        hovers_before = await oopif_frame.evaluate("() => window.__innerHovers")
+        await tab2.page.evaluate("() => { document.getElementById('parent-modal').style.display = 'block'; }")
+        for blocked_req in ({"kind": "click", "ref": btn_ref}, {"kind": "hover", "ref": hover_ref}):
+            with pytest.raises(PlaywrightBrowserError, match=r"obscured by <div#parent-modal>"):
+                await _act(blocked_req)
+        assert await oopif_frame.evaluate("() => window.__innerClicks") == clicks_before
+        assert await oopif_frame.evaluate("() => window.__innerHovers") == hovers_before
+        assert await tab2.page.evaluate("() => window.__modalClicks") == 0

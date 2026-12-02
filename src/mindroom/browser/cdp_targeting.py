@@ -63,7 +63,7 @@ _CDP_CLICK_PROBE_JS = (
     + DOM_POINTER_HELPERS_JS
     + """
   if (isInert(el)) return { status: "inert" };
-  if (isDisabled(el)) return { status: "disabled" };
+  if ((!opts || opts.requireEnabled !== false) && isDisabled(el)) return { status: "disabled" };
   let inSubframe = false;
   try { inSubframe = win !== win.top; } catch { inSubframe = true; }
   if (Boolean(opts && opts.isPlainLeft) && hiddenToggleKind() !== null) {
@@ -841,6 +841,20 @@ async def _dispatch_cdp_mouse_click(
         await _cdp_send(cdp, "Input.dispatchMouseEvent", {"type": "mouseReleased", "buttons": 0, **base})
 
 
+async def _dispatch_cdp_mouse_hover(cdp: CDPSession, x: float, y: float) -> None:
+    """Dispatch a trusted CDP mouse move directly on a target session without hidden-tab ack stalls."""
+    # Pipeline a no-button mouseReleased flush so hidden-tab OOPIFs deliver mouseMoved immediately instead of
+    # waiting 5s for Chromium's ack timeout, without firing mouseup/pointerup/click DOM events.
+    await asyncio.gather(
+        _cdp_send(cdp, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}),
+        _cdp_send(
+            cdp,
+            "Input.dispatchMouseEvent",
+            {"type": "mouseReleased", "x": x, "y": y, "button": "none", "buttons": 0},
+        ),
+    )
+
+
 async def _probe_click_target(
     page: Page,
     cdp: CDPSession,
@@ -849,6 +863,7 @@ async def _probe_click_target(
     oopif_frame: Frame | None,
     *,
     is_plain_left: bool,
+    require_enabled: bool = True,
     warm_cdp: WarmCDPSession | None = None,
 ) -> tuple[float, float] | None:
     await _scroll_node_into_view(cdp, backend_node_id, oopif_frame)
@@ -857,7 +872,7 @@ async def _probe_click_target(
             cdp,
             obj_id,
             _CDP_CLICK_PROBE_JS,
-            arguments=[{"value": {"isPlainLeft": is_plain_left}}],
+            arguments=[{"value": {"isPlainLeft": is_plain_left, "requireEnabled": require_enabled}}],
         )
         if not isinstance(probe, dict):
             msg = f"Could not inspect target {target.display_target or repr(target.ref)}"
@@ -1150,6 +1165,26 @@ async def dispatch_hover(
 ) -> None:
     """Hover over a resolved target using warm CDP targeting when available or Playwright locators."""
     if target.has_cdp_target:
+        if target.is_oopif:
+            assert target.backend_dom_node_id is not None
+            backend_node_id = target.backend_dom_node_id
+
+            async def _run_oopif_hover(oopif_cdp: CDPSession, oopif_frame: Frame | None) -> None:
+                coords = await _probe_click_target(
+                    page,
+                    oopif_cdp,
+                    target,
+                    backend_node_id,
+                    oopif_frame,
+                    is_plain_left=False,
+                    require_enabled=False,
+                    warm_cdp=warm_cdp,
+                )
+                assert coords is not None
+                await _dispatch_cdp_mouse_hover(oopif_cdp, coords[0], coords[1])
+
+            await _run_with_target_cdp(page, target, warm_cdp, _run_oopif_hover, retry_on_detach=False)
+            return
         cx, cy, _, _, _, _ = await _cdp_scroll_and_box(page, target, warm_cdp=warm_cdp)
         await page.mouse.move(cx, cy)
         return
