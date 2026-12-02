@@ -9,11 +9,15 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from mindroom.llm.provider import ModelIdentity
+from mindroom.llm.request_identity import v2_digest
 from mindroom.model_defaults import CODEX_GPT_ALIAS, CODEX_GPT_ENDPOINT
 from mindroom.providers.names import ROUTE_PROVIDERS, provider_route
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from mindroom.config.models import ModelConfig
+    from mindroom.llm.prompt_cache import SessionWarmKey
 
 # The prefixes of model ids as the Kimi Code and Codex CLI configs and LLM plugins write them, which the endpoints
 # do not take, and the Codex aliases of the slugs the Codex endpoint accepts.
@@ -38,4 +42,9 @@ def model_identity(model_config: ModelConfig, *, endpoint: str | None = None) ->
     return ModelIdentity(id=model_id, provider=ROUTE_PROVIDERS[route], endpoint=endpoint)
 
 
-__all__ = ["model_identity"]
+def session_warm_key(state_root: Path, entity: str, session: str, model: ModelConfig) -> SessionWarmKey:
+    """Partition warmth by configured route and store without opening a provider or retaining its raw options."""
+    return state_root, entity, session, model_identity(model), v2_digest(model.model_dump(mode="json", fallback=str))
+
+
+__all__ = ["model_identity", "session_warm_key"]

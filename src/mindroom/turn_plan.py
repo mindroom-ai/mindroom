@@ -11,8 +11,8 @@ from mindroom.agent_cli.minimal_mode_preflight import minimal_mode_problems
 from mindroom.agent_modes import resolve_agent_mode_override
 from mindroom.hooks import EVENT_TURN_RESOLVE_PLAN, TurnPlan, TurnPlanContext, TurnPromptCacheEstimate, emit_turn_plan
 from mindroom.judgment.cold_cache import idle_seconds_before_turn
-from mindroom.llm.prompt_cache import assess_idle_prompt_cache, session_warm_key
-from mindroom.providers.identity import model_identity
+from mindroom.llm.prompt_cache import assess_idle_prompt_cache
+from mindroom.providers.identity import session_warm_key
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.reply_turn.request import correlation_id_for_request
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -49,7 +49,7 @@ def _context(
         source_event_ids=request.sources.logical_source_event_ids,
         now=now,
         session_key=(
-            session_warm_key(storage.session_state_root, agent, session_id, model_identity(configured))
+            session_warm_key(storage.session_state_root, agent, session_id, configured)
             if configured is not None
             else None
         ),

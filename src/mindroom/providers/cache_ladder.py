@@ -44,13 +44,24 @@ def prompt_cache_control(*, extended_cache_time: bool) -> dict[str, str]:
     return cache_control
 
 
-def contains_cache_marker(value: object) -> bool:
-    """Return whether ``value`` holds an authored ``cache_control``, which turns the automatic markers off."""
-    if isinstance(value, Mapping):
-        return "cache_control" in value or any(contains_cache_marker(item) for item in value.values())
-    if isinstance(value, (list, tuple)):
-        return any(contains_cache_marker(item) for item in value)
-    return False
+def contains_cache_marker(body: object) -> bool:
+    """Check only wire positions that accept a cache marker, not tool arguments or input schemas."""
+    if not isinstance(body, Mapping):
+        return False
+
+    def marked_blocks(blocks: object) -> bool:
+        return isinstance(blocks, (list, tuple)) and any(has_cache_marker(block) for block in blocks)
+
+    messages = body.get("messages")
+    return (
+        body.get("cache_control") is not None
+        or marked_blocks(body.get("system"))
+        or marked_blocks(body.get("tools"))
+        or (
+            isinstance(messages, (list, tuple))
+            and any(marked_blocks(message.get("content")) for message in messages if isinstance(message, Mapping))
+        )
+    )
 
 
 def has_cache_marker(block: object) -> bool:

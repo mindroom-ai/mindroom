@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from mindroom.history.compaction import CompactionCommitGuard
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import ResolvedHistorySettings
+    from mindroom.llm.messages import Message
     from mindroom.llm.usage import HelperUsage
     from mindroom.message_target import MessageTarget
 
@@ -78,6 +79,17 @@ class _PingAnchor(NamedTuple):
     answer_id: str
     request_identity: str
     cache_routing: str
+
+
+def _ping_anchor(key: _CandidateKey, answer: Message | None) -> _PingAnchor | None:
+    if answer is None:
+        return None
+    stamp, route = answer.meta.request_identity, answer.meta.cache_routing
+    return (
+        _PingAnchor(key, answer.id, stamp, route)
+        if stamp and route and is_v2_stamp(stamp) and is_v2_stamp(route)
+        else None
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,22 +304,20 @@ class IdleCompactionService:
             if compaction_active and idle is not None
             else None
         )
-        anchor = None
-        pings_sent = 0
-        keep_warm_window = None
-        if keep_warm_active and (answer := latest_idle_answer(runs)) is not None:
-            stamp, route = answer.meta.request_identity, answer.meta.cache_routing
-            if stamp and route and is_v2_stamp(stamp) and is_v2_stamp(route):
-                anchor = _PingAnchor(key, answer.id, stamp, route)
-                pings_sent = self._ping_progress.get(anchor, 0)
-                if anchor in self._ping_progress:
-                    self._ping_progress.move_to_end(anchor)
-                if (
-                    pings_sent is not None
-                    and pings_sent < effective_cap
-                    and cached_anchor_tokens(answer) >= keep_warm_cfg.min_tokens
-                ):
-                    keep_warm_window = idle_keep_warm_window(session.updated_at, runs, policy=policy, now=now)
+        answer = latest_idle_answer(runs)
+        anchor = _ping_anchor(key, answer)
+        pings_sent = self._ping_progress.get(anchor, 0) if anchor is not None else None
+        if anchor is not None and anchor in self._ping_progress:
+            self._ping_progress.move_to_end(anchor)
+        keep_warm_window = (
+            idle_keep_warm_window(session.updated_at, runs, policy=policy, now=now)
+            if keep_warm_active
+            and pings_sent is not None
+            and pings_sent < effective_cap
+            and answer is not None
+            and cached_anchor_tokens(answer) >= keep_warm_cfg.min_tokens
+            else None
+        )
         # A ping cannot precede compaction, even with an explicit idle delay.
         window = compaction_window or keep_warm_window
         if window is None or self._pending.get(key) is not candidate:
@@ -336,6 +346,7 @@ class IdleCompactionService:
         if compaction_window is not None:
             if await remove_history_of_redacted_events(context.storage, session, redactions):
                 runs = scope_visible_runs(session)
+                anchor = _ping_anchor(key, latest_idle_answer(runs))
                 keep_warm_window = None
         elif await redacted_scope_history_events(context.storage, session, redactions):
             return
@@ -438,6 +449,8 @@ class IdleCompactionService:
                         nonlocal dispatched
                         check_compaction_allowed()
                         dispatched = True
+                        if anchor is not None:
+                            self._remember_ping(anchor, None)
 
                     outcome = await compact_idle_scope(
                         context,
@@ -477,6 +490,7 @@ class IdleCompactionService:
                         min_tokens=keep_warm_cfg.min_tokens,
                         requester_id=requester_id,
                         before_request=before_ping,
+                        can_touch=lambda: not self._stopped,
                         clock=self.clock,
                         on_usage=on_usage,
                     )

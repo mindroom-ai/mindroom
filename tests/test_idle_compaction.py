@@ -54,7 +54,6 @@ from mindroom.llm.prompt_cache import (
     EXTENDED_PROMPT_CACHE,
     FIXED_5M_PROMPT_CACHE,
     clear_prompt_cache_refreshes,
-    session_warm_key,
     session_warm_touch,
 )
 from mindroom.llm.provider import Capabilities, ModelRequest, TurnCompleted, UsageReported
@@ -70,7 +69,7 @@ from mindroom.native_compaction import (
 )
 from mindroom.orchestration import idle_compaction_runtime
 from mindroom.orchestration.idle_compaction_runtime import IdleCompactionService
-from mindroom.providers.identity import model_identity
+from mindroom.providers.identity import model_identity, session_warm_key
 from mindroom.providers.pipeline import prompt_hold
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
@@ -1189,7 +1188,9 @@ async def test_keep_warm_replays_only_the_prefix_and_rearms_to_cap(
         case.now = candidate.wake_at
         await case.due()
         assert (
-            session_warm_touch(session_warm_key(store.path.parent.parent, "agent", _SESSION, case.model.identity))
+            session_warm_touch(
+                session_warm_key(store.path.parent.parent, "agent", _SESSION, case.config.models["default"]),
+            )
             == case.now
         )
         assert snapshot.stat().st_mtime == (case.now if snapshot_used else _T0)
@@ -1243,7 +1244,8 @@ async def test_keep_warm_failure_never_refreshes_or_changes_history(
     assert len(_keep_warm_usage(store)) == expected_sends
     assert not case.service._pending
     assert (
-        session_warm_touch(session_warm_key(store.path.parent.parent, "agent", _SESSION, case.model.identity)) is None
+        session_warm_touch(session_warm_key(store.path.parent.parent, "agent", _SESSION, case.config.models["default"]))
+        is None
     )
     assert snapshot.stat().st_mtime == _T0
     assert _stored(store) == before
@@ -1296,7 +1298,17 @@ async def test_keep_warm_resolves_held_updates_before_slicing_the_answer(
     monkeypatch.setattr(prompt_hold, "time", SimpleNamespace(time=lambda: case.now))
     hold = prompt_hold.prompt_hold_path(store.path, _SESSION)
     request = ModelRequest(messages=(Message(role="system", content="Old system"), run.messages[0]), prompt_hold=hold)
-    case.model.turns[:] = [answer("Noted"), answer("Noted"), answer("", usage(0, 0, cache_read_tokens=1500))]
+    monkeypatch.setattr(case.service._loop, "start", lambda: None)
+
+    async def reload_during_ping() -> None:
+        case.config = case.config.model_copy()
+        await case.service.sync(case.config)
+
+    case.model.turns[:] = [
+        answer("Noted"),
+        answer("Noted"),
+        [Await(reload_during_ping), *answer("", usage(0, 0, cache_read_tokens=1500))],
+    ]
     _ = [event async for event in model.stream(request)]
     os.utime(hold, (_T0, _T0))
     changed = replace(request, messages=(Message(role="system", content="New system"), run.messages[0]))
@@ -1332,6 +1344,7 @@ async def test_keep_warm_reload_and_fixed_reply_do_not_reset_progress(
     """Reload requeues the same answer, and a fixed response does not add a new model answer."""
     case = idle_compaction_env
     store = _enable_keep_warm(case)
+    snapshot = _keep_warm_snapshot(store, used=True)
     if cache_hit:
         case.config.defaults.prompt_cache_keep_warm = PromptCacheKeepWarmConfig(min_tokens=800, max_pings=1)
     monkeypatch.setattr(case.service._loop, "start", lambda: None)  # Drive the sequential worker by hand.
@@ -1347,9 +1360,10 @@ async def test_keep_warm_reload_and_fixed_reply_do_not_reset_progress(
     case.now += 3180
     await case.due()
     assert case.service._pending  # The reload requeued while the old candidate was in flight.
-    assert session_warm_touch(session_warm_key(store.path.parent.parent, "agent", _SESSION, case.model.identity)) == (
-        case.now if cache_hit else None
-    )
+    assert snapshot.stat().st_mtime == (case.now if cache_hit else _T0)
+    assert session_warm_touch(
+        session_warm_key(store.path.parent.parent, "agent", _SESSION, case.config.models["default"]),
+    ) == (case.now if cache_hit else None)
     await case.due()
     assert not case.service._pending
     case.note()  # No new stored answer.
@@ -1445,3 +1459,36 @@ async def test_stop_drains_an_accepted_sidecar_touch(
         release.set()
         await case.service.stop()
     assert path.stat().st_mtime == case.now
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep_warm_enabled", [False, True])
+async def test_reloading_during_dispatched_compaction_cannot_ping_its_anchor(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    keep_warm_enabled: bool,
+) -> None:
+    """Disabling compaction after dispatch cannot make the same stored answer eligible for a cache ping."""
+    case = idle_compaction_env
+    store = _enable_keep_warm(case, compaction=True)
+    settings = case.config.defaults.prompt_cache_keep_warm
+    case.config.defaults.prompt_cache_keep_warm = settings.model_copy(update={"enabled": keep_warm_enabled})
+    monkeypatch.setattr(case.service._loop, "start", lambda: None)
+
+    async def reload_during_compaction() -> None:
+        defaults = case.config.defaults.model_copy(update={"compaction": None, "prompt_cache_keep_warm": settings})
+        case.config = case.config.model_copy(update={"defaults": defaults})
+        await case.service.sync(case.config)
+
+    case.model.turns[:] = [[Await(reload_during_compaction), *summary_steps("Short summary")]]
+    case.note()
+    case.now += 3000
+    await case.due()
+    assert case.service._pending  # New config requeued the answer, but the previous dispatch fences it.
+    assert _stored(store).summary is None
+    case.now += 180
+    await case.due()
+    assert not case.service._pending
+    (request,) = case.model.requests
+    assert not request.prewarm

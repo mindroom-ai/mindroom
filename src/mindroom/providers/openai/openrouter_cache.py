@@ -75,8 +75,8 @@ def takes_automatic_markers(request_kwargs: dict[str, Any]) -> bool:
     Any authored ``cache_control`` (on messages, tools, or the ``extra_body`` the SDK merges into the payload) turns
     them all off.
     """
-    return isinstance(request_kwargs.get("messages"), list) and not any(
-        contains_cache_marker(request_kwargs.get(key)) for key in ("messages", "tools", "extra_body")
+    return isinstance(request_kwargs.get("messages"), list) and not (
+        contains_cache_marker(request_kwargs) or contains_cache_marker(request_kwargs.get("extra_body"))
     )
 
 

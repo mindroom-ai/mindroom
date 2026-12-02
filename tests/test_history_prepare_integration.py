@@ -41,6 +41,7 @@ from mindroom.history.storage import (
     read_scope_state,
     with_force_compaction,
 )
+from mindroom.history.summary_fork import lookup_fork_frame, warm_frame_key
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.history.types import HistoryPolicy, HistoryScope, PreparedHistoryState
@@ -1385,6 +1386,15 @@ async def test_memory_md_stays_while_the_cache_may_be_warm_and_reloads_once_it_i
         conversation.snapshot,
         conversation.snapshot.stat().st_ino,
     )
+    store = create_session_storage(
+        "test_agent",
+        conversation.config,
+        conversation.runtime_paths,
+        execution_identity=None,
+    )
+    frame = lookup_fork_frame(warm_frame_key(store.path, HistoryScope("agent", "test_agent"), "session-1"))
+    assert frame is not None
+    assert frame[0].entrypoint_snapshot == provider.model.requests[-1].entrypoint_snapshot
     assert conversation.snapshot.stat().st_mtime == pytest.approx(time.time(), abs=60)
 
     conversation.add_after_idling("Fact two.", 300)

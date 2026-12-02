@@ -58,7 +58,6 @@ from mindroom.history.replay import compaction_marker
 from mindroom.history.request_messages import build_request, replayed_history
 from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import ScopeSessionContext, load_scope_session
-from mindroom.history.summary_fork import lookup_fork_frame, remember_fork_frame, warm_frame_key
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import (
@@ -1216,15 +1215,6 @@ async def _prepare_agent_run_context(
 
     build = prepared_run.build
     request_template = with_native_history(build.request_template, prepared_run.prepared_history.native_history)
-    if scope_context is not None:
-        key = warm_frame_key(scope_context.storage.path, scope_context.scope, scope_context.session_id)
-        if (frame := lookup_fork_frame(key)) is not None:
-            # Use the system prompt and copy this turn will actually send, not the ones history fitting sized.
-            remember_fork_frame(
-                key,
-                replace(frame[0], entrypoint_snapshot=request_template.entrypoint_snapshot),
-                prepared_run.spec.system_messages,
-            )
     run_extra_content = build_prepared_history_metadata_content(prepared_run.prepared_history)
     metadata = build_matrix_run_metadata(
         ctx.reply_to_event_id,

@@ -67,7 +67,6 @@ from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
 from mindroom.llm.messages import EMPTY_META, MessageMeta
-from mindroom.llm.prompt_cache import session_warm_key
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.thread_forks import fork_parent_scopes
@@ -82,7 +81,7 @@ from mindroom.participation import ParticipationGate
 from mindroom.participation_judgment import create_participation_decider
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.providers import registry as provider_registry
-from mindroom.providers.identity import model_identity
+from mindroom.providers.identity import session_warm_key
 from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation
 from mindroom.reply_scope import (
     ClaimRefused,
@@ -2803,7 +2802,7 @@ class ResponseRunner:
                     storage.session_state_root,
                     self.deps.agent_name,
                     request.response_envelope.target.session_id,
-                    model_identity(config.models[resolved_model]),
+                    config.models[resolved_model],
                 ),
             ),
             context=self.locked.judgment_context(request),

@@ -12,16 +12,16 @@ from uuid import uuid4
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
-from mindroom.history.compaction import ConversationChangedError
 from mindroom.history.idle_compaction import latest_answer_window
 from mindroom.history.runtime import scope_fork_from_warm_frame
 from mindroom.history.summary_fork import compaction_fork_request, pin_warm_dispatch
 from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
-from mindroom.llm.prompt_cache import assess_request_prompt_cache, record_prompt_cache_refresh, session_warm_key
+from mindroom.llm.prompt_cache import assess_request_prompt_cache, record_prompt_cache_refresh
 from mindroom.llm.provider import ProviderCallSink, ReportedUsage, TurnCompleted, answering_identity
 from mindroom.llm.usage import HelperUsage, RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.memory import touch_entrypoint_snapshot
+from mindroom.providers.identity import session_warm_key
 from mindroom.providers.pipeline.prompt_hold import resolve_pinned_prompt_hold, touch_prompt_hold
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.usage.storage import request_usage
@@ -99,6 +99,7 @@ async def keep_warm_idle_scope(  # noqa: C901, PLR0911, PLR0915
     min_tokens: int,
     requester_id: str | None,
     before_request: Callable[[], None],
+    can_touch: Callable[[], bool],
     clock: Callable[[], float],
     on_usage: Callable[[HelperUsage], None],
 ) -> bool:
@@ -143,6 +144,12 @@ async def keep_warm_idle_scope(  # noqa: C901, PLR0911, PLR0915
         return False
     pinned, _ = pin_warm_dispatch(fork, full, clock)
     assert pinned is not None
+    session_key = session_warm_key(
+        context.storage.path.parent.parent,
+        context.scope.scope_id,
+        context.session_id,
+        config.models[inputs.execution_plan.active_model_name],
+    )
     started_at = None
 
     async def on_send(body: Mapping[str, object]) -> None:
@@ -206,21 +213,14 @@ async def keep_warm_idle_scope(  # noqa: C901, PLR0911, PLR0915
         cache_route_key=model.cache_route_key,
         started_at=started_at,
         finished_at=finished_at,
-        session_key=session_warm_key(
-            context.storage.path.parent.parent,
-            context.scope.scope_id,
-            context.session_id,
-            model.identity,
-        ),
+        session_key=session_key,
     )
     for touch, path, stat in (
         (touch_prompt_hold, hold_path, hold_stat),
         (touch_entrypoint_snapshot, snapshot_path, snapshot_stat),
     ):
-        if path is not None and stat is not None:
-            with suppress(ConversationChangedError):
-                before_request()
-                await run_blocking_until_complete(partial(touch, path, stat, now=finished_at))
+        if path is not None and stat is not None and can_touch():
+            await run_blocking_until_complete(partial(touch, path, stat, now=finished_at))
     return True
 
 

@@ -37,7 +37,6 @@ __all__ = [
     "effective_activity_window",
     "prompt_activity_window",
     "record_prompt_cache_refresh",
-    "session_warm_key",
     "session_warm_touch",
 ]
 
@@ -142,12 +141,7 @@ def prompt_activity_window(message: Message) -> tuple[float, float] | None:
     )
 
 
-type SessionWarmKey = tuple[Path, str, str, str, str]
-
-
-def session_warm_key(state_root: Path, entity: str, session: str, model: ModelIdentity) -> SessionWarmKey:
-    """Partition pre-storage warmth hints by the session's store and configured model identity."""
-    return state_root, entity, session, model.provider, model.id
+type SessionWarmKey = tuple[Path, str, str, ModelIdentity, str]
 
 
 _REFRESH_LOCK = Lock()

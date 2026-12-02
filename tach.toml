@@ -889,7 +889,6 @@ depends_on = ["mindroom.path_confinement", "mindroom.durable_write"]
 [[modules]]
 path = "mindroom.ai"
 depends_on = [
-    "mindroom.history.summary_fork",
     "mindroom.owner_run_options",
     "mindroom.ai_policy",
     "mindroom.constants",
@@ -4841,13 +4840,13 @@ path = "mindroom.history.idle_keep_warm"
 depends_on = [
     "mindroom.background_tasks",
     "mindroom.helper_usage",
-    "mindroom.history.compaction",
     "mindroom.history.idle_compaction",
     "mindroom.history.runtime",
     "mindroom.history.summary_fork",
     "mindroom.llm",
     "mindroom.logging_config",
     "mindroom.memory",
+    "mindroom.providers.identity",
     "mindroom.providers.pipeline",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.usage.storage",
@@ -4904,7 +4903,6 @@ depends_on = [
     "mindroom.llm",
 ]
 visibility = [
-    "mindroom.ai",
     "mindroom.history.idle_keep_warm",
     "mindroom.history.native_checkpoint",
     "mindroom.history.mid_turn_compaction",

@@ -25,7 +25,6 @@ from mindroom.llm.prompt_cache import (
     clear_prompt_cache_refreshes,
     effective_activity_window,
     record_prompt_cache_refresh,
-    session_warm_key,
     session_warm_touch,
 )
 from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec, TurnCompleted
@@ -34,7 +33,7 @@ from mindroom.llm.runs import RunRecord
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.memory import touch_entrypoint_snapshot
 from mindroom.model_defaults import ANTHROPIC_OPENROUTER_BASE_URL
-from mindroom.providers.identity import model_identity
+from mindroom.providers.identity import model_identity, session_warm_key
 from mindroom.providers.openai.build import build_provider
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.prompt_hold import touch_prompt_hold
@@ -42,7 +41,7 @@ from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.conftest import test_runtime_paths
-from tests.providers.anthropic_family_support import claude_message, route_provider
+from tests.providers.anthropic_family_support import claude_message, route_provider, sse_reply
 from tests.providers.golden_support import Wire, hide_provider_environment, pipeline_provider
 from tests.providers.openai_family_support import provider_runtime
 
@@ -105,7 +104,7 @@ def test_keep_warm_with_no_write_savings_has_zero_cap(write: int) -> None:
 
 
 def _session_key(tmp_path: Path, session: str = "thread") -> SessionWarmKey:
-    return tmp_path, "agent", session, "Anthropic", "claude-sonnet-5-5"
+    return session_warm_key(tmp_path, "agent", session, ModelConfig(provider="anthropic", id="claude-sonnet-5-5"))
 
 
 def test_refresh_window_is_scoped_and_does_not_move_backward(tmp_path: Path) -> None:
@@ -265,7 +264,12 @@ async def test_claude_prewarm_sends_zero_nonstreaming_tokens(
     request = ModelRequest(
         messages=(Message(role="system", content="System"), Message(role="user", content="Task")),
         tools=(
-            ToolSpec(name="lookup", description="Look up a test record", parameters={"type": "object"}, strict=beta),
+            ToolSpec(
+                name="lookup",
+                description="Look up a test record",
+                strict=beta,
+                parameters={"type": "object", "properties": {"cache_control": {"type": "string"}}},
+            ),
         ),
     )
     prewarm = replace(request, prewarm=True)
@@ -417,6 +421,11 @@ def test_session_warmth_cannot_cross_model_or_private_requester(tmp_path: Path) 
         "default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5"),
         "opus": ModelConfig(provider="anthropic", id="claude-opus-5-5"),
         "gateway": ModelConfig(provider="openrouter", id="claude-sonnet-5-5"),
+        "messages_gateway": ModelConfig(
+            provider="anthropic",
+            id="claude-sonnet-5-5",
+            extra_kwargs={"base_url": ANTHROPIC_OPENROUTER_BASE_URL},
+        ),
     }
     config = Config(
         agents={"agent": AgentConfig(display_name="Agent", private=AgentPrivateConfig(per="user", root="data"))},
@@ -435,7 +444,7 @@ def test_session_warmth_cannot_cross_model_or_private_requester(tmp_path: Path) 
             session_id="thread",
         )
         storage = resolve_agent_storage("agent", config, paths, identity)
-        return session_warm_key(storage.session_state_root, "agent", "thread", model_identity(models[model]))
+        return session_warm_key(storage.session_state_root, "agent", "thread", models[model])
 
     alice = key("@alice:example.org", "default")
     record_prompt_cache_refresh(
@@ -460,25 +469,30 @@ def test_session_warmth_cannot_cross_model_or_private_requester(tmp_path: Path) 
     assert idle(key("@bob:example.org", "default")) == 99
     assert idle(key("@alice:example.org", "opus")) == 99
     assert idle(key("@alice:example.org", "gateway")) == 99
+    assert model_identity(models["default"]) == model_identity(models["messages_gateway"])
+    assert idle(key("@alice:example.org", "messages_gateway")) == 99
+    models["default"].extra_kwargs = {"request_params": {"extra_headers": {"x-workspace": "alternate"}}}
+    assert idle(key("@alice:example.org", "default")) == 99
 
 
-@pytest.mark.parametrize("field", ["system", "messages", "tools"])
+@pytest.mark.parametrize("field", ["cache_control", "system", "messages", "tools"])
 @pytest.mark.parametrize("prewarm", [False, True])
 @pytest.mark.asyncio
-async def test_claude_warm_dispatch_rejects_authored_inline_cache_markers(
+async def test_only_claude_prewarm_rejects_authored_cache_markers(
     tmp_path: Path,
     field: str,
     *,
     prewarm: bool,
 ) -> None:
-    """Markers within any authored content block disable prewarm and fail warm-only wire dispatch."""
+    """Authored wire markers prevent cache-only pings, not warm idle compaction requests."""
     marker = {"cache_control": {"type": "ephemeral"}}
     inline = {
+        **marker,
         "system": [{"type": "text", "text": "test", **marker}],
         "messages": [{"role": "user", "content": [{"type": "text", "text": "test", **marker}]}],
         "tools": [{"name": "lookup", "input_schema": {"type": "object"}, **marker}],
     }
-    wire = Wire()
+    wire = Wire(sse_reply([{"type": "text", "text": "Summary"}]))
     adapter = route_provider(
         "anthropic",
         tmp_path,
@@ -491,6 +505,23 @@ async def test_claude_warm_dispatch_rejects_authored_inline_cache_markers(
         prewarm=prewarm,
         overrides=RequestOverrides(warm_cache_only=not prewarm),
     )
-    with pytest.raises(WarmCacheUnavailableError, match="authored_cache_markers"):
-        _ = [event async for event in adapter.stream(request)]
-    assert not wire.requests
+    if prewarm:
+        with pytest.raises(WarmCacheUnavailableError, match="authored_cache_markers"):
+            _ = [event async for event in adapter.stream(request)]
+        assert not wire.requests
+    else:
+        events = [event async for event in adapter.stream(request)]
+        assert isinstance(events[-1], TurnCompleted)
+        assert wire.body()[field] == inline[field]
+
+
+def test_claude_tool_schema_property_is_not_an_authored_marker(tmp_path: Path) -> None:
+    """An authored tools override can describe a parameter named cache_control without setting a marker."""
+    tool = {"name": "lookup", "input_schema": {"type": "object", "properties": {"cache_control": {"type": "string"}}}}
+    adapter = route_provider(
+        "anthropic",
+        tmp_path,
+        Wire(),
+        extra_kwargs={"request_params": {"extra_body": {"tools": [tool]}}},
+    )
+    assert adapter.capabilities.prompt_cache_prewarm

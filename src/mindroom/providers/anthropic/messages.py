@@ -604,7 +604,7 @@ class ClaudeProvider:
             static=not start,
         )
 
-    def _request_body(self, request: ModelRequest, *, for_dispatch: bool = False) -> _RequestBody:
+    def _request_body(self, request: ModelRequest) -> _RequestBody:
         """Build the wire body of one request, without its client."""
         settings, overrides = self.settings, request.overrides
         if request.compact_on_demand and not self.capabilities.native_compaction_on_demand:
@@ -637,7 +637,7 @@ class ClaudeProvider:
         body: dict[str, Any] = {"model": self.identity.id, "messages": conversation.messages, **params}
         if tools:
             body["tools"] = tools
-        if for_dispatch and (request.prewarm or overrides.warm_cache_only) and contains_cache_marker(body):
+        if request.prewarm and contains_cache_marker(sdk_request_body(body, _SDK_OPTION_KEYS)):
             reason = "authored_cache_markers"
             raise WarmCacheUnavailableError(reason)
         body = prepare_request_body(
@@ -669,7 +669,7 @@ class ClaudeProvider:
 
     def _prepare(self, request: ModelRequest) -> tuple[_AsyncClaudeClient, _RequestBody]:
         """Build the wire body and the SDK client of one request."""
-        body = self._request_body(request, for_dispatch=True)
+        body = self._request_body(request)
         return self._client(), body
 
     def _client(self) -> _AsyncClaudeClient:
@@ -1016,7 +1016,7 @@ def _claude_capabilities(
             and endpoint in {ANTHROPIC_BASE_URL_DEFAULT, ANTHROPIC_OPENROUTER_BASE_URL}
             and prompt_cache is not None
             and (settings.effective_thinking() or {}).get("type") != "enabled"
-            and not contains_cache_marker(settings.request_params)
+            and not contains_cache_marker(sdk_request_body(settings.request_params or {}, _SDK_OPTION_KEYS))
             and not settings.has_body_overrides(("messages",))
         ),
     )
