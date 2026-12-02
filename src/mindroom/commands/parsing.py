@@ -184,7 +184,7 @@ class GoalInvocation:
 
 def parse_goal_invocation(message: str, mention_names: tuple[str, ...] = ()) -> GoalInvocation | None:
     """Remove the goal token while keeping any addressing mentions and the task's text."""
-    text = message.removeprefix(VOICE_PREFIX)
+    text = message.strip().removeprefix(VOICE_PREFIX)
     rest = _without_leading_mentions(text, mention_names)
     if (match := _GOAL_PATTERN.fullmatch(rest)) is None:
         return None

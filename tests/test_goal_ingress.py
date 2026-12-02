@@ -27,9 +27,13 @@ from mindroom.turns.facts import IngressFacts, goal_invocation_for
     [
         (
             "🎤 @Research Expert @Code !GoAl\n  inspect\nthis  ",
-            GoalInvocation("@Research Expert @Code inspect\nthis  ", False),
+            GoalInvocation("@Research Expert @Code inspect\nthis", False),
         ),
         ("/goal inspect", GoalInvocation("inspect", False)),
+        (" /goal inspect this", GoalInvocation("inspect this", False)),
+        (" /goal inspect this  ", GoalInvocation("inspect this", False)),
+        (" !goal inspect this  ", GoalInvocation("inspect this", False)),
+        ("  /goal  ", GoalInvocation("", True)),
         ("@Code /goal\n\t", GoalInvocation("@Code ", True)),
         ("/goalkeeper", None),
         ("/goal/task", None),
@@ -46,6 +50,11 @@ def test_goal_invocation(message: str, expected: GoalInvocation | None) -> None:
     assert parse_goal_invocation(message, names) == expected
     if expected is not None:
         assert command_parser.parse(message, names) is None
+
+
+def test_leading_whitespace_does_not_make_bang_goal_unknown() -> None:
+    """A goal with leading whitespace is still a turn modifier, not a command."""
+    assert command_parser.parse(" !goal inspect this") is None
 
 
 def test_goal_is_documented_without_being_a_command() -> None:
