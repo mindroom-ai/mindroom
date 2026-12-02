@@ -31,8 +31,8 @@ if TYPE_CHECKING:
 _MAX_SCRIPT_CHECK_SOURCE_BYTES = 64 * 1024
 MAX_SCRIPT_CHECK_STATE_BYTES = 32 * 1024
 MAX_SCRIPT_CHECK_RESULT_BYTES = 64 * 1024
-MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS = 500
-SCRIPT_CHECK_TOOL_SIGNATURE_ERROR = "Use tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs)."
+_MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS = 500
+_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR = "Use tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs)."
 _SCRIPT_CHECK_EVENT_KIND = "script_check.match"
 
 _ENVELOPE_STR_LIMITS = {"title": 500, "summary": 2000, "text": 8000, "actor": 256, "dedupe_key": 256}
@@ -51,9 +51,9 @@ def parse_script_check_tool_target(args: tuple[object, ...]) -> tuple[str, str]:
         case (str(toolkit), str(function)):
             pass
         case _:
-            _reject(SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)
+            _reject(_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)
     if not toolkit.strip() or not function.strip():
-        _reject(SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)
+        _reject(_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)
     return toolkit, function
 
 
@@ -61,7 +61,7 @@ def sanitize_script_check_error_message(message: str | None) -> str | None:
     """Redact and bound a private tick diagnostic before it is stored or logged."""
     if message is None or not (text := message.strip()):
         return None
-    return redact_sensitive_text(text, max_length=MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS)
+    return redact_sensitive_text(text, max_length=_MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS)
 
 
 def sanitize_script_check_output_excerpt(output: str) -> str | None:
@@ -146,7 +146,7 @@ def _validate_tool_calls(tree: ast.Module) -> None:
 
 
 def _validate_tool_call_signature(call: ast.Call) -> None:
-    message = f"Line {call.lineno}: {SCRIPT_CHECK_TOOL_SIGNATURE_ERROR}"
+    message = f"Line {call.lineno}: {_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR}"
     if any(isinstance(arg, ast.Dict | ast.List | ast.Tuple | ast.Set) for arg in call.args):
         _reject(message)
     match call.args:
@@ -505,7 +505,7 @@ from mindroom.script_runs.transport import ScriptGatewayTransport
 from mindroom.script_sdk import MindRoomTools
 
 _MODULE_LOAD_TOOL_ERROR = {SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR!r}
-_TOOL_SIGNATURE_ERROR = {SCRIPT_CHECK_TOOL_SIGNATURE_ERROR!r}
+_TOOL_SIGNATURE_ERROR = {_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR!r}
 _AGENT_ERROR = {SCRIPT_CHECK_AGENT_ERROR!r}
 """
     + """\

@@ -46,8 +46,8 @@ from mindroom.reactive_triggers.models import (
 )
 from mindroom.reactive_triggers.monty_check import resolve_script_check_source
 from mindroom.reactive_triggers.script_check import (
-    MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS,
-    SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
+    _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS,
+    _SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
     sanitize_script_check_output_excerpt,
 )
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckPoller
@@ -648,7 +648,7 @@ async def test_live_subprocess_ticks_state_ergonomics_triage_dispatch_and_guards
                 (
                     "g_no_result",
                     "def check():\n"
-                    f"    print('x' * {MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS + 100})\n"
+                    f"    print('x' * {_MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS + 100})\n"
                     "    print('Authorization: Bearer')\n"
                     "    print('fixtureValue0123 Invalid feed signature\\n')\n"
                     "    raise SystemExit(1)\n",
@@ -1147,7 +1147,7 @@ def check():
             assert feed.reads == 2
 
             h.trig_store.delete_trigger(rule.trigger_id)
-            error = "oops: api_key=placeholder-test-key\n" + "x" * (MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS + 1)
+            error = "oops: api_key=placeholder-test-key\n" + "x" * (_MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS + 1)
             _create_live_rule(
                 h,
                 "sc_broken",
@@ -1167,7 +1167,7 @@ def check():
             assert message.startswith(f"RuntimeError: oops: api_key={REDACTED}")
             assert "private-source-literal" not in message
             assert "placeholder-test-key" not in message
-            assert len(message) == MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS
+            assert len(message) == _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS
 
 
 @pytest.mark.asyncio
@@ -1353,7 +1353,7 @@ async def test_script_check_invalid_dynamic_tool_target(tmp_path: Path, runtime:
         assert await h.service.poll_script_checks_once() == 0
         cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert cp.last_error_code == "script_error"
-        assert SCRIPT_CHECK_TOOL_SIGNATURE_ERROR in (cp.last_error_message or "")
+        assert _SCRIPT_CHECK_TOOL_SIGNATURE_ERROR in (cp.last_error_message or "")
 
 
 @_LINUX_ONLY
