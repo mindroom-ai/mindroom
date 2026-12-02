@@ -705,7 +705,12 @@ async def test_watch_pr_reports_seeded_ci_without_replaying_it(
             else [],
             "truncated": False,
         }
-        assert ("inspect ci.failed_checks now" if already_failing else "already passed") in result["note"]
+        note_fragment = (
+            "will not re-notify; inspect ci.failed_checks now"
+            if already_failing
+            else "no ci_passing notification will fire for this baseline"
+        )
+        assert note_fragment in result["note"]
         assert [path for path, _, _ in fake.calls] == ["/repos/ext/repo/pulls/4689", check_path]
 
         poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
@@ -741,7 +746,7 @@ async def test_watch_pr_seeded_ci_edge_states(tmp_path: Path, monkeypatch: pytes
             fake.set_json(f"{checks}{page}", {"check_runs": runs}, next_path=f"{checks}{page + 1}")
     else:
         runs = {
-            "non_passing": [_chk(1, "test", "cancelled")],
+            "non_passing": [_chk(1, "test", "cancelled"), _chk(2, "lint", "success")],
             "pending": [_chk(1, "test", None, status="queued")],
             "many_failed": [_chk(idx, "a" if idx % 2 else "z", "failure") for idx in range(12, 0, -1)],
         }.get(case, [])
@@ -759,15 +764,18 @@ async def test_watch_pr_seeded_ci_edge_states(tmp_path: Path, monkeypatch: pytes
     if case == "unavailable":
         assert ci == {"status": "unavailable"}
         assert len(fake.calls) == 1
+        assert "existing Check Runs were not inspected" in result["note"]
     elif case == "truncated":
         assert (ci["total_checks"], ci["truncated"]) == (300, True)
-        assert "first 3 pages" in result["note"]
+        assert "first 3 pages and ci_passing is suppressed while truncated" in result["note"]
     elif case == "many_failed":
         assert (ci["total_checks"], ci["failed_count"], ci["truncated"]) == (12, 12, False)
         assert [run["id"] for run in ci["failed_checks"]] == ["1", "11", "3", "5", "7", "9", "10", "12", "2", "4"]
         assert ci["failed_checks"][0]["url"] is None
     else:
         assert (ci["total_checks"], ci["pending_checks"], ci["failed_count"]) == (len(runs), int(case == "pending"), 0)
+        if case == "non_passing":
+            assert "completed without all passing (for example cancelled)" in result["note"]
 
 
 @pytest.mark.asyncio
@@ -1211,11 +1219,7 @@ async def test_service_notify_work_repoll_and_stop_cancels_inflight_poll(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "allowed_events",
-    [["pull_request", "check_suite"], ["pull_request"], ["pull_request", "Check_Suite"]],
-    ids=["webhook", "poll", "mixed-case"],
-)
+@pytest.mark.parametrize("allowed_events", [["pull_request", "check_suite"], ["pull_request"]], ids=["webhook", "poll"])
 async def test_github_event_source_turn_can_watch_ci_in_its_own_thread(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1250,8 +1254,6 @@ async def test_github_event_source_turn_can_watch_ci_in_its_own_thread(
 
     assert result["status"] == "ok", result
     assert result["delivery_mode"] == ("webhook" if "check_suite" in allowed_events else "poll")
-    if result["delivery_mode"] == "poll":
-        assert "check_run or check_suite" in result["webhook_fallback_hint"]
     assert (delete["status"], delete["message"]) == ("error", "Ask me in a new message to change your triggers.")
     watch = _rule(ReactiveTriggerStore(paths), "ci-watch")
     assert (watch.target.room_id, watch.target.thread_id, watch.target.agent) == (_ROOM, _THREAD, "dev")

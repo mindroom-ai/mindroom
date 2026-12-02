@@ -95,7 +95,7 @@ def is_ignored_activity_actor(
 
 
 def _missing_webhook_events(source: GitHubEventSourceConfig, events: Sequence[rm.GitHubPREventType]) -> list[str]:
-    allowed_events = set(source.allowed_events)
+    allowed_events = {event_name.lower() for event_name in source.allowed_events}
     missing = [] if "pull_request" in allowed_events else ["pull_request"]
     if "activity" in events:
         missing.extend(sorted(_ACTIVITY_WEBHOOK_EVENTS - allowed_events))
@@ -258,26 +258,25 @@ def _seeded_ci_note(ci: _JsonDict) -> str | None:
     match ci["status"]:
         case "failing":
             return (
-                "CI already has failing Check Runs for this head SHA; inspect ci.failed_checks now. "
-                "This watch will not re-notify for these same failed runs and will fire only on new failures, "
-                "recovery to all-passing, or a new commit."
+                "Existing failing Check Runs were seeded as the baseline and will not re-notify; "
+                "inspect ci.failed_checks now."
             )
         case "passing":
             return (
-                "All observed GitHub Check Runs already passed for this head SHA; this watch will fire only on "
-                "a new failure, a new commit, or other watched events."
+                "All observed Check Runs already passed for this head SHA; "
+                "no ci_passing notification will fire for this baseline."
             )
         case "non_passing":
             return (
-                "All observed GitHub Check Runs already completed with non-passing conclusions (such as cancelled) "
-                "for this head SHA; this watch will fire only on a new failure, recovery to all-passing, or a new commit."
+                "Observed Check Runs for this head SHA already completed without all passing (for example cancelled); "
+                "no notification will fire for this baseline."
             )
         case "unavailable":
             return "PR head SHA was unavailable when seeding, so existing Check Runs were not inspected."
         case "pending" | "none" if ci["truncated"]:
             return (
-                "More than 300 Check Runs exist for this head SHA; seeded CI counts reflect only the first 3 pages "
-                "and all-green notifications are suppressed while truncated."
+                "More than 300 Check Runs exist for this head SHA; seeded CI counts cover only the first 3 pages "
+                "and ci_passing is suppressed while truncated."
             )
     return None
 
