@@ -181,12 +181,14 @@ For shared CLI call budgets, receipt limits, and shell lifetimes, see [Approvals
 
 Unlike `mindroom-agent python`, [`code_mode(code, reset_state=False)`](execution-and-coding.md#code_mode) runs snippets in a Monty sandbox without a shell grant.
 The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
-Discover tools with `list_tools()`, `search_tools(query="", toolkit=None, limit=20)`, or `describe_tool()`.
+Discover tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
+Use `describe_tool(toolkit, function=None)` to see compact schemas.
 Call one with `tool("toolkit.function", **arguments)`, or call several with `batch(calls, max_concurrent=8)`, which clamps concurrency to 8.
 Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct shell or filesystem access.
 The guest catalog excludes the `shell` and `filesystem` toolkits, approval-gated tools, and tools that wait for human input.
 Variables, functions, imports, and the pre-initialized `state` dict carry over between calls within the turn.
 Pass `reset_state=True` to start a call with a fresh namespace.
+A script error notes that the cell's changes to the namespace were not saved.
 Media returned by successful inner tool calls attaches natively to the `code_mode` result.
 Nested calls leave summaries in history, not their arguments or raw results.
 

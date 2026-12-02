@@ -9,6 +9,7 @@ import os
 import signal
 import time
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from dataclasses import replace
 from functools import wraps
 from typing import TYPE_CHECKING, Annotated
@@ -818,6 +819,33 @@ async def test_secret_requests_are_excluded_from_the_guest_catalog(authority: De
 
 
 @pytest.mark.asyncio
+async def test_discovery_covers_toolkits_with_more_than_twenty_tools(authority: DetachedRequesterContext) -> None:
+    """Both helpers discover the full toolkit by default, and listing supports scoped pagination."""
+    ops = replace(_data(), name="mcp_ops")
+    prototype = ops.functions[0]
+    names = [f"ops_{index:02}" for index in range(25)]
+    ops = replace(ops, functions=tuple(replace(prototype, name=name, registered_toolkit="mcp_ops") for name in names))
+    result = await _script_result(
+        f"""{_REFUSAL}
+for rows in (search_tools(toolkit='mcp_ops'), search_tools('mcp_ops'), search_tools('ops')):
+    assert sorted(row['function'] for row in rows) == {names!r}
+    assert all(row['toolkit'] == 'mcp_ops' for row in rows)
+assert sorted(row['function'] for row in list_tools(toolkit='mcp_ops')) == {names!r}
+assert len(list_tools()) == 27
+page = list_tools(limit=2, offset=23, toolkit='mcp_ops')
+assert [row['function'] for row in page] == {names[-2:]!r}
+for invalid in ('', 'x' * 129, 42):
+    assert 'Expected a non-empty toolkit or function name' in refusal(lambda: list_tools(toolkit=invalid), 'invalid toolkit')
+'discovered'
+""",
+        authority,
+        _data(),
+        ops,
+    )
+    assert "Result: discovered" in result
+
+
+@pytest.mark.asyncio
 async def test_guest_schemas_omit_reserved_arguments_without_changing_native_schema(
     authority: DetachedRequesterContext,
 ) -> None:
@@ -859,6 +887,69 @@ assert 'run in the background' in refusal(
     assert "mindroom_output_path" in parameters["properties"]
     assert "background_after" in parameters["properties"]
     assert parameters["required"] == ["scores", "mindroom_output_path"]
+
+
+@pytest.mark.asyncio
+async def test_describe_tool_compact_schemas_are_display_only(authority: DetachedRequesterContext) -> None:
+    """Schema compaction keeps named subschemas, literal data, and non-equivalent unions intact."""
+    null = {"type": "null"}
+    keep = {
+        "choice": {"anyOf": [{"type": "string", "enum": ["yes"]}, null]},
+        "constant": {"anyOf": [{"type": "string", "const": "yes"}, null]},
+        "conflict": {"minLength": 2, "anyOf": [{"type": "string", "minLength": 1}, null]},
+        "negated": {"anyOf": [{"type": "string", "not": {"maxLength": 2}}, null]},
+        "closed": {"properties": {"x": {}}, "anyOf": [{"type": "object", "additionalProperties": False}, null]},
+    }
+    number = {"title": "Number", "type": "integer"}
+    named_subschemas = {
+        key: {"title": number} for key in ("$defs", "definitions", "patternProperties", "dependentSchemas")
+    }
+    literal = {"title": "literal data", "additionalProperties": True}
+    parameters = {
+        "type": "object",
+        "title": "Arguments",
+        "additionalProperties": True,
+        "properties": {
+            "title": {"title": "Title", "anyOf": [{"type": "string", "minLength": 1}, null], "default": None},
+            "mixed": {"anyOf": [null, {"type": ["integer", "boolean"]}]},
+            "payload": {"type": "object", "additionalProperties": False, "default": literal},
+            "ratings": {"type": "object", "additionalProperties": number},
+            **keep,
+        },
+        **named_subschemas,
+    }
+    output_schema = {"title": "Output", "type": "object", "properties": {"title": number}}
+    vacuous = {"title": "DictOutput", "type": "object", "additionalProperties": True}
+    originals = deepcopy((parameters, output_schema, vacuous))
+    data = _data()
+    read, total = data.functions
+    data = replace(
+        data,
+        functions=(
+            replace(read, output_schema=vacuous),
+            replace(total, parameters=parameters, output_schema=output_schema),
+        ),
+    )
+    result = await _script_result(
+        "import json\njson.dumps(describe_tool('data'))",
+        authority,
+        data,
+    )
+    read_desc, total_desc = json.loads(result.partition("\n\n")[0].removeprefix("Result: "))
+    assert "output_schema" not in read_desc
+    assert total_desc["output_schema"] == {"type": "object", "properties": {"title": {"type": "integer"}}}
+    assert total_desc["parameters"] == {
+        "type": "object",
+        "properties": {
+            "title": {"type": ["string", "null"], "minLength": 1, "default": None},
+            "mixed": {"type": ["integer", "boolean", "null"]},
+            "payload": {"type": "object", "additionalProperties": False, "default": literal},
+            "ratings": {"type": "object", "additionalProperties": {"type": "integer"}},
+            **keep,
+        },
+        **{key: {"title": {"type": "integer"}} for key in named_subschemas},
+    }
+    assert (data.functions[1].parameters, data.functions[1].output_schema, data.functions[0].output_schema) == originals
 
 
 @pytest.mark.asyncio
@@ -1075,6 +1166,35 @@ async def test_name_error_toolkit_hint_survives_long_traceback(authority: Detach
         "Hint: 'data' is a toolkit, not a Python object. Call tool('data.<function>', **kwargs) or describe_tool('data').",
     )
     assert len(error.encode("utf-8")) <= 2048
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "module"),
+    [
+        ("from concurrent.futures import ThreadPoolExecutor", "concurrent"),
+        ("import threading", "threading"),
+        ("import multiprocessing", "multiprocessing"),
+        ("import pprint", "pprint"),
+    ],
+)
+async def test_import_error_hints_survive_long_traceback(
+    authority: DetachedRequesterContext,
+    source: str,
+    module: str,
+) -> None:
+    """Unavailable imports get a usable alternative even when Monty returns a long traceback."""
+    result = await _script_result(f"{source}  # {'🙂' * 1100}", authority, error=True)
+    error = result.partition("\n\n")[0]
+    assert "... (truncated)" in error
+    assert f"ModuleNotFoundError: No module named '{module}" in error
+    hint = (
+        "Hint: Use print(json.dumps(value, indent=2)) (with import json) instead of pprint."
+        if module == "pprint"
+        else "Hint: Use batch([(toolkit, function, kwargs), ...], max_concurrent=8) for concurrent tool calls."
+    )
+    assert error.endswith(hint)
+    assert len(error.encode("utf-8")) <= code_mode._MAX_ERROR_BYTES
 
 
 @pytest.mark.asyncio
@@ -1678,12 +1798,12 @@ async def test_long_traceback_keeps_exception_summary(
 ) -> None:
     """Keep the traceback location and final exception even when source or frames exhaust the cap."""
     result = await _script_result(source, authority, error=True)
-    error, _, footer = result.partition("\n\n")
+    error = result.partition("\n\n")[0]
     assert error.startswith(f'Traceback (most recent call last):\n  File "main.py", line {line},')
     assert error.splitlines()[-1].endswith(summary)
     assert "... (truncated)\n" in error
     assert len(error.encode("utf-8")) <= 2048
-    assert footer.startswith("Tool calls:")
+    assert result.splitlines()[-1].startswith("Tool calls:")
 
 
 @pytest.mark.asyncio
@@ -2148,14 +2268,26 @@ async def test_large_output_keeps_summary_within_byte_budget(authority: Detached
 
 @pytest.mark.asyncio
 async def test_large_partial_output_keeps_one_line_memory_error(authority: DetachedRequesterContext) -> None:
-    """Resource-limit failures keep the error, a marked stdout prefix, and the call summary."""
-    result = await _script_result("print('log' * 20000)\nx = [0] * 100_000_000", authority, error=True)
-    error, _, stdout, _, summary = result.splitlines()
+    """A failed first cell fits the error, stdout, rollback notice, and summary in the inline budget."""
+    model = ScriptedModel(
+        [
+            _cm("fail", "state['unsaved'] = 1\nprint('log' * 20000)\nx = [0] * 100_000_000"),
+            _cm("check", "assert state == {}\n'clean namespace'"),
+            answer("done"),
+        ],
+    )
+    _, record = await _run(model, authority)
+    result = _result(record, error=True)
+    error, _, stdout, _, notice, _, summary = result.splitlines()
     assert error.startswith("MemoryError:")
     assert stdout.startswith("log")
     assert stdout.endswith("... (truncated)")
+    assert notice == "Note: This cell errored, so its variables and imports were not saved."
     assert summary.startswith("Tool calls: 0 attempted")
     assert len(result.encode("utf-8")) <= DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
+    assert "Result: clean namespace" in _result(record, 1)
+    assert record.tools is not None
+    assert not record.tools[0].counts_as_tool_failure
 
 
 def _cm(call_id: str, code: str, **kwargs: object) -> object:
@@ -2436,9 +2568,16 @@ async def test_failed_cells_preserve_prior_namespace(
     )
     async with asyncio.timeout(15):
         _, record = await _run(model, authority)
-    assert error_name in _result(record, 1, error=True)
+    result = _result(record, 1, error=True)
+    assert error_name in result
+    assert (
+        "Note: This cell errored, so its variables and imports were not saved; the previous namespace was retained."
+        in result
+    )
     assert "Result: 1" in _result(record, 2)
     assert record.failing_tools == {}
+    assert record.tools is not None
+    assert not record.tools[1].counts_as_tool_failure
 
 
 @pytest.mark.asyncio
@@ -2565,6 +2704,7 @@ async def test_failed_snapshot_load_does_not_run_against_an_empty_namespace(
     assert "could not restore its namespace. The cell did not run" in result
     assert "unreachable" not in result
     assert "invalid snapshot" not in result
+    assert "variables and imports were not saved" not in result
     assert record.tools is not None
     assert record.tools[1].counts_as_tool_failure
     assert "Result: 42" in _result(record, 2)

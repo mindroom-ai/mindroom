@@ -576,9 +576,9 @@ calculate("is_prime", 97)
 
 Add `code_mode` to an agent's `tools` to call its other authorized tools from one Python snippet. No `shell` toolkit is needed.
 Each `code_mode(code, reset_state=False)` call runs in a Monty sandbox with no direct filesystem, network, environment, or subprocess access.
-Discover callable tools with `list_tools()` or `search_tools(query)`.
+Discover callable tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
 `describe_tool(toolkit)` returns a list of descriptors for that toolkit's callable tools; use `describe_tool(toolkit, function)` or `describe_tool("toolkit.function")` for a single descriptor.
-Each descriptor includes `parameters` and, when declared, `output_schema` and `returns`.
+Each descriptor shows compact `parameters` and includes `output_schema` and `returns` when declared, omitting empty or unconstrained object output schemas.
 Approval-gated tools, jobs, run controls, delegation, and recursive Code Mode calls are not available inside the script.
 The guest catalog excludes shell and filesystem tools, sandbox execution tools (but not inspection tools), and tools that wait for human input.
 Tools may return structured dicts or lists, or JSON strings you can parse with `json.loads(...)` when needed.
@@ -601,6 +601,7 @@ Variables, functions, imports, and a pre-initialized `state` dict persist across
 The namespace resets when the turn finishes or pauses for approval and is never written to disk or storage.
 Pass `reset_state=True` to start a call with a fresh namespace and an empty `state` dict.
 If a cell fails or its snapshot cannot be saved, the previous namespace is retained even with `reset_state=True`, and completed tool calls are not undone.
+An ordinary script error includes a note that the cell's variables and imports were not saved.
 If a cell completes but its snapshot exceeds 2 MiB, it still returns its output normally with a note that the previous namespace was retained.
 Media returned by successful inner tool calls (images, audio, video, and files) is attached natively to the `code_mode` result in deterministic call order, deduplicated and capped at 8 items (10 MiB per item, 20 MiB total, retaining the newest items).
 
