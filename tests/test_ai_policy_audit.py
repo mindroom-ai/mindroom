@@ -1450,9 +1450,11 @@ def test_strict_audits_agent_team_and_personal_zones(tmp_path: Path, global_poli
     assert report["active"]
     assert {row["site"] for row in report["entries"] if row["verdict"] == "BLOCK"} == {
         "teams.pair",
+        "teams.pair.thread_summary",
         "teams.pair.agents.local",
         "teams.pair.agents.remote",
         "personal_agents.pet.agent",
+        "personal_agents.pet.agent.thread_summary",
     }
     assert ["warning", "ai_policy tags matching no configured destination: typo"] in report["findings"]
     assert not any("Destination tags not referenced" in text for _, text in report["findings"])
@@ -1460,6 +1462,35 @@ def test_strict_audits_agent_team_and_personal_zones(tmp_path: Path, global_poli
     assert result.exit_code == 0, result.output
     assert "teams.pair: models.default is blocked" in result.output
     assert "typo" in result.output
+
+
+@pytest.mark.parametrize(("collection", "name"), [("agents", "local"), ("teams", "pair")])
+def test_strict_audits_zoned_thread_summaries(tmp_path: Path, collection: str, name: str) -> None:
+    """A zoned entity may override a disallowed default summary model with a local model."""
+    source: dict[str, Any] = {
+        "models": {
+            "default": {"provider": "ollama", "id": "local", "tags": ["local"]},
+            "cloud": {"provider": "openai", "id": "cloud", "tags": ["cloud"]},
+        },
+        "agents": {
+            "local": {"display_name": "Local", "allow_ai_tags": ["local"]},
+            "open": {"display_name": "Open"},
+        },
+        "defaults": {"thread_summary_model": "cloud"},
+        "memory": "none",
+    }
+    if collection == "teams":
+        source["teams"] = {"pair": {"display_name": "Pair", "role": "Help", "agents": ["local", "open"]}}
+        source["room_thread_summary_models"] = {"local": "default"}
+
+    site = f"{collection}.{name}.thread_summary"
+    blocked = _primary_by_site(_strict_report(_write_config(tmp_path, source), exit_code=1, blocked_only=True))
+    assert set(blocked) == {site}
+    assert (blocked[site]["purpose"], blocked[site]["destination"]) == ("summary", "models.cloud")
+
+    source.setdefault("room_thread_summary_models", {})[name] = "default"
+    allowed = _primary_by_site(_strict_report(_write_config(tmp_path, source)))[site]
+    assert (allowed["verdict"], allowed["destination"]) == ("ALLOW", "models.default")
 
 
 @pytest.mark.parametrize("global_policy", [None, {"default": ["local", "remote"]}])

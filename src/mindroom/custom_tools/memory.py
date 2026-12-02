@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.ai_policy import (
     AIPolicyError,
     agent_ai_policy_scope,
+    refresh_active_ai_policy_scope,
     require_embedder_allowed,
     require_mem0_llm_allowed,
     restricted_ai_policy_scope,
@@ -195,7 +196,8 @@ class MemoryTools(Toolkit):
     @contextmanager
     def _live_scope(self) -> Iterator[None]:
         live = live_runtime_config()
-        with agent_ai_policy_scope(live if live is not None else self._config, self._agent_name):
+        cfg = live if live is not None else self._config
+        with refresh_active_ai_policy_scope(cfg), agent_ai_policy_scope(cfg, self._agent_name):
             yield
 
     def _live_policy_config(self) -> Config:

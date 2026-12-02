@@ -247,6 +247,11 @@ def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]
         cheap = cold_cache[1] if cold_cache else None
         yield _Site(site, "chat", agent.model, owner=name)
         yield _compaction(site, resolved.history_settings.compaction_config, agent.model, owner=name)
+        if _has_zone(config, name):
+            summary_model = (
+                config.room_thread_summary_models.get(name) or config.defaults.thread_summary_model or "default"
+            )
+            yield _Site(f"{site}.thread_summary", "summary", summary_model, owner=name)
         yield _Site(f"{site}.listen.model", "chat", agent.listen.model if agent.listen else None, owner=name)
         for automation in resolved.automations:
             yield _Site(f"{site}.automations.{automation.name}.model", "chat", automation.model, owner=name)
@@ -297,6 +302,10 @@ def _team_sites(config: Config) -> Iterator[_Site]:
             owner=name,
         )
         if _has_zone(config, name):
+            summary_model = (
+                config.room_thread_summary_models.get(name) or config.defaults.thread_summary_model or "default"
+            )
+            yield _Site(f"teams.{name}.thread_summary", "summary", summary_model, owner=name)
             for member in team.agents:
                 if (agent := config.agents.get(member)) is not None:
                     yield _Site(f"teams.{name}.agents.{member}", "chat", agent.model, owner=name)

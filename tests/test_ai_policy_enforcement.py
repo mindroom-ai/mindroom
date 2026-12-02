@@ -16,7 +16,7 @@ import mindroom.knowledge.rerank as rerank_module
 import mindroom.memory._file_backend as file_memory_module
 import mindroom.memory.config as memory_module
 from mindroom.ai import ai_response
-from mindroom.ai_policy import AIPolicyError, narrow_ai_policy_scope
+from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope, narrow_ai_policy_scope
 from mindroom.avatar_generation import _generate_missing_avatars
 from mindroom.budgets.monitor import budget_model
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
@@ -852,6 +852,44 @@ async def test_memory_add_rechecks_live_policy_after_similar_lookup(
 
     assert "memory.llm is blocked for memory" in result.result()
     prepare.assert_not_called()
+    assert forbid_outbound_network == []
+
+
+@pytest.mark.asyncio
+async def test_delegated_memory_add_rechecks_caller_zone_after_similar_lookup(
+    runtime_paths: RuntimePaths,
+    forbid_outbound_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller's live zone still applies after lookup even if the delegated agent is unrestricted."""
+    config = Config.model_validate(
+        {
+            "agents": {
+                "caller": {"display_name": "Caller", "allow_ai_tags": ["cloud", "local"]},
+                "agent": {"display_name": "Agent"},
+            },
+            "memory": {
+                "backend": "mem0",
+                "embedder": {"tags": ["cloud", "local"]},
+                "llm": {"provider": "openai", "tags": ["cloud"]},
+            },
+        },
+    )
+    live = config
+    context = _retained_tool_context(config, runtime_paths, lambda: live)
+    toolkit = MemoryTools("agent", config, runtime_paths, context.execution_identity)
+
+    async def reload_during_lookup(*_args: object, **_kwargs: object) -> MemorySearchOutcome:
+        nonlocal live
+        live = config.model_copy(deep=True)
+        live.agents["caller"].allow_ai_tags = ["local"]
+        return MemorySearchOutcome(results=[])
+
+    monkeypatch.setattr(memory_tool_module, "search_agent_memories", reload_during_lookup)
+    with tool_runtime_context(context), agent_ai_policy_scope(config, "caller"):
+        result = await toolkit.memory(action="add", content="notes")
+
+    assert "memory.llm is blocked for memory in agents.caller" in result
     assert forbid_outbound_network == []
 
 
