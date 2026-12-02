@@ -66,9 +66,18 @@ async def request_child_approvals(
     gated = any(call.decision is None for call in plan.calls)
     if gated:
         report_child_approval_wait(child, awaiting=True)
-    # A job keeps its ID when a restart continues it on a new turn of its child, where a provider may reuse a call
-    # ID: each card names the turn with the call, so a decision of one turn never answers another turn's call.
-    cards = [replace(call, tool_call_id=child_card_id(child.delegation_id, call.tool_call_id)) for call in plan.calls]
+    # A provider can reuse an ID across child turns or delegation batches. A persisted pause ID names the same
+    # delegation gate after restart but distinguishes it from the next batch's gate.
+    cards = [
+        replace(
+            call,
+            tool_call_id=child_card_id(
+                child.delegation_id,
+                f"{tool.pause_id}:{call.tool_call_id}" if tool.pause_id is not None else call.tool_call_id,
+            ),
+        )
+        for tool, call in zip(plan.tools, plan.calls, strict=True)
+    ]
     decided = await ask_job_approvals(
         runtime,
         job_id,

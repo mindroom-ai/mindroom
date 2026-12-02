@@ -46,9 +46,10 @@ from mindroom.delegation.sessions import (
     subagent_recovery_lock,
 )
 from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, DelegationState, child_card_id
-from mindroom.event_journal import JOB_ENDED_REASON, BackgroundApprovalDecision, tool_job_run_id
+from mindroom.event_journal import JOB_ENDED_REASON, BackgroundApprovalDecision, DeliveryStage, tool_job_run_id
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.response_turn import pending_approval_requirements
 from mindroom.tool_jobs.control import (
     JobControl,
     job_control_context,
@@ -64,8 +65,11 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from tests.access_schema_support import with_responder_access
 from tests.agent_loop.helpers import collect, spec, toolkit
 from tests.agent_tool_helpers import offered_function
+from tests.approval_card_helpers import wait_for_pending_card
+from tests.conftest import approval_manager_for_test, handle_card_response_for_test
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
@@ -106,6 +110,7 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild, DelegationHookState
+    from mindroom.event_journal import MatrixDelivery
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
 
 
@@ -610,6 +615,102 @@ async def test_a_parent_waits_for_its_childs_approval_no_longer_than_a_gated_cal
             assert reports.effects == []
         finally:
             await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_job_child_gets_a_new_card_when_its_next_delegation_reuses_a_call_id(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two approvals in the same job name their exact nested delegation pauses, not just the reused provider ID."""
+    paths = _runtime_paths(tmp_path)
+    config = delegating_config(
+        rules=[ApprovalRuleConfig(match="run_subagent", agents="code", action="require_approval")],
+    )
+    config.agents["code"].delegate_to = ["writer"]
+    config.agents["writer"] = AgentConfig(display_name="Writer")
+    with_responder_access(config, "writer", users=[DELEGATING_REQUESTER])
+    owner = _identity()
+    runtime = await tool_job_runtime(tmp_path)
+    pin_background_tool_jobs(config, paths)
+    register_background_runtime(paths, runtime)
+    posted: asyncio.Queue[str | None] = asyncio.Queue()
+    cards = runtime.journal.principal("router@shared")
+
+    async def send(delivery: MatrixDelivery) -> str:
+        event_id = f"$card:{delivery.delivery_id}:{delivery.stage.value}"
+        if delivery.stage is DeliveryStage.INITIAL:
+            posted.put_nowait(event_id)
+        return event_id
+
+    manager = approval_manager_for_test(
+        paths,
+        cards=cards,
+        prepare_approval_event=AsyncMock(side_effect=lambda _room, _thread, content, _agent: content),
+        send_approval_delivery=send,
+        sender_bot=lambda _sender, _room: object(),
+        sender_device_id=AsyncMock(return_value="TEST"),
+    )
+    monkeypatch.setattr(approval_manager, "get_approval_store", lambda: manager)
+
+    async def second_writer_started() -> None:
+        posted.put_nowait(None)
+
+    code = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "same-id", task="First report", agent_name="writer")),
+            calls(tool_call("run_subagent", "same-id", task="Second report", agent_name="writer")),
+            answer("Code done"),
+        ],
+    )
+    writer = ScriptedModel([answer("First written"), [Await(second_writer_started), *answer("Second written")]])
+    agents = ScriptedAgents({"code": code, "writer": writer})
+    agents.install(monkeypatch)
+    leader = DelegatingLeader(config, paths, owner, agents)
+    room_id = owner.room_id
+    assert room_id is not None
+    try:
+        async with asyncio.timeout(JOB_TEST_TIMEOUT):
+            with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=owner)):
+                reply = await leader.reply(
+                    calls(
+                        tool_call("run_subagent", "first", task="Write reports", agent_name="code", background_after=0),
+                    ),
+                    answer("Parent free"),
+                )
+            job_id = json.loads(str(answer_of(reply, "first").content))["job_id"]
+            job = runtime.retained_job(job_id)
+            assert job is not None
+            child = delegation_child(job)
+            call_keys = []
+            for started in range(2):
+                event_id = await posted.get()
+                assert event_id is not None, "The second child started without its own approval card"
+                card = await wait_for_pending_card(cards.approvals, room_id=room_id, card_event_id=event_id)
+                assert card.call not in call_keys
+                call_keys.append(card.call)
+                # Recovery reads the same pause ID from the child's durable approval requirements.
+                retained = await read_child_run(child, config, paths)
+                assert retained is not None
+                [waiting] = pending_approval_requirements(retained)
+                pause_id = waiting.tool_execution.pause_id
+                assert pause_id is not None
+                assert card.call.tool_call_id == child_card_id(child.delegation_id, f"{pause_id}:same-id")
+                assert len(writer.requests) == started
+                decision = await handle_card_response_for_test(
+                    manager,
+                    room_id=room_id,
+                    sender_id=DELEGATING_REQUESTER,
+                    card_event_id=event_id,
+                    status="approved",
+                    authorize_responder=lambda _agent: True,
+                )
+                assert decision.consumed
+            await wait_for_status(runtime, job_id, "completed")
+        assert len(writer.requests) == 2
+    finally:
+        await manager.shutdown()
+        await runtime.shutdown()
 
 
 @pytest.mark.asyncio
