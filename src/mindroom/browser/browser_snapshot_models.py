@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -148,7 +148,6 @@ class CapturedAXSnapshot:
     title: str
     elements: tuple[SnapshotElement, ...]
     frame_refs: dict[str, weakref.ref[Frame]]
-    document_frame_refs: dict[str, weakref.ref[Frame]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

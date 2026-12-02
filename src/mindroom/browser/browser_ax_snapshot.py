@@ -121,7 +121,6 @@ class _CollectState:
     frames: dict[str, _FrameRecord] = field(default_factory=dict)
     rejected_frames: set[str] = field(default_factory=set)
     frame_refs: dict[str, weakref.ref[Frame]] = field(default_factory=dict)
-    document_frame_refs: dict[str, weakref.ref[Frame]] = field(default_factory=dict)
 
 
 def _walk_frame_tree(
@@ -454,27 +453,6 @@ def _resolve_owner_parent(owner_bid: int | None, parent_hint: str | None, parent
     return parent_hint or parent.root_fid
 
 
-def _bind_doc_frames(
-    root_fid: str,
-    root_pw: Frame,
-    added_fids: list[str],
-    same_proc_pw: list[Frame],
-    state: _CollectState,
-) -> None:
-    state.document_frame_refs[root_fid] = weakref.ref(root_pw)
-    remaining = list(same_proc_pw)
-    for fid in added_fids:
-        if fid == root_fid:
-            continue
-        url = state.frames[fid].frame_url
-        idx = next(
-            (i for i, f in enumerate(remaining) if url and getattr(f, "url", "") == url),
-            0 if len(remaining) == 1 and len(added_fids) == 2 else None,
-        )
-        if idx is not None:
-            state.document_frame_refs[fid] = weakref.ref(remaining.pop(idx))
-
-
 async def _collect_one_oopif(
     child_pw: Frame,
     child_cdp: CDPSession,
@@ -509,12 +487,10 @@ async def _collect_one_oopif(
         dom=sub_dom,
         resolve_owner=lambda fid: _get_frame_owner_bid(child_cdp, fid, timeout_s=state.cfg.budget()),
     )
-    same_proc = await _collect_child_oopifs(child_pw, child_session, state)
-    _bind_doc_frames(root_fid, child_pw, added_fids, same_proc, state)
+    await _collect_child_oopifs(child_pw, child_session, state)
 
 
-async def _collect_child_oopifs(parent_pw: Frame, parent: _ParentSession, state: _CollectState) -> list[Frame]:
-    same_proc: list[Frame] = []
+async def _collect_child_oopifs(parent_pw: Frame, parent: _ParentSession, state: _CollectState) -> None:
     for child_pw in state.pw_children.get(id(parent_pw), ()):
         if (rem := state.cfg.deadline - time.monotonic()) <= 0:
             break
@@ -525,8 +501,7 @@ async def _collect_child_oopifs(parent_pw: Frame, parent: _ParentSession, state:
                 timeout=min(state.cfg.per_frame_timeout_s, rem),
             )
         if child_cdp is None:
-            same_proc.append(child_pw)
-            same_proc.extend(await _collect_child_oopifs(child_pw, parent, state))
+            await _collect_child_oopifs(child_pw, parent, state)
             continue
         child_status = _SessionStatus()
         try:
@@ -534,7 +509,6 @@ async def _collect_child_oopifs(parent_pw: Frame, parent: _ParentSession, state:
                 await _collect_one_oopif(child_pw, child_cdp, parent, state, child_status)
         finally:
             await detach_cdp_session(child_cdp, fast=child_status.timed_out)
-    return same_proc
 
 
 def _group_children(state: _CollectState) -> tuple[dict[str, dict[int, list[str]]], dict[str, list[str]]]:
@@ -733,7 +707,6 @@ async def capture_cdp_ax_snapshot(
         title=title,
         elements=numbered,
         frame_refs=state.frame_refs,
-        document_frame_refs=state.document_frame_refs,
     )
 
 

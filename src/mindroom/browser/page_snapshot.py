@@ -556,7 +556,7 @@ async def _capture_page_elements(
     depth: int,
     interactive_only: bool,
     selector: str | None,
-) -> tuple[str, str, tuple[SnapshotElement, ...], dict[str, weakref.ref[Frame]], dict[str, weakref.ref[Frame]]] | None:
+) -> tuple[str, str, tuple[SnapshotElement, ...], dict[str, weakref.ref[Frame]]] | None:
     try:
         cdp_snap = await capture_cdp_ax_snapshot(
             tab.page,
@@ -569,7 +569,7 @@ async def _capture_page_elements(
         if tab.active_dialog is not None:
             return None
         if cdp_snap is not None:
-            return cdp_snap.url, cdp_snap.title, cdp_snap.elements, cdp_snap.frame_refs, cdp_snap.document_frame_refs
+            return cdp_snap.url, cdp_snap.title, cdp_snap.elements, cdp_snap.frame_refs
         url, title, raw_elements = await _capture_dom_fallback(
             tab,
             limit=limit,
@@ -581,7 +581,7 @@ async def _capture_page_elements(
         if tab.active_dialog is not None:
             return None
         raise
-    return None if tab.active_dialog is not None else (url, title, raw_elements, {}, {})
+    return None if tab.active_dialog is not None else (url, title, raw_elements, {})
 
 
 def _capture_active_dialog_snapshot(
@@ -654,7 +654,7 @@ async def capture_snapshot(
             compact=bool(compact),
         )
     else:
-        url, title, raw_elements, frame_refs, document_frame_refs = captured
+        url, title, raw_elements, frame_refs = captured
         diff_result = compute_snapshot_diff(
             tab.snapshot_baseline,
             url=url,
@@ -671,11 +671,7 @@ async def capture_snapshot(
         tab.snapshot_baseline = diff_baseline = diff_result.baseline
         tab.refs = {el.ref: el.selector for el in diff_result.elements if el.selector is not None}
         tab.ref_targets = {
-            el.ref: ResolvedRef.from_element(
-                el,
-                oopif_frame=frame_refs.get(el.frame_id or ""),
-                document_frame=document_frame_refs.get(el.frame_id or ""),
-            )
+            el.ref: ResolvedRef.from_element(el, oopif_frame=frame_refs.get(el.frame_id or ""))
             for el in diff_result.elements
         }
         elements, snapshot_text, revision, is_diff = (

@@ -2923,8 +2923,9 @@ async def test_chromium_transparent_checkbox_in_same_process_child_of_oopif_bloc
             assert target.is_oopif is True
             assert target.oopif_frame is not None
             assert target.oopif_frame() is outer_frame
-            assert target.document_frame is not None
-            assert target.document_frame() is inner_frame
+            assert target.frame_id is not None
+            assert target.frame_url is not None
+            assert target.frame_url.endswith("/inner")
 
             # 1. Static modal covering only inner's offset (leaving outer's top-left uncovered) must block the click.
             with pytest.raises(RuntimeError, match=r"<div#static-modal>.*intercepts pointer events"):
@@ -3071,3 +3072,66 @@ def test_scoped_assembly_never_appends_unresolved_child_frames() -> None:
     )
     elements = bas._assemble_elements(state, limit=50)
     assert [el.name for el in elements] == ["Scoped Button"]
+
+
+@pytest.mark.asyncio
+async def test_chromium_duplicate_url_same_process_children_of_oopif_survives_removing_hidden_sibling(
+    tmp_path: Path,
+) -> None:
+    """Removing a hidden duplicate-URL child iframe inside an OOPIF does not break clicking the visible sibling."""
+    server_b = _LocalHtmlServer(
+        {
+            "/dup": """<!doctype html><html><body style="margin:0">
+              <input id="dup-cb" type="checkbox" aria-label="Dup Toggle"
+                style="position:absolute;left:10px;top:10px;width:40px;height:40px;opacity:0;margin:0" />
+              <button id="dup-btn" onclick="window.__dupClicks=(window.__dupClicks||0)+1"
+                style="position:absolute;left:60px;top:10px;width:100px;height:36px">Dup Action</button>
+            </body></html>""",
+            "/outer": """<!doctype html><html><body style="margin:0">
+              <div id="hidden-wrap" style="opacity:0">
+                <iframe id="hidden-dup" src="/dup" width="200" height="80"></iframe>
+              </div>
+              <iframe id="visible-dup" src="/dup"
+                style="position:absolute;left:160px;top:120px;width:220px;height:90px;border:4px solid #333;padding:6px"></iframe>
+            </body></html>""",
+        },
+    )
+    server_a = _LocalHtmlServer(
+        {
+            "/": f"""<!doctype html><html><head><title>Dup Child OOPIF</title></head><body style="margin:0">
+              <iframe id="outer-frame" src="http://localhost:{server_b.port}/outer"
+                style="position:absolute;left:20px;top:20px;width:440px;height:320px;border:0"></iframe>
+            </body></html>""",
+        },
+    )
+    try:
+        async with _launch_headless_chromium(tmp_path) as (_, _, page):
+            await page.goto(f"http://127.0.0.1:{server_a.port}/", wait_until="networkidle")
+            tab = BrowserTabState(target_id="tab-dup-child-oopif", page=page)
+            snap = await capture_snapshot(tab, snapshot_format="ai")
+            text = str(snap["snapshot"])
+
+            # Only the visible sibling's controls appear (not the hidden duplicate-URL sibling).
+            assert text.count("checkbox: Dup Toggle") == 1
+            assert text.count("button: Dup Action") == 1
+            cb_ref = next(ref for ref in tab.ref_targets if f"[{ref}] checkbox: Dup Toggle" in text)
+            btn_ref = next(ref for ref in tab.ref_targets if f"[{ref}] button: Dup Action" in text)
+
+            # Remove the hidden duplicate-URL iframe; the still-attached visible sibling must stay clickable.
+            outer_frame = next(f for f in page.frames if "/outer" in f.url)
+            await outer_frame.evaluate("() => { document.getElementById('hidden-dup').remove(); }")
+
+            await pc.execute_act(tab, {"kind": "click", "ref": cb_ref}, observation="none", on_close=lambda: None)
+            await pc.execute_act(tab, {"kind": "click", "ref": btn_ref}, observation="none", on_close=lambda: None)
+
+            visible_frame = next(f for f in page.frames if f.url.endswith("/dup") and not f.is_detached())
+            assert await visible_frame.evaluate("() => document.getElementById('dup-cb').checked") is True
+            assert await visible_frame.evaluate("() => window.__dupClicks") == 1
+
+            # Removing the actual visible sibling must cleanly reject subsequent clicks on its ref.
+            await outer_frame.evaluate("() => { document.getElementById('visible-dup').remove(); }")
+            with pytest.raises(RuntimeError):
+                await pc.execute_act(tab, {"kind": "click", "ref": btn_ref}, observation="none", on_close=lambda: None)
+    finally:
+        server_a.close()
+        server_b.close()
