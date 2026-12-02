@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator
 
     from playwright.async_api import Page
 
@@ -75,8 +75,8 @@ def _drop_aborted_task(task: asyncio.Task[None]) -> None:
             task.exception()
 
 
-def _is_aborted(should_abort: Callable[[], bool] | None, abort_event: asyncio.Event | None) -> bool:
-    return (should_abort is not None and should_abort()) or (abort_event is not None and abort_event.is_set())
+def _is_aborted(abort_event: asyncio.Event | None) -> bool:
+    return abort_event is not None and abort_event.is_set()
 
 
 async def _wait_dom_quiet(
@@ -87,7 +87,7 @@ async def _wait_dom_quiet(
     abort_event: asyncio.Event | None = None,
 ) -> bool:
     evaluate = getattr(page, "evaluate", None)
-    if not callable(evaluate) or (abort_event is not None and abort_event.is_set()):
+    if not callable(evaluate) or _is_aborted(abort_event):
         return True
     timeout_s = max_ms / 1000.0 + 0.1
     if abort_event is None:
@@ -123,12 +123,11 @@ async def _settle_after_action(
     request_event: asyncio.Event,
     quiet_ms: int,
     max_wait_ms: int,
-    should_abort: Callable[[], bool] | None = None,
     abort_event: asyncio.Event | None = None,
 ) -> None:
     deadline = time.monotonic() + max_wait_ms / 1000.0
     wait_load = getattr(page, "wait_for_load_state", None)
-    while not _page_closed(page) and not _is_aborted(should_abort, abort_event):
+    while not _page_closed(page) and not _is_aborted(abort_event):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return
@@ -141,7 +140,7 @@ async def _settle_after_action(
             with suppress(Exception):
                 await wait_load("domcontentloaded", timeout=max(1, min(int(remaining * 1000), 250)))
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or _page_closed(page) or _is_aborted(should_abort, abort_event):
+        if remaining <= 0 or _page_closed(page) or _is_aborted(abort_event):
             return
         dom_quiet_ms = max(0, min(quiet_ms, int(remaining * 1000)))
         if not await _wait_dom_quiet(
@@ -152,7 +151,7 @@ async def _settle_after_action(
         ):
             await asyncio.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
             continue
-        if not inflight or _is_aborted(should_abort, abort_event):
+        if not inflight or _is_aborted(abort_event):
             return
 
 
@@ -162,7 +161,6 @@ async def browser_settle_scope(
     *,
     quiet_ms: int = DEFAULT_SETTLE_QUIET_MS,
     max_wait_ms: int = DEFAULT_SETTLE_MAX_WAIT_MS,
-    should_abort: Callable[[], bool] | None = None,
     abort_event: asyncio.Event | None = None,
 ) -> AsyncIterator[None]:
     """Track in-flight page requests around one action and wait for load + DOM quiet up to ``max_wait_ms``."""
@@ -193,14 +191,13 @@ async def browser_settle_scope(
         completed = True
     finally:
         try:
-            if completed and not _page_closed(page) and not _is_aborted(should_abort, abort_event):
+            if completed and not _page_closed(page) and not _is_aborted(abort_event):
                 await _settle_after_action(
                     page,
                     inflight=inflight,
                     request_event=request_event,
                     quiet_ms=quiet_ms,
                     max_wait_ms=max_wait_ms,
-                    should_abort=should_abort,
                     abort_event=abort_event,
                 )
         finally:
@@ -216,17 +213,10 @@ async def wait_for_browser_settle(
     *,
     quiet_ms: int = DEFAULT_SETTLE_QUIET_MS,
     max_wait_ms: int = DEFAULT_SETTLE_MAX_WAIT_MS,
-    should_abort: Callable[[], bool] | None = None,
     abort_event: asyncio.Event | None = None,
 ) -> None:
     """Wait for post-action load state and DOM quiet, strictly capped at ``max_wait_ms``."""
-    async with browser_settle_scope(
-        page,
-        quiet_ms=quiet_ms,
-        max_wait_ms=max_wait_ms,
-        should_abort=should_abort,
-        abort_event=abort_event,
-    ):
+    async with browser_settle_scope(page, quiet_ms=quiet_ms, max_wait_ms=max_wait_ms, abort_event=abort_event):
         pass
 
 

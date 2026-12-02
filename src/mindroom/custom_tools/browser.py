@@ -1715,26 +1715,8 @@ class BrowserTools(Toolkit):
             "title": title,
             "url": url,
         }
-        if (active := tab.active_dialog) is not None:
-            payload.update(interruptedByDialog=True, dialog=active.to_payload())
-        await self._attach_observation_snapshot(payload, tab, "snapshot" if active is not None else observation)
+        payload.update(await pc.capture_post_action_observation(tab, observation=observation))
         return payload
-
-    @staticmethod
-    async def _attach_observation_snapshot(
-        payload: dict[str, Any],
-        tab: pc.BrowserTabState,
-        observation: str | None,
-    ) -> None:
-        if pc.normalize_observation(observation) != "snapshot":
-            return
-        try:
-            obs = await pc.capture_observation_snapshot(tab)
-        except Exception as exc:
-            payload["snapshotError"] = str(exc) or type(exc).__name__
-        else:
-            if obs is not None:
-                payload.update(obs)
 
     async def _focus_tab(self, profile_name: str, target_id: str) -> dict[str, Any]:
         state = await self._ensure_profile(profile_name)
@@ -1780,9 +1762,7 @@ class BrowserTools(Toolkit):
             "title": title,
             "url": url,
         }
-        if (active := tab.active_dialog) is not None:
-            payload.update(interruptedByDialog=True, dialog=active.to_payload())
-        await self._attach_observation_snapshot(payload, tab, "snapshot" if active is not None else observation)
+        payload.update(await pc.capture_post_action_observation(tab, observation=observation))
         return payload
 
     async def _console(self, profile_name: str, target_id: str | None, level: str | None) -> dict[str, Any]:
@@ -1890,24 +1870,7 @@ class BrowserTools(Toolkit):
     ) -> dict[str, Any]:
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
-        if tab.active_dialog is not None:
-            resolved = await pc.resolve_dialog_and_settle(tab, accept=accept, prompt_text=prompt_text)
-            payload: dict[str, Any] = {
-                "accept": accept,
-                "action": "dialog",
-                "armed": False,
-                "dialogType": resolved.dialog_type,
-                "profile": profile_name,
-                "promptText": prompt_text,
-                "resolved": True,
-                "status": "ok",
-                "targetId": resolved_target_id,
-                "timeoutMs": timeout_ms,
-            }
-            await self._attach_observation_snapshot(payload, tab, "snapshot")
-            return payload
-        pc.arm_dialog(tab, accept=accept, prompt_text=prompt_text)
-        return {
+        payload: dict[str, Any] = {
             "accept": accept,
             "action": "dialog",
             "armed": True,
@@ -1917,6 +1880,13 @@ class BrowserTools(Toolkit):
             "targetId": resolved_target_id,
             "timeoutMs": timeout_ms,
         }
+        if tab.active_dialog is not None:
+            resolved = await pc.resolve_dialog_and_settle(tab, accept=accept, prompt_text=prompt_text)
+            payload.update(armed=False, dialogType=resolved.dialog_type, resolved=True)
+            payload.update(await pc.capture_post_action_observation(tab))
+            return payload
+        pc.arm_dialog(tab, accept=accept, prompt_text=prompt_text)
+        return payload
 
     async def _require_running_read_tab(
         self,

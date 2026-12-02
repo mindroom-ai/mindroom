@@ -20,6 +20,7 @@ from mindroom.browser.page_act_schema import (
     MAX_BATCH_STEPS,
     BrowserRefError,
     capture_observation_snapshot,
+    capture_post_action_observation,
     normalize_observation,
     validate_act_request,
 )
@@ -45,6 +46,7 @@ from mindroom.browser.page_snapshot import (
     close_tabs_for_teardown,
     collect_console,
     copy_within_limit,
+    dialog_interrupt_payload,
     dismiss_dialog_best_effort,
     downscale_screenshot,
     friendly_playwright_browser_error_message,
@@ -210,12 +212,7 @@ async def load_tab_interruptible(
 ) -> tuple[str, str]:
     """Run a tab load/navigation racing against JS dialogs and return ``(title, url)`` safely."""
     resolved_settle = normalize_settle_ms(settle_ms)
-    async with browser_settle_scope(
-        tab.page,
-        max_wait_ms=resolved_settle,
-        should_abort=lambda: tab.active_dialog is not None,
-        abort_event=tab.dialog_opened_event,
-    ):
+    async with browser_settle_scope(tab.page, max_wait_ms=resolved_settle, abort_event=tab.dialog_opened_event):
         _, interrupted = await run_interruptible_by_dialog(tab, load_coro)
     if interrupted is not None or tab.active_dialog is not None:
         return cached_tab_title(tab), tab.page.url
@@ -247,15 +244,6 @@ def _next_target_id(existing: Mapping[str, object], retired: set[str] | None) ->
     return target_id
 
 
-def attach_dialog_listener(tab: BrowserTabState) -> None:
-    """Attach passive ``dialog`` and ``dialogclosed`` observers to ``tab.page`` once."""
-    if tab.dialog_listener_attached:
-        return
-    tab.page.on("dialog", lambda dialog: _on_page_dialog(tab, dialog))
-    tab.page.on("dialogclosed", lambda dialog: _on_page_dialog_closed(tab, dialog))
-    tab.dialog_listener_attached = True
-
-
 def register_tab(
     state: TabRegistryState,
     page: Page,
@@ -271,7 +259,6 @@ def register_tab(
         if tab.page is page:
             if attach_dialog_handler:
                 tab.owns_tab = True
-            attach_dialog_listener(tab)
             return tab.target_id
     if target_id is None:
         resolved_target_id = _next_target_id(state.tabs, retired_target_ids)
@@ -285,7 +272,8 @@ def register_tab(
     state.tabs[target_id] = tab
     page.on("console", lambda message: record_console(tab, message))
     page.on("pageerror", lambda error: record_page_error(tab, error))
-    attach_dialog_listener(tab)
+    page.on("dialog", lambda dialog: _on_page_dialog(tab, dialog))
+    page.on("dialogclosed", lambda dialog: _on_page_dialog_closed(tab, dialog))
 
     def on_close(_: object) -> None:
         if retired_target_ids is not None:
@@ -361,26 +349,19 @@ async def list_tabs(
         if tab.page.is_closed():
             stale.append(target_id)
             continue
-        if (active := tab.active_dialog) is not None:
-            payload_tabs.append(
-                {
-                    "active": target_id == state.active_target_id,
-                    "dialog": active.to_payload(),
-                    "targetId": target_id,
-                    "title": cached_tab_title(tab),
-                    "url": tab.page.url,
-                },
-            )
-            continue
-        title = await tab_title(tab.page, timeout_seconds=title_timeout_seconds)
         entry: dict[str, Any] = {
             "active": target_id == state.active_target_id,
             "targetId": target_id,
-            "title": title,
             "url": tab.page.url,
         }
-        if title is None:
-            entry["unresponsive"] = True
+        if (active := tab.active_dialog) is not None:
+            entry["dialog"] = active.to_payload()
+            entry["title"] = cached_tab_title(tab)
+        else:
+            title = await tab_title(tab.page, timeout_seconds=title_timeout_seconds)
+            entry["title"] = title
+            if title is None:
+                entry["unresponsive"] = True
         payload_tabs.append(entry)
     for target_id in stale:
         remove_tab(state, target_id, fallback_active=fallback_active_on_close)
@@ -405,25 +386,13 @@ async def resolve_dialog_and_settle(
     """Resolve ``tab.active_dialog`` and settle the page unless another dialog opened."""
     resolved = await resolve_active_dialog(tab, accept=accept, prompt_text=prompt_text)
     if tab.active_dialog is None:
-        await wait_for_browser_settle(
-            tab.page,
-            should_abort=lambda: tab.active_dialog is not None,
-            abort_event=tab.dialog_opened_event,
-        )
+        await wait_for_browser_settle(tab.page, abort_event=tab.dialog_opened_event)
     return resolved
 
 
-def arm_dialog(
-    tab: BrowserTabState,
-    *,
-    accept: bool,
-    prompt_text: str | None,
-    attach_once_if_unattached: bool = False,
-) -> None:
+def arm_dialog(tab: BrowserTabState, *, accept: bool, prompt_text: str | None) -> None:
     """Arm how the next browser dialog on one tab should be handled."""
     tab.pending_dialog = PendingDialog(accept=accept, prompt_text=prompt_text)
-    if attach_once_if_unattached and not tab.dialog_listener_attached and callable(getattr(tab.page, "on", None)):
-        attach_dialog_listener(tab)
 
 
 __all__ = [
@@ -446,11 +415,11 @@ __all__ = [
     "ResolvedRef",
     "TabRegistryState",
     "arm_dialog",
-    "attach_dialog_listener",
     "attach_staged_upload",
     "cached_tab_title",
     "capture_observation_snapshot",
     "capture_pdf",
+    "capture_post_action_observation",
     "capture_screenshot",
     "capture_snapshot",
     "clean_str",
@@ -459,6 +428,7 @@ __all__ = [
     "close_tabs_for_teardown",
     "collect_console",
     "copy_within_limit",
+    "dialog_interrupt_payload",
     "downscale_screenshot",
     "evaluate_script",
     "execute_act",
