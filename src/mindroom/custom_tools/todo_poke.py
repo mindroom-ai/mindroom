@@ -416,7 +416,7 @@ def _record_timestamp(value: object) -> float | None:
 # LEGACY_COMPAT: Todo poke deliveries recorded without a delivery timestamp or cursors.
 # Legacy format: A nonempty `last_fingerprint` and no `last_delivered_at` key in `poke_state.json`.
 # Last legacy release: v2026.12.78 (latest tagged at implementation); replacement: actionable-only fingerprints with a separate delivery timestamp.
-# Handling: Use `last_poked_at` as the delivery baseline and leave both cursors unset. Before eligibility checks, adopt the current fingerprint only if no actionable item was updated after that attempt; newer work remains eligible for a poke.
+# Handling: Use the legacy `last_poked_at` as the delivery baseline and leave both cursors unset. Adopt the current fingerprint only if no actionable item was updated after that delivery; a failed retry advances cooldown without changing that baseline.
 # Coverage: tests/test_todo_poke.py::test_legacy_poke_adopts_current_work_and_keeps_delivery_boundary, tests/test_todo_poke.py::test_legacy_poke_leaves_newer_actionable_work_eligible.
 def _poke_record(state: Mapping[str, Any], scope: _TodoPokeScope) -> _PokeRecord | None:
     scopes = state.get("scopes")
@@ -727,7 +727,11 @@ async def _deliver_pokes(
         outcome_timestamp = deps.clock().astimezone(UTC).timestamp()
         if event_id is None:
             # Failure advances the cooldown without consuming the change that allowed this attempt.
-            record = replace(previous or _PokeRecord(outcome_timestamp, ""), last_poked_at=outcome_timestamp)
+            record = replace(
+                previous or _PokeRecord(outcome_timestamp, ""),
+                last_poked_at=outcome_timestamp,
+                is_legacy=False,
+            )
         else:
             record = _PokeRecord(
                 last_poked_at=outcome_timestamp,
@@ -781,7 +785,8 @@ async def scan_todo_pokes(
         if (
             previous is not None
             and previous.is_legacy
-            and scope.latest_actionable_update.timestamp() <= previous.last_poked_at
+            and previous.last_delivered_at is not None
+            and scope.latest_actionable_update.timestamp() <= previous.last_delivered_at
         ):
             migrated = _PokeRecord(
                 last_poked_at=previous.last_poked_at,

@@ -1769,7 +1769,7 @@ async def test_legacy_poke_adopts_current_work_and_keeps_delivery_boundary(
 
 @pytest.mark.asyncio
 async def test_legacy_poke_leaves_newer_actionable_work_eligible(tmp_path: Path) -> None:
-    """Actionable work changed since a legacy poke still wakes the assignee after the quiet window and cooldown."""
+    """A failed send for newer work does not let legacy migration swallow the same worker's retry."""
     updated_at = _NOW + timedelta(minutes=1)
     _write_thread(tmp_path, "scope", items=[_item("revised", updated_at=updated_at)])
     key = '["code","!room:localhost","$thread"]'
@@ -1778,16 +1778,29 @@ async def test_legacy_poke_leaves_newer_actionable_work_eligible(tmp_path: Path)
     state_path.write_text(json.dumps({"scopes": {key: legacy}}), encoding="utf-8")
     policy = TodoPokePolicy(quiet_seconds=300, cooldown_seconds=300)
     now = _NOW + timedelta(seconds=policy.cooldown_seconds)
-    deps, rooms, sent = _deps(tmp_path, clock=lambda: now)
+    deps, rooms, sent = _deps(tmp_path, clock=lambda: now, send_results=[None, "$event-recovered"])
+    remembered_pokes: dict[str, todo_poke_module._PokeRecord] = {}
 
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 0
     assert rooms == []
     assert json.loads(state_path.read_bytes()) == {"scopes": {key: legacy}}
 
     now = updated_at + timedelta(seconds=policy.quiet_seconds)
-    assert await scan_todo_pokes(policy, deps) == 1
-    assert "`revised`" in sent[0][1]
+    assert await scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 0
+    assert len(sent) == 1
+    failed = json.loads(state_path.read_bytes())["scopes"][key]
+    assert failed["last_poked_at"] == now.timestamp()
+    assert failed["last_delivered_at"] == legacy["last_poked_at"]
+    assert failed["last_fingerprint"] == legacy["last_fingerprint"]
+    assert not remembered_pokes[key].is_legacy
+
+    assert await scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 0
+    assert len(sent) == 1
+    now += timedelta(seconds=policy.cooldown_seconds)
+    assert await scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 1
+    assert len(sent) == 2
+    assert "`revised`" in sent[-1][1]
     delivered = json.loads(state_path.read_bytes())["scopes"][key]
     assert delivered["last_fingerprint"] != legacy["last_fingerprint"]
     assert delivered["last_delivered_at"] == now.timestamp()
-    assert delivered["last_poke_event_id"] == "$event-1"
+    assert delivered["last_poke_event_id"] == "$event-recovered"
