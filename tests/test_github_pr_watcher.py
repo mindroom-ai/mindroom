@@ -29,6 +29,7 @@ from mindroom.config.triggers import (
 )
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.credentials.manager import CredentialsUnreadableError
+from mindroom.custom_tools.scheduler import SchedulerTools
 from mindroom.custom_tools.triggers import TriggersTools
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.state import MatrixState
@@ -45,6 +46,7 @@ from mindroom.reactive_triggers.models import (
 )
 from mindroom.reactive_triggers.service import ReactiveTriggerService
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
+from mindroom.scheduling.errors import SchedulingError
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_approval_grants import grant_operation
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -1043,11 +1045,7 @@ async def test_github_event_source_turn_can_watch_ci_in_its_own_thread(
     fake = _FakeGitHub()
     fake.seed_open("org/owned", 1)
     cfg, paths = _config(tmp_path, event_sources={"gh": _gh_source(["ORG/Owned"], allowed_events=allowed_events)})
-    context = replace(
-        _tool_ctx(cfg, paths),
-        hook_source="event_source:gh",
-        relations=make_relation_lookup(client=thread_reply_client("$reply", _THREAD)),
-    )
+    context = replace(_tool_ctx(cfg, paths), hook_source="event_source:gh")
     async with _patch_github(monkeypatch, fake):
         with tool_runtime_context(context):
             result = await _watch(
@@ -1058,12 +1056,21 @@ async def test_github_event_source_turn_can_watch_ci_in_its_own_thread(
                 trigger_id="ci-watch",
                 target_room_id="lobby",
                 target_agent="dev",
-                target_thread_id="$reply",
+                target_thread_id=_THREAD,
                 once=False,
             )
+            delete = await _trig(TriggersTools(), action="delete", trigger_id="ci-watch")
+            with pytest.raises(SchedulingError, match="Ask me in a new message to change or run scheduled tasks"):
+                await SchedulerTools().scheduler(
+                    action="create",
+                    message="Check CI",
+                    new_thread=False,
+                    delay_seconds=60,
+                )
 
     assert result["status"] == "ok", result
     assert result["delivery_mode"] == ("webhook" if "check_suite" in allowed_events else "poll")
+    assert (delete["status"], delete["message"]) == ("error", "Ask me in a new message to change your triggers.")
     watch = _rule(ReactiveTriggerStore(paths), "ci-watch")
     assert (watch.target.room_id, watch.target.thread_id, watch.target.agent) == (_ROOM, _THREAD, "dev")
     assert not watch.target.new_thread
@@ -1115,13 +1122,13 @@ async def test_watch_pr_checks_source_eligibility_before_arguments(tmp_path: Pat
         ({"target_thread_id": "$elsewhere"}, "current thread"),
     ],
 )
-async def test_github_watch_turn_refuses_out_of_scope_watch_before_github_io(
+async def test_github_watch_turn_refuses_out_of_scope_watch_before_io(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     overrides: dict[str, object],
     reason: str,
 ) -> None:
-    """Scope checks prevent persistence and API calls, even if an explicit reply resolves to another thread."""
+    """Scope checks run before Matrix membership, thread resolution, or GitHub calls."""
     cfg, paths = _config(tmp_path, event_sources={"gh": _gh_source(["org/owned"])})
     lookup_client = thread_reply_client("$elsewhere", "$another-root")
     context = replace(
@@ -1138,10 +1145,9 @@ async def test_github_watch_turn_refuses_out_of_scope_watch_before_github_io(
     assert reason in result["message"]
     assert fake.calls == []
     assert ReactiveTriggerStore(paths).list_triggers() == []
-    if overrides.get("target_thread_id") == "$elsewhere":
-        lookup_client.room_get_event.assert_awaited_once_with(_ROOM, "$elsewhere")
-    else:
-        context.client.joined_members.assert_not_awaited()
+    lookup_client.room_get_event.assert_not_awaited()
+    context.client.room_get_state.assert_not_awaited()
+    context.client.joined_members.assert_not_awaited()
 
 
 @pytest.mark.asyncio

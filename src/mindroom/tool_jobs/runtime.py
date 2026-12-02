@@ -48,6 +48,7 @@ from mindroom.event_journal import (
     job_delegation_id_from_payload,
     tool_job_updated_at_us,
 )
+from mindroom.event_sources import is_event_source_watch_turn
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
 from mindroom.shell.background_scope import bind_shell_background_scope
@@ -1343,7 +1344,9 @@ class ToolJobRuntime:
     async def _admit(self, entry: _Entry, operation: _Operation, span_stopped: Callable[[], bool] | None) -> None:
         """Publish accepted ownership, then launch it unless its reply span was stopped; callers finish this first."""
         adapter_patch = None
-        if self._continues(entry.job) and (turn := self._source_turn()) is not None:
+        if (turn := self._source_turn()) is not None and (
+            self._continues(entry.job) or is_event_source_watch_turn(turn.get("hook_source"))
+        ):
             adapter_patch = {SOURCE_TURN_KEY: turn}
         await self._publish(entry, entry.job, accepted=True, adapter_patch=adapter_patch)
         self._add_entry(entry)

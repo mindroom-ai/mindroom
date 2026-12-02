@@ -864,15 +864,16 @@ class TriggersTools(Toolkit):
         try:
             context = require_external_trigger_owner_context(self._CONTEXT_LABEL)
             if (
-                error := validate_action_params(function_name, action, allowed_by_action, args, sibling=sibling)
-            ) is not None:
-                return self._payload("error", message=error)
-            if (
                 write
+                and action in handlers
                 and is_event_source_watch_turn(context.hook_source)
                 and (action != "watch_pr" or _watch_turn_github_source(context) is None)
             ):
                 return self._payload("error", message=_WATCH_TURN_MUTATION_ERROR)
+            if (
+                error := validate_action_params(function_name, action, allowed_by_action, args, sibling=sibling)
+            ) is not None:
+                return self._payload("error", message=error)
             return await handlers[action](self, context, args)
         except OAuthConnectionRequired as exc:
             return self._payload("error", **oauth_connection_required_payload(exc))
@@ -2074,7 +2075,9 @@ def _require_watch_pr_scope(
     if source.auto_disable_on_close is not True or expires_in_hours > _DEFAULT_PR_WATCH_HOURS:
         msg = f"A PR watch created by a watch turn requires auto_disable_on_close=True and expires within {_DEFAULT_PR_WATCH_HOURS:g} hours."
         raise ReactiveTriggerStoreError(msg)
-    if args["new_thread"] is True or args["target_thread_id"] == "room":
+    if args["new_thread"] is True or (
+        args["target_thread_id"] is not None and args["target_thread_id"] != context.resolved_thread_id
+    ):
         raise ReactiveTriggerStoreError(_WATCH_PR_THREAD_ERROR)
     if args["target_agent"] is not None and args["target_agent"] != context.agent_name:
         msg = "A watch turn can only watch a PR for the current agent."

@@ -1464,6 +1464,20 @@ async def test_triggers_tool_registered_event_source_paused_test_history_and_wat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hook_source",
+    ["event_source:slack", "slack-watch/legacy", "event_source:hmac", "event_source:ed25519", "github_pr:poll"],
+)
+async def test_watch_turn_mutation_refusal_precedes_parameter_validation(tmp_path: Path, hook_source: str) -> None:
+    """Stray arguments do not hide a watch-turn refusal; unknown actions still get a usage error."""
+    env = _seam_env(tmp_path)
+    result = await env.call("delete", repo="org/repo", hook_source=hook_source)
+    assert (result["status"], result["message"]) == ("error", "Ask me in a new message to change your triggers.")
+    unknown = await env.call("bogus", hook_source=hook_source)
+    assert unknown["message"].startswith("Unsupported triggers_write action 'bogus'.")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("webhook_id", "expected_hook"), [("gh", "github_pr:gh"), (None, "github_pr:poll")])
 async def test_pr_dispatch_is_a_leaf_turn(tmp_path: Path, webhook_id: str | None, expected_hook: str) -> None:
     """The provenance stamped on PR deliveries prevents every subsequent trigger mutation."""

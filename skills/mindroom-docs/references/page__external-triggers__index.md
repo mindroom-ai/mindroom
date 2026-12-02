@@ -575,7 +575,9 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
 
 External event-source watch turns cannot change triggers, create or change scheduled tasks, run pre-approved scheduled calls, or mint callbacks; they can still list schedules.
 The exception is `watch_pr` in a non-delegated turn from a configured GitHub event source the requester may subscribe to: the repository must be on that source's allowlist, the watch must stay with the current agent in the same room and thread, expire within 720 hours, and auto-disable on close.
+Leave `target_thread_id` unset or use the current thread's root event ID, not a reply event ID.
 Both webhook and poll deliveries from `watch_pr` are leaf watch turns (`github_pr:*`), so they cannot create another watch.
+Automatic follow-ups to background jobs keep these restrictions, even when they also report jobs from a human turn; jobs from distinct watch sources do not inherit the GitHub exception.
 
 ## Sending Events
 

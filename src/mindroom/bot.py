@@ -1192,6 +1192,7 @@ class AgentBot:
         follow_up_id: str,
         *,
         subagent_update: bool = False,
+        hook_source: str | None = None,
     ) -> None:
         """Admit a follow-up for ended jobs or subagent blockers, and wake the journal worker."""
         now_ms = int(time.time() * 1000)
@@ -1202,6 +1203,7 @@ class AgentBot:
                 sender_id=self.matrix_id.full_id,
                 now_ms=now_ms,
                 subagent_update=subagent_update,
+                hook_source=hook_source,
             ),
         )
         self._journal_dispatcher.wake()

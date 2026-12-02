@@ -48,6 +48,7 @@ from mindroom.response_turn import (
 from mindroom.session_storage.store import ConversationStore
 from mindroom.thread_utils import history_mentioned_user_ids
 from mindroom.tool_jobs.client_cancel import JobCancelRequest, cancel_jobs_command, cancel_room_jobs
+from mindroom.tool_jobs.conversation import current_source_turn
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import (
     _FOLLOW_UP_LIMIT,
@@ -60,7 +61,7 @@ from mindroom.tool_jobs.follow_ups import (
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, turn_start_job_context_messages
 from mindroom.tool_jobs.runtime import BackgroundOutcome, parent_channel, register_background_runtime
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import DispatchPlan, ResponseAction, TurnPolicy
 from mindroom.turn_record import TurnRecord
@@ -742,7 +743,7 @@ async def _end_span_for_replay(
 
 
 async def _runner_runtime(bot: AgentBot, tmp_path: Path) -> ToolJobRuntime:
-    runtime = await tool_job_runtime(tmp_path)
+    runtime = await tool_job_runtime(tmp_path, source_turn=current_source_turn)
     pin_background_tool_jobs(bot.config, bot.runtime_paths)
     register_background_runtime(bot.runtime_paths, runtime)
     return runtime
@@ -783,31 +784,77 @@ async def test_a_job_ending_with_no_reply_running_posts_one_follow_up(tmp_path: 
         await runtime.shutdown()
 
 
-async def test_a_follow_up_runs_a_model_turn_that_posts_its_reply(tmp_path: Path) -> None:
-    """The follow-up's turn reaches the model with its prompt and posts what the model answers."""
+@pytest.mark.parametrize(
+    ("hooks", "late_hook", "admitted_hook", "turn_hook"),
+    [
+        pytest.param([None], None, None, None, id="human"),
+        pytest.param(
+            [None, "event_source:slack"],
+            "event_source:gh",
+            "event_source:slack",
+            "event_source:slack",
+            id="slack-wins",
+        ),
+        pytest.param(["event_source:gh"] * 2, None, "event_source:gh", "event_source:gh", id="pure-github"),
+        pytest.param(
+            ["event_source:gh", "github_pr:gh"],
+            None,
+            "github_pr:poll",
+            "github_pr:poll",
+            id="github-and-leaf",
+        ),
+        pytest.param(["event_source:gh"], "event_source:hmac", "event_source:gh", "github_pr:poll", id="late-hmac"),
+    ],
+)
+async def test_a_follow_up_runs_a_model_turn_that_posts_its_reply(
+    tmp_path: Path,
+    hooks: list[str | None],
+    late_hook: str | None,
+    admitted_hook: str | None,
+    turn_hook: str | None,
+) -> None:
+    """The reply inherits restrictions from both the admitted jobs and jobs that finish while it is queued."""
     bot = _bot(tmp_path)
     await bot._take_over_replies()
     unique_room_send_responses(bot.client)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     key = _runner_key(bot)
     runtime = await _runner_runtime(bot, tmp_path)
-    prompts: list[str] = []
+    admitting = _admitting_bot()
+    principal = bot.journal_principal()
+    admitting.journal_principal.return_value = principal
+    admitting.admit_job_follow_up.side_effect = bot.admit_job_follow_up
+    coordinator = job_coordinator(tmp_path, runtime, admitting)
+    owner = _runner_owner(key)
+    context = job_context(tmp_path, owner)
+    turns: list[tuple[str, str | None]] = []
 
     async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
-        prompts.append(ctx.prompt)
+        tool_context = get_tool_runtime_context()
+        assert tool_context is not None
+        turns.append((ctx.prompt, tool_context.hook_source))
         yield "The job finished."
 
     try:
-        await _ended(runtime, "work", BackgroundOutcome("completed", "done"), owner=_runner_owner(key))
-        event = await _follow_up(bot.journal_principal(), key, "job-follow-up:1")
+        for index, hook in enumerate(hooks):
+            with tool_runtime_context(replace(context, hook_source=hook)):
+                await _ended(runtime, f"work-{index}", BackgroundOutcome("completed", "done"), owner=owner)
+        await coordinator._admit_follow_ups(runtime)
+        _, follow_up_id = admitting.admit_job_follow_up.await_args.args
+        event = await principal.load_event(follow_up_id)
+        assert event is not None
+        assert event.source.get("hook_source") == admitted_hook
+        if late_hook is not None:
+            with tool_runtime_context(replace(context, hook_source=late_hook)):
+                await _ended(runtime, "late", BackgroundOutcome("completed", "done"), owner=owner)
         with patch_response_runner_module(
             stream_agent_response=stream,
             should_use_streaming=AsyncMock(return_value=True),
             typing_indicator=_noop_typing,
         ):
             await runner._run_job_follow_up(event)
-        assert prompts == [bot.config.get_prompt("BACKGROUND_JOBS_FOLLOW_UP_PROMPT")]
-        reply = await bot._reply_runtime.store.replies.for_sources(("job-follow-up:1",))
+        assert turns == [(bot.config.get_prompt("BACKGROUND_JOBS_FOLLOW_UP_PROMPT"), turn_hook)]
+        reply = await principal.replies.for_sources((follow_up_id,))
         assert reply is not None
         assert reply.state is rl.ReplyState.COMPLETED
     finally:
@@ -854,16 +901,18 @@ async def test_settled_follow_up_does_not_hide_sibling_blocker(  # noqa: PLR0915
         await coordinator._admit_follow_ups(runtime)
         ordinary_id = admitting.admit_job_follow_up.await_args.args[1]
         assert await principal.is_pending(ordinary_id)
-        await start_job(
-            runtime,
-            "running",
-            owner=owner,
-            depth=0,
-            kind="delegation",
-            tool_name="helper",
-            adapter={"child": {"delegation_id": "child", "subagent_id": "helper-id"}},
-            operation=run_child,
-        )
+        hook_source = "slack-watch/watch-1"
+        with tool_runtime_context(replace(job_context(tmp_path, owner), hook_source=hook_source)):
+            await start_job(
+                runtime,
+                "running",
+                owner=owner,
+                depth=0,
+                kind="delegation",
+                tool_name="helper",
+                adapter={"child": {"delegation_id": "child", "subagent_id": "helper-id"}},
+                operation=run_child,
+            )
         await runtime.record_parent_update(
             "running",
             delegation_id="child",
@@ -880,6 +929,7 @@ async def test_settled_follow_up_does_not_hide_sibling_blocker(  # noqa: PLR0915
         event = await principal.load_event(blocker_id)
         assert event is not None
         assert event.source.get("subagent_update") is True
+        assert event.source.get("hook_source") == hook_source
         model = ScriptedModel(
             [
                 calls(tool_call("attachment", "open-handoff", action="get", attachment_id=record.attachment_id)),
@@ -1037,7 +1087,11 @@ async def test_an_open_reply_holds_its_ended_jobs_until_it_ends(  # noqa: PLR091
                 assert await principal.replies.load("missing-reply") is None
                 orphan = next(job for job in await runtime.ended_jobs(key) if job.job_id == "orphan")
                 await coordinator._admit_follow_ups(runtime)
-                admitting.admit_job_follow_up.assert_awaited_once_with(key, _follow_up_event_id(key, (orphan,), 1))
+                admitting.admit_job_follow_up.assert_awaited_once_with(
+                    key,
+                    _follow_up_event_id(key, (orphan,), 1),
+                    hook_source=None,
+                )
                 collected = await runtime.wait("orphan", owner=owner, depth=0, timeout=0)
                 await runtime.acknowledge_wait("orphan", collected.claim)
 
@@ -1198,7 +1252,8 @@ async def test_a_follow_up_a_restart_cut_short_answers_again(tmp_path: Path, *, 
     principal = bot.journal_principal()
     try:
         await _ended(runtime, "work", BackgroundOutcome("completed", "done"), owner=owner)
-        await _follow_up(principal, key, "job-follow-up:1")
+        hook_source = "event_source:gh"
+        await bot.admit_job_follow_up(key, "job-follow-up:1", hook_source=hook_source)
         _, span = await _claim_reply(principal, key, "job-follow-up:1")
         if not waiting:
             await _ended(
@@ -1228,6 +1283,11 @@ async def test_a_follow_up_a_restart_cut_short_answers_again(tmp_path: Path, *, 
             is waiting
         )
         assert await runner._follow_up_due(request)
+        event = await principal.load_event("job-follow-up:1")
+        assert event is not None
+        with patch.object(runner, "_generate_job_follow_up", return_value=Owned()) as generate:
+            await runner._run_job_follow_up(event)
+        assert generate.await_args.args[0].response_envelope.hook_source == hook_source
     finally:
         await runtime.shutdown()
 

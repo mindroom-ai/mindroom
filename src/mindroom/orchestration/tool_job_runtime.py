@@ -45,6 +45,7 @@ from mindroom.tool_jobs.authorization import locally_allowed, toolkit_offered
 from mindroom.tool_jobs.conversation import current_source_turn, restored_job_context, unheld_jobs
 from mindroom.tool_jobs.follow_ups import (
     follow_up_jobs,
+    follow_up_watch_hook_source,
     held_jobs,
     held_notice,
     next_blocker_follow_up_id,
@@ -728,7 +729,7 @@ class ToolJobRuntimeCoordinator:
             if jobs := follow_up_jobs(ended):
                 follow_up_id = next_follow_up_id(key, jobs)
                 if follow_up_id not in self._admitted_follow_ups:
-                    await bot.admit_job_follow_up(key, follow_up_id)
+                    await bot.admit_job_follow_up(key, follow_up_id, hook_source=follow_up_watch_hook_source(jobs))
                     self._admitted_follow_ups.add(follow_up_id)
                     blocker_keys.discard(key)
                 due.add(follow_up_id)
@@ -774,7 +775,12 @@ class ToolJobRuntimeCoordinator:
             active = await runtime.wakeable_blocker_jobs(key)
             jobs = follow_up_jobs(await unheld_jobs(active, principal.replies))
             if jobs:
-                await bot.admit_job_follow_up(key, next_blocker_follow_up_id(key, jobs), subagent_update=True)
+                await bot.admit_job_follow_up(
+                    key,
+                    next_blocker_follow_up_id(key, jobs),
+                    subagent_update=True,
+                    hook_source=follow_up_watch_hook_source(jobs),
+                )
                 for job in jobs:
                     await runtime.mark_blocker_woke(job.job_id, latest_blocker_seq(parent_channel(job)))
 

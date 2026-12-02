@@ -12,7 +12,7 @@ from mindroom.config.triggers import EVENT_SOURCE_ID_PATTERN
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping
+    from collections.abc import Callable, Collection, Iterable, Mapping
 
     import nio
 
@@ -62,6 +62,21 @@ def is_event_source_watch_turn(hook_source: str | None) -> bool:
     return hook_source is not None and hook_source.startswith(
         (_EVENT_SOURCE_HOOK_PREFIX, LEGACY_SLACK_WATCH_HOOK_PREFIX, GITHUB_PR_WATCH_HOOK_PREFIX),
     )
+
+
+def combine_watch_hook_sources(sources: Iterable[str | None]) -> str | None:
+    """Keep the strictest watch restrictions when work from multiple turns is combined."""
+    watches = dict.fromkeys(
+        source for source in sources if isinstance(source, str) and is_event_source_watch_turn(source)
+    )
+    slack = event_source_hook_source("slack")
+    for source in watches:
+        if source == slack or source.startswith(LEGACY_SLACK_WATCH_HOOK_PREFIX):
+            return source
+    if len(watches) > 1:
+        # Distinct non-Slack sources cannot safely inherit the GitHub watch_pr exception.
+        return github_pr_hook_source(None)
+    return next(iter(watches), None)
 
 
 class EventSourceInactiveError(RuntimeError):

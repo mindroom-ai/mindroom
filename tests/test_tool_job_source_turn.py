@@ -1,4 +1,4 @@
-"""Durability and validation of the source turn retained by a continuable job."""
+"""Durability and validation of source turns retained by background jobs."""
 
 from __future__ import annotations
 
@@ -162,6 +162,30 @@ async def test_captures_only_continuable_admissions(tmp_path: Path, monkeypatch:
                 assert runtime.owns_execution(job_id, adapter)
                 expected = fields | ({SOURCE_TURN_KEY: _SOURCE} if kind != "tool" else {})
                 assert adapter == (await saved_jobs(tmp_path))[job_id].adapter == expected
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_watch_turn_is_saved_for_an_ordinary_tool_job(tmp_path: Path) -> None:
+    """A tool with no continuation still needs watch provenance for its follow-up."""
+    source = _SOURCE | {"hook_source": "event_source:github"}
+    context = replace(_delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path)), **source)
+    runtime = await tool_job_runtime(tmp_path, continues=_continues, source_turn=current_source_turn)
+    try:
+        with tool_runtime_context(context):
+            await start_job(
+                runtime,
+                "watch-tool",
+                owner=job_owner(),
+                tool_name="test",
+                depth=0,
+                adapter={},
+                operation=_hold,
+            )
+        job = (await saved_jobs(tmp_path))["watch-tool"]
+        assert job.kind == "tool"
+        assert job.adapter[SOURCE_TURN_KEY] == source
     finally:
         await runtime.shutdown()
 

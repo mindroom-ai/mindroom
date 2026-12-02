@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 
 def current_source_turn() -> dict[str, Any] | None:
-    """Snapshot the bound turn's provenance for a job that might continue after restart."""
+    """Snapshot the bound turn's provenance for job continuations and watch follow-ups."""
     context = get_tool_runtime_context()
     return None if context is None else {name: getattr(context, name) for name in SOURCE_TURN_FIELDS}
 
