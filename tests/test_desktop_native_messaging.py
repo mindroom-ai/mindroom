@@ -115,7 +115,7 @@ def test_extension_manifest_key_permissions_and_icons() -> None:
     assert manifest["manifest_version"] == 3
     assert manifest["name"] == "MindRoom Browser Control"
     assert manifest["version"] == "1.1.0"
-    assert manifest["permissions"] == ["debugger", "tabs", "tabGroups", "nativeMessaging", "alarms"]
+    assert manifest["permissions"] == ["debugger", "tabs", "tabGroups", "nativeMessaging", "alarms", "storage"]
     assert "host_permissions" not in manifest
     assert "content_scripts" not in manifest
     assert "<all_urls>" not in json.dumps(manifest)

@@ -791,12 +791,13 @@ vm.runInNewContext(src + "\n;globalThis.__handleRpc = handleRpc;", sandbox);
 _BG_CREATE_ENV_JS = r"""
 const fs = require("fs"), vm = require("vm");
 
-function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}, groupFailModes = [] } = {}) {
-  const tabs = new Map([[1, { id: 1, windowId: 1, active: true, url: "https://user.example", title: "User Tab" }]]);
-  let nextTabId = 10, nextGroupId = 100;
-  const groups = new Map(existingGroups.map((g) => [g.id, { ...g }]));
+function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}, groupFailModes = [], sharedTabs, sharedGroups, sessionStore, onWindowsGet } = {}) {
+  const tabs = sharedTabs || new Map([[1, { id: 1, windowId: 1, active: true, url: "https://user.example", title: "User Tab" }]]);
+  let nextTabId = Math.max(9, ...tabs.keys()) + 1;
+  const groups = sharedGroups || new Map(existingGroups.map((g) => [g.id, { ...g }]));
+  let nextGroupId = Math.max(99, ...groups.keys()) + 1;
   const listeners = { created: [], updated: [], removed: [], groupRemoved: [], msg: [], portMsg: [], portDisc: [] };
-  const calls = { group: [], ungroup: [], groupUpdate: [], groupQuery: [], remove: [], detach: [] };
+  const calls = { group: [], ungroup: [], groupUpdate: [], groupQuery: [], remove: [], detach: [], storageGet: [], storageSet: [] };
   const makeEv = (bucket) => ({ addListener: (fn) => bucket.push(fn) });
   const noop = () => {};
   const port = { onMessage: makeEv(listeners.portMsg), onDisconnect: makeEv(listeners.portDisc), postMessage: noop };
@@ -823,13 +824,27 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
       remove: async (id) => { calls.remove.push(id); tabs.delete(id); listeners.removed.forEach((fn) => fn(id)); },
       onCreated: makeEv(listeners.created), onUpdated: makeEv(listeners.updated), onRemoved: makeEv(listeners.removed),
     },
-    windows: { get: async (id) => ({ id, type: windowTypes[id] || "normal" }), update: async () => {} },
+    windows: { get: async (id) => { if (onWindowsGet) await onWindowsGet(id); return { id, type: windowTypes[id] || "normal" }; }, update: async () => {} },
     runtime: {
       getManifest: () => ({ version: "1.1.0" }),
       connectNative: () => port,
       onMessage: makeEv(listeners.msg), onStartup: { addListener: noop }, onInstalled: { addListener: noop },
     },
   };
+  if (sessionStore) {
+    chrome.storage = {
+      session: {
+        get: async (key) => {
+          calls.storageGet.push(key);
+          return typeof key === "string" && sessionStore.has(key) ? { [key]: JSON.parse(sessionStore.get(key)) } : {};
+        },
+        set: async (items) => {
+          calls.storageSet.push(items);
+          for (const [k, v] of Object.entries(items)) sessionStore.set(k, JSON.stringify(v));
+        },
+      },
+    };
+  }
   if (withTabGroups) {
     chrome.tabs.group = async (opts) => {
       calls.group.push(opts);
@@ -1098,6 +1113,69 @@ _BG_CROSS_WINDOW_AND_DETACH_HARNESS = (
 )
 
 
+_BG_SW_RESTART_HARNESS = (
+    _BG_CREATE_ENV_JS
+    + r"""
+(async () => {
+  const sharedTabs = new Map([[1, { id: 1, windowId: 1, active: true, url: "https://user.example", title: "User Tab", groupId: -1 }]]);
+  const sharedGroups = new Map();
+  const sessionStore = new Map();
+
+  const sw1 = createEnv({ sharedTabs, sharedGroups, sessionStore });
+  const tAgent = await sw1.api.handleRpc("tabs.create", { url: "https://agent.example" });
+  const tKept = await sw1.api.handleRpc("tabs.create", { url: "https://kept.example" });
+  const tStale = await sw1.api.handleRpc("tabs.create", { url: "https://stale.example" });
+  await sw1.popupMsg({ action: "keepTab", tabId: tKept.tabId });
+  sharedTabs.delete(tStale.tabId);
+
+  const sw2 = createEnv({ sharedTabs, sharedGroups, sessionStore });
+  const [listAfterRestart, statusAfterRestart] = await Promise.all([
+    sw2.api.handleRpc("tabs.list", {}),
+    sw2.popupMsg({ action: "getStatus" }),
+  ]);
+  const groupRestored = sw2.api.agentTabGroupIds.get(tAgent.tabId);
+  const keptRestored = sw2.api.userKeptTabs.has(tKept.tabId);
+  const persistedAfterPrune = JSON.parse(sessionStore.get("mindroomTabOwnership"));
+
+  await sw2.api.handleRpc("tabs.detachAll", { closeAgentTabs: true });
+  const survivingAfterClose = Array.from(sharedTabs.keys()).sort((a, b) => a - b);
+  const persistedAfterClose = JSON.parse(sessionStore.get("mindroomTabOwnership"));
+
+  const tDrag = await sw2.api.handleRpc("tabs.create", { url: "https://drag-after-restart.example" });
+  const sw3 = createEnv({ sharedTabs, sharedGroups, sessionStore });
+  sharedTabs.get(tDrag.tabId).groupId = -1;
+  await Promise.all(sw3.listeners.updated.map((fn) => fn(tDrag.tabId, { groupId: -1 }, sharedTabs.get(tDrag.tabId))));
+  const dragAfterRestartPromoted = !sw3.api.agentCreatedTabs.has(tDrag.tabId) && sw3.api.userKeptTabs.has(tDrag.tabId);
+  await sw3.api.handleRpc("tabs.detachAll", { closeAgentTabs: true });
+  const dragTabSurvivedClose = sharedTabs.has(tDrag.tabId);
+
+  let raceEnv;
+  raceEnv = createEnv({
+    onWindowsGet: async () => {
+      await raceEnv.popupMsg({ action: "keepTab", tabId: 10 });
+    },
+  });
+  await raceEnv.api.handleRpc("tabs.create", { url: "https://race-keep.example" });
+
+  console.log(JSON.stringify({
+    storageGetCountOnWake: sw2.calls.storageGet.length,
+    listAfterRestart: listAfterRestart.map((t) => ({ id: t.tabId, agentCreated: t.agentCreated })),
+    agentCreatedCountAfterRestart: statusAfterRestart.status.agentCreatedCount,
+    groupRestored,
+    keptRestored,
+    persistedAfterPrune,
+    survivingAfterClose,
+    persistedAfterClose,
+    dragAfterRestartPromoted,
+    dragTabSurvivedClose,
+    concurrentKeepGroupCalls: raceEnv.calls.group.length,
+    concurrentKeepPromoted: !raceEnv.api.agentCreatedTabs.has(10) && raceEnv.api.userKeptTabs.has(10),
+  }));
+})();
+"""
+)
+
+
 async def _run_extension_js_harness(script: str) -> dict[str, Any]:
     node_bin = shutil.which("node")
     if node_bin is None:
@@ -1175,6 +1253,37 @@ async def test_extension_cross_window_drag_and_popup_detach_promote_agent_tabs()
     assert out["agentTabGroupIdsEmptyAfterClose"] is True
     assert out["clearedOnGroupRemoved"] is True
     assert out["clearedOnTabRemove"] is True
+
+
+@pytest.mark.asyncio
+async def test_extension_service_worker_restart_preserves_tab_ownership() -> None:
+    """Persisted chrome.storage.session ownership survives MV3 service-worker restarts, prunes stale tabs, and respects Keep."""
+    out = await _run_extension_js_harness(_BG_SW_RESTART_HARNESS)
+
+    assert out["storageGetCountOnWake"] == 1
+    assert out["listAfterRestart"] == [
+        {"id": 1, "agentCreated": False},
+        {"id": 10, "agentCreated": True},
+        {"id": 11, "agentCreated": False},
+    ]
+    assert out["agentCreatedCountAfterRestart"] == 1
+    assert out["groupRestored"] == 100
+    assert out["keptRestored"] is True
+    assert out["persistedAfterPrune"] == {
+        "agentCreatedTabs": [10],
+        "userKeptTabs": [11],
+        "agentTabGroupIds": [[10, 100]],
+    }
+    assert out["survivingAfterClose"] == [1, 11]
+    assert out["persistedAfterClose"] == {
+        "agentCreatedTabs": [],
+        "userKeptTabs": [11],
+        "agentTabGroupIds": [],
+    }
+    assert out["dragAfterRestartPromoted"] is True
+    assert out["dragTabSurvivedClose"] is True
+    assert out["concurrentKeepGroupCalls"] == 0
+    assert out["concurrentKeepPromoted"] is True
 
 
 @pytest.mark.asyncio
