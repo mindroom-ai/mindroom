@@ -14,7 +14,7 @@ from mindroom.config.models import DefaultsConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.teams.formation import TeamOutcome, decide_team_formation
 from mindroom.teams.spec import TeamMode
-from mindroom.thread_utils import check_agent_mentioned, get_agents_in_thread
+from mindroom.thread_utils import analyze_message_mentions, get_agents_in_thread
 from tests.conftest import bind_runtime_paths, make_visible_message, runtime_paths_for, test_runtime_paths
 from tests.identity_helpers import actual_entity_usernames, entity_ids, entity_name_for_id, persist_entity_accounts
 
@@ -84,8 +84,8 @@ def _room() -> nio.MatrixRoom:
 class TestAgentOrderPreservation:
     """Test that agent order is preserved in various functions."""
 
-    def test_check_agent_mentioned_preserves_order(self, mock_config: Config) -> None:
-        """Test that check_agent_mentioned preserves the order from user_ids."""
+    def test_analyze_message_mentions_preserves_order(self, mock_config: Config) -> None:
+        """Test that analyze_message_mentions preserves the order from user_ids."""
         runtime_paths = runtime_paths_for(mock_config)
         ids = _entity_user_ids(mock_config)
         event_source = {
@@ -100,7 +100,7 @@ class TestAgentOrderPreservation:
             },
         }
 
-        agents, _, _ = check_agent_mentioned(
+        mentions = analyze_message_mentions(
             event_source,
             None,
             mock_config,
@@ -109,7 +109,7 @@ class TestAgentOrderPreservation:
         )
 
         # Order should be preserved as phone, email, research
-        agent_names = [entity_name_for_id(mid, mock_config, runtime_paths) for mid in agents]
+        agent_names = [entity_name_for_id(mid, mock_config, runtime_paths) for mid in mentions.mentioned_agents]
         assert agent_names == ["phone", "email", "research"]
 
     def test_get_agents_in_thread_preserves_order(self, mock_config: Config) -> None:
@@ -173,14 +173,14 @@ class TestAgentOrderPreservation:
             },
         }
 
-        agents1, _, _ = check_agent_mentioned(
+        mentions1 = analyze_message_mentions(
             event_source1,
             None,
             mock_config,
             runtime_paths,
             room=_room(),
         )
-        agents2, _, _ = check_agent_mentioned(
+        mentions2 = analyze_message_mentions(
             event_source2,
             None,
             mock_config,
@@ -189,8 +189,8 @@ class TestAgentOrderPreservation:
         )
 
         # Different orders should be preserved
-        agent_names1 = [entity_name_for_id(mid, mock_config, runtime_paths) for mid in agents1]
-        agent_names2 = [entity_name_for_id(mid, mock_config, runtime_paths) for mid in agents2]
+        agent_names1 = [entity_name_for_id(mid, mock_config, runtime_paths) for mid in mentions1.mentioned_agents]
+        agent_names2 = [entity_name_for_id(mid, mock_config, runtime_paths) for mid in mentions2.mentioned_agents]
         assert agent_names1 == ["email", "phone"]
         assert agent_names2 == ["phone", "email"]
         assert agent_names1 != agent_names2  # Order matters!

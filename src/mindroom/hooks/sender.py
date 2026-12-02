@@ -55,7 +55,7 @@ async def send_hook_message(
 ) -> str | None:
     """Send one hook-originated Matrix message."""
     # why-lazy: mentions imports config during hooks facade startup.
-    from mindroom.matrix.mentions import format_message_with_mentions  # noqa: PLC0415
+    from mindroom.matrix.mentions import room_message_formatter  # noqa: PLC0415
 
     content_extra = dict(extra_content or {})
     content_extra[SOURCE_KIND_KEY] = HOOK_DISPATCH_SOURCE_KIND if trigger_dispatch else HOOK_SOURCE_KIND
@@ -65,9 +65,7 @@ async def send_hook_message(
         room_id=room_id,
         thread_id=thread_id,
     )
-    content = format_message_with_mentions(
-        config,
-        runtime_paths,
+    content = room_message_formatter(client, room_id, config, runtime_paths)(
         body,
         thread_event_id=thread_id,
         latest_thread_event_id=latest_thread_event_id,

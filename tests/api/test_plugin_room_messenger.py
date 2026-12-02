@@ -41,7 +41,7 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.orchestration.plugin_http_runtime import bind_room_members
 from mindroom.plugin_http import RoomMessenger, require_room_messenger
 from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
-from mindroom.thread_utils import check_agent_mentioned
+from mindroom.thread_utils import analyze_message_mentions
 from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY
 from tests.api.test_plugin_room_readers import ALICE, BOB, CAROL, ROOM, _joined, _state
 from tests.bot_helpers import make_test_agent_bot
@@ -116,6 +116,8 @@ def _config(tmp_path: Path, reserved: Mapping[str, list[str]] | None = None) -> 
 def _reader_client(user_id: str = ROUTER, *, joined: bool = True) -> SimpleNamespace:
     """A bot's client, the router's unless named, as room reads see it: joined to the room with ``MEMBERS`` and ``POWER``."""
     room = nio.MatrixRoom(ROOM, user_id)
+    for member in MEMBERS:
+        room.add_member(member, None, None)
     # The router holds the room's highest power, so it is the steward that reads the room while it runs.
     room.power_levels.users[ROUTER] = 100
     return SimpleNamespace(
@@ -319,14 +321,14 @@ async def test_relay_runs_as_its_user_for_exactly_the_agent_it_mentions(world: _
     assert content[HOOK_MESSAGE_RECEIVED_DEPTH_KEY] == 1
     assert content["com.example.asker.ask"] == {"n": 1}
     assert _event_class(OPEN, content, OPEN) is EventClass.ACTIONABLE
-    mentioned, _, _ = check_agent_mentioned(
+    mentions = analyze_message_mentions(
         {"content": content},
         None,
         world.config,
         runtime_paths_for(world.config),
         room=_room(),
     )
-    assert [agent.full_id for agent in mentioned] == [OPEN]
+    assert [agent.full_id for agent in mentions.mentioned_agents] == [OPEN]
     assert _answers(world.config, OPEN, content, OPEN) == (CAROL, True)
     assert _answers(world.config, ALICES, content, OPEN) == (CAROL, False)
 

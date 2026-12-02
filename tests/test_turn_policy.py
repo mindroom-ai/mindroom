@@ -16,8 +16,9 @@ import pytest
 
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.bot_runtime_view import BotRuntimeState
+from mindroom.commands.parsing import command_parser
 from mindroom.config.access import ResponderAccessConfig
-from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig, RoomConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
 from mindroom.config.participation import ParticipationConfig
@@ -25,7 +26,7 @@ from mindroom.constants import ROUTER_AGENT_NAME, SKIP_MENTIONS_KEY, TEAM_MEMBER
 from mindroom.conversation_resolver import MessageContext
 from mindroom.custom_tools.thread_move import _plan_thread_copy
 from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND
-from mindroom.entity_resolution import entity_identity_registry
+from mindroom.entity_resolution import entity_identity_registry, persisted_owner_matrix_id
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.logging_config import get_logger
@@ -34,10 +35,15 @@ from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
 from mindroom.teams.formation import TeamIntent, TeamMemberStatus, TeamOutcome
 from mindroom.teams.spec import TeamMode
-from mindroom.thread_utils import get_agents_in_thread, get_last_thread_responder, history_mentioned_user_ids
+from mindroom.thread_utils import (
+    analyze_message_mentions,
+    get_agents_in_thread,
+    get_last_thread_responder,
+    history_mentioned_user_ids,
+)
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy
-from tests.access_schema_support import refresh_memberships, with_responder_access
+from tests.access_schema_support import membership_index, refresh_memberships, with_responder_access
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
 )
@@ -49,11 +55,13 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fakes import ready_runtime
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.config.agent import RoomReplyMode
     from mindroom.event_journal import EventJournalStore
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
@@ -570,20 +578,58 @@ async def test_mentioning_two_agents_forms_explicit_team_for_owner_only(config: 
     assert other_plan.kind == "ignore"
 
 
+def _with_event_mentions(
+    policy: TurnPolicy,
+    room: nio.MatrixRoom,
+    event: nio.RoomMessageText,
+    context: MessageContext,
+) -> MessageContext:
+    """Build a policy-test context from the room's real mention analysis."""
+    deps = policy.deps
+    mentions = analyze_message_mentions(
+        event.source,
+        deps.matrix_id,
+        deps.runtime.config,
+        deps.runtime_paths,
+        room=room,
+    )
+    return replace(
+        context,
+        mentioned_agents=mentions.mentioned_agents,
+        am_i_mentioned=mentions.am_i_mentioned,
+        has_non_agent_mentions=mentions.has_non_agent_mentions,
+        unjoined_mentioned_agents=mentions.unjoined_mentioned_agents,
+        raw_mentioned_agent_groups=(tuple(mentions.raw_mentioned_agents),),
+    )
+
+
 @pytest.mark.asyncio
-async def test_dm_room_with_multiple_agents_forms_auto_team(config: Config) -> None:
-    """Untagged DM-room messages auto-team all visible agents."""
+@pytest.mark.parametrize("tags_owner", [False, True])
+async def test_dm_auto_team_with_an_absent_mention(config: Config, *, tags_owner: bool) -> None:
+    """A lone absent tag does not block DM auto-team; a tag of the owner still asks for silence."""
+    config.agents["absent"] = AgentConfig(display_name="Absent")
+    paths = runtime_paths_for(config)
+    persist_entity_accounts(config, paths)
     policy = _policy_for(config, "general")
-    room = _room_with_members(_SENDER, _entity_id(config, "general").full_id, _entity_id(config, "research").full_id)
-
+    room = _room_with_members(_SENDER, policy.deps.matrix_id.full_id, _entity_id(config, "research").full_id)
+    room.members_synced = True
+    owner_id = persisted_owner_matrix_id(paths)
+    assert owner_id is not None
+    event = _text_event(f"{owner_id} @absent check this" if tags_owner else "@absent check this")
+    context = _with_event_mentions(policy, room, event, _context())
+    assert context.unjoined_mentioned_agents == [_entity_id(config, "absent")]
     with patch("mindroom.turn_policy.is_dm_room", new=AsyncMock(return_value=True)) as is_dm_room:
-        plan = await _plan(policy, room, _dispatch(_context(), agent_name="general"))
+        plan = await _plan(policy, room, _dispatch(context, agent_name="general"))
 
-    is_dm_room.assert_awaited_once_with(policy.deps.runtime.client, _ROOM_ID)
-    assert plan.kind == "respond"
-    assert plan.response_action.kind == "team"
-    assert plan.response_action.form_team.intent is TeamIntent.DM_AUTO_TEAM
-    assert plan.response_action.form_team.mode is TeamMode.COLLABORATE
+    if tags_owner:
+        is_dm_room.assert_not_awaited()
+        assert plan.kind == "ignore"
+    else:
+        is_dm_room.assert_awaited_once_with(policy.deps.runtime.client, _ROOM_ID)
+        assert plan.kind == "respond"
+        assert plan.response_action.kind == "team"
+        assert plan.response_action.form_team.intent is TeamIntent.DM_AUTO_TEAM
+        assert plan.response_action.form_team.mode is TeamMode.COLLABORATE
 
 
 @pytest.mark.asyncio
@@ -1282,3 +1328,197 @@ async def test_owner_leaves_a_thread_to_the_responders_it_names(config: Config, 
         _dispatch(_context(thread_id="$thread:localhost", thread_history=history), agent_name=ROUTER_AGENT_NAME),
     )
     assert (plan.kind == "ignore") is owned
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reply_mode", "thread_id", "entity", "expected"),
+    [
+        ("auto", None, "research", "respond"),
+        ("auto", "$active", "research", "respond"),
+        ("mentions", None, "research", "ignore"),
+        ("mentions", None, "research+dev", "ignore"),
+        ("mentions", "$active", "research", "respond"),
+        ("auto", None, "panel", "respond"),
+    ],
+)
+async def test_an_absent_mention_follows_the_rooms_ordinary_reply_rules(
+    config: Config,
+    reply_mode: RoomReplyMode,
+    thread_id: str | None,
+    entity: str,
+    expected: str,
+) -> None:
+    """An absent agent or configured team neither blocks the only responder nor opens a mentions-only room."""
+    config.rooms[_ROOM_ID] = RoomConfig(reply_mode=reply_mode)
+    config.agents["dev"] = AgentConfig(display_name="Dev")
+    config.teams["panel"] = TeamConfig(display_name="Panel", role="Review", agents=["research"])
+    persist_entity_accounts(config, runtime_paths_for(config))
+    policy = _policy_for(config, "general")
+    room = _room_with_members(_SENDER, policy.deps.matrix_id.full_id)
+    room.members_synced = True
+    names = entity.split("+")
+    event = _text_event("What about " + " ".join(f"@{name}" for name in names) + "?")
+    context = _with_event_mentions(policy, room, event, _context(thread_id=thread_id))
+    assert context.unjoined_mentioned_agents == [_entity_id(config, name) for name in names]
+    dispatch = _dispatch(context, agent_name="general")
+
+    assert policy.not_for_this_agent(room, event.source, dispatch.target, dispatch.envelope) == (expected == "ignore")
+    plan = await policy.plan_turn(room, dispatch, has_active_response_for_target=lambda _target: thread_id is not None)
+    assert plan.kind == expected
+    if plan.kind == "respond":
+        assert plan.response_action is not None
+        assert plan.response_action.kind == "individual"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("case", ["timeline", "managed", "degraded-thread", "adaptive-thread", "hidden", "unknown"])
+async def test_off_room_team_requests_reject_once_without_disclosing_hidden_agents(config: Config, case: str) -> None:
+    """Two distinct visible tags remain strict; tagging a hidden agent behaves like an unrecognized ID."""
+    config.rooms["grant"] = RoomConfig()
+    for name in ("backup", "dev", "hidden"):
+        config.agents[name] = AgentConfig(display_name=name)
+    for name in ("general", "backup", "dev", "research", ROUTER_AGENT_NAME):
+        with_responder_access(config, name, users=[_SENDER])
+    with_responder_access(config, "hidden", current_room_members=True)
+    persist_entity_accounts(config, runtime_paths_for(config))
+    index = await membership_index(config, {"grant": {_SENDER}})
+    room = _room_with_members(
+        _SENDER,
+        *(_entity_id(config, name).full_id for name in ("general", "backup")),
+        room_id="!grant:example.com",
+    )
+    room.members_synced = True
+    if case == "managed":
+        for name in ("general", "backup", "dev", "research"):
+            config.agents[name].rooms = [room.room_id]
+    assert index.is_current_room_member(_SENDER, room.room_id, config, runtime_paths_for(config))
+    rejects = case not in {"hidden", "unknown"}
+    mention_names = ["research", "dev", "hidden"] if rejects else ["research", case, "research"]
+    event = _text_event("Compare the results")
+    event.source["content"]["m.mentions"] = {
+        "user_ids": [
+            _entity_id(config, name).full_id if name != "unknown" else "@unknown:localhost" for name in mention_names
+        ],
+    }
+    threaded = case.endswith("-thread")
+    if case == "adaptive-thread":
+        config.agents["backup"].participation = ParticipationConfig()
+    history = [
+        make_visible_message(sender="@other:localhost", body="An earlier question", room_id=room.room_id),
+        make_visible_message(sender=_entity_id(config, "backup").full_id, body="Earlier answer", room_id=room.room_id),
+    ]
+
+    for name in ("backup", "general", ROUTER_AGENT_NAME):
+        policy = _policy_for(config, name)
+        policy = replace(policy, deps=replace(policy.deps, agent_reply_memberships=index))
+        context = _with_event_mentions(
+            policy,
+            room,
+            event,
+            _context(
+                thread_id="$thread" if threaded else None,
+                thread_history=history if threaded else None,
+                full_history=case != "degraded-thread",
+            ),
+        )
+        if case == "adaptive-thread" and name == "backup":
+            assert policy.adaptive_participation(context=context, room=room, requester_user_id=_SENDER) is None
+        dispatch = _dispatch(context, agent_name=name, room_id=room.room_id)
+        if name != ROUTER_AGENT_NAME:
+            assert policy.not_for_this_agent(room, event.source, dispatch.target, dispatch.envelope) == (
+                rejects and name != "backup"
+            )
+        plan = await policy.plan_turn(room, dispatch, has_active_response_for_target=lambda _target: threaded)
+        if rejects and name == "backup":
+            assert plan.kind == "respond"
+            action = plan.response_action
+            assert action is not None
+            assert action.kind == "reject"
+            assert action.form_team is not None
+            assert action.form_team.requested_members == [_entity_id(config, tag) for tag in ("research", "dev")]
+            assert action.rejection_message is not None
+            assert "hidden" not in action.rejection_message
+        else:
+            assert plan.kind == ("route" if not rejects and name == ROUTER_AGENT_NAME else "ignore")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_unlisted_mention_rejection_does_not_advertise_an_absent_room_candidate(config: Config) -> None:
+    """A current-room grant must not let an unjoined listed agent into a joined-but-unlisted agent's notice."""
+    config.rooms["grant"] = RoomConfig()
+    room_id = "!grant:example.com"
+    config.agents["research"].rooms = [room_id]
+    with_responder_access(config, "general", users=[_SENDER])
+    with_responder_access(config, "research", current_room_members=True)
+    index = await membership_index(config, {"grant": {_SENDER}})
+    room = _room_with_members(_SENDER, _entity_id(config, "general").full_id, room_id=room_id)
+    room.members_synced = True
+    assert index.is_current_room_member(_SENDER, room_id, config, runtime_paths_for(config))
+    policy = _policy_for(config, "general")
+    policy = replace(policy, deps=replace(policy.deps, agent_reply_memberships=index))
+    event = _text_event("@general @research can you help?")
+    context = _with_event_mentions(policy, room, event, _context())
+
+    plan = await policy.plan_turn(
+        room,
+        _dispatch(context, agent_name="general", room_id=room_id),
+        has_active_response_for_target=lambda _: False,
+    )
+
+    assert plan.response_action is not None
+    assert plan.response_action.kind == "reject"
+    assert plan.response_action.rejection_message is not None
+    assert "I'm not one of its agents" in plan.response_action.rejection_message
+    assert "Research" not in plan.response_action.rejection_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("joined", [False, True])
+async def test_only_joined_unlisted_team_members_get_the_managed_room_notice(config: Config, *, joined: bool) -> None:
+    """An invited member gets a normal rejection; a joined but unlisted member gets the room-rule explanation."""
+    config.agents["general"].rooms = [_ROOM_ID]
+    policy = _policy_for(config, "general")
+    room = _room_with_members(_SENDER, policy.deps.matrix_id.full_id)
+    room.add_member(_entity_id(config, "research").full_id, None, None, invited=not joined)
+    room.members_synced = True
+    context = _with_event_mentions(policy, room, _text_event("@general @research compare these"), _context())
+
+    plan = await _plan(policy, room, _dispatch(context, agent_name="general"))
+
+    assert plan.response_action is not None
+    assert plan.response_action.kind == "reject"
+    assert plan.response_action.rejection_message is not None
+    assert ("Research isn't one of its agents" in plan.response_action.rejection_message) is joined
+
+
+@pytest.mark.asyncio
+async def test_desktop_command_mentions_take_precedence_over_its_private_room(
+    config: Config,
+    journal_store: EventJournalStore,
+) -> None:
+    """A command for absent Research must not disconnect General's paired Desktop."""
+    config.matrix_sync.mode = "classic"
+    config.defaults.desktop_pairing = "self_service"
+    policy = _policy_for(config, "general", journal_store=journal_store)
+    room = _room_with_members(_SENDER, policy.deps.matrix_id.full_id)
+    room.members_synced = True
+    cases = (
+        ("disconnect confirm", ["research"]),
+        ("status", []),
+        ("status", ["general"]),
+        ("status", ["general", "general"]),
+    )
+    for index, (args, names) in enumerate(cases):
+        event_id = f"$command-{index}"
+        command = command_parser.parse(f"!desktop {args}")
+        assert command is not None
+        targets = [_entity_id(config, name) for name in names]
+        assert await policy.aims_command_at_me(room, _SENDER, command, targets, source_event_id=event_id) == (
+            names != ["research"]
+        )
+        assert await journal_store.room_event_owner(room.room_id, event_id, "command") == (
+            None if names == ["research"] else policy.deps.matrix_id.full_id
+        )

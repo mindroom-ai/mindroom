@@ -294,6 +294,7 @@ class TestAgentBot(AgentBotTestBase):
             envelope=envelope,
         )
         preparation = ResponsePayloadPreparation(
+            room=nio.MatrixRoom(target.room_id, bot.matrix_id.full_id),
             dispatch=dispatch,
             prompt="Check for updates",
             action_kind="individual",
@@ -307,6 +308,7 @@ class TestAgentBot(AgentBotTestBase):
             normalizer=cast(
                 "Any",
                 SimpleNamespace(
+                    deps=bot._inbound_turn_normalizer.deps,
                     build_dispatch_payload_with_attachments=AsyncMock(
                         return_value=DispatchPayload(prompt="Check for updates"),
                     ),
@@ -4048,6 +4050,7 @@ class TestAdaptiveResponse(AgentBotTestBase):
             agent_name=bot.agent_name,
         )
         preparation = ResponsePayloadPreparation(
+            room=nio.MatrixRoom(envelope.room_id, bot.matrix_id.full_id),
             dispatch=PreparedDispatch(
                 requester_user_id="@alice:localhost",
                 context=MessageContext(

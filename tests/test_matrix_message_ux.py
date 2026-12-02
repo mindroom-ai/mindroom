@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -65,6 +65,40 @@ async def test_send_uses_current_conversation_without_dispatching_body_mentions(
     content = send.await_args.args[2]
     assert content["m.relates_to"]["event_id"] == "$current"
     assert content[SKIP_MENTIONS_KEY] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["send", "edit"])
+async def test_message_tools_expand_only_joined_aliases(
+    context: ToolRuntimeContext,
+    action: Literal["send", "edit"],
+) -> None:
+    """Quoting an off-room alias in either tool action must not reveal its Matrix ID."""
+    edit = action == "edit"
+    method = "edit_message_result" if edit else "send_message_result"
+    with (
+        tool_runtime_context(context),
+        patch(
+            f"mindroom.custom_tools.matrix_conversation_operations.{method}",
+            new=AsyncMock(
+                side_effect=delivered_matrix_side_effect("$sent"),
+            ),
+        ) as send,
+    ):
+        result = json.loads(
+            await MatrixMessageTools().matrix_message(
+                action=action,
+                message="@general sees this; @absent does not",
+                event_id="$old" if edit else None,
+            ),
+        )
+    assert result["status"] == "ok"
+    call = send.await_args
+    assert call is not None
+    content = call.args[3 if edit else 2]
+    assert content["m.mentions"]["user_ids"] == ["@actual_general:localhost"]
+    assert "@absent" in content["body"]
+    assert "@actual_absent:localhost" not in content["formatted_body"]
 
 
 @pytest.mark.asyncio

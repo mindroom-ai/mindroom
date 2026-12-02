@@ -73,6 +73,7 @@ from mindroom.streaming import (
 )
 from mindroom.streaming import _consume_streaming_chunks as _consume_streaming_chunks_impl
 from mindroom.teams.presentation import TeamStreamPresentation
+from mindroom.thread_utils import RoomMentionAnalysis
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
@@ -86,7 +87,7 @@ from mindroom.tool_system.events import (
 from mindroom.tool_system.runtime_context import WorkerProgressEvent, get_worker_progress_pump
 from mindroom.workers.models import WorkerReadyProgress
 from tests.access_schema_support import with_current_room_member_access
-from tests.bot_helpers import make_test_agent_bot
+from tests.bot_helpers import _matrix_room, make_test_agent_bot
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     TEST_PASSWORD,
@@ -102,6 +103,7 @@ from tests.conftest import (
     test_runtime_paths,
     unwrap_extracted_collaborator,
 )
+from tests.identity_helpers import persist_entity_accounts
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.streaming_helpers import FakeReplyRecords, reply_hooks
 
@@ -425,6 +427,8 @@ class TestStreamingBehavior:
         # Set up helper bot (the one that will stream)
         config = self.config
         config.defaults.enable_streaming = streaming
+        config.agents["hidden"] = AgentConfig(display_name="Hidden Personal Agent")
+        persist_entity_accounts(config, runtime_paths_for(config))
 
         helper_bot = make_test_agent_bot(
             mock_helper_agent,
@@ -463,14 +467,19 @@ class TestStreamingBehavior:
         def answer(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[object]:
             answered.append(ctx.entity_label)
             if ctx.entity_label == "helper":
-                return _aiter("Let me help with that calculation. ", "@mindroom_calculator:localhost what's 2+2?")
+                return _aiter("I don't know @hidden. ", "@calculator what's 2+2?")
             return _aiter("4")
 
         mock_stream_agent_response.side_effect = answer
 
         # Set up room
-        mock_room = MagicMock()
-        mock_room.room_id = "!test:localhost"
+        mock_room = _matrix_room(
+            "!test:localhost",
+            helper_bot.matrix_id.full_id,
+            user_ids=("@user:localhost", helper_bot.matrix_id.full_id, calc_bot.matrix_id.full_id),
+        )
+        helper_bot.client.rooms[mock_room.room_id] = mock_room
+        calc_bot.client.rooms[mock_room.room_id] = mock_room
 
         # User asks helper for help
         user_event = MagicMock()
@@ -485,8 +494,9 @@ class TestStreamingBehavior:
         }
 
         # Mock that we're mentioned
-        with patch("mindroom.conversation_resolver.check_agent_mentioned") as mock_check:
-            mock_check.return_value = ([MatrixID.parse("@mindroom_helper:localhost")], True, False)
+        with patch("mindroom.conversation_resolver.analyze_message_mentions") as mock_check:
+            mentioned = [MatrixID.parse("@mindroom_helper:localhost")]
+            mock_check.return_value = RoomMentionAnalysis(mentioned, [], mentioned, True, False)
 
             # Process message with helper bot - it should stream a response
             await helper_bot._on_message(mock_room, user_event)
@@ -499,6 +509,16 @@ class TestStreamingBehavior:
         assert len(streaming_edit_contents) == int(streaming)
         assert final_edit_content[STREAM_STATUS_KEY] == STREAM_STATUS_COMPLETED
         assert answered == ["helper"]
+        for content in (*streaming_edit_contents, final_edit_content):
+            visible = content["m.new_content"]
+            assert "@hidden" in visible["body"]
+            assert "Hidden Personal Agent" not in visible["formatted_body"]
+            assert "@mindroom_hidden:localhost" not in visible["formatted_body"]
+            assert "@mindroom_hidden:localhost" not in visible.get("m.mentions", {}).get("user_ids", [])
+        assert final_edit_content["m.new_content"]["m.mentions"]["user_ids"] == [calc_bot.matrix_id.full_id]
+        assert (
+            f"https://matrix.to/#/{calc_bot.matrix_id.full_id}" in final_edit_content["m.new_content"]["formatted_body"]
+        )
 
         def helper_event(event_id: str, content: dict[str, object]) -> nio.RoomMessageText:
             return nio.RoomMessageText.from_dict(
@@ -512,9 +532,6 @@ class TestStreamingBehavior:
                 },
             )
 
-        # The user the helper answered is still in the room.
-        mock_room.users = {"@user:localhost": MagicMock()}
-        mock_room.invited_users = {}
         for event in (
             helper_event("$helper_response_123", placeholder_content),
             *(helper_event("$helper_streaming_edit", content) for content in streaming_edit_contents),
@@ -565,8 +582,11 @@ class TestStreamingBehavior:
         mock_stream_agent_response.side_effect = _answer_stream("4")
 
         # Set up room
-        mock_room = MagicMock()
-        mock_room.room_id = "!test:localhost"
+        mock_room = _matrix_room(
+            "!test:localhost",
+            calc_bot.matrix_id.full_id,
+            user_ids=(calc_bot.matrix_id.full_id, "@mindroom_helper:localhost"),
+        )
 
         # Helper sends initial complete message mentioning calculator
         initial_event = MagicMock()
@@ -3803,6 +3823,9 @@ class TestStreamingBehavior:
     async def test_worker_warmup_visible_body_uses_canonical_matrix_body(self) -> None:
         """Warmup metadata should preserve the canonical Matrix body, not the pre-mention display text."""
         mock_client = _make_matrix_client_mock()
+        room = nio.MatrixRoom("!test:localhost", "@mindroom_helper:localhost")
+        room.add_member(room.own_user_id, None, None)
+        mock_client.rooms[room.room_id] = room
         mock_response = MagicMock()
         mock_response.__class__ = nio.RoomSendResponse
         mock_response.event_id = "$warmup_visible_body"

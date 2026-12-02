@@ -328,7 +328,7 @@ async def test_structured_selection_runs_on_the_runtime_it_names(tmp_path: Path)
             dispatch=MagicMock(
                 target=MessageTarget.resolve(ROOM, "$root", "$command"),
                 requester_user_id=USER,
-                context=MagicMock(mentioned_agents=[], planning_thread_history=[]),
+                context=MagicMock(all_mentioned_agents=[], planning_thread_history=[]),
             ),
             handled_turn=TurnRecord.create(["$command"]),
             acts_for_requester=False,
@@ -356,7 +356,7 @@ async def test_a_command_is_aimed_by_its_requester_mentions_and_thread(tmp_path:
             dispatch=MagicMock(
                 target=MessageTarget.resolve(ROOM, "$root", "$command"),
                 requester_user_id=USER,
-                context=MagicMock(mentioned_agents=mentioned, planning_thread_history=history),
+                context=MagicMock(all_mentioned_agents=mentioned, planning_thread_history=history),
             ),
             handled_turn=TurnRecord.create(["$command"]),
             acts_for_requester=False,

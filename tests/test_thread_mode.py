@@ -44,6 +44,7 @@ from mindroom.router.relay import execute_router_relay
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.session_ids import create_session_id
 from mindroom.streaming import StreamingResponse, send_streaming_response
+from mindroom.thread_utils import RoomMentionAnalysis
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.turn_record import TurnRecord
@@ -475,7 +476,10 @@ class TestRouterHandoffThreadMode:
             captured_content.update(content)
             return delivered_matrix_event("$reply", content)
 
-        room = _matrix_room("!room:localhost")
+        room = _matrix_room(
+            "!room:localhost",
+            members=("@mindroom_assistant:localhost", "@mindroom_coder:localhost"),
+        )
 
         # Mixed agent modes keep the router itself in thread mode.
         assert _entity_thread_mode(bot.config, ROUTER_AGENT_NAME, room_id=room.room_id) == "thread"
@@ -524,7 +528,10 @@ class TestRouterHandoffThreadMode:
             captured_content.update(content)
             return delivered_matrix_event("$reply", content)
 
-        room = _matrix_room("!room:localhost")
+        room = _matrix_room(
+            "!room:localhost",
+            members=("@mindroom_assistant:localhost", "@mindroom_coder:localhost"),
+        )
 
         with (
             patch(
@@ -687,7 +694,7 @@ class TestRoomModeThreadDecision:
             "type": "m.room.message",
         }
 
-        with patch("mindroom.conversation_resolver.check_agent_mentioned", return_value=([], False, False)):
+        with patch("mindroom.conversation_resolver.analyze_message_mentions", return_value=RoomMentionAnalysis.empty()):
             thread_id = await bot._conversation_resolver.coalescing_thread_id(room, event)
             ctx = await bot._conversation_resolver.extract_dispatch_context(room, event, thread_id=thread_id)
 
@@ -1662,8 +1669,8 @@ class TestExtractedModuleLoggerRebinding:
         }
 
         with patch(
-            "mindroom.conversation_resolver.check_agent_mentioned",
-            return_value=([assistant_user.matrix_id], True, False),
+            "mindroom.conversation_resolver.analyze_message_mentions",
+            return_value=RoomMentionAnalysis([assistant_user.matrix_id], [], [assistant_user.matrix_id], True, False),
         ):
             await bot._conversation_resolver.extract_dispatch_context(room, event, thread_id=None)
 

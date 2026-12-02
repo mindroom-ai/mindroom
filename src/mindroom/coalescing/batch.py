@@ -326,11 +326,12 @@ def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPaylo
         payload_metadata_from_source(
             pending_event.event.source,
             trust_internal_metadata=pending_event.event.payload_trusted or pending_event.facts.sender_is_managed,
+            media_caption=(
+                dispatch_prompt_for_event(pending_event.event) if pending_event.event.raw_event is not None else None
+            ),
         )
         for pending_event in pending_events
     ]
-    mention_metadata = [metadata for metadata in event_metadata if metadata.skip_mentions is not True]
-    inspected_content = any(metadata.mentioned_user_ids is not None for metadata in event_metadata)
     return DispatchPayloadMetadata(
         attachment_ids=tuple(
             merge_attachment_ids(*(list(metadata.attachment_ids or ()) for metadata in event_metadata)),
@@ -341,21 +342,7 @@ def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPaylo
         ),
         raw_audio_fallback=any(metadata.raw_audio_fallback is True for metadata in event_metadata),
         voice_transcript=any(metadata.voice_transcript is True for metadata in event_metadata),
-        mentioned_user_ids=(
-            tuple(
-                dict.fromkeys(
-                    user_id for metadata in mention_metadata for user_id in metadata.mentioned_user_ids or ()
-                ),
-            )
-            if inspected_content
-            else None
-        ),
-        formatted_bodies=(
-            tuple(body for metadata in mention_metadata for body in metadata.formatted_bodies or ())
-            if inspected_content
-            else None
-        ),
-        skip_mentions=not mention_metadata if inspected_content else None,
+        mention_sources=tuple(content for metadata in event_metadata for content in metadata.mention_sources or ()),
     )
 
 

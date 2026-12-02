@@ -56,7 +56,7 @@ from tests.conftest import (
     write_config_yaml,
     write_demo_tool_plugin,
 )
-from tests.identity_helpers import persist_entity_accounts
+from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
 from tests.test_generated_agents import BASE as GENERATED_BASE
 from tests.test_generated_agents import _created as created_entry
@@ -1102,7 +1102,7 @@ class TestConsolidatedConfigManager:
         config_path = tmp_path / "config.yaml"
         write_config_yaml(config, config_path)
         cm = _config_manager(config_path)
-        persist_entity_accounts(
+        ids = entity_ids(
             config,
             cm.runtime_paths,
             usernames={
@@ -1114,10 +1114,9 @@ class TestConsolidatedConfigManager:
             },
         )
 
-        room = nio.MatrixRoom(room_id, "@mindroom_present_oldns:localhost")
-        room.add_member("@mindroom_present_oldns:localhost", "Present Agent", None)
-        room.add_member("@mindroom_blocked_oldns:localhost", "Blocked Agent", None)
-        room.add_member("@mindroom_unconfigured_present_oldns:localhost", "Unconfigured Present", None)
+        room = nio.MatrixRoom(room_id, ids["present"].full_id)
+        for name in ("present", "blocked", "unconfigured_present"):
+            room.add_member(ids[name].full_id, config.agents[name].display_name, None)
         room.add_member("@user:localhost", "User", None)
         room.members_synced = True
         runtime_context = make_test_tool_runtime_context(

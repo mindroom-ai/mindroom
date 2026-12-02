@@ -315,12 +315,8 @@ async def test_user_edits_with_mentions_e2e(tmp_path: Path) -> None:
         with patch("mindroom.response_runner.stream_agent_response") as mock_stream:
             mock_stream.side_effect = _answer_stream("2+2 equals 4")
 
-            # Mock that calculator is mentioned
-            with patch("mindroom.conversation_resolver.check_agent_mentioned") as mock_check:
-                mock_check.return_value = (["calculator"], True, False)
-
-                # Process edit - bot should NOT respond (edits are ignored)
-                await bot._on_message(test_room, edit_event)
+            # Process edit - bot should NOT respond (edits are ignored)
+            await bot._on_message(test_room, edit_event)
 
         # Wait for processing
         await asyncio.sleep(0.1)

@@ -106,6 +106,7 @@ async def test_agent_discovery_reports_only_available_authorized_targets(
         expected = ["general"]
     elif scenario == "configured_room":
         context.config.agents["general"].rooms = [context.room_id]
+        context.config.agents["absent"].rooms = [context.room_id]
         expected = ["general"]
     elif scenario == "cached_room":
         context = replace(context, room=None)

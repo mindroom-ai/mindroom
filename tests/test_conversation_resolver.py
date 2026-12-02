@@ -18,7 +18,7 @@ import pytest
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import ATTACHMENT_IDS_KEY, FORK_CONTENT_KEY, SKIP_MENTIONS_KEY
+from mindroom.constants import ATTACHMENT_IDS_KEY, FORK_CONTENT_KEY, ROUTER_AGENT_NAME, SKIP_MENTIONS_KEY
 from mindroom.conversation_resolver import ConversationResolver, ConversationResolverDeps
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
@@ -49,6 +49,7 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.identity_helpers import persist_entity_accounts
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -159,11 +160,11 @@ def _resolver(
     )
 
 
-def _event(content: dict[str, Any], *, event_id: str = _EVENT_ID) -> nio.RoomMessageText:
+def _event(content: dict[str, Any], *, event_id: str = _EVENT_ID, sender: str = _SENDER) -> nio.RoomMessageText:
     source = {
         "content": {"msgtype": "m.text", **content},
         "event_id": event_id,
-        "sender": _SENDER,
+        "sender": sender,
         "origin_server_ts": 1_000_000,
         "room_id": _ROOM_ID,
         "type": "m.room.message",
@@ -479,23 +480,28 @@ async def test_the_turn_scope_makes_one_turn_pay_for_one_lookup(config: Config) 
 
 
 @pytest.mark.asyncio
-async def test_dispatch_context_extracts_agent_mentions(config: Config) -> None:
-    """m.mentions on the inbound event resolve to configured agent identities."""
+@pytest.mark.parametrize("membership", ["joined", "invited", "absent", "incomplete"])
+async def test_dispatch_context_extracts_room_scoped_mentions(config: Config, membership: str) -> None:
+    """An invitation is not a join, and an incomplete snapshot proves no absence."""
+    config.agents["research"] = AgentConfig(display_name="Research")
+    persist_entity_accounts(config, runtime_paths_for(config))
     registry = entity_identity_registry(config, runtime_paths_for(config))
-    general_id = registry.current_id("general")
-    resolver = _resolver(config)
-    event = _event(
-        {
-            "body": "hello @general",
-            "m.mentions": {"user_ids": [general_id.full_id, _HUMAN_USER_ID]},
-        },
-    )
+    general, research = registry.current_id("general"), registry.current_id("research")
+    room = _room()
+    room.add_member(research.full_id, None, None)
+    if membership in {"joined", "invited"}:
+        room.add_member(general.full_id, None, None, invited=membership == "invited")
+    room.members_synced = membership != "incomplete"
+    event = _event({"body": "hello", "m.mentions": {"user_ids": [general.full_id, research.full_id]}})
 
-    context = await resolver.extract_dispatch_context(_room(), event, thread_id=None)
+    context = await _resolver(config).extract_dispatch_context(room, event, thread_id=None)
 
     assert context.am_i_mentioned is True
-    assert [agent.full_id for agent in context.mentioned_agents] == [general_id.full_id]
-    assert context.has_non_agent_mentions is False
+    assert context.all_mentioned_agents == [general, research]
+    is_absent = membership in {"invited", "absent"}
+    assert context.mentioned_agents == ([research] if is_absent else [general, research])
+    assert context.unjoined_mentioned_agents == ([general] if is_absent else [])
+    assert not context.has_non_agent_mentions
 
 
 @pytest.mark.parametrize(
@@ -536,7 +542,7 @@ async def test_dispatch_context_only_counts_joined_non_agent_mentions(
 
 @pytest.mark.asyncio
 async def test_skip_mentions_metadata_suppresses_mention_extraction(config: Config) -> None:
-    """The skip-mentions content flag disables mention handling for one event."""
+    """A managed sender can suppress mention handling for its own event."""
     registry = entity_identity_registry(config, runtime_paths_for(config))
     general_id = registry.current_id("general")
     resolver = _resolver(config)
@@ -546,6 +552,7 @@ async def test_skip_mentions_metadata_suppresses_mention_extraction(config: Conf
             "m.mentions": {"user_ids": [general_id.full_id]},
             SKIP_MENTIONS_KEY: True,
         },
+        sender=registry.current_id(ROUTER_AGENT_NAME).full_id,
     )
 
     context = await resolver.extract_dispatch_context(_room(), event, thread_id=None)

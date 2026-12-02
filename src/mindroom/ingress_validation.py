@@ -33,12 +33,13 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_info import EventInfo, reply_to_event_id_from_content
 from mindroom.matrix.guarded_rooms import guarded_room
+from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.requester_identity import (
     is_access_checked_requester_id,
     is_human_requester_id,
     resolve_human_requester_alias,
 )
-from mindroom.thread_utils import mentions_owner_alone
+from mindroom.thread_utils import explicit_mentioned_user_ids, mentions_owner_alone
 from mindroom.turn_origin import requester_id_from_trusted_original_sender
 from mindroom.turn_record import TurnRecord
 from mindroom.turns.facts import IngressFacts
@@ -203,21 +204,20 @@ class IngressValidator:
             or _final_reply_original_event_id(sender_replies, source_dict),
             sender_entity_name=sender_entity_name,
             requester_entity_name=self.managed_entity_name_for_sender(acting_requester_id or lane_requester_id),
-            mention_names=self._mention_names(content.get("m.mentions")),
+            mention_names=self._mention_names(content),
             aimed_at_owner=mentions_owner_alone(content, self.deps.runtime.config, self.deps.runtime_paths),
             contact_refused=contact is not None and contact.requester_id is None,
         )
 
-    def _mention_names(self, mentions: object) -> tuple[str, ...]:
+    def _mention_names(self, content: Mapping[str, object]) -> tuple[str, ...]:
         """Return the display name, entity name and Matrix ID of each agent and team an event's pills mention."""
         config = self.deps.runtime.config
-        user_ids = cast("dict[str, object]", mentions).get("user_ids") if isinstance(mentions, dict) else None
+        user_ids = explicit_mentioned_user_ids(visible_content_from_content(content)) or ()
         registry = entity_identity_registry(config, self.deps.runtime_paths)
         return tuple(
             name
-            for user_id in (user_ids if isinstance(user_ids, list) else ())
-            if isinstance(user_id, str)
-            and (entity := registry.current_entity_name_for_user_id(user_id, include_router=False)) is not None
+            for user_id in user_ids
+            if (entity := registry.current_entity_name_for_user_id(user_id, include_router=False)) is not None
             for name in (config.entity_display_name(entity), entity, user_id[1:], user_id[1:].partition(":")[0])
         )
 

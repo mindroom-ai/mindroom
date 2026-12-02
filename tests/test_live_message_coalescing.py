@@ -408,13 +408,13 @@ def _handled_turn_source_event_ids(handled_turn: TurnRecord | None) -> list[str]
     return list(handled_turn.source_event_ids) if handled_turn is not None else []
 
 
-def _make_room(room_id: str = "!room:localhost") -> MagicMock:
+def _make_room(room_id: str = "!room:localhost", *, joined_user_id: str | None = None) -> MagicMock:
     room = MagicMock(spec=nio.MatrixRoom)
     room.room_id = room_id
     room.own_user_id = "@mindroom_general:localhost"
     room.canonical_alias = None
     room.members_synced = True
-    room.users = {}
+    room.users = {joined_user_id: nio.MatrixUser(joined_user_id)} if joined_user_id is not None else {}
     room.invited_users = {}
     return room
 
@@ -1936,7 +1936,7 @@ async def test_active_follow_ups_from_two_senders_run_tools_as_their_own_sender(
     """
     bot = _make_bot(tmp_path, debounce_ms=0)
     install_direct_response_admission(bot)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     events = [
         _mention_text_event(
             event_id="$alice",
@@ -2068,7 +2068,7 @@ async def test_follow_up_run_is_superseded_only_when_no_other_requester_waits(
     """
     bot = _make_bot(tmp_path, debounce_ms=0)
     install_direct_response_admission(bot)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     messages = [
         ("$alice-first", "alice first", "@alice:localhost", 1001),
         ("$bob", "bob middle", "@bob:localhost", 1002),
@@ -2141,9 +2141,9 @@ async def test_follow_up_run_waits_for_an_agent_reply_written_for_the_same_reque
     """An agent reply written for Alice is its own run, so her newer message cannot absorb her earlier one past it."""
     bot = _make_bot(tmp_path, debounce_ms=0, other_agent_names=("research",))
     install_direct_response_admission(bot)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     # A reply written for Alice wakes the agent it mentions only while she is in the room.
-    room.users = {"@alice:localhost": MagicMock()}
+    room.users["@alice:localhost"] = nio.MatrixUser("@alice:localhost")
     research = entity_identity_registry(bot.config, bot.runtime_paths).current_id("research").full_id
     messages = [
         ("$alice-first", "alice first", "@alice:localhost", 1001),
@@ -2252,7 +2252,14 @@ async def test_edit_cannot_renew_notice_after_its_queued_message_flushes(tmp_pat
             key = active_follow_up_coalescing_key(room.room_id, "$thread")
             await _admit_ready(gate, key, make_pending_event(message, room, source_kind=MESSAGE_SOURCE_KIND))
             async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
-                edited = tasks.create_task(ingress._edit_queued_message(room, edit, EventInfo.from_event(edit.source)))
+                edited = tasks.create_task(
+                    ingress._edit_queued_message(
+                        room,
+                        edit,
+                        EventInfo.from_event(edit.source),
+                        ingress.deps.ingress.classify(edit, room_id=room.room_id),
+                    ),
+                )
                 await revision_started.wait()
                 signal.finish_response_turn()
                 await gate.drain_all()
@@ -2319,7 +2326,12 @@ async def test_queued_edit_uses_edited_mentions_to_classify_the_command(
         with patch.object(TurnDispatcher, "dispatch_turn", new=dispatch):
             key = requester_coalescing_key(room.room_id, "$thread", message.sender)
             await _admit_ready(gate, key, pending)
-            assert await ingress._edit_queued_message(room, edit, EventInfo.from_event(edit.source))
+            assert await ingress._edit_queued_message(
+                room,
+                edit,
+                EventInfo.from_event(edit.source),
+                ingress.deps.ingress.classify(edit, room_id=room.room_id),
+            )
             signal.finish_response_turn()
             await gate.drain_all()
     finally:
@@ -4398,6 +4410,24 @@ def test_room_level_batch_preserves_plain_reply_relation_without_thread_target()
     assert not EventInfo.from_event(batch.event.source).can_be_thread_root
 
 
+def test_batch_does_not_use_an_uploads_filename_as_a_mention_source() -> None:
+    """The media mention source uses its normalized caption rather than a filename resembling an alias."""
+    room = _make_room()
+    image = _image_event(event_id="$image", body="@general.png")
+    batch = build_prepared_turn(
+        CoalescingKey(room.room_id, None, RequesterCoalescingOwner(image.sender)),
+        [make_pending_event(image, room, source_kind=IMAGE_SOURCE_KIND)],
+        queues_other_run=nothing_else_queued,
+    )
+    assert batch.payload.mention_sources is not None
+    [content] = batch.payload.mention_sources
+    assert content["body"] == "[Attached image]"
+
+
+def _assert_batch_mentions(batch: PreparedTurn, user_id: str) -> None:
+    assert {"user_ids": [user_id]} in [source.get("m.mentions") for source in batch.payload.mention_sources or ()]
+
+
 def test_room_level_turn_preserves_mentions_without_rewriting_physical_relation() -> None:
     """Mention metadata and canonical target stay separate from physical relation evidence."""
     room = _make_room()
@@ -4415,7 +4445,7 @@ def test_room_level_turn_preserves_mentions_without_rewriting_physical_relation(
     )
 
     assert batch.coalescing_key.thread_id is None
-    assert batch.payload.mentioned_user_ids == ("@agent:localhost",)
+    _assert_batch_mentions(batch, "@agent:localhost")
     assert batch.event.source["content"]["m.relates_to"]["event_id"] == "$stale-thread"
 
 
@@ -4437,7 +4467,7 @@ def test_room_level_mention_batch_preserves_plain_reply_relation() -> None:
 
     content = batch.event.source["content"]
     assert content["m.relates_to"] == {"m.in_reply_to": {"event_id": "$old-reply"}}
-    assert batch.payload.mentioned_user_ids == ("@agent:localhost",)
+    _assert_batch_mentions(batch, "@agent:localhost")
     assert not EventInfo.from_event(batch.event.source).can_be_thread_root
 
 
@@ -4491,7 +4521,7 @@ def test_single_mentioned_followup_turn_uses_canonical_key_without_rewriting_sou
 
     assert batch.coalescing_key.thread_id == "$new-thread"
     assert batch.event.source["content"]["m.relates_to"]["event_id"] == "$old-thread"
-    assert batch.payload.mentioned_user_ids == ("@agent:localhost",)
+    _assert_batch_mentions(batch, "@agent:localhost")
 
 
 def test_single_followup_batch_uses_coalescing_thread_relation() -> None:
@@ -6195,7 +6225,7 @@ def test_prepared_turn_merges_mentions_across_events() -> None:
         ],
         queues_other_run=nothing_else_queued,
     )
-    assert batch.payload.mentioned_user_ids == ("@mindroom_test_agent:localhost",)
+    _assert_batch_mentions(batch, "@mindroom_test_agent:localhost")
 
 
 def test_prepared_turn_preserves_voice_fallback_metadata() -> None:
@@ -6928,8 +6958,11 @@ def test_prepared_turn_preserves_formatted_body_mentions() -> None:
         ],
         queues_other_run=nothing_else_queued,
     )
-    assert batch.payload.formatted_bodies is not None
-    assert "@mindroom_test_agent:localhost" in batch.payload.formatted_bodies[0]
+    assert batch.payload.mention_sources is not None
+    assert any(
+        "@mindroom_test_agent:localhost" in str(source.get("formatted_body"))
+        for source in batch.payload.mention_sources
+    )
 
 
 def _resolver_mention_context(
@@ -7385,7 +7418,7 @@ async def test_coalesced_attachment_ids_reach_envelope_and_model_payload(tmp_pat
 async def test_coalesced_non_primary_mention_reaches_final_envelope(tmp_path: Path) -> None:
     """Mention metadata from non-primary coalesced events should reach context extraction."""
     bot = _make_bot(tmp_path, debounce_ms=10)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     # The batch's last event is its primary one, so the mention rides on an earlier event.
     first = _mention_text_event(
         event_id="$mention",
@@ -7446,7 +7479,7 @@ async def test_untrusted_nested_skip_mentions_does_not_suppress_visible_mentions
 ) -> None:
     """Nested edit-layer skip metadata should not suppress visible mentions."""
     bot = _make_bot(tmp_path, debounce_ms=0)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     event = _text_event(event_id="$nested-skip", body="* @test_agent edited")
     content = event.source["content"]
     assert isinstance(content, dict)
@@ -7478,7 +7511,7 @@ async def test_untrusted_coalesced_payload_metadata_spoofing_does_not_reach_enve
 ) -> None:
     """Synthetic coalesced user batches should not trust internal keys from primary content."""
     bot = _make_bot(tmp_path, debounce_ms=10)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     first = _text_event(event_id="$coalesced-first", body="first")
     second = _text_event(event_id="$coalesced-spoof", body="@test_agent second", server_timestamp=1001)
     second_content = second.source["content"]
@@ -7689,7 +7722,7 @@ async def test_untrusted_sidecar_payload_metadata_spoofing_does_not_reach_envelo
 ) -> None:
     """User-authored sidecar JSON should hydrate text without trusting internal payload keys."""
     bot = _make_bot(tmp_path, debounce_ms=0)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     sidecar_event = _file_event(event_id="$sidecar-spoof", body="preview.txt")
     sidecar_content = sidecar_event.source["content"]
     assert isinstance(sidecar_content, dict)
@@ -7837,7 +7870,7 @@ async def test_sidecar_hydration_preserves_trusted_attachment_metadata(tmp_path:
 async def test_sidecar_hydration_refreshes_prompt_and_mentions_before_dispatch(tmp_path: Path) -> None:
     """Prepared sidecar metadata should feed the envelope and persisted prompts before dispatch."""
     bot = _make_bot(tmp_path, debounce_ms=0)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     hydrated = PreparedIngress(
         sender="@user:localhost",
         event_id="$sidecar",

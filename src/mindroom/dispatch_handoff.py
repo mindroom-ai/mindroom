@@ -23,6 +23,7 @@ from mindroom.matrix.media import (
     is_matrix_media_dispatch_event,
     is_video_message_event,
 )
+from mindroom.matrix.visible_body import skips_mentions, visible_content_from_content
 from mindroom.tool_system.events import body_without_tool_markers
 
 # Voice messages are normalized into PreparedIngress before coalescing, so
@@ -70,9 +71,8 @@ class DispatchPayloadMetadata:
     original_sender: str | None = None
     raw_audio_fallback: bool | None = None
     voice_transcript: bool | None = None
-    mentioned_user_ids: tuple[str, ...] | None = None
-    formatted_bodies: tuple[str, ...] | None = None
-    skip_mentions: bool | None = None
+    # Visible content of each contributing event, preserving that event's mention semantics.
+    mention_sources: tuple[dict[str, object], ...] | None = None
 
 
 def is_media_dispatch_event(event: DispatchEvent) -> bool:
@@ -119,41 +119,27 @@ def payload_metadata_from_source(
     source: dict[str, Any],
     *,
     trust_internal_metadata: bool,
+    media_caption: str | None = None,
 ) -> DispatchPayloadMetadata:
     """Extract payload metadata from a resolved Matrix event source."""
     content = source.get("content")
     if not isinstance(content, dict):
         return DispatchPayloadMetadata()
 
-    mentioned_user_ids: tuple[str, ...] = ()
-    mentions = content.get("m.mentions")
-    if isinstance(mentions, dict):
-        user_ids = mentions.get("user_ids")
-        if isinstance(user_ids, list):
-            mentioned_user_ids = tuple(uid for uid in user_ids if isinstance(uid, str))
-
-    formatted_body = content.get("formatted_body")
-    formatted_bodies = (formatted_body,) if isinstance(formatted_body, str) and formatted_body else ()
-    if not trust_internal_metadata:
-        return DispatchPayloadMetadata(
-            attachment_ids=(),
-            original_sender=None,
-            raw_audio_fallback=False,
-            voice_transcript=False,
-            mentioned_user_ids=mentioned_user_ids,
-            formatted_bodies=formatted_bodies,
-            skip_mentions=False,
-        )
-
-    original_sender = content.get(ORIGINAL_SENDER_KEY)
-    raw_audio_fallback = content.get(VOICE_RAW_AUDIO_FALLBACK_KEY)
-    voice_transcript = content.get(VOICE_TRANSCRIPT_KEY)
+    visible_content = visible_content_from_content(content)
+    if media_caption is not None:
+        visible_content["body"] = media_caption
+    if trust_internal_metadata and skips_mentions(content):
+        mention_sources: tuple[dict[str, object], ...] = ()
+    else:
+        visible_content.pop(SKIP_MENTIONS_KEY, None)
+        mention_sources = (visible_content,)
+    trusted = content if trust_internal_metadata else {}
+    original_sender = trusted.get(ORIGINAL_SENDER_KEY)
     return DispatchPayloadMetadata(
-        attachment_ids=tuple(parse_attachment_ids_from_event_source(source)),
+        attachment_ids=tuple(parse_attachment_ids_from_event_source(source)) if trust_internal_metadata else (),
         original_sender=original_sender if isinstance(original_sender, str) else None,
-        raw_audio_fallback=raw_audio_fallback is True,
-        voice_transcript=voice_transcript is True,
-        mentioned_user_ids=mentioned_user_ids,
-        formatted_bodies=formatted_bodies,
-        skip_mentions=content.get(SKIP_MENTIONS_KEY) is True,
+        raw_audio_fallback=trusted.get(VOICE_RAW_AUDIO_FALLBACK_KEY) is True,
+        voice_transcript=trusted.get(VOICE_TRANSCRIPT_KEY) is True,
+        mention_sources=mention_sources,
     )

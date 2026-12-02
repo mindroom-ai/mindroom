@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -28,7 +29,7 @@ from mindroom.commands.parsing import (
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.config.models import RouterConfig
+from mindroom.config.models import RouterConfig, ToolConfigEntry
 from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths, resolve_runtime_paths
 from mindroom.matrix.identity import MatrixID
@@ -820,7 +821,7 @@ async def _command_owners(
     journal_store: EventJournalStore | None = None,
 ) -> list[str]:
     """Return the entities whose own policy says they run this command, each from its own copy of the room."""
-    command = command_parser.parse(text, ("general", "research"))
+    command = command_parser.parse(text, tuple(config.agents))
     assert command is not None
     owners = []
     for name, room in rooms.items():
@@ -831,7 +832,7 @@ async def _command_owners(
             room,
             dispatch.requester_user_id,
             command,
-            dispatch.context.mentioned_agents,
+            dispatch.context.all_mentioned_agents,
             dispatch.context.planning_thread_history,
             source_event_id=_EVENT_ID,
         ):
@@ -981,6 +982,36 @@ async def test_desktop_rule_unchanged(tmp_path: Path, owner_account_joined: bool
 
     assert await _command_owners(config, "!desktop status", {"general": room}) == ["general"]
     assert await _command_owners(config, "!help", {"general": room}) == []
+    absent = replace(_context(), raw_mentioned_agent_groups=((_entity_id(config, "research"),),))
+    assert await _command_owners(config, "@research !desktop disconnect confirm", {"general": room}, absent) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("shape", ["two-agents", "two-humans", "uncertain", "private"])
+async def test_desktop_uses_normal_command_owner_when_it_cannot_pick_a_private_agent(
+    config: Config,
+    shape: str,
+) -> None:
+    """Untargeted commands can show setup guidance; mentioning an absent agent never selects the local Desktop."""
+    config.matrix_sync.mode = "classic"
+    config.agents["general"].tools = [ToolConfigEntry(name="desktop")]
+    for name in ("general", "research"):
+        config.agents[name].access = ResponderAccessConfig(users=[_SENDER])
+    room = _room_with_members(_SENDER, _entity_id(config, "general").full_id)
+    if shape == "two-agents":
+        room.add_member(_entity_id(config, "research").full_id, None, None)
+    elif shape == "two-humans":
+        room.add_member("@other:localhost", None, None)
+    room.members_synced = shape != "uncertain"
+    rooms = {"general": room, "research": room} if shape == "two-agents" else {"general": room}
+
+    assert config.router.access is None
+    for action in ("setup", "status"):
+        assert await _command_owners(config, f"!desktop {action}", rooms) == ["general"]
+    if shape == "private":
+        absent = replace(_context(), raw_mentioned_agent_groups=((_entity_id(config, "research"),),))
+        assert await _command_owners(config, "@research !desktop disconnect confirm", rooms, absent) == []
 
 
 @pytest.mark.asyncio
@@ -992,9 +1023,9 @@ async def test_desktop_named_agent_owns_command_in_multi_agent_room(tmp_path: Pa
         Config(
             agents={
                 "general": AgentConfig(display_name="General", access=access),
+                "dev": AgentConfig(display_name="Dev", access=access),
                 "research": AgentConfig(display_name="Research", access=access, tools=["desktop"]),
             },
-            router=RouterConfig(access=ResponderAccessConfig(users=["@owner:localhost"], current_room_members=False)),
         ),
         test_runtime_paths(tmp_path),
     )
@@ -1011,7 +1042,15 @@ async def test_desktop_named_agent_owns_command_in_multi_agent_room(tmp_path: Pa
     room.update_summary(nio.RoomSummary(invited_member_count=0, joined_member_count=len(room.users)))
 
     assert await _command_owners(config, "!desktop setup research", {"general": room, "research": room}) == ["research"]
-    assert await _command_owners(config, "!desktop setup", {"general": room, "research": room}) == []
+    rooms = {"general": room, "research": room}
+    absent = replace(_context(), raw_mentioned_agent_groups=((_entity_id(config, "dev"),),))
+    assert await _command_owners(config, "@dev !desktop setup", rooms, absent) == []
+    general = _context(mentioned=[_entity_id(config, "general")])
+    research = _context(mentioned=[_entity_id(config, "research")])
+    assert await _command_owners(config, "@general !desktop disconnect research confirm", rooms, general) == []
+    assert await _command_owners(config, "@research !desktop disconnect research confirm", rooms, research) == [
+        "research",
+    ]
 
 
 @pytest.mark.asyncio

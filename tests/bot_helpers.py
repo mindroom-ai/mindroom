@@ -67,7 +67,7 @@ from tests.journal_helpers import admit_dispatch_event
 from tests.runtime_fakes import ReadyRuntime, ready_runtime
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Sequence
+    from collections.abc import AsyncGenerator, Callable, Sequence
 
     from mindroom.bot import AgentBot
     from mindroom.coalescing.gate import ReadyPendingEvent
@@ -80,7 +80,28 @@ if TYPE_CHECKING:
     from mindroom.orchestrator import (
         _MultiAgentOrchestrator,
     )
+    from mindroom.turn_policy import ResponseAction
     from mindroom.turn_store import TurnStore
+
+
+async def resolve_response_action_for_test(
+    policy: TurnPolicy,
+    dispatch: PreparedDispatch,
+    room: nio.MatrixRoom,
+    *,
+    has_active_response_for_target: Callable[[MessageTarget], bool],
+) -> ResponseAction:
+    """Exercise only response planning, with the same mention analysis as the full turn planner."""
+    return await policy._resolve_response_action(
+        dispatch,
+        room,
+        explicit_members=policy._context_team_mentions(
+            dispatch.context,
+            dispatch.requester_user_id,
+            room_id=room.room_id,
+        ),
+        has_active_response_for_target=has_active_response_for_target,
+    )
 
 
 def make_test_agent_bot(

@@ -39,6 +39,7 @@ from mindroom.delivery_gateway import (
     DeliveryGateway,
     DeliveryGatewayDeps,
     DeliveryStage,
+    EditTextRequest,
     FinalDeliveryRequest,
     FinalizeStreamedResponseRequest,
     ResponseIdentity,
@@ -99,6 +100,7 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.identity_helpers import entity_ids
 from tests.journal_helpers import admit_room_event
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import end_span_as_locked_turn, final_in_resume_span, final_in_span, reply_span
@@ -5282,3 +5284,40 @@ async def test_durable_send_transient_http_status_logs_deferred_warning(
         gateway.deps.logger.error.assert_called_once()
         _, kwargs = gateway.deps.logger.error.call_args
         assert kwargs["http_status"] == http_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["send", "edit"])
+@pytest.mark.parametrize("room_cached", [False, True])
+async def test_text_reply_does_not_expand_absent_aliases_without_a_complete_roster(
+    tmp_path: Path,
+    operation: str,
+    *,
+    room_cached: bool,
+) -> None:
+    """A non-streamed reply only expands proven joined bots in a partial or missing room."""
+    gateway = _gateway(tmp_path)
+    runtime = gateway.deps.runtime
+    runtime.config.agents["hidden"] = AgentConfig(display_name="Hidden Agent")
+    ids = entity_ids(runtime.config, gateway.deps.runtime_paths)
+    client = runtime.client
+    assert isinstance(client, AsyncMock)
+    client.rooms = {}
+    if room_cached:
+        room = nio.MatrixRoom(_ROOM_ID, client.user_id)
+        room.add_member(ids["agent"].full_id, None, None)
+        client.rooms[_ROOM_ID] = room
+    outcome = AsyncMock(side_effect=delivered_matrix_side_effect("$sent"))
+    target = MessageTarget.resolve(_ROOM_ID, None, "$cause")
+    text = "@agent can ask @hidden."
+    with patch(f"mindroom.delivery_gateway.{operation}_message_outcome", new=outcome):
+        if operation == "send":
+            assert await gateway.send_text(SendTextRequest(target, text)) == "$sent"
+        else:
+            assert await gateway.edit_text(EditTextRequest(target, "$reply", text))
+    call = outcome.await_args
+    assert call is not None
+    content = call.args[2 if operation == "send" else 3]
+    assert "@hidden" in content["body"]
+    assert ids["hidden"].full_id not in content["formatted_body"]
+    assert content.get("m.mentions", {}).get("user_ids", []) == ([ids["agent"].full_id] if room_cached else [])

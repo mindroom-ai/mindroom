@@ -32,11 +32,12 @@ from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
 from mindroom.teams.formation import TeamIntent, TeamMemberStatus, TeamOutcome, TeamResolution, TeamResolutionMember
 from mindroom.teams.spec import TeamMode
-from mindroom.thread_utils import check_agent_mentioned, get_agents_in_thread
+from mindroom.thread_utils import analyze_message_mentions, get_agents_in_thread
 from mindroom.turn_policy import PreparedDispatch, ResponseAction, TurnPolicy, _ResponderAvailability
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
 )
+from tests.bot_helpers import resolve_response_action_for_test
 from tests.conftest import (
     agent_response_should_respond,
     bind_runtime_paths,
@@ -354,7 +355,8 @@ class TestAgentResponseLogic:
                 return_value=ResponderCandidatePermissions([candidate_ids["calculator"], candidate_ids["general"]], []),
             ),
         ):
-            multiple_visible_action = await policy._resolve_response_action(
+            multiple_visible_action = await resolve_response_action_for_test(
+                policy,
                 dispatch,
                 room,
                 has_active_response_for_target=lambda _target: False,
@@ -366,7 +368,8 @@ class TestAgentResponseLogic:
             "mindroom.turn_policy.classify_responder_candidates_from_cached_room",
             new=MagicMock(return_value=ResponderCandidatePermissions([candidate_ids["calculator"]], [])),
         ):
-            single_visible_action = await policy._resolve_response_action(
+            single_visible_action = await resolve_response_action_for_test(
+                policy,
                 dispatch,
                 room,
                 has_active_response_for_target=lambda _target: False,
@@ -434,7 +437,8 @@ class TestAgentResponseLogic:
                 new=MagicMock(return_value=TeamResolution.none()),
             ),
         ):
-            action = await policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                policy,
                 dispatch,
                 room,
                 has_active_response_for_target=lambda _target: False,
@@ -506,7 +510,8 @@ class TestAgentResponseLogic:
                 return_value=ResponderCandidatePermissions([candidate_ids["calculator"], candidate_ids["general"]], []),
             ),
         ):
-            action = await policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                policy,
                 dispatch,
                 room,
                 has_active_response_for_target=lambda _target: False,
@@ -587,7 +592,8 @@ class TestAgentResponseLogic:
                 new=MagicMock(return_value=TeamResolution.none()),
             ),
         ):
-            action = await policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                policy,
                 dispatch,
                 room,
                 has_active_response_for_target=lambda _target: False,
@@ -896,7 +902,7 @@ class TestAgentResponseLogic:
             },
         }
 
-        mentioned_agents, am_i_mentioned, has_non_agent_mentions = check_agent_mentioned(
+        mentions = analyze_message_mentions(
             event_source,
             router_id,
             self.config,
@@ -904,9 +910,9 @@ class TestAgentResponseLogic:
             room=create_mock_room(config=self.config),
         )
 
-        assert mentioned_agents == []
-        assert am_i_mentioned is False
-        assert has_non_agent_mentions is True
+        assert mentions.mentioned_agents == []
+        assert mentions.am_i_mentioned is False
+        assert mentions.has_non_agent_mentions is True
 
     def test_unsynced_member_cache_treats_any_human_mention_as_suppressing(self) -> None:
         """A failed membership refresh must degrade to silence, not to an interjection."""
@@ -920,7 +926,7 @@ class TestAgentResponseLogic:
         }
 
         room.members_synced = False
-        _, _, unsynced_has_non_agent_mentions = check_agent_mentioned(
+        unsynced = analyze_message_mentions(
             event_source,
             self.agent_id("calculator"),
             self.config,
@@ -928,7 +934,7 @@ class TestAgentResponseLogic:
             room=room,
         )
         room.members_synced = True
-        _, _, synced_has_non_agent_mentions = check_agent_mentioned(
+        synced = analyze_message_mentions(
             event_source,
             self.agent_id("calculator"),
             self.config,
@@ -936,8 +942,8 @@ class TestAgentResponseLogic:
             room=room,
         )
 
-        assert unsynced_has_non_agent_mentions is True
-        assert synced_has_non_agent_mentions is False
+        assert unsynced.has_non_agent_mentions is True
+        assert synced.has_non_agent_mentions is False
 
     def test_explicit_target_agent_mention_still_works_in_multi_agent_thread(self) -> None:
         """Explicitly mentioning the target agent overrides multi-agent follow-up suppression."""
@@ -1388,7 +1394,7 @@ class TestAgentResponseLogic:
             agent_name="general",
             am_i_mentioned=False,  # GeneralAgent is NOT mentioned
             is_thread=True,
-            room=create_mock_room("!room:localhost", ["calculator", "general", "agent1"], self.config),
+            room=create_mock_room("!room:localhost", ["calculator", "general", "research"], self.config),
             thread_history=thread_history,
             config=self.config,
             runtime_paths=self.runtime_paths,

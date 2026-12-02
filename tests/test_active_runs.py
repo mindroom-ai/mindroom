@@ -15,6 +15,7 @@ import pytest
 from mindroom import interactive
 from mindroom.active_runs import _CURRENT_LEASE, ActiveRunPublisher, pause_current_active_run
 from mindroom.agent_cli.cli_approval_waits import CliApprovalWaits, CliWaiters
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.coalescing.ingress_lanes import IngressRetryError
 from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import ROUTER_AGENT_NAME
@@ -705,7 +706,7 @@ async def _admit_voice(
         {"can_publish_active_run": can_publish_active_run} if can_publish_active_run is not None else {}
     )
     deps = VoiceIngressDeps(
-        runtime=cast("Any", SimpleNamespace(config=config)),
+        runtime=cast("Any", SimpleNamespace(config=config, agent_reply_memberships=AgentReplyMembershipIndex())),
         logger=get_logger("test.voice_active_runs"),
         runtime_paths=test_runtime_paths(tmp_path),
         matrix_id=MatrixID.parse("@bot:localhost"),

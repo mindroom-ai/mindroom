@@ -26,8 +26,8 @@ if TYPE_CHECKING:
 type _Classify = Callable[[str, Mapping[str, object]], IngressFacts]
 # Which of these events already have a terminal outcome, answered or redacted in the turn's room.
 type _HandledLookup = Callable[[Collection[str]], Awaitable[frozenset[str]]]
-# Whether a stored message, by event ID and Matrix source, may be for other agents or people only.
-type _ForAnotherParticipant = Callable[[str, Mapping[str, object]], Awaitable[bool]]
+# Whether a stored message may be for other agents or people only, with the same requester as live ingress.
+type _ForAnotherParticipant = Callable[[str, Mapping[str, object], IngressFacts], Awaitable[bool]]
 
 
 async def has_newer_unresponded_in_thread(
@@ -115,7 +115,7 @@ async def _is_unresponded_requester_event(
     content = source.get("content")
     if is_voice_echo(facts, content) or facts.run_identity != run_identity:
         return False
-    if event.event_id in handled or await for_another_participant(event.event_id, source):
+    if event.event_id in handled or await for_another_participant(event.event_id, source, facts):
         return False
     if not isinstance(body, str):
         return True

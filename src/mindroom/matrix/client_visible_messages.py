@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Collection, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, TypeIs
 
 import nio
+from nio.responses import Response, verify
+from nio.schemas import Schemas
 
-from mindroom.constants import STREAM_STATUS_KEY
+from mindroom.constants import STREAM_STATUS_KEY, UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo, reply_to_event_id_from_content
@@ -23,6 +27,8 @@ from mindroom.matrix.visible_body import bundled_visible_body_preview, visible_b
 from mindroom.tool_system.events import body_without_tool_markers
 
 if TYPE_CHECKING:
+    from nio.events import BadEventType
+
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
@@ -698,8 +704,74 @@ async def resolve_latest_visible_messages(
     return messages_by_event_id
 
 
+@dataclass
+class RawRoomEventResponse(Response):
+    """A point read that does not let nio replace Megolm events during response handling."""
+
+    event: nio.Event | BadEventType
+
+    @classmethod
+    @verify(Schemas.room_event, nio.RoomGetEventError, pass_arguments=False)
+    def from_dict(cls, parsed_dict: dict[str, Any], room_id: str) -> RawRoomEventResponse | nio.RoomGetEventError:
+        """Keep the original wire event and any bundled relations."""
+        event = nio.Event.parse_event(parsed_dict)
+        if isinstance(event, nio.MegolmEvent):
+            event.room_id = room_id
+        return cls(event)
+
+
+async def _read_visible_message(client: nio.AsyncClient, room_id: str, event_id: str) -> ResolvedVisibleMessage | None:
+    """Read one optional visible message, folding the same-sender replacement bundled by Matrix."""
+    try:
+        method, path = nio.Api.room_get_event(client.access_token, room_id, event_id)
+        response = await client._send(RawRoomEventResponse, method, path, response_data=(room_id,))
+        if not isinstance(response, RawRoomEventResponse):
+            return None
+        original = response.event.source
+        if has_redaction_marker(original) or not (
+            resolved := decrypt_event_with_edit(client, original, room_id=room_id)
+        ):
+            return None
+        events = [nio.Event.parse_event(source) for source in resolved if source is not None]
+        visible = [event for event in events if is_visible_room_message(event)]
+        if not visible or len(visible) != len(events) or visible[0].event_id != event_id:
+            return None
+        message = (await resolve_latest_visible_messages(visible, client)).get(event_id)
+        # An unreadable replacement must not make the original look like the current revision.
+        return message if message is not None and message.latest_event_id == visible[-1].event_id else None
+    except Exception:
+        # Optional context cannot hold the reply if the homeserver or its event is unreadable.
+        return None
+
+
+_OPTIONAL_SOURCE_READ_TIMEOUT_SECONDS = 10.0
+
+
+async def latest_visible_sources(
+    client: nio.AsyncClient | None,
+    room_id: str,
+    event_ids: Sequence[str],
+    history: Sequence[ResolvedVisibleMessage],
+) -> dict[str, ResolvedVisibleMessage]:
+    """Read source revisions from folded history first, then from Matrix's event and bundled edit."""
+    sources = {message.event_id: message for message in history if message.event_id in event_ids}
+    if client is not None:
+        with suppress(TimeoutError):
+            async with asyncio.timeout(_OPTIONAL_SOURCE_READ_TIMEOUT_SECONDS):
+                for event_id in event_ids:
+                    if event_id not in sources and (message := await _read_visible_message(client, room_id, event_id)):
+                        sources[event_id] = message
+    return {
+        event_id: message
+        for event_id in event_ids
+        if (message := sources.get(event_id)) is not None
+        and not message.body.endswith((UNREADABLE_SIDECAR_NOTICE, UNREADABLE_EDIT_NOTICE))
+    }
+
+
 __all__ = [
     "EditCandidates",
+    "RawRoomEventResponse",
     "ResolvedVisibleMessage",
     "apply_latest_edits_to_messages",
     "bundled_replacement_body",
@@ -709,6 +781,7 @@ __all__ = [
     "extract_visible_edit_body",
     "has_redaction_marker",
     "is_visible_room_message",
+    "latest_visible_sources",
     "message_preview",
     "replace_visible_message",
     "resolve_latest_visible_messages",

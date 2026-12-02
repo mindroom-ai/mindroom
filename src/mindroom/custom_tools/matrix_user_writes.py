@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlencode
 from uuid import uuid4
 
+import nio
+
 from mindroom.attachments.storage import filter_attachments_for_context, load_attachment
 from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.custom_tools.attachments import resolve_context_attachment_record
@@ -38,20 +40,21 @@ from mindroom.custom_tools.matrix_user_reads import (
     room_needed,
 )
 from mindroom.custom_tools.react import reaction_key_error
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
     MatrixDeliveryFailureKind,
     build_edit_event_content,
+    cached_room,
     send_file_message_outcome,
     send_message_outcome,
 )
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.message_builder import build_reaction_content
+from mindroom.matrix.room_membership import joined_mention_entity_names, room_membership_is_complete
 
 if TYPE_CHECKING:
-    import nio
-
     from mindroom.attachments.storage import AttachmentRecord
     from mindroom.custom_tools.matrix_user_authority import MatrixUserActor
     from mindroom.matrix.client_delivery import MatrixSendOutcome
@@ -352,6 +355,33 @@ async def _send(
     return await _send_into(client, turn, write, written, file, marker, room_id)
 
 
+async def _allowed_mention_entity_names(
+    client: nio.AsyncClient,
+    turn: ToolRuntimeContext,
+    room_id: str,
+    text: str,
+) -> frozenset[str]:
+    """Scope pills to the destination roster, reading it as the owner when the bot has no complete view."""
+    if "@" not in text:
+        return frozenset()
+    if turn.client is not None:
+        room = cached_room(turn.client, room_id)
+        if isinstance(room, nio.MatrixRoom) and room_membership_is_complete(room):
+            return joined_mention_entity_names(turn.client, room_id, turn.config, turn.runtime_paths) or frozenset()
+    try:
+        joined = (await matrix_json(client, "GET", f"/rooms/{quote(room_id, safe='')}/joined_members")).get("joined")
+    except REQUEST_FAILURES:
+        return frozenset()
+    if not isinstance(joined, dict) or not all(isinstance(profile, dict) for profile in joined.values()):
+        return frozenset()
+    registry = entity_identity_registry(turn.config, turn.runtime_paths)
+    return frozenset(
+        name
+        for user_id in joined
+        if (name := registry.current_entity_name_for_user_id(user_id, include_router=False)) is not None
+    )
+
+
 async def _send_into(
     client: nio.AsyncClient,
     turn: ToolRuntimeContext,
@@ -383,10 +413,12 @@ async def _send_into(
             raise MatrixRequestError(msg)
         written.event_id = _delivered(outcome)
         return {"room_id": room_id, "event_id": written.event_id}
+    text = str(write.message).strip()
     content = format_message_with_mentions(
         turn.config,
         turn.runtime_paths,
-        str(write.message).strip(),
+        text,
+        allowed_entity_names=await _allowed_mention_entity_names(client, turn, room_id, text),
         thread_event_id=write.thread_id,
         reply_to_event_id=write.event_id if write.thread_id is not None else None,
         latest_thread_event_id=latest,
@@ -440,7 +472,12 @@ async def _event_write(
         )
     else:
         text = str(write.message).strip()
-        new_content = format_message_with_mentions(turn.config, turn.runtime_paths, text)
+        new_content = format_message_with_mentions(
+            turn.config,
+            turn.runtime_paths,
+            text,
+            allowed_entity_names=await _allowed_mention_entity_names(client, turn, room_id, text),
+        )
         # ``extra_content`` puts the marker on both layers, as history keeps the edit's replacement content.
         content = build_edit_event_content(
             event_id=event_id,
