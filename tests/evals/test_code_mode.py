@@ -921,6 +921,66 @@ async def test_mindroom_wire(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("returncode", [0, 7])
+@pytest.mark.usefixtures("offline_cli_environment")
+async def test_cli_recorder_supports_spaces_in_python_path(
+    returncode: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The recorder starts through a spaced interpreter path without changing arguments or exit status."""
+    python = Path(sys.executable)
+    spaced_env = tmp_path / "Benchmark Env"
+    # Link the environment as a whole so Python can still find any adjacent pyvenv.cfg and site-packages.
+    spaced_env.symlink_to(python.parent.parent, target_is_directory=True)
+    monkeypatch.setattr(sys, "executable", str(spaced_env / python.relative_to(python.parent.parent)))
+    cli_log = runners._install_cli_recorder(tmp_path)
+    argv = ["python", "-c", "import sys; print(sys.argv[1]); sys.exit(int(sys.argv[2]))", "two words", str(returncode)]
+    output = bytearray()
+    rc, stderr, timed_out, _ = await runners._subprocess(
+        [str(tmp_path / "bin" / "mindroom-agent"), *argv],
+        tmp_path,
+        10,
+        output.extend,
+    )
+    assert not timed_out
+    assert rc == returncode, stderr
+    assert output == b"two words\n"
+    assert json.loads(cli_log.read_text()) == {"argv": argv, "call_id": None, "returncode": returncode}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arm", "tool", "arg"),
+    [("mindroom_cli", "run_shell_command", "args"), ("mindroom_minimal", "bash", "command")],
+)
+@pytest.mark.usefixtures("offline_cli_environment")
+async def test_mindroom_counts_expected_cli_fault_once(
+    arm: str,
+    tool: str,
+    arg: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A known MCP fault that makes the CLI exit nonzero is not a separate shell error."""
+    arguments = shlex.quote(json.dumps({"node_id": "node-04"}))
+    command = f"mindroom-agent tools call mcp_ops.ops_get_node_health {arguments}"
+    provider = _WireProvider(arm, tool, {arg: command}, tool_response_fragment=DECOMMISSIONED_ERROR)
+    monkeypatch.setattr(ai.provider_registry, "build_model_provider", lambda *_args, **_kwargs: provider)
+    result = await run_single_mindroom(RunSpec("partial_failure_batch", arm, "offline", timeout_s=15), tmp_path)
+    assert result.error is None
+    assert provider.calls == 2
+    assert result.mcp_server_calls == 1
+    (shell_call,) = [e for e in result.call_trace if e["source"] == "agent"]
+    (nested_call,) = [e for e in result.call_trace if e["source"] == "cli"]
+    assert shell_call["is_error"]
+    assert not shell_call["is_script"]
+    assert nested_call["parent_id"] == shell_call["id"]
+    assert nested_call["is_error"]
+    assert (result.expected_faults, result.unexpected_tool_errors) == (1, 0)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("arm", "tool", "arg"),
     [("mindroom_cli", "run_shell_command", "args"), ("mindroom_minimal", "bash", "command")],
