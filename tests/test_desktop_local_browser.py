@@ -15,7 +15,7 @@ import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
 
 if TYPE_CHECKING:
@@ -517,12 +517,19 @@ async def test_cdp_mode_attaches_existing_tabs_preserves_ids_and_does_not_disrup
     assert page_a.ws_routes == []
     assert page_b.ws_routes == []
 
-    # Pre-existing user tab MUST NOT auto-dismiss the user's own dialogs!
-    user_dialog = SimpleNamespace(accept=AsyncMock(), dismiss=AsyncMock())
+    # Pre-existing user tab MUST NOT auto-dismiss the user's own dialogs; passive observer records and clears on close.
+    user_dialog = SimpleNamespace(
+        type="alert",
+        message="User alert",
+        default_value="",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
     page_a.emit("dialog", user_dialog)
     await asyncio.sleep(0)
     user_dialog.dismiss.assert_not_awaited()
     user_dialog.accept.assert_not_awaited()
+    page_a.emit("dialogclosed", user_dialog)
 
     tabs = started.payload["tabs"]
     assert isinstance(tabs, list)
@@ -533,16 +540,29 @@ async def test_cdp_mode_attaches_existing_tabs_preserves_ids_and_does_not_disrup
 
     # Explicitly arming dialog on a user tab handles ONLY that one dialog (one-shot), leaving later user dialogs untouched.
     await provider.execute("dialog", {"targetId": id_a, "accept": True, "promptText": "confirm"})
-    armed_dialog = SimpleNamespace(accept=AsyncMock(), dismiss=AsyncMock())
+    armed_dialog = SimpleNamespace(
+        type="prompt",
+        message="Armed",
+        default_value="",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
     page_a.emit("dialog", armed_dialog)
     await asyncio.sleep(0)
     armed_dialog.accept.assert_awaited_once_with("confirm")
 
-    later_user_dialog = SimpleNamespace(accept=AsyncMock(), dismiss=AsyncMock())
+    later_user_dialog = SimpleNamespace(
+        type="confirm",
+        message="Later",
+        default_value="",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
     page_a.emit("dialog", later_user_dialog)
     await asyncio.sleep(0)
     later_user_dialog.dismiss.assert_not_awaited()
     later_user_dialog.accept.assert_not_awaited()
+    page_a.emit("dialogclosed", later_user_dialog)
 
     # Invoking the passive context-level dialog listener directly takes no action on the user's dialog.
     context.emit("dialog", user_dialog)
@@ -587,10 +607,22 @@ async def test_cdp_mode_attaches_existing_tabs_preserves_ids_and_does_not_disrup
     await popup_page.ws_routes[0][1](popup_ws_route)
     popup_ws_route.close.assert_awaited_once_with(code=1008, reason="Destination blocked")
     popup_ws_route.connect_to_server.assert_not_called()
-    owned_dialog = SimpleNamespace(accept=AsyncMock(), dismiss=AsyncMock())
+    owned_dialog = SimpleNamespace(
+        type="alert",
+        message="Owned alert",
+        default_value="",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
     owned_page.emit("dialog", owned_dialog)
     await asyncio.sleep(0)
-    owned_dialog.dismiss.assert_awaited_once()
+    owned_dialog.dismiss.assert_not_awaited()
+    owned_dialog.accept.assert_not_awaited()
+    owned_tab = provider.registry.tabs[str(opened.payload["targetId"])]
+    assert owned_tab.active_dialog is not None
+    assert owned_tab.active_dialog.dialog is owned_dialog
+    owned_page.emit("dialogclosed", owned_dialog)
+    assert owned_tab.active_dialog is None
     assert opened.payload["url"] == "https://example.com/agent"
 
     # Reorder pages inside the remote Chrome context and open another tab externally.
@@ -801,7 +833,13 @@ async def test_full_action_parity_act_dialog_console_snapshot_screenshot_pdf_nav
     # Dialog arming answers the next dialog on that bound tab.
     dialog_res = await provider.execute("dialog", {"targetId": target_id, "accept": True, "promptText": "yes"})
     assert dialog_res.payload["armed"] is True
-    fake_dialog = SimpleNamespace(accept=AsyncMock(), dismiss=AsyncMock())
+    fake_dialog = SimpleNamespace(
+        type="prompt",
+        message="ok?",
+        default_value="",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
     page.emit("dialog", fake_dialog)
     await asyncio.sleep(0)
     fake_dialog.accept.assert_awaited_once_with("yes")
@@ -2178,3 +2216,126 @@ async def test_local_browser_cdp_allow_loopback_guards_http_and_websocket(
             else ws_route.close.assert_awaited_once_with(code=1008, reason="Destination blocked")
         )
     await cdp_loopback.close()
+
+
+@pytest.mark.asyncio
+async def test_live_dialog_list_tabs_human_dismissal_and_safe_teardown(  # noqa: PLR0915
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Open dialogs report cleanly in tabs(), clear on dialogclosed, and tear down safely by tab ownership."""
+    import time  # noqa: PLC0415
+
+    from mindroom.browser.browser_state_diff import SnapshotBaseline  # noqa: PLC0415
+
+    user_page = _FakePage(url="https://user.example/mail", title_text="User Mail")
+    context = _FakeContext([user_page])
+    browser = _FakeBrowser([context])
+    _patch_cdp_version_response(
+        monkeypatch,
+        httpx.Response(200, json={"webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/dlg"}),
+    )
+    _patch_fake_dns(monkeypatch, {"owned.example": "93.184.216.34"})
+    monkeypatch.setattr(
+        "mindroom.desktop.local_browser._async_playwright",
+        lambda: _FakePlaywrightManager(cdp_browser=browser),
+    )
+
+    provider = LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path / "dlg", cdp_url="http://127.0.0.1:9222")
+    started = await provider.execute("start", {})
+    user_tid = started.payload["tabs"][0]["targetId"]
+    opened = await provider.execute("open", {"targetUrl": "https://owned.example/app", "observation": "none"})
+    owned_tid = str(opened.payload["targetId"])
+    user_tab = provider.registry.tabs[user_tid]
+    owned_tab = provider.registry.tabs[owned_tid]
+    owned_page = context.pages[-1]
+
+    # Seed cached titles on both tabs and hang page.title() on owned_page to prove list_tabs skips it.
+    owned_tab.snapshot_baseline = SnapshotBaseline(
+        "https://owned.example/app",
+        "https://owned.example",
+        "Owned App",
+        (),
+        1,
+        1,
+        ("ai", True, None, 200, 12),
+    )
+
+    async def _hanging_title() -> str:
+        await asyncio.sleep(30)
+        return "never"
+
+    owned_page.title = _hanging_title  # type: ignore[method-assign]
+    owned_dialog_1 = SimpleNamespace(
+        type="confirm",
+        message="Proceed?",
+        default_value="",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
+    owned_page.emit("dialog", owned_dialog_1)
+
+    t0 = time.monotonic()
+    tabs_res = await provider.execute("tabs", {})
+    assert (time.monotonic() - t0) < 0.5
+    owned_entry = next(entry for entry in tabs_res.payload["tabs"] if entry["targetId"] == owned_tid)
+    assert owned_entry["title"] == "Owned App"
+    assert owned_entry["dialog"] == {"type": "confirm", "message": "Proceed?", "defaultValue": ""}
+    assert "unresponsive" not in owned_entry
+
+    # Human dismissal via dialogclosed clears active_dialog and drains a parked interrupted_task cleanly.
+    unblock = asyncio.Event()
+
+    async def _parked_click() -> None:
+        await unblock.wait()
+
+    parked = asyncio.create_task(_parked_click())
+    assert owned_tab.active_dialog is not None
+    owned_tab.active_dialog.interrupted_task = parked
+    unblock.set()
+    owned_page.emit("dialogclosed", owned_dialog_1)
+    await asyncio.sleep(0.02)
+    assert owned_tab.active_dialog is None
+    assert not owned_tab.dialog_opened_event.is_set()
+    assert parked.done()
+
+    # Safe teardown: bridge-owned tab dismisses its dangling dialog BEFORE cdp.detach(); user tab NEVER auto-dismisses.
+    events: list[str] = []
+    owned_dismissed = asyncio.Event()
+
+    async def _owned_dismiss() -> None:
+        events.append("owned_dialog.dismiss")
+        owned_dismissed.set()
+
+    async def _owned_cdp_detach() -> None:
+        await asyncio.wait_for(owned_dismissed.wait(), timeout=1.0)
+        events.append("owned_cdp.detach")
+
+    async def _user_cdp_detach() -> None:
+        await asyncio.sleep(5.0)
+
+    owned_tab.cdp_session._session = cast("Any", SimpleNamespace(detach=AsyncMock(side_effect=_owned_cdp_detach)))
+    user_tab.cdp_session._session = cast("Any", SimpleNamespace(detach=AsyncMock(side_effect=_user_cdp_detach)))
+    owned_dangling = SimpleNamespace(
+        type="alert",
+        message="Dangling",
+        default_value="",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(side_effect=_owned_dismiss),
+    )
+    user_dangling = SimpleNamespace(
+        type="alert",
+        message="Keep user open",
+        default_value="",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
+    owned_page.emit("dialog", owned_dangling)
+    user_page.emit("dialog", user_dangling)
+
+    t1 = time.monotonic()
+    await provider.close()
+    assert (time.monotonic() - t1) < 1.0
+    assert events == ["owned_dialog.dismiss", "owned_cdp.detach"]
+    user_dangling.dismiss.assert_not_awaited()
+    user_dangling.accept.assert_not_awaited()

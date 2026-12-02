@@ -1697,25 +1697,27 @@ class BrowserTools(Toolkit):
         state = await self._ensure_profile(profile_name)
         page = await state.context.new_page()
         target_id = self._register_tab(state, page)
+        tab = state.tabs[target_id]
         # The new tab is current before it loads, so a later call without targetId reaches it even if loading fails.
         await self._activate_tab(state, target_id, page)
-        async with pc.browser_settle_scope(page, max_wait_ms=pc.DEFAULT_SETTLE_MAX_WAIT_MS):
-            if html is not None:
-                # Content on about:blank, unlike a file:// page, cannot load or navigate to other local files.
-                await page.set_content(html, wait_until="domcontentloaded", timeout=pc.DEFAULT_TIMEOUT_MS)
-            else:
-                assert target_url is not None
-                await _goto(page, target_url)
+        if html is not None:
+            # Content on about:blank, unlike a file:// page, cannot load or navigate to other local files.
+            load_coro = page.set_content(html, wait_until="domcontentloaded", timeout=pc.DEFAULT_TIMEOUT_MS)
+        else:
+            assert target_url is not None
+            load_coro = _goto(page, target_url)
+        title, url = await pc.load_tab_interruptible(tab, load_coro)
         payload: dict[str, Any] = {
             "action": "open",
             "profile": profile_name,
             "status": "ok",
             "targetId": target_id,
-            "title": await page.title(),
-            "url": page.url,
+            "title": title,
+            "url": url,
         }
-        if (tab := state.tabs.get(target_id)) is not None:
-            await self._attach_observation_snapshot(payload, tab, observation)
+        if (active := tab.active_dialog) is not None:
+            payload.update(interruptedByDialog=True, dialog=active.to_payload())
+        await self._attach_observation_snapshot(payload, tab, "snapshot" if active is not None else observation)
         return payload
 
     @staticmethod
@@ -1742,15 +1744,14 @@ class BrowserTools(Toolkit):
             "profile": profile_name,
             "status": "ok",
             "targetId": target_id,
-            "title": await tab.page.title(),
+            "title": pc.cached_tab_title(tab) if tab.active_dialog is not None else await tab.page.title(),
             "url": tab.page.url,
         }
 
     async def _close_tab(self, profile_name: str, target_id: str | None) -> dict[str, Any]:
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
-        await tab.cdp_session.close(fast=True)
-        await tab.page.close()
+        await pc.close_tab_page(tab)
         pc.remove_tab(state, resolved_target_id)
         return {
             "action": "close",
@@ -1779,7 +1780,9 @@ class BrowserTools(Toolkit):
             "title": title,
             "url": url,
         }
-        await self._attach_observation_snapshot(payload, tab, observation)
+        if (active := tab.active_dialog) is not None:
+            payload.update(interruptedByDialog=True, dialog=active.to_payload())
+        await self._attach_observation_snapshot(payload, tab, "snapshot" if active is not None else observation)
         return payload
 
     async def _console(self, profile_name: str, target_id: str | None, level: str | None) -> dict[str, Any]:
@@ -1887,6 +1890,22 @@ class BrowserTools(Toolkit):
     ) -> dict[str, Any]:
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
+        if tab.active_dialog is not None:
+            resolved = await pc.resolve_dialog_and_settle(tab, accept=accept, prompt_text=prompt_text)
+            payload: dict[str, Any] = {
+                "accept": accept,
+                "action": "dialog",
+                "armed": False,
+                "dialogType": resolved.dialog_type,
+                "profile": profile_name,
+                "promptText": prompt_text,
+                "resolved": True,
+                "status": "ok",
+                "targetId": resolved_target_id,
+                "timeoutMs": timeout_ms,
+            }
+            await self._attach_observation_snapshot(payload, tab, "snapshot")
+            return payload
         pc.arm_dialog(tab, accept=accept, prompt_text=prompt_text)
         return {
             "accept": accept,
@@ -2169,9 +2188,7 @@ class BrowserTools(Toolkit):
         if state is None:
             return
         state.cleanup_required = True
-        warm_sessions = [tab.cdp_session for tab in state.tabs.values()]
-        if warm_sessions:
-            await asyncio.gather(*(session.close(fast=True) for session in warm_sessions), return_exceptions=True)
+        await pc.close_tabs_for_teardown(state.tabs.values())
         try:
             await state.context.close()
         finally:

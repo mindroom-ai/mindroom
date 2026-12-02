@@ -175,7 +175,7 @@ async def capture_observation_snapshot(
         return None
     call = capture_snapshot(tab, max_chars=max_chars, diff=diff)
     payload = await (within_seconds(timeout_seconds, call) if timeout_seconds is not None else call)
-    return {
+    obs: dict[str, Any] = {
         "snapshot": str(payload.get("snapshot", "")),
         "refCount": int(payload.get("count", 0)),
         "url": str(payload.get("url", "")),
@@ -183,6 +183,9 @@ async def capture_observation_snapshot(
         "diff": bool(payload.get("diff", False)),
         "revision": int(payload.get("revision", 1)),
     }
+    if "dialog" in payload:
+        obs["dialog"] = payload["dialog"]
+    return obs
 
 
 async def best_effort_snapshot(tab: BrowserTabState, *, max_chars: int | None = None) -> dict[str, Any] | None:

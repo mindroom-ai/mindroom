@@ -28,10 +28,14 @@ from mindroom.browser.page_act_schema import (
 from mindroom.browser.page_forms import resilient_fill, resilient_select
 from mindroom.browser.page_snapshot import (
     DEFAULT_TIMEOUT_MS,
+    ActiveDialog,
     BrowserTabState,
     clean_str,
+    close_tab_page,
     is_playwright_error,
+    resolve_active_dialog,
     resolve_ref,
+    run_interruptible_by_dialog,
 )
 
 if TYPE_CHECKING:
@@ -64,6 +68,123 @@ async def evaluate_script(
         raise
 
 
+_DIALOG_ACCEPT_KEYS = frozenset({"enter", "return", "numpadenter"})
+_DIALOG_DISMISS_KEYS = frozenset({"escape", "esc"})
+
+
+async def _dialog_ref_error(tab: BrowserTabState, reason: str, *, snapshot_max_chars: int | None) -> BrowserRefError:
+    return BrowserRefError(reason, snapshot_obs=await best_effort_snapshot(tab, max_chars=snapshot_max_chars))
+
+
+async def _resolve_dialog_step(
+    tab: BrowserTabState,
+    *,
+    accept: bool,
+    prompt_text: str | None = None,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    resolved = await resolve_active_dialog(tab, accept=accept, prompt_text=prompt_text)
+    return {**(extra or {}), "dialogResolved": True, "dialogAccepted": accept, "dialogType": resolved.dialog_type}
+
+
+async def _require_dialog_target(
+    tab: BrowserTabState,
+    raw_ref: str | None,
+    *,
+    prompt_only: bool,
+    reason_prefix: str,
+    snapshot_max_chars: int | None,
+) -> ResolvedRef:
+    target = resolve_ref(tab, raw_ref)
+    ok = target is not None and (
+        target.dialog_action == "prompt_input" if prompt_only else target.dialog_action is not None
+    )
+    if not ok:
+        raise await _dialog_ref_error(tab, f"{reason_prefix} {raw_ref!r}.", snapshot_max_chars=snapshot_max_chars)
+    assert target is not None
+    return target
+
+
+async def _dispatch_dialog_fill(
+    tab: BrowserTabState,
+    active: ActiveDialog,
+    fields: list[dict[str, Any]],
+    *,
+    snapshot_max_chars: int | None,
+) -> dict[str, Any]:
+    items: list[tuple[ResolvedRef, str]] = []
+    for item in fields:
+        raw_ref = clean_str(item.get("ref")) or clean_str(item.get("selector"))
+        target = await _require_dialog_target(
+            tab,
+            raw_ref,
+            prompt_only=True,
+            reason_prefix=f"Active JavaScript {active.dialog_type} dialog does not accept fill on",
+            snapshot_max_chars=snapshot_max_chars,
+        )
+        items.append((target, str(item.get("value", ""))))
+    for _, value in items:
+        active.staged_prompt_text = value
+    return {"fields": [{"selector": t.display_target, "value": v} for t, v in items]}
+
+
+async def _dispatch_active_dialog_act(
+    tab: BrowserTabState,
+    kind: str,
+    request: Mapping[str, Any],
+    *,
+    snapshot_max_chars: int | None,
+) -> dict[str, Any]:
+    active = tab.active_dialog
+    assert active is not None
+    if kind == "click":
+        target = await _require_dialog_target(
+            tab,
+            clean_str(request.get("ref")),
+            prompt_only=False,
+            reason_prefix=f"Active JavaScript {active.dialog_type} dialog blocks non-dialog ref",
+            snapshot_max_chars=snapshot_max_chars,
+        )
+        if target.dialog_action == "prompt_input":
+            return {}
+        return await _resolve_dialog_step(tab, accept=target.dialog_action == "accept")
+    if kind == "type":
+        await _require_dialog_target(
+            tab,
+            clean_str(request.get("ref")),
+            prompt_only=True,
+            reason_prefix=f"Active JavaScript {active.dialog_type} dialog does not accept typing on",
+            snapshot_max_chars=snapshot_max_chars,
+        )
+        text = str(request.get("text", ""))
+        active.staged_prompt_text = text
+        if request.get("submit") is True:
+            return await _resolve_dialog_step(tab, accept=True, prompt_text=text, extra={"text": text})
+        return {"text": text}
+    if kind == "fill":
+        return await _dispatch_dialog_fill(
+            tab,
+            active,
+            cast("list[dict[str, Any]]", request["fields"]),
+            snapshot_max_chars=snapshot_max_chars,
+        )
+    if kind == "press":
+        key = clean_str(request.get("key"))
+        assert key is not None
+        if key.lower() in _DIALOG_ACCEPT_KEYS | _DIALOG_DISMISS_KEYS:
+            return await _resolve_dialog_step(tab, accept=key.lower() in _DIALOG_ACCEPT_KEYS, extra={"key": key})
+        raise await _dialog_ref_error(
+            tab,
+            f"Active JavaScript {active.dialog_type} dialog blocks key {key!r}; press Enter or Escape.",
+            snapshot_max_chars=snapshot_max_chars,
+        )
+    raise await _dialog_ref_error(
+        tab,
+        f"Active JavaScript {active.dialog_type} dialog blocks action {kind!r}; resolve it first.",
+        snapshot_max_chars=snapshot_max_chars,
+    )
+
+
 async def _execute_single_act(
     tab: BrowserTabState,
     kind: str,
@@ -72,15 +193,35 @@ async def _execute_single_act(
     on_close: Callable[[], None],
     snapshot_max_chars: int | None = None,
 ) -> dict[str, Any]:
+    if kind == "close":
+        await close_tab_page(tab)
+        on_close()
+        return {}
+    if tab.active_dialog is not None:
+        return await _dispatch_active_dialog_act(tab, kind, request, snapshot_max_chars=snapshot_max_chars)
     raw_refs = step_raw_refs(request)
+    for ref in raw_refs:
+        if (target := resolve_ref(tab, ref)) is not None and target.dialog_action is not None:
+            raise await _dialog_ref_error(
+                tab,
+                f"Dialog ref {ref!r} is stale because no JavaScript dialog is currently open.",
+                snapshot_max_chars=snapshot_max_chars,
+            )
     try:
-        return await _dispatch_single_act(tab, kind, request, on_close=on_close)
+        result, interrupted = await run_interruptible_by_dialog(
+            tab,
+            _dispatch_single_act(tab, kind, request),
+        )
     except Exception as exc:
         if raw_refs and is_stale_ref_error(exc):
             fresh_obs = await best_effort_snapshot(tab, max_chars=snapshot_max_chars)
             reason = f"Element ref {', '.join(repr(r) for r in raw_refs)} is stale, detached, or not found: {exc}"
             raise BrowserRefError(reason, snapshot_obs=fresh_obs) from exc
         raise
+    if interrupted is not None:
+        return {**(result or {}), "interruptedByDialog": True, "dialog": interrupted.to_payload()}
+    assert result is not None
+    return result
 
 
 async def _dispatch_click_act(tab: BrowserTabState, request: Mapping[str, Any]) -> dict[str, Any]:
@@ -148,12 +289,10 @@ async def _dispatch_fill_act(tab: BrowserTabState, request: Mapping[str, Any]) -
     return {"fields": updated}
 
 
-async def _dispatch_single_act(  # noqa: C901, PLR0911, PLR0912
+async def _dispatch_single_act(  # noqa: C901, PLR0911
     tab: BrowserTabState,
     kind: str,
     request: Mapping[str, Any],
-    *,
-    on_close: Callable[[], None],
 ) -> dict[str, Any]:
     if kind == "click":
         return await _dispatch_click_act(tab, request)
@@ -198,18 +337,11 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911, PLR0912
         return {"width": width, "height": height}
     if kind == "wait":
         return await _dispatch_wait_act(tab, request)
-    if kind == "evaluate":
-        fn = clean_str(request.get("fn"))
-        assert fn is not None
-        target = resolve_ref(tab, clean_str(request.get("ref")))
-        return {
-            "result": await evaluate_script(tab, fn, target.selector if target is not None else None, target=target),
-        }
-    assert kind == "close"
-    await tab.cdp_session.close(fast=True)
-    await tab.page.close()
-    on_close()
-    return {}
+    assert kind == "evaluate"
+    fn = clean_str(request.get("fn"))
+    assert fn is not None
+    target = resolve_ref(tab, clean_str(request.get("ref")))
+    return {"result": await evaluate_script(tab, fn, target.selector if target is not None else None, target=target)}
 
 
 async def _execute_batch(
@@ -223,10 +355,17 @@ async def _execute_batch(
     has_mutating = any(clean_str(step.get("kind")) in _SETTLING_ACT_KINDS for step in steps)
     completed: list[dict[str, Any]] = []
     failed: tuple[int, str, Exception] | None = None
-    async with browser_settle_scope(tab.page, max_wait_ms=settle_ms if has_mutating else 0):
+    interrupted_dialog: ActiveDialog | None = None
+    async with browser_settle_scope(
+        tab.page,
+        max_wait_ms=settle_ms if has_mutating else 0,
+        should_abort=lambda: tab.active_dialog is not None,
+        abort_event=tab.dialog_opened_event,
+    ):
         for index, step in enumerate(steps):
             step_kind = clean_str(step.get("kind"))
             assert step_kind is not None
+            prior_dialog = tab.active_dialog
             try:
                 step_extra = await _execute_single_act(
                     tab,
@@ -237,6 +376,14 @@ async def _execute_batch(
                 )
             except Exception as exc:
                 failed = (index, step_kind, exc)
+                break
+            new_dialog = tab.active_dialog
+            was_interrupted = step_extra.get("interruptedByDialog") is True
+            if (new_dialog is not None and new_dialog is not prior_dialog) or was_interrupted:
+                interrupted_dialog = new_dialog
+                if new_dialog is not None:
+                    step_extra = {**step_extra, "interruptedByDialog": True, "dialog": new_dialog.to_payload()}
+                completed.append({"index": index, "kind": step_kind, **step_extra})
                 break
             completed.append({"index": index, "kind": step_kind, **step_extra})
     if failed is not None:
@@ -258,7 +405,10 @@ async def _execute_batch(
         if fresh_obs is not None:
             extra.update(fresh_obs)
         return False, extra
-    return True, {"steps": completed, "completedSteps": len(completed), "totalSteps": len(steps)}
+    result_extra: dict[str, Any] = {"steps": completed, "completedSteps": len(completed), "totalSteps": len(steps)}
+    if interrupted_dialog is not None:
+        result_extra.update(interruptedByDialog=True, dialog=interrupted_dialog.to_payload())
+    return True, result_extra
 
 
 async def execute_act(
@@ -278,6 +428,7 @@ async def execute_act(
         msg = f"Element ref {missing_ref!r} is stale or unknown in the current snapshot."
         raise BrowserRefError(msg, snapshot_obs=fresh_obs)
 
+    prior_dialog = tab.active_dialog
     if kind == "batch":
         ok, extra = await _execute_batch(
             tab,
@@ -289,7 +440,12 @@ async def execute_act(
         if not ok:
             return kind, extra
     elif kind in _SETTLING_ACT_KINDS and resolved_settle > 0:
-        async with browser_settle_scope(tab.page, max_wait_ms=resolved_settle):
+        async with browser_settle_scope(
+            tab.page,
+            max_wait_ms=resolved_settle,
+            should_abort=lambda: tab.active_dialog is not None,
+            abort_event=tab.dialog_opened_event,
+        ):
             extra = await _execute_single_act(
                 tab,
                 kind,
@@ -306,7 +462,9 @@ async def execute_act(
             snapshot_max_chars=snapshot_max_chars,
         )
 
-    if resolved_obs == "snapshot" and kind != "close":
+    if tab.active_dialog is not None and tab.active_dialog is not prior_dialog:
+        extra.update(interruptedByDialog=True, dialog=tab.active_dialog.to_payload())
+    if (resolved_obs == "snapshot" or extra.get("interruptedByDialog") is True) and kind != "close":
         try:
             obs = await capture_observation_snapshot(tab, max_chars=snapshot_max_chars)
         except Exception as exc:

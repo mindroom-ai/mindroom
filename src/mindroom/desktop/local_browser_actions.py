@@ -172,15 +172,17 @@ async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object])
         if focus:
             with suppress(Exception):
                 await host.activate_tab(target_id, page)
-        async with pc.browser_settle_scope(page, max_wait_ms=resolved_settle):
-            await pc.goto_page(page, validated_url, timeout_ms=pc.DEFAULT_TIMEOUT_MS)
-        title, url = await page.title(), page.url
-        tab = host.registry.tabs.get(target_id)
-        obs = (
-            await _capture_best_effort_observation(tab)
-            if tab is not None and pc.normalize_observation(observation) == "snapshot"
-            else None
+        tab = host.registry.tabs[target_id]
+        title, url = await pc.load_tab_interruptible(
+            tab,
+            pc.goto_page(page, validated_url, timeout_ms=pc.DEFAULT_TIMEOUT_MS),
+            settle_ms=resolved_settle,
         )
+        active = tab.active_dialog
+        want_obs = pc.normalize_observation(observation) == "snapshot" or active is not None
+        obs = await _capture_best_effort_observation(tab) if want_obs else None
+        if active is not None:
+            obs = {**(obs or {}), "interruptedByDialog": True, "dialog": active.to_payload()}
         return target_id, title, url, obs
 
     target_id, title, url, obs = await host.run_dispatched("open", do_open())
@@ -206,7 +208,7 @@ async def _run_focus(host: LocalBrowserActionHost, parameters: dict[str, object]
     async def do_focus() -> tuple[str, str]:
         await host.activate_tab(resolved_id, tab.page)
         host.registry.active_target_id = resolved_id
-        return await tab.page.title(), tab.page.url
+        return (pc.cached_tab_title(tab) if tab.active_dialog is not None else await tab.page.title()), tab.page.url
 
     title, url = await host.run_dispatched("focus", do_focus())
     return BrowserProviderResult(
@@ -223,8 +225,7 @@ async def _run_close(host: LocalBrowserActionHost, parameters: dict[str, object]
     resolved_id, tab = await host.require_bound_tab(requested_id, action="close")
 
     async def do_close() -> None:
-        await tab.cdp_session.close(fast=True)
-        await tab.page.close()
+        await pc.close_tab_page(tab)
         host.owned_pages.discard(tab.page)
         host.registry.remove(resolved_id)
 
@@ -278,9 +279,11 @@ async def _run_navigate(host: LocalBrowserActionHost, parameters: dict[str, obje
             settle_ms=resolved_settle,
         )
         host.registry.active_target_id = resolved_id
-        obs = (
-            await _capture_best_effort_observation(tab) if pc.normalize_observation(observation) == "snapshot" else None
-        )
+        active = tab.active_dialog
+        want_obs = pc.normalize_observation(observation) == "snapshot" or active is not None
+        obs = await _capture_best_effort_observation(tab) if want_obs else None
+        if active is not None:
+            obs = {**(obs or {}), "interruptedByDialog": True, "dialog": active.to_payload()}
         return title, url, obs
 
     title, url, obs = await host.run_dispatched("navigate", do_navigate())
@@ -412,6 +415,25 @@ async def _run_dialog(host: LocalBrowserActionHost, parameters: dict[str, object
     prompt_text = optional_browser_str(parameters, "promptText")
     timeout_ms = optional_browser_positive_int(parameters, "timeoutMs")
     resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="dialog")
+    if tab.active_dialog is not None:
+
+        async def do_resolve() -> tuple[pc.ActiveDialog, dict[str, Any] | None]:
+            resolved = await pc.resolve_dialog_and_settle(tab, accept=accept, prompt_text=prompt_text)
+            return resolved, await _capture_best_effort_observation(tab)
+
+        resolved, obs = await host.run_dispatched("dialog", do_resolve())
+        payload: dict[str, object] = {
+            **host.base_payload("dialog", running=True),
+            "accept": accept,
+            "armed": False,
+            "dialogType": resolved.dialog_type,
+            "promptText": prompt_text,
+            "resolved": True,
+            "targetId": resolved_id,
+            "timeoutMs": timeout_ms,
+        }
+        _apply_observation_payload(payload, obs)
+        return BrowserProviderResult(payload)
     pc.arm_dialog(
         tab,
         accept=accept,

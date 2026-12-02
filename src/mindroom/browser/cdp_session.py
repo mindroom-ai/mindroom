@@ -177,11 +177,11 @@ class WarmCDPSession:
         self._closed = True
         await self.invalidate(fast=fast)
 
-    def schedule_close(self) -> None:
+    def schedule_close(self, *, fast: bool = False) -> None:
         """Synchronously close this holder and schedule bounded background detach when an event loop is running."""
         self._closed = True
         if (session := self._clear_session()) is not None:
-            _start_detach_task(session)
+            _start_detach_task(session, timeout_s=CDP_FAST_DETACH_TIMEOUT_SECONDS if fast else None)
 
 
 __all__ = [
