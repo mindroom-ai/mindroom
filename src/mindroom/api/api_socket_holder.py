@@ -27,7 +27,7 @@ _MAX_LISTENERS = 16
 
 
 @dataclass(slots=True)
-class BorrowedApiSockets:
+class _BorrowedApiSockets:
     """TCP listener duplicates and the exclusive lease that keeps them ours."""
 
     sockets: list[socket.socket]
@@ -184,9 +184,9 @@ async def _run(host: str, port: int, path: Path) -> None:
             await _serve_control(listener, fds)
 
 
-def borrow_listening_sockets(control_socket: str | Path) -> BorrowedApiSockets:
+def borrow_listening_sockets(control_socket: str | Path) -> _BorrowedApiSockets:
     """Exclusively borrow listening TCP sockets until the returned lease closes."""
-    borrowed = BorrowedApiSockets([], socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+    borrowed = _BorrowedApiSockets([], socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
     conn = borrowed.lease
     fds: list[int] = []
     try:
@@ -217,7 +217,7 @@ def borrow_listening_sockets(control_socket: str | Path) -> BorrowedApiSockets:
     return borrowed
 
 
-def probe_control_socket(control_socket: str | Path) -> None:
+def _probe_control_socket(control_socket: str | Path) -> None:
     """Check that the holder is live without taking the borrower lease."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(2)
@@ -238,7 +238,7 @@ def _main() -> None:
     if args.probe is not None:
         if any(arg is not None for arg in listener_args):
             parser.error("--probe cannot be combined with listener options")
-        probe_control_socket(args.probe)
+        _probe_control_socket(args.probe)
     else:
         if None in listener_args:
             parser.error("--listen-host, --listen-port, and --control-socket are required without --probe")

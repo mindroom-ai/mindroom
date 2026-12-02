@@ -18,7 +18,7 @@ import uvicorn
 from fastapi import FastAPI, Request
 
 from mindroom.api import main as api_main
-from mindroom.api.api_socket_holder import borrow_listening_sockets, probe_control_socket
+from mindroom.api.api_socket_holder import _probe_control_socket, borrow_listening_sockets
 from mindroom.api.startup_probes import serve_startup_probes
 from mindroom.config.main import Config
 from mindroom.constants import resolve_primary_runtime_paths
@@ -57,7 +57,7 @@ async def _wait_for_control_socket(process: asyncio.subprocess.Process, control_
                 _, stderr = await process.communicate()
                 pytest.fail(stderr.decode())
             try:
-                probe_control_socket(control_socket)
+                _probe_control_socket(control_socket)
             except (FileNotFoundError, ConnectionRefusedError):
                 await asyncio.sleep(0.01)
             else:
@@ -245,7 +245,7 @@ async def test_probe_cannot_succeed_on_a_dead_holder(
     await process.wait()
     assert control_socket.is_socket()
     with pytest.raises(ConnectionRefusedError):
-        probe_control_socket(control_socket)
+        _probe_control_socket(control_socket)
     probe = await asyncio.create_subprocess_exec(
         *_COMMAND,
         "--probe",
