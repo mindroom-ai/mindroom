@@ -17,6 +17,7 @@ from structlog.testing import capture_logs
 from mindroom import agents, ai
 from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE, cli_callable
 from mindroom.agent_cli.lifetime import current_cli_lifetime
+from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.config.agent import AgentConfig, TeamConfig, ToolConfigEntry
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -468,6 +469,47 @@ def test_a_shell_gets_the_cli_whether_or_not_it_runs_as_a_job(tmp_path: Path, *,
         clear_api_server_address()
 
     assert agent.surface.cli_shell
+
+
+@pytest.mark.parametrize(
+    ("toolkit", "function_name", "prompt_name"),
+    [
+        ("temporary_secrets", "request_temporary_secret", "TEMPORARY_SECRETS_PROMPT"),
+        ("egress_credentials", "request_secret", "EGRESS_CREDENTIALS_PROMPT"),
+    ],
+)
+@pytest.mark.parametrize("cli_shell", [False, True], ids=["no-cli", "cli"])
+def test_code_mode_only_secret_cards_keep_safety_guidance_when_reachable_through_cli(
+    tmp_path: Path,
+    toolkit: str,
+    function_name: str,
+    prompt_name: str,
+    *,
+    cli_shell: bool,
+) -> None:
+    """Secret-card prompts follow shell reachability without exposing the toolkit's schemas."""
+    runtime = _helper_runtime(tmp_path)
+    config, paths = runtime.config, runtime.runtime_paths
+    config.agents["helper"].tools = ["shell", {toolkit: {"defer": "code_mode"}}]
+    set_api_server_address("127.0.0.1", 8765)
+    try:
+        agent = agents.create_agent(
+            "helper",
+            config,
+            paths,
+            runtime.execution_identity,
+            agent_cli_in_shell=cli_shell,
+            knowledge=None,
+            model=turn_model(config, paths, "helper"),
+            plugins=config_plugins(config, paths),
+        )
+    finally:
+        clear_api_server_address()
+
+    assert agent.surface.cli_shell is cli_shell
+    assert cli_callable(agent.spec.functions[function_name])
+    assert all(function.registered_toolkit != toolkit for function in agent.spec.model_functions.values())
+    assert (config.get_prompt(prompt_name) in system_text(prompt_for_turn(agent))) is cli_shell
 
 
 @pytest.mark.parametrize(

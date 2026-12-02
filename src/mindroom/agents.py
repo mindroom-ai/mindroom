@@ -1148,6 +1148,7 @@ def _prompt_tool_capabilities(
     portable_deferred_tools: bool,
     narrowed_tools: tuple[str, ...] | None,
     supports_native_tool_approval: bool,
+    cli_shell: bool,
 ) -> _PromptToolCapabilities:
     """Return the optional prompt capabilities of the final offered surface."""
 
@@ -1200,15 +1201,24 @@ def _prompt_tool_capabilities(
     )
     # The shell toolkit exposes only command functions, which receive both kinds of secrets.
     has_shell = any(toolkit == "shell" for toolkit, _ in function_keys)
+    # Secret-card requests can be reachable through the shell CLI without model-visible schemas.
+    secret_tool_keys = function_keys
+    if cli_shell:
+        secret_tool_keys = function_keys | {
+            (function.registered_toolkit, function.name)
+            for entry in offered
+            for function in entry.adapted.functions
+            if cli_callable(function)
+        }
     return _PromptToolCapabilities(
         output_redirect=supports_output_redirect,
         skill_authoring=not has_skill_manage and has_workspace_skill_writer,
         egress_credentials=(
             has_shell
-            and ("egress_credentials", "request_secret") in function_keys
+            and ("egress_credentials", "request_secret") in secret_tool_keys
             and (egress_broker_serves_workers(runtime_paths) or not agent_tools.runs_in_worker("shell", placement))
         ),
-        temporary_secrets=has_shell and ("temporary_secrets", "request_temporary_secret") in function_keys,
+        temporary_secrets=has_shell and ("temporary_secrets", "request_temporary_secret") in secret_tool_keys,
     )
 
 
@@ -1685,6 +1695,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             portable_deferred_tools=portable_deferred_tools,
             narrowed_tools=narrowed_tools,
             supports_native_tool_approval=supports_native_tool_approval,
+            cli_shell=windowed_toolkits is not None,
         )
     )
     assembly = _AgentToolAssembly(

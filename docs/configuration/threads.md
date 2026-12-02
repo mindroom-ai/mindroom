@@ -350,6 +350,7 @@ agents:
 
 `defaults.room_activity` applies to every agent, and `agents.<name>.room_activity` overrides it field by field, so the example above gives `helper` a 60-minute window.
 Only an agent's thread replies get the note: replies outside a thread, team replies, subagents, and agents in minimal mode do not.
+The note is also skipped when `matrix_message` is configured with `defer: "code_mode"`.
 A turn with nothing new in the room's other threads gets no note, so a quiet room costs nothing.
 Otherwise the note adds about 70 tokens per listed thread, most of them the thread ID the agent needs to read it, plus about 35 for its first and last lines, to that turn's requests.
 It goes after the current message, so it never changes the system prompt or the earlier part of a request, and prompt-cache hits stay as they were.
