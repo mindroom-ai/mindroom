@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
@@ -33,6 +34,8 @@ if TYPE_CHECKING:
 
 CDP_ACTION_TIMEOUT_SECONDS = 30.0
 _OOPIF_PAINT_SYNC_TIMEOUT_SECONDS = 0.25
+_CDP_MODIFIER_BITS: dict[str, int] = {"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}
+_CDP_MOUSE_BUTTONS: dict[Literal["left", "middle", "right"], int] = {"left": 1, "right": 2, "middle": 4}
 
 _IFRAME_CONTENT_BOX_ORIGIN_JS = """el => {
   const rect = el.getBoundingClientRect();
@@ -184,18 +187,6 @@ _SCROLL_JS = """function(opts) {
 
 class _OutsideViewportError(RuntimeError):
     """Internal signal that a resolved CDP quad has no intersection with the visible viewport."""
-
-
-@dataclass(frozen=True, slots=True)
-class _OopifClickCheck:
-    """Geometry collected from an OOPIF CDP session for main-frame obstruction verification."""
-
-    oopif_frame: Frame
-    frame_id_hints: tuple[str, ...]
-    offset: tuple[float, float]
-    hidden_local: tuple[float, float] | None = None
-    quads: tuple[tuple[float, float, float, float], ...] = ()
-    oopif_vp: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -810,6 +801,46 @@ async def _call_target_js(
     return await _run_with_target_cdp(page, target, warm_cdp, _run, retry_on_detach=retry_on_detach)
 
 
+def _cdp_modifiers_mask(modifiers: Sequence[str]) -> int:
+    mask = 0
+    for mod in modifiers:
+        if mod == "ControlOrMeta":
+            mask |= 4 if sys.platform == "darwin" else 2
+        elif (bit := _CDP_MODIFIER_BITS.get(mod)) is not None:
+            mask |= bit
+        else:
+            msg = f"Unsupported click modifier {mod!r}; supported: Alt, Control, ControlOrMeta, Meta, Shift"
+            raise ValueError(msg)
+    return mask
+
+
+async def _dispatch_cdp_mouse_click(
+    cdp: CDPSession,
+    x: float,
+    y: float,
+    *,
+    button: Literal["left", "middle", "right"] = "left",
+    click_count: int = 1,
+    modifiers: Sequence[str] = (),
+) -> None:
+    """Dispatch trusted CDP mouse click events directly on a target session (bypassing stale OOPIF compositor state)."""
+    mod_mask = _cdp_modifiers_mask(modifiers)
+    btn_mask = _CDP_MOUSE_BUTTONS[button]
+    move_params = {"type": "mouseMoved", "x": x, "y": y, "modifiers": mod_mask}
+    for count in range(1, max(1, click_count) + 1):
+        base = {"x": x, "y": y, "button": button, "clickCount": count, "modifiers": mod_mask}
+        press_params = {"type": "mousePressed", "buttons": btn_mask, **base}
+        if count == 1:
+            # Pipeline mouseMoved + first mousePressed so hidden-tab OOPIFs flush the move immediately instead of hitting Chromium's 5s ack timeout.
+            await asyncio.gather(
+                _cdp_send(cdp, "Input.dispatchMouseEvent", move_params),
+                _cdp_send(cdp, "Input.dispatchMouseEvent", press_params),
+            )
+        else:
+            await _cdp_send(cdp, "Input.dispatchMouseEvent", press_params)
+        await _cdp_send(cdp, "Input.dispatchMouseEvent", {"type": "mouseReleased", "buttons": 0, **base})
+
+
 async def _probe_click_target(
     page: Page,
     cdp: CDPSession,
@@ -818,10 +849,9 @@ async def _probe_click_target(
     oopif_frame: Frame | None,
     *,
     is_plain_left: bool,
-) -> tuple[float, float] | _OopifClickCheck | None:
+    warm_cdp: WarmCDPSession | None = None,
+) -> tuple[float, float] | None:
     await _scroll_node_into_view(cdp, backend_node_id, oopif_frame)
-    if oopif_frame is not None:
-        await _sync_oopif_paint(page)
     async with _resolved_object_id(cdp, backend_node_id) as obj_id:
         probe = await _call_cdp_function(
             cdp,
@@ -837,20 +867,7 @@ async def _probe_click_target(
             _raise_probe_error(target, probe)
         hidden_local = (float(probe["localX"]), float(probe["localY"])) if status == "hidden_toggle" else None
         quads = () if hidden_local is not None else await _fetch_cdp_quads(cdp, backend_node_id)
-        if oopif_frame is not None:
-            hints = [target.frame_id] if target.frame_id else []
-            if not hints or len(_oopif_frame_chain(oopif_frame)) > 1:
-                hints.extend(await _get_frame_tree_ids(cdp))
-            oopif_metrics = await _get_layout_metrics(cdp) if hidden_local is None else None
-            return _OopifClickCheck(
-                oopif_frame=oopif_frame,
-                frame_id_hints=tuple(hints),
-                offset=await _oopif_offset(oopif_frame),
-                hidden_local=hidden_local,
-                quads=quads,
-                oopif_vp=(oopif_metrics[2], oopif_metrics[3]) if oopif_metrics is not None else None,
-            )
-        if probe.get("needsCdpHitTest"):
+        if oopif_frame is None and probe.get("needsCdpHitTest"):
             return await _verify_subframe_click_on_main(
                 page,
                 cdp,
@@ -860,18 +877,41 @@ async def _probe_click_target(
                 backend_node_id=backend_node_id,
                 obj_id=obj_id,
             )
-        if hidden_local is not None:
-            return None
-        metrics = await _get_layout_metrics(cdp)
-        try:
-            cx, cy, _, _, _, _ = _select_element_box(
-                quads,
-                viewport_size=(metrics[2], metrics[3]) if metrics is not None else None,
-                require_in_viewport=True,
-            )
-        except _OutsideViewportError:
-            _raise_probe_error(target, {"status": "outside_viewport"})
-        return cx, cy
+    if oopif_frame is not None:
+        hints = [target.frame_id] if target.frame_id else []
+        if not hints or len(_oopif_frame_chain(oopif_frame)) > 1:
+            hints.extend(await _get_frame_tree_ids(cdp))
+        oopif_metrics = await _get_layout_metrics(cdp) if hidden_local is None else None
+        offset = await _oopif_offset(oopif_frame)
+        coords = await _run_with_main_cdp(
+            page,
+            warm_cdp,
+            lambda main_cdp: _verify_subframe_click_on_main(
+                page,
+                main_cdp,
+                target,
+                quads=quads,
+                hidden_local=hidden_local,
+                oopif_frame=oopif_frame,
+                oopif_vp=(oopif_metrics[2], oopif_metrics[3]) if oopif_metrics is not None else None,
+                offset=offset,
+                frame_id_hints=tuple(hints),
+            ),
+            retry_on_detach=True,
+        )
+        return (coords[0] - offset[0], coords[1] - offset[1]) if coords is not None else None
+    if hidden_local is not None:
+        return None
+    metrics = await _get_layout_metrics(cdp)
+    try:
+        cx, cy, _, _, _, _ = _select_element_box(
+            quads,
+            viewport_size=(metrics[2], metrics[3]) if metrics is not None else None,
+            require_in_viewport=True,
+        )
+    except _OutsideViewportError:
+        _raise_probe_error(target, {"status": "outside_viewport"})
+    return cx, cy
 
 
 async def _cdp_click(
@@ -886,39 +926,39 @@ async def _cdp_click(
     assert target.backend_dom_node_id is not None
     backend_node_id = target.backend_dom_node_id
     is_plain_left = button == "left" and click_count == 1 and not modifiers
-    probed = await _run_with_target_cdp(
+    if target.is_oopif:
+
+        async def _run_oopif_click(oopif_cdp: CDPSession, oopif_frame: Frame | None) -> None:
+            coords = await _probe_click_target(
+                page,
+                oopif_cdp,
+                target,
+                backend_node_id,
+                oopif_frame,
+                is_plain_left=is_plain_left,
+                warm_cdp=warm_cdp,
+            )
+            if coords is None:
+                async with _resolved_object_id(oopif_cdp, backend_node_id) as obj_id:
+                    await _call_cdp_function(oopif_cdp, obj_id, _JS_CLICK_FALLBACK_JS, user_gesture=True)
+                return
+            await _dispatch_cdp_mouse_click(
+                oopif_cdp,
+                coords[0],
+                coords[1],
+                button=button,
+                click_count=click_count,
+                modifiers=modifiers,
+            )
+
+        await _run_with_target_cdp(page, target, warm_cdp, _run_oopif_click, retry_on_detach=False)
+        return
+    coords = await _run_with_main_cdp(
         page,
-        target,
         warm_cdp,
-        lambda cdp, oopif_frame: _probe_click_target(
-            page,
-            cdp,
-            target,
-            backend_node_id,
-            oopif_frame,
-            is_plain_left=is_plain_left,
-        ),
+        lambda cdp: _probe_click_target(page, cdp, target, backend_node_id, None, is_plain_left=is_plain_left),
         retry_on_detach=True,
     )
-    if isinstance(probed, _OopifClickCheck):
-        coords = await _run_with_main_cdp(
-            page,
-            warm_cdp,
-            lambda main_cdp: _verify_subframe_click_on_main(
-                page,
-                main_cdp,
-                target,
-                quads=probed.quads,
-                hidden_local=probed.hidden_local,
-                oopif_frame=probed.oopif_frame,
-                oopif_vp=probed.oopif_vp,
-                offset=probed.offset,
-                frame_id_hints=probed.frame_id_hints,
-            ),
-            retry_on_detach=True,
-        )
-    else:
-        coords = probed
     if coords is None:
         await _call_target_js(
             page,

@@ -12,11 +12,14 @@ import socket
 import stat
 import sys
 import time
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 import httpx
 import pytest
@@ -1740,28 +1743,45 @@ async def test_open_background_page_uses_cdp_background_create_target_and_ignore
     await provider.close()
 
 
-async def _serve_simple_html(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-    with suppress(asyncio.IncompleteReadError, OSError):
-        raw = await reader.readuntil(b"\r\n\r\n")
-        path = raw.decode("latin1").split(" ")[1] if b" " in raw else "/"
-        body = (
-            f"<!doctype html><html><head><title>Page {path}</title></head><body><h1>{path}</h1></body></html>".encode()
-        )
-        writer.write(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
-            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
-            + body,
-        )
-        await writer.drain()
-    writer.close()
-    await writer.wait_closed()
+def _make_html_handler(routes: dict[str, str] | None = None) -> Any:  # noqa: ANN401 - asyncio server callback
+    async def _serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        with suppress(asyncio.IncompleteReadError, OSError):
+            raw = await reader.readuntil(b"\r\n\r\n")
+            path = raw.decode("latin1").split(" ")[1] if b" " in raw else "/"
+            html = (
+                routes.get(path, "<!doctype html><html><body>404</body></html>")
+                if routes is not None
+                else f"<!doctype html><html><head><title>Page {path}</title></head><body><h1>{path}</h1></body></html>"
+            )
+            body = html.encode()
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+                + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + body,
+            )
+            await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    return _serve
 
 
-@pytest.mark.asyncio
-async def test_real_chromium_cdp_open_background_preserves_tab1_active_and_focus_true_activates_tab2(
+async def _wait_for_visibility(page: Any, expected: str, *, timeout_s: float = 2.0) -> str:  # noqa: ANN401 - Playwright Page
+    deadline = time.monotonic() + timeout_s
+    state = str(await page.evaluate("() => document.visibilityState"))
+    while state != expected and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+        state = str(await page.evaluate("() => document.visibilityState"))
+    return state
+
+
+@asynccontextmanager
+async def _real_cdp_chromium(
     tmp_path: Path,
-) -> None:
-    """Real Chromium (--headless=new CDP mode): default open(focus=False) keeps Tab 1 active; focus=True activates Tab 2."""
+    initial_url: str,
+    *,
+    name: str,
+) -> AsyncIterator[LocalPlaywrightDesktopBrowser]:
     chromium = (
         os.environ.get("MINDROOM_TEST_BROWSER_EXECUTABLE")
         or shutil.which("chromium")
@@ -1770,17 +1790,15 @@ async def test_real_chromium_cdp_open_background_preserves_tab1_active_and_focus
         or shutil.which("google-chrome-stable")
     )
     if chromium is None:
-        pytest.skip("System Chromium binary required for real CDP background-tab focus test")
+        pytest.skip("System Chromium binary required for real CDP background-tab test")
 
-    cdp_profile = tmp_path / "bg-focus-cdp-profile"
+    cdp_profile = tmp_path / f"{name}-cdp-profile"
     cdp_profile.mkdir()
-    cdp_stderr_path = tmp_path / "chromium-bg-focus-stderr.log"
+    cdp_stderr_path = tmp_path / f"chromium-{name}-stderr.log"
     launch_kwargs: dict[str, Any] = {}
     give_chromium_a_short_tmpdir(launch_kwargs)
     proc = provider = None
-    tcp_server = await asyncio.start_server(_serve_simple_html, "127.0.0.1", 0)
     try:
-        http_port = tcp_server.sockets[0].getsockname()[1]
         with cdp_stderr_path.open("wb") as stderr_file:
             proc = await asyncio.create_subprocess_exec(
                 chromium,
@@ -1791,7 +1809,7 @@ async def test_real_chromium_cdp_open_background_preserves_tab1_active_and_focus
                 "--no-first-run",
                 "--no-default-browser-check",
                 f"--user-data-dir={cdp_profile}",
-                f"http://127.0.0.1:{http_port}/tab1",
+                initial_url,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=stderr_file,
                 **launch_kwargs,
@@ -1799,35 +1817,187 @@ async def test_real_chromium_cdp_open_background_preserves_tab1_active_and_focus
         cdp_port = await _wait_for_cdp_port(proc, cdp_profile, cdp_stderr_path)
         provider = LocalPlaywrightDesktopBrowser(
             mode="cdp",
-            output_dir=tmp_path / "cdp-out",
+            output_dir=tmp_path / f"{name}-cdp-out",
             cdp_url=f"http://127.0.0.1:{cdp_port}",
             allow_private_networks=True,
         )
         await provider.execute("start", {})
-        tabs = provider.registry.tabs
-        assert len(tabs) >= 1
-        tab1 = next(iter(tabs.values()))
-        assert await tab1.page.evaluate("() => document.visibilityState") == "visible"
-
-        # 1. Default open (focus=False) opens Tab 2 in the background — Tab 1 stays visible!
-        bg_open = await provider.execute("open", {"targetUrl": f"http://127.0.0.1:{http_port}/tab2"})
-        tab2 = provider.registry.tabs[str(bg_open.payload["targetId"])]
-        await asyncio.sleep(0.1)
-        assert await tab1.page.evaluate("() => document.visibilityState") == "visible"
-        assert await tab2.page.evaluate("() => document.visibilityState") == "hidden"
-
-        # 2. Explicit focus=True opens Tab 3 in the foreground — Tab 3 becomes visible and Tab 1 becomes hidden!
-        fg_open = await provider.execute("open", {"targetUrl": f"http://127.0.0.1:{http_port}/tab3", "focus": True})
-        tab3 = provider.registry.tabs[str(fg_open.payload["targetId"])]
-        await asyncio.sleep(0.1)
-        assert await tab3.page.evaluate("() => document.visibilityState") == "visible"
-        assert await tab1.page.evaluate("() => document.visibilityState") == "hidden"
+        yield provider
     finally:
         try:
             if provider is not None:
                 await provider.close()
         finally:
-            tcp_server.close()
             if proc is not None:
                 await _stop_cdp_chromium(proc)
-            await tcp_server.wait_closed()
+
+
+def _ref_for_snapshot_name(snapshot_text: str, name_fragment: str) -> str:
+    for line in snapshot_text.splitlines():
+        if name_fragment in line and line.startswith("[e"):
+            return line.split("]", 1)[0].removeprefix("[")
+    msg = f"Ref containing {name_fragment!r} not found in snapshot:\n{snapshot_text}"
+    raise AssertionError(msg)
+
+
+@pytest.mark.asyncio
+async def test_real_chromium_cdp_open_background_preserves_tab1_active_and_focus_true_activates_tab2(
+    tmp_path: Path,
+) -> None:
+    """Real Chromium (--headless=new CDP mode): default open(focus=False) keeps Tab 1 active; focus=True activates Tab 2."""
+    tcp_server = await asyncio.start_server(_make_html_handler(), "127.0.0.1", 0)
+    try:
+        http_port = tcp_server.sockets[0].getsockname()[1]
+        async with _real_cdp_chromium(tmp_path, f"http://127.0.0.1:{http_port}/tab1", name="bg-focus") as provider:
+            tabs = provider.registry.tabs
+            assert len(tabs) >= 1
+            tab1 = next(iter(tabs.values()))
+            assert await _wait_for_visibility(tab1.page, "visible") == "visible"
+
+            # 1. Default open (focus=False) opens Tab 2 in the background — Tab 1 stays visible!
+            bg_open = await provider.execute("open", {"targetUrl": f"http://127.0.0.1:{http_port}/tab2"})
+            tab2 = provider.registry.tabs[str(bg_open.payload["targetId"])]
+            assert await _wait_for_visibility(tab2.page, "hidden") == "hidden"
+            assert await _wait_for_visibility(tab1.page, "visible") == "visible"
+
+            # 2. Explicit focus=True opens Tab 3 in the foreground — Tab 3 becomes visible and Tab 1 becomes hidden!
+            fg_open = await provider.execute("open", {"targetUrl": f"http://127.0.0.1:{http_port}/tab3", "focus": True})
+            tab3 = provider.registry.tabs[str(fg_open.payload["targetId"])]
+            assert await _wait_for_visibility(tab3.page, "visible") == "visible"
+            assert await _wait_for_visibility(tab1.page, "hidden") == "hidden"
+    finally:
+        tcp_server.close()
+        await tcp_server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_real_chromium_cdp_background_tab_scrolled_oopif_first_click_and_modal_block(
+    tmp_path: Path,
+) -> None:
+    """Real Chromium (--headless=new CDP mode): background tab scrolled to cross-site OOPIF delivers first click directly and honors parent modal obstruction."""
+    child_html = """<!doctype html><html><head><title>OOPIF Child</title><style>
+      body { margin: 0; padding: 0; }
+      #inner-btn { position: absolute; left: 20px; top: 20px; width: 140px; height: 40px; }
+      #inner-input { position: absolute; left: 20px; top: 80px; width: 140px; height: 30px; }
+    </style></head><body>
+      <button id="inner-btn" type="button">Inner Action</button>
+      <input id="inner-input" type="text" aria-label="Inner Input" />
+      <script>
+        window.__innerClicks = 0;
+        window.__events = [];
+        const btn = document.getElementById("inner-btn");
+        btn.addEventListener("click", (e) => {
+          if (e.isTrusted) window.__innerClicks += 1;
+          window.__events.push({
+            type: "click", trusted: e.isTrusted, detail: e.detail,
+            alt: e.altKey, ctrl: e.ctrlKey, meta: e.metaKey, shift: e.shiftKey,
+          });
+        });
+        btn.addEventListener("dblclick", (e) => {
+          window.__events.push({ type: "dblclick", trusted: e.isTrusted, detail: e.detail });
+        });
+        btn.addEventListener("contextmenu", (e) => {
+          e.preventDefault();
+          window.__events.push({ type: "contextmenu", trusted: e.isTrusted, button: e.button });
+        });
+      </script>
+    </body></html>"""
+
+    child_server = await asyncio.start_server(_make_html_handler({"/": child_html}), "127.0.0.1", 0)
+    child_port = child_server.sockets[0].getsockname()[1]
+    parent_html = f"""<!doctype html><html><head><title>OOPIF Parent</title><style>
+      body {{ margin: 0; padding: 0; height: 2200px; }}
+      #decoy {{ position: absolute; left: 100px; top: 20px; width: 200px; height: 60px; }}
+      #oopif-frame {{
+        position: absolute; left: 100px; top: 900px; width: 260px; height: 180px;
+        border: 8px solid #333; padding: 12px;
+      }}
+      #parent-modal {{
+        position: fixed; inset: 0; z-index: 9999; background: rgba(0, 0, 0, 0.45); display: none;
+      }}
+    </style></head><body>
+      <button id="decoy" type="button">Parent Decoy</button>
+      <iframe id="oopif-frame" src="http://localhost:{child_port}/"></iframe>
+      <div id="parent-modal">Parent Modal</div>
+      <script>
+        window.__decoyClicks = 0;
+        window.__modalClicks = 0;
+        document.getElementById("decoy").addEventListener("click", () => {{ window.__decoyClicks += 1; }});
+        document.getElementById("parent-modal").addEventListener("click", () => {{ window.__modalClicks += 1; }});
+      </script>
+    </body></html>"""
+    parent_server = await asyncio.start_server(
+        _make_html_handler({"/": parent_html, "/tab1": "<!doctype html><html><body><h1>Tab 1</h1></body></html>"}),
+        "127.0.0.1",
+        0,
+    )
+    try:
+        parent_port = parent_server.sockets[0].getsockname()[1]
+        async with _real_cdp_chromium(tmp_path, f"http://127.0.0.1:{parent_port}/tab1", name="bg-oopif") as provider:
+            tab1 = next(iter(provider.registry.tabs.values()))
+            assert await _wait_for_visibility(tab1.page, "visible") == "visible"
+
+            bg_open = await provider.execute("open", {"targetUrl": f"http://127.0.0.1:{parent_port}/"})
+            target_id = str(bg_open.payload["targetId"])
+            snap_text = str(bg_open.payload["snapshot"])
+            tab2 = provider.registry.tabs[target_id]
+            assert await _wait_for_visibility(tab2.page, "hidden") == "hidden"
+
+            btn_ref = _ref_for_snapshot_name(snap_text, "Inner Action")
+            input_ref = _ref_for_snapshot_name(snap_text, "Inner Input")
+            assert tab2.ref_targets[btn_ref].is_oopif is True
+            oopif_frame = next(frame for frame in tab2.page.frames if "localhost" in frame.url)
+
+            # 1. Very first click into below-the-fold OOPIF succeeds without dropping or hitting parent decoy.
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": btn_ref}},
+            )
+            assert await oopif_frame.evaluate("() => window.__innerClicks") == 1
+            assert await tab2.page.evaluate("() => window.__decoyClicks") == 0
+            assert await tab1.page.evaluate("() => document.visibilityState") == "visible"
+            assert await tab2.page.evaluate("() => document.visibilityState") == "hidden"
+
+            # 2. Double-click, right-click, modifier-click, and text input focus work directly on OOPIF CDP.
+            for req in (
+                {"kind": "click", "ref": btn_ref, "doubleClick": True},
+                {"kind": "click", "ref": btn_ref, "button": "right"},
+                {"kind": "click", "ref": btn_ref, "modifiers": ["Alt", "Control", "Meta", "Shift"]},
+            ):
+                await provider.execute("act", {"targetId": target_id, "observation": "none", "request": req})
+            events = await oopif_frame.evaluate("() => window.__events")
+            assert any(ev.get("type") == "dblclick" and ev.get("trusted") is True for ev in events)
+            assert any(ev.get("type") == "contextmenu" and ev.get("trusted") and ev.get("button") == 2 for ev in events)
+            assert any(
+                ev.get("type") == "click"
+                and ev.get("trusted")
+                and ev.get("alt")
+                and ev.get("ctrl")
+                and ev.get("meta")
+                and ev.get("shift")
+                for ev in events
+            )
+
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": input_ref}},
+            )
+            assert await oopif_frame.evaluate("() => document.activeElement?.id") == "inner-input"
+            await tab2.page.keyboard.type("bg-oopif-ok")
+            assert await oopif_frame.evaluate("() => document.getElementById('inner-input').value") == "bg-oopif-ok"
+
+            # 3. Parent position:fixed modal covering the OOPIF still refuses the click with "obscured by".
+            clicks_before = await oopif_frame.evaluate("() => window.__innerClicks")
+            await tab2.page.evaluate("() => { document.getElementById('parent-modal').style.display = 'block'; }")
+            with pytest.raises(PlaywrightBrowserError, match=r"obscured by <div#parent-modal>"):
+                await provider.execute(
+                    "act",
+                    {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": btn_ref}},
+                )
+            assert await oopif_frame.evaluate("() => window.__innerClicks") == clicks_before
+            assert await tab2.page.evaluate("() => window.__modalClicks") == 0
+    finally:
+        parent_server.close()
+        child_server.close()
+        await parent_server.wait_closed()
+        await child_server.wait_closed()
