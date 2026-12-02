@@ -873,6 +873,7 @@ depends_on = [
     "mindroom.entity_resolution",
     "mindroom.event_journal",
     "mindroom.hooks",
+    "mindroom.matrix_identifiers",
 ]
 visibility = ["mindroom.bot"]
 
@@ -1602,6 +1603,7 @@ depends_on = [
     "mindroom.matrix.large_messages",
     "mindroom.matrix.message_builder",
     "mindroom.logging_config",
+    "mindroom.matrix_identifiers",
 ]
 visibility = ["mindroom.orchestrator"]
 
@@ -18456,7 +18458,12 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.matrix.thread_forks"
-depends_on = ["mindroom.constants", "mindroom.matrix.thread_diagnostics", "mindroom.matrix.thread_history_result"]
+depends_on = [
+    "mindroom.constants",
+    "mindroom.matrix.thread_diagnostics",
+    "mindroom.matrix.thread_history_result",
+    "mindroom.matrix_identifiers",
+]
 
 # Orchestration modules.
 

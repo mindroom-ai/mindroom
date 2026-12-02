@@ -27,6 +27,7 @@ from mindroom.matrix.large_messages import (
 )
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content, build_thread_relation
 from mindroom.matrix.room_history_reads import find_outbox_delivery_event_id_via_room_messages
+from mindroom.matrix_identifiers import storable_matrix_id
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -340,17 +341,18 @@ class ApprovalMatrixTransport:
                 refused, failed = (response, failed) if final else (refused, response)
                 continue
             content = source.get("content")
-            approval_id = content.get("approval_id") if isinstance(content, dict) else None
-            if cards is None or event is None or not isinstance(approval_id, str):
+            approval_id = storable_matrix_id(content.get("approval_id")) if isinstance(content, dict) else None
+            if (
+                cards is None
+                or event is None
+                or event.event_id != card_event_id
+                or source.get("room_id") not in (None, room_id)
+                or source.get("type") != "io.mindroom.tool_approval"
+                or approval_id is None
+            ):
                 return None
             card = await cards.approvals.approval_card_sender(delivery_id=approval_id)
-            if (
-                card is None
-                or event.event_id != card_event_id
-                or source.get("room_id") not in {None, room_id}
-                or source.get("type") != "io.mindroom.tool_approval"
-                or event.sender != matrix_user_of_principal(card[0] or cards.principal_id)
-            ):
+            if card is None or event.sender != matrix_user_of_principal(card[0] or cards.principal_id):
                 return None
             return approval_id
         if failed is not None:

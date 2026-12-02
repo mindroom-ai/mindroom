@@ -251,6 +251,32 @@ def _card_event(sender: str) -> MagicMock:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_id", "source_override"),
+    [
+        pytest.param("$card", {"content": {"approval_id": "card\x00id"}}, id="nul"),
+        pytest.param("$card", {"content": {"approval_id": "card\ud800id"}}, id="surrogate"),
+        pytest.param("$card", {"type": "m.room.message"}, id="not-a-card"),
+        pytest.param("$other", {}, id="wrong-event"),
+        pytest.param("$card", {"room_id": "!other:example.org"}, id="wrong-room"),
+        pytest.param("$card", {"room_id": []}, id="malformed-room"),
+    ],
+)
+async def test_rejected_card_does_not_query_recorded_sender(event_id: str, source_override: dict[str, object]) -> None:
+    """Verify the fetched card's envelope and delivery ID before looking it up in the journal."""
+    bot = _bot("code")
+    response = _card_event(bot.client.user_id)
+    response.event.event_id = event_id
+    response.event.source.update(source_override)
+    bot.client.room_get_event = AsyncMock(return_value=response)
+    cards = MagicMock(spec=ApprovalDeliveryView)
+    cards.approvals.approval_card_sender = AsyncMock(return_value=(_CODE, _ROOM))
+
+    assert await _transport({"code": bot}, cards=cards).resolve_approval_action_delivery(_ROOM, "$card") is None
+    cards.approvals.approval_card_sender.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_click_on_card_from_other_account_is_rejected() -> None:
     """A card event counts only when the account of the card's recorded sender sent it."""
     bots = {"other": _bot("other"), "code": _bot("code")}

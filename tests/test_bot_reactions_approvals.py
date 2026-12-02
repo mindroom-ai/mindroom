@@ -450,11 +450,10 @@ class TestAgentBot(AgentBotTestBase):
         denied_config = config.model_copy(deep=True)
         denied_config.agents[mock_agent_user.agent_name].access = ResponderAccessConfig(users=[])
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
-        bot.client = MagicMock()
+        bot.client = make_matrix_client_mock(user_id=mock_agent_user.user_id)
         seen = _install_reaction_recorder(bot)
         room = MagicMock(room_id="!test:localhost", canonical_alias=None)
-        event = self._make_handler_event("reaction", sender=sender_id, event_id="$reaction-during-reload")
-        event.reacts_to = ""
+        event = _reaction_event("👍", "$reaction-during-reload", sender=sender_id)
         gate = bot._runtime_view.response_admission_gate
         assert gate.close_if_idle()
         ingress = bot._reaction_dispatcher.deps.ingress
@@ -494,7 +493,7 @@ class TestAgentBot(AgentBotTestBase):
         config = self._config_for_storage(tmp_path)
         config.agents[mock_agent_user.agent_name].access = ResponderAccessConfig(users=[sender_id])
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
-        bot.client = MagicMock()
+        bot.client = make_matrix_client_mock(user_id=mock_agent_user.user_id)
         hook_started = asyncio.Event()
         release_hook = asyncio.Event()
 
@@ -507,8 +506,7 @@ class TestAgentBot(AgentBotTestBase):
             [_hook_plugin("hooked", [hold_reaction])],
         )
         room = MagicMock(room_id="!test:localhost", canonical_alias=None)
-        event = self._make_handler_event("reaction", sender=sender_id, event_id="$admitted-reaction-hook")
-        event.reacts_to = ""
+        event = _reaction_event("👍", "$admitted-reaction-hook", sender=sender_id)
         gate = bot._runtime_view.response_admission_gate
 
         with _mock_interactive_claim(bot, None):
@@ -536,11 +534,10 @@ class TestAgentBot(AgentBotTestBase):
         allowed_config = config.model_copy(deep=True)
         allowed_config.agents[mock_agent_user.agent_name].access = ResponderAccessConfig(users=[sender_id])
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
-        bot.client = MagicMock()
+        bot.client = make_matrix_client_mock(user_id=mock_agent_user.user_id)
         seen = _install_reaction_recorder(bot)
         room = MagicMock(room_id="!test:localhost", canonical_alias=None)
-        event = self._make_handler_event("reaction", sender=sender_id, event_id="$reaction-before-reload")
-        event.reacts_to = ""
+        event = _reaction_event("👍", "$reaction-before-reload", sender=sender_id)
         gate = bot._runtime_view.response_admission_gate
         assert gate.close_if_idle()
 

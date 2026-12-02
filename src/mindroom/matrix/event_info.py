@@ -157,7 +157,7 @@ def _analyze_event_relations(event_source: dict | None) -> EventInfo:
     # Extract basic relation information
     relation_type = relates_to.get("rel_type")
     has_relations = bool(relates_to)
-    relates_to_event_id = _relation_target_event_id(relates_to)
+    relates_to_event_id = storable_matrix_id(relates_to.get("event_id"))
 
     # Thread analysis
     is_thread = relation_type == "m.thread"
@@ -203,8 +203,3 @@ def _analyze_event_relations(event_source: dict | None) -> EventInfo:
         relates_to_event_id=relates_to_event_id,
         is_thread_fallback=is_thread_fallback,
     )
-
-
-def _relation_target_event_id(relates_to: dict) -> str | None:
-    """Resolve the relation target using the same storage rules as the journal projection."""
-    return storable_matrix_id(relates_to.get("event_id"))

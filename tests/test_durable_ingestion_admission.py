@@ -520,6 +520,39 @@ async def test_unstorable_relation_targets_do_not_block_a_batch(journal_store: E
 
 
 @pytest.mark.asyncio
+async def test_redelivery_matches_a_legacy_sqlite_thread_id(tmp_path: Path) -> None:
+    """Read and deduplicate an old SQLite row whose Matrix thread target contained a NUL."""
+    store = EventJournalStore.open_sqlite(tmp_path / "journal.db")
+    target = "$old\x00thread"
+    record = message("$legacy")
+    record.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": target}
+    batch = SyncBatch(uuid4(), 1, (record,))
+    try:
+        principal = await principal_for(store, batch.stream_id)
+        await consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
+        await store.backend.write(
+            lambda txn: txn.execute(
+                "UPDATE journal_events SET thread_id = ? WHERE principal_id = ? AND event_id = ?",
+                (target, ACCOUNT, "$legacy"),
+            ),
+        )
+        stored = await principal.load_event("$legacy")
+        assert stored is not None
+        assert stored.thread_id is None
+
+        redelivery = replace(batch, sequence=2)
+        session = Session(redelivery)
+        facts = await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
+
+        assert facts is not None
+        assert facts.receipt_new
+        assert not facts.semantic_event_new
+        assert session.acked == [redelivery]
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("target", ["", "$target\x00suffix", "$target\ud800"], ids=["empty", "nul", "surrogate"])
 async def test_redaction_naming_no_event_settles_and_later_input_is_delivered(
     journal_database: Callable[[], EventJournalStore],
