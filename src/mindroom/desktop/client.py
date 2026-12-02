@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from nio import AuthenticatedToDeviceEvent
 
+from mindroom.desktop.browser_contract import PARALLEL_EXPLICIT_TARGETS, parallel_browser_target
 from mindroom.desktop.protocol import (
     DESKTOP_BROWSER_ACTIONS,
     DESKTOP_COMMAND_EVENT_TYPE,
@@ -92,6 +93,7 @@ def _actions_conflict(
     return not (in_flight_action in _READ_ONLY_ACTIONS and new_action in _READ_ONLY_ACTIONS)
 
 
+_BROWSER_STABLE_NEGATIVE_TTL_SECONDS = 30.0
 _DEFAULT_CAPABILITY_TTL_SECONDS = 300.0
 _MAX_CACHED_CAPABILITY_DEVICES = 256
 
@@ -105,6 +107,7 @@ class DeviceCapabilities:
     unsupported_parameters: frozenset[str] = frozenset()
     version: str | None = None
     recorded_at: float = 0.0
+    parallel_explicit_targets: bool = False
 
 
 class DeviceCapabilitiesCache:
@@ -158,6 +161,7 @@ class DeviceCapabilitiesCache:
         raw_modes = bridge.get("observation_modes")
         raw_settle = bridge.get("max_settle_ms")
         raw_version = bridge.get("version")
+        browser = bridge.get("browser")
         return self.set(
             target,
             DeviceCapabilities(
@@ -172,6 +176,7 @@ class DeviceCapabilitiesCache:
                     else 0
                 ),
                 version=raw_version if isinstance(raw_version, str) and raw_version else None,
+                parallel_explicit_targets=isinstance(browser, dict) and browser.get(PARALLEL_EXPLICIT_TARGETS) is True,
             ),
         )
 
@@ -205,6 +210,7 @@ class DeviceCapabilitiesCache:
                     prev_unsupported if unsupported_parameters is None else prev_unsupported | unsupported_parameters
                 ),
                 version=existing.version if existing is not None else None,
+                parallel_explicit_targets=existing is not None and existing.parallel_explicit_targets,
             ),
         )
 
@@ -216,6 +222,18 @@ class _PendingDesktopResponse:
     action: str
     future: asyncio.Future[DesktopResponse]
     handle: str | None = None
+    browser_target: str | None = None
+
+    def conflicts(self, action: str, handle: str | None, browser_target: str | None, *, parallel: bool) -> bool:
+        if self.action in DESKTOP_BROWSER_ACTIONS or action in DESKTOP_BROWSER_ACTIONS:
+            if "request_status" in {self.action, action}:
+                return False
+            if parallel and self.action not in _HANDLE_ACTIONS and action not in _HANDLE_ACTIONS:
+                return self.browser_target is None or browser_target is None or self.browser_target == browser_target
+        return _actions_conflict(self.action, self.handle, action, handle)
+
+
+type _BrowserCaller = tuple[PinnedMatrixDevice, tuple[str, str]]
 
 
 class DesktopResponseRouter:
@@ -226,7 +244,53 @@ class DesktopResponseRouter:
         self._pending: dict[str, _PendingDesktopResponse] = {}
         self._send_locks: dict[PinnedMatrixDevice, asyncio.Lock] = {}
         self.capabilities = DeviceCapabilitiesCache()
+        self._browser_stable: OrderedDict[_BrowserCaller, tuple[bool, float]] = OrderedDict()
+        self._browser_probes: weakref.WeakValueDictionary[_BrowserCaller, asyncio.Lock] = weakref.WeakValueDictionary()
         client.add_to_device_callback(self.on_to_device_event, AuthenticatedToDeviceEvent)
+
+    def browser_probe_lock(self, target: PinnedMatrixDevice, scope: tuple[str, str]) -> asyncio.Lock:
+        """Coalesce stable-target preflights only within the same authorized caller's scope."""
+        return self._browser_probes.setdefault((target, scope), asyncio.Lock())
+
+    def browser_stable_targeting(self, target: PinnedMatrixDevice, scope: tuple[str, str]) -> bool | None:
+        """Return a caller's own recent stable-targeting observation."""
+        key = (target, scope)
+        if (entry := self._browser_stable.get(key)) is None:
+            return None
+        stable, observed_at = entry
+        ttl = _DEFAULT_CAPABILITY_TTL_SECONDS if stable else _BROWSER_STABLE_NEGATIVE_TTL_SECONDS
+        if time.monotonic() - observed_at >= ttl:
+            self._browser_stable.pop(key)
+            return None
+        self._browser_stable.move_to_end(key)
+        return stable
+
+    def _learn_browser_reply(
+        self,
+        target: PinnedMatrixDevice,
+        command: DesktopCommand,
+        response: DesktopResponse,
+    ) -> None:
+        stable = response.result.get("stable_targeting") if response.ok else None
+        if response.ok:
+            self.capabilities.set(
+                target,
+                replace(
+                    self.capabilities.get(target) or DeviceCapabilities(),
+                    parallel_explicit_targets=response.result.get(PARALLEL_EXPLICIT_TARGETS) is True,
+                ),
+            )
+        if not isinstance(stable, bool):
+            if command.parameters.get("browser_action") != "status" and (
+                "stable page identity is unavailable" not in (response.error or "")
+            ):
+                return
+            stable = False
+        key = (target, (command.requester_id, command.agent_name))
+        self._browser_stable[key] = (stable, time.monotonic())
+        self._browser_stable.move_to_end(key)
+        if len(self._browser_stable) > _MAX_CACHED_CAPABILITY_DEVICES:
+            self._browser_stable.popitem(last=False)
 
     async def request(
         self,
@@ -245,8 +309,11 @@ class DesktopResponseRouter:
             msg = f"Desktop request ID is already pending: {command.request_id}."
             raise DesktopRequestError(msg)
         handle = _command_handle(command)
+        browser_target = parallel_browser_target(command)
+        caps = self.capabilities.get(target)
+        parallel = caps is not None and caps.parallel_explicit_targets
         if any(
-            entry.target == target and _actions_conflict(entry.action, entry.handle, command.action, handle)
+            entry.target == target and entry.conflicts(command.action, handle, browser_target, parallel=parallel)
             for entry in self._pending.values()
         ):
             msg = "A desktop request is already in progress for this device; inspect its result before the next action."
@@ -259,6 +326,7 @@ class DesktopResponseRouter:
             action=command.action,
             future=future,
             handle=handle,
+            browser_target=browser_target,
         )
         send_lock = self._send_locks.setdefault(target, asyncio.Lock())
         try:
@@ -278,6 +346,8 @@ class DesktopResponseRouter:
                     response = await future
                     if command.action == "status" and response.ok:
                         self.capabilities.update_from_status(target, response.result)
+                    elif command.action in DESKTOP_BROWSER_ACTIONS:
+                        self._learn_browser_reply(target, command, response)
                     return response
             except TimeoutError as exc:
                 msg = _timeout_message(command, timeout_seconds=timeout_seconds)

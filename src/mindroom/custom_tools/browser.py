@@ -76,10 +76,10 @@ if TYPE_CHECKING:
     from mindroom.browser.destination_proxy import BrowserEgress
     from mindroom.config.models import FileAccess
     from mindroom.constants import RuntimePaths
+    from mindroom.desktop.client import DesktopResponseRouter
     from mindroom.tool_system.tool_function import ToolFunction
 
 _DEFAULT_PROFILE = "mindroom"
-_DESKTOP_STABLE_TARGETING_FALSE_TTL_SECONDS = 30.0
 _DEFAULT_AI_SNAPSHOT_MAX_CHARS = pc.DEFAULT_AI_SNAPSHOT_MAX_CHARS
 _TAB_TITLE_TIMEOUT_SECONDS = pc.TAB_TITLE_TIMEOUT_SECONDS
 _MAX_STAGED_UPLOAD_BYTES = pc.MAX_STAGED_UPLOAD_BYTES
@@ -699,7 +699,6 @@ class BrowserTools(Toolkit):
         self._timeout_seconds = float(timeout_seconds)
         self._command_session_id = uuid4().hex
         self._command_sequences = count()
-        self._desktop_stable_targeting: dict[tuple[str, str, str], tuple[bool, float]] = {}
         self._worker_display: str | None = None
         self._worker_workspace: Path | None = None
         self._worker_process_env: dict[str, str] | None = None
@@ -1407,9 +1406,8 @@ class BrowserTools(Toolkit):
         assert credential_scope is not None
         requester_id, agent_name = credential_scope
         target = self._resolve_desktop_target(credential_scope)
-        device_key = (target.user_id, target.device_id, target.ed25519)
-        cached_entry = self._desktop_stable_targeting.get(device_key)
-        known_stable: bool | None = cached_entry[0] if cached_entry is not None else None
+        router = desktop_response_router(context.client)
+        known_stable = router.browser_stable_targeting(target, credential_scope)
         normalized_target_url = _clean_str(target_url) if action in {"open", "navigate"} else None
         needs_stable = (
             action not in SUPPORTED_BROWSER_ACTIONS
@@ -1461,14 +1459,7 @@ class BrowserTools(Toolkit):
             allow_private_networks=self._allow_private_networks,
         )
         if probe_stable:
-            known_stable = await self._ensure_desktop_stable_targeting(
-                cached_entry=cached_entry,
-                context_client=context.client,
-                target=target,
-                device_key=device_key,
-                requester_id=requester_id,
-                agent_name=agent_name,
-            )
+            known_stable = await self._ensure_desktop_stable_targeting(router, target, credential_scope)
             if known_stable is False:
                 parameters = await run_browser_tool_url_check(
                     _desktop_browser_parameters,
@@ -1514,22 +1505,13 @@ class BrowserTools(Toolkit):
             agent_name=agent_name,
             parameters={"browser_action": action, "browser_parameters": parameters},
         )
-        response = await desktop_response_router(context.client).request(
-            target,
-            command,
-            timeout_seconds=self._timeout_seconds,
-        )
+        response = await router.request(target, command, timeout_seconds=self._timeout_seconds)
         if not response.ok:
             error_message = response.error or "Desktop Playwright browser request failed."
-            if "stable page identity is unavailable" in error_message:
-                self._desktop_stable_targeting[device_key] = (False, time.monotonic())
+            if response.result.get("interrupted_by_user") is True:
+                return json.dumps({**response.result, "error": error_message}, sort_keys=True, ensure_ascii=False)
             raise ValueError(error_message)
         result_payload = dict(response.result)
-        if isinstance(result_payload.get("stable_targeting"), bool):
-            self._desktop_stable_targeting[device_key] = (
-                cast("bool", result_payload["stable_targeting"]),
-                time.monotonic(),
-            )
         if response.screenshot is None:
             return json.dumps(result_payload, sort_keys=True, ensure_ascii=False)
         if return_attachment:
@@ -1561,57 +1543,29 @@ class BrowserTools(Toolkit):
 
     async def _ensure_desktop_stable_targeting(
         self,
-        *,
-        cached_entry: tuple[bool, float] | None,
-        context_client: Any,  # noqa: ANN401 - Matrix AsyncClient
+        router: DesktopResponseRouter,
         target: PinnedMatrixDevice,
-        device_key: tuple[str, str, str],
-        requester_id: str,
-        agent_name: str,
+        scope: tuple[str, str],
     ) -> bool:
-        now_mono = time.monotonic()
-        if cached_entry is not None and (
-            cached_entry[0] is True or (now_mono - cached_entry[1]) < _DESKTOP_STABLE_TARGETING_FALSE_TTL_SECONDS
-        ):
-            return cached_entry[0]
-        return await self._refresh_desktop_stable_targeting(
-            context_client=context_client,
-            target=target,
-            device_key=device_key,
-            requester_id=requester_id,
-            agent_name=agent_name,
-        )
-
-    async def _refresh_desktop_stable_targeting(
-        self,
-        *,
-        context_client: Any,  # noqa: ANN401 - Matrix AsyncClient
-        target: PinnedMatrixDevice,
-        device_key: tuple[str, str, str],
-        requester_id: str,
-        agent_name: str,
-    ) -> bool:
-        """Re-probe desktop browser status once when stable_targeting was cached False, so mode switches take effect."""
-        now_ms = round(time.time() * 1000)
-        probe = DesktopCommand(
-            request_id=uuid4().hex,
-            session_id=self._command_session_id,
-            sequence=next(self._command_sequences),
-            issued_at_ms=now_ms,
-            expires_at_ms=now_ms + round(self._timeout_seconds * 1000),
-            action="browser_observe",
-            requester_id=requester_id,
-            agent_name=agent_name,
-            parameters={"browser_action": "status", "browser_parameters": {}},
-        )
-        response = await desktop_response_router(context_client).request(
-            target,
-            probe,
-            timeout_seconds=self._timeout_seconds,
-        )
-        stable = bool(response.ok and response.result.get("stable_targeting") is True)
-        self._desktop_stable_targeting[device_key] = (stable, time.monotonic())
-        return stable
+        if (stable := router.browser_stable_targeting(target, scope)) is not None:
+            return stable
+        async with router.browser_probe_lock(target, scope):
+            if (stable := router.browser_stable_targeting(target, scope)) is not None:
+                return stable
+            now_ms = round(time.time() * 1000)
+            probe = DesktopCommand(
+                request_id=uuid4().hex,
+                session_id=self._command_session_id,
+                sequence=next(self._command_sequences),
+                issued_at_ms=now_ms,
+                expires_at_ms=now_ms + round(self._timeout_seconds * 1000),
+                action="browser_observe",
+                requester_id=scope[0],
+                agent_name=scope[1],
+                parameters={"browser_action": "status", "browser_parameters": {}},
+            )
+            response = await router.request(target, probe, timeout_seconds=self._timeout_seconds)
+            return response.ok and response.result.get("stable_targeting") is True
 
     async def _status_payload(self, profile_name: str) -> dict[str, Any]:
         session = self._session

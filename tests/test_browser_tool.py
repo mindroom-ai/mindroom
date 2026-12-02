@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 import pytest
 import pytest_asyncio
 from aiohttp import web
+from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 from playwright.async_api import Error as PlaywrightError
 from pydantic import ValidationError
 from structlog.testing import capture_logs
@@ -47,8 +48,14 @@ from mindroom.custom_tools.browser import (
     _profile_dir,
     _validate_desktop_browser_url,
 )
+from mindroom.desktop.client import DesktopRequestError, desktop_response_router
 from mindroom.desktop.credentials import delete_desktop_credentials, save_desktop_credentials
-from mindroom.desktop.protocol import DesktopResponse, EncryptedDesktopMedia
+from mindroom.desktop.protocol import (
+    DESKTOP_RESPONSE_EVENT_TYPE,
+    DesktopCommand,
+    DesktopResponse,
+    EncryptedDesktopMedia,
+)
 from mindroom.matrix.olm_to_device import PinnedMatrixDevice
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_resolution import resolve_agent_runtime
@@ -85,6 +92,7 @@ from tests.conftest import (
     make_relation_lookup,
     test_runtime_paths,
 )
+from tests.test_desktop_client import FakeClient
 from tests.test_worker_computer_runtime import FakeDisplay
 
 if TYPE_CHECKING:
@@ -1090,6 +1098,23 @@ async def test_browser_rejects_unsupported_or_unconfigured_targets() -> None:
         await configured_tool.browser_read(action="status", target="desktop")
 
 
+def _mock_desktop_browser_request(monkeypatch: pytest.MonkeyPatch, request: AsyncMock) -> None:
+    router = desktop_response_router(FakeClient())
+
+    async def request_and_learn(
+        target: PinnedMatrixDevice,
+        command: DesktopCommand,
+        *,
+        timeout_seconds: float,
+    ) -> DesktopResponse:
+        response = await request(target, command, timeout_seconds=timeout_seconds)
+        router._learn_browser_reply(target, command, response)
+        return response
+
+    monkeypatch.setattr(router, "request", request_and_learn)
+    monkeypatch.setattr("mindroom.custom_tools.browser.desktop_response_router", lambda _client: router)
+
+
 def _desktop_browser(
     monkeypatch: pytest.MonkeyPatch,
     request: AsyncMock,
@@ -1103,10 +1128,7 @@ def _desktop_browser(
         client=object(),
     )
     monkeypatch.setattr("mindroom.custom_tools.browser.get_tool_runtime_context", lambda: runtime_context)
-    monkeypatch.setattr(
-        "mindroom.custom_tools.browser.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
-    )
+    _mock_desktop_browser_request(monkeypatch, request)
     return BrowserTools(
         TEST_RUNTIME_PATHS,
         default_target="desktop",
@@ -1114,6 +1136,91 @@ def _desktop_browser(
         device_id="DESKTOP",
         device_ed25519="fingerprint",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("advertised", "warm_tabs"), [(True, False), (True, True), ("true", False), (None, False)])
+async def test_desktop_fresh_toolkits_share_browser_preflight_but_require_explicit_parallel_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    advertised: object,
+    warm_tabs: bool,
+) -> None:
+    """Only a helper's true flag unlocks parallel controls; fresh toolkits share one authorized probe."""
+    client = FakeClient()
+    router = desktop_response_router(client)
+    context = SimpleNamespace(requester_id="@alice:example.org", agent_name="computer", client=client)
+    monkeypatch.setattr("mindroom.custom_tools.browser.get_tool_runtime_context", lambda: context)
+    monkeypatch.setattr("mindroom.desktop.client.authenticated_sender_matches", lambda *_args: True)
+    pin = PinnedMatrixDevice("@desktop:example.org", "DESKTOP", "fingerprint")
+    sent: list[DesktopCommand] = []
+    first = asyncio.Event()
+    capability: dict[str, object] = {"stable_targeting": True}
+    if advertised is not None:
+        capability["parallel_explicit_targets"] = advertised
+
+    def reply(command: DesktopCommand) -> None:
+        response = DesktopResponse(command.request_id, command.session_id, True, result=capability)
+        router.on_to_device_event(
+            AuthenticatedToDeviceEvent(
+                source={"content": response.to_content()},
+                sender=pin.user_id,
+                type=DESKTOP_RESPONSE_EVENT_TYPE,
+                authenticated_sender=AuthenticatedDevice(pin.user_id, pin.device_id, "curve", pin.ed25519),
+            ),
+        )
+
+    async def send(_client: object, _pin: PinnedMatrixDevice, *, event_type: str, content: dict[str, object]) -> None:
+        del event_type
+        command = DesktopCommand.from_content(content)
+        sent.append(command)
+        if command.action == "browser_control" and not first.is_set():
+            first.set()  # Keep the first tab running while admitting the second one.
+        else:
+            reply(command)
+
+    monkeypatch.setattr("mindroom.desktop.client.send_encrypted_to_device", send)
+
+    def tool() -> BrowserTools:
+        return BrowserTools(
+            TEST_RUNTIME_PATHS,
+            default_target="desktop",
+            device_user_id=pin.user_id,
+            device_id=pin.device_id,
+            device_ed25519=pin.ed25519,
+        )
+
+    if warm_tabs:
+        await tool().browser_read(action="tabs")
+    async with asyncio.timeout(3):
+        async with asyncio.TaskGroup() as group:
+            a = group.create_task(
+                tool().browser_control(action="act", request={"kind": "press", "key": "Enter", "targetId": "a"}),
+            )
+            await first.wait()
+            try:
+                if advertised is True:
+                    await tool().browser_control(action="act", targetId="b", request={"kind": "press", "key": "Enter"})
+                else:
+                    with pytest.raises(DesktopRequestError, match="already in progress"):
+                        await tool().browser_control(
+                            action="act",
+                            targetId="b",
+                            request={"kind": "press", "key": "Enter"},
+                        )
+            finally:
+                reply(next(cmd for cmd in sent if cmd.action == "browser_control"))
+        assert a.result()
+        assert [cmd.parameters["browser_action"] for cmd in sent] == [
+            "tabs" if warm_tabs else "status",
+            "act",
+            *(["act"] if advertised is True else []),
+        ]
+        context.requester_id = "@bob:example.org"
+        await tool().browser_read(action="snapshot", targetId="b")
+        assert [(cmd.requester_id, cmd.parameters["browser_action"]) for cmd in sent[-2:]] == [
+            ("@bob:example.org", "status"),
+            ("@bob:example.org", "snapshot"),
+        ]
 
 
 @pytest.mark.asyncio
@@ -4875,10 +4982,7 @@ async def test_desktop_target_resolves_paired_credentials_with_precedence_and_wo
         ),
     )
     monkeypatch.setattr("mindroom.custom_tools.browser.get_tool_runtime_context", lambda: runtime_context)
-    monkeypatch.setattr(
-        "mindroom.custom_tools.browser.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
-    )
+    _mock_desktop_browser_request(monkeypatch, request)
 
     paired_only = BrowserTools(
         paths,
@@ -4983,10 +5087,7 @@ async def test_desktop_target_corrupt_paired_credentials_fails_closed_without_st
     )
     request = AsyncMock()
     monkeypatch.setattr("mindroom.custom_tools.browser.get_tool_runtime_context", lambda: runtime_context)
-    monkeypatch.setattr(
-        "mindroom.custom_tools.browser.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
-    )
+    _mock_desktop_browser_request(monkeypatch, request)
 
     browser = BrowserTools(
         paths,
