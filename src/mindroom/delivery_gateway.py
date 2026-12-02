@@ -600,17 +600,12 @@ _MATRIX_DELIVERY_FAILURE_REASONS: dict[MatrixDeliveryFailureKind, str] = {
     MatrixDeliveryFailureKind.UNKNOWN_ENCRYPTION_STATE: "room encryption state unknown",
     MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE: "matrix event exceeds the hard size limit",
     MatrixDeliveryFailureKind.ENCRYPTION_REFUSED: "homeserver refuses encrypted events",
-    MatrixDeliveryFailureKind.SEND_REFUSED: "homeserver refused the matrix event",
     MatrixDeliveryFailureKind.SEND_EXCEPTION: "matrix delivery raised a local exception",
     MatrixDeliveryFailureKind.UNEXPECTED_RESPONSE: "matrix delivery returned an unexpected response",
 }
-# Authoritative refusals resolve the outbox row instead of being retried indefinitely.
+# Refusals no resend can change: the outbox records them as permanent failures instead of retrying.
 _PERMANENT_MATRIX_DELIVERY_FAILURES = frozenset(
-    {
-        MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE,
-        MatrixDeliveryFailureKind.ENCRYPTION_REFUSED,
-        MatrixDeliveryFailureKind.SEND_REFUSED,
-    },
+    {MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE, MatrixDeliveryFailureKind.ENCRYPTION_REFUSED},
 )
 
 
@@ -954,8 +949,8 @@ class DeliveryGateway:
         namespace is the one retrying, so this pass carries the current device
         and the room lookup that covers the case where it is not.
 
-        A send that fails again transiently leaves its row open and is counted
-        in the returned outcome, which is how the caller knows to come back.
+        A send that fails again leaves its row unacknowledged and is counted in
+        the returned outcome, which is how the caller knows to come back.
         Nothing escapes here.
         """
         worker = self._recovery_worker()

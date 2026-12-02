@@ -208,7 +208,7 @@ async def run_ingestion_pump(
     account_id: str,
     wait_for_work: Callable[[], Awaitable[None]],
     wake_semantic_dispatch: Callable[[], None],
-    wait_for_delivery_projection: Callable[[], Awaitable[None]] | None = None,
+    wait_for_delivery_projection: Callable[[], Awaitable[bool | None]] | None = None,
     before_admission: _BeforeAdmission | None = None,
     after_admission: _AfterAdmission | None = None,
     after_sync: Callable[[bool], Awaitable[None]] | None = None,
@@ -248,10 +248,9 @@ async def run_ingestion_pump(
         except ej.DeliveryProjectionPendingError:
             if wait_for_delivery_projection is None or allow_unresolved_prompt_delivery:
                 raise
-            await wait_for_delivery_projection()
-            # nio will replay the unacked head. Snapshot what is visible after one pass,
-            # even if an unresolved delivery remains, so other rooms can make progress.
-            allow_unresolved_prompt_delivery = True
+            progressed = await wait_for_delivery_projection()
+            # nio replays the unacked head. A stale or shutdown wake only retries normal admission.
+            allow_unresolved_prompt_delivery = progressed is not False
             continue
         allow_unresolved_prompt_delivery = False
         if facts is None:

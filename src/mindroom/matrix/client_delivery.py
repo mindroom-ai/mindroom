@@ -6,7 +6,6 @@ import asyncio
 import enum
 import stat
 from dataclasses import dataclass
-from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
@@ -74,7 +73,6 @@ class MatrixDeliveryFailureKind(enum.Enum):
     PAYLOAD_TOO_LARGE = "payload_too_large"
     # The homeserver refuses encrypted events, so no resend of this one can succeed.
     ENCRYPTION_REFUSED = "encryption_refused"
-    SEND_REFUSED = "send_refused"
     SEND_EXCEPTION = "send_exception"
     UNEXPECTED_RESPONSE = "unexpected_response"
 
@@ -104,16 +102,14 @@ class _PreparedMatrixMessage:
 _ENCRYPTION_DISABLED_REASONS = frozenset(
     {"encryption has been disabled", "encryption is disabled on this homeserver"},
 )
-_PERMANENT_SEND_ERRCODES = frozenset(
-    {"M_FORBIDDEN", "M_NOT_FOUND", "M_BAD_JSON", "M_NOT_JSON", "M_INVALID_PARAM", "M_UNRECOGNIZED"},
-)
 
 
 def says_encryption_is_disabled(reason: str) -> bool:
     """Return whether an `M_FORBIDDEN` reason is the one a homeserver that refuses encryption gives.
 
-    Matrix has no errcode for this, so only the exact disabled-encryption reason counts. Membership and power-level
-    refusals are distinct, even if their text mentions encryption. Tuwunel prefixes the reason with `M_FORBIDDEN:`.
+    Matrix has no errcode for this, so only the exact disabled-encryption reason counts. Any other refusal, such
+    as one a membership or power-level change can lift, stays retryable, even when a user or room ID in its
+    reason happens to contain "encryption". Tuwunel prefixes the errcode to the reason (`M_FORBIDDEN: ...`).
     """
     return reason.strip().removeprefix("M_FORBIDDEN:").strip().rstrip(".").lower() in _ENCRYPTION_DISABLED_REASONS
 
@@ -555,21 +551,13 @@ async def _send_resolved_message(
     failure_kind = MatrixDeliveryFailureKind.UNEXPECTED_RESPONSE
     failure_detail = str(response)
     status = response_http_status(response)
-    if isinstance(response, nio.RoomSendError) and (
-        status is None
-        or (
-            HTTPStatus.BAD_REQUEST <= status < HTTPStatus.INTERNAL_SERVER_ERROR
-            and status not in {HTTPStatus.UNAUTHORIZED, HTTPStatus.TOO_MANY_REQUESTS}
-        )
-    ):
+    if isinstance(response, nio.RoomSendError):
         if response.status_code == "M_TOO_LARGE":
             failure_kind = MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE
             failure_detail = response.message
         elif room_encrypted and _refuses_encryption(response):
             failure_kind = MatrixDeliveryFailureKind.ENCRYPTION_REFUSED
             failure_detail = response.message
-        elif response.status_code in _PERMANENT_SEND_ERRCODES:
-            failure_kind = MatrixDeliveryFailureKind.SEND_REFUSED
     emit_timing_event(
         "Matrix send timing",
         phase="send_finish",

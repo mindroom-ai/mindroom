@@ -17,7 +17,7 @@ from nio.durable import RecordKind, SyncBatch, SyncRecord
 from mindroom.event_journal import DeliveryStage
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
-from mindroom.matrix.durable_ingestion import run_ingestion_pump
+from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch, run_ingestion_pump
 from tests.test_bot_ready_hook import _agent_bot
 from tests.test_durable_ingestion_admission import ACCOUNT as ACCOUNT_ID
 from tests.test_durable_ingestion_admission import ROOM as ROOM_ID
@@ -43,7 +43,11 @@ STREAM_ID = UUID(int=2)
 SENDER = "@alice:example.org"
 
 
-async def _projection_case(store: EventJournalStore) -> tuple[PrincipalStore, dict[str, object], SyncBatch]:
+async def _projection_case(
+    store: EventJournalStore,
+    *,
+    attempt_edit: bool = True,
+) -> tuple[PrincipalStore, dict[str, object], SyncBatch]:
     principal_id = journal_principal_id("agent", ACCOUNT_ID)
     principal = store.principal(principal_id)
     await principal.load_or_create_ingestion_consumer(new_generation=CONSUMER_GENERATION)
@@ -57,15 +61,16 @@ async def _projection_case(store: EventJournalStore) -> tuple[PrincipalStore, di
         ts=2_000,
     )
     edit = interactive_edit("$prompt", "New?", "new", source_event_id="$turn")
-    await principal.enqueue_matrix_delivery(
-        delivery_id="$edit",
-        stage=DeliveryStage.FINAL,
-        room_id=ROOM_ID,
-        thread_id=None,
-        payload=edit,
-        edits_event_id="$prompt",
-    )
-    await principal.claim_matrix_delivery(delivery_id="$edit", stage=DeliveryStage.FINAL)
+    if attempt_edit:
+        await principal.enqueue_matrix_delivery(
+            delivery_id="$edit",
+            stage=DeliveryStage.FINAL,
+            room_id=ROOM_ID,
+            thread_id=None,
+            payload=edit,
+            edits_event_id="$prompt",
+        )
+        await principal.claim_matrix_delivery(delivery_id="$edit", stage=DeliveryStage.FINAL)
     batch = SyncBatch(
         STREAM_ID,
         1,
@@ -229,10 +234,99 @@ async def test_a_pass_with_unresolved_prompt_delivery_does_not_block_other_rooms
     assert passes == [0, 2]
     await reopened.close()
     after_restart = journal_database().principal(principal.principal_id)
+    assert await after_restart.is_pending("$reaction")
     assert await after_restart.is_pending("$other")
-    selection = await after_restart.claim_interactive_reaction(source_event_id="$reaction")
+    assert await after_restart.is_pending("$answer")
+    assert await after_restart.claim_interactive_reaction(source_event_id="$reaction") is None
+    assert await after_restart.claim_interactive_text(source_event_id="$answer") is None
+    followup = _AdapterSession(SyncBatch(STREAM_ID, 4, (message("$followup"),)))
+    facts = await consume_one_ingestion_batch(followup, after_restart, account_id=ACCOUNT_ID)
+    assert facts is not None
+    assert facts.receipt_new
+
+
+@pytest.mark.asyncio
+async def test_ordinary_edit_does_not_delay_interactive_admission(
+    journal_database: Callable[[], EventJournalStore],
+) -> None:
+    principal, _, batch = await _projection_case(journal_database(), attempt_edit=False)
+    await principal.enqueue_matrix_delivery(
+        delivery_id="$normal-edit",
+        stage=DeliveryStage.FINAL,
+        room_id=ROOM_ID,
+        thread_id=None,
+        payload={"msgtype": "m.text", "body": "Plain reply"},
+        edits_event_id="$normal-reply",
+    )
+    assert await principal.claim_matrix_delivery(delivery_id="$normal-edit", stage=DeliveryStage.FINAL) is not None
+
+    session = _AdapterSession(batch)
+    await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT_ID)
+
+    assert session.acked == [batch]
+    selection = await principal.claim_interactive_reaction(source_event_id="$reaction")
     assert selection is not None
     assert selection.selected_value == "old"
+
+
+@pytest.mark.asyncio
+async def test_stale_idle_recovery_signal_does_not_bypass_fresh_projection(
+    journal_database: Callable[[], EventJournalStore],
+    tmp_path: Path,
+) -> None:
+    bot = _agent_bot(tmp_path)
+    with patch.object(bot, "_recover_unacknowledged_matrix_deliveries", AsyncMock(return_value=True)):
+        bot._schedule_delivery_recovery()
+        prior = bot._delivery_recovery_task
+        assert prior is not None
+        await asyncio.wait_for(prior, timeout=2)
+    assert bot._delivery_recovery_task is None
+    assert bot._delivery_projection_progress.is_set()
+
+    principal, edit, batch = await _projection_case(journal_database())
+    session = ScriptedSession([batch])
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def recover() -> bool:
+        entered.set()
+        await release.wait()
+        await principal.acknowledge_matrix_delivery(
+            delivery_id="$edit",
+            stage=DeliveryStage.FINAL,
+            event_id="$edit-event",
+            delivered_projections=(projection("$edit-event", sender=ACCOUNT_ID, ts=2_500, content=edit),),
+        )
+        return True
+
+    with patch.object(bot, "_recover_unacknowledged_matrix_deliveries", AsyncMock(side_effect=recover)):
+        pumping = asyncio.create_task(
+            run_ingestion_pump(
+                session,
+                principal,
+                account_id=ACCOUNT_ID,
+                wait_for_work=session.wait_for_work,
+                wake_semantic_dispatch=lambda: None,
+                wait_for_delivery_projection=bot._wait_for_delivery_projection,
+            ),
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            await asyncio.sleep(0)
+            assert not bot._delivery_projection_progress.is_set()
+            assert not await principal.is_pending("$reaction")
+            release.set()
+            await asyncio.wait_for(session.idle.wait(), timeout=2)
+            selection = await principal.claim_interactive_reaction(source_event_id="$reaction")
+            assert selection is not None
+            assert selection.selected_value == "new"
+        finally:
+            pumping.cancel()
+            with suppress(asyncio.CancelledError):
+                await pumping
+            release.set()
+            if bot._delivery_recovery_task is not None:
+                await asyncio.wait_for(bot._delivery_recovery_task, timeout=2)
 
 
 @pytest.mark.asyncio
@@ -367,7 +461,7 @@ async def test_projection_wait_consumes_prior_pass_without_resetting_active_back
     with patch.object(bot, "_recover_unacknowledged_matrix_deliveries", AsyncMock(side_effect=recover)) as recovery:
         bot._schedule_delivery_recovery()
         await asyncio.wait_for(pass_done.wait(), timeout=2)
-        await bot._wait_for_delivery_projection()
+        assert await bot._wait_for_delivery_projection() is False
         assert recovery.await_count == 1
         assert not bot._delivery_recovery_wake.is_set()
         waiting = asyncio.create_task(bot._wait_for_delivery_projection())
@@ -408,7 +502,7 @@ async def test_bot_projection_wait_consumes_last_recovery_wake_during_shutdown(t
             recovery_task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await recovery_task
-            await asyncio.wait_for(waiting, timeout=1)
+            assert await asyncio.wait_for(waiting, timeout=1) is False
             assert bot._delivery_recovery_task is None
         finally:
             release.set()

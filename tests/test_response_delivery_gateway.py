@@ -1732,7 +1732,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                 ),
                 True,
             ),
-            (MatrixDeliveryFailure(MatrixDeliveryFailureKind.UNEXPECTED_RESPONSE, "unavailable", 503), False),
+            (MatrixDeliveryFailure(MatrixDeliveryFailureKind.UNEXPECTED_RESPONSE, "forbidden", 403), False),
         ],
     )
     async def test_a_homeserver_that_refuses_encryption_ends_the_delivery(
@@ -1742,7 +1742,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         failure: MatrixDeliveryFailure,
         permanent: bool,
     ) -> None:
-        """An encryption refusal is terminal; a service outage stays for recovery to retry."""
+        """A refusal no resend can change is terminal; any other refusal stays for recovery to retry."""
         gateway = _gateway(tmp_path, alice)
 
         with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=failure)):
@@ -1751,38 +1751,6 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         stored = await _turn_row(alice, DeliveryStage.FINAL)
         assert stored.acknowledged_event_id is None
         assert stored.permanently_failed is permanent
-
-    async def test_recovery_resolves_an_edit_the_homeserver_refuses(
-        self,
-        tmp_path: Path,
-        alice: PrincipalStore,
-    ) -> None:
-        """An authoritative refusal resolves both the pending edit and the reply's failure note."""
-        gateway = _gateway(tmp_path, alice)
-        client = gateway.deps.runtime.client
-        client.room_send.return_value = nio.RoomSendError("Unavailable", "M_UNKNOWN", http_status=503, room_id=_ROOM_ID)
-        request = replace(self._final_request("the answer"), existing_event_id="$placeholder")
-        assert (await final_in_span(gateway, alice, request)).ending == Owed()
-        pending = await _turn_row(alice, DeliveryStage.FINAL)
-        assert pending.attempted
-        assert pending.edits_event_id == "$placeholder"
-        assert not pending.resolved
-
-        client.room_send.return_value = nio.RoomSendError(
-            "Cannot post",
-            "M_FORBIDDEN",
-            http_status=403,
-            room_id=_ROOM_ID,
-        )
-        outcome = await gateway.recover_deliveries()
-
-        stored = await _turn_row(alice, DeliveryStage.FINAL)
-        assert stored.permanently_failed
-        assert stored.acknowledged_event_id is None
-        reply = await alice.replies.for_sources(("$cause",))
-        assert reply is not None
-        assert reply.state is rl.ReplyState.FAILED
-        assert outcome.complete
 
     async def test_a_redacted_delivery_acknowledges_without_resurrecting_its_content(
         self,

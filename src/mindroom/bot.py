@@ -273,6 +273,7 @@ class AgentBot:
     _deferred_stop_phase: DeferredStopPhase | None
     _delivery_recovery_wake: asyncio.Event
     _delivery_projection_progress: asyncio.Event
+    _delivery_projection_pass: int
     _delivery_recovery_task: asyncio.Task[None] | None
     _next_handled_turn_cleanup_at: float
     _ingestion_session: DurableSync | None
@@ -340,6 +341,7 @@ class AgentBot:
         self._deferred_stop_phase = None
         self._delivery_recovery_wake = asyncio.Event()
         self._delivery_projection_progress = asyncio.Event()
+        self._delivery_projection_pass = 0
         self._delivery_recovery_task = None
         # Jitter the first pass so bots started together do not all prune at once.
         self._next_handled_turn_cleanup_at = time.monotonic() + _HANDLED_TURN_CLEANUP_INTERVAL_SECONDS * (
@@ -1591,18 +1593,20 @@ class AgentBot:
             context=Context(),
         )
 
-    async def _wait_for_delivery_projection(self) -> None:
-        """Retain the pump until projection advances or its supervisor cancels it.
+    async def _wait_for_delivery_projection(self) -> bool:
+        """Wait for recovery progress and permit bypass only after a fresh pass while accepting work.
 
-        A final recovery pass can still unblock captured input during shutdown.
-        Otherwise bounded source quiescence expires before supervisor teardown
-        cancels the pump; cancelling here would also abort the source it drains.
+        The prior pass's signal can unblock a retry during backoff, but does not permit bypass.
+        During shutdown a final pass can still unblock captured input; otherwise the supervisor cancels the pump.
         """
+        pass_before = self._delivery_projection_pass
         task = self._delivery_recovery_task
         if task is None or task.done():
+            self._delivery_projection_progress.clear()
             self._schedule_delivery_recovery()
         await self._delivery_projection_progress.wait()
         self._delivery_projection_progress.clear()
+        return self._delivery_projection_pass > pass_before and self.accepting_work
 
     async def _run_scheduled_delivery_recovery(self) -> None:
         """Recover outbox debt without making Matrix receive progress wait."""
@@ -1610,7 +1614,9 @@ class AgentBot:
         try:
             while self._accepting_work:
                 self._delivery_recovery_wake.clear()
+                self._delivery_projection_progress.clear()
                 complete = await self._recover_unacknowledged_matrix_deliveries()
+                self._delivery_projection_pass += 1
                 self._delivery_projection_progress.set()
                 if complete:
                     retry_delay = _DELIVERY_RECOVERY_RETRY_INITIAL_DELAY_SECONDS
