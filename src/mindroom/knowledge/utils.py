@@ -13,9 +13,11 @@ from typing import TYPE_CHECKING
 from mindroom.ai_policy import (
     agent_ai_policy_scope,
     check_tags_allowed,
+    is_model_allowed,
     restricted_ai_policy_scope,
     retained_destination,
 )
+from mindroom.config.models import fallback_references
 from mindroom.config.resolution import agent_knowledge_base_ids
 from mindroom.embeddings.errors import extract_classified_embedder_detail
 from mindroom.knowledge.availability import KnowledgeAvailability
@@ -128,8 +130,7 @@ def file_memory_refresh_allowed(agent_name: str, config: Config) -> bool:
     """Return whether an agent's own file-memory overlay may schedule a semantic refresh."""
     with agent_ai_policy_scope(config, agent_name):
         return (
-            restricted_ai_policy_scope() is None
-            or check_tags_allowed(
+            check_tags_allowed(
                 config.ai_policy,
                 purpose="embedding",
                 destination="memory.embedder",
@@ -148,8 +149,20 @@ def _agent_refresh_scheduler(
     base_id: str,
     file_memory_base_id: str | None,
 ) -> KnowledgeRefreshScheduler | None:
-    if scheduler is not None and base_id == file_memory_base_id and not file_memory_refresh_allowed(agent_name, config):
+    if scheduler is None or (
+        base_id != file_memory_base_id and config.get_private_knowledge_base_agent(base_id) != agent_name
+    ):
+        return scheduler
+    if not file_memory_refresh_allowed(agent_name, config):
         return None
+    if model := config.get_knowledge_base_config(base_id).chunk_context_model:
+        # The refresh child does not inherit the agent scope, including for model fallbacks.
+        with agent_ai_policy_scope(config, agent_name):
+            if any(
+                not is_model_allowed(config.ai_policy, config.models, ref, purpose="memory")
+                for ref in (model, *fallback_references(config.models, model))
+            ):
+                return None
     return scheduler
 
 
@@ -332,7 +345,7 @@ def resolve_agent_knowledge_access(
             runtime_paths=runtime_paths,
             refresh_scheduler=_agent_refresh_scheduler(
                 refresh_scheduler,
-                config,
+                effective_config,
                 agent_name,
                 base_id,
                 file_memory_base_id,
@@ -385,7 +398,7 @@ async def resolve_agent_knowledge_access_async(
             runtime_paths=runtime_paths,
             refresh_scheduler=_agent_refresh_scheduler(
                 refresh_scheduler,
-                config,
+                effective_config,
                 agent_name,
                 base_id,
                 file_memory_base_id,

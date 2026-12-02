@@ -236,12 +236,15 @@ def _participation_sites(
     yield from _inherited_reply_models(config, agent, reply, context="participation", cheap_model=cheap)
 
 
-def _entity_thread_summary_sites(
+def _entity_room_sites(
     config: Config,
     site_prefix: str,
     owner: str,
     rooms: Collection[str],
 ) -> Iterator[_Site]:
+    for room, ref in config.room_models.items():
+        if any(authored_rooms_match(room, assigned) for assigned in rooms):
+            yield _Site(f"{site_prefix}.room_models.{room}", "chat", ref, owner=owner)
     for room, ref in config.room_thread_summary_models.items():
         if any(authored_rooms_match(room, assigned) for assigned in rooms):
             yield _Site(f"{site_prefix}.room_thread_summary_models.{room}", "summary", ref, owner=owner)
@@ -261,14 +264,15 @@ def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]
         cheap = cold_cache[1] if cold_cache else None
         yield _Site(site, "chat", agent.model, owner=name)
         yield _compaction(site, resolved.history_settings.compaction_config, agent.model, owner=name)
-        if _has_zone(config, name):
-            yield from _entity_thread_summary_sites(config, site, name, agent.rooms)
+        zoned = _has_zone(config, name)
+        if zoned:
+            yield from _entity_room_sites(config, site, name, agent.rooms)
         yield _Site(f"{site}.listen.model", "chat", agent.listen.model if agent.listen else None, owner=name)
         for automation in resolved.automations:
             yield _Site(f"{site}.automations.{automation.name}.model", "chat", automation.model, owner=name)
         yield from _skill_review_sites(config, agent, site, cheap, owner=name)
-        if auto_flush.enabled and auto_flush.extractor.model is None and resolved.memory_backend == "file":
-            yield _Site(f"{site}.memory.auto_flush", "memory", agent.model, owner=name)
+        if auto_flush.enabled and resolved.memory_backend == "file" and (auto_flush.extractor.model is None or zoned):
+            yield _Site(f"{site}.memory.auto_flush", "memory", auto_flush.extractor.model or agent.model, owner=name)
         yield _Site(f"{site}.cheap_model", "chat", cheap, owner=name)
         participation, mid_turn = judgments.participation(config, name), judgments.mid_turn(config, name)
         yield from _participation_sites(config, site, participation, agent, cheap, owner=name)
@@ -313,7 +317,7 @@ def _team_sites(config: Config) -> Iterator[_Site]:
             owner=name,
         )
         if _has_zone(config, name):
-            yield from _entity_thread_summary_sites(config, f"teams.{name}", name, team.rooms)
+            yield from _entity_room_sites(config, f"teams.{name}", name, team.rooms)
             for member in team.agents:
                 if (agent := config.agents.get(member)) is not None:
                     yield _Site(f"teams.{name}.agents.{member}", "chat", agent.model, owner=name)
@@ -454,16 +458,27 @@ def _voice_sites(config: Config) -> Iterator[_Site]:
     if not calls.enabled:
         return
     authored = config.authored_model_dump().get("calls", {}) if config.personal_agents else {}
-    for name in dict.fromkeys((*calls.agents.values(), *authored.get("agents", {}).values())):
+    assignments = calls.agents | authored.get("agents", {})
+    for name in dict.fromkeys(assignments.values()):
         profile, site = calls.profiles[name], f"calls.profiles.{name}"
         if profile.backend == "cascaded":
             yield _speech(f"{site}.stt", profile.stt)
             yield _speech(f"{site}.tts", profile.tts)
-            yield _Site(f"{site}.model", "chat", profile.model)
         else:
             yield _Site(site, "speech", _Target(profile.model, "openai", profile.tags, None))
-            if profile.backend == "live":
-                yield _Site(f"{site}.agent_model", "chat", profile.agent_model)
+    for agent, name in assignments.items():
+        profile = calls.profiles[name]
+        if profile.backend == "realtime":
+            continue
+        field, ref = ("model", profile.model) if profile.backend == "cascaded" else ("agent_model", profile.agent_model)
+        owners = (
+            (f"personal_agents.{agent}.agent", *(f"personal_agents.{agent}.users[{user}]" for user in template.users))
+            if (template := config.personal_agents.get(agent)) is not None
+            else (agent if agent in config.agents else None,)
+        )
+        site = f"calls.profiles.{name}.{field}"
+        for owner in owners:
+            yield _Site(f"{_agent_site(owner)}.{site}" if owner is not None else site, "chat", ref, owner=owner)
 
 
 def _configured_tags(config: Config) -> set[str]:

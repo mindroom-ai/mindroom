@@ -10479,6 +10479,7 @@ visibility = ["mindroom.knowledge.utils"]
 path = "mindroom.knowledge.utils"
 depends_on = [
     "mindroom.ai_policy",
+    "mindroom.config.models",
     "mindroom.embeddings.errors",
     "mindroom.knowledge.file_memory_knowledge",
     "mindroom.knowledge.availability",

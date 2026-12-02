@@ -8,7 +8,7 @@ import os
 import time
 from datetime import timedelta
 from typing import TYPE_CHECKING, Literal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from structlog.testing import capture_logs
@@ -461,6 +461,35 @@ async def test_file_memory_stores_workspace_relative_reference(
     memory_content = add_memory.await_args.args[0]
     assert f"Transcript: calls/{transcript.path.name}" in memory_content
     assert "**user**: Ping" not in memory_content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live_tags", [["local"], []], ids=["retained", "revoked"])
+async def test_finalize_file_memory_uses_incoming_embedder_tags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_tags: list[str],
+) -> None:
+    """Teardown writes the reference to the pinned workspace but honors live embedder tags before scheduling."""
+    config = _config(memory_backend="file")
+    config.agents[AGENT].allow_ai_tags = ["local"]
+    config.memory = MemoryConfig.model_validate({"search": {"mode": "semantic"}, "embedder": {"tags": ["local"]}})
+    incoming = config.model_copy(deep=True)
+    incoming.memory.embedder.tags = live_tags
+    schedule = Mock()
+    monkeypatch.setattr("mindroom.memory._file_backend.schedule_semantic_file_memory_refresh", schedule)
+
+    transcript = _transcript(tmp_path, config)
+    transcript.record("user", "Ping", time.time())
+    await transcript.finalize(
+        config=config,
+        runtime_paths=test_runtime_paths(tmp_path),
+        policy_config_provider=lambda: incoming,
+    )
+
+    memory = (transcript.reference_root / "MEMORY.md").read_text(encoding="utf-8")
+    assert f"Transcript: calls/{transcript.path.name}" in memory
+    assert schedule.call_count == int(bool(live_tags))
 
 
 @pytest.mark.asyncio

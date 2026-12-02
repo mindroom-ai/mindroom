@@ -216,8 +216,8 @@ def test_audit_mixed_trust(mixed_trust: Config) -> None:
         "voice.intelligence.model",
         "calls.profiles.cascade.stt",
         "calls.profiles.cascade.tts",
-        "calls.profiles.cascade.model",
-        "calls.profiles.live.agent_model",
+        "agents.mind.calls.profiles.cascade.model",
+        "agents.voice.calls.profiles.live.agent_model",
         "agents.mind.tools.gemini",
     } <= entries.keys()
     assert entries["memory.llm"]["destination"] == "ollama/default"
@@ -1494,7 +1494,14 @@ def test_strict_audits_zoned_thread_summaries(tmp_path: Path, collection: str, n
 
 
 @pytest.mark.parametrize(("collection", "name"), [("agents", "local"), ("teams", "pair")])
-def test_strict_audits_zoned_room_thread_summaries(tmp_path: Path, collection: str, name: str) -> None:
+@pytest.mark.parametrize(("field", "purpose"), [("room_models", "chat"), ("room_thread_summary_models", "summary")])
+def test_strict_audits_zoned_room_overrides(
+    tmp_path: Path,
+    collection: str,
+    name: str,
+    field: str,
+    purpose: str,
+) -> None:
     """A globally allowed room override may violate the responding entity's trust zone."""
     source: dict[str, Any] = {
         "ai_policy": {"default": ["local", "cloud"]},
@@ -1505,7 +1512,7 @@ def test_strict_audits_zoned_room_thread_summaries(tmp_path: Path, collection: s
         "agents": {"local": {"display_name": "Local", "allow_ai_tags": ["local"]}},
         "rooms": {"ops": {}, "lobby": {}},
         "defaults": {"thread_summary_model": "default"},
-        "room_thread_summary_models": {"ops": "cloud", "lobby": "cloud"},
+        field: {"ops": "cloud", "lobby": "cloud"},
         "memory": "none",
     }
     if collection == "teams":
@@ -1513,9 +1520,55 @@ def test_strict_audits_zoned_room_thread_summaries(tmp_path: Path, collection: s
     source[collection][name]["rooms"] = ["ops"]
 
     blocked = _primary_by_site(_strict_report(_write_config(tmp_path, source), exit_code=1, blocked_only=True))
-    site = f"{collection}.{name}.room_thread_summary_models.ops"
+    site = f"{collection}.{name}.{field}.ops"
     assert set(blocked) == {site}
-    assert (blocked[site]["purpose"], blocked[site]["destination"]) == ("summary", "models.cloud")
+    assert (blocked[site]["purpose"], blocked[site]["destination"]) == (purpose, "models.cloud")
+
+
+def test_strict_audits_explicit_auto_flush_model_under_the_file_memory_agents_zone(tmp_path: Path) -> None:
+    """The extractor runs as the file-memory agent even when the model is explicitly configured."""
+    source = _audit_source()
+    source.pop("ai_policy")
+    source["agents"]["mind"]["allow_ai_tags"] = ["local"]
+    source["memory"] = {"backend": "file", "auto_flush": {"enabled": True, "extractor": {"model": "cloud"}}}
+
+    blocked = _primary_by_site(_strict_report(_write_config(tmp_path, source), exit_code=1, blocked_only=True))
+    assert set(blocked) == {"agents.mind.memory.auto_flush"}
+    assert blocked["agents.mind.memory.auto_flush"]["destination"] == "models.cloud"
+
+
+@pytest.mark.parametrize("backend", ["cascaded", "live"])
+@pytest.mark.parametrize("personal", [False, True], ids=["agent", "template"])
+def test_strict_audits_call_responder_model_under_the_assigned_agents_zone(
+    tmp_path: Path,
+    backend: str,
+    personal: bool,
+) -> None:
+    """Speech stays global, while an explicit responder model runs under its owning agent's zone."""
+    source = _audit_source()
+    source.pop("ai_policy")
+    if personal:
+        source["personal_agents"] = {"pet": {"agent": {"display_name": "Pet", "allow_ai_tags": ["local"]}}}
+    else:
+        source["agents"]["mind"]["allow_ai_tags"] = ["local"]
+    speech = {"model": "speech", "tags": ["cloud"], "credentials_service": "openai"}
+    profile = (
+        {"backend": "cascaded", "model": "cloud", "stt": speech, "tts": speech}
+        if backend == "cascaded"
+        else {"backend": "live", "agent_model": "cloud", "voice": "cedar", **speech}
+    )
+    source["calls"] = {
+        "enabled": True,
+        "agents": {"pet" if personal else "mind": "work"},
+        "profiles": {"work": profile},
+    }
+
+    blocked = _primary_by_site(_strict_report(_write_config(tmp_path, source), exit_code=1, blocked_only=True))
+    owner = "personal_agents.pet.agent" if personal else "agents.mind"
+    field = "model" if backend == "cascaded" else "agent_model"
+    site = f"{owner}.calls.profiles.work.{field}"
+    assert set(blocked) == {site}
+    assert (blocked[site]["purpose"], blocked[site]["destination"]) == ("chat", "models.cloud")
 
 
 @pytest.mark.parametrize("global_policy", [None, {"default": ["local", "remote"]}])

@@ -319,6 +319,11 @@ class CallTranscript:
                 if memory_backend == "mem0" and not is_mem0_extraction_allowed(config, effective_config):
                     _report_mem0_extraction_denial(config, effective_config)
                     return
+                if memory_backend == "file" and effective_config is not config:
+                    # Keep the active call's workspace and embedder route, but check live permissions.
+                    embedder = retained_destination(config.memory.embedder, effective_config.memory.embedder)
+                    memory = config.memory.model_copy(update={"embedder": embedder})
+                    config = config.model_copy(update={"ai_policy": effective_config.ai_policy, "memory": memory})
                 await add_agent_memory(
                     memory_content,
                     self.agent_name,
