@@ -109,6 +109,17 @@ async def _reject(client: auth._TrustedUpstreamJwksCache, token: str) -> None:
     assert error.value.status_code == 401
 
 
+def test_jwks_with_an_array_key_use_still_verifies_valid_keys(jwks_server: _JwksServer) -> None:
+    """Ignore a malformed key use without rejecting the other signing keys."""
+    key = trusted_upstream_jwt_key()
+    jwks = trusted_upstream_jwks(key)
+    jwks["keys"].append({**jwks["keys"][0], "kid": "malformed-key", "use": ["sig"]})
+    jwks_server.jwks = jwks
+    client = _client(f"{jwks_server.base_url}/jwks")
+
+    assert asyncio.run(_verify(client, trusted_upstream_jwt(key)))["sub"] == "user_123"
+
+
 def test_a_rotated_key_verifies_at_the_cooldown_boundary(jwks_server: _JwksServer, clock: _Clock) -> None:
     """Refresh a still-fresh JWKS once cooldown elapses, keeping the first key per ID."""
     old_key, new_key = trusted_upstream_jwt_key(), trusted_upstream_jwt_key()

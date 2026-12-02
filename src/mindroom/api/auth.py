@@ -183,7 +183,7 @@ class _TrustedUpstreamJwksCache:
         keys: dict[str, PyJWK] = {}
         for key in jwk_set.keys:
             kid = key.key_id
-            if key.public_key_use in {"sig", None} and isinstance(kid, str) and kid:
+            if key.public_key_use in ("sig", None) and isinstance(kid, str) and kid:
                 keys.setdefault(kid, key)
         return keys
 
