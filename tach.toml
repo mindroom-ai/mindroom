@@ -7264,6 +7264,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.desktop.browser_extension_hub"
 depends_on = [
+    "mindroom.desktop.browser_extension_install",
     "mindroom.desktop.native_messaging_framing",
     "mindroom.logging_config",
 ]

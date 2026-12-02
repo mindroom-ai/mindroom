@@ -10,7 +10,7 @@ import secrets
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 from uuid import uuid4
 
 from aiohttp import WSMsgType, web
@@ -32,6 +32,10 @@ _BROWSER_TARGET_INFO: dict[str, Any] = {
     "attached": True,
     "canAccessOpener": False,
 }
+
+
+def _is_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 @dataclass
@@ -611,16 +615,12 @@ class ExtensionCDPRelay:
                 params[1] if isinstance(params[1], str) else "",
                 ev_params,
             )
-        elif (
-            method == "chrome.debugger.onDetach"
-            and isinstance(first, dict)
-            and isinstance(tab_id := first.get("tabId"), int)
-        ):
+        elif method == "chrome.debugger.onDetach" and isinstance(first, dict) and _is_int(tab_id := first.get("tabId")):
             self._cleanup_and_detach_tab(tab_id)
             if self._on_tab_detached is not None:
                 with suppress(Exception):
                     self._on_tab_detached(tab_id, str(params[1]) if len(params) >= 2 else "detached")
-        elif method == "chrome.tabs.onRemoved" and isinstance(first, int):
+        elif method == "chrome.tabs.onRemoved" and _is_int(first):
             self._cleanup_and_detach_tab(first)
             if self._on_tab_removed is not None:
                 with suppress(Exception):
@@ -630,7 +630,7 @@ class ExtensionCDPRelay:
 
     def _handle_debugger_event(self, source: dict[str, Any], cdp_method: str, cdp_params: dict[str, Any]) -> None:
         tab_id = source.get("tabId")
-        session = self._tab_sessions.get(tab_id) if isinstance(tab_id, int) else None
+        session = self._tab_sessions.get(tab_id) if _is_int(tab_id) else None
         if session is None or not session.announced or not cdp_method:
             return
         source_sid = source.get("sessionId")
@@ -647,12 +647,12 @@ class ExtensionCDPRelay:
         self._enqueue_ws_event({"method": cdp_method, "params": cdp_params, "sessionId": outbound_sid})
 
     async def _attach_from_event(self, payload: dict[str, Any]) -> None:
-        if not isinstance(tab_id := payload.get("tabId"), int):
+        if not _is_int(tab_id := payload.get("tabId")):
             return
         raw_info = payload["targetInfo"] if isinstance(payload.get("targetInfo"), dict) else {}
         opener_id = payload.get("openerTabId")
         async with self._attach_gate:
-            opener = self._tab_sessions.get(opener_id) if isinstance(opener_id, int) else None
+            opener = self._tab_sessions.get(opener_id) if _is_int(opener_id) else None
             opener_tid = opener.target_id if opener else None
             session = self._register_tab_session(tab_id, raw_info, opener_target_id=opener_tid)
             if self._auto_attach:

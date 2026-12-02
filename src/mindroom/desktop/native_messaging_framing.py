@@ -14,10 +14,14 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, Protocol
+from typing import TYPE_CHECKING, Any, BinaryIO, Protocol
 from uuid import uuid4
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
 MINDROOM_BROWSER_EXTENSION_ID = "jihdpbhkelcipolllkdcioljjlipmjfo"
+MINDROOM_CHROME_WEB_STORE_EXTENSION_ID: str | None = None
 NATIVE_MESSAGING_HOST_NAME = "chat.mindroom.browser"
 MAX_FRAME_BYTES = 64 * 1024 * 1024
 CHUNK_THRESHOLD_BYTES = 512 * 1024
@@ -26,6 +30,27 @@ MAX_CONCURRENT_CHUNK_STREAMS = 16
 CHUNK_STALE_SECONDS = 30.0
 _MAX_UNIX_SOCKET_PATH_BYTES = 100
 _MAX_CHUNK_COUNT = 256
+
+
+def is_valid_extension_id(value: str) -> bool:
+    """Check the exact Chromium extension ID format."""
+    return isinstance(value, str) and len(value) == 32 and all("a" <= char <= "p" for char in value)
+
+
+def allowed_browser_extension_ids(*, extra_ids: Sequence[str] = ()) -> tuple[str, ...]:
+    """Return trusted extension IDs, with the store ID first once published."""
+    store_id = MINDROOM_CHROME_WEB_STORE_EXTENSION_ID
+    ids = (() if store_id is None else (store_id,)) + (MINDROOM_BROWSER_EXTENSION_ID, *extra_ids)
+    for ext_id in ids:
+        if not is_valid_extension_id(ext_id):
+            msg = f"Invalid Chromium extension ID: {ext_id!r}"
+            raise ValueError(msg)
+    return tuple(dict.fromkeys(ids))
+
+
+def allowed_browser_extension_origins(*, extra_ids: Sequence[str] = ()) -> tuple[str, ...]:
+    """Return exact Native Messaging origins for the trusted IDs."""
+    return tuple(f"chrome-extension://{ext_id}/" for ext_id in allowed_browser_extension_ids(extra_ids=extra_ids))
 
 
 def compute_extension_id(public_key_b64: str) -> str:
@@ -329,12 +354,16 @@ __all__ = [
     "MAX_CONCURRENT_CHUNK_STREAMS",
     "MAX_FRAME_BYTES",
     "MINDROOM_BROWSER_EXTENSION_ID",
+    "MINDROOM_CHROME_WEB_STORE_EXTENSION_ID",
     "NATIVE_MESSAGING_HOST_NAME",
     "RAW_CHUNK_BYTES",
     "ChunkReassembler",
+    "allowed_browser_extension_ids",
+    "allowed_browser_extension_origins",
     "compute_extension_id",
     "encode_chunked_frames",
     "ensure_secure_socket_dir",
+    "is_valid_extension_id",
     "read_exact",
     "read_frame",
     "resolve_browser_relay_socket_path",

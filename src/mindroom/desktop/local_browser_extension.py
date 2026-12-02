@@ -142,6 +142,8 @@ class ExtensionBrowserController:
         else:
             target_id = self._registry.register(page, attach_dialog_handler=attach_dialog_handler)
             if chrome_tab_id is not None:
+                if existing_tid is not None:
+                    self._target_id_to_chrome_tab.pop(existing_tid, None)
                 self._chrome_tab_to_target_id[chrome_tab_id] = target_id
                 self._target_id_to_chrome_tab[target_id] = chrome_tab_id
 
@@ -220,7 +222,7 @@ class ExtensionBrowserController:
         bound_tabs = await self._registry.list_tabs()
         bound_by_id = {str(entry["targetId"]): entry for entry in bound_tabs}
         if self.relay is None:
-            return [{**entry, "attached": True, "owned": False} for entry in bound_tabs]
+            return [{**entry, "active": False, "attached": True, "owned": False} for entry in bound_tabs]
 
         try:
             raw_tabs = await self.relay.list_tabs()
@@ -236,10 +238,12 @@ class ExtensionBrowserController:
                 continue
             seen_chrome_ids.add(tab_id)
             owned = bool(raw.get("agentCreated", False))
+            # Per-tab active means browser foreground, not the agent's activeTargetId.
+            active = bool(raw.get("active", False))
             existing_tid = self._chrome_tab_to_target_id.get(tab_id)
             if existing_tid is not None and existing_tid in bound_by_id:
                 emitted_bound_ids.add(existing_tid)
-                combined.append({**bound_by_id[existing_tid], "attached": True, "owned": owned})
+                combined.append({**bound_by_id[existing_tid], "active": active, "attached": True, "owned": owned})
                 continue
             if not raw.get("attachable", False):
                 continue
@@ -252,7 +256,7 @@ class ExtensionBrowserController:
                 self._target_id_to_chrome_tab[tid] = tab_id
             combined.append(
                 {
-                    "active": bool(raw.get("active", False)),
+                    "active": active,
                     "attached": False,
                     "owned": owned,
                     "targetId": tid,
@@ -269,7 +273,7 @@ class ExtensionBrowserController:
                 self._registry.retired_target_ids.add(stale_tid)
 
         combined.extend(
-            {**entry, "attached": True, "owned": False}
+            {**entry, "active": False, "attached": True, "owned": False}
             for entry in bound_tabs
             if str(entry["targetId"]) not in emitted_bound_ids
         )

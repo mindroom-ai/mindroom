@@ -3,6 +3,9 @@ const els = {
   browser: document.getElementById("browser-label"),
   version: document.getElementById("version-label"),
   error: document.getElementById("error-banner"),
+  update: document.getElementById("update-banner"),
+  updateText: document.getElementById("update-text"),
+  reloadBtn: document.getElementById("reload-btn"),
   attachBtn: document.getElementById("attach-btn"),
   pauseBtn: document.getElementById("pause-btn"),
   activateBtn: document.getElementById("activate-btn"),
@@ -12,6 +15,9 @@ const els = {
   list: document.getElementById("attached-list"),
   empty: document.getElementById("empty-tabs"),
 };
+
+const manifestVersion = chrome.runtime.getManifest?.().version;
+els.version.textContent = manifestVersion ? `v${manifestVersion}` : "";
 
 function showError(message) {
   if (!message) {
@@ -24,18 +30,22 @@ function showError(message) {
 }
 
 async function sendAction(action, extra = {}) {
-  showError("");
-  const response = await chrome.runtime.sendMessage({ action, ...extra });
-  if (!response?.ok) {
-    showError(response?.error || "Action failed.");
-    return;
+  if (action !== "getStatus") showError("");
+  try {
+    const response = await chrome.runtime.sendMessage({ action, ...extra });
+    if (!response?.ok) throw new Error(response?.error || "Action failed.");
+    render(response.status);
+  } catch (err) {
+    showError(err?.message || String(err));
   }
-  render(response.status);
 }
 
 function render(status) {
   els.browser.textContent = status.browserName || "Chromium";
-  els.version.textContent = `v${status.extensionVersion || "1.1.0"}`;
+  const version = status.extensionVersion || manifestVersion;
+  els.version.textContent = version ? `v${version}` : "";
+  els.update.classList.toggle("hidden", !status.outdated);
+  els.updateText.textContent = status.outdated ? `Update available (v${status.bundledExtensionVersion})` : "";
 
   const online = Boolean(status.connected && status.relayConnected);
   els.pill.className = "pill";
@@ -51,10 +61,13 @@ function render(status) {
   }
 
   els.pauseBtn.textContent = status.paused ? "Resume" : "Pause";
-  els.activateBtn.disabled = !online;
+  const activeBrowser = online && status.isActivePeer;
+  els.activateBtn.disabled = !online || activeBrowser;
+  els.activateBtn.textContent = activeBrowser ? "Active Browser" : "Use This Browser";
   const active = status.activeTab;
   els.attachBtn.disabled = !online || status.paused || !active || !active.attachable || active.attached;
-  els.attachBtn.textContent = active?.attached ? "Active Tab Attached" : "Attach Active Tab";
+  const restricted = online && !status.paused && active && !active.attachable;
+  els.attachBtn.textContent = restricted ? "Restricted Page" : active?.attached ? "Active Tab Attached" : "Attach Active Tab";
 
   const attached = status.attachedTabs || [];
   const agentCount =
@@ -104,9 +117,13 @@ function render(status) {
 }
 
 els.attachBtn.addEventListener("click", () => sendAction("attachActiveTab"));
+els.reloadBtn.addEventListener("click", () => sendAction("reloadExtension"));
 els.pauseBtn.addEventListener("click", () => sendAction("togglePause"));
 els.activateBtn.addEventListener("click", () => sendAction("activatePeer"));
 els.closeAgentTabsBtn.addEventListener("click", () => sendAction("closeAgentTabs"));
 els.detachAllBtn.addEventListener("click", () => sendAction("detachAll"));
 
-sendAction("getStatus").catch((err) => showError(String(err)));
+chrome.runtime.onMessage?.addListener((message) => {
+  if (message?.t === "hubInfoChanged") void sendAction("getStatus");
+});
+void sendAction("getStatus");

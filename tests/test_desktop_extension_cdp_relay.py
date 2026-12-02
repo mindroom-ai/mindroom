@@ -11,17 +11,21 @@ import stat
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import urlsplit
 
 import httpx
 import pytest
 from PIL import Image
 
+from mindroom.browser.page_controller import BrowserTabRegistry
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
+from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
+from mindroom.desktop.local_browser_extension import ExtensionBrowserController
 from tests.desktop_extension_sim import (
     SimulatedChromeExtension,
     extension_e2e_harness,
@@ -790,6 +794,7 @@ vm.runInNewContext(src + "\n;globalThis.__handleRpc = handleRpc;", sandbox);
 
 _BG_CREATE_ENV_JS = r"""
 const fs = require("fs"), vm = require("vm");
+const assert = require("node:assert/strict");
 
 function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}, groupFailModes = [], sharedTabs, sharedGroups, sessionStore, onWindowsGet } = {}) {
   const tabs = sharedTabs || new Map([[1, { id: 1, windowId: 1, active: true, url: "https://user.example", title: "User Tab" }]]);
@@ -797,16 +802,17 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
   const groups = sharedGroups || new Map(existingGroups.map((g) => [g.id, { ...g }]));
   let nextGroupId = Math.max(99, ...groups.keys()) + 1;
   const listeners = { created: [], updated: [], removed: [], groupRemoved: [], msg: [], portMsg: [], portDisc: [] };
-  const calls = { group: [], ungroup: [], groupUpdate: [], groupQuery: [], remove: [], detach: [], storageGet: [], storageSet: [] };
+  const calls = { group: [], ungroup: [], groupUpdate: [], groupQuery: [], remove: [], attach: [], detach: [],
+    storageGet: [], storageSet: [], frames: [], badges: [], reload: 0 };
   const makeEv = (bucket) => ({ addListener: (fn) => bucket.push(fn) });
   const noop = () => {};
-  const port = { onMessage: makeEv(listeners.portMsg), onDisconnect: makeEv(listeners.portDisc), postMessage: noop };
+  const port = { onMessage: makeEv(listeners.portMsg), onDisconnect: makeEv(listeners.portDisc), postMessage: (m) => calls.frames.push(m) };
 
   const chrome = {
-    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+    action: { setBadgeText: async ({ text }) => calls.badges.push(text), setBadgeBackgroundColor: async () => {} },
     alarms: { create: async () => {}, onAlarm: { addListener: noop } },
     debugger: {
-      attach: async () => {},
+      attach: async (d) => calls.attach.push(d.tabId),
       detach: async (d) => { calls.detach.push(d.tabId); },
       sendCommand: async (d, m) => (m === "Target.getTargetInfo" ? { targetInfo: { targetId: "t-" + d.tabId, type: "page" } } : {}),
       onEvent: { addListener: noop }, onDetach: { addListener: noop },
@@ -826,7 +832,8 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
     },
     windows: { get: async (id) => { if (onWindowsGet) await onWindowsGet(id); return { id, type: windowTypes[id] || "normal" }; }, update: async () => {} },
     runtime: {
-      getManifest: () => ({ version: "1.1.0" }),
+      getManifest: () => ({ version: "1.1" }),
+      reload: () => calls.reload++,
       connectNative: () => port,
       onMessage: makeEv(listeners.msg), onStartup: { addListener: noop }, onInstalled: { addListener: noop },
     },
@@ -834,9 +841,9 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
   if (sessionStore) {
     chrome.storage = {
       session: {
-        get: async (key) => {
-          calls.storageGet.push(key);
-          return typeof key === "string" && sessionStore.has(key) ? { [key]: JSON.parse(sessionStore.get(key)) } : {};
+        get: async (keys) => {
+          calls.storageGet.push(keys);
+          return Object.fromEntries(keys.filter((key) => sessionStore.has(key)).map((key) => [key, JSON.parse(sessionStore.get(key))]));
         },
         set: async (items) => {
           calls.storageSet.push(items);
@@ -900,6 +907,7 @@ _BG_TAB_GROUPS_HARNESS = (
     windowTypes: { 1: "normal", 2: "popup" },
     groupFailModes: ["Tabs cannot be edited right now (user may be dragging a tab)."],
   });
+  await e1.api.handleIncomingMessage({ t: "relay_status", connected: true });
   await e1.api.handleRpc("tabs.attach", { tabId: 1 });
   await e1.popupMsg({ action: "detachTab", tabId: 1 });
   await e1.popupMsg({ action: "attachActiveTab" });
@@ -969,26 +977,34 @@ _BG_TAB_GROUPS_HARNESS = (
     return el;
   };
   const domIds = {};
-  for (const id of ["status-pill", "browser-label", "version-label", "error-banner", "attach-btn", "pause-btn", "activate-btn", "attached-count", "close-agent-tabs-btn", "detach-all-btn", "attached-list", "empty-tabs"]) {
+  for (const id of ["status-pill", "browser-label", "version-label", "error-banner", "update-banner", "update-text", "reload-btn", "attach-btn", "pause-btn", "activate-btn", "attached-count", "close-agent-tabs-btn", "detach-all-btn", "attached-list", "empty-tabs"]) {
     domIds[id] = makeEl();
   }
   const popupSent = [];
+  let popupListener;
+  let current = false;
+  let attached = false;
   const popupSandbox = {
     document: { getElementById: (id) => domIds[id], createElement: (tag) => makeEl(tag) },
     chrome: {
       runtime: {
+        getManifest: () => ({ version: "1.1" }),
+        onMessage: { addListener: (fn) => { popupListener = fn; } },
         sendMessage: async (msg) => {
           popupSent.push(msg);
+          if (msg.action === "togglePause") throw new Error("Connection lost.");
+          if (msg.action === "reloadExtension") await e1.popupMsg(msg);
           return {
             ok: true,
             status: {
-              connected: true, relayConnected: true, paused: false, browserName: "Chrome", extensionVersion: "1.1.0",
+              connected: true, relayConnected: true, paused: false, browserName: "Chrome",
+              outdated: !current, bundledExtensionVersion: "1.2.0", isActivePeer: !current,
               agentCreatedCount: msg.action === "closeAgentTabs" ? 0 : 1,
               attachedTabs: [
                 { tabId: 1, title: "User", url: "https://u.test", agentCreated: false, attachable: true, attached: true },
                 { tabId: 2, title: "Agent", url: "https://a.test", agentCreated: true, attachable: true, attached: true },
               ],
-              activeTab: null,
+              activeTab: { attached, attachable: current },
             },
           };
         },
@@ -996,7 +1012,15 @@ _BG_TAB_GROUPS_HARNESS = (
     },
   };
   vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), popupSandbox);
+  assert.equal(domIds["version-label"].textContent, "v1.1");
   await new Promise((r) => setImmediate(r));
+  assert.equal(domIds["version-label"].textContent, "v1.1");
+  assert(!domIds["update-banner"].classList.contains("hidden"));
+  assert.equal(domIds["update-text"].textContent, "Update available (v1.2.0)");
+  assert.equal(domIds["activate-btn"].textContent, "Active Browser");
+  assert(domIds["activate-btn"].disabled);
+  assert.equal(domIds["attach-btn"].textContent, "Restricted Page");
+  assert(domIds["attach-btn"].disabled);
   const renderedItems = domIds["attached-list"].children.map((li) => ({
     texts: li.children.flatMap((c) => c.children.map((n) => n.textContent)),
     buttons: li.children[1].children.map((b) => b.textContent),
@@ -1004,6 +1028,19 @@ _BG_TAB_GROUPS_HARNESS = (
   domIds["attached-list"].children[1].children[1].children[0].listeners.click[0]();
   domIds["close-agent-tabs-btn"].listeners.click[0]();
   await new Promise((r) => setImmediate(r));
+  const closeAgentHidden = domIds["close-agent-tabs-btn"].classList.contains("hidden");
+  await domIds["reload-btn"].listeners.click[0]();
+  assert.equal(e1.calls.reload, 1);
+  current = attached = true;
+  popupListener({ t: "hubInfoChanged" });
+  await new Promise((r) => setImmediate(r));
+  assert(domIds["update-banner"].classList.contains("hidden"));
+  assert.equal(domIds["activate-btn"].textContent, "Use This Browser");
+  assert(!domIds["activate-btn"].disabled);
+  assert.equal(domIds["attach-btn"].textContent, "Active Tab Attached");
+  await domIds["pause-btn"].listeners.click[0]();
+  assert.equal(domIds["error-banner"].textContent, "Connection lost.");
+  assert(!domIds["error-banner"].classList.contains("hidden"));
 
   console.log(JSON.stringify({
     userAttachedGroupCalls,
@@ -1025,7 +1062,7 @@ _BG_TAB_GROUPS_HARNESS = (
     reusedUpdates: e2.calls.groupUpdate,
     arcTabStillOpen: e3.tabs.has(arcTab.tabId) && e3.api.userKeptTabs.has(arcTab.tabId),
     renderedItems,
-    closeAgentHiddenAfterClick: domIds["close-agent-tabs-btn"].classList.contains("hidden"),
+    closeAgentHiddenAfterClick: closeAgentHidden,
     popupSent,
   }));
 })();
@@ -1127,8 +1164,10 @@ _BG_SW_RESTART_HARNESS = (
   const tStale = await sw1.api.handleRpc("tabs.create", { url: "https://stale.example" });
   await sw1.popupMsg({ action: "keepTab", tabId: tKept.tabId });
   sharedTabs.delete(tStale.tabId);
+  await sw1.popupMsg({ action: "togglePause" });
 
   const sw2 = createEnv({ sharedTabs, sharedGroups, sessionStore });
+  await sw2.api.handleIncomingMessage({ t: "relay_status", connected: true });
   const [listAfterRestart, statusAfterRestart] = await Promise.all([
     sw2.api.handleRpc("tabs.list", {}),
     sw2.popupMsg({ action: "getStatus" }),
@@ -1136,6 +1175,12 @@ _BG_SW_RESTART_HARNESS = (
   const groupRestored = sw2.api.agentTabGroupIds.get(tAgent.tabId);
   const keptRestored = sw2.api.userKeptTabs.has(tKept.tabId);
   const persistedAfterPrune = JSON.parse(sessionStore.get("mindroomTabOwnership"));
+  assert.equal(statusAfterRestart.status.paused, true);
+  assert.equal(sw2.calls.frames.filter((m) => m.t === "hello").at(-1).paused, true);
+  assert.equal(sw2.calls.badges.at(-1), "II");
+  assert.deepEqual(JSON.parse(JSON.stringify(sw2.calls.storageGet)), [["mindroomTabOwnership", "mindroomPaused"]]);
+  await sw2.popupMsg({ action: "togglePause" });
+  assert.equal(sessionStore.get("mindroomPaused"), "false");
 
   await sw2.api.handleRpc("tabs.detachAll", { closeAgentTabs: true });
   const survivingAfterClose = Array.from(sharedTabs.keys()).sort((a, b) => a - b);
@@ -1233,6 +1278,9 @@ async def test_extension_background_and_popup_tab_groups_ownership_and_cleanup()
         {"action": "getStatus"},
         {"action": "keepTab", "tabId": 2},
         {"action": "closeAgentTabs"},
+        {"action": "reloadExtension"},
+        {"action": "getStatus"},
+        {"action": "togglePause"},
     ]
 
 
@@ -1287,18 +1335,110 @@ async def test_extension_service_worker_restart_preserves_tab_ownership() -> Non
 
 
 @pytest.mark.asyncio
+async def test_extension_uses_hub_info_and_coalesces_debugger_attach() -> None:
+    """Popup status follows hub connectivity; RPC and popup attach share one debugger operation."""
+    await _run_extension_js_harness(
+        _BG_CREATE_ENV_JS
+        + r"""
+(async () => {
+  const e = createEnv();
+  for (const action of ["attachActiveTab", "activatePeer"]) {
+    const failed = await e.popupMsg({ action });
+    assert(!failed.ok);
+    assert.equal(failed.error, "MindRoom Desktop is not connected.");
+  }
+  await e.api.handleIncomingMessage({ t: "relay_status", connected: true });
+  for (const [version, outdated] of [["1.1.0", false], ["1.10", true], ["1.-2", false], ["1.2.0", true]]) {
+    await e.api.handleIncomingMessage({ t: "hub_info", bundledExtensionVersion: version, activePeer: true, peerCount: 2 });
+    const { status } = await e.popupMsg({ action: "getStatus" });
+    assert.equal(status.outdated, outdated);
+    assert.equal(status.isActivePeer, true);
+    assert.equal(status.peerCount, 2);
+    assert.equal(status.bundledExtensionVersion, version);
+  }
+  await assert.rejects(e.api.handleRpc("tabs.create", { url: "chrome://settings" }), /restricted browser URL/);
+  assert.equal(e.tabs.size, 1);
+  const [rpc, popup] = await Promise.all([
+    e.api.handleRpc("tabs.attach", { tabId: 1 }), e.popupMsg({ action: "attachActiveTab" }),
+  ]);
+  assert.equal(rpc.targetInfo.targetId, "t-1");
+  assert(popup.ok && popup.status.activeTab.attached);
+  assert.deepEqual(e.calls.attach, [1]);
+  assert.deepEqual(e.calls.detach, []);
+  await e.api.handleIncomingMessage({ t: "relay_status", connected: false });
+  const checkReset = async () => {
+    const { status } = await e.popupMsg({ action: "getStatus" });
+    assert(!status.relayConnected && !status.isActivePeer && !status.outdated);
+    assert.equal(status.bundledExtensionVersion, null);
+    assert.equal(status.peerCount, 0);
+  };
+  await checkReset();
+  await e.api.handleIncomingMessage({ t: "relay_status", connected: true });
+  await e.api.handleIncomingMessage({ t: "hub_info", bundledExtensionVersion: "1.2.0", activePeer: true, peerCount: 2 });
+  e.listeners.portDisc[0]();
+  await checkReset();
+  console.log("{}");
+})();
+""",
+    )
+
+
+@pytest.mark.asyncio
+async def test_relay_ignores_boolean_tab_ids() -> None:
+    """Boolean wire values must not alias real Chrome tab IDs 0 and 1."""
+    relay, peer, _, _ = _make_fake_relay_with_announced_tab()
+    tab = relay._register_tab_session(1, {"targetId": "one"})
+    tab.announced = True
+    relay._on_peer_event(peer, "chrome.debugger.onEvent", [{"tabId": True}, "Page.loadEventFired", {}])
+    relay._on_peer_event(peer, "chrome.debugger.onDetach", [{"tabId": True}])
+    relay._on_peer_event(peer, "chrome.tabs.onRemoved", [True])
+    await relay._attach_from_event({"tabId": False, "targetInfo": {"targetId": "invalid"}})
+    assert relay._tab_sessions[1] is tab
+    assert 0 not in relay._tab_sessions
+    assert not relay._pending_events
+
+
+@pytest.mark.asyncio
+async def test_controller_tab_foreground_and_target_binding_are_independent() -> None:
+    """Browser focus is independent of the selected agent target; replacing a binding invalidates its reverse lookup."""
+    registry = BrowserTabRegistry()
+    controller = ExtensionBrowserController(registry)
+    relay = Mock(spec=ExtensionCDPRelay)
+    controller.relay = cast("ExtensionCDPRelay", relay)
+    relay.list_tabs.return_value = [
+        {"tabId": 7, "attachable": True, "active": False},
+        {"tabId": 8, "attachable": True, "active": True},
+    ]
+
+    def bind() -> str:
+        page = Mock(url="https://example.test", title=AsyncMock(return_value="Example"))
+        page.is_closed.return_value = False
+        controller._on_before_attach_event(7)
+        return controller.bind_new_page(page, attach_dialog_handler=False)
+
+    old_target = bind()
+    registry.active_target_id = old_target
+    bound, unattached = await controller.list_tabs()
+    assert (bound["targetId"], bound["active"], bound["attached"]) == (old_target, False, True)
+    assert (unattached["active"], unattached["attached"]) == (True, False)
+    assert registry.active_target_id == old_target
+
+    new_target = bind()
+    await controller.activate_tab(old_target)
+    await controller.activate_tab(new_target)
+    relay.activate_tab.assert_awaited_once_with(7)
+
+
+@pytest.mark.asyncio
 async def test_extension_relay_stop_and_controller_close_agent_tabs_flag() -> None:
     """ExtensionCDPRelay.stop defaults closeAgentTabs=False and passes closeAgentTabs=True when requested via controller.stop."""
-    from mindroom.browser import page_controller as pc  # noqa: PLC0415
-    from mindroom.desktop.local_browser_extension import ExtensionBrowserController  # noqa: PLC0415
-
     relay_default, _peer1, _session1, calls_default = _make_fake_relay_with_announced_tab()
     await relay_default.stop()
     assert calls_default == [("tabs.detachAll", {"closeAgentTabs": False})]
 
     relay_close, _peer2, _session2, calls_close = _make_fake_relay_with_announced_tab()
     controller = ExtensionBrowserController(
-        pc.BrowserTabRegistry(fallback_active_on_close=False, fallback_to_any_tab=False),
+        BrowserTabRegistry(fallback_active_on_close=False, fallback_to_any_tab=False),
     )
     controller.relay = relay_close
     await controller.stop(close_agent_tabs=True)
