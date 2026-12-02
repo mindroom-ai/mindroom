@@ -1077,6 +1077,14 @@ def _standard_cli_reaches(function: ToolFunction, *, cli_shell: bool) -> bool:
     return cli_shell and cli_callable(function)
 
 
+def _nested_routes(fns: Sequence[ToolFunction], tools: ToolRegistry, *, monty: bool, cli: bool) -> tuple[bool, bool]:
+    """Return whether any of these functions can be called via Monty and via the standard CLI, respectively."""
+    return (
+        monty and any(code_mode_callable(fn, tools=tools) for fn in fns),
+        any(_standard_cli_reaches(fn, cli_shell=cli) for fn in fns),
+    )
+
+
 def _is_schedulable_gated_function(function: ToolFunction) -> bool:
     """Return whether ``function`` is a non-scheduler approval-gated function that can be scheduled."""
     # A scheduler function offered through a preset cannot make its own helpers visible.
@@ -1344,11 +1352,13 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         assert assembly is not None
         return assembly.deferred_toolkits
 
-    def code_mode_offered() -> bool:
-        assert assembly is not None
+    def code_mode_offered(offered: Sequence[_ToolkitEntry] | None = None) -> bool:
+        if offered is None:
+            assert assembly is not None
+            offered = assembly.entries
         return any(
             function.name == function.registered_toolkit == "code_mode"
-            for entry in assembly.entries
+            for entry in offered
             if entry.adapted.model_visible and entry.deferral is None
             for function in entry.adapted.functions
         )
@@ -1567,11 +1577,20 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         if lookup.functions:
             built.append(_ToolkitEntry(adapted=lookup))
     offered, left_out = _offered_entries(built, agent_name=agent_name)
-    if persona_tools is not None:
-        require_built_persona_tools(persona_tools, persona_built, left_out)
     # Only a retained native shell command can open a standard CLI window, including in a managed subagent's run.
     windowed_toolkits = wrap_native_shell_window(tuple(entry.adapted for entry in offered)) if window_shell else None
     cli_shell = windowed_toolkits is not None
+    if persona_tools is not None:
+        routes = partial(_nested_routes, tools=agent_tools.tools, monty=code_mode_offered(offered), cli=cli_shell)
+        # Only remove nested-only functions that survived the approval policy; approval-hidden functions still count.
+        for entry in built:
+            if entry.adapted.model_visible:
+                continue
+            for fn in entry.adapted.functions:
+                if (name := fn.registered_toolkit) and (fn.name in left_out.get(name, ()) or not any(routes((fn,)))):
+                    persona_built[name] -= {fn.name}
+        persona_built = {name: names for name, names in persona_built.items() if names}
+        require_built_persona_tools(persona_tools, persona_built, left_out)
     if windowed_toolkits is not None:
         offered = tuple(
             replace(entry, adapted=adapted) if adapted is not entry.adapted else entry
@@ -2239,12 +2258,12 @@ def _append_tool_access_instructions(
         instructions.append(STANDARD_CLI_NOTE)
     code_mode = spec.model_functions.get("code_mode")
     has_code_mode = code_mode is not None and code_mode.registered_toolkit == "code_mode"
+    routes = partial(_nested_routes, tools=tools, monty=has_code_mode, cli=cli_shell)
     monty_route = "`code_mode` (use `search_tools()` and `describe_tool()`)"
     by_route: dict[str, list[str]] = {}
     unreachable = []
     for toolkit, functions in code_mode_only_functions.items():
-        monty_reachable = has_code_mode and any(code_mode_callable(function, tools=tools) for function in functions)
-        cli_reachable = any(_standard_cli_reaches(function, cli_shell=cli_shell) for function in functions)
+        monty_reachable, cli_reachable = routes(functions)
         if monty_reachable and cli_reachable:
             route = f"{monty_route} or `mindroom-agent python` in the shell"
         elif monty_reachable:

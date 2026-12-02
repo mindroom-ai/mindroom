@@ -45,7 +45,7 @@ from mindroom.delegation.lifecycle import (
     reserve_child_turn,
     start_child_turn,
 )
-from mindroom.delegation.state import DelegationChild
+from mindroom.delegation.state import DelegationChild, SubagentPersona
 from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target, resolve_fresh_target
 from mindroom.delegation.workers import (
     SandboxedSubagentUnavailableError,
@@ -459,6 +459,28 @@ def test_sandbox_persona_and_profile_tool_skill_knowledge_enforcement(tmp_path: 
             config=cfg,
             sandbox=WorkerSandboxConfig(mount_dir="repo"),
         )
+
+
+@pytest.mark.parametrize("hidden", [False, True], ids=["eager", "code-mode-only"])
+def test_sandbox_preflight_requires_a_visible_persona_tool(tmp_path: Path, *, hidden: bool) -> None:
+    """Standard sandboxed children cannot reach a hidden worker tool through Monty or the CLI."""
+    paths = _paths(tmp_path, _K8S_ENV)
+    cfg = _config(paths)
+    cfg.agents["leader"].tools = ["shell", ToolConfigEntry(name="filesystem", defer="code_mode" if hidden else False)]
+
+    refusal = validate_sandbox_execution(
+        caller_name="leader",
+        child_name="leader",
+        config=cfg,
+        runtime_paths=paths,
+        execution_identity=_identity("leader"),
+        sandbox=WorkerSandboxConfig(),
+        persona=SubagentPersona("inline", "", "Read a file.", tools=("filesystem.read_file",)),
+    )
+
+    assert refusal == (
+        "Cannot delegate: target agent 'leader' has no worker-routed sandbox tools available." if hidden else None
+    )
 
 
 # ---------------------------------------------------------------------------

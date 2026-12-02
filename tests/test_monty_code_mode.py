@@ -35,7 +35,7 @@ from mindroom.custom_tools.code_mode import _MAX_STATE_BYTES, _SESSION, CodeMode
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.lifecycle import child_run_context, child_tool_runtime_context, start_child_turn
-from mindroom.delegation.state import DelegationChild
+from mindroom.delegation.state import DelegationChild, SubagentPersona
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.request_messages import build_resume_request
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, hook
@@ -250,13 +250,14 @@ async def _script_result(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("narrowed", [False, True], ids=["full-turn", "narrowed-turn"])
+@pytest.mark.parametrize("scope", ["full-turn", "narrowed-turn", "authored-persona"])
 async def test_code_mode_only_calculator_is_discoverable_and_callable_only_in_monty(
     authority: DetachedRequesterContext,
     *,
-    narrowed: bool,
+    scope: str,
 ) -> None:
     """A real standard build admits the calculator in Monty, but never through a provider call or tool search."""
+    narrowed = scope != "full-turn"
     config = authority.config
     config.agents["code"].tools = [
         "code_mode",
@@ -297,7 +298,11 @@ tool('calculator.calculate', action='add', a=40, b=2)
         model=turn_model(config, paths, "code"),
         provider=model,
         plugins=config_plugins(config, paths),
-        tool_names=("code_mode", "calculator") if narrowed else None,
+        tool_names=("code_mode", "calculator") if scope == "narrowed-turn" else None,
+        persona=SubagentPersona("inline", "", "Do math.", tools=("code_mode", "calculator.calculate"))
+        if scope == "authored-persona"
+        else None,
+        delegation_depth=1 if scope == "authored-persona" else 0,
     )
     assert "calculate" not in build.spec.model_functions
     run = replace(
@@ -331,6 +336,31 @@ tool('calculator.calculate', action='add', a=40, b=2)
         assert "'calculator.calculate' was not called" in _result(record, 2)
     assert '"result": 42.0' in _result(record, 3)
     assert record.nested_tool_calls == 1
+
+
+@pytest.mark.parametrize("tool_name", ["calculator", "calculator.calculate"])
+def test_authored_persona_refuses_code_mode_only_calculator_without_a_route(
+    authority: DetachedRequesterContext,
+    tool_name: str,
+) -> None:
+    """A standard child cannot start when its requested calculator has no nested route."""
+    config = authority.config
+    config.agents["code"].tools = ["code_mode", ToolConfigEntry(name="calculator", defer="code_mode")]
+    paths = authority.runtime_paths
+    with pytest.raises(ValueError, match=f"tool '{tool_name}' is not available to you"):
+        create_agent(
+            "code",
+            config,
+            paths,
+            current_execution_identity(),
+            outside_matrix=True,
+            knowledge=None,
+            model=turn_model(config, paths, "code"),
+            provider=ScriptedModel(answer("done")),
+            plugins=config_plugins(config, paths),
+            persona=SubagentPersona("inline", "", "Do math.", tools=(tool_name,)),
+            delegation_depth=1,
+        )
 
 
 @pytest.mark.parametrize(("toolkit_name", "function_name"), [("filesystem", "read_file"), ("calculator", "calculate")])
