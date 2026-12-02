@@ -57,6 +57,8 @@ _DETACHED_REF_ERROR_MARKERS = (
     "element is not attached",
     "no node with given id",
     "could not find node with given id",
+    "no target with given id found",
+    "does not have a separate cdp session",
 )
 _CDP_DETACHED_RUNTIME_MARKERS = (
     "element is not attached to the dom",

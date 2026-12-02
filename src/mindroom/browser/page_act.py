@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.browser.browser_settle import browser_settle_scope
@@ -25,7 +26,7 @@ from mindroom.browser.page_act_schema import (
     step_raw_refs,
     validate_act_request,
 )
-from mindroom.browser.page_forms import resilient_fill, resilient_select
+from mindroom.browser.page_forms import BrowserActionNotSentError, resilient_fill, resilient_select
 from mindroom.browser.page_snapshot import (
     DEFAULT_TIMEOUT_MS,
     ActiveDialog,
@@ -33,7 +34,6 @@ from mindroom.browser.page_snapshot import (
     clean_str,
     close_tab_page,
     dialog_interrupt_payload,
-    is_playwright_error,
     resolve_active_dialog,
     resolve_ref,
     run_interruptible_by_dialog,
@@ -47,6 +47,10 @@ if TYPE_CHECKING:
 _SETTLING_ACT_KINDS = frozenset({"click", "fill", "type", "press", "select", "drag", "hover", "scroll"})
 
 
+class _BrowserEvaluateSyntaxError(ValueError, BrowserActionNotSentError):
+    """Invalid evaluate source rejected before dispatching any JavaScript."""
+
+
 async def evaluate_script(
     tab: BrowserTabState,
     fn: str,
@@ -55,18 +59,17 @@ async def evaluate_script(
     target: ResolvedRef | None = None,
 ) -> Any:  # noqa: ANN401 - JS value
     """Evaluate a JS expression or arrow function on the page or one selected element."""
-    try:
-        if target is not None and target.needs_cdp_targeting:
-            return await cdp_evaluate(tab.page, target, fn, warm_cdp=tab.cdp_session)
-        return await tab.page.evaluate(fn) if selector is None else await tab.page.eval_on_selector(selector, fn)
-    except Exception as exc:
-        if is_playwright_error(exc) and "Illegal return statement" in str(exc):
-            msg = (
-                "evaluate fn must be a JS expression (e.g. 'document.title') or arrow function "
-                "(e.g. '() => { return ... }'), not a bare return statement."
-            )
-            raise ValueError(msg) from exc
-        raise
+    # A nested eval can raise the same syntax error after the supplied script has already run.
+    source = re.sub(r"^(?:[\s\ufeff]|//[^\r\n\u2028\u2029]*|/\*[\s\S]*?\*/)+", "", fn)
+    if re.match(r"^return(?=[\s\ufeff]|[;([{/'\"`!~+-]|$)", source):
+        msg = (
+            "evaluate fn must be a JS expression (e.g. 'document.title') or arrow function "
+            "(e.g. '() => { return ... }'), not a bare return statement."
+        )
+        raise _BrowserEvaluateSyntaxError(msg)
+    if target is not None and target.needs_cdp_targeting:
+        return await cdp_evaluate(tab.page, target, fn, warm_cdp=tab.cdp_session)
+    return await tab.page.evaluate(fn) if selector is None else await tab.page.eval_on_selector(selector, fn)
 
 
 _DIALOG_ACCEPT_KEYS = frozenset({"enter", "return", "numpadenter"})
@@ -207,7 +210,8 @@ async def _execute_single_act(
             _dispatch_single_act(tab, kind, request),
         )
     except Exception as exc:
-        if raw_refs and is_stale_ref_error(exc):
+        cause = exc.__cause__ if isinstance(exc, BrowserActionNotSentError) else None
+        if raw_refs and is_stale_ref_error(cause or exc):
             fresh_obs = await best_effort_snapshot(tab, max_chars=snapshot_max_chars)
             reason = f"Element ref {', '.join(repr(r) for r in raw_refs)} is stale, detached, or not found: {exc}"
             raise BrowserRefError(reason, snapshot_obs=fresh_obs) from exc
@@ -275,7 +279,13 @@ async def _dispatch_fill_act(tab: BrowserTabState, request: Mapping[str, Any]) -
         assert target is not None
         value = str(item.get("value", ""))
         if target.needs_cdp_targeting:
-            await dispatch_fill(tab.page, target, value, warm_cdp=tab.cdp_session)
+            try:
+                await dispatch_fill(tab.page, target, value, warm_cdp=tab.cdp_session)
+            except BrowserActionNotSentError as exc:
+                if not updated:
+                    raise
+                # This field did not run, but an earlier field already did.
+                raise RuntimeError(str(exc)) from exc
         else:
             assert target.selector is not None
             await resilient_fill(tab.page, target.selector, value)
@@ -382,6 +392,8 @@ async def _execute_batch(
             else await best_effort_snapshot(tab, max_chars=snapshot_max_chars)
         )
         err_detail = fail_exc.reason if isinstance(fail_exc, BrowserRefError) else str(fail_exc)
+        refusal = fail_exc.__cause__ if isinstance(fail_exc, BrowserRefError) else fail_exc
+        not_sent = fail_kind == "wait" or refusal is None or isinstance(refusal, BrowserActionNotSentError)
         extra: dict[str, Any] = {
             "status": "error",
             "steps": completed,
@@ -390,6 +402,9 @@ async def _execute_batch(
             "failedStep": {"index": fail_idx, "kind": fail_kind, "error": err_detail},
             "error": f"batch step {fail_idx} ({fail_kind}) failed: {err_detail}",
         }
+        if completed or not not_sent:
+            extra["action_outcome"] = "partial" if not_sent else "unknown"
+            extra["warning"] = "Do not retry the batch automatically. Inspect its effects first."
         if fresh_obs is not None:
             extra.update(fresh_obs)
         return False, extra
@@ -454,6 +469,7 @@ async def execute_act(
 
 
 __all__ = [
+    "BrowserActionNotSentError",
     "evaluate_script",
     "execute_act",
 ]
