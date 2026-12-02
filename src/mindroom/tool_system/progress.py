@@ -23,9 +23,9 @@ if TYPE_CHECKING:
 _MAX_PROGRESS_CHARS = 2000
 # A live reply shows this much of a running call's output.
 _SHOWN_PROGRESS_CHARS = 1000
-# Keep the larger visible tail (2K characters for jobs) plus about 6.5K characters of lookbehind for an 8192-bit
-# private key. Keep the window bounded: a secret name that ends its line hides everything after it until it scrolls out.
-_REPORT_WINDOW_CHARS = 8500
+# Leave 6,000 characters of lookbehind for job progress and 7,000 for live replies.
+# Keep the window bounded: a secret name that ends its line hides everything after it until it scrolls out.
+_REPORT_WINDOW_CHARS = 8000
 
 _REPORTER: ContextVar[Callable[[str], None] | None] = ContextVar("tool_progress_reporter", default=None)
 _RESULT_METADATA: ContextVar[dict[str, object] | None] = ContextVar("tool_result_metadata", default=None)
@@ -77,23 +77,23 @@ def cap_progress(text: str) -> str:
 
 
 def shown_progress(text: str) -> str:
-    """Mask credentials in a report before keeping the latest characters for a live reply."""
+    """Mask credentials in a report and keep the latest characters a live reply shows.
+
+    Masking sees the whole report, so a long credential keeps the label that identifies it.
+    """
     return redact_sensitive_text(text)[-_SHOWN_PROGRESS_CHARS:]
 
 
 def cap_report(text: str) -> str:
-    """Bound the report, dropping a clipped first line that could contain an unlabeled credential."""
-    if len(text) <= _REPORT_WINDOW_CHARS:
-        return text
-    tail = text[-_REPORT_WINDOW_CHARS:]
-    return tail.split("\n", 1)[1] if text[-_REPORT_WINDOW_CHARS - 1] != "\n" and "\n" in tail else tail
+    """Keep the unmasked report's latest characters, with lookbehind for credential redaction."""
+    return text[-_REPORT_WINDOW_CHARS:]
 
 
 def report_tool_progress(text: str) -> None:
     """Report the call's latest progress, replacing the previous report; nothing happens when nobody listens.
 
-    Listeners receive a bounded, unmasked report; ``cap_progress`` and ``shown_progress`` mask it before taking its
-    visible tail so the redactor still sees a long credential's identifying prefix.
+    Listeners receive a bounded, unmasked report. ``cap_progress`` and ``shown_progress`` mask it before taking its
+    visible tail.
     """
     reporter = _REPORTER.get()
     if reporter is not None:
