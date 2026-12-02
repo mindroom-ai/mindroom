@@ -15,8 +15,8 @@ Most videos come in a light and a dark recording to match your color scheme; the
 
     People and agents in one room, every agent thread on one board, a model per room, 150+ tools, a call with an agent, your phone, and two people's agents agreeing on a meeting across servers, as in the README.
 
-    <video controls playsinline preload="none" poster="MEDIA-UPLOAD/film1-poster.jpg" aria-label="What it is: people and agents in one room, the thread board, a model per room, tools, a call, the phone app, and two agents agreeing on a meeting across servers" style="width: 100%">
-      <source src="MEDIA-UPLOAD/film1.mp4" type="video/mp4">
+    <video controls playsinline preload="none" poster="https://github.com/user-attachments/assets/4b5236a2-2423-4496-836b-199138c61d6a" aria-label="What it is: people and agents in one room, the thread board, a model per room, tools, a call, the phone app, and two agents agreeing on a meeting across servers" style="width: 100%">
+      <source src="https://github.com/user-attachments/assets/25e95014-53e3-413c-8258-e34632032165" type="video/mp4">
     </video>
 
 === "Launch film · 71 s"
