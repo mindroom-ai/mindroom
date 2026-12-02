@@ -1765,3 +1765,29 @@ async def test_legacy_poke_adopts_current_work_and_keeps_delivery_boundary(
     now += timedelta(hours=3)
     assert await scan_todo_pokes(policy, deps) == 0
     assert len(sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_poke_leaves_newer_actionable_work_eligible(tmp_path: Path) -> None:
+    """Actionable work changed since a legacy poke still wakes the assignee after the quiet window and cooldown."""
+    updated_at = _NOW + timedelta(minutes=1)
+    _write_thread(tmp_path, "scope", items=[_item("revised", updated_at=updated_at)])
+    key = '["code","!room:localhost","$thread"]'
+    state_path = tmp_path / "poke_state.json"
+    legacy = {"last_poked_at": _NOW.timestamp(), "last_fingerprint": "old-hash", "unchanged_repoke_count": 3}
+    state_path.write_text(json.dumps({"scopes": {key: legacy}}), encoding="utf-8")
+    policy = TodoPokePolicy(quiet_seconds=300, cooldown_seconds=300)
+    now = _NOW + timedelta(seconds=policy.cooldown_seconds)
+    deps, rooms, sent = _deps(tmp_path, clock=lambda: now)
+
+    assert await scan_todo_pokes(policy, deps) == 0
+    assert rooms == []
+    assert json.loads(state_path.read_bytes()) == {"scopes": {key: legacy}}
+
+    now = updated_at + timedelta(seconds=policy.quiet_seconds)
+    assert await scan_todo_pokes(policy, deps) == 1
+    assert "`revised`" in sent[0][1]
+    delivered = json.loads(state_path.read_bytes())["scopes"][key]
+    assert delivered["last_fingerprint"] != legacy["last_fingerprint"]
+    assert delivered["last_delivered_at"] == now.timestamp()
+    assert delivered["last_poke_event_id"] == "$event-1"

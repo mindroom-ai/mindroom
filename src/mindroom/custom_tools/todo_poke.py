@@ -416,8 +416,8 @@ def _record_timestamp(value: object) -> float | None:
 # LEGACY_COMPAT: Todo poke deliveries recorded without a delivery timestamp or cursors.
 # Legacy format: A nonempty `last_fingerprint` and no `last_delivered_at` key in `poke_state.json`.
 # Last legacy release: v2026.12.78 (latest tagged at implementation); replacement: actionable-only fingerprints with a separate delivery timestamp.
-# Handling: Use `last_poked_at` as the delivery baseline and leave both cursors unset. Before eligibility checks the scanner adopts the current scope fingerprint without comparing the old hash or sampling history, so todo churn or backfill cannot cause an upgrade wake.
-# Coverage: tests/test_todo_poke.py::test_legacy_poke_adopts_current_work_and_keeps_delivery_boundary.
+# Handling: Use `last_poked_at` as the delivery baseline and leave both cursors unset. Before eligibility checks, adopt the current fingerprint only if no actionable item was updated after that attempt; newer work remains eligible for a poke.
+# Coverage: tests/test_todo_poke.py::test_legacy_poke_adopts_current_work_and_keeps_delivery_boundary, tests/test_todo_poke.py::test_legacy_poke_leaves_newer_actionable_work_eligible.
 def _poke_record(state: Mapping[str, Any], scope: _TodoPokeScope) -> _PokeRecord | None:
     scopes = state.get("scopes")
     raw_record = scopes.get(_scope_key(scope)) if isinstance(scopes, dict) else None
@@ -778,7 +778,11 @@ async def scan_todo_pokes(
     for scope in all_scopes:
         scope_key = _scope_key(scope)
         previous = remembered_pokes.get(scope_key) or _poke_record(poke_state, scope)
-        if previous is not None and previous.is_legacy:
+        if (
+            previous is not None
+            and previous.is_legacy
+            and scope.latest_actionable_update.timestamp() <= previous.last_poked_at
+        ):
             migrated = _PokeRecord(
                 last_poked_at=previous.last_poked_at,
                 last_fingerprint=scope.fingerprint,
