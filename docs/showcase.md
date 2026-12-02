@@ -4,16 +4,24 @@ icon: lucide/film
 
 # Showcase
 
-Every video on this page is a recording of MindRoom Chat talking to a MindRoom backend.
-The launch film and the dark-only clips use live model answers from a fictional lab; the older light and dark recordings use scripted model responses and external services so each one is repeatable.
+Every video on this page is a recording of the real MindRoom Chat app in a fictional lab.
+The "What it is" film is cut from scripted takes, so each one is repeatable; the launch film and the dark-only clips use live model answers from a MindRoom backend; the older light and dark recordings use scripted model responses and external services.
 In every recording, the rooms, threads, approvals, streaming, and tool traces are MindRoom's own.
 Most videos come in a light and a dark recording to match your color scheme; the rest are dark only and look the same in both.
 
 ## Films
 
+=== "What it is · 58 s"
+
+    People and agents in one room, every agent thread on one board, a model per room, 150+ tools, a call with an agent, your phone, and two people's agents agreeing on a meeting across servers, as in the README.
+
+    <video controls playsinline preload="none" poster="MEDIA-UPLOAD/film1-poster.jpg" aria-label="What it is: people and agents in one room, the thread board, a model per room, tools, a call, the phone app, and two agents agreeing on a meeting across servers" style="width: 100%">
+      <source src="MEDIA-UPLOAD/film1.mp4" type="video/mp4">
+    </video>
+
 === "Launch film · 71 s"
 
-    A launch planner canvas, an answer without a mention, two subagents at once, an encrypted room, and two people's agents agreeing on a meeting, as in the README.
+    A launch planner canvas, an answer without a mention, two subagents at once, an encrypted room, and two people's agents agreeing on a meeting.
 
     <video controls playsinline preload="none" poster="https://github.com/user-attachments/assets/0735fde1-e329-4961-8047-4806d6554567" aria-label="Launch film: a launch planner canvas, an answer without a mention, two subagents, an encrypted room, and two agents agreeing on a meeting" style="width: 100%">
       <source src="https://github.com/user-attachments/assets/dc4009a5-fb1d-41da-bfc3-4b265ef0291a" type="video/mp4">

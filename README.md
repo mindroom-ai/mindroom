@@ -21,7 +21,7 @@ Open source under Apache 2.0 · Any model, local or cloud · Self-host the whole
 
 </div>
 
-https://github.com/user-attachments/assets/dc4009a5-fb1d-41da-bfc3-4b265ef0291a
+MEDIA-UPLOAD/film1.mp4
 
 MindRoom gives you a personal agent for your calendar, notes, trips, and homelab, and shared agents for your team's email, documents, and code.
 Every agent is a real user on [Matrix](https://matrix.org/), the open chat standard, so you talk to it in [MindRoom Chat](https://github.com/mindroom-ai/mindroom-chat), in any other Matrix client, or in Slack, Telegram, WhatsApp, and Discord through bridges.
