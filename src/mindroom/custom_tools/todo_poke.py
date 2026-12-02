@@ -54,6 +54,10 @@ __all__ = [
 
 type MessageCursor = tuple[int, str]
 type _SuppressedThreadsQuery = Callable[[str, tuple[str, ...]], Awaitable[frozenset[str | None] | None]]
+type _ThreadActivityQuery = Callable[
+    [str, str, str | None, str | None, int | None],
+    Awaitable[ThreadHumanActivity | None],
+]
 type _TodoPokeSender = Callable[
     [str, str, str, str | None, str | None, Mapping[str, Any]],
     Awaitable[str | None],
@@ -103,9 +107,7 @@ class TodoPokeDeps:
 
     state_root: Path
     suppressed_threads_query: _SuppressedThreadsQuery
-    thread_activity_query: Callable[
-        [str, str, str | None, str | None, int | None], Awaitable[ThreadHumanActivity | None]
-    ]
+    thread_activity_query: _ThreadActivityQuery
     idle_check: Callable[[str], bool]
     sender: _TodoPokeSender
     requester_kind: Callable[[str, str, str], TodoPokeRequesterKind]
