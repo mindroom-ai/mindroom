@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Never
 
 import httpx
 import pytest
@@ -292,11 +292,45 @@ class _FakeImagesApi:
         return image
 
 
+class _FakeNetwork:
+    def __init__(self, attrs: dict[str, object]) -> None:
+        self.attrs = attrs
+        self.removed = False
+
+    def remove(self) -> None:
+        self.removed = True
+
+
+class _FakeNetworksApi:
+    def __init__(self) -> None:
+        self.by_name: dict[str, _FakeNetwork] = {}
+
+    def get(self, name: str) -> _FakeNetwork:
+        network = self.by_name.get(name)
+        if network is None or network.removed:
+            raise _FakeNotFoundError(name)
+        return network
+
+    def create(
+        self,
+        name: str,
+        *,
+        driver: str,
+        options: dict[str, str],
+        labels: dict[str, str],
+    ) -> _FakeNetwork:
+        assert name not in self.by_name or self.by_name[name].removed
+        network = _FakeNetwork({"Driver": driver, "Options": dict(options), "Labels": dict(labels)})
+        self.by_name[name] = network
+        return network
+
+
 class _FakeDockerClient:
     def __init__(self) -> None:
         self.api = SimpleNamespace(timeout=None)
         self.images = _FakeImagesApi()
         self.containers = _FakeContainersApi(images=self.images)
+        self.networks = _FakeNetworksApi()
 
 
 class _WorkerThreadContext(threading.local):
@@ -1759,8 +1793,8 @@ def test_docker_backend_ensures_worker_container_and_bind_mount(
     _assert_projected_config_snapshot(projection_root, tmp_path)
     assert run_call["user"] == "1000:1000"
     assert run_call["ports"] == {"8766/tcp": ("127.0.0.1", None)}
-    assert "cap_drop" not in run_call
-    assert "security_opt" not in run_call
+    assert run_call["cap_drop"] == ["ALL"]
+    assert run_call["security_opt"] == ["no-new-privileges:true"]
 
     labels = run_call["labels"]
     assert isinstance(labels, dict)
@@ -1796,8 +1830,10 @@ def test_docker_computer_worker_uses_argument_filtered_browser_seccomp_profile(
 
     backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
 
-    assert fake_client.containers.run_calls[0]["cap_drop"] == ["ALL"]
-    security_opt = fake_client.containers.run_calls[0]["security_opt"]
+    run_call = fake_client.containers.run_calls[0]
+    assert run_call["cap_drop"] == ["ALL"]
+    assert run_call["network"] == backend._worker_network_name()
+    security_opt = run_call["security_opt"]
     assert isinstance(security_opt, list)
     assert security_opt[0] == "no-new-privileges:true"
     assert len(security_opt) == 2
@@ -4684,6 +4720,7 @@ def test_docker_backend_uses_distinct_container_names_for_different_storage_root
 
     assert first_handle.worker_id != second_handle.worker_id
     assert first_client.containers.run_calls[0]["name"] != second_client.containers.run_calls[0]["name"]
+    assert first_client.containers.run_calls[0]["network"] != second_client.containers.run_calls[0]["network"]
 
 
 def test_docker_backend_shutdown_removes_running_containers_and_keeps_idle_metadata(
@@ -4695,13 +4732,69 @@ def test_docker_backend_shutdown_removes_running_containers_and_keeps_idle_metad
 
     handle = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
     container = fake_client.containers.by_name[handle.worker_id]
+    network = fake_client.networks.get(backend._worker_network_name())
 
     backend.shutdown()
+    backend.shutdown()  # Missing containers and networks are harmless.
 
     assert container.removed == 1
+    assert network.removed
     idle_handle = backend.list_workers(now=20.0)[0]
     assert idle_handle.status == "idle"
     assert idle_handle.failure_reason is None
+
+
+@pytest.mark.parametrize(
+    ("attr", "value", "error"),
+    [("Labels", {}, "not owned"), ("Driver", "overlay", "must be a bridge"), ("Options", {}, "enable_icc=false")],
+)
+def test_docker_backend_rejects_untrusted_worker_network(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    attr: str,
+    value: object,
+    error: str,
+) -> None:
+    """An unsafe bridge cannot be used for a new or restarted worker; shutdown leaves foreign networks alone."""
+    backend, client, _ = _backend(monkeypatch, tmp_path)
+    spec = _spec(backend, _TEST_UNSCOPED_WORKER_KEY)
+    name = backend._worker_network_name()
+    network = client.networks.create(
+        name,
+        driver="bridge",
+        options={"com.docker.network.bridge.enable_icc": "false"},
+        labels=backend._worker_network_labels(),
+    )
+    attrs = dict(network.attrs)
+    network.attrs[attr] = value
+    with pytest.raises(WorkerBackendError, match=error):
+        backend.ensure_worker(spec, now=10.0)
+    assert not client.containers.run_calls
+    network.attrs = attrs
+    handle = backend.ensure_worker(spec, now=20.0)
+    container = client.containers.get(handle.worker_id)
+    container.stop()
+    network.attrs[attr] = value
+    with pytest.raises(WorkerBackendError, match=error):
+        backend.ensure_worker(spec, now=30.0)
+    assert container.started == 0
+    backend.shutdown()
+    assert network.removed == (attr != "Labels")
+
+
+def test_docker_backend_adopts_network_created_concurrently(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A failed create can reuse a verified bridge created by another backend."""
+    backend, client, _ = _backend(monkeypatch, tmp_path)
+    create = client.networks.create
+
+    def concurrent_create(name: str, **kwargs: Any) -> Never:  # noqa: ANN401 - mirrors fake Docker API
+        create(name, **kwargs)
+        msg = "network with that name already exists"
+        raise _FakeDockerError(msg)
+
+    monkeypatch.setattr(client.networks, "create", concurrent_create)
+    backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
+    assert client.containers.run_calls[0]["network"] == backend._worker_network_name()
 
 
 def _edit_config_file(path: Path, edit: Callable[[dict[str, Any]], None]) -> None:
@@ -6149,8 +6242,11 @@ def test_docker_backend_restarts_a_stopped_worker_whose_image_left_the_local_dae
     assert len(fake_client.containers.run_calls) == 1
 
 
-def test_docker_workers_get_their_own_runner_tokens(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """A runner token taken from one requester's worker must not authenticate to another requester's worker."""
+def test_docker_workers_share_an_isolated_bridge_but_not_runner_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A runtime shares one isolated bridge and gives each worker its own runner token."""
     runtime_paths = resolve_primary_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path,
@@ -6164,15 +6260,27 @@ def test_docker_workers_get_their_own_runner_tokens(monkeypatch: pytest.MonkeyPa
     for call, handle in zip(fake_client.containers.run_calls, handles, strict=True):
         assert call["environment"][SANDBOX_RUNTIME_ENV_BY_KEY["proxy_token"]] == handle.auth_token
         assert _TEST_AUTH_TOKEN not in json.dumps(call, default=str)
+    name = f"mindroom-worker-net-{backend._runtime_namespace}"
+    assert [call["network"] for call in fake_client.containers.run_calls] == [name, name]
+    assert fake_client.networks.by_name.keys() == {name}
+    assert fake_client.networks.get(name).attrs == {
+        "Driver": "bridge",
+        "Options": {"com.docker.network.bridge.enable_icc": "false"},
+        "Labels": {
+            "app.mindroom.ai/managed-by": "mindroom",
+            "mindroom.ai/component": "worker-network",
+            "mindroom.ai/runtime-namespace": backend._runtime_namespace,
+        },
+    }
 
 
 @pytest.mark.parametrize("flag", [None, "false"])
-def test_docker_ordinary_workers_run_without_computer_security_options(
+def test_docker_ordinary_workers_run_with_baseline_security(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     flag: str | None,
 ) -> None:
-    """Without the Computer opt-in, a worker keeps Docker's default security and is reused while nothing changes."""
+    """Ordinary workers keep Docker's default seccomp policy alongside the baseline hardening."""
     env = {
         "MINDROOM_WORKER_BACKEND": "docker",
         "MINDROOM_DOCKER_WORKER_IMAGE": "ghcr.io/mindroom-ai/mindroom:latest",
@@ -6190,8 +6298,8 @@ def test_docker_ordinary_workers_run_without_computer_security_options(
     first = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
     second = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=20.0)
 
-    assert "cap_drop" not in client.containers.run_calls[0]
-    assert "security_opt" not in client.containers.run_calls[0]
+    assert client.containers.run_calls[0]["cap_drop"] == ["ALL"]
+    assert client.containers.run_calls[0]["security_opt"] == ["no-new-privileges:true"]
     assert second.worker_id == first.worker_id
     assert client.containers.by_name[first.worker_id].removed == 0
     assert len(client.containers.run_calls) == 1
@@ -6287,11 +6395,10 @@ def test_docker_security_policy_changes_identity_and_replaces_worker(
     assert container.removed == 1
     assert len(client.containers.run_calls) == 2
     latest = client.containers.run_calls[-1]
+    assert latest["cap_drop"] == ["ALL"]
     if initial_policy == "computer":
-        assert "cap_drop" not in latest
-        assert "security_opt" not in latest
+        assert latest["security_opt"] == ["no-new-privileges:true"]
     else:
-        assert latest["cap_drop"] == ["ALL"]
         assert latest["security_opt"][0] == "no-new-privileges:true"
 
 
@@ -6402,37 +6509,31 @@ def test_docker_security_policy_resolution(
 
 
 @pytest.mark.parametrize("user", ["0", "0:0", "000:1000", "+0:0", "-0:0", "root", "root:users"])
-@pytest.mark.parametrize("worker_override", [False, True])
-def test_docker_computer_rejects_root_user(tmp_path: Path, user: str, *, worker_override: bool) -> None:
-    """Known root identities fail configuration before sandboxed Chromium starts."""
+@pytest.mark.parametrize(("policy", "enabled"), [("runtime_default", "false"), ("computer", "true")])
+def test_docker_rejects_root_user(tmp_path: Path, user: str, policy: str, enabled: str) -> None:
+    """Known root identities fail configuration under either worker policy."""
     env = {
         "MINDROOM_DOCKER_WORKER_IMAGE": "test-image",
-        "MINDROOM_DOCKER_WORKER_SECURITY_POLICY": "computer",
+        "MINDROOM_DOCKER_WORKER_SECURITY_POLICY": policy,
         "MINDROOM_DOCKER_WORKER_USER": user,
-        WORKER_COMPUTER_ENABLED_ENV: "false" if worker_override else "true",
+        WORKER_COMPUTER_ENABLED_ENV: enabled,
     }
-    if worker_override:
-        env["MINDROOM_DOCKER_WORKER_ENV_JSON"] = json.dumps({WORKER_COMPUTER_ENABLED_ENV: "true"})
     paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env=env)
-    with pytest.raises(WorkerBackendError, match="non-root"):
+    with pytest.raises(WorkerBackendError, match="non-root.*MINDROOM_DOCKER_WORKER_USER"):
         DockerWorkerBackendConfig.from_runtime(paths)
 
 
-def test_docker_computer_rejects_inherited_root_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The POSIX host-user default must pass the same Computer identity check."""
+def test_docker_rejects_inherited_root_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The POSIX host-user default must pass the same identity check."""
     monkeypatch.setattr("mindroom.workers.backends.docker_config.os.getuid", lambda: 0)
-    env = {
-        "MINDROOM_DOCKER_WORKER_IMAGE": "test-image",
-        "MINDROOM_DOCKER_WORKER_SECURITY_POLICY": "computer",
-        WORKER_COMPUTER_ENABLED_ENV: "true",
-    }
+    env = {"MINDROOM_DOCKER_WORKER_IMAGE": "test-image"}
     paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env=env)
     with pytest.raises(WorkerBackendError, match="non-root"):
         DockerWorkerBackendConfig.from_runtime(paths)
 
 
 @pytest.mark.parametrize("user", ["0:0", "root"])
-def test_docker_direct_computer_rejects_root_before_client(
+def test_docker_direct_backend_rejects_root_before_client(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     user: str,
@@ -6442,12 +6543,12 @@ def test_docker_direct_computer_rejects_root_before_client(
     paths = resolve_primary_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path,
-        process_env={WORKER_COMPUTER_ENABLED_ENV: "true"},
+        process_env={},
     )
-    config = replace(backend.config, user=user, security_policy="computer")
+    config = replace(backend.config, user=user)
 
     def forbidden_client(**_kwargs: object) -> None:
-        pytest.fail("Root Computer configuration reached Docker client construction")
+        pytest.fail("Root worker configuration reached Docker client construction")
 
     monkeypatch.setattr("mindroom.workers.backends.docker._load_docker_client_and_errors", forbidden_client)
     with pytest.raises(WorkerBackendError, match="non-root"):
@@ -6457,14 +6558,14 @@ def test_docker_direct_computer_rejects_root_before_client(
 @pytest.mark.parametrize(
     ("enabled", "policy", "user"),
     [
-        (False, "runtime_default", "root"),
-        (False, "computer", "0:0"),
+        (False, "runtime_default", "1000:0"),
+        (False, "runtime_default", ""),
         (True, "computer", "1000:0"),
         (True, "computer", "mindroom:users"),
         (True, "computer", ""),
     ],
 )
-def test_docker_computer_identity_validation_preserves_supported_users(
+def test_docker_identity_validation_preserves_supported_users(
     tmp_path: Path,
     *,
     enabled: bool,

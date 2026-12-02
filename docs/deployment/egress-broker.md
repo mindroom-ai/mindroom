@@ -763,7 +763,7 @@ It can also give the `url` of the page where the user gets or creates the key an
 
 ### Docker workers
 
-Set the environment variables on the primary runtime and open the broker port on `docker0` only so workers can reach it while the host network cannot:
+Set the environment variables on the primary runtime and allow the broker port only from the runtime's worker bridge:
 
 ```bash
 export MINDROOM_EGRESS_BROKER_PORT=8768
@@ -772,12 +772,9 @@ export MINDROOM_EGRESS_BROKER_URL=http://host.docker.internal:8768
 export MINDROOM_EGRESS_BROKER_TOKEN_TTL_SECONDS=604800
 ```
 
-On the firewall, allow TCP 8768 from `docker0` to the primary, or workers cannot reach the broker and brokered calls time out:
-
-```bash
-# NixOS example
-networking.firewall.interfaces.docker0.allowedTCPPorts = [ 8768 ];
-```
+On Linux, find the worker network (`<worker-prefix>-net-<runtime-namespace>`) in `docker network ls` after the first worker starts.
+Docker names the host bridge `br-` followed by the first 12 characters of the network ID.
+Allow TCP 8768 only from that interface, not `docker0`, and update the firewall rule if Docker recreates the bridge with a new ID.
 
 The broker port must not be published beyond the worker network.
 Do not add it to a published ports list in `docker run -p` or Docker Compose `ports:`, because that would let any code on the host network use a leaked token until it expires.
@@ -910,7 +907,7 @@ Each of these is a choice you make, so make it on purpose.
 
 ## Troubleshooting
 
-**Workers time out when calling brokered services.** Check that the broker port is open on the interface workers reach it through (`docker0` for Docker workers, the broker Service for Kubernetes workers).
+**Workers time out when calling brokered services.** Check that the broker port is open to the runtime's worker bridge for Docker workers, or reachable through the broker Service for Kubernetes workers.
 Verify with `curl -v -x "$HTTPS_PROXY" https://example.com` from the `shell` tool call of an agent with the [`egress_credentials` tool](#agent-tool), whose environment carries the broker URL and token.
 A shell opened with `docker exec` does not have that per-call environment.
 

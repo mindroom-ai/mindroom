@@ -501,16 +501,23 @@ def test_computer_execute_rejects_malformed_agent_name(
 
 
 @pytest.mark.parametrize(
-    ("enabled", "effective_uid", "platform"),
-    [(True, 0, "posix"), (True, 1000, "posix"), (False, 0, "posix"), (True, 0, "nt")],
+    ("enabled", "effective_uid", "platform", "scope"),
+    [
+        (True, 0, "posix", "user_agent"),
+        (True, 1000, "posix", "user_agent"),
+        (False, 0, "posix", "shared"),
+        (False, 0, "posix", None),
+        (True, 0, "nt", "user_agent"),
+    ],
 )
-def test_computer_startup_requires_nonroot_effective_identity(
+def test_dedicated_runner_startup_requires_nonroot_effective_identity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     enabled: bool,
     effective_uid: int,
     platform: str,
+    scope: str | None,
 ) -> None:
     """Actual worker identity covers named/image users before any requests are prepared."""
     process = SimpleNamespace(name=platform)
@@ -523,18 +530,20 @@ def test_computer_startup_requires_nonroot_effective_identity(
         prepared.append(True)
 
     monkeypatch.setattr(sandbox_runner_app, "prepare_script_worker_before_serving", prepare)
+    env = {"MINDROOM_WORKER_COMPUTER_ENABLED": str(enabled).lower()}
+    if scope is not None:
+        env["MINDROOM_SANDBOX_DEDICATED_WORKER_KEY"] = (
+            "v1:default:shared:writer" if scope == "shared" else "v1:default:user_agent:~@alice:example.org:writer"
+        )
+        env["MINDROOM_SANDBOX_DEDICATED_WORKER_ROOT"] = str(tmp_path)
     paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path,
-        process_env={
-            "MINDROOM_WORKER_COMPUTER_ENABLED": str(enabled).lower(),
-            "MINDROOM_SANDBOX_DEDICATED_WORKER_KEY": "v1:default:user_agent:~@alice:example.org:writer",
-            "MINDROOM_SANDBOX_DEDICATED_WORKER_ROOT": str(tmp_path),
-        },
+        process_env=env,
     )
     app = FastAPI(lifespan=sandbox_runner_app._lifespan)
     initialize_sandbox_runner_app(app, paths, config=Config(), runner_token=RUNNER_TOKEN)
-    if enabled and platform == "posix" and effective_uid == 0:
+    if scope is not None and platform == "posix" and effective_uid == 0:
         with pytest.raises(RuntimeError, match="non-root"), TestClient(app):
             pass
         assert not prepared

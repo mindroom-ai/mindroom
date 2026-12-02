@@ -250,7 +250,7 @@ class DockerWorkerBackendConfig:
         validate_docker_endpoint_host(endpoint_host=self.endpoint_host)
 
     def validate_runtime_security(self, runtime_paths: RuntimePaths) -> None:
-        """Require the selected compatible pool policy before enabling Computer."""
+        """Require a non-root worker user and a compatible pool policy when Computer is enabled."""
         computer_enabled = runtime_paths.env_flag(WORKER_COMPUTER_ENABLED_ENV) or read_bool_env(
             self.extra_env,
             WORKER_COMPUTER_ENABLED_ENV,
@@ -258,8 +258,11 @@ class DockerWorkerBackendConfig:
         if computer_enabled and self.security_policy != "computer":
             msg = f"{WORKER_COMPUTER_ENABLED_ENV}=true requires {_SECURITY_POLICY_ENV}=computer."
             raise WorkerBackendError(msg)
-        if computer_enabled and self.user is not None and re.fullmatch(r"root|[+-]?0+", self.user.partition(":")[0]):
-            msg = f"{WORKER_COMPUTER_ENABLED_ENV}=true requires a non-root {_USER_ENV}; got {self.user!r}."
+        if self.user is not None and re.fullmatch(r"root|[+-]?0+", self.user.partition(":")[0]):
+            msg = (
+                f"Docker workers require a non-root user; got {self.user!r}. "
+                f"Run MindRoom as a non-root user or set {_USER_ENV} to a non-root user."
+            )
             raise WorkerBackendError(msg)
 
     @classmethod

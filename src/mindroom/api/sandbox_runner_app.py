@@ -69,20 +69,21 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         runner_token=runner_token,
         sandbox_mount=sandbox_mount,
     )
+    dedicated = sandbox_exec.runner_uses_dedicated_worker(runtime_paths)
+    if dedicated and os.name == "posix" and os.geteuid() == 0:
+        msg = "Dedicated workers require a non-root effective user."
+        raise RuntimeError(msg)
     computer = None
     dedicated_key = sandbox_exec.runner_dedicated_worker_key(runtime_paths)
     dedicated_scope = resolved_worker_key_scope(dedicated_key) if dedicated_key is not None else None
     if runtime_paths.env_flag(WORKER_COMPUTER_ENABLED_ENV):
-        if not sandbox_exec.runner_uses_dedicated_worker(runtime_paths):
+        if not dedicated:
             msg = "Worker computer requires a dedicated worker."
             raise RuntimeError(msg)
         # The primary opens a Computer only on a user_agent worker (computer_runtime), and execution refuses a Computer
         # browser call from any other scope, so the flag, which reaches every worker, leaves shared and user workers
         # their persistent browser.
         if dedicated_scope == "user_agent":
-            if os.name == "posix" and os.geteuid() == 0:
-                msg = "Worker computer requires a non-root effective user."
-                raise RuntimeError(msg)
             root = sandbox_exec.runner_dedicated_worker_root(runtime_paths)
             computer = WorkerComputerRuntime(WorkerDisplay(root / ".computer"))
     app.state.worker_computer = computer

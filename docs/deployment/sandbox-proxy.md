@@ -471,7 +471,11 @@ Unsupported resources or oversized results produce a tool error.
   Shared `static_runner` sidecars and the Compose runner keep a writable image.
 - Kubernetes worker containers drop all capabilities, disable privilege escalation, and use the pod's `RuntimeDefault` seccomp profile.
   Runtimes that block Chromium's namespace sandbox need the profile described in [Worker Computer](../tools/worker-computer.md#browser-and-container-sandboxing).
-- Dedicated Docker workers can use the hardened `MINDROOM_DOCKER_WORKER_SECURITY_POLICY=computer`, which Worker Computer requires; see [Browser and container sandboxing](../tools/worker-computer.md#browser-and-container-sandboxing).
+- All dedicated Docker workers drop all Linux capabilities (`cap_drop=ALL`) and set `no-new-privileges`.
+  They share one bridge per runtime with direct container-to-container traffic disabled; the primary still uses published ports.
+  If your host firewall only allows workers through `docker0`, update it to allow the worker bridge instead.
+  Worker Computer additionally requires `MINDROOM_DOCKER_WORKER_SECURITY_POLICY=computer`; see [Browser and container sandboxing](../tools/worker-computer.md#browser-and-container-sandboxing).
+- Dedicated runners refuse to start as root on POSIX. If the primary runs as root, set `MINDROOM_DOCKER_WORKER_USER` to a non-root user or leave it explicitly empty to use the image's non-root default.
 - Dedicated Docker workers share the host kernel, so a kernel bug can let worker code escape its container.
   To keep worker code off the host kernel, install a sandboxed runtime for the Docker daemon and set `MINDROOM_DOCKER_WORKER_RUNTIME` to it, such as `runsc` for gVisor or `io.containerd.kata.v2` for Kata Containers, which runs each worker in its own virtual machine and needs KVM.
   With gVisor 20261005 or earlier, do not register `runsc` with `--oci-seccomp`, because workers then cannot start threads and fail to start.
@@ -517,7 +521,7 @@ To deploy that backend without Helm, see [Worker settings](kubernetes.md#worker-
 | `MINDROOM_DOCKER_WORKER_NAME_PREFIX` | Prefix for worker container names, which use it lowercased, with each run of characters other than letters, digits, and `-` replaced by one `-`, and cut to 38 characters; a longer prefix logs a warning | `mindroom-worker` |
 | `MINDROOM_DOCKER_WORKER_PUBLISH_HOST` | Host interface for published worker ports | `127.0.0.1` |
 | `MINDROOM_DOCKER_WORKER_ENDPOINT_HOST` | Hostname the primary runtime uses to reach published worker ports | Value of `MINDROOM_DOCKER_WORKER_PUBLISH_HOST` |
-| `MINDROOM_DOCKER_WORKER_USER` | Container user, or empty for the image default | Current host uid:gid on POSIX, image default otherwise |
+| `MINDROOM_DOCKER_WORKER_USER` | Non-root container user, or empty for the image default (which must be non-root) | Current host uid:gid on POSIX, image default otherwise |
 | `MINDROOM_DOCKER_WORKER_ENV_JSON` | JSON object of extra environment variables for each worker container | `{}` |
 | `MINDROOM_DOCKER_WORKER_LABELS_JSON` | JSON object of extra Docker labels for each worker container | `{}` |
 
