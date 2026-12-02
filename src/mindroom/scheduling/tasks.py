@@ -625,7 +625,7 @@ async def get_scheduled_tasks_for_room(
     return task_records(room_id, response, runtime_paths, include_non_pending)
 
 
-async def get_pending_schedule_thread_ids_for_room(  # noqa: V103 - Read API for callers without a room snapshot.
+async def get_pending_schedule_thread_ids_for_room(
     client: nio.AsyncClient,
     room_id: str,
     runtime_paths: RuntimePaths,
