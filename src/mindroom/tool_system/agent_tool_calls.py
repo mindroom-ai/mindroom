@@ -13,7 +13,6 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from difflib import get_close_matches
 from functools import wraps
 from typing import TYPE_CHECKING, Literal
 
@@ -150,6 +149,17 @@ class HeadlessToolAuthority:
 
     context: DetachedRequesterContext
     execution_identity: ToolExecutionIdentity
+
+
+class UnknownToolkitError(UnknownToolError):
+    """A toolkit is absent; only an authorizing caller may supply a suggestion."""
+
+    def __init__(self, toolkit: str, *, suggestion: str | None = None) -> None:
+        self.toolkit = toolkit
+        message = f"No toolkit {toolkit!r}"
+        if suggestion is not None:
+            message += f"; did you mean {suggestion!r}?"
+        super().__init__(message)
 
 
 @dataclass
@@ -395,34 +405,22 @@ class PreparedAgentToolCatalog:
         matches = [known for known in self._bindings if known.toolkit == toolkit]
         return matches[0] if len(matches) == 1 else None
 
-    def _unknown_toolkit_message(self, name: str) -> str:
-        # Suggest only namespaces exposed by this run's catalog, not from global config or the registry.
-        names = self._deferred.keys() | {key.toolkit for key in self._bindings}
-        msg = f"No toolkit {name!r}"
-        if (prefixed := f"mcp_{name}") in names:
-            return f"{msg}; did you mean {prefixed!r}?"
-        if matches := get_close_matches(name, sorted(names), n=1):
-            return f"{msg}; did you mean {matches[0]!r}?"
-        return msg
-
     def _lookup_binding(self, key: ToolKey | str) -> PreparedAgentToolBinding:
         if isinstance(key, str):
             matches = [binding for known, binding in self._bindings.items() if known.toolkit == key]
             if len(matches) == 1:
                 return matches[0]
-            if matches:
-                functions = sorted(binding.key.function for binding in matches)
-                msg = f"Toolkit {key!r} has multiple functions: {', '.join(functions)}; specify TOOLKIT.FUNCTION"
-            else:
-                msg = self._unknown_toolkit_message(key)
+            if not matches:
+                raise UnknownToolkitError(key)
+            functions = sorted(binding.key.function for binding in matches)
+            msg = f"Toolkit {key!r} has multiple functions: {', '.join(functions)}; specify TOOLKIT.FUNCTION"
             raise UnknownToolError(msg)
         binding = self._bindings.get(key)
         if binding is None:
             functions = sorted(known.function for known in self._bindings if known.toolkit == key.toolkit)
-            if functions:
-                msg = f"Toolkit {key.toolkit!r} has no function {key.function!r}; its functions: {', '.join(functions)}"
-            else:
-                msg = self._unknown_toolkit_message(key.toolkit)
+            if not functions:
+                raise UnknownToolkitError(key.toolkit)
+            msg = f"Toolkit {key.toolkit!r} has no function {key.function!r}; its functions: {', '.join(functions)}"
             raise UnknownToolError(msg)
         return binding
 
@@ -713,6 +711,7 @@ __all__ = [
     "HeadlessToolAuthority",
     "PreparedAgentToolBinding",
     "PreparedAgentToolCatalog",
+    "UnknownToolkitError",
     "cli_dispatch_active",
     "cli_dispatch_scope",
     "execute_agent_shell_call",

@@ -71,7 +71,7 @@ def test_tool_value_from_call_result_converts_text_images_and_resources() -> Non
 @pytest.mark.parametrize("payload", [{}, {"items": [{"name": "café", "value": None}]}])
 def test_mcp_explicit_payload_requires_opt_in_at_projection(payload: dict[str, object]) -> None:
     """Keep MCP presentation text unless the client explicitly asks for JSON, regardless of execution scope."""
-    presentation = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    presentation = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     blocks: list[ContentBlock] = [TextContent(type="text", text=presentation)]
     result = tool_value_from_call_result("demo", CallToolResult(content=blocks, structured_content=payload))
     text_only = tool_value_from_call_result("demo", CallToolResult(content=blocks))
@@ -86,11 +86,11 @@ def test_mcp_explicit_payload_requires_opt_in_at_projection(payload: dict[str, o
 
 def test_mirrored_structured_content_writes_one_json_document(tmp_path: Path) -> None:
     """SDK-style pretty JSON mirrors stay out of the presentation and its redirected file."""
-    payload = {"ok": True, "items": [{"name": "café", "count": 1}]}
+    payload = {"ok": True, "items": [{"name": "東京 ☕", "count": 1}]}
     mirror = TextContent(type="text", text=json.dumps(payload, indent=2, ensure_ascii=False))
     result = tool_value_from_call_result("demo", CallToolResult(content=[mirror, mirror], structured_content=payload))
 
-    assert result.content == r'{"items":[{"count":1,"name":"caf\u00e9"}],"ok":true}'
+    assert result.content == '{"items":[{"count":1,"name":"東京 ☕"}],"ok":true}'
     assert result.structured_content == payload
     request = prepare_tool_output_file(ToolOutputFilePolicy(tmp_path), tool_name="demo", output_path="result.json")
     assert not isinstance(request, dict)
@@ -104,6 +104,25 @@ def test_distinct_text_is_preserved_with_structured_content(text: str) -> None:
     blocks: list[ContentBlock] = [TextContent(type="text", text=text), TextContent(type="text", text='{"ok": true}')]
     result = tool_value_from_call_result("demo", CallToolResult(content=blocks, structured_content={"ok": True}))
     assert result.content == f'{text}\n\n{{"ok":true}}'
+
+
+@pytest.mark.parametrize("text", ['{"value":0.10000000000000001}', '{"value":9,"value":0.1}', '{"value":1e-1}'])
+def test_json_deduplication_does_not_round_or_discard_information(text: str) -> None:
+    """Rounding, duplicate keys, and alternate numeric spellings cannot make a block a mirror."""
+    payload = {"value": 0.1}
+    result = tool_value_from_call_result(
+        "demo",
+        CallToolResult(content=[TextContent(type="text", text=text)], structured_content=payload),
+    )
+    assert result.content == f'{text}\n\n{{"value":0.1}}'
+
+
+def test_compact_json_escapes_lone_surrogates_without_escaping_unicode() -> None:
+    """A lone surrogate must not make the tool presentation impossible to encode as UTF-8."""
+    payload = {"name": "東京\ud800"}
+    result = tool_value_from_call_result("demo", CallToolResult(content=[], structured_content=payload))
+    assert result.content == r'{"name":"東京\ud800"}'
+    assert json.loads(result.content.encode("utf-8")) == payload
 
 
 def test_tool_value_from_call_result_raises_on_error() -> None:

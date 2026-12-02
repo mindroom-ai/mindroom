@@ -1167,19 +1167,22 @@ async def test_portable_tool_search_returns_rendered_toolkit_instructions(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("offer_code_mode", [True, False])
-async def test_tool_search_suggests_code_mode_only_when_offered(tmp_path: Path, offer_code_mode: bool) -> None:
-    """An authored Code Mode toolkit is not enough if the run filters out its function."""
+@pytest.mark.parametrize("code_mode", ["eager", "filtered", "deferred"])
+async def test_tool_search_suggests_code_mode_only_when_eager(tmp_path: Path, code_mode: str) -> None:
+    """A filtered or deferred Code Mode function must not be recommended as an alternative."""
     raw = _base_config_data()
-    raw["agents"]["code"]["tools"] = ["code_mode", {"calculator": {"defer": True}}]  # type: ignore[index]
+    code_tool = {"code_mode": {"defer": True}} if code_mode == "deferred" else "code_mode"
+    raw["agents"]["code"]["tools"] = [code_tool, {"calculator": {"defer": True}}]  # type: ignore[index]
     agent = _code_agent(
         _validated_config(tmp_path, raw),
         tmp_path,
-        tool_function_filter=lambda function: offer_code_mode or function.name != "code_mode",
+        tool_function_filter=lambda function: code_mode != "filtered" or function.name != "code_mode",
     )
 
-    assert ("code_mode" in _function_names(agent)) is offer_code_mode
-    assert ("prefer one code_mode snippet" in str((await _search(agent, "calculator"))["usage"])) is offer_code_mode
+    assert ("code_mode" in _function_names(agent)) is (code_mode != "filtered")
+    assert ("code_mode" in _portable_deferred_names(agent)) is (code_mode == "deferred")
+    usage = str((await _search(agent, "calculator"))["usage"])
+    assert ("Code Mode-compatible tools, prefer one code_mode snippet" in usage) is (code_mode == "eager")
 
 
 @pytest.mark.parametrize(

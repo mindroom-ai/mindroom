@@ -17,6 +17,7 @@ from mcp.types import (
     TextResourceContents,
 )
 
+from mindroom.json_utils import object_with_unique_keys
 from mindroom.llm.media import Audio, Image
 from mindroom.mcp.errors import MCPToolCallError
 from mindroom.tool_system.tool_function import ToolValue
@@ -47,13 +48,32 @@ def _summarize_resource_link(block: ResourceLink) -> str:
 
 
 def _compact_json(value: object) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    # Keep normal Unicode readable, but escape lone surrogates so the result can still be written as UTF-8.
+    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+def _number_token(text: str) -> tuple[str]:
+    # Keep the exact lexeme, including precision, -0, or exponent notation. JSON arrays decode to lists, not tuples.
+    return (text,)
+
+
+def _reject_json_constant(text: str) -> object:
+    msg = f"{text} is not JSON"
+    raise ValueError(msg)
+
+
+_EXACT_JSON = json.JSONDecoder(
+    parse_float=_number_token,
+    parse_int=_number_token,
+    parse_constant=_reject_json_constant,
+    object_pairs_hook=object_with_unique_keys,
+)
 
 
 def _mirrors_structured_content(text: str, structured: str) -> bool:
     try:
-        # Compare canonical JSON so values such as true and 1 are not treated as equal.
-        return text == structured or _compact_json(json.loads(text)) == structured
+        return _EXACT_JSON.decode(text) == _EXACT_JSON.decode(structured)
     except (ValueError, RecursionError):
         return False
 

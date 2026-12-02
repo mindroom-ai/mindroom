@@ -432,20 +432,16 @@ async def _never_materialized() -> AdaptedToolkit:
 
 
 @pytest.mark.asyncio
-async def test_unknown_toolkit_hints_use_only_the_turn_catalog(tmp_path: Path) -> None:
-    """Unknown bare and qualified names can suggest a visible deferred toolkit without loading it."""
-
-    def hidden() -> None:
-        pytest.fail("a filtered function must not run")
-
-    catalog = await _catalog(tmp_path, [_toolkit("mcp_hidden", hidden)], include=lambda _function: False)
+async def test_unknown_toolkit_error_does_not_suggest_unchecked_toolkits(tmp_path: Path) -> None:
+    """Binding alone does not authorize discovery or build deferred suggestions."""
+    catalog = await _catalog(tmp_path, [])
     catalog.add_deferred(agent_tool_calls.DeferredAgentToolkit("mcp_ops", "Operations", _never_materialized))
 
-    for key in ("ops", ToolKey("mcp_osp", "check")):
-        with pytest.raises(UnknownToolError, match=r"did you mean 'mcp_ops'\?$"):
+    for key, name in (("ops", "ops"), (ToolKey("mcp_osp", "check"), "mcp_osp")):
+        with pytest.raises(agent_tool_calls.UnknownToolkitError) as error:
             await catalog.bind(key)
-    with pytest.raises(UnknownToolError, match=r"^No toolkit 'hidden'$"):
-        await catalog.bind("hidden")
+        assert error.value.toolkit == name
+        assert str(error.value) == f"No toolkit {name!r}"
 
 
 @pytest.mark.asyncio

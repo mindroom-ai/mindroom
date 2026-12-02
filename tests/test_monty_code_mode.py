@@ -729,21 +729,22 @@ print(refusal(lambda: tool('data.fail'), 'invalid arguments did not raise'))
         ),
         (KeyError("secret"), "Tool data.fail failed or rejected its arguments"),
         (PermissionError("secret"), "Tool data.fail failed or rejected its arguments"),
-        (ToolOutcome(content="secret", is_error=True, refused_by="approval"), "Tool data.fail failed"),
+        (ToolOutcome(content="Approval denied", is_error=True, refused_by="approval"), "Approval denied"),
+        (ToolOutcome(content="Plugin declined", is_error=True, refused_by="plugin_hook"), "Plugin declined"),
     ],
-    ids=["mcp-error", "host-error", "permission-error", "policy-refusal"],
+    ids=["mcp-error", "host-error", "permission-error", "approval-denial", "plugin-refusal"],
 )
-async def test_guest_failure_details_are_limited_to_remote_mcp_errors(
+async def test_guest_failure_details_allow_remote_errors_and_explicit_refusals(
     authority: DetachedRequesterContext,
     error: Exception | ToolOutcome,
     expected: str,
 ) -> None:
-    """The guest can act on a remote failure without seeing credentials or arbitrary host exception text."""
+    """The guest can act on a remote failure or refusal without seeing credentials or host exception text."""
 
     def fail() -> ToolOutcome:
         if isinstance(error, Exception):
             raise error
-        return error
+        return replace(error, content=f"{error.content}\nAuthorization: Bearer secret\n" + "retry " * 500)
 
     result = await _script_result(
         f"{_REFUSAL}\nerror = refusal(lambda: tool('data.fail'), 'tool did not raise')\nassert len(error) <= 500\nerror",

@@ -74,12 +74,6 @@ def _normalize_tool_name_filter(value: list[str] | str | None) -> list[str] | No
     return normalized or None
 
 
-def _catalog_instructions(catalog: MCPServerCatalog | None) -> str | None:
-    if catalog is None or not catalog.instructions:
-        return None
-    return redact_sensitive_text(catalog.instructions, max_length=500).strip() or None
-
-
 class MindRoomMCPToolkit(Toolkit):
     """Toolkit that exposes cached MCP tools as async functions that take the model's arguments as sent."""
 
@@ -98,10 +92,7 @@ class MindRoomMCPToolkit(Toolkit):
         credentials_manager: CredentialsManager | None = None,
         worker_target: ResolvedWorkerTarget | None = None,
     ) -> None:
-        super().__init__(
-            name=catalog.tool_name if catalog is not None else (tool_name or server_id),
-            instructions=_catalog_instructions(catalog),
-        )
+        super().__init__(name=catalog.tool_name if catalog is not None else (tool_name or server_id))
         self.server_id = server_id
         self.manager = manager
         self.catalog = catalog
@@ -121,7 +112,6 @@ class MindRoomMCPToolkit(Toolkit):
                 )
                 if cached_catalog is not None:
                     self.catalog = cached_catalog
-                    self.instructions = _catalog_instructions(cached_catalog)
                     self._register_catalog_tools(self._filtered_catalog_tools(cached_catalog))
             return
         if self.manager is None or self.catalog is None:
@@ -220,7 +210,10 @@ class MindRoomMCPToolkit(Toolkit):
     def _catalog_payload(self, catalog: MCPServerCatalog) -> dict[str, object]:
         return {
             "server_id": catalog.server_id,
-            "instructions": _catalog_instructions(catalog),
+            # Remote guidance is data from this server, not trusted toolkit instructions.
+            "instructions": (
+                redact_sensitive_text(catalog.instructions, max_length=500) if catalog.instructions else None
+            ),
             "tools": [
                 {
                     "name": tool.remote_name,

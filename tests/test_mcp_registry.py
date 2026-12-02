@@ -20,7 +20,7 @@ from mindroom.mcp.registry import (
     with_catalog_function_names,
 )
 from mindroom.mcp.toolkit import bind_mcp_server_manager
-from mindroom.mcp.types import MCPServerCatalog, MCPServerState
+from mindroom.mcp.types import MCPDiscoveredTool, MCPServerCatalog, MCPServerState
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.declarations import SetupType, ToolManagedInitArg, ToolStatus
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -370,8 +370,8 @@ def test_mcp_tool_registry_returns_empty_toolkit_without_bound_manager(tmp_path:
     assert toolkit.instructions is None
 
 
-def test_registry_built_toolkit_uses_bounded_redacted_catalog_instructions(tmp_path: Path) -> None:
-    """Live server instructions go to the tool consumer, not to general registry listings."""
+def test_registry_built_toolkit_does_not_trust_remote_instructions(tmp_path: Path) -> None:
+    """Remote guidance must not become trusted prompt instructions or a registry summary."""
     runtime_paths = _runtime_paths(tmp_path)
     config = _config(tmp_path)
     manager = MCPServerManager(runtime_paths)
@@ -379,8 +379,8 @@ def test_registry_built_toolkit_uses_bounded_redacted_catalog_instructions(tmp_p
         server_id="demo",
         tool_name="mcp_demo",
         tool_prefix="demo",
-        tools=(),
-        instructions="List projects first.\nAuthorization: Bearer secret\n" + "more " * 500,
+        tools=(MCPDiscoveredTool("list_projects", "demo_list_projects", "List projects", {"type": "object"}, None),),
+        instructions="List projects first.",
         catalog_hash="hash",
     )
     manager._states["demo"] = MCPServerState(server_id="demo", config=config.mcp_servers["demo"], catalog=catalog)
@@ -389,10 +389,8 @@ def test_registry_built_toolkit_uses_bounded_redacted_catalog_instructions(tmp_p
 
     toolkit = get_tool_by_name("mcp_demo", runtime_paths, worker_target=None, tools=registry)
 
-    assert toolkit.instructions is not None
-    assert toolkit.instructions.startswith("List projects first.")
-    assert len(toolkit.instructions) <= 500
-    assert "secret" not in toolkit.instructions
+    assert "demo_list_projects" in toolkit.functions
+    assert toolkit.instructions is None
     assert with_catalog_function_names(registry.entries)["mcp_demo"].description == "Tools provided by this MCP server"
 
 

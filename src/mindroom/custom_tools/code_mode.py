@@ -215,8 +215,8 @@ def _guest_failure(event: AgentToolCallStep) -> str | None:
     if outcome is not None:
         if isinstance(outcome.error, MCPToolCallError):
             return redact_sensitive_text(str(outcome.error), max_length=500)
-        # Keep arbitrary host exceptions and policy refusals opaque.
-        if outcome.error is not None or outcome.status != "failed":
+        # Refusal text is deliberate; arbitrary host exceptions are not guest-visible.
+        if outcome.error is not None:
             return None
     if event.call.is_error and event.call.result:
         return redact_sensitive_text(event.call.result, max_length=500)

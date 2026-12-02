@@ -358,11 +358,12 @@ async def test_oauth_mcp_toolkit_bridge_passes_requester_scope_to_manager(tmp_pa
     )
 
     assert tools_payload["tools"][0]["name"] == "echo"
-    assert tools_payload["instructions"] == toolkit.instructions
-    assert toolkit.instructions is not None
-    assert toolkit.instructions.startswith("List projects first.")
-    assert len(toolkit.instructions) <= 500
-    assert "secret" not in toolkit.instructions
+    assert toolkit.instructions is None
+    assert tools_payload["server_id"] == "demo"
+    instructions = tools_payload["instructions"]
+    assert instructions.startswith("List projects first.")
+    assert len(instructions) <= 500
+    assert "secret" not in instructions
     assert result.content == "ok"
     assert manager.catalog_requests == [
         ("demo", credentials_manager, worker_target),

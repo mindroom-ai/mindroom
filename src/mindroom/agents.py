@@ -1321,6 +1321,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         return any(
             function.name == function.registered_toolkit == "code_mode"
             for entry in assembly.entries
+            if entry.deferral is None
             for function in entry.adapted.functions
         )
 

@@ -155,7 +155,10 @@ class DynamicToolsToolkit(Toolkit):
         rendered_matches, instructions, any_stubbed = self._render_matches(matches)
         usage = "Call a match with call_tool(name, arguments), passing arguments as a JSON object."
         if self._code_mode_offered is not None and self._code_mode_offered():
-            usage += " For multi-step, batched, or large-output work, prefer one code_mode snippet over repeated calls."
+            usage += (
+                " For multi-step, batched, or large-output workflows with Code Mode-compatible tools,"
+                " prefer one code_mode snippet."
+            )
         if any_stubbed:
             usage += (
                 " Matches with already_returned=true were shown earlier in this turn; "

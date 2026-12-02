@@ -12811,6 +12811,7 @@ depends_on = []
 visibility = [
     "mindroom.judgment.client",
     "mindroom.judgment.llm",
+    "mindroom.mcp.results",
     "mindroom.participation_hook",
     "mindroom.private_storage.private_instance_identity_store",
     "mindroom.api.mcp_scim",
@@ -14256,6 +14257,7 @@ expose = [
     "HeadlessToolAuthority",
     "PreparedAgentToolBinding",
     "PreparedAgentToolCatalog",
+    "UnknownToolkitError",
     "execute_agent_tool_call",
     "execute_agent_shell_call",
     "cli_dispatch_active",
@@ -18458,7 +18460,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.mcp.results"
-depends_on = ["mindroom.llm", "mindroom.mcp.errors", "mindroom.tool_system.tool_function"]
+depends_on = ["mindroom.json_utils", "mindroom.llm", "mindroom.mcp.errors", "mindroom.tool_system.tool_function"]
 
 [[modules]]
 path = "mindroom.mcp.transports"
