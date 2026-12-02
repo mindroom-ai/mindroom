@@ -48,6 +48,10 @@ On phones and tablets with a hardware keyboard, `Enter` inserts a new line and `
 
 ## Working with Conversations and Replies
 
+<video controls playsinline preload="metadata" aria-label="The Reply details panel shows a reply's model, tokens, and cost, then the thread's model is switched" style="width: 100%" poster="MEDIA-UPLOAD/poster-reply-details.jpg">
+  <source src="MEDIA-UPLOAD/clip-reply-details.mp4" type="video/mp4">
+</video>
+
 - **Thread forks:** Inside an open thread, choose **Fork from here** on a message or **Fork thread** in **Thread options**, then send the first message in the draft to create a new thread inheriting history up to that point; see [Forked Threads](https://docs.mindroom.chat/configuration/threads/#forked-threads).
 - **Thread organization:** From **Thread options**, use **Edit tags**, **Resolve** or **Reopen thread** (`Cmd+Shift+Enter` / `Ctrl+Shift+Enter`), **Snooze** or **Unsnooze**, **Pin thread**, and **Edit summary** or **Regenerate summary**; see [Thread Exports](https://docs.mindroom.chat/thread-exports/) for exporting thread history.
 - **Streaming and stopping:** Active replies stream live with a stop button to cancel mid-turn; reasoning and tool calls stay collapsed by default and can be expanded in place (**Show tool calls** in **Settings** > **Chats** or the room/thread menu shows tool calls automatically). When a completed reply has text or media before its last tool call and an answer after it, everything up through the last tool call (reasoning, tool calls, and earlier output) folds into a **Worked for …** toggle above the final answer; see [Streaming Responses](https://docs.mindroom.chat/streaming/) and [Stop Button](https://docs.mindroom.chat/chat-commands/#stop-button).
