@@ -129,7 +129,7 @@ async def test_r1_queued_and_cold_start_cancel_report_never_ran(
                 # 1. Queued cancel before dispatch
                 queued_id = uuid4()
                 await owner.operation(
-                    window="outer-1",
+                    window=next(iter(owner._windows)),
                     operation=ToolCallOperation(
                         operation="tools.call",
                         call_id=queued_id,
@@ -145,7 +145,7 @@ async def test_r1_queued_and_cold_start_cancel_report_never_ran(
                 # 2. Cold-start cancel before _arm / dispatch to runner
                 warmup_id = uuid4()
                 await owner.operation(
-                    window="outer-1",
+                    window=next(iter(owner._windows)),
                     operation=ToolCallOperation(
                         operation="tools.call",
                         call_id=warmup_id,

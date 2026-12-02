@@ -112,6 +112,7 @@ _PRIVATE_KEY_PATTERN = re.compile(
 # An egress broker token: `mrb1.`, a base64url claims payload (the smallest the broker mints is over 200 characters),
 # and a 43-character HMAC-SHA256, so dotted names such as `mrb1.example.com` stay visible.
 _BROKER_TOKEN_PATTERN = r"mrb1\.[A-Za-z0-9_-]{100,}+\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"  # noqa: S105
+_CLI_TOKEN_PATTERN = r"(?:mrcli_[A-Za-z0-9_-]{32,}+|mrwin_[A-Za-z0-9_-]{24,}+)"  # noqa: S105
 _TOKEN_LIKE_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])(?P<token>("
     r"(?:sk|pk)-[A-Za-z0-9._-]+"
@@ -121,6 +122,7 @@ _TOKEN_LIKE_PATTERN = re.compile(
     r"|github_pat_[A-Za-z0-9_]+"
     r"|AIza[0-9A-Za-z_-]+"
     rf"|{_BROKER_TOKEN_PATTERN}"
+    rf"|{_CLI_TOKEN_PATTERN}"
     r"))(?![A-Za-z0-9])",
 )
 _TOKEN_LIKE_MARKERS = (
@@ -145,6 +147,8 @@ _TOKEN_LIKE_MARKERS = (
     "github_pat_",
     "AIza",
     "mrb1.",
+    "mrcli_",
+    "mrwin_",
 )
 # Reviewer-facing copies hide only credentials in known token formats with realistic lengths, so hosts,
 # paths, and short names such as `sk-deploy.sh` stay visible; a token may end a sentence but not a file
@@ -160,6 +164,7 @@ _REVIEW_TOKEN_PATTERN = re.compile(
     r"|AIza[0-9A-Za-z_-]{30,}+"
     r"|eyJ[A-Za-z0-9_-]{8,}+\.eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]*+"
     rf"|{_BROKER_TOKEN_PATTERN}"
+    rf"|{_CLI_TOKEN_PATTERN}"
     r")(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])",
 )
 # Only the `sk-` and `pk-` prefixes also start ordinary kebab-case names such as pod, image, or branch
@@ -196,6 +201,8 @@ _SECRET_KEYS: frozenset[str] = frozenset(
         "client_secret",
         "cookie",
         "id_token",
+        "mindroom_agent_cli_token",
+        "mindroom_agent_cli_window",
         "password",
         "refresh_token",
         "secret",

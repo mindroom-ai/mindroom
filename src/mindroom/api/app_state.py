@@ -106,6 +106,7 @@ class _MindroomAppState:
     integration_runtimes: dict[str, object] = field(default_factory=dict)
     # The runtime's registry for the primary app, and the gateway listener app's own binding of the same registry.
     agent_cli_registry: TurnToolRegistry | None = None
+    agent_cli_gateway: bool = False
     openai_responses: set[ActiveResponseIdentity] = field(default_factory=set)
     mcp_gateway_runtime: GatewayRuntime | None = None
     computer_sessions: ComputerSessionStore | None = None

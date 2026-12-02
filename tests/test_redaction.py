@@ -34,6 +34,21 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
+@pytest.mark.parametrize(
+    ("name", "prefix", "length"),
+    [
+        ("MINDROOM_AGENT_CLI_TOKEN", "mrcli_", 43),
+        ("MINDROOM_AGENT_CLI_WINDOW", "mrwin_", 32),
+    ],
+)
+def test_agent_cli_secrets_are_redacted_without_a_bound_turn(name: str, prefix: str, length: int) -> None:
+    """Mask env labels even for old values, and bare prefixed secrets even after a turn ends."""
+    capability = prefix + "a" * length
+    assert redact_sensitive_text(f"{name}=legacy-value") == f"{name}={REDACTED}"
+    assert redact_sensitive_data({name: "legacy-value"}) == {name: REDACTED}
+    assert redact_log_event(None, "info", {"event": "Tool ran", "output": capability})["output"] == REDACTED
+
+
 def test_redact_sensitive_data_redacts_nested_dicts_lists_and_header_variants() -> None:
     """Nested values and case-insensitive header spellings should be redacted."""
     payload = {

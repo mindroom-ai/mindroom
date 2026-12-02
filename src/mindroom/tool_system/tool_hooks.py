@@ -18,6 +18,7 @@ from functools import reduce
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
+from mindroom.agent_cli.shell_contract import active_agent_cli_secrets, has_agent_cli_secret_context
 from mindroom.ai_policy import (
     agent_ai_policy_scope,
     refresh_active_ai_policy_scope,
@@ -925,17 +926,19 @@ async def _given_secrets(identity: ToolExecutionIdentity | None, runtime_paths: 
 
 
 def _given_secret_masker(given: Mapping[str, str]) -> Callable[[str], str]:
-    # The longest first, so a value that holds another leaves no tail beside the shorter one's mask.
-    values = sorted(given.values(), key=lambda value: -len(value))
+    values = tuple(value for value in given.values() if value)
 
     def masked_text(text: str) -> str:
-        return reduce(lambda current, value: current.replace(value, REDACTED), values, text)
+        # A shell may open its window inside the wrapped call. Resolve its secrets for each report and result.
+        # The longest first, so a value that holds another leaves no tail beside the shorter one's mask.
+        active = sorted((*values, *active_agent_cli_secrets()), key=len, reverse=True)
+        return reduce(lambda current, value: current.replace(value, REDACTED), active, text)
 
     return masked_text
 
 
 async def mask_given_secret_text(text: str, identity: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> str:
-    """Mask exact copies of active temporary secrets given to the tool's conversation."""
+    """Mask exact copies of active temporary conversation and response CLI secrets."""
     return _given_secret_masker(await _given_secrets(identity, runtime_paths))(text)
 
 
@@ -943,13 +946,13 @@ def _without_given_secrets(
     func: Callable[..., Awaitable[_ToolHookResult]],
     given: Mapping[str, str],
 ) -> Callable[..., Awaitable[_ToolHookResult]]:
-    """Return the tool with the exact copies of the conversation's given secrets removed from what it shows.
+    """Remove exact copies of the conversation's given secrets and response CLI secrets from what the tool shows.
 
     Every call in the conversation is covered, since a later call may read what a command wrote. The call record,
     tool trace, hooks, and callers see masked text and results. Explicit structured results also mask keys and
     numbers; live reply frames see masked progress. Encoded secrets and files written in the workspace are not masked.
     """
-    if not given:
+    if not given and not has_agent_cli_secret_context():
         return func
     masked_text = _given_secret_masker(given)
 
@@ -981,7 +984,7 @@ def _without_given_secrets(
     async def without_given_secrets(**arguments: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
         with tool_progress_through(masked_text):
             result = await func(**arguments)
-        return masked(result)
+        return masked(result) if given or active_agent_cli_secrets() else result
 
     return without_given_secrets
 

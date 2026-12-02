@@ -1175,9 +1175,9 @@ async def test_a_cli_call_reads_saved_output_from_its_named_worker(  # noqa: PLR
         output_file_policy=ToolOutputFilePolicy(workspace_root=tmp_path, auto_save_threshold_bytes=threshold),
     )
     owner.shell_env = AgentCliShellEnv("http://127.0.0.1:9", "test-grant")
-    async with execution_resources(response=True), owner._window("driver"):
+    async with execution_resources(response=True), owner._window("driver") as window:
         queued = await owner.operation(
-            window="driver",
+            window=window,
             operation=ToolCallOperation(
                 operation="tools.call",
                 call_id=uuid4(),
@@ -1265,9 +1265,9 @@ async def test_cli_catalog_explains_why_named_workers_are_not_offered(
     )
     owner.shell_env = AgentCliShellEnv("http://127.0.0.1:9", "test-grant")
     try:
-        async with execution_resources(response=True), owner._window("driver"):
+        async with execution_resources(response=True), owner._window("driver") as window:
             queued = await owner.operation(
-                window="driver",
+                window=window,
                 operation=ToolCallOperation(
                     operation="tools.call",
                     call_id=uuid4(),

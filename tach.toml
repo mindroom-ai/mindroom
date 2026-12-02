@@ -344,6 +344,7 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.lifetime"
 depends_on = [
+    "mindroom.agent_cli.shell_contract",
     "mindroom.tool_jobs.resources",
 ]
 visibility = [
@@ -559,6 +560,7 @@ visibility = [
     "mindroom.agent_cli.bash",
     "mindroom.agent_cli.cli_shell_window",
     "mindroom.agent_cli.client",
+    "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.shell_access",
     "mindroom.agent_cli.turn",
     "mindroom.api.agent_cli",
@@ -572,6 +574,7 @@ visibility = [
     "mindroom.approval.tool_approval",
     "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.tool_environment",
+    "mindroom.tool_system.tool_hooks",
     "mindroom.shell.output_capture",
     "mindroom.shell.policy",
     "mindroom.custom_tools.terminal",
@@ -587,8 +590,11 @@ expose = [
     "AGENT_CLI_WINDOW_HEADER",
     "AgentCliShellEnv",
     "SHELL_FUNCTION",
+    "active_agent_cli_secrets",
+    "agent_cli_secret_supplier",
     "bound_agent_cli_shell_env",
     "current_agent_cli_shell_env",
+    "has_agent_cli_secret_context",
     "unbound_agent_cli_shell_env",
 ]
 
@@ -9219,6 +9225,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.tool_hooks"
 depends_on = [
+    "mindroom.agent_cli.shell_contract",
     "mindroom.ai_policy",
     "mindroom.config.resolution",
     "mindroom.tool_system.declarations",
