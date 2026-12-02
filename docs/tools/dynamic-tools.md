@@ -11,7 +11,7 @@ Use them for agents with many optional tools.
 
 | Field | Type | Default | Effect |
 | --- | --- | --- | --- |
-| `defer` | bool | `false` | Keep the tool's function definitions out of the model's context until the agent searches for them. |
+| `defer` | bool or `"code_mode"` | `false` | Use `true` for tool search, or `"code_mode"` to offer the toolkit only through [Code Mode or `mindroom-agent`](code-mode.md#keep-toolkit-schemas-out-of-standard-requests). |
 | `initial` | bool | `false` | Send a deferred tool as an ordinary tool on every request; requires `defer: true`. |
 
 A tool with neither flag is eager and appears in every request.
@@ -34,6 +34,7 @@ agents:
 These configurations fail validation:
 
 - `initial: true` without `defer: true` fails with `Tool entry initial=true requires defer=true`.
+- The `code_mode` toolkit itself cannot use `defer: "code_mode"`.
 - Deferral is per agent, so `defaults.tools` entries reject both flags with `defaults.tools does not support defer or initial flags: <tools>`.
 - Presets such as [`openclaw_compat`](../openclaw.md) cannot be deferred; set the flags on the individual member tools instead.
 - The control-plane tools `agent_manager`, `contacts`, `delegate`, `dynamic_tools`, and `self_config` cannot be deferred and fail with `'<tool>' is a control-plane tool and cannot be deferred; defer/initial are only valid on runtime tools.`
@@ -55,8 +56,8 @@ Deferred tools keep their toolkit and function instructions.
 
 ## MindRoom Tool Search
 
-On every other model, an agent with at least one deferred tool gets the `dynamic_tools` toolkit, with `tool_search(query, max_results)` and `call_tool(name, arguments)`.
-Voice calls and subagent personas with their own tool list send deferred tools as ordinary tools instead.
+On every other model, an agent with a tool deferred to search (`defer: true`) gets the `dynamic_tools` toolkit, with `tool_search(query, max_results)` and `call_tool(name, arguments)`.
+Voice calls and subagent personas with their own tool list can offer otherwise deferred tools as ordinary tools instead.
 The system prompt lists the deferred toolkits with their descriptions.
 `tool_search` ranks function names, toolkit names, descriptions, and parameter names with BM25, and returns the full definitions of up to `max_results` functions (default 5, at most 20) with the instructions they and their toolkit would otherwise add to the system prompt.
 Within a single model run, repeat keyword searches return compact `already_returned: true` stubs for functions already shown earlier in that run and omit duplicate toolkit instructions; searching by a function's exact bare or `toolkit.function` name always re-fetches its full definition and instructions.

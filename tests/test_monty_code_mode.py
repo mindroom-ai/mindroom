@@ -17,10 +17,12 @@ from pydantic import AliasChoices, Field, ValidationError
 from structlog.testing import capture_logs
 
 from mindroom import monty_runtime, secret_requests
+from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.agents import create_agent
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig
@@ -35,8 +37,9 @@ from mindroom.delegation.lifecycle import child_run_context, child_tool_runtime_
 from mindroom.delegation.state import DelegationChild
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, hook
 from mindroom.llm.events import ToolProgress
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, system_text
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.mcp.errors import MCPToolCallError
 from mindroom.message_target import MessageTarget
 from mindroom.redaction import REDACTED
@@ -46,7 +49,9 @@ from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.declarations import ToolCategory, ToolExecutionTarget, ToolFileAccess, ToolStatus
+from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT
 from mindroom.tool_system.metadata import get_tool_by_name
+from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import report_tool_progress, structured_result_requested
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import (
@@ -70,6 +75,7 @@ from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import _hook_plugin
 from tests.conftest import make_conversation_reader_mock, make_relation_lookup
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Mapping
@@ -239,6 +245,79 @@ async def _script_result(
 
 
 @pytest.mark.asyncio
+async def test_code_mode_only_calculator_is_discoverable_and_callable_only_in_monty(
+    authority: DetachedRequesterContext,
+) -> None:
+    """A real standard build admits the calculator in Monty, but never through a provider call or tool search."""
+    config = authority.config
+    config.agents["code"].tools = [
+        "code_mode",
+        {"calculator": {"defer": "code_mode"}},
+        {"sleep": {"defer": True}},
+    ]
+    args = {"action": "add", "a": 40, "b": 2}
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call("calculate", "direct", **args),
+                tool_call("tool_search", "search", query="calculator.calculate"),
+                tool_call("call_tool", "wrapped", name="calculator.calculate", arguments=args),
+            ),
+            calls(
+                tool_call(
+                    "code_mode",
+                    "script",
+                    code="""\
+assert search_tools('calculate', toolkit='calculator')[0]['function'] == 'calculate'
+assert describe_tool('calculator.calculate')['name'] == 'calculate'
+tool('calculator.calculate', action='add', a=40, b=2)
+""",
+                ),
+            ),
+            answer("done"),
+        ],
+    )
+    paths = authority.runtime_paths
+    build = create_agent(
+        "code",
+        config,
+        paths,
+        current_execution_identity(),
+        outside_matrix=True,
+        knowledge=None,
+        model=turn_model(config, paths, "code"),
+        provider=model,
+        plugins=config_plugins(config, paths),
+    )
+    run = replace(
+        context(),
+        user_id=authority.requester_id,
+        session=ConversationSession(session_id="session-1", kind="agent", owner_id="code"),
+    )
+    system = prompt_for_turn(build)
+    _, record = await collect(
+        run_agent(
+            replace(build.spec, system_messages=system),
+            [Message(role="user", content="Add forty and two")],
+            ctx=run,
+            hooks=LoopHooks(rewrite_tool_calls=resolve_call_tool_calls),
+            persist=None,
+            request_template=build.request_template,
+        ),
+    )
+
+    assert record.status is RunStatus.completed
+    assert "only through `code_mode` (use `search_tools()` and `describe_tool()`): calculator." in system_text(system)
+    assert build.request_template.deferred_tools.names == frozenset({"sleep", "read_tool_output"})
+    assert all("calculate" not in {tool.name for tool in request.tools} for request in model.requests)
+    assert _result(record, 0, error=True) == MISSING_TOOL_ERROR_TEXT
+    assert json.loads(_result(record, 1))["matches"] == []
+    assert "'calculator.calculate' was not called" in _result(record, 2)
+    assert '"result": 42.0' in _result(record, 3)
+    assert record.nested_tool_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_registered_native_composition_hides_intermediates(authority: DetachedRequesterContext) -> None:
     """Structured results stay in the guest; the inner dispatch uses native run identity, middleware, and connection."""
     opened = False
@@ -270,6 +349,7 @@ async def test_registered_native_composition_hides_intermediates(authority: Deta
     member_parent = replace(identity, agent_name="leader")
     with detached_authority_scope(authority, member_parent):
         model = _script("""\
+assert describe_tool('data.total')['instructions'] == ['Summarize the scores.']
 record = tool('data', 'read', toolkit='label1', function='label2')
 print(record['labels'])
 tool('data.total', scores=record['scores'])
@@ -277,7 +357,7 @@ tool('data.total', scores=record['scores'])
         events, record = await _run(
             model,
             authority,
-            replace(_data(), connect=connect),
+            replace(_data(), connect=connect, model_visible=False, guidance="Summarize the scores."),
             hooks=LoopHooks(tool_middleware=(middleware,)),
         )
     result = _result(record)

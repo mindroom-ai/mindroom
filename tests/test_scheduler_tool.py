@@ -659,6 +659,56 @@ def test_scheduled_call_helpers_hidden_without_schedulable_gated_tools(
     assert all(mw.__name__ != "bind_live_functions" for mw in build.tool_policy)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_include", [False, True], ids=["pruned", "forced-visible"])
+async def test_hidden_gated_tool_cannot_be_scheduled(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    explicit_include: bool,
+) -> None:
+    """A nested-only gated function cannot add scheduler helpers or be scheduled if the helper stays visible."""
+    config = _bind_runtime_paths(
+        Config(
+            agents={
+                "general": AgentConfig(
+                    display_name="General Agent",
+                    tools=[
+                        {"scheduler": {"include_tools": ["schedule_tool_call"]}} if explicit_include else "scheduler",
+                        {"calculator": {"defer": "code_mode"}},
+                    ],
+                    include_default_tools=False,
+                ),
+            },
+            models={"default": ModelConfig(provider="openai", id="test-model")},
+            tool_approval=ToolApprovalConfig(
+                rules=[ApprovalRuleConfig(match="calculate", action="require_approval")],
+            ),
+        ),
+    )
+    build = _build_agent(config, monkeypatch)
+
+    assert build.spec.functions["calculate"].gate is not None
+    schedule = build.spec.model_functions.get("schedule_tool_call")
+    if not explicit_include:
+        assert schedule is None
+        return
+    assert schedule is not None
+    with tool_runtime_context(_make_context(config)):
+        result = await run_tool_call(
+            schedule,
+            {
+                "tool_name": "calculate",
+                "arguments_json": '{"action": "add", "a": 2, "b": 3}',
+                "execute_at": "2030-01-02T09:00:00+00:00",
+                "description": "Add two and three",
+            },
+            ToolCallContext(run_id="run", session_id="session", call_id="call-1", user_id=None),
+            middleware=build.tool_policy,
+        )
+    assert result.status == "failed"
+    assert "`calculate` is not one of this agent's tools" in (result.failure_text or "")
+
+
 def test_scheduled_call_helpers_included_when_agent_has_policy_gated_tool(monkeypatch: pytest.MonkeyPatch) -> None:
     """An agent with a schedulable policy-gated tool automatically gets schedule_tool_call and run_scheduled_call."""
     config = _bind_runtime_paths(

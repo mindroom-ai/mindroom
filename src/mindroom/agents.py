@@ -268,6 +268,18 @@ class _AgentToolAssembly:
             function_name for deferred in self.deferred_toolkits for function_name in deferred.wire_function_names
         )
 
+    @property
+    def code_mode_only_toolkit_names(self) -> tuple[str, ...]:
+        """Return toolkits that offer functions only to nested execution, in offer order."""
+        return tuple(
+            dict.fromkeys(
+                function.registered_toolkit or entry.adapted.name
+                for entry in self.entries
+                if not entry.adapted.model_visible
+                for function in entry.adapted.functions
+            ),
+        )
+
 
 @dataclass(frozen=True)
 class _AgentRoleContext:
@@ -1036,7 +1048,7 @@ def _discoverable_functions(
     return tuple(
         function
         for entry in entries
-        if entry.deferral is None or portable_search_available
+        if entry.adapted.model_visible and (entry.deferral is None or portable_search_available)
         for function in entry.adapted.functions
     )
 
@@ -1239,6 +1251,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     # Only a top-level agent's own calls can become jobs: a nested subagent's run inside its parent's job, a minimal
     # agent's return to the CLI command that made them, and a voice call's finish inside the call's turn.
     sandboxed = worker_sandbox is not None
+    hide_code_mode_tools = not minimal_mode and not eager_deferred_tools
     calls_as_jobs = (
         background_tool_jobs_enabled(config, runtime_paths)
         and delegation_depth == 0
@@ -1321,7 +1334,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         return any(
             function.name == function.registered_toolkit == "code_mode"
             for entry in assembly.entries
-            if entry.deferral is None
+            if entry.adapted.model_visible and entry.deferral is None
             for function in entry.adapted.functions
         )
 
@@ -1407,7 +1420,10 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         tool_name = tool_entry.name
         deferral = None
         # initial deferred tools stay in the rendered prompt prefix as plain non-deferred tools.
-        if wire_deferred_tools and tool_entry.defer and not tool_entry.initial:
+        if tool_entry.defer == "code_mode":
+            if hide_code_mode_tools:
+                adapted = replace(adapted, instructions=None, model_visible=False)
+        elif wire_deferred_tools and tool_entry.defer is True and not tool_entry.initial:
             deferral, adapted = defer_entry(authored_name, adapted)
         announcement = computer_announcement_middleware(
             toolkit,
@@ -1548,7 +1564,10 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             agent_runtime.execution.worker_target,
         )
         has_schedulable_gated_tool = any(
-            _is_schedulable_gated_function(function) for entry in offered for function in entry.adapted.functions
+            _is_schedulable_gated_function(function)
+            for entry in offered
+            if entry.adapted.model_visible
+            for function in entry.adapted.functions
         ) or any(
             _deferred_entry_has_schedulable_gated_function(
                 entry,
@@ -1967,7 +1986,12 @@ _MEMORY_SEARCH_TOOL_NAME = "memory"
 
 
 def _offers_function(entries: Sequence[_ToolkitEntry], function_name: str) -> bool:
-    return any(function.name == function_name for entry in entries for function in entry.adapted.functions)
+    return any(
+        function.name == function_name
+        for entry in entries
+        if entry.adapted.model_visible
+        for function in entry.adapted.functions
+    )
 
 
 def _generated_entries(
@@ -2154,10 +2178,35 @@ def _create_sandbox_agent(
             ),
         ),
         history_settings=agent.history_settings,
-        tool_policy=bind_live_tools(spec.functions, tool_assembly.tool_middleware),
+        tool_policy=bind_live_tools(spec.model_functions, tool_assembly.tool_middleware),
         tool_jobs=tool_jobs,
         surface=surface,
     )
+
+
+def _append_tool_access_instructions(
+    instructions: list[str],
+    spec: AgentSpec,
+    code_mode_only_tools: tuple[str, ...],
+    *,
+    cli_shell: bool,
+) -> None:
+    """Tell the model which nested tool routes it can use in this build."""
+    if cli_shell:
+        instructions.append(STANDARD_CLI_NOTE)
+    if not code_mode_only_tools:
+        return
+    paths = []
+    if "code_mode" in spec.model_functions:
+        paths.append("`code_mode` (use `search_tools()` and `describe_tool()`)")
+    if cli_shell:
+        paths.append("`mindroom-agent python` in the shell" if paths else "`mindroom-agent` in the shell")
+    if paths:
+        instructions.append(
+            f"Discover and call these toolkits only through {' or '.join(paths)}: {', '.join(code_mode_only_tools)}.",
+        )
+    else:
+        logger.warning("code_mode_deferred_tools_unreachable", agent=spec.id, toolkits=list(code_mode_only_tools))
 
 
 @timed("system_prompt_assembly.agent_create")
@@ -2220,9 +2269,8 @@ def create_agent(
             passed through to delegated child agents.
         supports_native_tool_approval: Whether the caller can persist and resume
             confirmation pauses. Gated functions are hidden when false.
-        eager_deferred_tools: Whether to send deferred toolkits as ordinary tools instead of through `call_tool`,
-            for a runtime that exposes every tool from the start; models with native tool search keep native
-            deferral.
+        eager_deferred_tools: Whether to expose portable-search and Code Mode-only toolkits as ordinary tools from
+            the start, for runtimes such as voice calls. Models with native tool search keep `defer: true` deferral.
         agent_mode: Operating mode frozen by the response owner; standard by default.
         agent_cli_in_shell: Offer `mindroom-agent` inside standard shell commands when the shell can
             reach MindRoom; only callers that bind the response turn to the agent pass True.
@@ -2399,6 +2447,7 @@ def create_agent(
         model_id=provider.identity.id,
         deferred_tool_search=("portable" if deferred_tools.portable else "native") if deferred_names else None,
         deferred_tools=sorted(deferred_names),
+        code_mode_only_tools=list(tool_assembly.code_mode_only_toolkit_names),
     )
 
     instructions = _build_agent_instructions(
@@ -2440,9 +2489,6 @@ def create_agent(
         )
         else None
     )
-    if windowed_toolkits is not None:
-        instructions.append(STANDARD_CLI_NOTE)
-
     spec = AgentSpec(
         id=agent_name,
         name=agent_config.display_name,
@@ -2450,6 +2496,12 @@ def create_agent(
         system_messages=(),
         toolkits=tool_assembly.toolkits if windowed_toolkits is None else windowed_toolkits,
         max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
+    )
+    _append_tool_access_instructions(
+        instructions,
+        spec,
+        tool_assembly.code_mode_only_toolkit_names,
+        cli_shell=windowed_toolkits is not None,
     )
     prompt = PromptSpec(
         persona=persona_prompt,
@@ -2543,7 +2595,7 @@ def create_agent(
             ),
         ),
         history_settings=agent.history_settings,
-        tool_policy=bind_live_tools(spec.functions, tool_assembly.tool_middleware),
+        tool_policy=bind_live_tools(spec.model_functions, tool_assembly.tool_middleware),
         tool_jobs=tool_jobs,
         surface=surface,
     )

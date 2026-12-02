@@ -204,6 +204,8 @@ def _guest_definition(binding: PreparedAgentToolBinding) -> dict[str, object]:
     function = binding.function
     definition = replace(function.definition(), parameters=_guest_parameters(binding))
     result = {"toolkit": binding.key.toolkit, **tool_definition(definition)}
+    if binding.instructions:
+        result["instructions"] = list(binding.instructions)
     if function.output_schema is not None:
         result["output_schema"] = function.output_schema
     if function.returns is not None:

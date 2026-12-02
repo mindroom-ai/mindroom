@@ -49,6 +49,8 @@ def wrap_native_shell_window(toolkits: Sequence[AdaptedToolkit]) -> tuple[Adapte
     whether the agent lists `shell` or a preset brings it in.
     """
     for index, toolkit in enumerate(toolkits):
+        if not toolkit.model_visible:
+            continue
         for position, function in enumerate(toolkit.functions):
             if function.name != SHELL_FUNCTION:
                 continue

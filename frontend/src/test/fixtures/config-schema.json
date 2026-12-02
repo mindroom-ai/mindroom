@@ -6421,14 +6421,22 @@
           "type": "object"
         },
         "defer": {
+          "anyOf": [
+            {
+              "const": "code_mode",
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            }
+          ],
           "default": false,
-          "description": "Keep the tool's function definitions out of the model's context until the agent searches for them",
-          "title": "Defer",
-          "type": "boolean"
+          "description": "Use true for tool search, or \"code_mode\" to offer the tool only through Code Mode or mindroom-agent",
+          "title": "Defer"
         },
         "initial": {
           "default": false,
-          "description": "Send a deferred tool as an ordinary tool on every request; requires defer",
+          "description": "Send a deferred tool as an ordinary tool on every request; requires defer=true",
           "title": "Initial",
           "type": "boolean"
         }

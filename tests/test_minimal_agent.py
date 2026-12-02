@@ -718,7 +718,7 @@ async def test_real_response_requests_only_bash_after_deferred_call_and_history(
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         role="optional long role " * 500,
-        tools=["shell", "thread_model", {"calculator": {"defer": True}}, {"code_mode": {"defer": True}}],
+        tools=["shell", "thread_model", {"calculator": {"defer": "code_mode"}}, {"code_mode": {"defer": True}}],
         memory_backend="file",
     )
     persist_entity_accounts(runtime.config, runtime.runtime_paths)

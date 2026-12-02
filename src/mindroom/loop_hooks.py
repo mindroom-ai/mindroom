@@ -117,7 +117,7 @@ class HookTurn:
 
 def offered_tool_output_version(spec: AgentSpec) -> int:
     """Use the lookup hint only when the run offers the built-in lookup."""
-    lookup = spec.functions.get(READ_TOOL_OUTPUT_NAME)
+    lookup = spec.model_functions.get(READ_TOOL_OUTPUT_NAME)
     return (
         PRUNED_TOOL_OUTPUT_VERSION if lookup is not None and lookup.registered_toolkit == READ_TOOL_OUTPUT_NAME else 1
     )

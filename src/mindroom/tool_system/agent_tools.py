@@ -164,7 +164,7 @@ class AgentTools:
 
         ``deferred`` limits which authored deferred toolkits attach, and None attaches all of them; deferred toolkits
         marked ``initial`` always attach. ``room_tools`` keeps the toolkits that need a room, and ``portable_search``
-        adds the deferred-tool search when anything defers.
+        adds the deferred-tool search when a toolkit defers to tool search.
         Which candidates a build actually offers also depends on filters and construction, which the build owns.
         """
         deferred_entries = [entry for entry in self._available_authored() if entry.defer]
@@ -187,7 +187,7 @@ class AgentTools:
             for entry in self._visible_authored(attached)
         ]
         injected = list(self.facts.injected)
-        if portable_search and deferred_names:
+        if portable_search and any(entry.defer is True for entry in deferred_entries):
             injected.append("dynamic_tools")
         names = [entry.name for entry in entries]
         for tool_name in injected:

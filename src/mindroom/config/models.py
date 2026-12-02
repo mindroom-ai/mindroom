@@ -52,6 +52,9 @@ from mindroom.model_defaults import OPENAI_EMBEDDING_SMALL
 from mindroom.providers.names import PROVIDER_ROUTES, provider_route
 from mindroom.tool_system.worker_routing import WorkerScope  # noqa: TC001
 
+FileAccess = Literal["workspace", "unrestricted"]
+ToolDeferMode = Literal["code_mode"] | bool
+
 
 @dataclass(frozen=True)
 class EffectiveToolConfig:
@@ -59,13 +62,12 @@ class EffectiveToolConfig:
 
     name: str
     tool_config_overrides: dict[str, object]
-    defer: bool = False
+    defer: ToolDeferMode = False
     initial: bool = False
     authored_order: int = 0
     authored_name: str | None = None
 
 
-FileAccess = Literal["workspace", "unrestricted"]
 _LargeMessageStrategy = Literal["sidecar", "split"]
 _DEFAULT_DEFAULT_TOOLS = ("scheduler",)
 _TOOL_CONFIG_CONTROL_KEYS = frozenset({"defer", "initial"})
@@ -307,13 +309,13 @@ class ToolConfigEntry(BaseModel):
         default_factory=dict,
         description="Values for the tool's override fields; defaults.tools entries apply them to every agent",
     )
-    defer: bool = Field(
+    defer: ToolDeferMode = Field(
         default=False,
-        description="Keep the tool's function definitions out of the model's context until the agent searches for them",
+        description='Use true for tool search, or "code_mode" to offer the tool only through Code Mode or mindroom-agent',
     )
     initial: bool = Field(
         default=False,
-        description="Send a deferred tool as an ordinary tool on every request; requires defer",
+        description="Send a deferred tool as an ordinary tool on every request; requires defer=true",
     )
     # Every name this entry's layer authored it under when one is an alias, so no spelling is read as another's layer.
     _spellings: tuple[str, ...] = PrivateAttr(default=())
@@ -361,10 +363,13 @@ class ToolConfigEntry(BaseModel):
 
     @model_validator(mode="after")
     def validate_lazy_flags(self) -> Self:
-        """Reject lazy-loading flags, even false ones, on tools that cannot be deferred, and initial without defer."""
+        """Reject flags on non-deferable tools, self-deferral through Code Mode, and initial without defer=true."""
         if self.model_fields_set & _TOOL_CONFIG_CONTROL_KEYS and (reason := lazy_loading_prohibited_reason(self.name)):
             raise ValueError(reason)
-        if self.initial and not self.defer:
+        if self.defer == "code_mode" and canonical_tool_name(self.name) == "code_mode":
+            msg = "'code_mode' cannot use defer='code_mode'"
+            raise ValueError(msg)
+        if self.initial and self.defer is not True:
             msg = "Tool entry initial=true requires defer=true"
             raise ValueError(msg)
         return self

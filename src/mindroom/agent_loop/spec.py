@@ -25,8 +25,8 @@ class AgentSpec:
     ``id`` and ``name`` are stored on every run as ``agent_id`` and ``agent_name``. ``system_messages`` are the rendered
     prompt the loop sends first, the stable part before the turn part (``prompt.render_system_messages``), and empty for
     an agent without one. ``toolkits`` offer each function name once, as the agent's build resolved them
-    (``offered_toolkits``), and ``functions`` holds those functions by name in offer order. ``max_tool_calls_per_turn``
-    bounds the tool calls of one run, and with it the model requests.
+    (``offered_toolkits``). ``functions`` indexes all of them by name in offer order; ``model_functions`` excludes
+    nested-only functions. ``max_tool_calls_per_turn`` bounds the tool calls of one run, and with it the model requests.
     """
 
     id: str
@@ -36,17 +36,22 @@ class AgentSpec:
     toolkits: tuple[AdaptedToolkit, ...]
     max_tool_calls_per_turn: int | None = None
     functions: Mapping[str, ToolFunction] = field(init=False, repr=False, compare=False)
+    model_functions: Mapping[str, ToolFunction] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Index the functions the toolkits offer by name, refusing a name two of them offer."""
         functions: dict[str, ToolFunction] = {}
+        model_functions: dict[str, ToolFunction] = {}
         for toolkit in self.toolkits:
             for function in toolkit.functions:
                 if function.name in functions:
                     msg = f"Agent {self.id!r} is offered two functions named {function.name!r}"
                     raise ValueError(msg)
                 functions[function.name] = function
+                if toolkit.model_visible:
+                    model_functions[function.name] = function
         object.__setattr__(self, "functions", functions)
+        object.__setattr__(self, "model_functions", model_functions)
 
 
 @dataclass(frozen=True, slots=True)

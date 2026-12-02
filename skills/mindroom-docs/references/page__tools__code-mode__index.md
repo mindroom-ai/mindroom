@@ -181,3 +181,10 @@ Discover tools with `list_tools()`, `search_tools()`, or `describe_tool()`, call
 Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct shell or filesystem access.
 The guest catalog excludes the `shell` and `filesystem` toolkits, approval-gated tools, and tools that wait for human input.
 Nested calls leave summaries in history, not their arguments or raw results.
+
+### Keep Toolkit Schemas Out Of Standard Requests
+
+Set [`defer: "code_mode"`](https://docs.mindroom.chat/tools/dynamic-tools/#configuration) on a toolkit to keep it out of standard-mode requests and both kinds of tool search, including `call_tool`.
+For example, `tools: [code_mode, {calculator: {defer: "code_mode"}}]` lets the agent discover and call `calculator` inside a Code Mode snippet without a top-level `calculate` tool.
+With an eligible standard-mode shell or in CLI-enabled minimal mode, `mindroom-agent` can also discover and call these toolkits.
+If neither route is available, the toolkit stays hidden in standard mode; each route still applies its existing eligibility and approval rules.
