@@ -423,6 +423,13 @@ def _config_with_available_plugins(
     return config.model_copy(update={"plugins": available_plugins})
 
 
+def require_non_root_dedicated_worker(runtime_paths: RuntimePaths) -> None:
+    """Reject root dedicated runners before loading their configuration or plugins."""
+    if sandbox_exec.runner_uses_dedicated_worker(runtime_paths) and os.name == "posix" and os.geteuid() == 0:
+        msg = "Dedicated workers require a non-root effective user."
+        raise RuntimeError(msg)
+
+
 def load_config_from_startup_runtime() -> tuple[RuntimePaths, Config]:
     """Read the sandbox runner runtime context from explicit startup payload.
 
@@ -432,6 +439,7 @@ def load_config_from_startup_runtime() -> tuple[RuntimePaths, Config]:
     """
     startup_runtime_paths, tool_validation_snapshot = _startup_runtime_payload_from_env()
     runtime_paths = _committed_startup_runtime_paths(startup_runtime_paths)
+    require_non_root_dedicated_worker(runtime_paths)
     return runtime_paths, _runtime_config_or_empty(runtime_paths, tool_validation_snapshot=tool_validation_snapshot)
 
 
@@ -444,6 +452,7 @@ def initialize_sandbox_runner_app(
     sandbox_mount: _PinnedSandboxMount | None = None,
 ) -> None:
     """Attach one explicit runtime context to a sandbox-runner app instance."""
+    require_non_root_dedicated_worker(runtime_paths)
     if sandbox_mount is not None:
         _verify_pinned_sandbox_mount(sandbox_mount)
     committed_config = config or _runtime_config_or_empty(runtime_paths)

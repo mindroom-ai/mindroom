@@ -188,16 +188,24 @@ Coming from OpenClaw? MindRoom reads OpenClaw workspace files and skills; see [I
 
 # Showcase
 
-Every video on this page is a recording of MindRoom Chat talking to a MindRoom backend.
-The launch film and the dark-only clips use live model answers from a fictional lab; the older light and dark recordings use scripted model responses and external services so each one is repeatable.
+Every video on this page is a recording of the real MindRoom Chat app in a fictional lab.
+The "What it is" film is cut from scripted takes, so each one is repeatable; the launch film and the dark-only clips use live model answers from a MindRoom backend; the older light and dark recordings use scripted model responses and external services.
 In every recording, the rooms, threads, approvals, streaming, and tool traces are MindRoom's own.
 Most videos come in a light and a dark recording to match your color scheme; the rest are dark only and look the same in both.
 
 ## Films
 
+=== "What it is · 58 s"
+
+    People and agents in one room, every agent thread on one board, a model per room, 150+ tools, a call with an agent, your phone, and two people's agents agreeing on a meeting across servers, as in the README.
+
+    <video controls playsinline preload="none" poster="https://github.com/user-attachments/assets/4b5236a2-2423-4496-836b-199138c61d6a" aria-label="What it is: people and agents in one room, the thread board, a model per room, tools, a call, the phone app, and two agents agreeing on a meeting across servers" style="width: 100%">
+      <source src="https://github.com/user-attachments/assets/25e95014-53e3-413c-8258-e34632032165" type="video/mp4">
+    </video>
+
 === "Launch film · 71 s"
 
-    A launch planner canvas, an answer without a mention, two subagents at once, an encrypted room, and two people's agents agreeing on a meeting, as in the README.
+    A launch planner canvas, an answer without a mention, two subagents at once, an encrypted room, and two people's agents agreeing on a meeting.
 
     <video controls playsinline preload="none" poster="https://github.com/user-attachments/assets/0735fde1-e329-4961-8047-4806d6554567" aria-label="Launch film: a launch planner canvas, an answer without a mention, two subagents, an encrypted room, and two agents agreeing on a meeting" style="width: 100%">
       <source src="https://github.com/user-attachments/assets/dc4009a5-fb1d-41da-bfc3-4b265ef0291a" type="video/mp4">
@@ -1708,7 +1716,9 @@ Use `ai_policy: {default: any, tool_tags: {gemini: [approved-cloud]}}` to tag AI
 
 This is an execution policy, not a data isolation boundary: another authorized agent reading Matrix history or a completed job or workflow report uses its own live zone.
 Zones don't label, redact, or filter saved data and don't track the ancestry of persisted jobs or histories; for strict data isolation use a separate room or instance.
-Call speech transport, router judgments, voice-message STT and voice intelligence, call-transcript notes, room topics, and shared background knowledge-base refreshes use global `ai_policy` only.
+Inbound Matrix voice messages apply the intersection of the zones of all agents and teams available to the sender in the room as well as global `ai_policy`.
+If `voice.stt` is blocked, the voice message is not processed; if only `voice.intelligence.model` is blocked, MindRoom uses the raw transcript.
+Call speech transport, router judgments, composer dictation, call-transcript notes, room topics, and shared background knowledge-base refreshes use global `ai_policy` only.
 Agent turns and tools inside a call still use the agent's zone.
 
 ## Splitting the Configuration Into Multiple Files
@@ -2177,7 +2187,8 @@ List these only if you trust everyone whose messages the agent hears.
 
 MindRoom holds a silent turn to a few lines of its own:
 
-- Config load refuses `matrix_message`, presets, and the tools a contact turn never offers: `contacts`, `delegate`, `agent_manager`, `self_config`, `config_manager`, `workflow` (and its deprecated alias `dynamic_workflow`), `claude_agent`, `skill_manage`, `dynamic_tools`, and `matrix_user`.
+- Config load refuses `matrix_message`, presets, and the tools a contact turn never offers: `contacts`, `delegate`, `agent_manager`, `self_config`, `config_manager`, `workflow`, `claude_agent`, `skill_manage`, `dynamic_tools`, and `matrix_user`.
+- Remove any `dynamic_workflow` entry from `listen.tools`: the [retired toolkit](https://docs.mindroom.chat/tools/workflows/#moving-from-dynamic-workflows) fails config load and has no replacement for silent turns.
 - The turn's tool context carries `listen.tools`, so a tool that builds its own catalog from it, such as the functions a `script` may call, offers nothing outside the list.
 - No call may save its result to a file with `mindroom_output_path`, so a tool that writes no files of its own, such as `react`, cannot overwrite one.
 - A shell in a silent turn does not offer `mindroom-agent`, because no requester owns a grant for it.
@@ -3934,7 +3945,8 @@ Read one with matrix_message(action="read", thread_id="...") if it bears on this
 
 Each line has the thread's title (its current summary title, else the first line of its first message), who wrote there by display name, how many new messages and when the last one came, and whether the agent itself replied there.
 The note never quotes messages beyond the title, never lists the current thread or another room's threads, and lists only messages the agent's own Matrix account received in that room.
-The agent decides from the note whether to read a thread with `matrix_message`, so the note appears only for agents that have the `matrix_message` tool.
+The agent decides from the note whether to read a thread with `matrix_message`.
+The note appears only when the turn offers `matrix_message` directly or through tool search, not when it is configured with `defer: "code_mode"`.
 
 ```yaml
 defaults:
@@ -9134,7 +9146,8 @@ Rules, tools, the judge, the message policy, and `defaults.max_consecutive_agent
 | `remote_agents` | list of Matrix IDs | `[]` | Exact or wildcard Matrix IDs of agents of other MindRoom deployments that this agent may ask and be asked by; `[]` keeps contacts within this deployment (see [Contacts With Other Deployments](#contacts-with-other-deployments)) |
 
 `tools` names the agent's own toolkits, never function names.
-It cannot include `contacts`, `delegate`, `agent_manager`, `self_config`, `config_manager`, `workflow` (and its deprecated alias `dynamic_workflow`), `claude_agent`, `skill_manage`, `dynamic_tools`, or `matrix_user`, which fail validation with `contacts.tools may not include <tool>`.
+It cannot include `contacts`, `delegate`, `agent_manager`, `self_config`, `config_manager`, `workflow`, `claude_agent`, `skill_manage`, `dynamic_tools`, or `matrix_user`, which fail validation with `contacts.tools may not include <tool>`.
+Remove any `dynamic_workflow` entry from `contacts.tools`: the [retired toolkit](https://docs.mindroom.chat/tools/workflows/#moving-from-dynamic-workflows) fails config load and has no replacement for contact turns.
 Tools that need the room they run in, such as `scheduler`, `todo`, `attachments`, `script`, and the other `matrix_*` and `thread_*` tools, are never offered in contact turns even when listed; `matrix_message` is the only one a contact turn gets.
 Changes to `contacts` apply from the agent's next turn without a restart.
 MindRoom warns at startup or config reload when an agent has `contacts.rules` but no judge; set `judgment: disabled` to opt out intentionally and silence the warning.
@@ -9293,7 +9306,7 @@ Run `./bridge.py --help` there for every command and option.
 3. Register the bridge with the homeserver:
    - **Synapse:** `register` adds `/data/bridges/<type>/registration.yaml` to `app_service_config_files` in Synapse's `homeserver.yaml`, but you must place the generated registration file at that path in the Synapse container yourself.
      Make that copy readable only by the Synapse container's user (UID 1000), then restart Synapse with `./deploy.py restart <name> --only-matrix`.
-   - **Tuwunel:** follow the admin-room steps that `register` prints, or run `./bridge.py register-with-matrix <type> --instance <name>`.
+   - **Tuwunel:** [grant your own Matrix account server admin](https://github.com/mindroom-ai/mindroom/blob/main/local/instances/deploy/README.md#tuwunel-server-admins), then follow the admin-room steps that `register` prints.
 4. Start the bridge with `./bridge.py start <type> --instance <name>`.
 5. Check it with `./bridge.py status --instance <name>` and `./bridge.py logs <type> --instance <name>`.
 
@@ -9949,7 +9962,7 @@ Use them for agents with many optional tools.
 
 | Field | Type | Default | Effect |
 | --- | --- | --- | --- |
-| `defer` | bool | `false` | Keep the tool's function definitions out of the model's context until the agent searches for them. |
+| `defer` | bool or `"code_mode"` | `false` | Use `true` for tool search, or `"code_mode"` to offer the toolkit only through [Code Mode or `mindroom-agent`](https://docs.mindroom.chat/tools/code-mode/#keep-toolkit-schemas-out-of-standard-requests). |
 | `initial` | bool | `false` | Send a deferred tool as an ordinary tool on every request; requires `defer: true`. |
 
 A tool with neither flag is eager and appears in every request.
@@ -9972,6 +9985,7 @@ agents:
 These configurations fail validation:
 
 - `initial: true` without `defer: true` fails with `Tool entry initial=true requires defer=true`.
+- The `code_mode` toolkit itself cannot use `defer: "code_mode"`.
 - Deferral is per agent, so `defaults.tools` entries reject both flags with `defaults.tools does not support defer or initial flags: <tools>`.
 - Presets such as [`openclaw_compat`](https://docs.mindroom.chat/openclaw/) cannot be deferred; set the flags on the individual member tools instead.
 - The control-plane tools `agent_manager`, `contacts`, `delegate`, `dynamic_tools`, and `self_config` cannot be deferred and fail with `'<tool>' is a control-plane tool and cannot be deferred; defer/initial are only valid on runtime tools.`
@@ -9993,8 +10007,8 @@ Deferred tools keep their toolkit and function instructions.
 
 ## MindRoom Tool Search
 
-On every other model, an agent with at least one deferred tool gets the `dynamic_tools` toolkit, with `tool_search(query, max_results)` and `call_tool(name, arguments)`.
-Voice calls and subagent personas with their own tool list send deferred tools as ordinary tools instead.
+On every other model, an agent with a tool deferred to search (`defer: true`) gets the `dynamic_tools` toolkit, with `tool_search(query, max_results)` and `call_tool(name, arguments)`.
+Voice calls and turns with an explicit tool list can load `defer: true` toolkits up front instead; `defer: "code_mode"` toolkits stay out of direct calls.
 The system prompt lists the deferred toolkits with their descriptions.
 `tool_search` ranks function names, toolkit names, descriptions, and parameter names with BM25, and returns the full definitions of up to `max_results` functions (default 5, at most 20) with the instructions they and their toolkit would otherwise add to the system prompt.
 Within a single model run, repeat keyword searches return compact `already_returned: true` stubs for functions already shown earlier in that run and omit duplicate toolkit instructions; searching by a function's exact bare or `toolkit.function` name always re-fetches its full definition and instructions.
@@ -10194,6 +10208,16 @@ The guest catalog excludes the `shell` and `filesystem` toolkits, approval-gated
 An in-memory JSON-serializable `state` dict persists across calls within the current turn and resets when the turn finishes or pauses for approval (pass `reset_state=True` to start a call with an empty dict).
 Media returned by successful inner tool calls attaches natively to the `code_mode` result.
 Nested calls leave summaries in history, not their arguments or raw results.
+
+### Keep Toolkit Schemas Out Of Standard Requests
+
+Set [`defer: "code_mode"`](https://docs.mindroom.chat/tools/dynamic-tools/#configuration) on a toolkit to keep it out of standard-mode requests and both kinds of tool search, including `call_tool`.
+For example, `tools: [code_mode, {calculator: {defer: "code_mode"}}]` lets the agent discover and call `calculator` inside a Code Mode snippet without a top-level `calculate` tool.
+With an eligible standard-mode shell or in CLI-enabled minimal mode, `mindroom-agent` can also discover and call these toolkits.
+Both routes apply their own eligibility and approval rules; if neither route can reach the toolkit, the agent cannot use it in that turn.
+Voice calls, sandboxed subagents, and turns with an explicit tool list do not expose these toolkits directly.
+[Contact turns](https://docs.mindroom.chat/agent-contacts/) require direct `matrix_message` access, so set `defer: false` or `defer: true` on that agent's `matrix_message` entry instead of `defer: "code_mode"`.
+Use this setting to reduce request size, not to restrict access.
 
 # Minimal Agent Mode
 
@@ -11362,8 +11386,10 @@ Its description is the first line of its module docstring, and an optional top-l
 
 ## Moving From Dynamic Workflows
 
-`dynamic_workflow` is now a deprecated alias for `workflow` (any legacy `allowed_tools` option is ignored because a workflow inherits its caller's tools).
-The old Dynamic Workflows YAML engine has been removed; rewrite any YAML workflow you want to keep as a Python script with `def main(args):` under `workflows/<name>.py` and rename `dynamic_workflow` to `workflow` in your config.
+The Dynamic Workflows YAML engine was removed, and configs that still list `dynamic_workflow` fail to load with migration guidance.
+Remove the old entry and explicitly add `workflow` only if you intend to let the agent execute arbitrary Python.
+The legacy `allowed_tools` setting no longer applies because a workflow inherits its caller's tools.
+Rewrite any YAML workflows you want to keep as Python scripts with `def main(args):` under `workflows/<name>.py`, and review your `tool_approval` rules for `workflow_read` and `workflow_write`.
 
 - Old Dynamic Workflow runs and revisions are no longer queryable, while previously published public report links remain usable if their artifacts still exist.
 
@@ -11604,14 +11630,15 @@ If the sandbox cannot start, the browser call fails instead of running unsandbox
 ### Docker
 
 `MINDROOM_DOCKER_WORKER_SECURITY_POLICY` accepts `runtime_default` (the default) or `computer`.
-`computer` drops all Linux capabilities, sets `no-new-privileges`, and applies a packaged seccomp profile that adds only the namespace and `chroot` operations Chromium's sandbox needs to Docker's default policy.
-It applies to every dedicated Docker worker, whether or not Computer is enabled or the agent uses a browser.
+All dedicated Docker workers drop all Linux capabilities (`cap_drop=ALL`), set `no-new-privileges`, and use a runtime-scoped bridge with direct container-to-container traffic disabled.
+`computer` additionally applies a packaged seccomp profile that adds only the namespace and `chroot` operations Chromium's sandbox needs to Docker's default policy.
+The selected profile applies to the whole Docker worker pool, whether or not an agent uses a browser.
 Changing the policy replaces existing workers.
 
 Configuration fails with `MINDROOM_WORKER_COMPUTER_ENABLED=true requires MINDROOM_DOCKER_WORKER_SECURITY_POLICY=computer.` when Computer is enabled under `runtime_default`.
-Computer workers must also run as a non-root user.
-`MINDROOM_DOCKER_WORKER_USER=root` or UID 0, including a runtime that itself runs as root and passes its UID to workers, fails configuration, and a worker that starts as root refuses requests.
-An empty `MINDROOM_DOCKER_WORKER_USER` uses the image's default user.
+Dedicated workers must run as a non-root user under either policy.
+`MINDROOM_DOCKER_WORKER_USER=root` or UID 0, including an inherited UID 0 from the primary, fails configuration.
+An empty `MINDROOM_DOCKER_WORKER_USER` uses the image's default user; the dedicated runner refuses to start if that user is root.
 
 With gVisor as the worker runtime (`MINDROOM_DOCKER_WORKER_RUNTIME=runsc`), Computer needs gVisor 20261005 or later, because gVisor 20260406 crashes Chromium's page loads.
 By default, gVisor does not apply the `computer` seccomp profile inside its sandbox.
@@ -16629,8 +16656,9 @@ A Slack watch delivers only while all of these hold, so someone else never reads
 | `room members could not be checked` | Try again when the homeserver answers. |
 
 Security: Slack text comes from other people, so during a turn started by a Slack trigger (`event_source:slack`), `slack_send` and `slack_manage` refuse with `Ask me in a new message to post to Slack`, and `triggers_write` actions (`subscribe_event`, `update`, `set_enabled`, `delete`, etc.) refuse with `Ask me in a new message to change your triggers.`.
-A new message from the owner in the same thread can post or change triggers normally.
-Work that turn schedules or delegates still runs as the owner, so add the [approval](#approval) rules below to keep Slack writes behind a person's approval.
+The turn also cannot change or run scheduled tasks with `scheduler` or mint callbacks with `callback_manager`.
+Delegated children and automatic follow-ups to background jobs keep these restrictions; a new message from the owner in the same thread can use these tools normally.
+Use the [approval](#approval) rules below if Slack writes should also require approval outside watch turns.
 
 ## MCP
 
@@ -17299,7 +17327,6 @@ These built-in tools let an agent hand tasks to other agents, publish reports th
 ## Tools On This Page
 
 - [`delegate`](#delegate) - Run a configured agent as a fresh subagent and wait for its answer.
-- [`dynamic_workflow`](#dynamic_workflow) - Deprecated alias for [`workflow`](https://docs.mindroom.chat/tools/workflows/#moving-from-dynamic-workflows).
 - [`report_publishing`](#report_publishing) - Publish workflow reports or workspace static sites through revocable public links.
 - [`config_manager`](#config_manager) - Inspect and patch the full configuration, and create, update, or validate agents and teams.
 - [`self_config`](#self_config) - Let an agent read and update only its own configuration.
@@ -17712,10 +17739,7 @@ The configured large-output policy can save long text to a file before that limi
 
 ## [`dynamic_workflow`]
 
-`dynamic_workflow` is a deprecated alias for [`workflow`](https://docs.mindroom.chat/tools/workflows/#moving-from-dynamic-workflows).
-The old Dynamic Workflows YAML engine has been removed; existing configs that still list `dynamic_workflow` automatically load `workflow` and log a one-line deprecation warning.
-Any legacy `allowed_tools` setting under `dynamic_workflow` is ignored because a `workflow` run inherits its caller's tools.
-Rename `dynamic_workflow` to `workflow` in `config.yaml` and write Python workflows under `workflows/<name>.py`.
+`dynamic_workflow` was removed, and configs that still list it fail to load with [migration guidance](https://docs.mindroom.chat/tools/workflows/#moving-from-dynamic-workflows).
 
 ## [`report_publishing`]
 
@@ -19589,7 +19613,7 @@ A user service can use a connected account only in a personal scope, and its pla
 `restrict_to_rules` is not a network boundary: under `passthrough` a worker can reach the same server by IP address through a tunnel the broker does not intercept, which carries no credential, so the real boundary stays the token's own permissions on the upstream side.
 The risks the broker cannot prevent (code in the primary process, write access to the config, agents with the `egress_credentials` tool acting with their scope's full keys and allowed accounts, hosts that echo requests, wildcard rules on shared hosting domains, keys that can create other keys, and shared workspaces on `user` and `user_agent` agents that are not `private`) are listed in [What the broker cannot protect against](https://docs.mindroom.chat/deployment/egress-broker/#what-the-broker-cannot-protect-against).
 
-The egress broker listener (when `MINDROOM_EGRESS_BROKER_PORT` is set) is a worker-reachable primary runtime surface: workers must reach it to make brokered requests, so it must be accessible from the worker network (Docker `docker0` interface or the Kubernetes broker Service).
+The egress broker listener (when `MINDROOM_EGRESS_BROKER_PORT` is set) is a worker-reachable primary runtime surface: workers must reach it to make brokered requests, so it must be accessible from the worker network (the runtime's Docker worker bridge or the Kubernetes broker Service).
 The hosted `static_runner` sidecar shares the primary pod's network instead, so there the broker binds only loopback (`127.0.0.1`) and is reachable from no other pod.
 The broker port must not be published beyond the worker network, because a leaked token could otherwise be used from arbitrary network locations until it expires; expired tokens get 407.
 Firewall rules and network policies confine the broker port to worker-originated connections only.
@@ -19838,6 +19862,9 @@ Such a page can also replace the saved token, so later calls go out as the accou
 The route's own log lines name the method, the path's kind (such as `/repos/{owner}/{repo}/pulls`), and GitHub's status, never the token or a body; httpx and httpcore may log the full URL, including the repository and query, as they do for every outbound call.
 `github_pr` reactive triggers created with `triggers_write(action="watch_pr", ...)`—whether poll-backed or webhook-nudged—reuse the same owner-scoped credential resolution on the primary: they authenticate with the trigger owner's own `github_user_token` or GitHub App OAuth connection—never another user's credentials or a process environment token—fail closed when a saved personal access token is unreadable, and fall back to anonymous public requests only when neither is configured.
 Their outbound ETag REST polls stay pinned to `https://api.github.com` with at most 3 same-host redirects (no userinfo or non-default port), webhook-nudged watches recheck their bound webhook source grant fail-closed without falling back to periodic polling, and observed PR facts are delivered inside `<untrusted_event_data>` boundaries only to Matrix rooms and agents the trigger owner is authorized to address.
+Background-job follow-ups keep the watch restrictions of the jobs that prompted them, even when a replay runs after those jobs were collected.
+Slack provenance takes precedence when jobs are combined, and distinct watch sources fail closed on the same-thread GitHub `watch_pr` exception.
+The exception requires GitHub verification recorded before queueing and an authorized YAML GitHub source at delivery and tool use, so changing a source's kind cannot upgrade queued events or older turns.
 
 A plugin's `origin_module` router answers every request on its hosts, `<label>.<plugin>.<MINDROOM_PLUGIN_ORIGIN_DOMAIN>`, on the listener `MINDROOM_PLUGIN_ORIGIN_PORT` turns on, beside the API; MindRoom adds no authentication there, only the API's request body limit, so the plugin's router decides who sees each page, and a plugin reaches only hosts with its own name, which comes from the host, never from the request's path or query.
 Each host is an origin of its own, so its pages share no origin with the dashboard, the API's client routes, or another plugin's hosts; they do share a site with every other host of the domain, which is why the docs put the domain on a registrable domain of its own, and MindRoom's cookie-authenticated API changes require the API's own `Origin`.
@@ -20018,7 +20045,8 @@ Do not report or "fix" these; they are deliberate.
 - A Slack message wakes a project agent as the MindRoom account that its author's confirmed Slack email maps to through `slack.email_domain` and `slack.matrix_user_id_template`, still subject to the agent's `access`, so whoever can set that email on a full member account of the workspace can act as that MindRoom account; guests, bots, other workspaces, and emails that map to one of MindRoom's own accounts or to a configured `bot_accounts` entry never map.
   Slack text is delivered as a fenced block that is never parsed for Matrix mentions, so it cannot wake other agents.
   Only messages in the agent's listed channels wake it, and only while Slack confirms at that moment that the app is still a member there, never in a direct message.
-- A personal Slack watch delivers only into a room where the owner is the only human, nobody is invited, and people who join later cannot read earlier messages; the turn runs as the owner, and the toolkit refuses Slack writes in it, but work that turn schedules or delegates still runs as the owner, so `tool_approval` rules for Slack's write functions (`slack_send` and `slack_manage`) are the boundary for those.
+- A personal Slack watch delivers only into a room where the owner is the only human, nobody is invited, and people who join later cannot read earlier messages; the turn runs as the owner, and the toolkit refuses Slack writes in it.
+  Delegated children and automatic background-job follow-ups inherit the watch restrictions on Slack writes, trigger changes, scheduled work, and callback minting.
 - The MCP gateway runs an agent's tools without its instructions, so it withholds agents whose worker scope is `shared` or unset unless `mcp_gateway_shared_credentials` opts one in; an opted-in agent's users can call its tools directly with its shared accounts and worker, and the shared workspace and browser profiles of a non-private `user` or `user_agent` agent stay reachable through the gateway as they are in chat.
 
 ## Reviewing security findings
@@ -23454,6 +23482,9 @@ triggers:
       allowed_events:
         - pull_request
         - pull_request_review
+        - pull_request_review_comment
+        - issue_comment
+        - check_run
         - check_suite
         - release
         - issues
@@ -23756,6 +23787,9 @@ triggers:
       allowed_events:
         - pull_request
         - pull_request_review
+        - pull_request_review_comment
+        - issue_comment
+        - check_run
         - check_suite
         - release
         - issues
@@ -23764,6 +23798,8 @@ triggers:
         - "@alice:example.org"
       max_body_bytes: 262144
 ```
+
+Subscribe to the same events in GitHub's webhook delivery settings; `allowed_events` only controls what MindRoom accepts.
 
 | Field | Default | Valid values | Meaning |
 | --- | --- | --- | --- |
@@ -23965,9 +24001,18 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
     Webhook-backed watches do not poll while idle and check the PR immediately when an in-scope webhook other than `ping` arrives for `repo`.
     Later revocation fails closed without falling back to periodic polling.
   - **`"poll"`:** Selected at creation when no covering webhook source exists and `triggers.github_pr_polling_enabled` is `true` (interval clamped to `min_github_pr_poll_interval_seconds..86400`, default `300s`).
+    If an authorized source covers the repository but lacks required events, the success result includes `webhook_fallback_hint`; when polling is disabled, the error includes the same hint.
 - **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one all-green notification when every Check Run passes); legacy GitHub Commit Statuses are not tracked.
 - **Auth modes (`auth_mode`):** Uses the watch owner's connected GitHub credentials (`"app"` or `"token"`), falling back to `"anonymous"` only when no owner credentials exist. Unreadable owner credential stores fail closed and never downgrade to anonymous requests.
 - **Auto-disable (`pr_closed`):** When `auto_disable_on_close=True` (default), closing or merging the PR disables the watch with `disabled_reason="pr_closed"` once any terminal firing settles (or immediately if close/merge is not subscribed). Retired `pr_closed` watches do not consume `max_reactive_triggers_per_owner` or `max_github_pr_watches_per_owner`, and re-enabling enforces both quotas and silently re-seeds the checkpoint.
+
+External event-source watch turns cannot change triggers, create or change scheduled tasks, run pre-approved scheduled calls, or mint callbacks; they can still list schedules.
+The exception is `watch_pr` in a non-delegated turn from a configured GitHub event source the requester may subscribe to: the repository must be on that source's allowlist, the watch must stay with the current agent in the same room and thread, expire within 720 hours, and auto-disable on close.
+Leave `target_thread_id` unset or use the current thread's root event ID, not a reply event ID.
+Both webhook and poll deliveries from `watch_pr` are leaf watch turns (`github_pr:*`), so they cannot create another watch.
+Delegated children, including workflow agent turns, keep the write restrictions and cannot use the GitHub exception.
+Automatic follow-ups to background jobs keep watch restrictions, even when they also report jobs from a human turn; jobs from distinct watch sources do not inherit the GitHub exception.
+Scripts and workflows started or resumed from a watch turn also keep its write restrictions, without the GitHub exception; read-only trigger and schedule calls remain available if granted.
 
 ## Sending Events
 
@@ -26159,7 +26204,12 @@ Unsupported resources or oversized results produce a tool error.
   Shared `static_runner` sidecars and the Compose runner keep a writable image.
 - Kubernetes worker containers drop all capabilities, disable privilege escalation, and use the pod's `RuntimeDefault` seccomp profile.
   Runtimes that block Chromium's namespace sandbox need the profile described in [Worker Computer](https://docs.mindroom.chat/tools/worker-computer/#browser-and-container-sandboxing).
-- Dedicated Docker workers can use the hardened `MINDROOM_DOCKER_WORKER_SECURITY_POLICY=computer`, which Worker Computer requires; see [Browser and container sandboxing](https://docs.mindroom.chat/tools/worker-computer/#browser-and-container-sandboxing).
+- All dedicated Docker workers drop all Linux capabilities (`cap_drop=ALL`) and set `no-new-privileges`.
+  They share one bridge per runtime with direct container-to-container traffic disabled; the primary still uses published ports.
+  If your host firewall only allows workers through `docker0`, update it to allow the [stable worker bridge interface](https://docs.mindroom.chat/deployment/egress-broker/#docker-workers) instead.
+  Worker Computer additionally requires `MINDROOM_DOCKER_WORKER_SECURITY_POLICY=computer`; see [Browser and container sandboxing](https://docs.mindroom.chat/tools/worker-computer/#browser-and-container-sandboxing).
+- Dedicated runners refuse to start as root on POSIX. Run the primary as a non-root user that owns its storage so the default worker UID can access bind-mounted files, including credentials in `0700` directories.
+  `MINDROOM_DOCKER_WORKER_USER` can override the worker user; set it explicitly empty to use the image's non-root default. This does not change ownership of existing host files.
 - Dedicated Docker workers share the host kernel, so a kernel bug can let worker code escape its container.
   To keep worker code off the host kernel, install a sandboxed runtime for the Docker daemon and set `MINDROOM_DOCKER_WORKER_RUNTIME` to it, such as `runsc` for gVisor or `io.containerd.kata.v2` for Kata Containers, which runs each worker in its own virtual machine and needs KVM.
   With gVisor 20261005 or earlier, do not register `runsc` with `--oci-seccomp`, because workers then cannot start threads and fail to start.
@@ -26205,7 +26255,7 @@ To deploy that backend without Helm, see [Worker settings](https://docs.mindroom
 | `MINDROOM_DOCKER_WORKER_NAME_PREFIX` | Prefix for worker container names, which use it lowercased, with each run of characters other than letters, digits, and `-` replaced by one `-`, and cut to 38 characters; a longer prefix logs a warning | `mindroom-worker` |
 | `MINDROOM_DOCKER_WORKER_PUBLISH_HOST` | Host interface for published worker ports | `127.0.0.1` |
 | `MINDROOM_DOCKER_WORKER_ENDPOINT_HOST` | Hostname the primary runtime uses to reach published worker ports | Value of `MINDROOM_DOCKER_WORKER_PUBLISH_HOST` |
-| `MINDROOM_DOCKER_WORKER_USER` | Container user, or empty for the image default | Current host uid:gid on POSIX, image default otherwise |
+| `MINDROOM_DOCKER_WORKER_USER` | Non-root container user, or empty for the image default (which must be non-root) | Current host uid:gid on POSIX, image default otherwise |
 | `MINDROOM_DOCKER_WORKER_ENV_JSON` | JSON object of extra environment variables for each worker container | `{}` |
 | `MINDROOM_DOCKER_WORKER_LABELS_JSON` | JSON object of extra Docker labels for each worker container | `{}` |
 
@@ -26672,7 +26722,7 @@ The broker reads the list for each request, so a change to `config.yaml` applies
 
 > [!WARNING]
 > Under `unmatched_hosts: passthrough`, a listed range opens every port on every address in it to every agent with the [`egress_credentials` tool](#agent-tool), including the primary's own address in that range.
-> With Docker workers, a range that covers the `docker0` gateway (typically `172.17.0.1`) then reaches every port of the primary host, which the `docker0` firewall rule otherwise keeps closed.
+> With Docker workers, a range that covers the `docker0` gateway (typically `172.17.0.1`) then reaches ports of the primary host that the worker-bridge firewall rule otherwise keeps closed.
 > On Kubernetes, a range that covers the pod or Service network lets workers reach whatever the primary pod can, which their NetworkPolicy otherwise blocks.
 > Under `unmatched_hosts: deny`, a listed range opens only the hosts and ports the services' rules name.
 > List only the networks agents need, as narrowly as you can.
@@ -27148,7 +27198,7 @@ It can also give the `url` of the page where the user gets or creates the key an
 
 ### Docker workers
 
-Set the environment variables on the primary runtime and open the broker port on `docker0` only so workers can reach it while the host network cannot:
+Set the environment variables on the primary runtime and allow the broker port only from the runtime's worker bridge:
 
 ```bash
 export MINDROOM_EGRESS_BROKER_PORT=8768
@@ -27157,12 +27207,10 @@ export MINDROOM_EGRESS_BROKER_URL=http://host.docker.internal:8768
 export MINDROOM_EGRESS_BROKER_TOKEN_TTL_SECONDS=604800
 ```
 
-On the firewall, allow TCP 8768 from `docker0` to the primary, or workers cannot reach the broker and brokered calls time out:
-
-```bash
-# NixOS example
-networking.firewall.interfaces.docker0.allowedTCPPorts = [ 8768 ];
-```
+On Linux, find the worker network (`<worker-prefix>-net-<runtime-namespace>`) in `docker network ls` after the first worker starts.
+Run `docker network inspect` on that network and read `Options["com.docker.network.bridge.name"]` to find its host interface.
+The `mr-<12-hex>` interface name is derived from the network name, so it stays stable across clean restarts and network recreation.
+Allow TCP 8768 only from that interface, not `docker0`.
 
 The broker port must not be published beyond the worker network.
 Do not add it to a published ports list in `docker run -p` or Docker Compose `ports:`, because that would let any code on the host network use a leaked token until it expires.
@@ -27295,7 +27343,7 @@ Each of these is a choice you make, so make it on purpose.
 
 ## Troubleshooting
 
-**Workers time out when calling brokered services.** Check that the broker port is open on the interface workers reach it through (`docker0` for Docker workers, the broker Service for Kubernetes workers).
+**Workers time out when calling brokered services.** Check that the broker port is open to the runtime's worker bridge for Docker workers, or reachable through the broker Service for Kubernetes workers.
 Verify with `curl -v -x "$HTTPS_PROXY" https://example.com` from the `shell` tool call of an agent with the [`egress_credentials` tool](#agent-tool), whose environment carries the broker URL and token.
 A shell opened with `docker exec` does not have that per-call environment.
 

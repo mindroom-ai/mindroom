@@ -11,10 +11,16 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
+from mindroom.config.triggers import GitHubEventSourceConfig
 from mindroom.constants import HOOK_SOURCE_KEY, ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.entity_resolution import configured_routable_entity_names_for_room
-from mindroom.event_sources import EventSourceContext, event_source_hook_source
+from mindroom.event_sources import (
+    EventSourceContext,
+    event_source_hook_source,
+    github_event_source_hook_source,
+    github_pr_hook_source,
+)
 from mindroom.hooks.sender import send_matrix_message
 from mindroom.logging_config import get_logger
 from mindroom.matrix.mentions import format_entity_mention
@@ -480,6 +486,7 @@ async def dispatch_reactive_trigger(
         per_fire_root=per_fire_root,
         config=config,
         runtime_paths=runtime_paths,
+        event_sources=event_sources,
     )
     if rule.target.reopen_on_fire and thread_event_id is not None:
         try:
@@ -637,6 +644,7 @@ def _build_dispatch_content(
     per_fire_root: bool,
     config: Config,
     runtime_paths: RuntimePaths,
+    event_sources: EventSourceRegistry | None = None,
 ) -> dict[str, Any]:
     """Format mention, markdown/HTML body, thread relation, and trigger metadata."""
     plain_target, mentioned_user_ids, markdown_target = format_entity_mention(
@@ -663,7 +671,18 @@ def _build_dispatch_content(
         REACTIVE_TRIGGER_DEDUPE_KEY: firing.dedupe_key,
     }
     if isinstance(rule.source, ExternalEventSourceSpec):
-        extra_content[HOOK_SOURCE_KEY] = event_source_hook_source(rule.source.source_id)
+        source_id = rule.source.source_id
+        if (
+            rule.source.source_origin == "yaml"
+            and firing.event.verified_source_kind == "github"
+            and isinstance(config.triggers.event_sources.get(source_id), GitHubEventSourceConfig)
+            and (event_sources is None or event_sources.get(source_id) is None)
+        ):
+            extra_content[HOOK_SOURCE_KEY] = github_event_source_hook_source(source_id)
+        else:
+            extra_content[HOOK_SOURCE_KEY] = event_source_hook_source(source_id)
+    elif isinstance(rule.source, GitHubPRSourceSpec):
+        extra_content[HOOK_SOURCE_KEY] = github_pr_hook_source(rule.source.webhook_source_id)
     if per_fire_root:
         extra_content[PER_FIRE_THREAD_ROOT_KEY] = True
 

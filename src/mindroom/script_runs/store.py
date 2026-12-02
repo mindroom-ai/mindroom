@@ -122,8 +122,9 @@ class ScriptRunStore:
                         resource_profile, resource_requests_json, resource_limits_json,
                         max_tool_calls_per_minute, max_runtime_seconds, state, created_at,
                         started_at, finished_at, exit_code, error, output,
-                        cancel_requested_at, cancellation_reason, workflow_run_id, script_check_rule_uid, runtime
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        cancel_requested_at, cancellation_reason, workflow_run_id, script_check_rule_uid, runtime,
+                        hook_source
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     _run_values(run),
                 )
@@ -596,7 +597,8 @@ _SCHEMA_STATEMENTS = (
                     cancellation_reason TEXT,
                     workflow_run_id TEXT,
                     script_check_rule_uid TEXT,
-                    runtime TEXT NOT NULL DEFAULT 'process'
+                    runtime TEXT NOT NULL DEFAULT 'process',
+                    hook_source TEXT
                 )
                 """,
     """
@@ -696,6 +698,7 @@ def _run_values(run: ScriptRunRecord) -> tuple[object, ...]:
         run.workflow_run_id,
         run.script_check_rule_uid,
         run.runtime,
+        run.hook_source,
     )
 
 
@@ -740,6 +743,7 @@ def _run_from_row(row: sqlite3.Row) -> ScriptRunRecord:
         output=str(row["output"]),
         cancel_requested_at=_nullable_string(row["cancel_requested_at"]),
         cancellation_reason=_nullable_string(row["cancellation_reason"]),
+        hook_source=_nullable_string(row["hook_source"]),
     )
 
 

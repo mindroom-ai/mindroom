@@ -12,7 +12,7 @@ from structlog.testing import capture_logs
 
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.constants import ACTING_REQUESTER_KEY, ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY, SOURCE_KIND_KEY
-from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
+from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, _contacts_path, update_contacts
 from mindroom.contacts.turns import _ContactAdmission, contact_admission
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
@@ -126,11 +126,11 @@ def test_a_person_counterparty_is_admitted_under_any_of_their_aliases(tmp_path: 
 
 @pytest.mark.parametrize("status", ["pending", "declined"])
 def test_no_contact_room_admits_nothing(tmp_path: Path, status: ContactStatus) -> None:
-    """Another room, an agent that is no party, and a contact that never had a room leave the event as it is."""
+    """Another room or a contact without a room is unaffected; non-parties in a contact room are refused."""
     config, paths = _setup(tmp_path)
     _contact(paths)
     assert contact_admission(config, paths, room_id=OTHER_ROOM, agent_name="mind_bob", sender_ids=[OWNER]) is None
-    assert _admission(config, paths, OWNER, agent_name="mind_carol") is None
+    assert _admission(config, paths, OWNER, agent_name="mind_carol") == _ContactAdmission(None)
 
     other_config, other_paths = _setup(tmp_path / status)
     _contact(other_paths, status=status, room_id=None)
@@ -230,6 +230,38 @@ async def test_a_counterparty_relay_runs_as_the_owner_and_keeps_its_speaker(tmp_
     outside = validator.classify(event, room_id=OTHER_ROOM)
     assert (outside.run_requester_id, outside.contact_refused) == (OWNER, False)
     assert not await _precheck(validator, event, outside)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("agent_name", ["mind_carol", "creator"])
+async def test_non_party_refuses_owner_relay_in_contact_room(tmp_path: Path, agent_name: str) -> None:
+    """A contact relay cannot wake a non-party, even when the relayed human is allowed by access."""
+    config, paths = _setup(tmp_path)
+    config.administrators.append(OWNER)
+    _contact(paths)
+    validator = _validator(config, paths, agent_name)
+    for sender in ("mind_alice", agent_name):
+        event = _event(_agent(paths, sender), **_relay(paths, OWNER, agent_name))
+        facts = validator.classify(event, room_id=CONTACT_ROOM)
+        assert facts.original_sender == OWNER
+        assert facts.contact_refused
+        assert not await _precheck(validator, event, facts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_unreadable_contacts_refuse_relay_but_not_normal_authored_agent_traffic(tmp_path: Path) -> None:
+    """Ordinary human traffic can continue on authored agents, but trusted relays must fail closed."""
+    config, paths = _setup(tmp_path)
+    _contact(paths)
+    _contacts_path(paths).write_text("not json", encoding="utf-8")
+    validator = _validator(config, paths, "creator")
+    room = nio.MatrixRoom(OTHER_ROOM, validator.deps.matrix_id.full_id)
+    human = _event(ADMIN)
+    assert await validator.precheck_event(room, human, validator.classify(human, room_id=OTHER_ROOM))
+    relay = _event(_agent(paths, "mind_alice"), **_relay(paths, ADMIN, "creator"))
+    assert validator.classify(relay, room_id=CONTACT_ROOM).contact_refused
 
 
 @pytest.mark.asyncio
@@ -346,9 +378,10 @@ def _reaction_dispatcher(
     config: Config,
     paths: RuntimePaths,
     semantic_consumer: SemanticConsumer | None,
+    agent_name: str,
 ) -> tuple[ReactionDispatcher, list[str]]:
-    """Return Bob's agent's reaction dispatcher with a recording `reaction:received` hook, and the senders it saw."""
-    validator = _validator(config, paths)
+    """Return a dispatcher with a recording `reaction:received` hook, and the senders it saw."""
+    validator = _validator(config, paths, agent_name)
     runtime = validator.deps.runtime
     runtime.client = make_matrix_client_mock(user_id=validator.deps.matrix_id.full_id)
     seen: list[str] = []
@@ -367,7 +400,7 @@ def _reaction_dispatcher(
         runtime=runtime,
         logger=get_logger(__name__),
         runtime_paths=paths,
-        agent_name="mind_bob",
+        agent_name=agent_name,
         journal_dispatcher=journal,
         user_stop_reconciler=MagicMock(),
         ingress=validator,
@@ -376,7 +409,7 @@ def _reaction_dispatcher(
         hook_context=HookContextSupport(
             runtime=runtime,
             runtime_paths=paths,
-            agent_name="mind_bob",
+            agent_name=agent_name,
             hook_registry_state=HookRegistryState(HookRegistry.from_plugins([_hook_plugin("hooked", [record])])),
             conversation_reader=make_conversation_reader_mock(),
             logger=get_logger(__name__),
@@ -390,14 +423,16 @@ def _reaction_dispatcher(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize("semantic_consumer", [None, SemanticConsumer.REACTION_HOOKS])
+@pytest.mark.parametrize("agent_name", ["mind_bob", "creator"])
 async def test_a_reaction_from_anyone_else_in_a_contact_room_runs_no_hook(
     tmp_path: Path,
     semantic_consumer: SemanticConsumer | None,
+    agent_name: str,
 ) -> None:
-    """Access admits an administrator, yet their reaction in a contact room runs no hook, while the owner's does."""
+    """An owner's reaction runs the party's hook, but no reaction runs a non-party's hook."""
     config, paths = _setup(tmp_path)
     _contact(paths)
-    dispatcher, seen = _reaction_dispatcher(config, paths, semantic_consumer)
+    dispatcher, seen = _reaction_dispatcher(config, paths, semantic_consumer, agent_name)
     room = nio.MatrixRoom(CONTACT_ROOM, dispatcher.deps.ingress.deps.matrix_id.full_id)
 
     for sender in (ADMIN, CO_OWNER):
@@ -412,9 +447,10 @@ async def test_a_reaction_from_anyone_else_in_a_contact_room_runs_no_hook(
         )
         with capture_logs() as logs:
             assert await dispatcher.dispatch(room, reaction) is TurnDispatchOutcome.INTENTIONALLY_IGNORED
-        assert seen == ([] if sender == ADMIN else [CO_OWNER])
+        admitted = sender == CO_OWNER and agent_name == "mind_bob"
+        assert seen == ([CO_OWNER] if admitted else [])
         refused = [log["event"] for log in logs if log["event"] == "contact_room_sender_refused"]
-        assert refused == (["contact_room_sender_refused"] if sender == ADMIN else [])
+        assert refused == ([] if admitted else ["contact_room_sender_refused"])
 
 
 def _later(sender: str, event_id: str, **content: object) -> ResolvedVisibleMessage:

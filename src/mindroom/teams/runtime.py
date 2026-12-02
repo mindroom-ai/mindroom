@@ -290,7 +290,7 @@ def leader_tool_specs(spec: TeamSpec) -> tuple[ToolSpec, ...]:
     The delegation tool's definition is the one ``DELEGATION_TOOLS`` declares for the team's mode, whichever run binds
     it.
     """
-    return sorted_specs((*PreparedTools(functions=spec.leader.functions).specs(), DELEGATION_TOOLS[spec.mode]))
+    return sorted_specs((*PreparedTools(functions=spec.leader.model_functions).specs(), DELEGATION_TOOLS[spec.mode]))
 
 
 def _compose_usage_hooks(

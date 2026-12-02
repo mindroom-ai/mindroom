@@ -32,7 +32,12 @@ from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.config.triggers import GitHubEventSourceConfig, TriggersConfig
+from mindroom.config.triggers import (
+    Ed25519EventSourceConfig,
+    GitHubEventSourceConfig,
+    HmacEventSourceConfig,
+    TriggersConfig,
+)
 from mindroom.constants import HOOK_SOURCE_KEY, PER_FIRE_THREAD_ROOT_KEY, SOURCE_KIND_KEY
 from mindroom.custom_tools.triggers import _READ_ALLOWED_PARAMS, _WRITE_ALLOWED_PARAMS, TriggersTools
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, hook_source_from_content
@@ -45,6 +50,7 @@ from mindroom.event_sources import (
     EventSourceInactiveError,
     EventSourceRegistry,
     ValidatedSubscription,
+    is_event_source_watch_turn,
 )
 from mindroom.integrations import _SLACK_INTEGRATION
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
@@ -72,6 +78,8 @@ from mindroom.reactive_triggers import (
     matches_external_event,
 )
 from mindroom.reactive_triggers import store as store_mod
+from mindroom.reactive_triggers.dispatch import _build_dispatch_content
+from mindroom.reactive_triggers.models import GitHubPRSourceSpec
 from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY, PluginInactiveError
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
@@ -1458,6 +1466,150 @@ async def test_triggers_tool_registered_event_source_paused_test_history_and_wat
         assert (await env.call("test", hook_source=watch_hook, trigger_id="sl_1"))["status"] == "ok"
 
     assert (await env.call("delete", trigger_id="sl_1"))["status"] == "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hook_source",
+    ["event_source:slack", "slack-watch/legacy", "event_source:hmac", "event_source:ed25519", "github_pr:poll"],
+)
+async def test_watch_turn_mutation_refusal_precedes_parameter_validation(tmp_path: Path, hook_source: str) -> None:
+    """Stray arguments do not hide a watch-turn refusal; unknown actions still get a usage error."""
+    env = _seam_env(tmp_path)
+    result = await env.call("delete", repo="org/repo", hook_source=hook_source)
+    assert (result["status"], result["message"]) == ("error", "Ask me in a new message to change your triggers.")
+    unknown = await env.call("bogus", hook_source=hook_source)
+    assert unknown["message"].startswith("Unsupported triggers_write action 'bogus'.")
+
+
+def test_dispatch_stamps_github_watch_authority_only_for_yaml_github(tmp_path: Path) -> None:
+    """GitHub authority requires a recorded verification kind and unambiguous live YAML configuration."""
+    config, paths = _make_config(tmp_path)
+    registry = EventSourceRegistry(lambda: config, AsyncMock())
+    registry.register(_SimpleSource(), owner_plugin="acme")
+    webhook_env_name = "TEST_WEBHOOK"
+    github = GitHubEventSourceConfig(secret_env=webhook_env_name, allowed_repos=["org/repo"], subscribers=[_OWNER])
+    config.triggers.event_sources.update(
+        {
+            "gh": github,
+            "hmac": HmacEventSourceConfig(secret_env=webhook_env_name, subscribers=[_OWNER]),
+            "ed25519": Ed25519EventSourceConfig(public_key=_SAMPLE_PUBLIC_KEY, subscribers=[_OWNER]),
+            # A later config publication collides with the already registered source.
+            "acme_builds": github,
+        },
+    )
+    for source_id, origin, verified_as, expected in (
+        ("gh", "yaml", "github", "event_source:github:gh"),
+        ("gh", "yaml", None, "event_source:gh"),
+        ("hmac", "yaml", "hmac", "event_source:hmac"),
+        ("ed25519", "yaml", "ed25519", "event_source:ed25519"),
+        ("acme_builds", "registered", None, "event_source:acme_builds"),
+        ("acme_builds", "yaml", "github", "event_source:acme_builds"),
+    ):
+        rule = _make_rule(source_id=source_id, source_origin=origin)
+        content = _build_dispatch_content(
+            rule=rule,
+            firing=_make_firing(rule, _ext_event(source_id, "delivery", verified_source_kind=verified_as)),
+            triage_reason=None,
+            thread_event_id=None,
+            latest_thread_event_id=None,
+            per_fire_root=True,
+            config=config,
+            runtime_paths=paths,
+            event_sources=registry,
+        )
+        assert content[HOOK_SOURCE_KEY] == expected
+
+
+@pytest.mark.asyncio
+async def test_queued_hmac_firing_cannot_gain_github_authority_after_source_reload(tmp_path: Path) -> None:
+    """The queued record, not a later config publication, names the verifier that authorized the event."""
+    env = _seam_env(tmp_path)
+    github = env.config.triggers.event_sources["github"]
+    assert isinstance(github, GitHubEventSourceConfig)
+    hmac_source = HmacEventSourceConfig(secret_env=github.secret_env, subscribers=[_OWNER])
+    env.config.triggers.event_sources["shared"] = hmac_source
+    rule = _make_rule(
+        source_id="shared",
+        source_origin="yaml",
+        kind="push",
+        target=TriggerTargetSpec(agent="research", room_id=_PRIVATE_ROOM, prompt="Handle event."),
+    )
+    env.store.create_trigger(rule)
+    event = _ext_event("shared", "delivery", kind="push", data={"repo": "org/app"})
+    assert (
+        fan_out_external_event(
+            source_id="shared",
+            source=hmac_source,
+            event=event,
+            store=env.store,
+            config=env.config,
+            runtime_paths=env.runtime_paths,
+            now=1000.0,
+        )
+        == 1
+    )
+    (firing,) = env.store.list_due_firings(now=1000.0)
+    assert firing.event.verified_source_kind == "hmac"
+    env.config.triggers.event_sources["shared"] = github
+    with (
+        patch(
+            "mindroom.reactive_triggers.dispatch.read_room_state",
+            new=AsyncMock(return_value=_room_state(_PRIVATE_ROOM, _OWNER)),
+        ),
+        patch(
+            "mindroom.reactive_triggers.dispatch.send_matrix_message",
+            new=AsyncMock(return_value=DeliveredMatrixEvent(event_id="$wake", content_sent={})),
+        ) as send,
+    ):
+        result = await dispatch_reactive_trigger(
+            rule=rule,
+            firing=firing,
+            triage_reason=None,
+            store=env.store,
+            config=env.config,
+            runtime_paths=env.runtime_paths,
+            memberships=AgentReplyMembershipIndex(),
+            target_bot=_bot(joined_rooms=(_PRIVATE_ROOM,)),
+        )
+    assert result.status == "delivered"
+    provenance = send.await_args.args[2][HOOK_SOURCE_KEY]
+    assert provenance == "event_source:shared"
+    refused = await env.call("watch_pr", hook_source=provenance, repo="org/app", number=1)
+    assert refused["message"] == "Ask me in a new message to change your triggers."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("webhook_id", "expected_hook"), [("gh", "github_pr:gh"), (None, "github_pr:poll")])
+async def test_pr_dispatch_is_a_leaf_turn(tmp_path: Path, webhook_id: str | None, expected_hook: str) -> None:
+    """The provenance stamped on PR deliveries prevents every subsequent trigger mutation."""
+    env = _seam_env(tmp_path)
+    rule = _make_rule().model_copy(
+        update={"source": GitHubPRSourceSpec(repo="org/repo", number=7, webhook_source_id=webhook_id)},
+    )
+    event = TriggerEvent(
+        source_type="github_pr",
+        source_id="org/repo#7",
+        kind="pr.ci_passed",
+        event_id="pr7",
+        timestamp=1000,
+    )
+    content = _build_dispatch_content(
+        rule=rule,
+        firing=_make_firing(rule, event),
+        triage_reason=None,
+        thread_event_id="$root",
+        latest_thread_event_id="$latest",
+        per_fire_root=False,
+        config=env.config,
+        runtime_paths=env.runtime_paths,
+    )
+    hook = content.get(HOOK_SOURCE_KEY)
+    assert hook == expected_hook
+    assert is_event_source_watch_turn(hook)
+    for action in sorted(_WRITE_ALLOWED_PARAMS):
+        res = await env.call(action, hook_source=hook)
+        assert (res["status"], res["message"]) == ("error", "Ask me in a new message to change your triggers.")
 
 
 def test_event_source_descriptor_default_max_fires_validation() -> None:

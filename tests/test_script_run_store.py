@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -95,6 +96,20 @@ def test_run_store_claims_one_logical_call_once(runtime_paths: RuntimePaths) -> 
     assert duplicate.created is False
     assert duplicate.call.call_id == first.call.call_id
     assert len(store.pending_calls(run.run_id)) == 1
+
+
+def test_run_store_migrates_watch_provenance(runtime_paths: RuntimePaths) -> None:
+    """Old runs get no invented provenance; a newly launched watch script keeps its marker on reopen."""
+    legacy = ScriptRunStore(runtime_paths)
+    legacy.create_run(_new_run())
+    with closing(sqlite3.connect(legacy.database_path)) as connection, connection:
+        connection.execute("ALTER TABLE script_runs DROP COLUMN hook_source")
+
+    migrated = ScriptRunStore(runtime_paths)
+    assert migrated.get_run("run-1").hook_source is None
+    watch = replace(_new_run(), run_id="watch", hook_source="github_pr:poll")
+    migrated.create_run(watch)
+    assert ScriptRunStore(runtime_paths).get_run(watch.run_id).hook_source == "github_pr:poll"
 
 
 def test_run_store_migrates_existing_table_for_resource_snapshots(runtime_paths: RuntimePaths) -> None:

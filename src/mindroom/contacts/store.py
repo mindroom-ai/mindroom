@@ -203,9 +203,16 @@ def agent_contacts(
     ]
 
 
-def is_contact_room(runtime_paths: RuntimePaths, room_id: str) -> bool:
-    """Return whether ``room_id`` belongs to any recorded contact, in any status."""
-    return any(record.room_id == room_id for record in read_contacts(runtime_paths).contacts)
+def is_contact_room(runtime_paths: RuntimePaths, room_id: str, *, include_unaccepted_inbound: bool = True) -> bool:
+    """Return whether a recorded contact uses the room, in any status by default.
+
+    Non-party guards exclude inactive inbound contacts because a remote invite may name an ordinary shared room.
+    """
+    return any(
+        record.room_id == room_id
+        and (include_unaccepted_inbound or record.requester.kind != "remote_agent" or record.status == "active")
+        for record in read_contacts(runtime_paths).contacts
+    )
 
 
 def owner_contacts(runtime_paths: RuntimePaths, owner: str) -> list[tuple[ContactRecord, SideName]]:

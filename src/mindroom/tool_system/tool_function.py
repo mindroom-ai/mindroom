@@ -167,8 +167,9 @@ class AdaptedToolkit:
     """One toolkit as the agent loop sees it; ``instructions`` is what the prompt shows of its instructions.
 
     The prompt shows them whenever the toolkit offers a function, unless the toolkit is deferred behind portable tool
-    search, which shows them instead. ``guidance`` is the toolkit's instructions whether or not the prompt shows them,
-    which the agent CLI shows when it describes the toolkit's functions and minimal mode offers as a context document.
+    search, which shows them instead, or hidden from the model. When ``model_visible`` is false, its functions are
+    available to nested execution but not as model tools. ``guidance`` holds instructions regardless of visibility,
+    for Code Mode and CLI discovery and minimal-mode context documents.
     ``connect`` is set for a toolkit that holds a connection for one run, which whoever offers its functions to a
     run connects before the run and closes after it; it returns how to close the connection, or None when the run
     owns none because the toolkit was connected before it or connecting failed.
@@ -179,6 +180,7 @@ class AdaptedToolkit:
     instructions: str | None
     guidance: str | None = None
     connect: ToolkitConnect | None = None
+    model_visible: bool = True
 
 
 async def connect_toolkits(toolkits: Iterable[AdaptedToolkit], closes: list[ToolkitClose]) -> None:

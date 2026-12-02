@@ -8,6 +8,12 @@ if TYPE_CHECKING:
     import sqlite3
 
 _SCRIPT_RUN_COLUMN_MIGRATIONS = (
+    # LEGACY_COMPAT: Script-run rows without a watch provenance column.
+    # Legacy format: Script-run rows lacked hook_source.
+    # Last legacy release: v2026.12.70 at this base; new rows store verified watch provenance.
+    # Handling: Add a nullable column; do not guess the origin of old rows.
+    # Coverage: tests/test_script_run_store.py::test_run_store_migrates_watch_provenance.
+    ("hook_source", "ALTER TABLE script_runs ADD COLUMN hook_source TEXT"),
     # LEGACY_COMPAT: Script-run rows without a recovery signature column.
     # Legacy format: Script-run rows lacked recovery_signature.
     # Last legacy release: v2026.9.123; replacement: v2026.9.124 added recovery_signature for adopting a running worker.

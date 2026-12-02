@@ -223,7 +223,12 @@ def validate_sandbox_execution(  # noqa: PLR0911
     if persona is not None and persona.tools is not None:
         allowed &= {entry.partition(".")[0] for entry in persona.tools}
     candidates = agent_tools.candidates(depth=delegation_depth, room_tools=turn_keeps_room_tools(execution_identity))
-    if not any(entry.name in allowed and agent_tools.runs_in_worker(entry.name, placement) for entry in candidates):
+    if not any(
+        entry.name in allowed
+        and (minimal or entry.defer != "code_mode")
+        and agent_tools.runs_in_worker(entry.name, placement)
+        for entry in candidates
+    ):
         return (
             f"Cannot delegate: minimal sandboxed subagent '{child_name}' requires a worker-routed shell tool."
             if minimal

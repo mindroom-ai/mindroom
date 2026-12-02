@@ -54,7 +54,11 @@ def _generated_agent_data(
                 {
                     "name": name,
                     "overrides": deepcopy(offered[name].tool_config_overrides),
-                    **{flag: True for flag in ("defer", "initial") if getattr(offered[name], flag)},
+                    **{
+                        flag: flag_value
+                        for flag in ("defer", "initial")
+                        if (flag_value := getattr(offered[name], flag))
+                    },
                 }
                 for name in base.expand_tool_names(kept)
                 if name in offered

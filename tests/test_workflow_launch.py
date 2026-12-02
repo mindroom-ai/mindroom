@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import os
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -18,6 +20,8 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
+from mindroom.config.triggers import GitHubEventSourceConfig
+from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver
 from mindroom.script_runs import launch_contract
 from mindroom.script_runs import policy as policy_module
 from mindroom.script_runs.broker import ScriptToolBroker, ScriptToolCallRequest
@@ -28,6 +32,7 @@ from mindroom.script_runs.manager import (
 )
 from mindroom.script_runs.models import ScriptCallState, ScriptToolGrant
 from mindroom.script_runs.policy import resolve_current_script_tool, resolve_script_launch_grants
+from mindroom.script_runs.store import ScriptRunStore
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from tests.conftest import bound_worker_launch_config
 from tests.test_script_run_manager import _config, _context, _fake_local_supervisor, _manager, _runtime_paths, _started
@@ -453,3 +458,72 @@ async def test_plain_scripts_at_their_limit_do_not_refuse_a_workflow_attempt(tmp
     assert attempt.workflow_run_id == RUN
     with pytest.raises(ScriptRunManagerError, match="concurrent-run limit"):
         await manager.run(context, source="print('ok')\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook_source", [None, "event_source:github:gh"], ids=["human", "watch"])
+async def test_plain_script_broker_restores_watch_policy_without_removing_grants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hook_source: str | None,
+) -> None:
+    """A launched script keeps valid allowlist grants; its durable origin determines which actions may run."""
+    manager, _, worker = _manager(tmp_path)
+    manager.grant_resolver = resolve_script_launch_grants
+    context = _context(tmp_path)
+    tools = ["calculator", "scheduler", "triggers", "callback_manager"]
+    context.config.agents["watcher"] = AgentConfig(
+        display_name="Watcher",
+        worker_scope="user_agent",
+        worker_tools=[],
+        tools=["script", *tools],
+    )
+    context.config.triggers.event_sources["gh"] = GitHubEventSourceConfig(
+        secret_env="TEST_GITHUB_WEBHOOK",  # noqa: S106 - variable name, not a credential
+        allowed_repos=["org/repo"],
+        subscribers=[context.requester_id],
+    )
+    context.config.tool_approval = ToolApprovalConfig(
+        rules=[ApprovalRuleConfig(match="scheduler", action="auto_approve")],
+    )
+    allowed = tuple(tools if hook_source is not None else tools[:2])
+    run = await manager.run(
+        replace(context, hook_source=hook_source),
+        source="print('ok')\n",
+        limits=ScriptRunLimits(allowed_tools=allowed),
+    )
+    store = ScriptRunStore(context.runtime_paths)
+    assert store.get_run(run.run_id).hook_source == hook_source
+    assert ScriptToolGrant("scheduler", "scheduler") in run.grants
+
+    bot = SimpleNamespace(
+        running=True,
+        tool_runtime_support=SimpleNamespace(build_context=lambda *_args, **_kwargs: context),
+    )
+    runtime = _LiveScriptRuntimeResolver(context.runtime_paths, lambda _name: bot, lambda _run: None)
+    resolver = _RuntimeResolver(context, worker_id=run.worker_id)
+    monkeypatch.setattr(resolver, "resolve", runtime.resolve)
+    broker = ScriptToolBroker(store=store, runtime_resolver=resolver)
+    broker.open_call_admission()
+    token = worker.launch_paths[run.run_id][1].read_text(encoding="utf-8")
+
+    async def call(kit: str, function: str, call_id: str, **arguments: object) -> ScriptCallRecord:
+        request = ScriptToolCallRequest(run.run_id, call_id, ScriptToolGrant(kit, function), arguments)
+        return await _call_through_gateway(broker, request, token)
+
+    monkeypatch.setattr("mindroom.custom_tools.scheduler.list_scheduled_tasks", AsyncMock(return_value="Schedules"))
+    listed = await call("scheduler", "scheduler", "list", action="list")
+    assert (listed.state, listed.result) == (ScriptCallState.COMPLETED, "Schedules"), listed.error
+    if hook_source is not None:
+        writes = (
+            ("triggers", "triggers_write", {"action": "watch_pr", "repo": "org/repo", "number": 1}),
+            (
+                "scheduler",
+                "scheduler",
+                {"action": "create", "message": "Check CI", "delay_seconds": 30, "new_thread": False},
+            ),
+            ("callback_manager", "mint_callback", {"label": "CI"}),
+        )
+        for kit, function, arguments in writes:
+            refused = await call(kit, function, kit, **arguments)
+            assert "Ask me in a new message" in str(refused.error or refused.result)

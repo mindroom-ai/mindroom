@@ -273,6 +273,10 @@ class AgentBot:
     _deferred_stop_phase: DeferredStopPhase | None
     _delivery_recovery_wake: asyncio.Event
     _delivery_projection_progress: asyncio.Event
+    _delivery_projection_pass: int
+    _last_delivery_recovery_busy_prompt_rooms: frozenset[str]
+    _last_delivery_recovery_crashed: bool
+    _delivery_projection_busy_prompt_rooms: frozenset[str]
     _delivery_recovery_task: asyncio.Task[None] | None
     _next_handled_turn_cleanup_at: float
     _ingestion_session: DurableSync | None
@@ -340,6 +344,10 @@ class AgentBot:
         self._deferred_stop_phase = None
         self._delivery_recovery_wake = asyncio.Event()
         self._delivery_projection_progress = asyncio.Event()
+        self._delivery_projection_pass = 0
+        self._last_delivery_recovery_busy_prompt_rooms = frozenset()
+        self._last_delivery_recovery_crashed = False
+        self._delivery_projection_busy_prompt_rooms = frozenset()
         self._delivery_recovery_task = None
         # Jitter the first pass so bots started together do not all prune at once.
         self._next_handled_turn_cleanup_at = time.monotonic() + _HANDLED_TURN_CLEANUP_INTERVAL_SECONDS * (
@@ -896,7 +904,8 @@ class AgentBot:
         )
 
     def _reply_row_resolved(self, reply_id: str) -> None:
-        """Wake claims that waited for this reply's rows, and settle any debt its rows left."""
+        """Wake ingestion and claims waiting for this reply, and settle any debt its rows left."""
+        self._delivery_projection_progress.set()
         self._reply_runtime.claim_may_proceed(reply_id)
         self._settle_reply_debt_later(reply_id)
 
@@ -1192,6 +1201,7 @@ class AgentBot:
         follow_up_id: str,
         *,
         subagent_update: bool = False,
+        hook_source: str | None = None,
     ) -> None:
         """Admit a follow-up for ended jobs or subagent blockers, and wake the journal worker."""
         now_ms = int(time.time() * 1000)
@@ -1202,6 +1212,7 @@ class AgentBot:
                 sender_id=self.matrix_id.full_id,
                 now_ms=now_ms,
                 subagent_update=subagent_update,
+                hook_source=hook_source,
             ),
         )
         self._journal_dispatcher.wake()
@@ -1567,8 +1578,10 @@ class AgentBot:
             self._replies_ended(await self._reply_runtime.deletions_ended())
             outcome = await self._delivery_gateway.recover_deliveries()
         except Exception:
+            self._last_delivery_recovery_crashed = True
             self.logger.exception("Delivery recovery failed")
             return False
+        self._last_delivery_recovery_busy_prompt_rooms = outcome.busy_attempted_prompt_rooms
         if outcome.recovered:
             self.logger.info("Resent unacknowledged deliveries", deliveries=outcome.recovered)
         if not outcome.complete:
@@ -1591,18 +1604,31 @@ class AgentBot:
             context=Context(),
         )
 
-    async def _wait_for_delivery_projection(self) -> None:
-        """Retain the pump until projection advances or its supervisor cancels it.
+    async def _wait_for_delivery_projection(self, room_id: str | None = None) -> bool:
+        """Wait for recovery progress and permit bypass only after a fresh pass while accepting work.
 
-        A final recovery pass can still unblock captured input during shutdown.
-        Otherwise bounded source quiescence expires before supervisor teardown
-        cancels the pump; cancelling here would also abort the source it drains.
+        The prior pass's signal can unblock a retry during backoff, but does not permit bypass.
+        During shutdown a final pass can still unblock captured input; otherwise the supervisor cancels the pump.
         """
+        pass_before = self._delivery_projection_pass
         task = self._delivery_recovery_task
         if task is None or task.done():
+            self._delivery_projection_progress.clear()
             self._schedule_delivery_recovery()
         await self._delivery_projection_progress.wait()
         self._delivery_projection_progress.clear()
+        blocked_room_busy = (
+            bool(self._delivery_projection_busy_prompt_rooms)
+            if room_id is None
+            else room_id in self._delivery_projection_busy_prompt_rooms
+        )
+        # Source-only quiescence still allows recovery to project, but must retain unresolved input.
+        return (
+            self._delivery_projection_pass > pass_before
+            and not blocked_room_busy
+            and self._accepting_work
+            and not self.ingestion_quiesced
+        )
 
     async def _run_scheduled_delivery_recovery(self) -> None:
         """Recover outbox debt without making Matrix receive progress wait."""
@@ -1610,7 +1636,13 @@ class AgentBot:
         try:
             while self._accepting_work:
                 self._delivery_recovery_wake.clear()
+                self._delivery_projection_progress.clear()
+                self._last_delivery_recovery_busy_prompt_rooms = frozenset()
+                self._last_delivery_recovery_crashed = False
                 complete = await self._recover_unacknowledged_matrix_deliveries()
+                if not self._last_delivery_recovery_crashed:
+                    self._delivery_projection_pass += 1
+                    self._delivery_projection_busy_prompt_rooms = self._last_delivery_recovery_busy_prompt_rooms
                 self._delivery_projection_progress.set()
                 if complete:
                     retry_delay = _DELIVERY_RECOVERY_RETRY_INITIAL_DELAY_SECONDS

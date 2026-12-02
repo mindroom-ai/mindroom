@@ -13,11 +13,13 @@ from uuid import uuid4
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.delegation.lifecycle import running_child_id, running_child_run
+from mindroom.event_sources import combine_watch_hook_sources
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
 from mindroom.tool_jobs.runtime import (
+    WATCH_HOOK_SOURCE_KEY,
     BackgroundOutcome,
     JobSpec,
     ManagedJobToolkit,
@@ -701,12 +703,14 @@ def _run_job(
     def handle(job: BackgroundJob) -> str:
         return json.dumps({"job_id": job.job_id, "run_id": run_id, "status": job.status, "title": run.title})
 
+    adapter = {"workflow_job": job_id, "workflow": run_id} | ({"resume": resume} if resume is not None else {})
+    if (watch_hook := combine_watch_hook_sources((run.hook_source, context.hook_source))) is not None:
+        adapter[WATCH_HOOK_SOURCE_KEY] = watch_hook
     return JobSpec(
         tool_name="workflow",
         kind="workflow",
         toolkit_name="workflow",
-        # Never changed afterwards, so a redelivered call names the same job and reattaches to it.
-        adapter={"workflow_job": job_id, "workflow": run_id} | ({"resume": resume} if resume is not None else {}),
+        adapter=adapter,
         operation=operation,
         cancel=partial(stopped_workflow_job, engine),
         refused=refused,
