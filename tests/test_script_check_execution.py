@@ -45,15 +45,21 @@ from mindroom.reactive_triggers.models import (
     TriggerTargetSpec,
 )
 from mindroom.reactive_triggers.monty_check import resolve_script_check_source
+from mindroom.reactive_triggers.script_check import (
+    _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS,
+    _SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
+    sanitize_script_check_output_excerpt,
+)
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckPoller
 from mindroom.reactive_triggers.service import ReactiveTriggerService
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.reactive_triggers.triage import TriageOutcome
-from mindroom.script_runs.broker import ScriptRuntimeWorkerAuthority, ScriptToolBroker
+from mindroom.redaction import REDACTED
+from mindroom.script_runs.broker import ScriptCheckTickSlot, ScriptRuntimeWorkerAuthority, ScriptToolBroker
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
-from mindroom.script_runs.models import ScriptRunRecord, ScriptToolGrant, utc_timestamp
+from mindroom.script_runs.models import ScriptRunRecord, ScriptRunState, ScriptToolGrant, utc_timestamp
 from mindroom.script_runs.policy import resolve_current_script_tool
-from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED
+from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED, SUPERVISOR_UNAVAILABLE
 from mindroom.script_runs.store import ScriptRunStore, ScriptRunStoreError, mint_script_capability
 from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.shell.supervisor import _ShellSupervisorManager
@@ -510,6 +516,79 @@ def check():
         assert (checkpoint.last_error_code, checkpoint.state) == (None, {"exit_code": 3})
 
 
+@pytest.mark.parametrize("distinct_error", [None, SUPERVISOR_UNAVAILABLE], ids=["mirrored-output", "supervisor-error"])
+@pytest.mark.parametrize(
+    ("submitted", "code", "output"),
+    [
+        (False, "process_exited_without_result", "Earlier output\nAuthorization: Bearer\nfixtureValue0123\n\n"),
+        (True, "nonzero_exit", "Earlier output\n-----BEGIN PRIVATE KEY-----\nfixtureKeyBody0123\n"),
+    ],
+    ids=["no-result-bearer", "nonzero-pem"],
+)
+def test_worker_exit_prefers_distinct_error_or_redacted_output_tail(
+    submitted: bool,
+    code: str,
+    output: str,
+    distinct_error: str | None,
+) -> None:
+    """Keep supervisor diagnostics but treat an error identical to output as output."""
+    final = ScriptRunRecord(
+        run_id="script-tick",
+        agent_name="coder",
+        owner_user_id=_OWNER,
+        room_id=_ROOM,
+        source_digest=_DIGEST,
+        grants=(),
+        token_hash=mint_script_capability()[1],
+        state=ScriptRunState.EXITED,
+        exit_code=1,
+        error=distinct_error or output,
+        output=output,
+    )
+    slot = ScriptCheckTickSlot(source=_SRC, source_digest=_DIGEST, initial_state={}, submitted=submitted)
+    outcome = sc_mod._evaluate_outcome(final.run_id, slot, final, timed_out=False)
+    assert (outcome.error_code, outcome.error_message) == (code, distinct_error or REDACTED)
+
+
+@pytest.mark.parametrize(
+    ("sections", "expected"),
+    [
+        ("Output:\nProgress\nStderr:\nEarlier error\nLast error", "Last error"),
+        ("Stderr:\n\nOutput:\nLast progress", "Last progress"),
+        ("Stderr:\nLast error\nOutput:\nStderr:\nNested output", "Last error"),
+        ("Output:\n\nStderr:\n", None),
+    ],
+)
+def test_output_excerpt_handles_supervisor_sections(sections: str, expected: str | None) -> None:
+    """Either section order works, and an empty envelope falls back to its status, not a heading."""
+    status = "Status: FINISHED (exit code 0, ran for 0.1s)"
+    assert sanitize_script_check_output_excerpt(f"{status}\n{sections}") == (expected or status)
+
+
+@_LINUX_ONLY
+@pytest.mark.parametrize("stdout_chars", [0, 600], ids=["no-stdout", "long-stdout"])
+@pytest.mark.asyncio
+async def test_live_worker_exit_reports_redacted_stderr(tmp_path: Path, stdout_chars: int) -> None:
+    """A failed subprocess reports its stderr diagnosis, even when progress follows it in the envelope."""
+    source = f"""\
+import sys
+
+def check():
+    print("Authorization: Bearer", file=sys.stderr)
+    print("fixtureValue0123 Invalid feed signature", file=sys.stderr)
+    if {stdout_chars}:
+        print("x" * {stdout_chars})
+    raise SystemExit(1)
+"""
+    async with _live_harness(tmp_path, tools=["triggers", "script"]) as h:
+        rule = _create_live_rule(h, "sc_stderr", source)
+        assert await h.service.poll_script_checks_once() == 0
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert cp is not None
+        assert cp.last_error_code == "process_exited_without_result"
+        assert cp.last_error_message == f"{REDACTED} Invalid feed signature"
+
+
 @_LINUX_ONLY
 @pytest.mark.asyncio
 async def test_live_subprocess_ticks_state_ergonomics_triage_dispatch_and_guards(tmp_path: Path) -> None:
@@ -518,7 +597,7 @@ async def test_live_subprocess_ticks_state_ergonomics_triage_dispatch_and_guards
         async with _live_harness(tmp_path, tools=["triggers", "script", "feed"]) as h:
             src = (
                 "def check():\n"
-                "    items = tool('feed', 'fetch_items')\n"
+                "    items = tool('feed.fetch_items')\n"
                 "    if 'seen' not in state:\n"
                 "        state.set('seen', 1)\n"
                 "        state.set('tmp', 'x')\n"
@@ -557,14 +636,30 @@ async def test_live_subprocess_ticks_state_ergonomics_triage_dispatch_and_guards
                 assert h.trig_store.get_script_check_checkpoint("sc_live").state == {"seen": 2}
 
             h.trig_store.delete_trigger("sc_live")
-            for tid, gsrc, expected_err in (
-                ("g_agent", "def check():\n    agent('coder', 'hi')\n    return {'x': 1}\n", "script_error"),
-                ("g_mod_tool", "tool('feed', 'fetch_items')\ndef check():\n    return None\n", "script_error"),
-                ("g_mod_state", "state.set('x', 1)\ndef check():\n    return None\n", "script_error"),
+            for tid, gsrc, expected_err, message in (
+                ("g_agent", "def check():\n    agent('coder', 'hi')\n", "script_error", "agent() is not allowed"),
+                ("g_mod_tool", "tool(*())\ndef check(): pass\n", "script_error", "not allowed during module load"),
+                (
+                    "g_mod_state",
+                    "state.set('x', 1)\ndef check(): pass\n",
+                    "script_error",
+                    "state mutations are not allowed",
+                ),
+                (
+                    "g_no_result",
+                    "def check():\n"
+                    f"    print('x' * {_MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS + 100})\n"
+                    "    print('Authorization: Bearer')\n"
+                    "    print('fixtureValue0123 Invalid feed signature\\n')\n"
+                    "    raise SystemExit(1)\n",
+                    "process_exited_without_result",
+                    f"{REDACTED} Invalid feed signature",
+                ),
                 (
                     "g_confirm",
                     "def check():\n    state.set('dirty', 1)\n    tool('feed', 'confirm_op')\n    return {'x': 1}\n",
                     "approval_required",
+                    "requires confirmation",
                 ),
             ):
                 _create_live_rule(h, tid, gsrc)
@@ -572,6 +667,10 @@ async def test_live_subprocess_ticks_state_ergonomics_triage_dispatch_and_guards
                 cp = h.trig_store.get_script_check_checkpoint(tid)
                 assert cp is not None
                 assert (cp.last_error_code, cp.state) == (expected_err, {})
+                if tid == "g_no_result":
+                    assert cp.last_error_message == message
+                else:
+                    assert message in (cp.last_error_message or "")
                 h.trig_store.delete_trigger(tid)
             assert h.resolver.approval_requests == 0
 
@@ -662,6 +761,7 @@ async def test_cold_launch_timeout_releases_slot_immediately_and_execution_timeo
             cp1 = h.trig_store.get_script_check_checkpoint(r1.trigger_id)
             assert cp1 is not None
             assert cp1.last_error_code == "launch_timeout"
+            assert cp1.last_error_message == "Script check worker launch timed out."
             assert not shielded_done.is_set()
             # The freed slot admits sc_second immediately without waiting for shielded launch cleanup.
             assert await poller.poll_due_once(now=1000.0) == 1
@@ -1009,7 +1109,7 @@ if __name__ == "__main__":
     state.set("bad", True)
 
 def poll(call):
-    return call("feed", "fetch_items", ids=("a", "b"))
+    return call("feed.fetch_items", ids=("a", "b"))
 
 def check():
     items = json.loads(poll(tool))["items"]
@@ -1047,10 +1147,14 @@ def check():
             assert feed.reads == 2
 
             h.trig_store.delete_trigger(rule.trigger_id)
+            error = "oops: api_key=placeholder-test-key\n" + "x" * (_MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS + 1)
             _create_live_rule(
                 h,
                 "sc_broken",
-                source.replace('    previous = state.get("seen")', '    raise RuntimeError("oops")'),
+                source.replace(
+                    '    previous = state.get("seen")',
+                    f'    raise RuntimeError("private-source-literal"[:0] + {error!r})',
+                ),
                 runtime="monty",
             )
             with patch.object(ScriptRunManager, "run", new_callable=AsyncMock) as worker_launch:
@@ -1059,6 +1163,11 @@ def check():
             assert feed.reads == 3  # The successful host call still happened once despite the guest error.
             broken = h.trig_store.get_script_check_checkpoint("sc_broken")
             assert (broken.state, broken.last_error_code) == ({}, "script_error")
+            message = broken.last_error_message or ""
+            assert message.startswith(f"RuntimeError: oops: api_key={REDACTED}")
+            assert "private-source-literal" not in message
+            assert "placeholder-test-key" not in message
+            assert len(message) == _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS
 
 
 @pytest.mark.asyncio
@@ -1119,6 +1228,7 @@ async def test_monty_tick_reports_host_tool_timeout(tmp_path: Path) -> None:
         execute.assert_awaited_once()
         cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert (cp.last_error_code, cp.state) == ("timeout", {})
+        assert cp.last_error_message == "Script check exceeded its time limit."
 
 
 @pytest.mark.asyncio
@@ -1176,6 +1286,10 @@ async def test_monty_caught_confirmation_refusal_still_blocks_the_tick(tmp_path:
     source = """\
 def check():
     try:
+        tool("triggers.triggers_read", action="list")
+    except RuntimeError:
+        pass
+    try:
         tool("feed", "confirm_op")
     except RuntimeError:
         state.set("caught", True)
@@ -1187,6 +1301,7 @@ def check():
             assert await h.service.poll_script_checks_once() == 0
             cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
             assert (cp.state, cp.last_error_code) == ({}, "approval_required")
+            assert "requires confirmation" in (cp.last_error_message or "")
             assert h.resolver.approval_requests == 0
             assert h.trig_store.list_firings(trigger_id=rule.trigger_id) == []
 
@@ -1223,8 +1338,22 @@ async def test_script_check_denied_tool_call_cannot_commit_state_or_fire(
                 cp = h.trig_store.get_script_check_checkpoint(tid)
                 assert cp is not None
                 assert (cp.state, cp.last_error_code, cp.consecutive_errors) == ({}, "tool_denied", 1)
+                assert cp.last_error_message == "The requested tool is no longer available to this script run."
                 assert h.trig_store.list_firings(trigger_id=tid) == []
                 h.trig_store.delete_trigger(tid)
+
+
+@pytest.mark.parametrize("runtime", [pytest.param("worker", marks=_LINUX_ONLY), "monty"])
+@pytest.mark.asyncio
+async def test_script_check_invalid_dynamic_tool_target(tmp_path: Path, runtime: ScriptCheckRuntime) -> None:
+    """Both runtimes explain invalid tool targets which cannot be validated statically."""
+    source = "def check():\n    target = 'feed. '\n    return tool(target)\n"
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
+        rule = _create_live_rule(h, "sc_invalid_target", source, runtime=runtime)
+        assert await h.service.poll_script_checks_once() == 0
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert cp.last_error_code == "script_error"
+        assert _SCRIPT_CHECK_TOOL_SIGNATURE_ERROR in (cp.last_error_message or "")
 
 
 @_LINUX_ONLY
