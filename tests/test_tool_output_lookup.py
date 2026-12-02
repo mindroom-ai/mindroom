@@ -477,7 +477,8 @@ async def test_lookup_validates_before_access(store: ConversationStore) -> None:
     """Model arguments do not coerce invalid values or provide an alternative lookup context."""
 
     class ForbiddenReader(ToolOutputReader):
-        async def __call__(self, _tool_call_id: str, _message_id: str | None) -> PrunedToolOutputLookupResult:
+        async def __call__(self, tool_call_id: str, message_id: str | None) -> PrunedToolOutputLookupResult:
+            del tool_call_id, message_id
             pytest.fail("invalid arguments must not reach the reader")
 
     [function] = tool_output_offer().project().functions

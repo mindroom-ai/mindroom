@@ -229,7 +229,7 @@ def _loop_hooks(
     scope: HistoryScope,
     history_settings: ResolvedHistorySettings,
     deferred_tools: DeferredTools,
-    compact_context_available: bool,
+    compact_context_available: bool = False,
     tool_middleware: tuple[ToolMiddleware, ...],
     participation: ParticipationGate | None,
     job_definitions: JobActor | None,

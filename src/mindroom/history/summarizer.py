@@ -164,11 +164,13 @@ def load_summarizer(
         raise SummaryBudgetExceededError(msg)
     primary = _summary_model(config, runtime_paths, plan.compaction_model_name, input_budget)
     fb_name, fb_budget = plan.compaction_fallback_model_name, plan.compaction_fallback_summary_input_budget_tokens
+    if fb_budget is not None:
+        fb_budget = focused_summary_budget(fb_budget, steer)
     fallback: SummaryModel | None = None
     if (
         fb_name
         and fb_budget is not None
-        and (focused_fb_budget := focused_summary_budget(fb_budget, steer)) >= COMPACTION_SUMMARY_MIN_INPUT_TOKENS
+        and (not steer or fb_budget >= COMPACTION_SUMMARY_MIN_INPUT_TOKENS)
         and _compaction_fallback_is_distinct(
             config,
             primary_model_name=plan.compaction_model_name,
@@ -176,7 +178,7 @@ def load_summarizer(
         )
     ):
         try:
-            fallback = _summary_model(config, runtime_paths, fb_name, focused_fb_budget)
+            fallback = _summary_model(config, runtime_paths, fb_name, fb_budget)
         except Exception:
             logger.warning(
                 "Compaction fallback model failed to load; continuing without a fallback",

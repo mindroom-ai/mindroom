@@ -7,7 +7,7 @@ import time
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from mindroom.dispatch_source import ScheduledHistoryBudget
+from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.history.types import HistoryScope
 from mindroom.redaction import redact_sensitive_text
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
@@ -273,7 +273,7 @@ class ApprovalContinuation:
 
     @property
     def history_replay_disabled(self) -> bool:
-        """Return whether this scheduled turn was explicitly barred from prior history."""
+        """Return whether this scheduled turn must not access prior history."""
         return self.scheduled_history_budget is not None and self.scheduled_history_budget.limit == 0
 
     @property
@@ -313,10 +313,8 @@ def _context(continuation: ApprovalContinuation) -> dict[str, object]:
         "reply_to_event_id": continuation.reply_to_event_id,
         "turn_id": continuation.turn_id,
         "history_scope": continuation.history_scope.to_metadata() if continuation.history_scope is not None else None,
-        **(
-            {"scheduled_history_budget": asdict(continuation.scheduled_history_budget)}
-            if continuation.scheduled_history_budget is not None
-            else {}
+        "scheduled_history_budget": (
+            asdict(continuation.scheduled_history_budget) if continuation.scheduled_history_budget is not None else None
         ),
         "origin": _origin_to_dict(continuation.origin),
         "memory_prompt": continuation.memory_prompt,
@@ -393,6 +391,18 @@ def _from_rows(
     claim_span = None if claim_span_id is None else reply_spans.load(transaction, principal_id, claim_span_id)
     generation = int(row["generation"])
     origin = _origin_from_dict(cast("dict[str, object]", stored["origin"]))
+    budget = _scheduled_history_budget(stored.get("scheduled_history_budget"))
+    # LEGACY_COMPAT: Before the history budget was persisted, missing context did not distinguish zero from unlimited.
+    # New rows write null for no limit. Fail closed for old scheduled turns (including router relays).
+    # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_legacy_scheduled_approval_disables_history.
+    if "scheduled_history_budget" not in stored and (
+        origin.intent is TurnIntent.SCHEDULED_FIRE
+        or (
+            origin.intent in {TurnIntent.ROUTER_HANDOFF, TurnIntent.ROUTER_NOTICE}
+            and origin.automation_origin in {SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND}
+        )
+    ):
+        budget = ScheduledHistoryBudget(limit=0, source_event_id=span.sources.logical_source_event_ids[-1])
     return ApprovalContinuation(
         cli_call=cast("dict[str, object] | None", stored["cli_call"]),
         approval_id=str(row["approval_id"]),
@@ -461,7 +471,7 @@ def _from_rows(
         # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_without_a_turn_id_loads_with_its_approval_id.
         turn_id=cast("str | None", stored.get("turn_id")) or str(row["approval_id"]),
         history_scope=HistoryScope.from_metadata(stored["history_scope"]),
-        scheduled_history_budget=_scheduled_history_budget(stored.get("scheduled_history_budget")),
+        scheduled_history_budget=budget,
         origin=origin,
         memory_prompt=cast("str | None", stored["memory_prompt"]),
         memory_thread_history=tuple(

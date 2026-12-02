@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 import pytest
 import pytest_asyncio
 
+from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.event_journal import (
     AdmissionResult,
     ApprovalCall,
@@ -6918,6 +6919,43 @@ class TestApprovalContinuations:
         restored = await alice.approvals.approval_continuation("approval-1")
         assert restored is not None
         assert restored.origin == replace(continuation.origin, acts_for_requester=False)
+
+    @pytest.mark.parametrize(
+        ("intent", "automation_origin", "local_only"),
+        [
+            (TurnIntent.SCHEDULED_FIRE, None, True),
+            (TurnIntent.ROUTER_HANDOFF, SILENT_SCHEDULE_SOURCE_KIND, True),
+            (TurnIntent.ROUTER_HANDOFF, None, False),
+            (TurnIntent.USER_MESSAGE, None, False),
+        ],
+    )
+    async def test_legacy_scheduled_approval_disables_history(
+        self,
+        alice: PrincipalStore,
+        intent: TurnIntent,
+        automation_origin: str | None,
+        *,
+        local_only: bool,
+    ) -> None:
+        """A missing budget fences legacy scheduled rows; an explicit null still means unlimited."""
+        await self.admit_sources(alice)
+        continuation = self.continuation()
+        continuation = replace(
+            continuation,
+            origin=replace(continuation.origin, intent=intent, automation_origin=automation_origin),
+        )
+        await paused_for_approval(alice, continuation)
+        assert await alice.approvals.approval_continuation("approval-1") == continuation
+
+        stored = await self.stored_context(alice)
+        assert stored.pop("scheduled_history_budget") is None
+        await self.store_context(alice, stored)
+        restored = await alice.approvals.approval_continuation("approval-1")
+        assert restored is not None
+        assert restored.history_replay_disabled is local_only
+        assert restored.scheduled_history_budget == (
+            ScheduledHistoryBudget(limit=0, source_event_id="$source-2") if local_only else None
+        )
 
     async def test_continuation_without_a_turn_id_loads_with_its_approval_id(self, alice: PrincipalStore) -> None:
         """A continuation keeps its paused turn's ID; one stored before continuations kept it reads its approval's ID."""
