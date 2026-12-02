@@ -141,7 +141,7 @@ async def test_with_the_response_cli_bound_the_shell_command_runs_in_its_own_win
     [env] = seen
     assert env is not None
     assert env.window is not None
-    assert env.window.startswith("native-")
+    assert env.window.startswith("mrwin_")
     assert env == replace(_SHELL_ENV, window=env.window)
     assert current_agent_cli_shell_env() is None
 
@@ -166,6 +166,7 @@ async def test_a_shell_command_the_cli_dispatches_keeps_its_parent_command_s_win
             )
             receipt = await settled_receipt(owner, str(queued["call_id"]))
             assert receipt["status"] == "completed", receipt
+            assert str(receipt["parent_bash_call_id"]).startswith("native-")
         return f"ran {args}"
 
     shell, owner = await _windowed_shell(tmp_path, run_shell_command)
@@ -175,5 +176,5 @@ async def test_a_shell_command_the_cli_dispatches_keeps_its_parent_command_s_win
             assert await shell.entrypoint(args="outer") == "ran outer"
 
     assert windows["outer"] is not None
-    assert windows["outer"].startswith("native-")
+    assert windows["outer"].startswith("mrwin_")
     assert windows["nested"] == windows["outer"]

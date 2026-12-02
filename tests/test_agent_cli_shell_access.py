@@ -229,6 +229,15 @@ def _worker_paths(tmp_path: Path, **env: str) -> RuntimePaths:
                 "MINDROOM_AGENT_CLI_PRIMARY_URL": "http://mindroom:8767",
             },
             "http://mindroom:8767",
+            False,
+        ),
+        (
+            {
+                "MINDROOM_WORKER_BACKEND": "kubernetes",
+                **_ISOLATED_GATEWAY,
+                "MINDROOM_AGENT_CLI_PRIMARY_URL": "http://mindroom-script-gateway:8767/",
+            },
+            "http://mindroom-script-gateway:8767",
             True,
         ),
         (
@@ -245,9 +254,20 @@ def _worker_paths(tmp_path: Path, **env: str) -> RuntimePaths:
             {
                 "MINDROOM_WORKER_BACKEND": "kubernetes",
                 **_ISOLATED_GATEWAY,
+                "MINDROOM_SCRIPT_GATEWAY_PORT": "misconfigured",
                 "MINDROOM_AGENT_CLI_PRIMARY_URL": "https://mindroom.example",
             },
             "https://mindroom.example",
+            False,
+        ),
+        (
+            {
+                "MINDROOM_WORKER_BACKEND": "kubernetes",
+                **_ISOLATED_GATEWAY,
+                "MINDROOM_SCRIPT_GATEWAY_URL": "https://proxy.example/prefix/api/script-gateway",
+                "MINDROOM_AGENT_CLI_PRIMARY_URL": "https://proxy.example",
+            },
+            "https://proxy.example",
             False,
         ),
     ],

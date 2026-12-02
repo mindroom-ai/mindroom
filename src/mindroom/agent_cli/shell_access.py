@@ -122,24 +122,24 @@ def _worker_primary_endpoint(runtime_paths: RuntimePaths) -> tuple[str | None, b
     malformed setting.
     """
     configured = runtime_paths.env_value(_PRIMARY_URL_ENV)
-    gateway_port = (runtime_paths.env_value("MINDROOM_SCRIPT_GATEWAY_PORT") or "").strip()
-    if runtime_paths.env_flag("MINDROOM_SCRIPT_GATEWAY_ISOLATED") and gateway_port:
+    if (
+        runtime_paths.env_flag("MINDROOM_SCRIPT_GATEWAY_ISOLATED")
+        and (runtime_paths.env_value("MINDROOM_SCRIPT_GATEWAY_PORT") or "").strip()
+    ):
         gateway = urlsplit((runtime_paths.env_value(_GATEWAY_URL_ENV) or "").strip())
-        if configured:
+        # A path prefix means a proxy in front of the listener, which may not route the CLI routes.
+        if gateway.path.rstrip("/") == "/api/script-gateway":
+            if not configured:
+                return _safe_origin(f"{gateway.scheme}://{gateway.netloc}"), True
             url = _safe_origin(configured)
             origin = urlsplit(url)
             default_port = 443 if origin.scheme == "https" else 80
-            origin_port = origin.port if origin.port is not None else default_port
-            # The worker may use a host alias, or the declared gateway origin on a remapped port.
-            gateway_only = origin_port == int(gateway_port) or (
+            return url, (
                 origin.scheme == gateway.scheme
                 and origin.hostname == gateway.hostname
-                and origin_port == (gateway.port if gateway.port is not None else default_port)
+                and (origin.port if origin.port is not None else default_port)
+                == (gateway.port if gateway.port is not None else default_port)
             )
-            return url, gateway_only
-        # A path prefix means a proxy in front of the listener, which may not route the CLI routes.
-        if gateway.path.rstrip("/") == "/api/script-gateway":
-            return _safe_origin(f"{gateway.scheme}://{gateway.netloc}"), True
     if configured:
         return _safe_origin(configured), False
     api_address = get_api_server_address()

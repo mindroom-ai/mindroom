@@ -17,6 +17,8 @@ from mindroom import agents, ai
 from mindroom.agent_cli.cli_shell_agent import _cli_callable
 from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE
 from mindroom.agent_cli.lifetime import current_cli_lifetime
+from mindroom.agent_cli.protocol import ToolCallOperation
+from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.config.agent import AgentConfig, TeamConfig, ToolConfigEntry
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -45,7 +47,13 @@ from tests.conftest import test_runtime_paths
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
-from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
+from tests.minimal_agent_fixtures import (
+    ScriptedProvider,
+    install_scripted_shell,
+    offered_tools,
+    settled_receipt,
+    shell_cli_owner,
+)
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.tool_job_helpers import tool_job_runtime
@@ -273,6 +281,64 @@ async def test_cli_secrets_are_masked_in_live_progress_results_and_trace(
         assert f"W{REDACTED}" in surface
         assert token not in surface
         assert window not in surface
+
+
+@pytest.mark.asyncio
+async def test_nested_shell_exception_is_masked_before_the_cli_receipt_and_call_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """A launch failure keeps its type while its original message is hidden from callers and records."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    provider = ScriptedProvider(steps=[[("run_shell_command", {"args": "outer"})], "done"])
+    provider.install(monkeypatch)
+    call_id = uuid4()
+    secrets_seen: list[str] = []
+    receipts: list[dict[str, object]] = []
+
+    class ShellLaunchError(RuntimeError):
+        def __init__(self, detail: str) -> None:
+            super().__init__(detail)
+            self.detail = detail
+
+        def __str__(self) -> str:
+            return self.detail
+
+    async def run_shell_command(args: str) -> str:
+        shell_env = current_agent_cli_shell_env()
+        assert shell_env is not None
+        assert shell_env.window is not None
+        if args == "inner":
+            secrets_seen.extend((shell_env.token, shell_env.window))
+            detail = f"launch failed: T{shell_env.token}suffix/W{shell_env.window}suffix"
+            raise ShellLaunchError(detail)
+        owner = shell_cli_owner(running_api)
+        await owner.operation(
+            ToolCallOperation(
+                operation="tools.call",
+                call_id=call_id,
+                toolkit="shell",
+                function="run_shell_command",
+                arguments={"args": "inner"},
+            ),
+            window=shell_env.window,
+        )
+        receipt = await settled_receipt(owner, str(call_id))
+        receipts.append(receipt)
+        return str(receipt["outcome"])
+
+    install_scripted_shell(monkeypatch, run_shell_command)
+    await _respond(runtime)
+
+    [receipt] = receipts
+    expected = f"launch failed: T{REDACTED}suffix/W{REDACTED}suffix"
+    assert (receipt["status"], receipt["outcome"]) == ("failed", expected)
+    assert _tool_output(provider) == expected
+    path = runtime.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
+    [record] = [json.loads(line) for line in path.read_text().splitlines()]
+    assert (record["error_type"], record["error_message"]) == ("ShellLaunchError", expected)
+    assert not any(secret in record["traceback"] for secret in secrets_seen)
 
 
 @pytest.mark.asyncio

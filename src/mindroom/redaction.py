@@ -31,6 +31,7 @@ __all__ = [
     "REDACTION_FAILED",
     "URL_PATTERN",
     "nests_beyond_redaction_depth",
+    "redact_agent_cli_tokens",
     "redact_config_text",
     "redact_log_event",
     "redact_private_keys",
@@ -113,6 +114,7 @@ _PRIVATE_KEY_PATTERN = re.compile(
 # and a 43-character HMAC-SHA256, so dotted names such as `mrb1.example.com` stay visible.
 _BROKER_TOKEN_PATTERN = r"mrb1\.[A-Za-z0-9_-]{100,}+\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"  # noqa: S105
 _CLI_TOKEN_PATTERN = r"(?:mrcli_[A-Za-z0-9_-]{32,}+|mrwin_[A-Za-z0-9_-]{24,}+)"  # noqa: S105
+_CLI_TOKEN_RE = re.compile(_CLI_TOKEN_PATTERN)
 _TOKEN_LIKE_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])(?P<token>("
     r"(?:sk|pk)-[A-Za-z0-9._-]+"
@@ -815,6 +817,13 @@ def _redact_sensitive_text_fail_closed(value: str, *, max_length: int | None, pr
         return _redact_remembering_unchanged(value, max_length=max_length, prose=prose)
     except Exception:
         return _truncate_text(REDACTION_FAILED, max_length)
+
+
+def redact_agent_cli_tokens(text: str) -> str:
+    """Mask CLI capabilities even when their issuing response is not in scope."""
+    if "mrcli_" not in text and "mrwin_" not in text:
+        return text
+    return _CLI_TOKEN_RE.sub(REDACTED, text)
 
 
 def redact_sensitive_text(value: str, *, max_length: int | None = None) -> str:
