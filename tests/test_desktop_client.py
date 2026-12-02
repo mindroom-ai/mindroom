@@ -131,6 +131,65 @@ async def test_router_keeps_same_tab_observations_and_global_requests_exclusive(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["legacy_browser", "legacy_desktop", "stopped"])
+async def test_authoritative_rollback_disables_parallel_work_and_keeps_tabless_reads_exclusive(
+    monkeypatch: pytest.MonkeyPatch,
+    answer: str,
+) -> None:
+    """A rollback or known stop clears the optimization without wedging receipts or shell handles."""
+    client = FakeClient()
+    router = DesktopResponseRouter(client)
+    monkeypatch.setattr("mindroom.desktop.client.authenticated_sender_matches", lambda *_args: True)
+    entered = asyncio.Event()
+
+    async def send(_client: object, _target: object, *, event_type: str, content: dict[str, object]) -> None:
+        del event_type
+        command = DesktopCommand.from_content(content)
+        if command.request_id == "held":
+            entered.set()
+            return
+        result = (
+            {"stable_targeting": True, "parallel_explicit_targets": True}
+            if command.request_id in {"modern", "stop"}
+            else {"online": True}
+        )
+        router.on_to_device_event(_event(DesktopResponse(command.request_id, command.session_id, True, result=result)))
+
+    monkeypatch.setattr("mindroom.desktop.client.send_encrypted_to_device", send)
+
+    def browser(request_id: str, verb: str) -> DesktopCommand:
+        return replace(
+            _command(request_id=request_id, action="browser_control" if verb == "stop" else "browser_observe"),
+            parameters={"browser_action": verb, "browser_parameters": {}},
+        )
+
+    await router.request(TARGET, browser("modern", "tabs"), timeout_seconds=1)
+    caps = router.capabilities.get(TARGET)
+    assert caps is not None
+    assert caps.parallel_explicit_targets
+    command = {
+        "legacy_browser": browser("legacy", "tabs"),
+        "legacy_desktop": _command(request_id="legacy"),
+        "stopped": browser("stop", "stop"),
+    }[answer]
+    await router.request(TARGET, command, timeout_seconds=1)
+    caps = router.capabilities.get(TARGET)
+    assert caps is not None
+    assert not caps.parallel_explicit_targets
+    assert router.browser_stable_targeting(TARGET, (command.requester_id, command.agent_name)) is None
+
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        group.create_task(router.request(TARGET, browser("held", "tabs"), timeout_seconds=2))
+        await entered.wait()
+        with pytest.raises(DesktopRequestError, match="already in progress"):
+            await router.request(TARGET, browser("other", "snapshot"), timeout_seconds=1)
+        assert (await router.request(TARGET, _command(action="request_status"), timeout_seconds=1)).ok
+        assert (await router.request(TARGET, _command(action="status"), timeout_seconds=1)).ok
+        assert (await router.request(TARGET, _command(action="check_shell"), timeout_seconds=1)).ok
+        router.on_to_device_event(_event(DesktopResponse("held", "session-1", True)))
+
+
+@pytest.mark.asyncio
 async def test_request_waits_for_exact_correlated_response(monkeypatch: pytest.MonkeyPatch) -> None:
     """Only matching request and session IDs from the pinned device resolve a waiter."""
     client = FakeClient()

@@ -430,6 +430,67 @@ async def test_profile_mode_lazy_status_start_stop_restart_and_permanent_close(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["start", "open"])
+async def test_cancelled_browser_initialization_finishes_guards_before_allowing_observation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    action: str,
+) -> None:
+    """Cancelled cold start and open finish installing guards but do not send follow-on input."""
+    entered, release = asyncio.Event(), asyncio.Event()
+    _install_public_url_validator(monkeypatch)
+    _patch_cdp_version_response(
+        monkeypatch,
+        httpx.Response(
+            200,
+            json={
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/abc",
+            },
+        ),
+    )
+    context = _FakeContext()
+    manager = _FakePlaywrightManager(profile_context=context, cdp_browser=_FakeBrowser([context]))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+    provider = LocalPlaywrightDesktopBrowser(
+        mode="profile" if action == "start" else "cdp",
+        output_dir=tmp_path / "browser-out",
+        cdp_url="http://127.0.0.1:9222" if action == "open" else None,
+    )
+    owner, method = (context, "route") if action == "start" else (provider, "install_page_route")
+    install = getattr(owner, method)
+
+    async def install_after_cancel(*args: object) -> None:
+        entered.set()
+        await release.wait()
+        await install(*args)
+
+    monkeypatch.setattr(owner, method, install_after_cancel)
+    parameters = {} if action == "start" else {"targetUrl": "https://example.com/", "focus": True}
+    task = asyncio.create_task(provider.execute(action, parameters))
+    try:
+        async with asyncio.timeout(3):
+            await entered.wait()
+            task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            observed = await provider.execute("tabs", {})
+            assert observed.payload["running"] is True
+            assert len(observed.payload["tabs"]) == 1
+            (page,) = context.pages
+            assert page.actions == []
+            if action == "start":
+                assert len(context.routes) == 1
+            else:
+                assert (len(page.routes), len(page.ws_routes)) == (1, 1)
+    finally:
+        release.set()
+        with suppress(asyncio.CancelledError):
+            await task
+        await provider.close()
+
+
+@pytest.mark.asyncio
 async def test_profile_mode_external_chromium_quit_resets_dead_context_and_relaunches(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -642,13 +703,16 @@ async def test_cdp_mode_attaches_existing_tabs_preserves_ids_and_does_not_disrup
     assert ("bring_to_front",) in page_b.actions
     assert ("bring_to_front",) not in page_a.actions
 
-    # Cross-tab explicit commands never retarget a later implicit call.
+    # Sequential explicit navigate and act select the tab for the next implicit call.
     await provider.execute(
         "navigate",
         {"targetId": id_a, "targetUrl": "https://example.com/new", "observation": "none"},
     )
-    await provider.execute("act", {"request": {"targetId": id_a, "kind": "wait", "timeMs": 1}, "observation": "none"})
-    assert (await provider.execute("tabs", {})).payload["activeTargetId"] == id_b
+    assert (await provider.execute("tabs", {})).payload["activeTargetId"] == id_a
+    await provider.execute("act", {"request": {"targetId": id_b, "kind": "wait", "timeMs": 1}, "observation": "none"})
+    implicit = await provider.execute("act", {"request": {"kind": "press", "key": "Enter"}, "observation": "none"})
+    assert implicit.payload["targetId"] == id_b
+    assert ("press", "Enter") not in page_a.actions
 
     # Stop disconnects CDP client (browser.close) WITHOUT closing the user's browser context.
     await provider.execute("stop", {})

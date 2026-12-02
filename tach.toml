@@ -7323,6 +7323,7 @@ visibility = [
 [[modules]]
 path = "mindroom.desktop.local_browser"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.browser.destination_proxy",
     "mindroom.browser.fetch_guard",
     "mindroom.browser.page_controller",

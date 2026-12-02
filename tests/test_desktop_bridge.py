@@ -1987,6 +1987,69 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("no_tabs", [True, False])
+async def test_browser_esc_recovers_from_empty_tabs_but_requires_snapshot_if_a_tab_exists(
+    transport: AsyncMock,
+    no_tabs: bool,
+) -> None:
+    """A cancelled exclusive launch need not leave a tab available for snapshot recovery."""
+    entered = asyncio.Event()
+    replies: asyncio.Queue[DesktopResponse] = asyncio.Queue()
+    transport.side_effect = lambda *_, content, **_kw: replies.put_nowait(DesktopResponse.from_content(content))
+
+    class Monitor(EscapeInterruptMonitor):
+        def start(self) -> bool:
+            return True
+
+        def stop(self, *, wait: bool = False) -> None:
+            del wait
+
+    class Browser(FakeBrowserProvider):
+        async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
+            del parameters
+            if action == "start" and not entered.is_set():
+                entered.set()
+                await asyncio.Future()
+            return BrowserProviderResult({"status": "ok", "tabs": [] if no_tabs else [{"targetId": "a"}]})
+
+    bridge = DesktopBridge(
+        object(),
+        FakeProvider(),
+        _policy(allow_control=True, browser_enabled=True),
+        Browser(),
+        clock=lambda: NOW_SECONDS,
+        escape_monitor_factory=Monitor,
+    )
+    runner = asyncio.create_task(bridge.run())
+
+    async def send(action: str, verb: str, sequence: int) -> DesktopResponse:
+        command = _command(
+            action,
+            sequence=sequence,
+            request_id=f"r{sequence}",
+            parameters={"browser_action": verb, "browser_parameters": {}},
+        )
+        await bridge.on_to_device_event(_event(command))
+        return await replies.get()
+
+    try:
+        async with asyncio.timeout(3):
+            async with asyncio.TaskGroup() as group:
+                started = group.create_task(send("browser_control", "start", 1))
+                await entered.wait()
+                await asyncio.to_thread(bridge._on_physical_escape)
+                assert (await started).result["action_outcome"] == "unknown"
+            assert (await send("browser_observe", "tabs", 2)).ok
+            assert (await send("browser_control", "start", 3)).ok is no_tabs
+    finally:
+        runner.cancel()
+        with suppress(asyncio.CancelledError):
+            await runner
+        await bridge.stop()
+        bridge.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("shutdown", ["stop", "cancel"])
 async def test_browser_workers_drain_or_leave_started_receipts_without_replay(
     transport: AsyncMock,

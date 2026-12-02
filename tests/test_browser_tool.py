@@ -1260,6 +1260,26 @@ async def test_desktop_fresh_toolkits_share_browser_preflight_but_require_explic
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", ["requester is not allowed", "browser temporarily unavailable"])
+async def test_desktop_stable_targeting_preflight_retries_after_error(
+    monkeypatch: pytest.MonkeyPatch,
+    error: str,
+) -> None:
+    """A failed preflight is not a capability observation for this caller's next attempt."""
+    ok = DesktopResponse("ok", "session", True, result={"stable_targeting": True})
+    request = AsyncMock(side_effect=[DesktopResponse("failure", "session", False, error=error), ok, ok])
+    browser = _desktop_browser(monkeypatch, request)
+    with pytest.raises(ValueError, match="does not support targetId"):
+        await browser.browser_read(action="snapshot", targetId="a")
+    await browser.browser_read(action="snapshot", targetId="a")
+    assert [call.args[1].parameters["browser_action"] for call in request.await_args_list] == [
+        "status",
+        "status",
+        "snapshot",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_desktop_target_routes_snapshot_and_control_over_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
     """One browser surface selects the Matrix extension backend without changing agent vocabulary."""
     request = AsyncMock(

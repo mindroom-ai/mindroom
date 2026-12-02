@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
-from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.browser import page_controller as pc
 from mindroom.desktop.browser_contract import (
     BROWSER_INPUT_GUARD,
@@ -156,25 +156,44 @@ async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object])
     validated_url = await host.validate_url(required_browser_str(parameters, "targetUrl"))
     await host.ensure_started()
 
-    async def do_open() -> tuple[str, str, str, dict[str, Any]]:
+    before_input = BROWSER_INPUT_GUARD.get()
+
+    async def initialize_tab() -> pc.BrowserTabState:
         context = await host.primary_context()
-        page = await context.new_page() if focus else await host.open_background_page(context)
+        page = await (context.new_page() if focus else host.open_background_page(context))
         host.owned_pages.add(page)
         target_id = host.registry.register(page, attach_dialog_handler=True)
+        tab = host.registry.tabs[target_id]
         if host.mode in {"cdp", "extension"}:
-            await host.install_page_route(page)
+            try:
+                await host.install_page_route(page)
+            except Exception:
+                with suppress(Exception):
+                    await pc.close_tab_page(tab)
+                raise
         host.registry.active_target_id = target_id
+        return tab
+
+    async def do_open() -> tuple[str, str, str, dict[str, Any]]:
+        # Playwright can create/register the page while the caller is being cancelled.
+        # Finish guard installation before yielding the exclusive lane, not the subsequent input.
+        if before_input is not None:
+            before_input()
+        tab = await run_coroutine_until_complete(initialize_tab())
+        if before_input is not None:
+            before_input()
         if focus:
             with suppress(Exception):
-                await host.activate_tab(target_id, page)
-        tab = host.registry.tabs[target_id]
+                await host.activate_tab(tab.target_id, tab.page)
+            if before_input is not None:
+                before_input()
         title, url = await pc.load_tab_interruptible(
             tab,
-            pc.goto_page(page, validated_url, timeout_ms=pc.DEFAULT_TIMEOUT_MS),
+            pc.goto_page(tab.page, validated_url, timeout_ms=pc.DEFAULT_TIMEOUT_MS),
             settle_ms=resolved_settle,
         )
         obs = await pc.capture_post_action_observation(tab, observation=observation, max_chars=MAX_RESULT_CHARS)
-        return target_id, title, url, obs
+        return tab.target_id, title, url, obs
 
     target_id, title, url, obs = await host.run_dispatched("open", do_open())
     payload: dict[str, object] = {
@@ -273,6 +292,8 @@ async def _run_navigate(host: LocalBrowserActionHost, parameters: dict[str, obje
         return title, url, obs
 
     title, url, obs = await host.run_dispatched("navigate", do_navigate())
+    if not tab.page.is_closed():
+        host.registry.active_target_id = resolved_id
     payload: dict[str, object] = {
         **host.base_payload("navigate", running=True),
         "targetId": resolved_id,
@@ -590,6 +611,8 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
             raise PlaywrightBrowserError(truncate_result_text(detail, max_chars=MAX_RESULT_CHARS)) from (cause or exc)
         raise
 
+    if kind != "close" and not tab.page.is_closed():
+        host.registry.active_target_id = resolved_id
     return BrowserProviderResult(_build_act_payload(host, kind=kind, target_id=resolved_id, extra=extra))
 
 

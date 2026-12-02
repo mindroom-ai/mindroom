@@ -8,6 +8,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
 from weakref import WeakSet
 
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.browser import page_controller as pc
 from mindroom.browser.destination_proxy import (
     PROXIED_WEBRTC_ONLY_ARG,
@@ -18,6 +19,7 @@ from mindroom.browser.fetch_guard import continue_or_abort_browser_fetch
 from mindroom.browser.profile_locks import clear_stale_singleton_locks
 from mindroom.desktop.browser_contract import (
     ALL_BROWSER_ACTIONS,
+    BROWSER_INPUT_GUARD,
     MAX_RESULT_CHARS,
     STABLE_BROWSER_CONTROL_ACTIONS,
     BrowserProvider,
@@ -266,8 +268,11 @@ class LocalPlaywrightDesktopBrowser:
             if self.running:
                 await self.sync_contexts()
                 return
-            await self._teardown_handles()
-            await self._launch_or_connect_locked()
+            await run_coroutine_until_complete(self._teardown_handles())
+            # Cold startup includes ownership, guard installation, and Playwright handle registration.
+            if (before_input := BROWSER_INPUT_GUARD.get()) is not None:
+                before_input()
+            await run_coroutine_until_complete(self._launch_or_connect_locked())
 
     async def _launch_or_connect_locked(self) -> None:
         pw_factory = load_async_playwright(override=_async_playwright)

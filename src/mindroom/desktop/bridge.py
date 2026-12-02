@@ -1677,13 +1677,17 @@ class DesktopBridge:
                 )
         else:
             action, parameters = browser_command_parameters(command.parameters)
-            reobserve = action == "snapshot" and self._is_controller_interrupted(controller_key)
+            reobserve = action in {"snapshot", "tabs"} and self._is_controller_interrupted(controller_key)
             if reobserve:
                 with self._control_lock:
                     if self._interrupted_controllers.intersection(self._active_controls.values()):
                         return self._user_interrupted_response(command)
             result = await browser.execute(action, parameters)
-            if reobserve and result.payload.get("status") == "ok":
+            if (
+                reobserve
+                and result.payload.get("status") == "ok"
+                and (action == "snapshot" or result.payload.get("tabs") == [])
+            ):
                 with self._control_lock:
                     self._interrupted_controllers.discard(controller_key)
         return _Execution({**result.payload, PARALLEL_EXPLICIT_TARGETS: True}, browser_image=result.image)

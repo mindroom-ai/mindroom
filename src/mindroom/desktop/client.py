@@ -157,6 +157,9 @@ class DeviceCapabilitiesCache:
         """Parse and cache helper capabilities from a successful ``status`` reply."""
         bridge = status_result.get("bridge")
         if not isinstance(bridge, dict):
+            existing = self.get(target)
+            if existing is not None and existing.parallel_explicit_targets:
+                self._entries[target] = replace(existing, parallel_explicit_targets=False)
             return None
         raw_modes = bridge.get("observation_modes")
         raw_settle = bridge.get("max_settle_ms")
@@ -225,14 +228,18 @@ class _PendingDesktopResponse:
     browser_target: str | None = None
 
     def conflicts(self, action: str, handle: str | None, browser_target: str | None, *, parallel: bool) -> bool:
-        if self.action in DESKTOP_BROWSER_ACTIONS or action in DESKTOP_BROWSER_ACTIONS:
-            if "request_status" in {self.action, action}:
+        actions = {self.action, action}
+        if actions & DESKTOP_BROWSER_ACTIONS:
+            if "request_status" in actions:
                 return False
-            if (
-                self.action not in _HANDLE_ACTIONS
-                and action not in _HANDLE_ACTIONS
-                and (parallel or self.browser_target is not None or browser_target is not None)
-            ):
+            if not actions & _HANDLE_ACTIONS:
+                if (
+                    not parallel
+                    and self.browser_target is None
+                    and browser_target is None
+                    and actions == {"status", "browser_observe"}
+                ):
+                    return False  # Legacy desktop status can accompany a tabless read.
                 return not (
                     parallel
                     and self.browser_target is not None
@@ -280,26 +287,48 @@ class DesktopResponseRouter:
         command: DesktopCommand,
         response: DesktopResponse,
     ) -> None:
-        stable = response.result.get("stable_targeting") if response.ok else None
-        if response.ok:
-            self.capabilities.set(
-                target,
-                replace(
-                    self.capabilities.get(target) or DeviceCapabilities(),
-                    parallel_explicit_targets=response.result.get(PARALLEL_EXPLICIT_TARGETS) is True,
-                ),
-            )
-        if not isinstance(stable, bool):
-            if command.parameters.get("browser_action") != "status" and (
-                "stable page identity is unavailable" not in (response.error or "")
-            ):
-                return
-            stable = False
         key = (target, (command.requester_id, command.agent_name))
+        if not response.ok:
+            if "stable page identity is unavailable" in (response.error or ""):
+                self._browser_stable.pop(key, None)
+            return
+        action = command.parameters.get("browser_action")
+        if (
+            action != "stop"
+            and response.result.get("action_outcome") == "unknown"
+            and (PARALLEL_EXPLICIT_TARGETS not in response.result)
+        ):
+            return  # A journal receipt is not a capability observation.
+        previous = self.capabilities.get(target) or DeviceCapabilities()
+        parallel = action != "stop" and response.result.get(PARALLEL_EXPLICIT_TARGETS) is True
+        self.capabilities.set(target, replace(previous, parallel_explicit_targets=parallel))
+        if action == "stop" or (previous.parallel_explicit_targets and not parallel):
+            self._forget_browser_stability(target)
+        if action == "stop":
+            return
+        stable = response.result.get("stable_targeting")
+        if not isinstance(stable, bool):
+            if action != "status":
+                return
+            stable = False  # An authorized legacy status without stable targeting.
         self._browser_stable[key] = (stable, time.monotonic())
         self._browser_stable.move_to_end(key)
         if len(self._browser_stable) > _MAX_CACHED_CAPABILITY_DEVICES:
             self._browser_stable.popitem(last=False)
+
+    def _learn_desktop_status(self, target: PinnedMatrixDevice, response: DesktopResponse) -> None:
+        previous = self.capabilities.get(target)
+        current = self.capabilities.update_from_status(target, response.result)
+        if (
+            previous is not None
+            and previous.parallel_explicit_targets
+            and (current is None or not current.parallel_explicit_targets)
+        ):
+            self._forget_browser_stability(target)
+
+    def _forget_browser_stability(self, target: PinnedMatrixDevice) -> None:
+        for key in [key for key in self._browser_stable if key[0] == target]:
+            del self._browser_stable[key]
 
     async def request(
         self,
@@ -354,7 +383,7 @@ class DesktopResponseRouter:
                         )
                     response = await future
                     if command.action == "status" and response.ok:
-                        self.capabilities.update_from_status(target, response.result)
+                        self._learn_desktop_status(target, response)
                     elif command.action in DESKTOP_BROWSER_ACTIONS:
                         self._learn_browser_reply(target, command, response)
                     return response
