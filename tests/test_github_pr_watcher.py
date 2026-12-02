@@ -6,7 +6,9 @@ import asyncio
 import hashlib
 import hmac
 import json
+import sqlite3
 import time
+from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -1067,6 +1069,83 @@ async def test_watch_pr_action_governed_by_triggers_approval_rules(tmp_path: Pat
     assert watch_pr_op.mcp_server_id == "triggers"
     assert watch_pr_op.mcp_tool_name == "watch_pr"
     assert watch_pr_op != list_op
+
+
+@pytest.mark.asyncio
+async def test_service_reconciles_idle_webhook_watches_only_on_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catch up after downtime without disturbing ineligible checkpoints or polling again on hot reload."""
+    repo, tid = "org/owned", "startup"
+    pr_path = f"/repos/{repo}/pulls/5"
+    checks = f"/repos/{repo}/commits/sha1/check-runs?per_page=100&page=1"
+    fake = _FakeGitHub()
+    fake.seed_open(repo, 5)
+    cfg, paths = _config(tmp_path, event_sources={"gh": _gh_source([repo])}, github_pr_polling_enabled=False)
+    store = ReactiveTriggerStore(paths)
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: cfg,
+        bots=dict,
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    polls: asyncio.Queue[int] = asyncio.Queue()
+    poll = service.poll_github_prs_once
+
+    async def _record_poll() -> int:
+        count = await poll()
+        polls.put_nowait(count)
+        return count
+
+    monkeypatch.setattr(service, "poll_github_prs_once", _record_poll)
+    async with _patch_github(monkeypatch, fake):
+        with tool_runtime_context(_tool_ctx(cfg, paths)):
+            watch = await _watch(TriggersTools(), repo=repo, number=5, events=["ci", "merge"], trigger_id=tid)
+        assert (watch["status"], watch["delivery_mode"]) == ("ok", "webhook")
+        rule, seed = _rule(store, tid), _cp(store, tid)
+        assert (seed.seeded, seed.next_poll_at) == (True, None)
+        assert isinstance(rule.source, GitHubPRSourceSpec)
+        untouched = {
+            "backoff": ({}, seed.model_copy(update={"next_poll_at": seed.updated_at + 3_600})),
+            "unseeded": ({}, seed.model_copy(update={"seeded": False})),
+            "closed": ({}, seed.model_copy(update={"pr_state": "closed"})),
+            "disabled": ({"enabled": False}, seed),
+            "expired": ({"expires_at": seed.updated_at - 1}, seed),
+            "poll-only": ({"source": rule.source.model_copy(update={"webhook_source_id": None})}, seed),
+            "corrupt": ({}, seed),
+        }
+        for name, (updates, checkpoint) in untouched.items():
+            clone = rule.model_copy(update={"trigger_id": name, "rule_uid": name, **updates})
+            store.create_trigger(clone, initial_github_pr_checkpoint=checkpoint)
+        with closing(sqlite3.connect(store.db_path)) as conn, conn:
+            conn.execute("UPDATE reactive_triggers SET spec_json = '{' WHERE trigger_id = 'corrupt'")
+
+        fake.calls.clear()
+        fake.set_json(checks, {"check_runs": [_chk(1, "pytest", "failure")]}, etag='"failed"')
+        service.start()
+        try:
+            assert await asyncio.wait_for(polls.get(), timeout=5) == 1
+            assert [(path, etag) for path, etag, _ in fake.calls] == [(pr_path, '"ep"'), (checks, '"ek"')]
+            assert store.list_firings(trigger_id=tid)[0].event.data["items"][0]["type"] == "ci_failure"
+            assert _cp(store, tid).next_poll_at is None
+
+            fake.calls.clear()
+            fake.set_json(pr_path, _pr(repo, 5, merged=True), etag='"merged"')
+            await service.sync(cfg)
+            assert await asyncio.wait_for(polls.get(), timeout=5) == 0
+            assert fake.calls == []
+            assert _cp(store, tid).next_poll_at is None
+
+            await service.stop()
+            service.start()
+            assert await asyncio.wait_for(polls.get(), timeout=5) == 1
+            assert store.list_firings(trigger_id=tid)[0].event.kind == "github_pr.merged"
+            assert _cp(store, tid).next_poll_at is None
+            assert {name: _cp(store, name) for name in untouched} == {name: cp for name, (_, cp) in untouched.items()}
+        finally:
+            await service.stop()
 
 
 @pytest.mark.asyncio
