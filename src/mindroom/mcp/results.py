@@ -71,14 +71,14 @@ _EXACT_JSON = json.JSONDecoder(
 )
 
 
-def _mirrors_structured_content(text: str, structured: str) -> bool:
+def _mirrors_structured_content(text: str, structured: object) -> bool:
     try:
-        return _EXACT_JSON.decode(text) == _EXACT_JSON.decode(structured)
+        return _EXACT_JSON.decode(text) == structured
     except (ValueError, RecursionError):
         return False
 
 
-def _text_lines_from_blocks(content_blocks: Iterable[object], structured: str | None) -> list[str]:
+def _text_lines_from_blocks(content_blocks: Iterable[object], structured: object) -> list[str]:
     lines: list[str] = []
     for block in content_blocks:
         if isinstance(block, TextContent):
@@ -101,7 +101,12 @@ def _mcp_block_data_as_bytes(data: str) -> bytes:
 def tool_value_from_call_result(server_id: str, result: CallToolResult) -> ToolValue:
     """Convert one MCP call result into a tool value."""
     structured = _compact_json(result.structured_content) if result.structured_content is not None else None
-    lines = _text_lines_from_blocks(result.content, structured)
+    try:
+        comparison = _EXACT_JSON.decode(structured) if structured is not None else None
+    except (ValueError, RecursionError):
+        # An invalid structured document must not cause any text to be discarded.
+        comparison = None
+    lines = _text_lines_from_blocks(result.content, comparison)
     if result.is_error:
         if structured is not None:
             lines.append(f"structuredContent={structured}")

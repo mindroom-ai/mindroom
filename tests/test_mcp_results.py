@@ -19,6 +19,7 @@ from mcp.types import (
     TextResourceContents,
 )
 
+from mindroom.mcp import results
 from mindroom.mcp.errors import MCPToolCallError
 from mindroom.mcp.results import tool_value_from_call_result
 from mindroom.tool_system.invocation import client_tool_result
@@ -96,6 +97,24 @@ def test_mirrored_structured_content_writes_one_json_document(tmp_path: Path) ->
     assert not isinstance(request, dict)
     finalize_tool_output_file(request, result)
     assert json.loads((tmp_path / "result.json").read_text()) == payload
+
+
+def test_structured_json_is_decoded_once_for_multiple_text_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A result with many valid JSON text blocks must not reparse the full structured payload for each one."""
+    rows = [{"id": index} for index in range(5)]
+    payload = {"rows": rows}
+    compact = json.dumps(payload, separators=(",", ":"))
+    documents: list[str] = []
+    decode = results._EXACT_JSON.decode
+
+    def record(text: str) -> object:
+        documents.append(text)
+        return decode(text)
+
+    monkeypatch.setattr(results._EXACT_JSON, "decode", record)
+    blocks: list[ContentBlock] = [TextContent(type="text", text=json.dumps(row)) for row in rows]
+    tool_value_from_call_result("demo", CallToolResult(content=blocks, structured_content=payload))
+    assert documents.count(compact) == 1
 
 
 @pytest.mark.parametrize("text", ["The operation completed.", '{"ok": 1}'])

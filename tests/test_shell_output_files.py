@@ -922,7 +922,7 @@ async def test_wrapped_shell_spills_both_streams_once(
     assert stat.S_IMODE(saved.stat().st_mode) == 0o600
     shown_path = saved if stderr_cap else saved.relative_to(tmp_path)
     assert receipt["path"] == str(shown_path)
-    assert "Use the preview first" in str(receipt["hint"])
+    assert "Do not read this whole file into the conversation." in str(receipt["hint"])
     assert len(preview.encode("utf-8")) <= min(8192, budget)
     assert (
         saved.read_text()
@@ -1089,7 +1089,7 @@ async def test_combined_bytes_and_lines_trigger_before_either_buffer_rotates(
     )
     line_receipt = _receipt(line_result.saved_output)
     assert line_receipt["bytes"] == 4008
-    assert "line range" in str(line_receipt["hint"])
+    assert "lines or fields" in str(line_receipt["hint"])
     assert not spill_files[0]
 
 

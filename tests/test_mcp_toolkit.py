@@ -336,7 +336,7 @@ async def test_oauth_mcp_toolkit_bridge_passes_requester_scope_to_manager(tmp_pa
             output_schema=None,
         ),
     )
-    catalog = replace(catalog, instructions="List projects first.\nAuthorization: Bearer secret\n" + "more " * 500)
+    catalog = replace(catalog, instructions="List projects first.\n" + "Use project IDs in filters.\n" * 100)
     manager = _RequesterAwareManager(catalog)
     credentials_manager = CredentialsManager(tmp_path / "credentials")
     worker_target = _worker_target()
@@ -360,10 +360,7 @@ async def test_oauth_mcp_toolkit_bridge_passes_requester_scope_to_manager(tmp_pa
     assert tools_payload["tools"][0]["name"] == "echo"
     assert toolkit.instructions is None
     assert tools_payload["server_id"] == "demo"
-    instructions = tools_payload["instructions"]
-    assert instructions.startswith("List projects first.")
-    assert len(instructions) <= 500
-    assert "secret" not in instructions
+    assert tools_payload["instructions"] == catalog.instructions
     assert result.content == "ok"
     assert manager.catalog_requests == [
         ("demo", credentials_manager, worker_target),

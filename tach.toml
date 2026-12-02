@@ -6587,7 +6587,6 @@ depends_on = [
     "mindroom.oauth.providers",
     "mindroom.mcp.config",
     "mindroom.mcp.errors",
-    "mindroom.redaction",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.filters",
 ]

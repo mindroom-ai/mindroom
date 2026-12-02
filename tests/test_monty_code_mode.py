@@ -724,8 +724,14 @@ print(refusal(lambda: tool('data.fail'), 'invalid arguments did not raise'))
     ("error", "expected"),
     [
         (
-            MCPToolCallError("demo", "RateLimited: 429\nAuthorization: Bearer secret\n" + "retry " * 500),
-            "RateLimited: 429",
+            MCPToolCallError(
+                "demo",
+                "MCP error -32602: Invalid params\nAuthorization: Bearer secret\n"
+                + "diagnostic " * 60
+                + '\nInput schema of \'fail\': {"type":"object"}\n'
+                + "diagnostic " * 200,
+            ),
+            "MCP error -32602: Invalid params",
         ),
         (KeyError("secret"), "Tool data.fail failed or rejected its arguments"),
         (PermissionError("secret"), "Tool data.fail failed or rejected its arguments"),
@@ -746,13 +752,17 @@ async def test_guest_failure_details_allow_remote_errors_and_explicit_refusals(
             raise error
         return replace(error, content=f"{error.content}\nAuthorization: Bearer secret\n" + "retry " * 500)
 
+    mcp_error = isinstance(error, MCPToolCallError)
+    limit = 2000 if mcp_error else 500
     result = await _script_result(
-        f"{_REFUSAL}\nerror = refusal(lambda: tool('data.fail'), 'tool did not raise')\nassert len(error) <= 500\nerror",
+        f"{_REFUSAL}\nerror = refusal(lambda: tool('data.fail'), 'tool did not raise')\nassert len(error) <= {limit}\nerror",
         authority,
         adapt_toolkit(Toolkit(name="data", tools=[fail]), key="data"),
     )
     assert f"Result: {expected}" in result
     assert "secret" not in result
+    if mcp_error:
+        assert "Input schema of 'fail':" in result
 
 
 @pytest.mark.asyncio

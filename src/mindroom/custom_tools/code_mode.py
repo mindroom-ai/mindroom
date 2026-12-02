@@ -214,7 +214,8 @@ def _guest_failure(event: AgentToolCallStep) -> str | None:
     outcome = event.structured
     if outcome is not None:
         if isinstance(outcome.error, MCPToolCallError):
-            return redact_sensitive_text(str(outcome.error), max_length=500)
+            # Leave room for the input schema MCP may append to argument errors.
+            return redact_sensitive_text(str(outcome.error), max_length=2000)
         # Refusal text is deliberate; arbitrary host exceptions are not guest-visible.
         if outcome.error is not None:
             return None

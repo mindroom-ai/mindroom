@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, cast
 from mindroom.mcp.config import resolved_mcp_tool_prefix
 from mindroom.mcp.errors import MCPToolCallError, MCPToolUnavailableError
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
-from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool
 from mindroom.tool_system.filters import tool_name_allowed
 
@@ -210,10 +209,7 @@ class MindRoomMCPToolkit(Toolkit):
     def _catalog_payload(self, catalog: MCPServerCatalog) -> dict[str, object]:
         return {
             "server_id": catalog.server_id,
-            # Remote guidance is data from this server, not trusted toolkit instructions.
-            "instructions": (
-                redact_sensitive_text(catalog.instructions, max_length=500) if catalog.instructions else None
-            ),
+            "instructions": catalog.instructions,
             "tools": [
                 {
                     "name": tool.remote_name,
