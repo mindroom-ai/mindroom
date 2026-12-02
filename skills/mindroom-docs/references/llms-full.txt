@@ -18891,7 +18891,7 @@ New, resumed, and detached work uses the live policy when it executes.
 Changes to `ai_policy` or destination tags restart bots in active Matrix calls.
 
 **Global policy only:** AI responder selection (both `router.model` with any applicable overrides and router judgments), call speech transport, composer dictation, call transcripts and their notes, room topics, and shared background knowledge-base refreshes do not use an agent trust zone.
-In a `realtime` call, the speech-to-speech model receives the agent's prompt and follows the instance-wide `speech` policy, not the agent's zone.
+In a `realtime` or `live` call, the speech-to-speech model receives the agent's prompt and follows the instance-wide `speech` policy, not the agent's zone.
 Within calls, the agent's zone still applies to tool calls and MindRoom responder turns, including `cascaded` replies and `live` delegated turns.
 
 ## Auditing Offline (`mindroom config ai-policy`)
