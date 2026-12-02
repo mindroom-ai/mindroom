@@ -14,7 +14,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
-from mindroom.config.calls import CallsConfig, RealtimeCallProfile
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.matrix_rtc import transcript as transcript_module
 from mindroom.matrix_rtc.call_writeback import format_call_writeback
@@ -39,22 +39,7 @@ def _config(
 ) -> Config:
     private = AgentPrivateConfig(per=private_scope) if private_scope is not None else None
     agent = AgentConfig(display_name="Helper", memory_backend=memory_backend, private=private)
-    return Config(
-        agents={AGENT: agent},
-        models={},
-        calls=CallsConfig(
-            enabled=True,
-            profiles={
-                "voice": RealtimeCallProfile(
-                    backend="realtime",
-                    model="gpt-realtime",
-                    credentials_service="openai",
-                    voice="marin",
-                ),
-            },
-            agents={AGENT: "voice"},
-        ),
-    )
+    return Config(agents={AGENT: agent}, models={})
 
 
 def _execution_identity(
@@ -317,18 +302,102 @@ async def test_finalize_removes_credentials_from_the_transcript_sent_to_mem0(
 
 
 @pytest.mark.asyncio
+async def test_finalize_checks_mem0_policy_after_reading_the_transcript(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A policy update during local I/O suppresses extraction without losing the transcript."""
+    config = _config()
+    live_config = config
+    denied = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    transcript = _transcript(tmp_path, config)
+    transcript.record("user", "Ping", time.time())
+    read = transcript_module.read_regular_file_within_root
+
+    def read_then_deny(root: Path | int, relative_path: str | Path, *, truncate: bool) -> bytes:
+        nonlocal live_config
+        data = read(root, relative_path, truncate=truncate)
+        live_config = denied
+        return data
+
+    monkeypatch.setattr(transcript_module, "read_regular_file_within_root", read_then_deny)
+    add_memory = AsyncMock()
+    monkeypatch.setattr(transcript_module, "add_agent_memory", add_memory)
+
+    await transcript.finalize(
+        config=config,
+        runtime_paths=test_runtime_paths(tmp_path),
+        policy_config_provider=lambda: live_config,
+    )
+
+    assert live_config is denied
+    assert transcript.path.read_text(encoding="utf-8").endswith("**user**: Ping\n")
+    add_memory.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_reload", [False, True], ids=["hang-up", "reload-teardown"])
+async def test_finalize_reports_mem0_policy_denials_without_extracting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    during_reload: bool,
+) -> None:
+    """Normal and reload hang-ups flush locally and report the refused destination once per policy."""
+    config = _config()
+    if during_reload:
+        # Only the replacement embedder has live trust; it cannot authorize the call's retained host.
+        config.memory.embedder.tags = ["trusted"]
+        incoming = config.model_copy(deep=True)
+        incoming.memory.embedder.config.host = "https://new-embedder.example.test"
+        incoming.ai_policy = AIPolicyConfig(default="any", purposes={"embedding": ["trusted"]})
+
+        def incoming_policy() -> Config:
+            return incoming
+
+        policy_config_provider = incoming_policy
+        expected_denial = ("memory.embedder", "embedding")
+    else:
+        config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+        policy_config_provider = None
+        expected_denial = ("memory.llm", "memory")
+
+    add_memory = AsyncMock()
+    monkeypatch.setattr(transcript_module, "add_agent_memory", add_memory)
+    with capture_logs() as logs:
+        for _ in range(2):
+            transcript = _transcript(tmp_path, config)
+            transcript.record("user", "Ping", time.time())
+            await transcript.finalize(
+                config=config,
+                runtime_paths=test_runtime_paths(tmp_path),
+                policy_config_provider=policy_config_provider,
+            )
+            assert transcript.path.read_text(encoding="utf-8").endswith("**user**: Ping\n")
+
+    add_memory.assert_not_awaited()
+    assert [(log["destination"], log["purpose"]) for log in logs if log["event"] == "ai_policy_blocked"] == [
+        expected_denial,
+    ]
+
+
+@pytest.mark.asyncio
 async def test_file_memory_stores_workspace_relative_reference(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """File memory points at the transcript without duplicating its contents."""
+    """File memory points at the transcript without duplicating its contents, even under a deny-all policy."""
     add_memory = AsyncMock()
     monkeypatch.setattr("mindroom.matrix_rtc.transcript.add_agent_memory", add_memory)
     config = _config(memory_backend="file")
     transcript = _transcript(tmp_path, config)
     transcript.record("user", "Ping", time.time())
 
-    await transcript.finalize(config=config, runtime_paths=test_runtime_paths(tmp_path))
+    denied = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    await transcript.finalize(
+        config=config,
+        runtime_paths=test_runtime_paths(tmp_path),
+        policy_config_provider=lambda: denied,
+    )
 
     memory_content = add_memory.await_args.args[0]
     assert f"Transcript: calls/{transcript.path.name}" in memory_content

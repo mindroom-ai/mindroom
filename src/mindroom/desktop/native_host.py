@@ -32,6 +32,7 @@ from mindroom.desktop.native_config import (
     load_native_config,
     merge_single_controller_update,
     native_config_path,
+    new_pairing_id,
     save_native_config,
 )
 from mindroom.desktop.native_protocol import (
@@ -256,6 +257,7 @@ class NativeDesktopHost:
                         "ed25519": entry.controller.ed25519,
                         "allowed_requester_ids": list(entry.allowed_requester_ids),
                         "allowed_agent_names": list(entry.allowed_agent_names),
+                        "pairing_id": entry.pairing_id,
                     }
                     for entry in (config.controllers if config is not None else ())
                 ],
@@ -361,6 +363,11 @@ class NativeDesktopHost:
                 else:
                     raw_config = parameters.get("config")
                     config = NativeDesktopConfig.from_payload(raw_config)
+                    # Assign IDs to incoming entries only. A v1 update may carry over saved siblings below.
+                    config = replace(
+                        config,
+                        controllers=tuple(replace(entry, pairing_id=new_pairing_id()) for entry in config.controllers),
+                    )
                     if isinstance(raw_config, dict) and raw_config.get("v") == 1:
                         controllers, preserve_local_access = merge_single_controller_update(
                             self._config,
@@ -445,18 +452,16 @@ class NativeDesktopHost:
                     check_controller_binding(self._runtime_paths.storage_root, entry.controller)
                 except DesktopCommandJournalError as exc:
                     raise NativeProtocolError("invalid_request", str(exc)) from exc
-                updated = (
-                    self._config.with_upserted_controller(entry)
-                    if self._config is not None
-                    else NativeDesktopConfig(
+                current = self._config
+                if current is None:
+                    current = NativeDesktopConfig(
                         revision=0,
                         enabled=False,
-                        controllers=(entry,),
                         allowed_app_ids=(),
                         capture=NativeCaptureConfig(),
                         browser=NativeBrowserConfig(),
                     )
-                )
+                updated = current.with_upserted_controller(entry)
                 if expected_revision != updated.revision:
                     raise NativeProtocolError(
                         "revision_conflict",
@@ -985,7 +990,7 @@ class NativeBridgeRuntime:
         await self._required_session().verify_controller(entry.controller)
 
     def update_controllers(self, config: NativeDesktopConfig) -> dict[str, object]:
-        """Hot-reload live bridge controllers from saved config without dropping handles."""
+        """Hot-reload live bridge controllers from saved config without restarting the session."""
         session = self._required_session()
         self._config = config
         return session.update_controllers(config)
@@ -1490,6 +1495,7 @@ def _browser_status_payload(
         "cdp_url": config.browser.cdp_url if config else None,
         "profile_dir": str(config.browser.profile_dir) if config and config.browser.profile_dir else None,
         "allow_private_networks": config.browser.allow_private_networks if config else False,
+        "allow_loopback": config.browser.allow_loopback if config else False,
         "executable_path": str(config.browser.executable_path) if config and config.browser.executable_path else None,
         "user_data_dir": str(config.browser.user_data_dir) if config and config.browser.user_data_dir else None,
         "runtime": "available" if _browser_runtime_available(config) else "missing",
@@ -1509,6 +1515,7 @@ _SET_BROWSER_CONFIG_ALLOWED_KEYS = frozenset(
         "cdp_url",
         "profile_dir",
         "allow_private_networks",
+        "allow_loopback",
     },
 )
 
@@ -1540,6 +1547,7 @@ def _updated_browser_config(current: NativeDesktopConfig, browser_raw: object) -
             str(current.browser.profile_dir) if same_mode and current.browser.profile_dir else None,
         ),
         "allow_private_networks": browser.get("allow_private_networks", current.browser.allow_private_networks),
+        "allow_loopback": browser.get("allow_loopback", current.browser.allow_loopback),
     }
     payload = current.to_payload()
     payload["browser"] = merged_browser

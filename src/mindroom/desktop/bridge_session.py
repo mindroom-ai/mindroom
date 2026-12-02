@@ -62,6 +62,7 @@ def controller_policies_from_config(config: NativeDesktopConfig) -> tuple[Deskto
             controller=entry.controller,
             allowed_requester_ids=frozenset(entry.allowed_requester_ids),
             allowed_agent_names=frozenset(entry.allowed_agent_names),
+            pairing_id=entry.pairing_id,
         )
         for entry in config.controllers
     )

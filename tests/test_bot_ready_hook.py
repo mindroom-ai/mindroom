@@ -1049,9 +1049,15 @@ async def test_call_manager_registers_call_and_room_membership_callbacks(tmp_pat
     bot = _agent_bot(tmp_path)
     client = MagicMock(spec=nio.AsyncClient)
     call_manager = MagicMock()
+    build = AsyncMock(return_value=call_manager)
 
-    with patch("mindroom.bot.maybe_build_call_manager", new=AsyncMock(return_value=call_manager)):
+    with patch("mindroom.bot.maybe_build_call_manager", new=build):
         await bot._register_call_manager_callbacks(client)
+
+    incoming = bot.config.model_copy()
+    runtime = cast("ReadyRuntime", bot.orchestrator)
+    with runtime._use_incoming_reload_config(incoming):
+        assert build.await_args.kwargs["policy_config_provider"]() is incoming
 
     assert bot._call_manager is call_manager
     client.add_event_callback.assert_not_called()

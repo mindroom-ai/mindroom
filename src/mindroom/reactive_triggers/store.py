@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 _DB_FILENAME = "reactive_triggers.db"
 _TRIGGER_ID_LOCK_FILENAME = ".trigger_id_creation.lock"
 _FINISHED_FIRING_STATUSES = ("triaged_no", "delivered", "failed", "skipped")
@@ -162,7 +162,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS script_check_checkpoints (trigger_id TEXT PRIMARY KEY "
     "REFERENCES reactive_triggers(trigger_id) ON DELETE CASCADE, revision INTEGER NOT NULL DEFAULT 1, "
     "source_utf8 TEXT NOT NULL, identity_json TEXT NOT NULL, state_json TEXT NOT NULL, next_poll_at REAL, "
-    "consecutive_errors INTEGER NOT NULL DEFAULT 0, last_error_code TEXT, last_run_at REAL, updated_at REAL NOT NULL)",
+    "consecutive_errors INTEGER NOT NULL DEFAULT 0, last_error_code TEXT, last_error_message TEXT, "
+    "last_run_at REAL, updated_at REAL NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_reactive_triggers_owner ON reactive_triggers(owner_user_id)",
     "CREATE INDEX IF NOT EXISTS idx_reactive_triggers_source_type ON reactive_triggers(source_type, enabled)",
     "CREATE INDEX IF NOT EXISTS idx_reactive_triggers_source_room ON reactive_triggers(source_room_id)",
@@ -749,8 +750,8 @@ class ReactiveTriggerStore:
             "SELECT rt.*, cp.revision AS cp_revision, cp.source_utf8 AS cp_source_utf8, "
             "cp.identity_json AS cp_identity_json, cp.state_json AS cp_state_json, "
             "cp.next_poll_at AS cp_next_poll_at, cp.consecutive_errors AS cp_consecutive_errors, "
-            "cp.last_error_code AS cp_last_error_code, cp.last_run_at AS cp_last_run_at, "
-            "cp.updated_at AS cp_updated_at "
+            "cp.last_error_code AS cp_last_error_code, cp.last_error_message AS cp_last_error_message, "
+            "cp.last_run_at AS cp_last_run_at, cp.updated_at AS cp_updated_at "
             "FROM reactive_triggers rt "
             "JOIN script_check_checkpoints cp ON cp.trigger_id = rt.trigger_id "
             "WHERE rt.source_type='script_check' AND rt.enabled=1 AND (rt.expires_at IS NULL OR rt.expires_at>?) "
@@ -1429,6 +1430,14 @@ class ReactiveTriggerStore:
                 return
             for statement in _SCHEMA_STATEMENTS:
                 conn.execute(statement)
+            # LEGACY_COMPAT: v4 script check checkpoints have no error message column.
+            # Legacy format: script_check_checkpoints without last_error_message (detected by column name).
+            # Last legacy release: v2026.12.42 as of this change; replaced by schema v5.
+            # Handling: add a nullable column in place without rewriting existing checkpoint data.
+            # Coverage: tests/test_script_check_store_and_poller.py::test_sqlite_migration_to_v5_preserves_existing_data
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(script_check_checkpoints)")}
+            if "last_error_message" not in columns:
+                conn.execute("ALTER TABLE script_check_checkpoints ADD COLUMN last_error_message TEXT")
             if version is None:
                 conn.execute("INSERT INTO schema_version (version) VALUES (?)", (_SCHEMA_VERSION,))
             else:
@@ -1475,7 +1484,7 @@ def _read_schema_version(conn: sqlite3.Connection) -> int | None:
     if row is None:
         return None
     version = int(row["version"])
-    if version not in (1, 2, 3, _SCHEMA_VERSION):
+    if version not in (1, 2, 3, 4, _SCHEMA_VERSION):
         msg = f"Unsupported reactive triggers schema version: {row['version']}"
         raise ReactiveTriggerStoreError(msg)
     return version
@@ -1774,6 +1783,7 @@ def _reset_script_check_checkpoint_on_reenable(
             "revision": live_cp.revision + 1,
             "consecutive_errors": 0,
             "last_error_code": None,
+            "last_error_message": None,
             "next_poll_at": now,
             "updated_at": now,
         },
@@ -1816,7 +1826,11 @@ def _sync_script_check_checkpoint_on_update(
 
 
 def _upsert_script_check_checkpoint(conn: sqlite3.Connection, trigger_id: str, cp: ScriptCheckCheckpoint) -> None:
-    sql = "INSERT OR REPLACE INTO script_check_checkpoints VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    sql = (
+        "INSERT OR REPLACE INTO script_check_checkpoints "
+        "(trigger_id, revision, source_utf8, identity_json, state_json, next_poll_at, consecutive_errors, "
+        "last_error_code, last_error_message, last_run_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
     vals = (
         trigger_id,
         cp.revision,
@@ -1826,6 +1840,7 @@ def _upsert_script_check_checkpoint(conn: sqlite3.Connection, trigger_id: str, c
         cp.next_poll_at,
         cp.consecutive_errors,
         cp.last_error_code,
+        cp.last_error_message,
         cp.last_run_at,
         cp.updated_at,
     )
@@ -1843,6 +1858,7 @@ def _script_check_checkpoint_from_row(row: sqlite3.Row, *, prefix: str = "") -> 
         next_poll_at=None if nxt is None else float(nxt),
         consecutive_errors=int(row[f"{prefix}consecutive_errors"]),
         last_error_code=row[f"{prefix}last_error_code"],
+        last_error_message=row[f"{prefix}last_error_message"],
         last_run_at=None if last_run is None else float(last_run),
         updated_at=float(row[f"{prefix}updated_at"]),
     )

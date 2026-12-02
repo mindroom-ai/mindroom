@@ -27,15 +27,7 @@ _DOM_QUIET_JS = """({ quietMs, maxMs }) => new Promise((resolve) => {
     clearTimeout(maxTimer);
     window.removeEventListener("DOMContentLoaded", startObserving);
     if (observer) observer.disconnect();
-    if (document.hidden) {
-      resolve(reason);
-      return;
-    }
-    const rafTimer = setTimeout(() => resolve(reason), 50);
-    requestAnimationFrame(() => {
-      clearTimeout(rafTimer);
-      resolve(reason);
-    });
+    resolve(reason);
   };
   const reset = () => {
     if (done) return;
@@ -112,7 +104,7 @@ async def _settle_after_action(
         remaining = deadline - time.monotonic()
         if remaining <= 0 or _page_closed(page):
             return
-        dom_quiet_ms = max(0, min(quiet_ms, int(remaining * 1000)) - 16)
+        dom_quiet_ms = max(0, min(quiet_ms, int(remaining * 1000)))
         if not await _wait_dom_quiet(page, quiet_ms=dom_quiet_ms, max_ms=max(1, int(remaining * 1000))):
             await asyncio.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
             continue
@@ -177,7 +169,7 @@ async def wait_for_browser_settle(
     quiet_ms: int = DEFAULT_SETTLE_QUIET_MS,
     max_wait_ms: int = DEFAULT_SETTLE_MAX_WAIT_MS,
 ) -> None:
-    """Wait for post-action load state and DOM/RAF quiet, strictly capped at ``max_wait_ms``."""
+    """Wait for post-action load state and DOM quiet, strictly capped at ``max_wait_ms``."""
     async with browser_settle_scope(page, quiet_ms=quiet_ms, max_wait_ms=max_wait_ms):
         pass
 

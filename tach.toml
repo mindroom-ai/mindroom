@@ -5527,7 +5527,6 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
-    "mindroom.ai_policy",
     "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.api.app_state",
     "mindroom.agent_cli.session",
@@ -7896,6 +7895,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.matrix_rtc.transcript"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.matrix_rtc.spoken_turns",
     "mindroom.memory",
     "mindroom.path_confinement",
@@ -11609,6 +11609,11 @@ visibility = ["mindroom.matrix.large_messages"]
 expose = ["build_tool_hook_middleware", "dispatch_external_tool_hooks", "owned_sync_tool_completion", "run_async_entrypoint_blocking_call", "run_sync_tool_entrypoint", "SyncToolCompletionTracker", "track_sync_tool_completion"]
 from = ["mindroom.tool_system.tool_hooks"]
 
+[[interfaces]]
+expose = ["mask_given_secret_text"]
+from = ["mindroom.tool_system.tool_hooks"]
+visibility = ["mindroom.custom_tools.code_mode"]
+
 [[modules]]
 path = "mindroom.api.mcp_gateway"
 depends_on = [
@@ -12811,6 +12816,7 @@ depends_on = []
 visibility = [
     "mindroom.judgment.client",
     "mindroom.judgment.llm",
+    "mindroom.mcp.results",
     "mindroom.participation_hook",
     "mindroom.private_storage.private_instance_identity_store",
     "mindroom.api.mcp_scim",
@@ -14258,6 +14264,7 @@ expose = [
     "HeadlessToolAuthority",
     "PreparedAgentToolBinding",
     "PreparedAgentToolCatalog",
+    "UnknownToolkitError",
     "execute_agent_tool_call",
     "execute_agent_shell_call",
     "cli_dispatch_active",
@@ -15970,6 +15977,7 @@ path = "mindroom.reactive_triggers.script_check"
 depends_on = [
     "mindroom.approval.tool_approval",
     "mindroom.reactive_triggers.models",
+    "mindroom.redaction",
     "mindroom.requester_identity",
     "mindroom.script_runs.manager",
 ]
@@ -18013,6 +18021,7 @@ depends_on = [
     "mindroom.custom_tools.job",
     "mindroom.delegation.state",
     "mindroom.logging_config",
+    "mindroom.mcp.errors",
     "mindroom.monty_runtime",
     "mindroom.redaction",
     "mindroom.tool_system.agent_tool_calls",
@@ -18020,10 +18029,12 @@ depends_on = [
     "mindroom.tool_system.call_record",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.invocation",
+    "mindroom.tool_system.media_transport",
     "mindroom.tool_system.progress",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_access",
     "mindroom.tool_system.tool_function",
+    "mindroom.tool_system.tool_hooks",
 ]
 
 [[modules]]
@@ -18470,7 +18481,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.mcp.results"
-depends_on = ["mindroom.llm", "mindroom.mcp.errors", "mindroom.tool_system.tool_function"]
+depends_on = ["mindroom.json_utils", "mindroom.llm", "mindroom.mcp.errors", "mindroom.tool_system.tool_function"]
 
 [[modules]]
 path = "mindroom.mcp.transports"
@@ -18721,10 +18732,20 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.browser.cdp_session"
+depends_on = []
+visibility = [
+    "mindroom.browser.browser_ax_snapshot",
+    "mindroom.browser.cdp_targeting",
+    "mindroom.browser.page_snapshot",
+]
+
+[[modules]]
 path = "mindroom.browser.browser_ax_snapshot"
 depends_on = [
     "mindroom.browser.browser_dom_snapshot",
     "mindroom.browser.browser_snapshot_models",
+    "mindroom.browser.cdp_session",
 ]
 visibility = [
     "mindroom.browser.page_snapshot",
@@ -18739,7 +18760,10 @@ visibility = [
 
 [[modules]]
 path = "mindroom.browser.cdp_targeting"
-depends_on = ["mindroom.browser.page_forms"]
+depends_on = [
+    "mindroom.browser.cdp_session",
+    "mindroom.browser.page_forms",
+]
 visibility = [
     "mindroom.browser.page_act",
     "mindroom.browser.page_snapshot",
@@ -18752,6 +18776,7 @@ depends_on = [
     "mindroom.browser.browser_dom_snapshot",
     "mindroom.browser.browser_snapshot_models",
     "mindroom.browser.browser_state_diff",
+    "mindroom.browser.cdp_session",
     "mindroom.browser.cdp_targeting",
 ]
 visibility = [

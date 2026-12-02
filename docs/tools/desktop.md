@@ -214,13 +214,15 @@ Leases are never saved or renewed automatically, so a restarted bridge is observ
 
 ### Full Control
 
-**Full control of this Mac** in the macOS app gives the paired agent control of every app and the `primary-screen` target with no expiry, until a person turns it off.
-It is a preference of the macOS app and is never saved in the bridge's setup: each time access starts for that pairing, the app grants the running bridge control until revoked over the whole computer, and at launch the app starts access by itself.
+**Full control of this Mac** in the macOS app gives the primary controller's allowed agents control of every app and the `primary-screen` target with no expiry, until a person turns it off.
+Consent is stored in macOS Keychain, bound to the signed and provisioned MindRoom release, not in an app preference or the bridge's setup.
+Unsigned builds and builds without the Keychain entitlement cannot enable Full Control.
+Each time access starts for that pairing, the app grants the running bridge control until revoked over the whole computer, and at launch the app starts access by itself.
 While that grant is live, `list_apps` returns the saved apps, every running app with a Dock icon, and `primary-screen`; any bundle ID except MindRoom's own and protected macOS security apps can be inspected, launched, and controlled, and `status` reports `control_scope` as `computer`.
 A list too long for one reply keeps `primary-screen` and the apps that fit, and sets `apps_truncated`; the bundle ID of any installed app is valid as `app` even when the list omits it.
 When the grant ends, the bridge is observe-only for the saved apps again, and an action that was still running returns its receipt without a new observation of an app that is no longer saved.
-**Revoke** in the macOS app or its menu ends it at once and turns the preference off, **Stop Access** ends it until access starts again, and turning the switch off does both.
-Connecting the computer to a different agent, requester, or controller, or removing `primary-screen` from the saved apps, turns the preference off.
+**Revoke** in the macOS app or its menu ends it at once and clears consent, **Stop Access** ends it until access starts again, and turning the switch off does both.
+Changing which controller is primary, changing any paired controller or its allowed agents or requesters, or removing `primary-screen` from the saved apps clears consent.
 Full control does not enable folders, shell commands, or the browser extension, and `mindroom desktop run` does not offer it.
 Only a person at the computer can turn it on; no chat message, agent, or cloud setting can.
 
@@ -261,6 +263,7 @@ The extension connects automatically over local per-user Native Messaging and re
 Open the **MindRoom Browser Control** toolbar popup to check connection status, pause or resume automation, attach or detach tabs, or click **Use This Browser** to switch the active browser when more than one Chromium browser is connected.
 
 See [`browser`](web-scraping-and-browser.md#browser) for the desktop target's configuration and supported actions.
+Localhost and loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) are blocked by default on the desktop browser target. To allow local development servers without enabling `allow_private_networks` for LAN addresses, turn on **Allow localhost & loopback** in **Settings -> This Mac -> Browser Control** or set `browser.allow_loopback: true` in the desktop native config (default `false`) and restart the desktop bridge.
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
 
 ## Security Model

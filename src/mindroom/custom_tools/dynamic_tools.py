@@ -88,8 +88,14 @@ class DynamicToolsToolkit(Toolkit):
     all of its toolkits are assembled, after this one.
     """
 
-    def __init__(self, *, deferred_toolkits: Callable[[], Sequence[DeferredToolkit]]) -> None:
+    def __init__(
+        self,
+        *,
+        deferred_toolkits: Callable[[], Sequence[DeferredToolkit]],
+        code_mode_offered: Callable[[], bool] | None = None,
+    ) -> None:
         self._deferred_toolkits = deferred_toolkits
+        self._code_mode_offered = code_mode_offered
         # Keyed per run_id so reused toolkit builds (such as team member builds across delegations) stay isolated per run.
         self._returned_by_run: dict[str | None, _RunSearchState] = {}
         super().__init__(name="dynamic_tools")
@@ -148,6 +154,11 @@ class DynamicToolsToolkit(Toolkit):
         matches = scored[: max(1, min(max_results, _MAX_RESULTS_LIMIT))]
         rendered_matches, instructions, any_stubbed = self._render_matches(matches)
         usage = "Call a match with call_tool(name, arguments), passing arguments as a JSON object."
+        if self._code_mode_offered is not None and self._code_mode_offered():
+            usage += (
+                " For multi-step, batched, or large-output workflows with Code Mode-compatible tools,"
+                " prefer one code_mode snippet; use search_tools(query) inside the snippet for the guest's tool names."
+            )
         if any_stubbed:
             usage += (
                 " Matches with already_returned=true were shown earlier in this turn; "
