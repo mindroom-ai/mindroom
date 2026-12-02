@@ -360,7 +360,7 @@ class EditRegenerator:
             goals[edited_id] = goal
         prompts = record.source_event_prompts or {}
         goal_mode = goal_batch_has_task(
-            {event_id: prompts[event_id] for event_id in edited.live_source_event_ids},
+            {event_id: prompts.get(event_id, "") for event_id in edited.live_source_event_ids},
             goals,
         )
         if goal_mode:

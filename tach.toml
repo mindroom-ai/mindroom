@@ -9777,6 +9777,7 @@ depends_on = [
     "mindroom.matrix.client_visible_messages",
     "mindroom.commands.parsing",
     "mindroom.config.models",
+    "mindroom.constants",
     "mindroom.contacts.turns",
     "mindroom.hooks",
     "mindroom.logging_config",

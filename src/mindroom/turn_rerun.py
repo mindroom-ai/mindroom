@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.commands.parsing import goal_batch_has_task
 from mindroom.config.models import unsupported_level_message
+from mindroom.constants import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from mindroom.contacts.turns import contact_room
 from mindroom.event_journal import AdmissionResult, EventClass, EventKind, InboundEvent
 from mindroom.hooks import MessageEnvelope, TurnRerunResult
@@ -197,25 +198,6 @@ async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
     prompt, structured = bot._edit_regenerator.reconstruct_prompt(room, record, record.source_event_ids)
     if not prompt or not prompt.strip():
         return TurnRerunResult("not_regenerable")
-    # Source IDs on routed turns belong to the relay. Read the human events instead of trusting relay flags.
-    authored_ids = tuple(
-        metadata.discovery_event_id
-        if (metadata := (record.source_event_metadata or {}).get(event_id)) and metadata.discovery_event_id
-        else event_id
-        for event_id in record.source_event_ids
-    )
-    sources = await latest_visible_sources(bot.client, room_id, authored_ids, ())
-    goals = bot._edit_regenerator.goal_invocations(room, record, sources)
-    if goals:
-        if not goal_batch_has_task(record.source_event_prompts or {}, goals):
-            return TurnRerunResult("not_regenerable")
-        prompt, structured = bot._edit_regenerator.reconstruct_prompt(
-            room,
-            record,
-            record.source_event_ids,
-            goals=goals,
-        )
-        assert prompt is not None
 
     async def prepare(_history: Sequence[ResolvedVisibleMessage]) -> SourcePreparation:
         # A source can be redacted, edited, or superseded while waiting for the conversation lock.
@@ -249,8 +231,11 @@ async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
                 ),
             ),
         ),
-        # Retain source provenance for history redaction without letting this reply claim those sources.
-        matrix_run_metadata=store.build_run_metadata(record),
+        # Keep the original provenance for redaction and the rerun's own ID for interrupted-attempt recovery.
+        matrix_run_metadata={
+            **(store.build_run_metadata(record) or {}),
+            MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [*record.source_event_ids, rerun_id],
+        },
         prompt_source_event_ids=record.indexed_event_ids,
         user_id=requester,
         correlation_id=trigger_id,
@@ -259,7 +244,6 @@ async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
         rerun_of_event_id=target_id,
         visible_event_ids=(),
         current_prompt_is_structured=structured,
-        goal_mode=bool(goals),
         prepare_source_turn=prepare,
     )
 
@@ -314,13 +298,43 @@ async def prepare_rerun_replay(bot: AgentBot, event: JournalEvent) -> ResponseRe
         record = await bot._turn_store.turn_record_for_response_event_id(target_id, principal_id=principal.principal_id)
         if record is None:
             return None
+        room = bot._room_for_journal_event(event.room_id)
         prepared = await _prepare_rerun(
             bot,
-            bot._room_for_journal_event(event.room_id),
+            room,
             target_id,
             event.event_id.removeprefix(_RERUN_PREFIX),
             event.sender,
             record,
             model,
         )
-    return prepared if isinstance(prepared, ResponseRequest) else None
+        if not isinstance(prepared, ResponseRequest):
+            return None
+        # The reaction hook has a short deadline. Only the detached journal owner may read Matrix here.
+        # A routed turn's own source IDs belong to its relay, which may have stripped /goal.
+        authored_ids = tuple(
+            metadata.discovery_event_id
+            if (metadata := (record.source_event_metadata or {}).get(event_id)) and metadata.discovery_event_id
+            else event_id
+            for event_id in record.source_event_ids
+        )
+        sources = await latest_visible_sources(bot.client, event.room_id, authored_ids, ())
+        goals = bot._edit_regenerator.goal_invocations(room, record, sources)
+        if not goals:
+            return prepared
+        if not goal_batch_has_task(record.source_event_prompts or {}, goals):
+            return None
+        prompt, structured = bot._edit_regenerator.reconstruct_prompt(
+            room,
+            record,
+            record.source_event_ids,
+            goals=goals,
+        )
+        assert prompt is not None
+        return replace(
+            prepared,
+            prompt=prompt,
+            response_envelope=replace(prepared.response_envelope, body=prompt),
+            current_prompt_is_structured=structured,
+            goal_mode=True,
+        )

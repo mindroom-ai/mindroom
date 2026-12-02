@@ -5,7 +5,7 @@ data (``build_prepared_turn`` -> ``PreparedTurn.prompt`` -> the dispatch
 event body handed to the response runner), while the durable replay text
 travels as ``TurnRecord.source_event_prompts`` through
 ``turn_rows.record_pending_turn`` into the turn rows.
-Edit regeneration (``EditRegenerator._prompt``) rebuilds the
+Edit regeneration (``EditRegenerator.reconstruct_prompt``) rebuilds the
 model-facing prompt from the persisted record with the same
 ``coalesced_prompt``/``tagged_coalesced_prompt`` renderers, so the persisted
 bytes must reproduce the live prompt exactly. These tests pin that byte-level
@@ -118,11 +118,11 @@ def _regeneration_prompt(record: TurnRecord) -> str:
         ),
     )
     body = (record.source_event_prompts or {})[record.source_event_ids[-1]]
-    prompt, _structured = regenerator._prompt(
+    prompt, _structured = regenerator.reconstruct_prompt(
         nio.MatrixRoom(room_id=_ROOM_ID, own_user_id="@agent:localhost"),
         record,
         record.source_event_ids,
-        body,
+        single_source_text=body,
     )
     assert prompt is not None
     return prompt

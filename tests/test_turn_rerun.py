@@ -14,8 +14,9 @@ from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ModelConfig
+from mindroom.constants import CONTINUED_RUNS_METADATA_KEY
 from mindroom.event_journal import ApprovalDecisionMetadata, EventClass, EventKind
-from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME
+from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, is_goal_completed, is_goal_mode_metadata
 from mindroom.hooks import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, TurnPlan, hook
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
@@ -28,7 +29,14 @@ from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _plain_request, _target
-from tests.test_reply_endings_characterization import _ECHO_TOOL, _require_echo_approval, _turn, echo_tool  # noqa: F401
+from tests.scripted_agent_helpers import stored_runs
+from tests.test_reply_endings_characterization import (  # noqa: F401
+    _ECHO_TOOL,
+    _blocks,
+    _require_echo_approval,
+    _turn,
+    echo_tool,
+)
 from tests.test_turn_lifecycle_events import _publish_hooks
 
 if TYPE_CHECKING:
@@ -194,18 +202,29 @@ async def test_rerun_creates_a_new_reply_and_durable_deduplication_survives_task
     assert len(turn.models["other"].requests) == 1
 
 
-async def test_reaction_reruns_a_text_goal_with_a_fresh_completion_tool(
+@pytest.mark.parametrize("restart", [False, True], ids=["uninterrupted", "restart-after-completion"])
+async def test_reaction_rerun_has_its_own_goal_completion(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    restart: bool,
 ) -> None:
-    """A reaction reruns the original authorized task, not the literal slash command."""
+    """Rerun the goal afresh but don't reopen it after its own completion receipt was stored."""
     task = "Summarize the report"
-    completion = calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish"))
+    writing_final = asyncio.Event()
     turn = await _turn(
         tmp_path,
         monkeypatch,
         streaming=False,
-        scripts={"default": [completion, answer("Original."), completion, answer("Rerun.")]},
+        scripts={
+            "default": [
+                calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish-original")),
+                answer("Original."),
+                calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish-rerun")),
+                *([[_blocks(writing_final)]] if restart else []),
+                answer("Rerun."),
+            ],
+        },
     )
     original = await _original(turn, goal=task)
     source = ResolvedVisibleMessage(
@@ -226,9 +245,35 @@ async def test_reaction_reruns_a_text_goal_with_a_fresh_completion_tool(
 
     _publish_hooks(turn.bot, [rerun])
     await _emit(turn.bot, original)
-    await turn.runner.inbox.wait_for_source_owned_inbox_responses()
+    inbox = turn.runner.inbox
+    principal = turn.bot.journal_principal()
+    rerun_id = "rerun:$reaction"
+    if restart:
+        await asyncio.wait_for(writing_final.wait(), SETTLE_TIMEOUT_SECONDS)
+        inbox.begin_process_shutdown()
+        assert await inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
+        assert await principal.is_pending(rerun_id)
+        session_id = _target(thread_id="$root").session_id
+        original_run, interrupted = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
+        assert is_goal_completed(original_run)
+        assert is_goal_completed(interrupted)
+
+        turn.bot._reply_runtime.generation += "-replacement"
+        await turn.bot._reply_runtime.start()
+        event = await principal.load_event(rerun_id)
+        assert event is not None
+        await turn.runner.handoff_runtime_source(event)
+        await inbox.wait_for_source_owned_inbox_responses()
+
+        [_, _, replay] = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
+        assert not is_goal_mode_metadata(replay.metadata)
+        assert (replay.metadata or {})[CONTINUED_RUNS_METADATA_KEY] == [interrupted.run_id]
+        assert COMPLETE_GOAL_TOOL_NAME not in {tool.name for tool in turn.models["default"].requests[-1].tools}
+    else:
+        await inbox.wait_for_source_owned_inbox_responses()
 
     assert [result.status for result in results] == ["scheduled"]
+    assert not await principal.is_pending(rerun_id)
     rerun_request = turn.models["default"].requests[2]
     assert COMPLETE_GOAL_TOOL_NAME in {tool.name for tool in rerun_request.tools}
     assert task in rerun_request.messages[-1].get_content_string()
@@ -582,8 +627,12 @@ async def test_a_journaled_rerun_replays_if_it_cannot_start_immediately(
         response.close()
 
     _publish_hooks(turn.bot, [attempt])
-    with patch.object(turn.runner.inbox, "track_inbox_response", side_effect=lose_task):
+    with (
+        patch.object(turn.runner.inbox, "track_inbox_response", side_effect=lose_task),
+        patch.object(turn.bot.client, "_send", new_callable=AsyncMock) as matrix_request,
+    ):
         await _emit(turn.bot, original)
+    matrix_request.assert_not_awaited()
     principal = turn.bot.journal_principal()
     rerun_id = "rerun:$reaction"
     assert statuses == ["scheduled"]

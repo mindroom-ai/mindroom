@@ -1045,11 +1045,14 @@ async def test_response_runner_active_run_from_placeholder_through_finalization(
     before_team = len(client.puts)
     team_req = _TeamResponseRequest(member_names=("general",), team_mode="coordinate", rejection_message="rejected")
 
-    async def check_team(*_a: object, **_kw: object) -> None:
+    async def check_team(request: ResponseRequest, reason: str, *, response_kind: str) -> None:
+        assert request is req
+        assert reason == "rejected"
+        assert response_kind == "team"
         await _wait_for_puts(client, before_team + 1)
         assert _threads_of(client.puts[-1]) == ["$root"]
 
-    with _patch_turn_prep(runner, req, _settle_team_rejection=check_team):
+    with _patch_turn_prep(runner, req, _settle_rejection=check_team):
         assert await runner._run_locked_turn(req, team=team_req, participation=None) == Owned()
     await _wait_workers_done(publisher)
     assert _threads_of(client.puts[-1]) == []

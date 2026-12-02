@@ -347,7 +347,8 @@ async def test_the_builtin_completion_tool_is_native_only_not_callable_via_the_s
     runtime = _helper_runtime(tmp_path, running_api)
     provider = ScriptedProvider(
         steps=[
-            [("run_shell_command", {"args": "mindroom-agent tools call goal complete_goal '{}'"})],
+            [("run_shell_command", {"args": "mindroom-agent tools list"})],
+            [("run_shell_command", {"args": "mindroom-agent tools call agent complete_goal '{}'"})],
             [(COMPLETE_GOAL_TOOL_NAME, {})],
             "Done.",
         ],
@@ -356,7 +357,10 @@ async def test_the_builtin_completion_tool_is_native_only_not_callable_via_the_s
 
     assert "Done." in await _respond(runtime, goal_mode=True)
     assert COMPLETE_GOAL_TOOL_NAME in offered_tools(provider.requests[0])
-    assert "No toolkit" in _tool_output(provider)
+    listing, refused = _tool_outputs(provider, request=2)
+    assert '"function":"calculate"' in listing.replace(" ", ""), listing
+    assert COMPLETE_GOAL_TOOL_NAME not in listing
+    assert "No toolkit 'agent'" in refused or "Toolkit 'agent' has no function 'complete_goal'" in refused
 
 
 def test_the_model_switch_is_not_offered_to_the_cli() -> None:
