@@ -30,8 +30,8 @@ from mindroom.reactive_triggers.models import (
     TriggerTargetSpec,
 )
 from mindroom.reactive_triggers.script_check import (
-    MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS,
-    SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
+    _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS,
+    _SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
     agent_supports_script_check,
     build_script_check_dry_run_event,
     check_script_check_access,
@@ -303,7 +303,7 @@ def test_validate_source_state_and_normalize_event() -> None:
 )
 def test_validate_tool_call_rejects_invalid_literals_and_arity(call: str) -> None:
     """Bad calls to the injected tool give actionable, line-numbered authoring errors."""
-    with pytest.raises(ValueError, match=rf"Line 2: {re.escape(SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)}"):
+    with pytest.raises(ValueError, match=rf"Line 2: {re.escape(_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)}"):
         validate_script_check_source(f"def check():\n    return {call}\n".encode())
 
 
@@ -605,7 +605,7 @@ async def test_script_check_poller_outcomes_concurrency_and_live_recheck(tmp_pat
     assert message is not None
     assert message.startswith("Timed out: api_key=")
     assert "placeholder-secret" not in message
-    assert len(message) <= MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS
+    assert len(message) <= _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS
     assert {
         "event": "script_check tick failed",
         "log_level": "warning",
