@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from hashlib import shake_256
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
@@ -479,7 +480,11 @@ async def test_msgtype_that_is_not_text_settles_and_later_input_is_delivered(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("target", ["$target\x00suffix", "$target\ud800"], ids=["nul", "surrogate"])
+@pytest.mark.parametrize(
+    "target",
+    ["$target\x00suffix", "$target\ud800", "$" + shake_256(b"relation target").hexdigest(2_500)],
+    ids=["nul", "surrogate", "overlong"],
+)
 async def test_unstorable_relation_targets_do_not_block_a_batch(journal_store: EventJournalStore, target: str) -> None:
     """Malformed relations stay out of storage keys while valid events in another room still commit and ACK."""
     thread_reply = message("$thread-reply")

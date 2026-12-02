@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
 _AGENT_USERNAME_PREFIX = "mindroom_"
 _NAMESPACE_PATTERN = re.compile(r"^[a-z0-9]{4,32}$")
+_MAX_MATRIX_ID_BYTES = 255  # Matrix limits complete IDs to 255 UTF-8 bytes.
 
 
 def _normalize_namespace(namespace: str | None) -> str | None:
@@ -106,15 +107,26 @@ def managed_room_key_for_alias(room_alias: str, server_name: str, runtime_paths:
     return room_key if managed_room_alias(room_key, server_name, runtime_paths) == room_alias else None
 
 
-def storable_matrix_id(value: object) -> str | None:
-    """Return a non-empty ID that can be stored as text, without imposing an ID format."""
+def _storable_text(value: object, *, max_bytes: int | None) -> str | None:
     if type(value) is not str or not value or "\x00" in value:
         return None
     try:
-        value.encode("utf-8")
+        encoded = value.encode("utf-8")
     except UnicodeEncodeError:
         return None
+    if max_bytes is not None and len(encoded) > max_bytes:
+        return None
     return value
+
+
+def storable_text(value: object) -> str | None:
+    """Return non-empty text the journal backends can bind as UTF-8."""
+    return _storable_text(value, max_bytes=None)
+
+
+def storable_matrix_id(value: object) -> str | None:
+    """Return storable ID text within Matrix's byte limit, without imposing an ID format."""
+    return _storable_text(value, max_bytes=_MAX_MATRIX_ID_BYTES)
 
 
 def is_concrete_matrix_user_id(user_id: str) -> bool:

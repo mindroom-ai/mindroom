@@ -269,6 +269,29 @@ async def test_every_recording_converts_to_consistent_rows_once(
     assert _snapshot(journal) == converted
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thread_id", ["$old\x00thread", "$" + "a" * 5_000], ids=["nul", "overlong"])
+async def test_upgrade_preserves_historical_sqlite_thread_ids(tmp_path: Path, thread_id: str) -> None:
+    """Startup must copy historical thread keys as-is, not fail or turn them into room-wide keys."""
+    path = tmp_path / "journal.db"
+    with closing(_legacy("12_scheduled_calls.sql")) as source, closing(sqlite3.connect(path)) as target:
+        source.backup(target)
+        with target:
+            target.execute(
+                "UPDATE scheduled_call_approvals SET thread_id = ? WHERE task_id = 'task-consumed'",
+                (thread_id,),
+            )
+
+    await EventJournalStore.open_sqlite(path).close()
+
+    with closing(sqlite3.connect(path)) as upgraded:
+        rows = upgraded.execute(
+            "SELECT thread_id FROM approval_cards "
+            "WHERE delivery_id IN ('scheduled-approval:task-consumed', 'scheduled-receipt:task-consumed')",
+        ).fetchall()
+    assert rows == [(thread_id,), (thread_id,)]
+
+
 def _manager(
     tmp_path: Path,
     store: EventJournalStore,

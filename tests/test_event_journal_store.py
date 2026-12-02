@@ -2101,13 +2101,21 @@ class TestStoreGeneration:
 class TestAdmittedThreadId:
     """What the journal already knows about an event's place in a thread."""
 
-    @pytest.mark.parametrize("thread_id", ["thread\x00root", "thread\ud800"], ids=["nul", "surrogate"])
+    @pytest.mark.parametrize(
+        "thread_id",
+        ["thread\x00root", "thread\ud800", "$" + "a" * 5_000],
+        ids=["nul", "surrogate", "overlong"],
+    )
     async def test_encode_thread_id_rejects_unstorable_text(self, thread_id: str) -> None:
         """Typed thread IDs must be safe for either SQL backend before encoding them for storage."""
         with pytest.raises(ValueError, match="thread ID must be storable text"):
             encode_thread_id(thread_id)
 
-    @pytest.mark.parametrize("target", ["$target\x00suffix", "$target\ud800"], ids=["nul", "surrogate"])
+    @pytest.mark.parametrize(
+        "target",
+        ["$target\x00suffix", "$target\ud800", "$" + "a" * 5_000],
+        ids=["nul", "surrogate", "overlong"],
+    )
     @pytest.mark.parametrize("field_name", ["thread_id", "replaces_event_id", "redacts_event_id"])
     async def test_direct_batch_admission_rejects_unstorable_targets(self, target: str, field_name: str) -> None:
         """A caller cannot bypass relation extraction by supplying an invalid admission view."""

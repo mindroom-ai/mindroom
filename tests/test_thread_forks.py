@@ -106,11 +106,11 @@ def test_reference_parses_event_ids_and_validates_optional_room_id() -> None:
 
 
 @pytest.mark.parametrize("field", ["thread_id", "event_id", "room_id"])
-@pytest.mark.parametrize("character", ["\x00", "\ud800"], ids=["nul", "surrogate"])
-def test_reference_rejects_unstorable_ids(field: str, character: str) -> None:
+@pytest.mark.parametrize("suffix", ["\x00", "\ud800", "a" * 5_000], ids=["nul", "surrogate", "overlong"])
+def test_reference_rejects_unstorable_ids(field: str, suffix: str) -> None:
     """A fork cannot direct a journal lookup to an unstorable ID."""
     reference = {"thread_id": "$parent", "event_id": "$cut", "room_id": _ROOM_A}
-    reference[field] += character
+    reference[field] += suffix
 
     assert thread_fork_reference({FORK_CONTENT_KEY: reference}) is None
 

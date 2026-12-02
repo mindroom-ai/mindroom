@@ -27,7 +27,7 @@ from mindroom.matrix.large_messages import (
 )
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content, build_thread_relation
 from mindroom.matrix.room_history_reads import find_outbox_delivery_event_id_via_room_messages
-from mindroom.matrix_identifiers import storable_matrix_id
+from mindroom.matrix_identifiers import storable_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -341,7 +341,7 @@ class ApprovalMatrixTransport:
                 refused, failed = (response, failed) if final else (refused, response)
                 continue
             content = source.get("content")
-            approval_id = storable_matrix_id(content.get("approval_id")) if isinstance(content, dict) else None
+            approval_id = storable_text(content.get("approval_id")) if isinstance(content, dict) else None
             if (
                 cards is None
                 or event is None

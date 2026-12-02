@@ -277,6 +277,21 @@ async def test_rejected_card_does_not_query_recorded_sender(event_id: str, sourc
 
 
 @pytest.mark.asyncio
+async def test_card_delivery_id_is_not_subject_to_the_matrix_id_limit() -> None:
+    """A long internal delivery ID is still valid for a verified approval card."""
+    delivery_id = "internal-" + "a" * 255
+    bot = _bot("code")
+    response = _card_event(bot.client.user_id)
+    response.event.source["content"]["approval_id"] = delivery_id
+    bot.client.room_get_event = AsyncMock(return_value=response)
+    cards = MagicMock(spec=ApprovalDeliveryView)
+    cards.approvals.approval_card_sender = AsyncMock(return_value=(_CODE, _ROOM))
+
+    assert await _transport({"code": bot}, cards=cards).resolve_approval_action_delivery(_ROOM, "$card") == delivery_id
+    cards.approvals.approval_card_sender.assert_awaited_once_with(delivery_id=delivery_id)
+
+
+@pytest.mark.asyncio
 async def test_click_on_card_from_other_account_is_rejected() -> None:
     """A card event counts only when the account of the card's recorded sender sent it."""
     bots = {"other": _bot("other"), "code": _bot("code")}

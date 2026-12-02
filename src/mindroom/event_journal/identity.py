@@ -37,8 +37,8 @@ def encode_thread_id(thread_id: str | None) -> str:
     return thread_id
 
 
-# LEGACY_COMPAT: SQLite accepted NUL-containing thread IDs from Matrix.
-# Legacy format: A stored thread ID can contain a NUL from an unvalidated Matrix relation.
+# LEGACY_COMPAT: The journal accepted invalid thread IDs from Matrix.
+# Legacy format: A stored thread ID can be overlong or, on SQLite, contain a NUL from an unvalidated Matrix relation.
 # Last legacy release: Unversioned external input; no distinct durable format.
 # Handling: Treat unstorable thread IDs as room-level on read and redelivery.
 # Coverage: tests/test_durable_ingestion_admission.py::test_redelivery_matches_a_legacy_sqlite_thread_id.

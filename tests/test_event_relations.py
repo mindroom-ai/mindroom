@@ -4,6 +4,7 @@ import pytest
 
 from mindroom.event_journal import replacement_target, thread_root
 from mindroom.matrix.event_info import EventInfo, origin_server_ts_from_event_source, reply_to_event_id_from_content
+from mindroom.matrix_identifiers import storable_matrix_id
 
 
 class TestEventRelations:
@@ -191,7 +192,18 @@ class TestEventRelations:
             assert info.is_reply is False
             assert info.reply_to_event_id is None
 
-    @pytest.mark.parametrize("malformed_target", ["", "$root\x00suffix", "$root\ud800", 7, None, ["$root:localhost"]])
+    @pytest.mark.parametrize(
+        "malformed_target",
+        [
+            "",
+            "$root\x00suffix",
+            "$root\ud800",
+            7,
+            None,
+            ["$root:localhost"],
+            pytest.param("$" + "a" * 5_000, id="overlong"),
+        ],
+    )
     def test_relation_target_that_names_no_event_matches_the_journal(
         self,
         malformed_target: object,
@@ -211,7 +223,11 @@ class TestEventRelations:
             assert replacement_target(content) is None
 
     @pytest.mark.parametrize("reply_key", ["m.in_reply_to", "io.mindroom.in_reply_to"])
-    @pytest.mark.parametrize("target", ["", "$target\x00suffix", "$target\ud800"], ids=["empty", "nul", "surrogate"])
+    @pytest.mark.parametrize(
+        "target",
+        ["", "$target\x00suffix", "$target\ud800", "$" + "a" * 5_000],
+        ids=["empty", "nul", "surrogate", "overlong"],
+    )
     def test_reply_without_a_storable_target_is_not_a_reply(self, reply_key: str, target: str) -> None:
         """Both quoted and unquoted replies must name a storable target."""
         content = {"m.relates_to": {reply_key: {"event_id": target}}}
@@ -219,6 +235,12 @@ class TestEventRelations:
         assert not info.is_reply
         assert info.reply_to_event_id is None
         assert reply_to_event_id_from_content(content) is None
+
+    def test_matrix_id_limit_counts_utf8_bytes(self) -> None:
+        """The 255-byte boundary includes the sigil and counts multibyte characters by encoded length."""
+        at_limit = "$" + "é" * 127
+        assert storable_matrix_id(at_limit) == at_limit
+        assert storable_matrix_id(at_limit + "a") is None
 
     def test_reply_to_event_id_from_content_extracts_only_string_reply_targets(self) -> None:
         """Reply target extraction should share the Matrix relation traversal."""
