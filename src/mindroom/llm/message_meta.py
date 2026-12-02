@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from mindroom.llm.provider import PromptCacheTtl
+
 
 class Unset(Enum):
     """Sentinel for a tri-state metadata field absent from a stored message (distinct from explicit ``None``)."""
@@ -89,6 +91,7 @@ class MessageMeta:
     own_thread_message: bool = False
     request_identity: str | None = None
     cache_routing: str | None = None
+    cache_ttl: PromptCacheTtl | None = None
     portable_replay: bool | None = None
 
     @classmethod
@@ -117,6 +120,7 @@ class MessageMeta:
         if "mindroom_native_compaction" in pd:
             raw_native = pd.pop("mindroom_native_compaction")
             native = raw_native if raw_native is None or isinstance(raw_native, dict) else InvalidStamp(raw_native)
+        raw_ttl = pd.pop("mindroom_cache_ttl", None)
         meta = cls(
             model=model,
             aggregate_usage=_pop_true(pd, "mindroom_aggregate_usage"),
@@ -137,6 +141,7 @@ class MessageMeta:
             own_thread_message=_pop_true(pd, "mindroom_own_thread_message"),
             request_identity=_pop_str(pd, "mindroom_request"),
             cache_routing=_pop_str(pd, "mindroom_cache_routing"),
+            cache_ttl=cast("PromptCacheTtl", raw_ttl) if isinstance(raw_ttl, str) and raw_ttl in ("5m", "1h") else None,
             portable_replay=_pop_bool(pd, "mindroom_portable_replay"),
         )
         return pd or None, EMPTY_META if meta == EMPTY_META else meta
@@ -166,6 +171,7 @@ class MessageMeta:
                 ("mindroom_own_thread_message", True if self.own_thread_message else None),
                 ("mindroom_request", self.request_identity),
                 ("mindroom_cache_routing", self.cache_routing),
+                ("mindroom_cache_ttl", self.cache_ttl if self.cache_ttl in ("5m", "1h") else None),
                 ("mindroom_portable_replay", self.portable_replay),
             )
             if value is not None

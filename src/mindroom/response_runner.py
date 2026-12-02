@@ -1250,6 +1250,7 @@ class ResponseRunner:
             thread_id=target.resolved_thread_id,
             requester_id=requester_id,
             matrix_run_metadata=_turn_run_metadata(request),
+            turn_intent=request.response_envelope.origin.intent,
             current_sender_id=request.response_envelope.origin.speaker_id,
             history_boundary_event_id=request.history_boundary_event_id,
             prompt_source_event_ids=request.prompt_source_event_ids,

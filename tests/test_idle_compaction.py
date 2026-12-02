@@ -43,8 +43,8 @@ from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_COMPACTION_AFTER, CompactionHookContext, HookBindings, HookRegistry, hook
 from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError
-from mindroom.llm.messages import Message
-from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, FIXED_5M_PROMPT_CACHE
+from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, EXTENDED_PROMPT_CACHE, FIXED_5M_PROMPT_CACHE
 from mindroom.llm.provider import Capabilities, ModelRequest
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -476,6 +476,15 @@ def test_default_window_tracks_warm_not_cold_ttl(
         _T0 + ttl,
     )
     assert idle_compaction_window(_T0, [run], policy=policy, idle_seconds_override=None, now=_T0 + ttl) is None
+
+
+def test_idle_window_uses_the_last_answers_write_ttl() -> None:
+    """An automatic thread on a long-TTL route compacts shortly before the short cache expires."""
+    run = _run("short", at=_T0)
+    run.messages[-1].meta = MessageMeta(cache_ttl="5m")
+    window = partial(idle_compaction_window, _T0, [run], policy=EXTENDED_PROMPT_CACHE, idle_seconds_override=None)
+    assert window(now=_T0) == (_T0 + 204, _T0 + 240)
+    assert window(now=_T0 + 600) is None
 
 
 @pytest.mark.parametrize(

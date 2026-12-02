@@ -955,6 +955,8 @@ visibility = [
 [[modules]]
 path = "mindroom.response_turn"
 depends_on = [
+    "mindroom.history.replay",
+    "mindroom.turn_origin",
     "mindroom.ai_run_metadata",
     "mindroom.ai_runtime",
     "mindroom.agent_cli.lifetime",
@@ -5954,6 +5956,7 @@ visibility = [
 [[modules]]
 path = "mindroom.routing"
 depends_on = [
+    "mindroom.llm",
     "mindroom.ai_policy",
     "mindroom.config.judgment_resolution",
     "mindroom.helper_usage",
@@ -6056,6 +6059,7 @@ visibility = [
 [[modules]]
 path = "mindroom.teams.formation"
 depends_on = [
+    "mindroom.llm",
     "mindroom.ai_policy",
     "mindroom.config.judgment_resolution",
     "mindroom.judgment.evaluator",
@@ -6574,6 +6578,7 @@ visibility = [
 [[modules]]
 path = "mindroom.topic_generator"
 depends_on = [
+    "mindroom.llm",
     "mindroom.ai_policy",
     "mindroom.helper_usage",
     "mindroom.matrix.room_reconciliation",
@@ -10528,7 +10533,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.knowledge.chunk_context"
-depends_on = ["mindroom.agent_loop.helper", "mindroom.helper_usage", "mindroom.providers.registry"]
+depends_on = ["mindroom.llm", "mindroom.agent_loop.helper", "mindroom.helper_usage", "mindroom.providers.registry"]
 visibility = ["mindroom.knowledge.file_indexer"]
 
 [[modules]]
@@ -12760,6 +12765,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.response_turn",
     "mindroom.history.native_checkpoint",
     "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.history.idle_compaction",
@@ -15401,6 +15407,7 @@ visibility = ["mindroom.knowledge_graph.store"]
 [[modules]]
 path = "mindroom.knowledge_graph.clients"
 depends_on = [
+    "mindroom.llm",
     "mindroom.embeddings.errors",
     "mindroom.helper_usage",
     "mindroom.knowledge_graph.async_support",
@@ -15894,6 +15901,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.call_transcripts"
 depends_on = [
+    "mindroom.llm",
     "mindroom.ai_policy",
     "mindroom.agent_loop.helper",
     "mindroom.api.app_state",

@@ -81,6 +81,7 @@ from mindroom.llm.provider import (
     UsageReported,
     complete,
 )
+from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
@@ -321,6 +322,7 @@ async def _wire_fork(
     )
     assert (reason, fork_req is not None) == (None, True)
     assert fork_req is not None
+    assert fork_req.overrides.prompt_cache_ttl == "5m"
     if req.prompt_hold is not None:
         assert fork_req.prompt_hold_pin == []
     return await request_compaction_summary(
@@ -625,6 +627,26 @@ async def test_warm_only_fork_rechecks_routing_at_send() -> None:
         await request.on_send({"model": model.identity.id})
 
 
+@pytest.mark.asyncio
+async def test_warm_only_fork_pins_the_anchors_write_ttl() -> None:
+    active = ScriptedModel([], capabilities=Capabilities(prompt_cache=EXTENDED_PROMPT_CACHE))
+    model, fork = _warm_fork(active)
+    answer = fork.request.messages[-1]
+    answer.meta = replace(answer.meta, cache_ttl="5m")
+    request, reason = prepare_fork_request(
+        fork,
+        summary_prompt="Summarize",
+        summary_model_identity=model.identity,
+        now=_TS + 50,
+        clock=lambda: _TS + 600,
+        fork_only=True,
+    )
+    assert request is not None
+    assert reason is None
+    with pytest.raises(WarmCacheUnavailableError, match="cache_cold"):
+        await request.on_send({"model": model.identity.id})
+
+
 def test_summary_fork_can_reuse_warm_cache_even_with_aggregate_usage() -> None:
     model, fork = _warm_fork()
     newest = fork.request.messages[-1]
@@ -781,9 +803,11 @@ async def test_wire_anthropic_direct_fork_preserves_prefix_tools_thinking_and_la
 
     assert summary == "## Goal\nForked Anthropic summary"
     live_body, fork_body = bodies
+    assert live_body["tools"][-1]["cache_control"].pop("ttl") == "1h"
+    assert live_body["system"][0]["cache_control"].pop("ttl") == "1h"
     assert fork_body["tools"] == live_body["tools"]
     assert "background_after" in fork_body["tools"][0]["input_schema"]["properties"]
-    assert fork_body["tools"][-1].get("cache_control") == {"type": "ephemeral", "ttl": "1h"}
+    assert fork_body["tools"][-1]["cache_control"] == {"type": "ephemeral"}
     assert (fork_body["system"], fork_body["thinking"]) == (live_body["system"], live_body["thinking"])
     assert "tool_choice" not in fork_body
     assert all("cache_control" not in b for b in fork_body["messages"][-1]["content"])
@@ -951,25 +975,37 @@ async def test_wire_openrouter_claude_prompt_hold_fork_is_read_only(tmp_path: Pa
     t2 = await complete(model, ModelRequest(messages=m2, tools=(_TOOL,), prompt_hold=hold_path))
     # The model loop, not the wire adapter, stamps cache routing on the completed answer.
     t2.message.meta = replace(t2.message.meta, cache_routing=model.cache_route_key)
+    age_40m = int(time.time()) - 40 * 60
+    t2.message.created_at = age_40m
     assert hold_path.exists()
-    os.utime(hold_path, (time.time() - 10.0, time.time() - 10.0))
+    os.utime(hold_path, (age_40m, age_40m))
     before = (hold_path.read_bytes(), hold_path.stat().st_mtime_ns)
 
-    summary = await _wire_fork(
-        model,
-        "openrouter",
-        ModelRequest(messages=(*m2, t2.message), tools=(_TOOL,), prompt_hold=hold_path),
+    parent = ModelRequest(messages=(*m2, t2.message), tools=(_TOOL,), prompt_hold=hold_path)
+    sizer = RequestSizer(model, "openrouter")
+    fork, reason = prepare_fork_request(
+        SummaryFork(sizer, parent, 200_000, 16_384, False),
+        summary_prompt="Summarize",
+        summary_model_identity=model.identity,
     )
-    assert summary == "## Goal\nHeld fork summary"
+    assert reason is None
+    assert fork is not None
+    assert fork.overrides.prompt_cache_ttl == "5m"
+    assert sizer.size(fork).cache.is_warm
+    assert model.context_key(fork) == model.context_key(replace(fork, overrides=parent.overrides))
+    assert request_prefixes(model, fork)[len(m2)] == t2.message.meta.request_identity
+    summary = await complete(model, fork)
+    assert summary.content == "## Goal\nHeld fork summary"
+    assert summary.message.meta.cache_ttl == "5m"
     assert (hold_path.read_bytes(), hold_path.stat().st_mtime_ns) == before
     fork_body = bodies[2]
     assert fork_body["messages"][0]["content"][0]["text"] == "System v1."
-    assert fork_body["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert fork_body["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
     assert any(
         "MindRoom system prompt update." in json.dumps(m.get("content", "")) for m in fork_body["messages"][1:-1]
     )
     assert all("cache_control" not in p for p in fork_body["messages"][-1]["content"])
-    assert fork_body["tools"][-1].get("cache_control") == {"type": "ephemeral", "ttl": "1h"}
+    assert fork_body["tools"][-1]["cache_control"] == {"type": "ephemeral"}
 
 
 @pytest.mark.asyncio

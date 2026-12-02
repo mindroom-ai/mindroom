@@ -598,9 +598,10 @@ async def test_summary_overrides_drop_thinking_cache_markers_and_sampling(tmp_pa
             "request_params": {"extra_body": {"thinking": {"type": "enabled", "budget_tokens": 2048}, "top_k": 4}},
         },
     )
-    overrides = RequestOverrides(temperature=0.1, prompt_cache=False, omit_thinking_setting=True)
+    overrides = RequestOverrides(temperature=0.1, prompt_cache=False, prompt_cache_ttl="5m", omit_thinking_setting=True)
     messages = [*_user("Summarize."), Message(role="assistant", content="Earlier answer.")]
-    await claude_turn(provider, ModelRequest(messages=messages, overrides=overrides))
+    turn = await claude_turn(provider, ModelRequest(messages=messages, overrides=overrides))
+    assert turn.message.meta.cache_ttl is None
     body = wire.body()
     assert "thinking" not in body
     assert body["max_tokens"] == 512
@@ -2964,6 +2965,36 @@ def _markers(payload: object) -> list[dict[str, Any]]:
     if isinstance(payload, list):
         return [marker for item in payload for marker in _markers(item)]
     return []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["override", "same_default", "request_params", "extra_body", "disabled"])
+async def test_request_cache_ttl_only_changes_the_automatic_ladder(tmp_path: Path, mode: str) -> None:
+    """A write TTL changes automatic markers and is stamped only when it changes the configured TTL."""
+    long = {"type": "ephemeral", "ttl": "1h"}
+    settings: dict[str, Any] = {
+        "extended_cache_time": mode != "same_default",
+        "cache_system_prompt": mode != "disabled",
+    }
+    if mode == "request_params":
+        settings["request_params"] = {"cache_control": long}
+    elif mode == "extra_body":
+        settings["request_params"] = {"extra_body": {"cache_control": long}}
+    wire = Wire(sse_reply([{"type": "text", "text": "Hello."}]))
+    provider = route_provider("anthropic", tmp_path, wire, extra_kwargs=settings)
+    normal = ModelRequest(messages=(Message(role="system", content="Shared instructions."), *_user()))
+    short = replace(normal, overrides=RequestOverrides(prompt_cache_ttl="5m"))
+    assert provider.context_key(short) == provider.context_key(normal)
+    turn = await claude_turn(provider, short)
+    assert turn.message.meta.cache_ttl == ("5m" if mode == "override" else None)
+    body = wire.body()
+    if mode in ("request_params", "extra_body"):
+        assert body["cache_control"] == long
+        assert body["system"][0]["cache_control"] == long
+    elif mode == "disabled":
+        assert not _markers(body)
+    else:
+        assert _markers(body) == [{"type": "ephemeral"}] * 2
 
 
 @pytest.mark.asyncio

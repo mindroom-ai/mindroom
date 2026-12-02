@@ -317,7 +317,7 @@ async def generate_summary(
             request,
             instructions=instructions,
             schema=schema,
-            overrides=RequestOverrides(temperature=config.defaults.thread_summary_temperature),
+            overrides=RequestOverrides(temperature=config.defaults.thread_summary_temperature, prompt_cache_ttl="5m"),
         )
         await record_system_usage(response.usage, runtime_paths=runtime_paths, kind="thread_summary")
         content = response.content

@@ -50,7 +50,15 @@ from mindroom.token_counting.requests import RequestParts, route_request_tokens
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
 
-    from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest, StopReason, StreamEvent, TokenCounter
+    from mindroom.llm.provider import (
+        Capabilities,
+        ModelIdentity,
+        ModelRequest,
+        PromptCacheTtl,
+        StopReason,
+        StreamEvent,
+        TokenCounter,
+    )
     from mindroom.providers.openai.chat_wire import ChatTurnParts
     from mindroom.providers.openai.settings import ChatSettings
 
@@ -197,6 +205,8 @@ class ChatAdapter:
         """Identify the tool definitions and settings the body ``stream`` sends for ``request``."""
         if self.settings.has_body_overrides(("messages",)):
             return None
+        # Claude upstreams can read the same prefix across write TTLs, including the marked tools.
+        request = replace(request, overrides=replace(request.overrides, prompt_cache_ttl=None))
         body = sdk_request_body(self._request_kwargs(replace(request, messages=())), SDK_OPTION_KEYS)
         # Wrapping changes the tokens Gemini sees compared with unwrapped requests.
         wrapping = (
@@ -234,10 +244,11 @@ class ChatAdapter:
         if self.wire.route != "openrouter":
             return None
         # OpenRouter forwards Claude cache breakpoints to Anthropic upstreams.
+        ttl = request.overrides.prompt_cache_ttl
         return openrouter_prompt_cache_control(
             self.identity.id,
             cache_system_prompt=self.settings.cache_system_prompt and request.overrides.prompt_cache,
-            extended_cache_time=self.settings.extended_cache_time,
+            extended_cache_time=self.settings.extended_cache_time if ttl is None else ttl == "1h",
         )
 
     def _chat_kwargs(self, request: ModelRequest) -> dict[str, Any]:
@@ -254,23 +265,36 @@ class ChatAdapter:
             fallback_model=request.fallback_model,
         )
 
-    def _request_kwargs(self, request: ModelRequest, *, for_dispatch: bool = False) -> dict[str, Any]:
+    def _request_kwargs(self, request: ModelRequest) -> dict[str, Any]:
+        return self._prepare_request(request)[0]
+
+    def _prepare_request(
+        self,
+        request: ModelRequest,
+        *,
+        for_dispatch: bool = False,
+    ) -> tuple[dict[str, Any], PromptCacheTtl | None]:
         kwargs = self._chat_kwargs(request)
         # The cache ladder runs on the final body.
         if (cache_control := self._cache_control(request)) is None:
-            return kwargs
-        if for_dispatch and request.overrides.warm_cache_only and not takes_automatic_markers(kwargs):
-            reason = "authored_cache_markers"
-            raise WarmCacheUnavailableError(reason)
-        return request_kwargs_with_prompt_cache(kwargs, cache_control, system_texts(request.messages))
+            return kwargs, None
+        marked = request_kwargs_with_prompt_cache(kwargs, cache_control, system_texts(request.messages))
+        # Authored markers prevent the ladder from running; the helper returns the original kwargs in that case.
+        if marked is kwargs:
+            if for_dispatch and request.overrides.warm_cache_only:
+                reason = "authored_cache_markers"
+                raise WarmCacheUnavailableError(reason)
+            return kwargs, None
+        extended = cache_control.get("ttl") == "1h"
+        ttl = None if extended == self.settings.extended_cache_time else ("1h" if extended else "5m")
+        return marked, ttl
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Send one Chat Completions request and yield its deltas, usage, and finished turn."""
         timer = TurnTimer()
         # Reading and encoding attachments can be slow, so the body is built off the event loop.
-        kwargs, injected = apply_request_headers(
-            await asyncio.to_thread(self._request_kwargs, request, for_dispatch=True),
-        )
+        prepared, cache_ttl = await asyncio.to_thread(self._prepare_request, request, for_dispatch=True)
+        kwargs, injected = apply_request_headers(prepared)
         dynamic = dynamic_routing_headers(kwargs, injected, tracked=self.settings.routing_headers()) if injected else {}
         cache_routing = (
             cache_route_stamp(
@@ -329,7 +353,7 @@ class ChatAdapter:
             reasoning=parts.reasoning,
             tool_calls=parts.tool_calls,
             provider_data=parts.provider_data,
-            meta=MessageMeta(cache_routing=cache_routing),
+            meta=MessageMeta(cache_routing=cache_routing, cache_ttl=cache_ttl),
             usage=parts.usage,
             stop_reason=stop_reason,
             raw_stop_reason=(

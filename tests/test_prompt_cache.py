@@ -24,7 +24,7 @@ from mindroom.llm.prompt_cache import (
     prompt_activity_window,
 )
 from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec
-from mindroom.llm.request_identity import plain_context_key, v2_digest
+from mindroom.llm.request_identity import message_digest, plain_context_key, v2_digest
 from mindroom.llm.usage import MessageMetrics
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from tests.fakes.scripted_model import ScriptedModel
@@ -158,6 +158,46 @@ def test_a_newer_other_route_answer_does_not_erase_recent_activity() -> None:
     assert assess_request_prompt_cache(model, request, now=1359, boundary=3).reason == "no_history"
 
 
+def test_each_answer_controls_its_own_cache_expiry() -> None:
+    """A long-TTL reader cannot rely on a short-TTL write, even if the prefix and routing key match."""
+    model, request = _cache_request()
+    model.capabilities = replace(model.capabilities, prompt_cache=EXTENDED_PROMPT_CACHE)
+    answer = request.messages[-1]
+    old_long = replace(answer, created_at=900)
+    answer.meta = replace(answer.meta, cache_ttl="5m")
+    assert assess_request_prompt_cache(model, request, now=1600).is_cold
+
+    changed = replace(request, messages=(Message(role="system", content="Changed"), *request.messages[1:]))
+    assert assess_request_prompt_cache(model, changed, now=1600).is_cold
+    mixed = replace(changed, messages=(*changed.messages[:-1], old_long, answer))
+    # The older long write can still be warm, even though the latest short write is cold.
+    recent = assess_request_prompt_cache(model, mixed, now=1600)
+    assert (recent.status, recent.reason) == (PromptCacheStatus.UNKNOWN, "prefix_mismatch")
+    assert assess_request_prompt_cache(model, mixed, now=4800).is_cold
+
+    model.capabilities = replace(model.capabilities, prompt_cache=FIXED_5M_PROMPT_CACHE)
+    answer.meta = replace(answer.meta, cache_ttl="1h")
+    assert assess_request_prompt_cache(model, request, now=3400).is_warm
+
+
+def test_cache_ttl_stamp_round_trips_without_changing_the_replayed_prefix() -> None:
+    """The TTL is local bookkeeping; invalid stored values don't become metadata or provider payload."""
+    plain = Message(role="assistant", content="Done")
+    for ttl in ("5m", "1h"):
+        stamped = replace(plain, meta=MessageMeta(cache_ttl=ttl))
+        stored = stamped.to_dict()
+        assert stored["provider_data"] == {"mindroom_cache_ttl": ttl}
+        restored = Message.from_dict(stored)
+        assert restored.meta.cache_ttl == ttl
+        assert restored.provider_data is None
+        assert message_digest(restored) == message_digest(plain)
+    for invalid in (None, "1H", 300, ["5m"]):
+        raw, meta = MessageMeta.from_provider_data({"mindroom_cache_ttl": invalid})
+        assert raw is None
+        assert meta.cache_ttl is None
+        assert not meta.to_provider_data()
+
+
 def test_cold_safety_scan_uses_the_newest_timestamp_on_matching_routing() -> None:
     """Out-of-order answers and changed routing keys cannot hide recent activity on this route."""
     model, original = _cache_request()
@@ -169,7 +209,8 @@ def test_cold_safety_scan_uses_the_newest_timestamp_on_matching_routing() -> Non
     assert assess_request_prompt_cache(model, request, now=1450).reason == "prefix_unverified"
     assert assess_request_prompt_cache(model, request, now=1660).reason == "idle_expired"
     assert assess_request_prompt_cache(model, request, now=1450, boundary=4).reason == "routing_mismatch"
-    assert assess_request_prompt_cache(model, request, now=1200).reason == "clock_skew"
+    assert assess_request_prompt_cache(model, request, now=1200).reason == "prefix_unverified"
+    assert assess_request_prompt_cache(model, request, now=999).reason == "clock_skew"
 
 
 @pytest.mark.parametrize("policy", [EXTENDED_PROMPT_CACHE, FIXED_24H_PROMPT_CACHE])

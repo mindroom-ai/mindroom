@@ -19,6 +19,7 @@ from mindroom.constants import (
     MATRIX_EVENT_ID_METADATA_KEY,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
     MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
+    TURN_INTENT_RUN_METADATA_KEY,
 )
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationChild, DelegationPendingTool, DelegationState
 from mindroom.helper_usage import get_helper_usage_owner
@@ -55,6 +56,7 @@ from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.events import FailedReply, ToolTraceEntry
+from mindroom.turn_origin import TurnIntent
 from tests.approval_continuation_helpers import answered_calls
 from tests.conftest import seed_session
 
@@ -211,6 +213,47 @@ def _scope() -> ScopeSessionContext:
         session_id="session-1",
         storage_factory=lambda: Mock(spec=ConversationStore),
     )
+
+
+def test_short_cache_writes_require_an_automation_only_scope() -> None:
+    """Unknown or human history is enough to keep the configured TTL; delegated runs never opt in."""
+    scope = _scope()
+    session = ConversationSession(session_id=scope.session_id, kind="agent", owner_id="general")
+    scope = replace(scope, session=session)
+    scheduled = _ctx(turn_intent=TurnIntent.SCHEDULED_FIRE)
+    follow_up = replace(scheduled, turn_intent=TurnIntent.JOB_FOLLOW_UP)
+    assert scheduled.prompt_cache_ttl(scope) == "5m"
+    assert follow_up.prompt_cache_ttl(scope) is None
+
+    for intent in (
+        TurnIntent.SCHEDULED_FIRE,
+        TurnIntent.EXTERNAL_TRIGGER,
+        TurnIntent.HOOK_DISPATCH,
+        TurnIntent.JOB_FOLLOW_UP,
+    ):
+        session.runs.append(
+            RunRecord(
+                run_id=intent.value,
+                agent_id="general",
+                status=RunStatus.completed,
+                metadata={TURN_INTENT_RUN_METADATA_KEY: intent.value},
+            ),
+        )
+        assert replace(scheduled, turn_intent=intent).prompt_cache_ttl(scope) == "5m"
+
+    assert replace(scheduled, delegation_depth=1).prompt_cache_ttl(scope) is None
+    assert replace(scheduled, turn_intent=TurnIntent.USER_MESSAGE).prompt_cache_ttl(scope) is None
+    untrusted = replace(session.runs[0], run_id="untrusted", status=RunStatus.error, metadata=None)
+    session.runs.append(untrusted)
+    assert follow_up.prompt_cache_ttl(scope) == "5m"
+    session.runs[-1] = replace(untrusted, status=RunStatus.completed)
+    assert scheduled.prompt_cache_ttl(scope) is None
+    session.runs[-1] = replace(
+        untrusted,
+        status=RunStatus.completed,
+        metadata={TURN_INTENT_RUN_METADATA_KEY: TurnIntent.USER_MESSAGE.value},
+    )
+    assert follow_up.prompt_cache_ttl(scope) is None
 
 
 def test_paused_attempt_from_team_requirement_keeps_invoking_member_identity() -> None:

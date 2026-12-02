@@ -24,6 +24,7 @@ from mindroom.embeddings.errors import EmbedderRequestError, embedder_batch_card
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
 from mindroom.knowledge_graph.async_support import UnusableExtractionError, run_on_loop
 from mindroom.knowledge_graph.usage import current_usage_target
+from mindroom.llm.provider import RequestOverrides
 from mindroom.providers import registry as provider_registry
 from mindroom.session_storage.agent_storage import create_session_storage
 
@@ -106,6 +107,7 @@ class MindRoomLLMClient(LLMClient):
             "\n\n".join(message.content for message in messages if message.role != "system"),
             instructions=(system,) if system else (),
             schema=response_model,
+            overrides=RequestOverrides(prompt_cache_ttl="5m"),
             run_id=uuid4().hex,
         )
         if target is not None:

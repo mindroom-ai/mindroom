@@ -96,6 +96,7 @@ if TYPE_CHECKING:
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import CompactionLifecycle, PreparedHistoryState, ScopeSummary
     from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
+    from mindroom.llm.provider import PromptCacheTtl
     from mindroom.llm.runs import AnyRunRecord, TeamRunRecord
     from mindroom.llm.usage import RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -251,6 +252,7 @@ def _leader_run(
     compaction_lifecycle: CompactionLifecycle | None,
     turn_recorder: TurnRecorder | None,
     wait_for_connectivity: bool = False,
+    prompt_cache_ttl: PromptCacheTtl | None = None,
     on_usage_updated: TeamUsageHook | None = None,
 ) -> LeaderRun:
     """Return how the leader of one prepared turn runs; a fold lands in the scope only when this request replays it."""
@@ -275,7 +277,13 @@ def _leader_run(
             ),
         ),
         request_template=with_native_history(
-            ModelRequest(messages=(), overrides=RequestOverrides(wait_for_connectivity=wait_for_connectivity)),
+            ModelRequest(
+                messages=(),
+                overrides=RequestOverrides(
+                    wait_for_connectivity=wait_for_connectivity,
+                    prompt_cache_ttl=prompt_cache_ttl,
+                ),
+            ),
             history.native_history,
         ),
         model_name=prepared.runtime_model_name,
@@ -543,6 +551,7 @@ class _TeamTurn:
             turn_recorder=run.record,
             wait_for_connectivity=not self.ctx.outside_matrix
             and (self.ctx.execution_identity is None or self.ctx.execution_identity.channel == "matrix"),
+            prompt_cache_ttl=self.ctx.prompt_cache_ttl(run.scope),
             on_usage_updated=on_usage_updated,
         )
         request_context = self.request_log_context(

@@ -174,25 +174,48 @@ async def test_an_authored_tool_marker_turns_the_automatic_markers_off(
     tools[0]["cache_control"] = marker
     messages = _conversation()
 
-    payload, _ = await _send(tmp_path, messages, tools=_TOOLS, **{authored: {"tools": deepcopy(tools)}})
+    payload, turn = await _send(
+        tmp_path,
+        messages,
+        tools=_TOOLS,
+        overrides=RequestOverrides(prompt_cache_ttl="5m"),
+        **{authored: {"tools": deepcopy(tools)}},
+    )
 
     assert _markers(payload) == [marker]
     assert payload["messages"][0]["content"] == system_text(messages)
+    assert turn.message.meta.cache_ttl is None
 
 
 @pytest.mark.asyncio
 async def test_requests_send_markers_and_a_request_can_opt_out(tmp_path: Path) -> None:
     """Requests get the ladder, and a request without prompt caching sends none."""
-    marked, _ = await _send(tmp_path, _conversation(), tools=_TOOLS)
-    unmarked, _ = await _send(
+    marked, default_turn = await _send(tmp_path, _conversation(), tools=_TOOLS)
+    unmarked, disabled_turn = await _send(
         tmp_path / "opted-out",
         _conversation(),
         tools=_TOOLS,
-        overrides=RequestOverrides(prompt_cache=False),
+        overrides=RequestOverrides(prompt_cache=False, prompt_cache_ttl="5m"),
     )
 
     assert _markers(marked) == [_ONE_HOUR] * 4
     assert _markers(unmarked) == []
+    assert default_turn.message.meta.cache_ttl is disabled_turn.message.meta.cache_ttl is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extended", [True, False])
+async def test_the_short_write_ttl_is_stamped_only_when_it_differs_from_config(tmp_path: Path, extended: bool) -> None:
+    """All four automatic markers agree, but the default needs no per-answer stamp."""
+    body, turn = await _send(
+        tmp_path,
+        _conversation(),
+        tools=_TOOLS,
+        overrides=RequestOverrides(prompt_cache_ttl="5m"),
+        extended_cache_time=extended,
+    )
+    assert _markers(body) == [_FIVE_MINUTES] * 4
+    assert turn.message.meta.cache_ttl == ("5m" if extended else None)
 
 
 @pytest.mark.asyncio

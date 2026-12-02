@@ -16,7 +16,7 @@ from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.runtime import _sized_without_held_updates
 from mindroom.history.types import CompactionDecision
 from mindroom.llm.messages import EMPTY_META, Message, MessageMeta
-from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, FIXED_24H_PROMPT_CACHE
+from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, EXTENDED_PROMPT_CACHE, FIXED_24H_PROMPT_CACHE
 from mindroom.llm.provider import (
     Capabilities,
     DeferredTools,
@@ -302,6 +302,20 @@ async def test_a_request_that_caches_no_prompt_is_sent_as_built_and_leaves_the_h
     assert conversation.path.read_bytes() == before
     conversation.settings = _SETTINGS
     assert _updates(await conversation.send([*_system(_B), *uncached[2:]])) == _updates(sent)
+
+
+@pytest.mark.asyncio
+async def test_a_long_route_drops_an_expired_short_hold(conversation: _Conversation) -> None:
+    """The previous answer set the expiry even if this request writes with the route's longer default."""
+    conversation.model.capabilities = replace(_UPDATES, prompt_cache=EXTENDED_PROMPT_CACHE)
+    await conversation.send([*_system(_A), _user("one")])
+    touched = time.time() - 600
+    os.utime(conversation.path, (touched, touched))
+    answer = conversation.answer()
+    messages = [*_system(_B), _user("one"), answer, _user("two")]
+    assert held_request(conversation.model, conversation.request(messages)).messages[0].content == _A
+    answer.meta = replace(answer.meta, cache_ttl="5m")
+    assert await conversation.send(messages) == messages
 
 
 @pytest.mark.asyncio

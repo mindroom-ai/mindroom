@@ -134,7 +134,14 @@ if TYPE_CHECKING:
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import MediaKind, NativeHistoryRoute, StructuredOutput, TokenCounter
+    from mindroom.llm.provider import (
+        MediaKind,
+        NativeHistoryRoute,
+        PromptCacheTtl,
+        RequestOverrides,
+        StructuredOutput,
+        TokenCounter,
+    )
     from mindroom.token_counting.requests import RequestParts
 
     type _AsyncClaudeClient = AsyncAnthropic | AsyncAnthropicVertex | AsyncAnthropicBedrockMantle
@@ -389,6 +396,9 @@ class ClaudeProvider:
         stamp_finished_turn(message, self.identity, timer)
         if cache_routing is not None:
             message.meta = replace(message.meta, cache_routing=cache_routing)
+        ttl = self._cache_ttl_override(request.overrides)
+        if ttl is not None and ttl != self.settings.effective_cache_ttl():
+            message.meta = replace(message.meta, cache_ttl=ttl)
         record_native_checkpoint_on(
             message,
             request.native_compaction,
@@ -554,7 +564,14 @@ class ClaudeProvider:
         """Fingerprint the wire context apart from its messages, or None when raw messages replace them."""
         if self.settings.has_body_overrides(("messages",)):
             return None
-        body = self._request_body(replace(request, messages=(), compact_on_demand=False))
+        # Anthropic can read the same prefix across write TTLs. Keep the existing route-default stamp.
+        probe = replace(
+            request,
+            messages=(),
+            compact_on_demand=False,
+            overrides=replace(request.overrides, prompt_cache_ttl=None),
+        )
+        body = self._request_body(probe)
         effective = sdk_request_body(body.kwargs, _SDK_OPTION_KEYS)
         effective = {key: value for key, value in effective.items() if key not in _NON_CONTEXT_FIELDS}
         replay = request.native_compaction
@@ -602,6 +619,17 @@ class ClaudeProvider:
             static=not start,
         )
 
+    def _cache_ttl_override(self, overrides: RequestOverrides) -> PromptCacheTtl | None:
+        settings = self.settings
+        if (
+            overrides.prompt_cache_ttl is not None
+            and settings.cache_system_prompt
+            and overrides.prompt_cache
+            and settings.effective_cache_control() is None
+        ):
+            return overrides.prompt_cache_ttl
+        return None
+
     def _request_body(self, request: ModelRequest) -> _RequestBody:
         """Build the wire body of one request, without its client."""
         settings, overrides = self.settings, request.overrides
@@ -635,6 +663,7 @@ class ClaudeProvider:
         body: dict[str, Any] = {"model": self.identity.id, "messages": conversation.messages, **params}
         if tools:
             body["tools"] = tools
+        effective_ttl = self._cache_ttl_override(overrides) or settings.effective_cache_ttl()
         body = prepare_request_body(
             body,
             system=conversation.system,
@@ -642,7 +671,7 @@ class ClaudeProvider:
             endpoint=self.identity.endpoint,
             deferred_tool_names=request.deferred_tools.names,
             tool_choice=request.tool_choice,
-            extended_cache_time=settings.effective_cache_ttl() == "1h",
+            extended_cache_time=effective_ttl == "1h",
             cache_system_prompt=settings.cache_system_prompt and overrides.prompt_cache,
             automatic_breakpoint=settings.effective_cache_control() is not None,
         )

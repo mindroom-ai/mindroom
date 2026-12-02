@@ -29,7 +29,12 @@ from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.custom_tools.skill_manage import SkillManageTools
 from mindroom.helper_usage import HelperUsageOwner, record_run_usage
 from mindroom.llm.messages import Message
-from mindroom.llm.prompt_cache import assess_idle_prompt_cache, carried_answered_audio, prompt_activity_window
+from mindroom.llm.prompt_cache import (
+    assess_idle_prompt_cache,
+    carried_answered_audio,
+    effective_prompt_cache_policy,
+    prompt_activity_window,
+)
 from mindroom.llm.provider import DeferredTools
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.tool_search import resolve_call_tool_calls
@@ -319,7 +324,7 @@ def _fork(
             and carried_answered_audio(request.messages, len(request.messages) - 1)
         )
         or not assess_idle_prompt_cache(
-            captured.model.capabilities.prompt_cache,
+            effective_prompt_cache_policy(captured.model.capabilities.prompt_cache, final.meta.cache_ttl),
             last_touched_at=latest,
             earliest_touched_at=earliest,
             now=time.time(),
@@ -366,7 +371,7 @@ def _fork(
             messages=(),
             tools=(),
             prompt_hold_pin=[],
-            overrides=replace(request.overrides, wait_for_connectivity=False),
+            overrides=replace(request.overrides, wait_for_connectivity=False, prompt_cache_ttl="5m"),
         ),
         forked=True,
         deferred_runnable=deferred_runnable,
@@ -474,7 +479,7 @@ async def _replay(
         messages=[Message(role="user", content=f"{evidence}\n\n{_review_prompt(config, catalog, runnable)}")],
         definitions=definitions,
         tools=functions,
-        settings=EMPTY_REQUEST,
+        settings=replace(EMPTY_REQUEST, overrides=replace(EMPTY_REQUEST.overrides, prompt_cache_ttl="5m")),
         forked=False,
     )
 

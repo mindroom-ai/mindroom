@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.file_locks import advisory_file_lock
 from mindroom.llm.messages import Message, MessageMeta
-from mindroom.llm.prompt_cache import FIXED_24H_PROMPT_CACHE, assess_idle_prompt_cache
+from mindroom.llm.prompt_cache import FIXED_24H_PROMPT_CACHE, assess_idle_prompt_cache, effective_prompt_cache_policy
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.request_identity import message_digest, request_prefixes
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
@@ -157,9 +157,10 @@ def _may_stand(messages: Sequence[Message], position: int) -> bool:
 
 def _read(inner: ModelProvider, request: ModelRequest, path: Path, now: float) -> _State | None:
     """Return the held state while the route could still reuse its prefix."""
+    newest = next((message for message in reversed(request.messages) if message.role == "assistant"), None)
     with suppress(OSError, ValueError):
         cache = assess_idle_prompt_cache(
-            inner.capabilities.prompt_cache,
+            effective_prompt_cache_policy(inner.capabilities.prompt_cache, newest.meta.cache_ttl if newest else None),
             last_touched_at=path.stat().st_mtime,
             now=now,
             prompt_cache_override=request.overrides.prompt_cache,

@@ -21,7 +21,7 @@ from mindroom.history.storage import read_scope_state, set_pending_idle_compacti
 from mindroom.history.summarizer import Summarizer, SummaryModel
 from mindroom.history.tool_pruning import tier1_min_headroom
 from mindroom.history.types import PendingIdleCompaction, owner_scope
-from mindroom.llm.prompt_cache import prompt_activity_window
+from mindroom.llm.prompt_cache import effective_prompt_cache_policy, prompt_activity_window
 from mindroom.llm.provider import answering_identity
 from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
@@ -81,8 +81,8 @@ def resolve_idle_prompt_cache_policy(config: Config, model_name: str) -> PromptC
     return configured_prompt_cache_policy(model_config) if model_config is not None else None
 
 
-def _latest_answer_window(visible_runs: Sequence[AnyRunRecord]) -> tuple[float, float] | None:
-    answer = next(
+def _latest_answer(visible_runs: Sequence[AnyRunRecord]) -> Message | None:
+    return next(
         (
             message
             for run in reversed(visible_runs)
@@ -91,7 +91,6 @@ def _latest_answer_window(visible_runs: Sequence[AnyRunRecord]) -> tuple[float, 
         ),
         None,
     )
-    return prompt_activity_window(answer) if answer is not None else None
 
 
 def _idle_timing(
@@ -99,7 +98,7 @@ def _idle_timing(
     visible_runs: Sequence[AnyRunRecord],
     now: float,
 ) -> tuple[float | None, float | None]:
-    if (window := _latest_answer_window(visible_runs)) is None:
+    if (answer := _latest_answer(visible_runs)) is None or (window := prompt_activity_window(answer)) is None:
         return None, None
     earliest, latest = window
     return round(max(0.0, now - max(float(updated_at), latest)), 1), round(max(0.0, now - earliest), 1)
@@ -121,10 +120,11 @@ def idle_compaction_window(
     """Return the planned fire time and conservative cache expiry, if there is room for a warm attempt."""
     if not idle_policy_eligible(policy, idle_seconds_override):
         return None
-    assert policy is not None
-    if (window := _latest_answer_window(visible_runs)) is None:
+    if (answer := _latest_answer(visible_runs)) is None or (window := prompt_activity_window(answer)) is None:
         return None
     earliest, latest = window
+    policy = effective_prompt_cache_policy(policy, answer.meta.cache_ttl)
+    assert policy is not None
     ttl = policy.warm_ttl_seconds
     quiet_since = max(float(updated_at), latest)
     expires = earliest + ttl

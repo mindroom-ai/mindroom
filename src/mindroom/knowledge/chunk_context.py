@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.helper_usage import record_system_usage
+from mindroom.llm.provider import RequestOverrides
 from mindroom.providers import registry as provider_registry
 
 if TYPE_CHECKING:
@@ -66,6 +67,7 @@ async def chunk_contexts(
                 provider,
                 _PROMPT.format(chunk=chunk),
                 instructions=(_DOCUMENT.format(document=window),),
+                overrides=RequestOverrides(prompt_cache_ttl="5m"),
             )
         await record_system_usage(response.usage, runtime_paths=runtime_paths, kind="knowledge_chunk_context")
         return str(response.content).strip()
