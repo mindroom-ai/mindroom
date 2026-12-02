@@ -3770,14 +3770,6 @@ def test_wildcard_approval_script_rule_fails_closed_for_wave2_and_wave4_toolkits
         (["thread_tags"], ["thread_tags", "*thread_tags*"], None),
         (["thread_tags"], ["thread_tags", "*tag*"], None),
         (["thread_tags"], ["thread_tags", "skill", "*"], None),
-        (["dynamic_workflow"], ["*_workflow*"], r"check\.py.*run_workflow.*workflow_write"),
-        (["dynamic_workflow"], ["*workflow*"], r"check\.py.*run_workflow.*workflow_write"),
-        (["dynamic_workflow"], ["run_*"], r"check\.py.*run_workflow.*workflow_write"),
-        (["dynamic_workflow"], ["*workflow*", "workflow_write"], r"check\.py.*run_workflow.*workflow_write"),
-        (["dynamic_workflow"], ["skill", "*"], r"check\.py.*run_workflow.*workflow_write"),
-        (["dynamic_workflow"], ["workflow_read", "workflow_write", "*_workflow*"], None),
-        (["dynamic_workflow"], ["workflow_read", "workflow_write", "*workflow*"], None),
-        (["dynamic_workflow"], ["workflow_read", "workflow_write", "skill", "*"], None),
     ],
 )
 def test_wildcard_approval_script_rule_fails_closed_for_retired_workflow_and_thread_tags_names(
@@ -3786,7 +3778,7 @@ def test_wildcard_approval_script_rule_fails_closed_for_retired_workflow_and_thr
     matches: list[str],
     error_pattern: str | None,
 ) -> None:
-    """Wildcard approval scripts fail closed for retired workflow/thread_tags/dynamic_workflow names until preceded by exact rules."""
+    """Wildcard approval scripts fail closed for retired workflow and thread_tags names until preceded by exact rules."""
     from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
 
     runtime_paths = test_runtime_paths(tmp_path)

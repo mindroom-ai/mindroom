@@ -7,7 +7,15 @@ import pytest
 from mindroom.config.main import ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
-from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.tool_system.metadata import get_tool_by_name
+from mindroom.tool_system.registry import ToolMetadataValidationError, builtin_tool_registry
+from mindroom.tool_system.settings import resolve_tool_settings
+
+_DYNAMIC_WORKFLOW_GUIDANCE = (
+    r"`workflow` executes arbitrary Python.*`allowed_tools` no longer applies.*inherits its caller's tools"
+)
+_LEGACY_TOOL_ENTRY = {"dynamic_workflow": {"allowed_tools": ["calculator"]}}
 
 
 @pytest.mark.parametrize(
@@ -17,6 +25,7 @@ from mindroom.tool_system.registry import builtin_tool_registry
         ("jira", r"`atlassian`"),
         ("confluence", r"`atlassian`"),
         ("python", r"`shell`.*`filesystem`"),
+        ("dynamic_workflow", _DYNAMIC_WORKFLOW_GUIDANCE),
     ],
 )
 @pytest.mark.parametrize("scope", ["defaults", "agent", "worker"])
@@ -28,7 +37,7 @@ def test_retired_tool_points_to_explicit_replacement(tmp_path: Path, name: str, 
     if scope == "defaults":
         defaults["tools"] = [name]
     elif scope == "agent":
-        agent["tools"] = [{name: {"all": True}}]
+        agent["tools"] = [_LEGACY_TOOL_ENTRY if name == "dynamic_workflow" else {name: {"all": True}}]
     else:
         agent["worker_tools"] = [name]
 
@@ -42,3 +51,44 @@ def test_retired_tool_points_to_explicit_replacement(tmp_path: Path, name: str, 
             paths,
         )
     assert name not in builtin_tool_registry().entries
+
+
+@pytest.mark.parametrize("scope", ["listen", "template", "alongside-workflow"])
+def test_retired_dynamic_workflow_is_not_skipped(tmp_path: Path, scope: str) -> None:
+    """A restriction, unused template, or explicit replacement must not hide a retired entry."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
+    agent: dict[str, object] = {"display_name": "Helper"}
+    data: dict[str, object] = {
+        "models": {"default": {"provider": "openai", "id": "fake-model"}},
+        "agents": {"helper": agent},
+    }
+    if scope == "listen":
+        agent["rooms"] = ["lobby"]
+        agent["listen"] = {"rooms": ["lobby"], "tools": ["dynamic_workflow.workflow_write"]}
+        location = r"agents\.helper\.listen\.tools\[0\]"
+    elif scope == "template":
+        data["personal_agents"] = {"personal": {"agent": {"display_name": "Helper", "tools": [_LEGACY_TOOL_ENTRY]}}}
+        location = "personal_agents would generate an invalid agent"
+    else:
+        agent["tools"] = ["workflow", _LEGACY_TOOL_ENTRY]
+        location = r"agents\.helper\.tools\[1\]"
+
+    with pytest.raises(ConfigRuntimeValidationError, match=rf"{location}.*Tool 'dynamic_workflow' was removed"):
+        validate_config_with_runtime(data, paths)
+
+
+def test_stored_dynamic_workflow_settings_cannot_select_or_configure_workflow(tmp_path: Path) -> None:
+    """Old dashboard settings neither expose the toolkit nor affect an explicit `workflow` entry."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
+    manager = get_runtime_credentials_manager(paths)
+    manager.save_credentials(
+        "dynamic_workflow",
+        {"_source": "ui", "allowed_tools": ["calculator"], "max_concurrent_runs": 1},
+    )
+    tools = builtin_tool_registry()
+
+    with pytest.raises(ToolMetadataValidationError, match=r"^Unknown tool: dynamic_workflow\."):
+        get_tool_by_name("dynamic_workflow", paths, tools=tools, worker_target=None)
+    settings = resolve_tool_settings("workflow", paths, tools=tools, worker_target=None)
+    assert settings.values["max_concurrent_runs"] == 8
+    assert "allowed_tools" not in settings.values

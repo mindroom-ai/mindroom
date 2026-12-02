@@ -23,8 +23,7 @@ from mindroom.commands.parsing import (
     command_parser,
     get_command_help,
 )
-from mindroom.config.agent import AgentConfig
-from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -36,6 +35,7 @@ from mindroom.workflow_runs.saved import (
     save_source,
     validate_workflow_name,
 )
+from tests.conftest import test_runtime_paths
 from tests.identity_helpers import entity_ids
 from tests.workflow_helpers import (
     CallFailed,
@@ -738,17 +738,15 @@ async def test_workflow_listings_and_source_reads_preserve_workspace_symlinks(to
     assert str(shortcut.readlink()) == "../notes"
 
 
-def test_an_agent_listing_both_workflow_and_dynamic_workflow_deduplicates() -> None:
-    """Listing both `workflow` and its deprecated alias `dynamic_workflow` deduplicates to a single `workflow`."""
-    config = Config(
-        agents={
-            "planner": AgentConfig(
-                display_name="Planner",
-                tools=["workflow", "dynamic_workflow"],
-            ),
+def test_workflow_can_be_explicitly_configured_as_a_standalone_toolkit(tmp_path: Path) -> None:
+    """Explicit workflow authorship does not require shell or script."""
+    config = validate_config_with_runtime(
+        {
+            "models": {"default": {"provider": "openai", "id": "test-model"}},
+            "defaults": {"tools": []},
+            "agents": {"planner": {"display_name": "Planner", "tools": ["workflow"]}},
         },
+        test_runtime_paths(tmp_path),
     )
     assert config.agents["planner"].tool_names == ["workflow"]
-    entries = builtin_tool_registry().entries
-    assert entries["workflow"].function_names
-    assert "dynamic_workflow" not in entries
+    assert builtin_tool_registry().entries["workflow"].executes_code

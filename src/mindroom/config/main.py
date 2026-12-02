@@ -49,7 +49,6 @@ from mindroom.config.legacy_access import AccessMigrationError, migrate_access_c
 from mindroom.config.legacy_fields import (
     RETIRED_PROMPT_NAMES,
     drop_retired_fields,
-    dynamic_workflow_deprecation_warning,
     rename_legacy_external_trigger_policy,
     rename_legacy_knowledge_reranker,
 )
@@ -699,25 +698,6 @@ class Config(BaseModel):
                 default = defaults.get(entry.name)
                 if default is not None and len({*default.spellings, *entry.spellings}) > 1:
                     reject_unmergeable_spellings(entry, default, scope=f"agents.{agent_name}.tools and defaults.tools")
-        return self
-
-    def dynamic_workflow_alias_usage(self) -> tuple[bool, bool]:
-        """Return ``(used_alias, ignored_allowed_tools)`` across default and agent tool lists."""
-        entries = (
-            *self.defaults.tools,
-            *(entry for agent in self.agents.values() for entry in agent.tools),
-        )
-        aliased = [entry for entry in entries if entry.aliased_from_dynamic_workflow]
-        return bool(aliased), any(entry.ignored_legacy_allowed_tools for entry in aliased)
-
-    @model_validator(mode="after")
-    def warn_deprecated_dynamic_workflow_alias(self, info: ValidationInfo) -> Config:
-        """Log one concise warning when a config still names the retired `dynamic_workflow` tool."""
-        if isinstance(info.context, dict) and info.context.get("suppress_deprecation_warnings"):
-            return self
-        used_alias, ignored_allowed_tools = self.dynamic_workflow_alias_usage()
-        if used_alias:
-            logger.warning(dynamic_workflow_deprecation_warning(ignored_allowed_tools=ignored_allowed_tools))
         return self
 
     @model_validator(mode="after")
