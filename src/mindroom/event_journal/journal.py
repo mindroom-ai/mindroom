@@ -355,6 +355,8 @@ def admit_ingestion_batch(
     transaction: Transaction,
     principal_id: str,
     admission: IngestionBatchAdmission,
+    *,
+    allow_unresolved_prompt_delivery: bool | frozenset[str] = False,
 ) -> AdmissionFacts:
     """Commit semantic effects and the consumer's acceptance in one transaction."""
     validate_ingestion_batch_admission(admission)
@@ -379,7 +381,16 @@ def admit_ingestion_batch(
     for record in admission.records:
         semantic_new = _apply_ingestion_disposition(transaction, principal_id, record)
         if semantic_new and record.event is not None:
-            _snapshot_interactive_source(transaction, principal_id, record.event)
+            _snapshot_interactive_source(
+                transaction,
+                principal_id,
+                record.event,
+                allow_unresolved_prompt_delivery=(
+                    allow_unresolved_prompt_delivery
+                    if isinstance(allow_unresolved_prompt_delivery, bool)
+                    else record.event.room_id in allow_unresolved_prompt_delivery
+                ),
+            )
         facts.append(AdmissionFacts(True, semantic_new))
     return AdmissionFacts(True, any(f.semantic_event_new for f in facts), tuple(facts))
 
@@ -942,20 +953,44 @@ def _snapshot_interactive_source(
     transaction: Transaction,
     principal_id: str,
     event: InboundEvent,
+    *,
+    allow_unresolved_prompt_delivery: bool = False,
 ) -> None:
-    """Freeze an interactive source only after its visible target is durable."""
-    if interactive_questions.snapshot_source_candidate(
-        transaction,
-        principal_id,
-        event,
-    ) and outbox.has_attempted_unacknowledged_prompt_delivery(
+    """Freeze a prompt only when no unresolved delivery could change the selection."""
+    candidate = interactive_questions.source_candidate(event)
+    if candidate is None:
+        return
+    target_event_id, _key = candidate
+    membership_epoch = current_membership_epoch(transaction, principal_id, event.room_id)
+    text_prompt = None
+    if target_event_id is None:
+        text_prompt = interactive_questions.oldest_open_text_prompt(
+            transaction,
+            principal_id,
+            room_id=event.room_id,
+            thread_id=event.thread_id,
+            membership_epoch=membership_epoch,
+        )
+    if outbox.has_attempted_unacknowledged_prompt_delivery(
         transaction,
         principal_id,
         room_id=event.room_id,
-        membership_epoch=current_membership_epoch(transaction, principal_id, event.room_id),
+        membership_epoch=membership_epoch,
+        target_event_id=target_event_id,
+        thread_id=event.thread_id,
+        oldest_question_event_id=None if text_prompt is None else str(text_prompt["question_event_id"]),
     ):
+        if allow_unresolved_prompt_delivery:
+            return  # Admit the event without binding it to a possibly stale revision.
         msg = f"Matrix delivery projection is pending in room {event.room_id!r}"
-        raise DeliveryProjectionPendingError(msg)
+        raise DeliveryProjectionPendingError(msg, room_id=event.room_id)
+    interactive_questions.snapshot_source_candidate(
+        transaction,
+        principal_id,
+        event,
+        candidate,
+        text_prompt=text_prompt,
+    )
 
 
 def _project_with_redactions(

@@ -71,9 +71,18 @@ class IngestionBatchAdmissionView(PrincipalRows):
 
     __slots__ = ()
 
-    async def admit_ingestion_batch(self, admission: IngestionBatchAdmission) -> AdmissionFacts:
+    async def admit_ingestion_batch(
+        self,
+        admission: IngestionBatchAdmission,
+        *,
+        allow_unresolved_prompt_delivery: bool | frozenset[str] = False,
+    ) -> AdmissionFacts:
         """Atomically persist one trusted nio batch."""
-        return await self._write(journal.admit_ingestion_batch, admission)
+        return await self._write(
+            journal.admit_ingestion_batch,
+            admission,
+            allow_unresolved_prompt_delivery=allow_unresolved_prompt_delivery,
+        )
 
 
 class ReplayView(PrincipalRows):
