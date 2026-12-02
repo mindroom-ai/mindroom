@@ -4776,7 +4776,9 @@ def test_docker_backend_shutdown_keeps_network_when_container_removal_fails(
     assert not client.networks.get(backend._worker_network_name()).removed
 
 
-def test_docker_backend_shutdown_reports_network_removal_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_docker_backend_shutdown_reports_network_removal_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """An unexpected daemon error removing the owned bridge surfaces after worker cleanup."""
     backend, client, _ = _backend(monkeypatch, tmp_path)
     handle = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
@@ -4863,13 +4865,15 @@ def test_docker_backend_recreates_stopped_worker_only_after_bridge_is_pruned(
 
     container.stop()
     backend.ensure_worker(spec, now=20.0)
-    assert container.started == 1 and container.removed == 0
+    assert container.started == 1
+    assert container.removed == 0
     assert client.containers.get(handle.worker_id) is container
 
     container.stop()
     network.remove()
     backend.ensure_worker(spec, now=30.0)
-    assert container.started == 1 and container.removed == 1
+    assert container.started == 1
+    assert container.removed == 1
     new_container = client.containers.get(handle.worker_id)
     new_network = client.networks.get(name)
     assert new_network.id != network.id
