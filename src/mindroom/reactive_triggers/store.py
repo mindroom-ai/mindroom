@@ -960,7 +960,7 @@ class ReactiveTriggerStore:
             return [TriggerHealthNoticeRecord.model_validate(dict(row)) for row in rows]
 
     def mark_health_notice_failure_sent(self, notice_id: int, *, now: float | None = None) -> bool:
-        """Acknowledge delivery and give the eventual recovery its own retry budget."""
+        """Acknowledge delivery and reset the retry backoff."""
         ts = time.time() if now is None else now
         with self._write_transaction() as conn:
             return (
@@ -983,17 +983,14 @@ class ReactiveTriggerStore:
                 > 0
             )
 
-    def defer_health_notice(self, notice_id: int, *, now: float | None = None, max_attempts: int = 5) -> RetryResult:
-        """Back off a failed notice delivery or discard it when retries run out."""
+    def defer_health_notice(self, notice_id: int, *, now: float | None = None) -> RetryResult:
+        """Back off a failed notice delivery without discarding it."""
         ts = time.time() if now is None else now
         with self._write_transaction() as conn:
             row = conn.execute("SELECT attempt_count FROM trigger_health_notices WHERE id=?", (notice_id,)).fetchone()
             if row is None:
                 return "failed"
             attempt = int(row["attempt_count"]) + 1
-            if attempt >= max_attempts:
-                conn.execute("DELETE FROM trigger_health_notices WHERE id=?", (notice_id,))
-                return "failed"
             conn.execute(
                 "UPDATE trigger_health_notices SET attempt_count=?, next_retry_at=?, updated_at=? WHERE id=?",
                 (attempt, ts + _retry_backoff_seconds(attempt), ts, notice_id),
@@ -1571,7 +1568,7 @@ class ReactiveTriggerStore:
         thread_key_ttl_seconds: float = THREAD_KEY_TTL_SECONDS,
         now: float | None = None,
     ) -> int:
-        """Delete old finished firing rows and expired thread_key bindings; return deleted firing count."""
+        """Prune old firings, expired thread bindings and notices; return the deleted firing count."""
         current_time = time.time() if now is None else now
         cutoff = current_time - retention_seconds
         thread_key_cutoff = current_time - thread_key_ttl_seconds
@@ -1585,6 +1582,11 @@ class ReactiveTriggerStore:
                 (*_FINISHED_FIRING_STATUSES, cutoff),
             )
             conn.execute("DELETE FROM trigger_thread_keys WHERE updated_at < ?", (thread_key_cutoff,))
+            conn.execute(
+                "DELETE FROM trigger_health_notices WHERE trigger_id IN ("
+                "SELECT trigger_id FROM reactive_triggers WHERE expires_at IS NOT NULL AND expires_at <= ?)",
+                (current_time,),
+            )
             return cursor.rowcount
 
     def _initialize_database(self) -> None:
@@ -1617,7 +1619,7 @@ class ReactiveTriggerStore:
                 conn.execute("ALTER TABLE script_check_checkpoints ADD COLUMN last_error_message TEXT")
             # LEGACY_COMPAT: v5 script check checkpoints have no notice streak ID column.
             # Legacy format: script_check_checkpoints without active_error_streak_id (detected by column name).
-            # Last legacy release: v2026.12.42 as of this change; replaced by schema v6.
+            # Last legacy release: v2026.12.83 as of this change; replaced by schema v6.
             # Handling: add a nullable column; the next failed poll opens a streak if no ID is present.
             # Coverage: tests/test_script_check_store_and_poller.py::test_sqlite_migration_to_v6_preserves_existing_data
             if "active_error_streak_id" not in columns:
@@ -2001,7 +2003,7 @@ def _recover_health_notice(
 
 
 def _retry_backoff_seconds(attempt: int) -> float:
-    return min(_MAX_BACKOFF_SECONDS, _BASE_BACKOFF_SECONDS * (2 ** (attempt - 1)))
+    return min(_MAX_BACKOFF_SECONDS, _BASE_BACKOFF_SECONDS * (2 ** min(attempt - 1, 6)))
 
 
 def _reset_script_check_checkpoint_on_reenable(

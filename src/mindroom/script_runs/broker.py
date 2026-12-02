@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -721,6 +722,7 @@ class ScriptToolBroker:
                 call,
                 correlation_id,
             )
+            _reject_renamed_shell_timeout(prepared.function, request.arguments)
             with agent_ai_policy_scope(prepared.context.current_config, run.agent_name):
                 # A failed connect raises before the call starts; the close finishes before its receipt is published.
                 async with toolkit_call_lifetime(prepared.toolkit, self._cleanups):
@@ -1216,6 +1218,18 @@ def _launch_function_owners(run: ScriptRunRecord) -> dict[str, frozenset[str]]:
 
 
 _SHELL_COMMAND = ScriptToolGrant("shell", "run_shell_command")
+
+
+def _reject_renamed_shell_timeout(function: ToolFunction, arguments: Mapping[str, object]) -> None:
+    """Catch the renamed argument before a proxy can obscure the validation error."""
+    if (
+        "timeout" in arguments
+        and isinstance(properties := function.parameters.get("properties"), Mapping)
+        and "kill_after" in properties
+        and "timeout" not in properties
+    ):
+        msg = 'Unexpected property "timeout" at $; use "kill_after" instead'
+        raise InvalidToolArgumentsError(msg)
 
 
 def _shell_exit_completes(

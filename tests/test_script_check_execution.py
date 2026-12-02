@@ -491,7 +491,6 @@ async def test_policy_gateway_routes_and_manager_isolation(tmp_path: Path) -> No
         await manager.cancel(ctx_pol, run_id=sc_run.run_id)
 
 
-@_LINUX_ONLY
 @pytest.mark.asyncio
 async def test_watch_script_reports_the_shell_timeout_rename(tmp_path: Path) -> None:
     """An obsolete shell keyword gets a safe broker error and the same advice in the health notice."""
@@ -503,7 +502,8 @@ async def test_watch_script_reports_the_shell_timeout_rename(tmp_path: Path) -> 
         runtime="monty",
     ) as h:
         _create_live_rule(h, "sc_old_timeout", source, runtime="monty")
-        with patch.object(h.broker, "execute_for_script_check", wraps=h.broker.execute_for_script_check) as execute:
+        execute = AsyncMock(wraps=h.broker.execute_for_script_check)
+        with patch.object(ScriptToolBroker, "execute_for_script_check", execute):
             assert await h.service.poll_script_checks_once() == 0
         execute.assert_awaited_once()
         args, kwargs = execute.await_args
@@ -517,6 +517,7 @@ async def test_watch_script_reports_the_shell_timeout_rename(tmp_path: Path) -> 
         assert expected in h.send_log[-1]["content"]["body"]
 
 
+@_LINUX_ONLY
 @pytest.mark.asyncio
 async def test_live_script_check_receives_structured_shell_result(tmp_path: Path) -> None:
     """A scheduled check can use shell() output and a nonzero exit code from an allowed command."""

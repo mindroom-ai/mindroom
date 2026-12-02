@@ -1408,6 +1408,56 @@ async def test_backed_off_recovery_blocks_next_failure_for_same_trigger(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_health_notice_survives_matrix_outage_past_backoff_cap(tmp_path: Path) -> None:
+    """Retry through a prolonged outage, then deliver both the failure and its recovery."""
+    service, _, rule = _seed_script_health_notice(tmp_path)
+    store = service.store
+    assert store is not None
+    (failure,) = store.list_due_health_notices()
+    delivered = DeliveredMatrixEvent(event_id="$health_notice", content_sent={})
+    delays = (5, 10, 20, 40, 80, 160, 300, 300)
+    send = AsyncMock(side_effect=[None] * len(delays) + [delivered, delivered])
+    list_due = store.list_due_health_notices
+    now = time.time()
+    with (
+        patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send),
+        patch.object(store, "list_due_health_notices", side_effect=lambda: list_due(now=now)),
+    ):
+        for attempt, delay in enumerate(delays, start=1):
+            assert await service.drain_due_health_notices_once() == 0
+            (pending,) = list_due(now=now + 3600)
+            assert pending.id == failure.id
+            assert pending.attempt_count == attempt
+            assert pending.failure_sent_at is None
+            now = pending.updated_at + delay
+            assert pending.next_retry_at == now
+
+        assert await service.drain_due_health_notices_once() == 1
+        assert "failed" in send.await_args.args[2]["body"]
+        assert list_due() == []
+        _record_script_health_recovery(store, rule)
+        assert await service.drain_due_health_notices_once() == 1
+        assert send.await_args.args[2]["body"] == "✅ Trigger `tr_health` recovered."
+        assert list_due() == []
+
+
+def test_prune_discards_dormant_health_notice_when_trigger_expires(tmp_path: Path) -> None:
+    """A delivered failure awaiting recovery is not a drain candidate; pruning cleans it up."""
+    service, _, rule = _seed_script_health_notice(tmp_path)
+    store = service.store
+    assert store is not None
+    expires_at = rule.updated_at + 60
+    assert store.update_trigger(rule.model_copy(update={"expires_at": expires_at})) is not None
+    (notice,) = store.list_due_health_notices()
+
+    assert store.prune_old_firings(now=expires_at - 1) == 0
+    assert store.mark_health_notice_failure_sent(notice.id, now=expires_at - 1)
+    assert store.list_due_health_notices(now=expires_at) == []
+    assert store.prune_old_firings(now=expires_at) == 0
+    assert not store.delete_health_notice(notice.id)
+
+
+@pytest.mark.asyncio
 async def test_explicit_disable_cancels_once_consumed_retry_and_recovery_notice(tmp_path: Path) -> None:
     """Manually disabling a consumed watch stops its claimed retry and discards its pending notice."""
     service, _, rule = _seed_script_health_notice(tmp_path)

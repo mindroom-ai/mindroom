@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
 
 _WORKER_RUN_ID = f"script-{'a' * 32}"
+_CALCULATOR_GRANT = ScriptToolGrant("calculator", "calculate")
 
 
 def _runtime_paths(tmp_path: Path) -> RuntimePaths:
@@ -158,6 +159,7 @@ def _context(
     worker_scope: WorkerScope | None = None,
     private: bool = False,
     worker_tools: list[str] | None = None,
+    grant: ScriptToolGrant = _CALCULATOR_GRANT,
 ) -> ToolRuntimeContext:
     runtime_paths = _runtime_paths(tmp_path)
     config = bind_runtime_paths(
@@ -165,7 +167,7 @@ def _context(
             agents={
                 "watcher": AgentConfig(
                     display_name="Watcher",
-                    tools=["calculator"],
+                    tools=[grant.toolkit_name],
                     worker_scope=worker_scope,
                     private=({"per": "user_agent", "root": "private/watcher"} if private else None),
                     worker_tools=worker_tools,
@@ -179,7 +181,7 @@ def _context(
                     if preapprove_script_tool
                     else [
                         {
-                            "match": "calculate",
+                            "match": grant.function_name,
                             "action": "require_approval" if require_approval else "auto_approve",
                         },
                     ]
@@ -315,6 +317,7 @@ def _broker(
     admission_open: bool = True,
     decline: str | None = None,
     worker_tools: list[str] | None = None,
+    grant: ScriptToolGrant = _CALCULATOR_GRANT,
 ) -> tuple[ScriptToolBroker, str]:
     context = _context(
         tmp_path,
@@ -326,6 +329,7 @@ def _broker(
         worker_scope=worker_scope,
         private=private,
         worker_tools=worker_tools,
+        grant=grant,
     )
     store = ScriptRunStore(context.runtime_paths)
     token, token_hash = mint_script_capability()
@@ -344,7 +348,7 @@ def _broker(
                 else serialize_tool_execution_identity(context.execution_identity)
             ),
             source_digest="source-digest",
-            grants=(ScriptToolGrant("calculator", "calculate"),),
+            grants=(grant,),
             token_hash=token_hash,
             preapprove_launch_grants=preapprove_script_tool,
             worker_key=durable_worker_key,
@@ -1213,6 +1217,38 @@ async def test_script_broker_leaves_a_worker_routed_toolkit_s_connection_to_the_
     assert receipt.state is ScriptCallState.COMPLETED
     assert receipt.result == "3"
     assert lifecycle == ["worker calculator.calculate"]
+
+
+@pytest.mark.asyncio
+async def test_script_broker_rejects_obsolete_shell_timeout_before_worker_proxy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Brokering invalid shell arguments gives the rename hint without contacting the worker."""
+    grant = ScriptToolGrant("shell", "run_shell_command")
+    broker, token = _broker(tmp_path, events=[], worker_tools=["shell"], grant=grant)
+
+    def worker(*, kwargs: dict[str, object], **_options: object) -> str:
+        if "timeout" in kwargs:
+            msg = "1 validation error\ntimeout\n  Unexpected keyword argument"
+            raise RuntimeError(msg)
+        return "worker output"
+
+    proxy = MagicMock(side_effect=worker)
+    monkeypatch.setattr(sandbox_proxy, "_call_proxy_sync", proxy)
+    rejected = ScriptToolCallRequest("run-1", "legacy-timeout", grant, {"args": "echo ok", "timeout": 2})
+    receipt = await _call_through_gateway(broker, rejected, token)
+    assert receipt.state is ScriptCallState.FAILED
+    assert receipt.error == {
+        "kind": "call_rejected",
+        "message": 'Invalid tool arguments: Unexpected property "timeout" at $; use "kill_after" instead',
+        "retryable": False,
+    }
+    proxy.assert_not_called()
+
+    valid = replace(rejected, call_id="kill-after", arguments={"args": "echo ok", "kill_after": 2})
+    assert (await _call_through_gateway(broker, valid, token)).result == "worker output"
+    proxy.assert_called_once()
 
 
 @pytest.mark.asyncio

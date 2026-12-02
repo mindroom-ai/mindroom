@@ -249,7 +249,6 @@ class ReactiveTriggerService:
 
         self._in_flight_firing_ids: set[int] = set()
         self._in_flight_trigger_ids: set[str] = set()
-        self._in_flight_health_notice_trigger_ids: set[str] = set()
         self.event_sources = EventSourceRegistry(
             config_provider=self.config_provider,
             emit_handler=self.emit_event,
@@ -1266,16 +1265,11 @@ class ReactiveTriggerService:
             return 0
         sent = 0
         for notice in await asyncio.to_thread(store.list_due_health_notices):
-            if notice.trigger_id in self._in_flight_health_notice_trigger_ids:
-                continue
-            self._in_flight_health_notice_trigger_ids.add(notice.trigger_id)
             try:
                 sent += await self._process_health_notice(store, notice)
             except Exception:
                 logger.exception("Reactive trigger health notice processing failed", trigger_id=notice.trigger_id)
                 await self._run_store_update_safe(store.defer_health_notice, notice.id)
-            finally:
-                self._in_flight_health_notice_trigger_ids.discard(notice.trigger_id)
         return sent
 
     async def _process_health_notice(self, store: ReactiveTriggerStore, notice: TriggerHealthNoticeRecord) -> int:
