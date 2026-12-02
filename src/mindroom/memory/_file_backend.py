@@ -18,7 +18,7 @@ from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
 from mindroom.config.resolution import entity_timezone, memory_search
 from mindroom.embeddings.errors import classified_embedder_error
 from mindroom.knowledge.retrieval import Candidate, Selection, o200k_tokens, retrieve
-from mindroom.knowledge.utils import configured_reranker
+from mindroom.knowledge.utils import configured_reranker, file_memory_refresh_allowed
 from mindroom.logging_config import get_logger
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_within_root
@@ -454,7 +454,7 @@ def _schedule_semantic_refresh(
     execution_identity: ToolExecutionIdentity | None,
 ) -> None:
     search_config = memory_search(config, agent_name)
-    if search_config.mode != "semantic":
+    if search_config.mode != "semantic" or not file_memory_refresh_allowed(agent_name, config):
         return
     schedule_semantic_file_memory_refresh(
         scope_user_id=scope.user_id,

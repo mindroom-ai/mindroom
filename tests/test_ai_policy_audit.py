@@ -216,8 +216,8 @@ def test_audit_mixed_trust(mixed_trust: Config) -> None:
         "voice.intelligence.model",
         "calls.profiles.cascade.stt",
         "calls.profiles.cascade.tts",
-        "calls.profiles.cascade.model",
-        "calls.profiles.live.agent_model",
+        "agents.mind.calls.profiles.cascade.model",
+        "agents.voice.calls.profiles.live.agent_model",
         "agents.mind.tools.gemini",
     } <= entries.keys()
     assert entries["memory.llm"]["destination"] == "ollama/default"
@@ -940,14 +940,20 @@ def test_audit_counts_possible_plugin_and_avatar_tags(has_plugin: bool) -> None:
     ]
 
 
-def _triage_record(judgment: str, room: str = "!test:example.org") -> ReactiveTriggerRecord:
+def _triage_record(
+    judgment: str | None,
+    room: str = "!test:example.org",
+    *,
+    trigger_id: str = "watch",
+    agent: str = "mind",
+) -> ReactiveTriggerRecord:
     return ReactiveTriggerRecord(
-        trigger_id="watch",
+        trigger_id=trigger_id,
         owner_user_id="@test:example.org",
         created_at=1,
         updated_at=1,
         source=RoomMessageSourceSpec(room_id=room),
-        target=TriggerTargetSpec(agent="mind", room_id=room, prompt="Check the watch"),
+        target=TriggerTargetSpec(agent=agent, room_id=room, prompt="Check the watch"),
         triage=TriageSpec(instructions="Check the condition", judgment=judgment),
     )
 
@@ -1423,3 +1429,273 @@ def test_audit_warns_about_gemini_files_on_a_different_host(
         for prefix in ("gen", "files")
         for part in ("user", "secret", "path", "query", "fragment")
     )
+
+
+@pytest.mark.parametrize("global_policy", [None, {"default": ["local", "remote"]}])
+def test_strict_audits_agent_team_and_personal_zones(tmp_path: Path, global_policy: dict[str, object] | None) -> None:
+    """A shared destination carrying both members' separate tags does not satisfy the team's empty intersection."""
+    source = {
+        "ai_policy": global_policy,
+        "models": {"default": {"provider": "openai", "id": "test", "tags": ["local", "remote"]}},
+        "agents": {
+            "local": {"display_name": "Local", "allow_ai_tags": ["local"]},
+            "remote": {"display_name": "Remote", "allow_ai_tags": ["remote"]},
+        },
+        "teams": {"pair": {"display_name": "Pair", "role": "Help", "agents": ["local", "remote"]}},
+        "personal_agents": {"pet": {"agent": {"display_name": "Pet", "allow_ai_tags": ["typo"]}}},
+        "memory": "none",
+    }
+    path = _write_config(tmp_path, source)
+    report = _strict_report(path, exit_code=1)
+    assert report["active"]
+    assert {row["site"] for row in report["entries"] if row["verdict"] == "BLOCK"} == {
+        "teams.pair",
+        "teams.pair.thread_summary",
+        "teams.pair.agents.local",
+        "teams.pair.agents.remote",
+        "personal_agents.pet.agent",
+        "personal_agents.pet.agent.thread_summary",
+    }
+    assert ["warning", "ai_policy tags matching no configured destination: typo"] in report["findings"]
+    assert not any("Destination tags not referenced" in text for _, text in report["findings"])
+    result = CliRunner().invoke(app, ["config", "validate", "--path", str(path)])
+    assert result.exit_code == 0, result.output
+    assert "teams.pair: models.default is blocked" in result.output
+    assert "typo" in result.output
+
+
+@pytest.mark.parametrize(("collection", "name"), [("agents", "local"), ("teams", "pair")])
+def test_strict_audits_zoned_thread_summaries(tmp_path: Path, collection: str, name: str) -> None:
+    """A zoned entity may override a disallowed default summary model with a local model."""
+    source: dict[str, Any] = {
+        "models": {
+            "default": {"provider": "ollama", "id": "local", "tags": ["local"]},
+            "cloud": {"provider": "openai", "id": "cloud", "tags": ["cloud"]},
+        },
+        "agents": {
+            "local": {"display_name": "Local", "allow_ai_tags": ["local"]},
+            "open": {"display_name": "Open"},
+        },
+        "defaults": {"thread_summary_model": "cloud"},
+        "memory": "none",
+    }
+    if collection == "teams":
+        source["teams"] = {"pair": {"display_name": "Pair", "role": "Help", "agents": ["local", "open"]}}
+        source["room_thread_summary_models"] = {"local": "default"}
+
+    site = f"{collection}.{name}.thread_summary"
+    blocked = _primary_by_site(_strict_report(_write_config(tmp_path, source), exit_code=1, blocked_only=True))
+    assert set(blocked) == {site}
+    assert (blocked[site]["purpose"], blocked[site]["destination"]) == ("summary", "models.cloud")
+
+    source.setdefault("room_thread_summary_models", {})[name] = "default"
+    allowed = _primary_by_site(_strict_report(_write_config(tmp_path, source)))[site]
+    assert (allowed["verdict"], allowed["destination"]) == ("ALLOW", "models.default")
+
+
+@pytest.mark.parametrize(("collection", "name"), [("agents", "local"), ("teams", "pair")])
+@pytest.mark.parametrize(("field", "purpose"), [("room_models", "chat"), ("room_thread_summary_models", "summary")])
+def test_strict_audits_zoned_room_overrides(
+    tmp_path: Path,
+    collection: str,
+    name: str,
+    field: str,
+    purpose: str,
+) -> None:
+    """A globally allowed room override may violate the responding entity's trust zone."""
+    source: dict[str, Any] = {
+        "ai_policy": {"default": ["local", "cloud"]},
+        "models": {
+            "default": {"provider": "ollama", "id": "local", "tags": ["local"]},
+            "cloud": {"provider": "openai", "id": "cloud", "tags": ["cloud"]},
+        },
+        "agents": {"local": {"display_name": "Local", "allow_ai_tags": ["local"]}},
+        "rooms": {"ops": {}, "lobby": {}},
+        "defaults": {"thread_summary_model": "default"},
+        field: {"ops": "cloud", "lobby": "cloud"},
+        "memory": "none",
+    }
+    if collection == "teams":
+        source["teams"] = {"pair": {"display_name": "Pair", "role": "Help", "agents": ["local"]}}
+    source[collection][name]["rooms"] = ["ops"]
+
+    blocked = _primary_by_site(_strict_report(_write_config(tmp_path, source), exit_code=1, blocked_only=True))
+    site = f"{collection}.{name}.{field}.ops"
+    assert set(blocked) == {site}
+    assert (blocked[site]["purpose"], blocked[site]["destination"]) == (purpose, "models.cloud")
+
+
+def test_strict_audits_explicit_auto_flush_model_under_the_file_memory_agents_zone(tmp_path: Path) -> None:
+    """The extractor runs as the file-memory agent even when the model is explicitly configured."""
+    source = _audit_source()
+    source.pop("ai_policy")
+    source["agents"]["mind"]["allow_ai_tags"] = ["local"]
+    source["memory"] = {"backend": "file", "auto_flush": {"enabled": True, "extractor": {"model": "cloud"}}}
+
+    blocked = _primary_by_site(_strict_report(_write_config(tmp_path, source), exit_code=1, blocked_only=True))
+    assert set(blocked) == {"agents.mind.memory.auto_flush"}
+    assert blocked["agents.mind.memory.auto_flush"]["destination"] == "models.cloud"
+
+
+@pytest.mark.parametrize("backend", ["cascaded", "live"])
+@pytest.mark.parametrize("personal", [False, True], ids=["agent", "template"])
+def test_strict_audits_call_responder_model_under_the_assigned_agents_zone(
+    tmp_path: Path,
+    backend: str,
+    personal: bool,
+) -> None:
+    """Speech stays global, while an explicit responder model runs under its owning agent's zone."""
+    source = _audit_source()
+    source.pop("ai_policy")
+    if personal:
+        source["personal_agents"] = {"pet": {"agent": {"display_name": "Pet", "allow_ai_tags": ["local"]}}}
+    else:
+        source["agents"]["mind"]["allow_ai_tags"] = ["local"]
+    speech = {"model": "speech", "tags": ["cloud"], "credentials_service": "openai"}
+    profile = (
+        {"backend": "cascaded", "model": "cloud", "stt": speech, "tts": speech}
+        if backend == "cascaded"
+        else {"backend": "live", "agent_model": "cloud", "voice": "cedar", **speech}
+    )
+    source["calls"] = {
+        "enabled": True,
+        "agents": {"pet" if personal else "mind": "work"},
+        "profiles": {"work": profile},
+    }
+
+    blocked = _primary_by_site(_strict_report(_write_config(tmp_path, source), exit_code=1, blocked_only=True))
+    owner = "personal_agents.pet.agent" if personal else "agents.mind"
+    field = "model" if backend == "cascaded" else "agent_model"
+    site = f"{owner}.calls.profiles.work.{field}"
+    assert set(blocked) == {site}
+    assert (blocked[site]["purpose"], blocked[site]["destination"]) == ("chat", "models.cloud")
+
+
+@pytest.mark.parametrize("global_policy", [None, {"default": ["local", "remote"]}])
+def test_strict_audits_configured_team_member_chat_under_team_meet(
+    tmp_path: Path,
+    global_policy: dict[str, object] | None,
+) -> None:
+    """An allowed coordinator model must not hide a team member whose own chat model violates the team meet."""
+    source: dict[str, Any] = {
+        "ai_policy": global_policy,
+        "models": {
+            "default": {"provider": "ollama", "id": "local", "tags": ["local"]},
+            "remote": {"provider": "openai", "id": "remote", "tags": ["remote"]},
+        },
+        "agents": {
+            "local": {"display_name": "Local", "model": "default", "allow_ai_tags": ["local"]},
+            "open": {"display_name": "Open", "model": "remote"},
+        },
+        "teams": {"pair": {"display_name": "Pair", "role": "Help", "model": "default", "agents": ["local", "open"]}},
+        "memory": "none",
+    }
+    report = _strict_report(_write_config(tmp_path, source), exit_code=1)
+    primary = _primary_by_site(report)
+    assert {site for site, row in primary.items() if row["verdict"] == "BLOCK"} == {"teams.pair.agents.open"}
+    blocked = primary["teams.pair.agents.open"]
+    assert (blocked["purpose"], blocked["destination"]) == ("chat", "models.remote")
+    for site in ("agents.local", "agents.open", "teams.pair", "teams.pair.agents.local"):
+        assert primary[site]["verdict"] == "ALLOW"
+
+    source["agents"]["open"]["model"] = "default"
+    clean = _strict_report(_write_config(tmp_path, source), exit_code=0)
+    assert clean["blocked_primary_count"] == 0
+
+
+@pytest.mark.parametrize("global_policy", [None, {"default": ["local", "remote"]}])
+def test_strict_audits_scoped_mem0_destinations_including_implicit_llm(
+    tmp_path: Path,
+    global_policy: dict[str, object] | None,
+) -> None:
+    """Scoped Mem0 consumers audit embedder and LLM destinations, including the implicit untagged Mem0 LLM."""
+    source: dict[str, Any] = {
+        "ai_policy": global_policy,
+        "models": {"default": {"provider": "ollama", "id": "local", "tags": ["local"]}},
+        "agents": {
+            "local": {"display_name": "Local", "allow_ai_tags": ["local"]},
+            "open": {"display_name": "Open"},
+        },
+        "memory": {
+            "backend": "mem0",
+            "embedder": {"provider": "ollama", "tags": ["local"]},
+        },
+    }
+    expected_global = {"memory.llm"} if global_policy is not None else set()
+    report = _strict_report(_write_config(tmp_path, source), exit_code=1)
+    primary = _primary_by_site(report)
+    assert {site for site, row in primary.items() if row["verdict"] == "BLOCK"} == expected_global | {
+        "agents.local.memory.llm",
+    }
+    assert (primary["agents.local.memory.llm"]["purpose"], primary["agents.local.memory.llm"]["destination"]) == (
+        "memory",
+        "ollama/default",
+    )
+    assert primary["agents.local.memory.embedder"]["verdict"] == "ALLOW"
+    assert "agents.open.memory.llm" not in primary
+    assert "agents.open.memory.embedder" not in primary
+
+    source["memory"]["embedder"]["tags"] = ["remote"]
+    source["memory"]["llm"] = {"provider": "openai", "tags": ["remote"], "config": {"model": "extract"}}
+    both_blocked = _primary_by_site(_strict_report(_write_config(tmp_path, source), exit_code=1))
+    assert {site for site, row in both_blocked.items() if row["verdict"] == "BLOCK"} == {
+        "agents.local.memory.embedder",
+        "agents.local.memory.llm",
+    }
+
+    source["memory"]["embedder"]["tags"] = ["local"]
+    source["memory"]["llm"]["tags"] = ["local"]
+    assert _strict_report(_write_config(tmp_path, source), exit_code=0)["blocked_primary_count"] == 0
+
+    # Mixed member memory backends fall back to Mem0 for the configured team, audited under the team meet.
+    source["agents"]["local"]["memory_backend"] = "file"
+    source["agents"]["open"]["memory_backend"] = "none"
+    source["teams"] = {"pair": {"display_name": "Pair", "role": "Help", "agents": ["local", "open"]}}
+    source["memory"].pop("llm")
+    team_primary = _primary_by_site(_strict_report(_write_config(tmp_path, source), exit_code=1))
+    assert {site for site, row in team_primary.items() if row["verdict"] == "BLOCK"} == expected_global | {
+        "teams.pair.memory.llm",
+    }
+    assert team_primary["teams.pair.memory.embedder"]["verdict"] == "ALLOW"
+    assert "agents.local.memory.llm" not in team_primary
+
+
+@pytest.mark.parametrize("global_policy", [None, {"default": ["local", "external"]}])
+def test_strict_audits_reactive_trigger_triage_under_target_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    global_policy: dict[str, object] | None,
+) -> None:
+    """Persisted reactive trigger triage inherits its target agent or team trust zone."""
+    paths = test_runtime_paths(tmp_path)
+    assert paths.control_state_root is not None
+    monkeypatch.setenv("MINDROOM_CONTROL_STATE_PATH", str(paths.control_state_root))
+    store = ReactiveTriggerStore(paths)
+    store.create_trigger(_triage_record("external", trigger_id="watch_local", agent="local"))
+    store.create_trigger(_triage_record("external", trigger_id="watch_open", agent="open"))
+    store.create_trigger(_triage_record("external", trigger_id="watch_team", agent="pair"))
+    store.create_trigger(_triage_record("local_judge", trigger_id="watch_local_ok", agent="local"))
+    path = _write_config(
+        tmp_path,
+        {
+            "ai_policy": global_policy,
+            "models": {"default": {"provider": "ollama", "id": "local", "tags": ["local"]}},
+            "agents": {
+                "local": {"display_name": "Local", "allow_ai_tags": ["local"]},
+                "open": {"display_name": "Open"},
+            },
+            "teams": {"pair": {"display_name": "Pair", "role": "Help", "agents": ["local", "open"]}},
+            "judgments": {
+                "external": {"provider": "typesafe", "tags": ["external"]},
+                "local_judge": {"provider": "typesafe", "tags": ["local"]},
+            },
+            "memory": "none",
+        },
+    )
+    primary = _primary_by_site(_strict_report(path, exit_code=1))
+    assert {site for site, row in primary.items() if row["verdict"] == "BLOCK"} == {
+        "reactive_triggers.watch_local.triage",
+        "reactive_triggers.watch_team.triage",
+    }
+    assert primary["reactive_triggers.watch_open.triage"]["verdict"] == "ALLOW"
+    assert primary["reactive_triggers.watch_local_ok.triage"]["verdict"] == "ALLOW"

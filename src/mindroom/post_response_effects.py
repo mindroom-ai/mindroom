@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import Context
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -135,6 +136,8 @@ class PostResponseEffectsSupport:
             ),
             name=f"thread_summary_{room_id}_{thread_id}",
             owner=self.runtime,
+            # Call-transcript notes are instance work, never a continuation of an agent turn.
+            context=Context() if retitle else None,
         )
 
     def retitle_thread(self, room_id: str, thread_id: str, *, event_id: str, body: str) -> None:

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.agent_run_context import append_knowledge_availability_enrichment
+from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_run_metadata import build_prepared_history_metadata_content, model_payload, with_prior_usage
 from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -150,6 +151,7 @@ class PreparedTeamExecution:
         return build_request(summary=self.summary, history=self.history, turn=self.turn, media=self.media)
 
 
+@with_ai_policy_scope(lambda *, config, built, **_: built.ai_policy_scope(config))
 async def prepare_materialized_team_execution(
     ctx: ResponseTurnContext,
     *,
@@ -281,6 +283,7 @@ def _leader_run(
     )
 
 
+@with_ai_policy_scope(lambda *, config, built, **_: built.ai_policy_scope(config))
 def run_prepared_team(
     built: BuiltTeam,
     prepared: PreparedTeamExecution,
@@ -325,7 +328,7 @@ def run_prepared_team(
         finally:
             await run_coroutine_until_complete(scope.close())
 
-    return events()
+    return context_bound_async_stream(context_factory=partial(built.ai_policy_scope, config), stream_factory=events)
 
 
 # ---------------------------------------------------------------------------
@@ -805,18 +808,16 @@ class _TeamTurn:
         )
 
 
-def _team_turn(spec: TeamTurnSpec, ctx: ResponseTurnContext) -> _TeamTurn | FailedReply:
+def _team_turn(spec: TeamTurnSpec, ctx: ResponseTurnContext, config: Config) -> _TeamTurn | FailedReply:
     """Resolve the team's members and return the turn's constants, or the reply that explains why it cannot run.
 
     Resolving the members' knowledge reads the filesystem, so the caller runs this off the event loop
     (#1260); the members themselves build on their first delegation.
     """
     orchestrator = spec.orchestrator
-    assert orchestrator.config is not None
     if not ctx.session_id:
         msg = "team response turns require ResponseTurnContext.session_id"
         raise ValueError(msg)
-    config = orchestrator.config
     unavailable_bases: dict[str, KnowledgeAvailabilityDetail] = {}
     try:
         team_members = resolve_team_members(
@@ -854,7 +855,7 @@ def _team_turn(spec: TeamTurnSpec, ctx: ResponseTurnContext) -> _TeamTurn | Fail
 # ---------------------------------------------------------------------------
 
 
-async def team_response_stream(
+def team_response_stream(
     spec: TeamTurnSpec,
     ctx: ResponseTurnContext,
     *,
@@ -866,7 +867,21 @@ async def team_response_stream(
     inputs (``prompt`` is the team's message); this entry refines its ``entity_label`` to the materialized team label
     and appends the knowledge-availability enrichment before the turn runs.
     """
-    turn = await asyncio.to_thread(_team_turn, spec, ctx)
+    config = spec.orchestrator.config
+    assert config is not None
+    return context_bound_async_stream(
+        context_factory=lambda: team_ai_policy_scope(config, spec.agent_names, team_name=spec.configured_team_name),
+        stream_factory=lambda: _team_response_stream(spec, ctx, config, sinks),
+    )
+
+
+async def _team_response_stream(
+    spec: TeamTurnSpec,
+    ctx: ResponseTurnContext,
+    config: Config,
+    sinks: TurnSinks,
+) -> AsyncIterator[TeamStreamChunk]:
+    turn = await asyncio.to_thread(_team_turn, spec, ctx, config)
     if isinstance(turn, FailedReply):
         # A turn whose members cannot run ran nothing to record; its message and this reply stay in the thread.
         model_label, provider = model_error_labels(sinks.active_model() if sinks.active_model is not None else None)

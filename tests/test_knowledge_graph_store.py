@@ -19,6 +19,7 @@ from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
 from graphiti_core.search.search_config_recipes import NODE_HYBRID_SEARCH_RRF
 from redis.asyncio import Redis
 
+from mindroom.ai_policy import AIPolicyError, narrow_ai_policy_scope
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
@@ -493,9 +494,12 @@ async def test_deleting_a_fact_removes_only_that_fact(store: GraphitiStore) -> N
     wrong = await _seed_edge(store, ALPHA, alice, atlas, "Alice waters the Atlas office plant")
     await _seed_edge(store, ALPHA, alice, atlas, "Alice leads Project Atlas")
 
-    assert await store.delete_fact(BETA, wrong) is None
-    assert await store.delete_fact(ALPHA, wrong) == "Alice waters the Atlas office plant"
-    assert await store.delete_fact(ALPHA, wrong) is None
+    with narrow_ai_policy_scope([], label="agents.mind"):
+        with pytest.raises(AIPolicyError, match=r"memory\.embedder is blocked"):
+            await store.search_facts(ALPHA, "Alice", limit=1)
+        assert await store.delete_fact(BETA, wrong) is None
+        assert await store.delete_fact(ALPHA, wrong) == "Alice waters the Atlas office plant"
+        assert await store.delete_fact(ALPHA, wrong) is None
 
     assert await _graph_contents(store, ALPHA) == (
         {"Alice", "Project Atlas"},
@@ -616,8 +620,9 @@ async def test_an_entity_summary_can_be_rewritten(store: GraphitiStore) -> None:
     """A summary that still states a deleted fact can be rewritten, and a lookup reads the new one."""
     alice = await _seed_entity(store, ALPHA, "Alice", summary="Alice leads Project Atlas and waters the office plant.")
 
-    assert await store.update_entity_summary(BETA, alice, "Alice leads Project Atlas.") is None
-    assert await store.update_entity_summary(ALPHA, alice, "Alice leads Project Atlas.") == "Alice"
+    with narrow_ai_policy_scope([], label="agents.mind"):
+        assert await store.update_entity_summary(BETA, alice, "Alice leads Project Atlas.") is None
+        assert await store.update_entity_summary(ALPHA, alice, "Alice leads Project Atlas.") == "Alice"
 
     entity = await store.entity(ALPHA, alice)
     assert entity is not None
@@ -797,6 +802,7 @@ def test_graph_operations_install_graphiti_before_importing_it() -> None:
     script = """
 import asyncio
 import sys
+from mindroom.config.main import Config
 from mindroom.knowledge_graph.store import GraphitiStore
 
 class ClientReached(Exception):
@@ -806,7 +812,7 @@ async def client(self):
     raise ClientReached
 
 GraphitiStore._graphiti_client = client
-store = GraphitiStore(None, None, None)
+store = GraphitiStore(Config, None, None)
 for call in (store.search_facts(None, "q", 1), store.entity(None, "n"), store.add_episode(None, None, None)):
     try:
         asyncio.run(call)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
@@ -15,7 +16,7 @@ import mindroom.knowledge.rerank as rerank_module
 import mindroom.memory._file_backend as file_memory_module
 import mindroom.memory.config as memory_module
 from mindroom.ai import ai_response
-from mindroom.ai_policy import AIPolicyError
+from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope, narrow_ai_policy_scope
 from mindroom.avatar_generation import _generate_missing_avatars
 from mindroom.budgets.monitor import budget_model
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
@@ -133,7 +134,9 @@ def test_model_build_refuses_blocked_primary_without_blocking_token_counting(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True], ids=["instance", "retained-zone"])
 async def test_outage_skips_blocked_fallback_before_build(
+    scoped: bool,
     runtime_paths: RuntimePaths,
     forbid_outbound_network: list[str],
     monkeypatch: pytest.MonkeyPatch,
@@ -145,12 +148,13 @@ async def test_outage_skips_blocked_fallback_before_build(
                 name: {
                     "provider": "openai",
                     "id": name,
+                    "host": "https://agent-scope.example.test" if scoped else None,
                     "tags": tags,
                     "fallbacks": ["blocked", "allowed"] if name == "default" else [],
                 }
                 for name, tags in [("default", ["local"]), ("blocked", []), ("allowed", ["local"])]
             },
-            "ai_policy": {"default": ["local"]},
+            "ai_policy": None if scoped else {"default": ["local"]},
         },
     )
 
@@ -167,14 +171,22 @@ async def test_outage_skips_blocked_fallback_before_build(
         return {"default": failed, "allowed": permitted}[model.id]
 
     monkeypatch.setattr(registry, "_build_adapter", build)
-    events = await drain(
-        registry.build_model_provider(config, runtime_paths),
-        ModelRequest(messages=(Message(role="user", content="test"),)),
-    )
+    with narrow_ai_policy_scope(["local"], label="agents.helper") if scoped else nullcontext():
+        provider = registry.build_model_provider(config, runtime_paths)
+    request = ModelRequest(messages=(Message(role="user", content="test"),))
+    events = await drain(provider, request)
     [done] = [event for event in events if isinstance(event, TurnCompleted)]
     assert done.message.content == "permitted fallback"
     assert done.message.meta.fallback_model == "allowed"
     assert built == ["default", "allowed"]
+    assert len(failed.requests) == 1
+    if scoped:
+        with (
+            narrow_ai_policy_scope([], label="agents.restricted"),
+            pytest.raises(AIPolicyError, match=r"models\.default"),
+        ):
+            await drain(provider, request)
+        assert len(failed.requests) == 1
     assert forbid_outbound_network == []
 
 
@@ -222,6 +234,12 @@ async def test_embedder_probe_build_gate_and_mem0(
     assert policy is not None
     signature = embedder_client_signature(config, runtime_paths)
     collection = memory_module.mem0_collection_name(config)
+    with narrow_ai_policy_scope([], label="agents.helper"):
+        assert embedder_client_signature(config, runtime_paths) == signature
+        with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
+            create_configured_embedder(config, runtime_paths)
+        with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
+            await memory_module.create_memory_instance(tmp_path, config, runtime_paths)
     with pytest.raises(AIPolicyError, match=r"memory\.llm"):
         await memory_module.create_memory_instance(tmp_path, config, runtime_paths)
     policy.purposes["embedding"] = []
@@ -282,9 +300,11 @@ async def test_reranker_denial_precedes_thread_and_keeps_hybrid_order(
 
 
 @pytest.mark.parametrize("backend", ["typesafe", "openai_decisions", "llm"])
+@pytest.mark.parametrize("denial", ["instance", "creation-zone", "execution-zone"])
 @pytest.mark.asyncio
 async def test_judgment_abstains_before_network(
     backend: str,
+    denial: str,
     runtime_paths: RuntimePaths,
     forbid_outbound_network: list[str],
 ) -> None:
@@ -292,16 +312,25 @@ async def test_judgment_abstains_before_network(
     config = Config.model_validate(
         {
             "models": {"default": {"provider": "openai", "id": "test", "tags": ["local"]}},
-            "ai_policy": {"default": ["local"], "purposes": {"judgment": []}},
+            "ai_policy": {"default": ["local"], "purposes": {"judgment": []}} if denial == "instance" else None,
             "judgments": {
                 "judge": {"provider": backend, **({"model": "default"} if backend == "llm" else {"tags": ["local"]})},
             },
         },
     )
     settings = config.judgments["judge"]
-    evaluate = create_judgment_evaluator(settings, config, runtime_paths, threshold=0.5, owner="test", question_id="q")
+    with narrow_ai_policy_scope([], label="agents.restricted") if denial == "creation-zone" else nullcontext():
+        evaluate = create_judgment_evaluator(
+            settings,
+            config,
+            runtime_paths,
+            threshold=0.5,
+            owner="test",
+            question_id="q",
+        )
     assert evaluate is not None
-    result = await evaluate(_judgment_request())
+    with narrow_ai_policy_scope([], label="agents.restricted") if denial == "execution-zone" else nullcontext():
+        result = await evaluate(_judgment_request())
     assert result.decision is None
     assert result.failure == "policy_blocked"
     assert forbid_outbound_network == []
@@ -777,7 +806,9 @@ async def test_retained_memory_tool_checks_live_mem0_policy(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True], ids=["instance", "agent-zone"])
 async def test_memory_add_rechecks_live_policy_after_similar_lookup(
+    scoped: bool,
     runtime_paths: RuntimePaths,
     forbid_outbound_network: list[str],
     monkeypatch: pytest.MonkeyPatch,
@@ -785,8 +816,8 @@ async def test_memory_add_rechecks_live_policy_after_similar_lookup(
     """A reload during the similar-memory search must stop the later Mem0 extraction."""
     config = Config.model_validate(
         {
-            "agents": {"agent": {"display_name": "Agent"}},
-            "ai_policy": {"default": ["trusted"]},
+            "agents": {"agent": {"display_name": "Agent", "allow_ai_tags": ["trusted"] if scoped else None}},
+            "ai_policy": None if scoped else {"default": ["trusted"]},
             "memory": {
                 "backend": "mem0",
                 "embedder": {"tags": ["trusted"]},
@@ -811,11 +842,54 @@ async def test_memory_add_rechecks_live_policy_after_similar_lookup(
         async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
             result = tasks.create_task(toolkit.memory(action="add", content="notes"))
             await started.wait()
-            live = config.model_copy(update={"ai_policy": AIPolicyConfig(default=["trusted"], purposes={"memory": []})})
+            live = config.model_copy(deep=True)
+            if scoped:
+                assert live.memory.llm is not None
+                live.memory.llm.tags.clear()
+            else:
+                live.ai_policy = AIPolicyConfig(default=["trusted"], purposes={"memory": []})
             resume.set()
 
     assert "memory.llm is blocked for memory" in result.result()
     prepare.assert_not_called()
+    assert forbid_outbound_network == []
+
+
+@pytest.mark.asyncio
+async def test_delegated_memory_add_rechecks_caller_zone_after_similar_lookup(
+    runtime_paths: RuntimePaths,
+    forbid_outbound_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller's live zone still applies after lookup even if the delegated agent is unrestricted."""
+    config = Config.model_validate(
+        {
+            "agents": {
+                "caller": {"display_name": "Caller", "allow_ai_tags": ["cloud", "local"]},
+                "agent": {"display_name": "Agent"},
+            },
+            "memory": {
+                "backend": "mem0",
+                "embedder": {"tags": ["cloud", "local"]},
+                "llm": {"provider": "openai", "tags": ["cloud"]},
+            },
+        },
+    )
+    live = config
+    context = _retained_tool_context(config, runtime_paths, lambda: live)
+    toolkit = MemoryTools("agent", config, runtime_paths, context.execution_identity)
+
+    async def reload_during_lookup(*_args: object, **_kwargs: object) -> MemorySearchOutcome:
+        nonlocal live
+        live = config.model_copy(deep=True)
+        live.agents["caller"].allow_ai_tags = ["local"]
+        return MemorySearchOutcome(results=[])
+
+    monkeypatch.setattr(memory_tool_module, "search_agent_memories", reload_during_lookup)
+    with tool_runtime_context(context), agent_ai_policy_scope(config, "caller"):
+        result = await toolkit.memory(action="add", content="notes")
+
+    assert "memory.llm is blocked for memory in agents.caller" in result
     assert forbid_outbound_network == []
 
 
@@ -864,7 +938,7 @@ async def test_retained_file_memory_search_applies_live_destination_tags(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["policy", "tags", "endpoint", "removed"])
+@pytest.mark.parametrize("change", ["policy", "tags", "endpoint", "removed", "scoped-tags"])
 async def test_retained_reranker_keeps_search_order_after_live_denial(
     runtime_paths: RuntimePaths,
     forbid_outbound_network: list[str],
@@ -873,19 +947,19 @@ async def test_retained_reranker_keeps_search_order_after_live_denial(
     """A reranker retained by knowledge search cannot send documents under its old policy or trust tags."""
     config = Config.model_validate(
         {
-            "ai_policy": {"default": ["trusted"]},
+            "ai_policy": None if change == "scoped-tags" else {"default": ["trusted"]},
             "reranker": {"provider": "cohere", "model": "test", "api_key": "test-cohere-key", "tags": ["trusted"]},
         },
     )
     reranker = configured_reranker(config, runtime_paths)
     assert reranker is not None
     live = config.model_copy(deep=True)
-    assert live.ai_policy is not None
     assert live.reranker is not None
     match change:
         case "policy":
+            assert live.ai_policy is not None
             live.ai_policy.purposes["rerank"] = []
-        case "tags":
+        case "tags" | "scoped-tags":
             live.reranker.tags.clear()
         case "endpoint":
             live.reranker = live.reranker.model_copy(update={"url": "https://new-reranker.example.test"})
@@ -894,7 +968,8 @@ async def test_retained_reranker_keeps_search_order_after_live_denial(
     context = _retained_tool_context(config, runtime_paths, lambda: live)
     candidates = [Candidate("first", "first document", 0.8), Candidate("second", "second document", 0.7)]
 
-    with tool_runtime_context(context):
+    scope = narrow_ai_policy_scope(["trusted"], label="agents.helper") if change == "scoped-tags" else nullcontext()
+    with tool_runtime_context(context), scope:
         with pytest.raises(AIPolicyError, match="reranker is blocked for rerank"):
             await reranker.ascore("query", [candidate.text for candidate in candidates])
         assert await retrieve("query", candidates, Selection(limit=2), reranker=reranker) == candidates

@@ -8,14 +8,16 @@ import os
 import time
 from datetime import timedelta
 from typing import TYPE_CHECKING, Literal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope, reset_reported_blocks
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
+from mindroom.config.memory import MemoryConfig
 from mindroom.matrix_rtc import transcript as transcript_module
 from mindroom.matrix_rtc.call_writeback import format_call_writeback
 from mindroom.matrix_rtc.transcript import CallTranscript
@@ -381,6 +383,63 @@ async def test_finalize_reports_mem0_policy_denials_without_extracting(
 
 
 @pytest.mark.asyncio
+async def test_finalize_binds_incoming_agent_zone_for_mem0_eligibility_and_extraction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reload tightening an agent's zone to [] blocks Mem0 without a global policy; allowed zones bind extraction."""
+    config = _config()
+    config.memory = MemoryConfig.model_validate({"embedder": {"tags": ["local"]}, "llm": {"tags": ["local"]}})
+    assert config.ai_policy is None
+
+    denied_incoming = config.model_copy(deep=True)
+    denied_incoming.agents[AGENT].allow_ai_tags = []
+    assert denied_incoming.ai_policy is None
+
+    add_memory = AsyncMock()
+    monkeypatch.setattr(transcript_module, "add_agent_memory", add_memory)
+    reset_reported_blocks()
+    try:
+        with capture_logs() as logs:
+            transcript = _transcript(tmp_path, config)
+            transcript.record("user", "Ping", time.time())
+            await transcript.finalize(
+                config=config,
+                runtime_paths=test_runtime_paths(tmp_path),
+                policy_config_provider=lambda: denied_incoming,
+            )
+            assert transcript.path.read_text(encoding="utf-8").endswith("**user**: Ping\n")
+    finally:
+        reset_reported_blocks()
+
+    add_memory.assert_not_awaited()
+    blocked = [log for log in logs if log["event"] == "ai_policy_blocked"]
+    assert [(log["destination"], log["purpose"], log["scope"], log["allowed_tags"]) for log in blocked] == [
+        ("memory.embedder", "embedding", f"agents.{AGENT}", ()),
+    ]
+
+    allowed_incoming = config.model_copy(deep=True)
+    allowed_incoming.agents[AGENT].allow_ai_tags = ["local"]
+    assert allowed_incoming.ai_policy is None
+
+    seen_scopes: list[AIPolicyScope | None] = []
+
+    async def capture_scope(*_args: object, **_kwargs: object) -> None:
+        seen_scopes.append(current_ai_policy_scope())
+
+    monkeypatch.setattr(transcript_module, "add_agent_memory", capture_scope)
+    allowed_transcript = _transcript(tmp_path, config)
+    allowed_transcript.record("user", "Pong", time.time())
+    await allowed_transcript.finalize(
+        config=config,
+        runtime_paths=test_runtime_paths(tmp_path),
+        policy_config_provider=lambda: allowed_incoming,
+    )
+
+    assert seen_scopes == [AIPolicyScope(frozenset({"local"}), f"agents.{AGENT}", (AGENT,))]
+
+
+@pytest.mark.asyncio
 async def test_file_memory_stores_workspace_relative_reference(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -402,6 +461,35 @@ async def test_file_memory_stores_workspace_relative_reference(
     memory_content = add_memory.await_args.args[0]
     assert f"Transcript: calls/{transcript.path.name}" in memory_content
     assert "**user**: Ping" not in memory_content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live_tags", [["local"], []], ids=["retained", "revoked"])
+async def test_finalize_file_memory_uses_incoming_embedder_tags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_tags: list[str],
+) -> None:
+    """Teardown writes the reference to the pinned workspace but honors live embedder tags before scheduling."""
+    config = _config(memory_backend="file")
+    config.agents[AGENT].allow_ai_tags = ["local"]
+    config.memory = MemoryConfig.model_validate({"search": {"mode": "semantic"}, "embedder": {"tags": ["local"]}})
+    incoming = config.model_copy(deep=True)
+    incoming.memory.embedder.tags = live_tags
+    schedule = Mock()
+    monkeypatch.setattr("mindroom.memory._file_backend.schedule_semantic_file_memory_refresh", schedule)
+
+    transcript = _transcript(tmp_path, config)
+    transcript.record("user", "Ping", time.time())
+    await transcript.finalize(
+        config=config,
+        runtime_paths=test_runtime_paths(tmp_path),
+        policy_config_provider=lambda: incoming,
+    )
+
+    memory = (transcript.reference_root / "MEMORY.md").read_text(encoding="utf-8")
+    assert f"Transcript: calls/{transcript.path.name}" in memory
+    assert schedule.call_count == int(bool(live_tags))
 
 
 @pytest.mark.asyncio

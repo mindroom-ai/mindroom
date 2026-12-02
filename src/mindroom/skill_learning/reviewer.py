@@ -23,7 +23,7 @@ from mindroom.agent_loop.output_limit import output_limit_policy
 from mindroom.agent_loop.run import own_model_messages
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agent_loop.tools import PreparedTools
-from mindroom.ai_policy import is_model_allowed
+from mindroom.ai_policy import is_model_allowed, with_agent_ai_policy_scope
 from mindroom.config.models import fallback_references
 from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.custom_tools.skill_manage import SkillManageTools
@@ -526,6 +526,7 @@ def _review_hooks(config: Config, review: _ReviewRequest, metrics: RunMetrics) -
     )
 
 
+@with_agent_ai_policy_scope
 async def review_conversation(
     *,
     config: Config,

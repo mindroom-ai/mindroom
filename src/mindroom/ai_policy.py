@@ -2,38 +2,208 @@
 
 from __future__ import annotations
 
+import inspect
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import wraps
 from threading import Lock
-from typing import TYPE_CHECKING, Protocol, Self
+from typing import TYPE_CHECKING, Protocol, Self, cast
 
-from mindroom.config.ai_policy import canonical_tool_name
+from mindroom.config.ai_policy import AIPolicyConfig, canonical_tool_name
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+    from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+    from contextlib import AbstractContextManager
 
-    from mindroom.config.ai_policy import AIPolicyConfig, AIPurpose
+    from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.main import Config
     from mindroom.config.models import ModelConfig
 
 __all__ = [
     "AIPolicyError",
+    "AIPolicyScope",
+    "agent_ai_policy_scope",
     "allowed_tags",
     "check_tags_allowed",
     "check_tool_allowed",
+    "current_ai_policy_scope",
+    "entity_ai_policy_scope",
+    "intersect_allowlists",
     "is_mem0_extraction_allowed",
     "is_model_allowed",
     "model_tags",
+    "narrow_ai_policy_scope",
+    "narrowed_ai_policy",
+    "rebind_ai_policy_scope",
+    "refresh_active_ai_policy_scope",
     "require_embedder_allowed",
     "require_mem0_llm_allowed",
     "require_tags_allowed",
     "require_tool_allowed",
     "reset_reported_blocks",
+    "restricted_ai_policy_scope",
     "retained_destination",
+    "team_ai_policy_scope",
+    "with_agent_ai_policy_scope",
+    "with_ai_policy_scope",
 ]
 
 logger = get_logger(__name__)
-_reported_blocks: set[tuple[int, str, AIPurpose, str]] = set()
+_reported_blocks: set[tuple[int | None, str, AIPurpose, str, str | None, tuple[str, ...]]] = set()
 _report_lock = Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class AIPolicyScope:
+    """An in-process ceiling on AI destinations for the current execution."""
+
+    allowed: frozenset[str] | None
+    label: str
+    # Names are kept only in process, so retained work can check the new config.
+    principals: tuple[str, ...] = ()
+
+
+type _Scope = AbstractContextManager[None]
+
+_POLICY_SCOPE: ContextVar[AIPolicyScope | None] = ContextVar("ai_policy_scope", default=None)
+
+
+def intersect_allowlists(*allowlists: Collection[str] | None) -> frozenset[str] | None:
+    """Intersect concrete allowlists; None and 'any' impose no restriction."""
+    concrete = [frozenset(tags) for tags in allowlists if tags not in (None, "any")]
+    return concrete[0].intersection(*concrete[1:]) if concrete else None
+
+
+def current_ai_policy_scope() -> AIPolicyScope | None:
+    """Return the active execution scope."""
+    return _POLICY_SCOPE.get()
+
+
+def restricted_ai_policy_scope() -> AIPolicyScope | None:
+    """Return only a scope that imposes a concrete restriction."""
+    return scope if (scope := current_ai_policy_scope()) is not None and scope.allowed is not None else None
+
+
+@contextmanager
+def rebind_ai_policy_scope(scope: AIPolicyScope | None) -> Iterator[None]:
+    """Apply a captured scope without widening an active restriction."""
+    if scope is None:
+        yield
+        return
+    if (outer := current_ai_policy_scope()) is not None:
+        allowed = intersect_allowlists(outer.allowed, scope.allowed)
+        label = " ∩ ".join(dict.fromkeys((outer.label, scope.label))) if allowed != outer.allowed else outer.label
+        scope = AIPolicyScope(allowed, label, tuple(dict.fromkeys((*outer.principals, *scope.principals))))
+    token = _POLICY_SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        _POLICY_SCOPE.reset(token)
+
+
+def narrow_ai_policy_scope(
+    tags: Collection[str] | None,
+    *,
+    label: str,
+    principals: tuple[str, ...] = (),
+) -> _Scope:
+    """Bind an additional ceiling and remember its owners for live in-process checks."""
+    return rebind_ai_policy_scope(AIPolicyScope(intersect_allowlists(tags), label, principals))
+
+
+def _principal_allowlist(config: Config, names: Sequence[str]) -> frozenset[str] | None:
+    return intersect_allowlists(*(config.agents[name].allow_ai_tags for name in names if name in config.agents))
+
+
+def refresh_active_ai_policy_scope(config: Config) -> _Scope:
+    """Narrow the active execution using its principals' live caps without widening the outer scope."""
+    if (scope := current_ai_policy_scope()) is None or not scope.principals:
+        return rebind_ai_policy_scope(None)
+    return narrow_ai_policy_scope(_principal_allowlist(config, scope.principals), label=scope.label)
+
+
+def agent_ai_policy_scope(config: Config, agent_name: str) -> _Scope:
+    """Bind the agent's allowlist from the supplied live configuration."""
+    if (agent := config.agents.get(agent_name)) is None:
+        return rebind_ai_policy_scope(None)
+    return narrow_ai_policy_scope(agent.allow_ai_tags, label=f"agents.{agent_name}", principals=(agent_name,))
+
+
+def team_ai_policy_scope(config: Config, member_names: Sequence[str], *, team_name: str | None = None) -> _Scope:
+    """Bind the intersection of the participating members' live allowlists."""
+    label = f"teams.{team_name}" if team_name else ", ".join(member_names)
+    return narrow_ai_policy_scope(
+        _principal_allowlist(config, member_names),
+        label=label,
+        principals=tuple(member_names),
+    )
+
+
+def entity_ai_policy_scope(config: Config, entity: str | Sequence[str], member_names: Sequence[str] = ()) -> _Scope:
+    """Bind an agent, configured team, or ad-hoc team execution."""
+    if not isinstance(entity, str):
+        return team_ai_policy_scope(config, entity)
+    if member_names or entity in config.teams:
+        members = member_names or config.teams[entity].agents
+        return team_ai_policy_scope(config, members, team_name=config.configured_team_name(entity))
+    return agent_ai_policy_scope(config, entity)
+
+
+def narrowed_ai_policy(policy: AIPolicyConfig | None) -> AIPolicyConfig | None:
+    """Materialize the active restriction in a policy for a worker snapshot."""
+    if (scope := restricted_ai_policy_scope()) is None:
+        return policy
+    if policy is None:
+        return AIPolicyConfig(default=sorted(scope.allowed or ()))
+    return AIPolicyConfig(
+        default=sorted(intersect_allowlists(policy.default, scope.allowed) or ()),
+        purposes={purpose: sorted(allowed_tags(policy, purpose) or ()) for purpose in policy.purposes},
+        tool_tags=policy.tool_tags,
+    )
+
+
+class _ScopeDecorator(Protocol):
+    def __call__[**P, T](self, operation: Callable[P, T], /) -> Callable[P, T]: ...
+
+
+def with_ai_policy_scope(factory: Callable[..., AbstractContextManager[object]]) -> _ScopeDecorator:
+    """Bind policy from named arguments for an ordinary function or coroutine."""
+
+    def decorate[**P, T](operation: Callable[P, T]) -> Callable[P, T]:
+        if inspect.isgeneratorfunction(operation) or inspect.isasyncgenfunction(operation):
+            msg = "Bind the AI policy inside the generator, not with @with_ai_policy_scope"
+            raise TypeError(msg)
+        bind = inspect.signature(operation).bind
+
+        def scope(*args: P.args, **kwargs: P.kwargs) -> AbstractContextManager[object]:
+            bound = bind(*args, **kwargs)
+            bound.apply_defaults()
+            return factory(**bound.arguments)
+
+        if inspect.iscoroutinefunction(operation):
+
+            @wraps(operation)
+            async def run(*args: P.args, **kwargs: P.kwargs) -> object:
+                with scope(*args, **kwargs):
+                    return await operation(*args, **kwargs)
+
+            return cast("Callable[P, T]", run)
+
+        @wraps(operation)
+        def call(*args: P.args, **kwargs: P.kwargs) -> T:
+            with scope(*args, **kwargs):
+                return operation(*args, **kwargs)
+
+        return call
+
+    return decorate
+
+
+with_agent_ai_policy_scope = with_ai_policy_scope(
+    lambda *, config, agent_name, **_: agent_ai_policy_scope(config, agent_name),
+)
 
 
 class AIPolicyError(RuntimeError):
@@ -46,21 +216,31 @@ class AIPolicyError(RuntimeError):
         tags: Collection[str],
         accepted: frozenset[str],
         hint: str | None,
+        *,
+        scope: str | None = None,
     ) -> None:
         self.purpose = purpose
         self.destination = destination
         self.destination_tags = tuple(sorted(tags))
         self.allowed_tags = tuple(sorted(accepted))
         self.hint = hint
+        self.scope = scope
         accepted_text = ", ".join(self.allowed_tags) or "none"
-        message = f"{destination} is blocked for {purpose} (accepted tags: {accepted_text})."
+        location = f" in {scope}" if scope else ""
+        message = f"{destination} is blocked for {purpose}{location} (accepted tags: {accepted_text})."
         super().__init__(f"{message} {hint}" if hint else message)
 
 
-def allowed_tags(policy: AIPolicyConfig | None, purpose: AIPurpose) -> frozenset[str] | None:
+def allowed_tags(
+    policy: AIPolicyConfig | None,
+    purpose: AIPurpose,
+    *,
+    include_active_scope: bool = True,
+) -> frozenset[str] | None:
     """Return the effective allowlist, or None when unrestricted."""
-    entry = "any" if policy is None else policy.purposes.get(purpose, policy.default)
-    return None if entry == "any" else frozenset(entry)
+    entry = policy.purposes.get(purpose, policy.default) if policy else None
+    scope = restricted_ai_policy_scope() if include_active_scope else None
+    return intersect_allowlists(entry, scope.allowed if scope else None)
 
 
 def check_tags_allowed(
@@ -73,20 +253,16 @@ def check_tags_allowed(
     consequence: str = "refused",
 ) -> AIPolicyError | None:
     """Describe a denial without raising it; report it only when a runtime site is supplied."""
-    if policy is None:
-        return None
     accepted = allowed_tags(policy, purpose)
     if accepted is None or not accepted.isdisjoint(tags):
         return None
+    scope = restricted_ai_policy_scope()
     hint = None
-    override = policy.purposes.get(purpose)
-    if (
-        policy.default != "any"
-        and isinstance(override, list)
-        and (omitted := min(set(policy.default).intersection(tags).difference(override), default=None)) is not None
-    ):
-        hint = f"purposes.{purpose} replaces default; include '{omitted}' to allow both"
-    error = AIPolicyError(purpose, destination, tags, accepted, hint)
+    if policy is not None and policy.default != "any" and isinstance(override := policy.purposes.get(purpose), list):
+        candidates = intersect_allowlists(policy.default, tags, scope.allowed if scope else None) or ()
+        if omitted := min(set(candidates).difference(override), default=None):
+            hint = f"purposes.{purpose} replaces default; include '{omitted}' to allow both"
+    error = AIPolicyError(purpose, destination, tags, accepted, hint, scope=scope.label if scope else None)
     if site is not None:
         _report_block(policy, error, site=site, consequence=consequence)
     return error
@@ -134,41 +310,27 @@ def retained_destination[T: _TaggedDestination](pinned: T, live: _TaggedDestinat
 
 def require_embedder_allowed(config: Config) -> None:
     """Refuse to use the configured memory embedder before constructing a client."""
-    require_tags_allowed(
-        config.ai_policy,
-        purpose="embedding",
-        destination="memory.embedder",
-        tags=config.memory.embedder.tags,
-    )
+    tags = config.memory.embedder.tags
+    require_tags_allowed(config.ai_policy, purpose="embedding", destination="memory.embedder", tags=tags)
 
 
 def require_mem0_llm_allowed(config: Config) -> None:
     """Refuse to use the configured or implicit Mem0 extraction model."""
-    require_tags_allowed(
-        config.ai_policy,
-        purpose="memory",
-        destination="memory.llm",
-        tags=llm.tags if (llm := config.memory.llm) is not None else (),
-    )
+    tags = llm.tags if (llm := config.memory.llm) is not None else ()
+    require_tags_allowed(config.ai_policy, purpose="memory", destination="memory.llm", tags=tags)
 
 
 def is_mem0_extraction_allowed(config: Config, live: Config) -> bool:
     """Check whether the incoming policy still allows both retained Mem0 extraction destinations."""
-    if (policy := live.ai_policy) is None:
+    policy = live.ai_policy
+    if (embed := allowed_tags(policy, "embedding")) is not None and embed.isdisjoint(
+        retained_destination(config.memory.embedder, live.memory.embedder).tags,
+    ):
+        return False
+    if (extract_tags := allowed_tags(policy, "memory")) is None:
         return True
-    embedder = retained_destination(config.memory.embedder, live.memory.embedder)
     llm = config.memory.llm
-    llm_tags = retained_destination(llm, live.memory.llm).tags if llm is not None else ()
-    return (
-        check_tags_allowed(policy, purpose="memory", destination="memory.llm", tags=llm_tags) is None
-        and check_tags_allowed(
-            policy,
-            purpose="embedding",
-            destination="memory.embedder",
-            tags=embedder.tags,
-        )
-        is None
-    )
+    return llm is not None and not extract_tags.isdisjoint(retained_destination(llm, live.memory.llm).tags)
 
 
 def model_tags(models: Mapping[str, ModelConfig], model_name: str) -> tuple[str, ...]:
@@ -198,14 +360,14 @@ def check_tool_allowed(
     consequence: str = "refused",
 ) -> AIPolicyError | None:
     """Describe a denial for an AI-service toolkit; other tools are outside this policy."""
-    if not is_ai_service or policy is None:
+    if not is_ai_service:
         return None
     name = canonical_tool_name(tool_name)
     return check_tags_allowed(
         policy,
         purpose="ai_tool",
         destination=f"tools.{name}",
-        tags=policy.tool_tags.get(name, []),
+        tags=policy.tool_tags.get(name, ()) if policy else (),
         site=site,
         consequence=consequence,
     )
@@ -217,9 +379,10 @@ def require_tool_allowed(policy: AIPolicyConfig | None, tool_name: str, *, is_ai
         raise error
 
 
-def _report_block(policy: AIPolicyConfig, error: AIPolicyError, *, site: str, consequence: str) -> None:
+def _report_block(policy: AIPolicyConfig | None, error: AIPolicyError, *, site: str, consequence: str) -> None:
     """Report the block once per site, purpose, destination and policy revision."""
-    key = (policy._policy_instance_id, site, error.purpose, error.destination)
+    revision = policy._policy_instance_id if policy else None
+    key = (revision, site, error.purpose, error.destination, error.scope, error.allowed_tags)
     with _report_lock:
         if key in _reported_blocks:
             return
@@ -234,6 +397,7 @@ def _report_block(policy: AIPolicyConfig, error: AIPolicyError, *, site: str, co
         destination_tags=error.destination_tags,
         allowed_tags=error.allowed_tags,
         consequence=consequence,
+        scope=error.scope,
     )
 
 

@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -38,6 +38,8 @@ from mindroom.knowledge.registry import (
     resolve_published_index_key,
 )
 from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.runtime_resolution import resolve_knowledge_binding
+from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from tests.conftest import bind_runtime_paths, test_runtime_paths
 from tests.knowledge_test_support import patch_vector_store, run_refresh_child_in_process  # noqa: F401
 
@@ -307,6 +309,59 @@ def test_git_poll_interval_replaces_the_default_cooldown(tmp_path: Path) -> None
     )
     assert trigger is not None
     assert trigger.cooldown_seconds == 60.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_cold_requester_private_knowledge_does_not_schedule_a_cloud_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_async: bool,
+) -> None:
+    """Neither agent resolution path may schedule cloud indexing of requester-owned files."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config.model_validate(
+            {
+                "agents": {
+                    "helper": {
+                        "display_name": "Helper",
+                        "allow_ai_tags": ["local"],
+                        "private": {"per": "user", "knowledge": {"path": "docs"}},
+                    },
+                },
+                "memory": {"backend": "none", "embedder": {"provider": "openai", "tags": ["cloud"]}},
+            },
+        ),
+        paths,
+    )
+    base_id = config.resolve_agent("helper").policy.private_knowledge_base_id
+    assert base_id is not None
+    identity = build_tool_execution_identity(
+        channel="matrix",
+        agent_name="helper",
+        runtime_paths=paths,
+        requester_id="@alice:example.org",
+        room_id="!room:example.org",
+        thread_id=None,
+        resolved_thread_id=None,
+        session_id="!room:example.org",
+    )
+    root = resolve_knowledge_binding(base_id, config, paths, identity, create=True).knowledge_path
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "note.md").write_text("Requester-only notes", encoding="utf-8")
+    schedule = Mock(return_value=True)
+    monkeypatch.setattr(KnowledgeRefreshScheduler, "schedule_refresh_after_cooldown", schedule)
+    scheduler = KnowledgeRefreshScheduler()
+
+    resolution = (
+        await knowledge_utils.resolve_agent_knowledge_access_async("helper", config, paths, scheduler, identity)
+        if use_async
+        else knowledge_utils.resolve_agent_knowledge_access("helper", config, paths, scheduler, identity)
+    )
+
+    assert resolution.unavailable[base_id].availability is KnowledgeAvailability.INITIALIZING
+    schedule.assert_not_called()
 
 
 @pytest.mark.asyncio

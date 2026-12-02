@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypedDict
 
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.automations.threads import automation_threads
 from mindroom.contacts.turns import contact_session_check
 from mindroom.durable_write import write_json_file_durable
@@ -275,9 +276,11 @@ class KnowledgeGraphIngestionWorker:
                 await self._persist(scope.graph_name, state)
                 # A conversation finished while listing is a clean outcome; one it could not read saved its failure.
                 outcomes.append(True)
-            results = [
-                await self._ingest(config, scope, state, session, automation_thread_ids, names, now) for session in due
-            ]
+            results = []
+            for session in due:
+                if self.config_provider() is not config:
+                    break
+                results.append(await self._ingest(config, scope, state, session, automation_thread_ids, names, now))
             # A conversation that added nothing, such as one whose agent is not running or whose first episode
             # failed, is looked at again later and is not counted.
             progressed = [result for result in results if result is not None]
@@ -397,13 +400,16 @@ class KnowledgeGraphIngestionWorker:
             for rendered in episodes:
                 if rendered.progress <= marker:
                     continue
+                if self.config_provider() is not config:
+                    return clean if added else None
                 usage = UsageTarget(
                     scope.agent_name,
                     session.session_id,
                     scope.execution_identity,
                     rendered.requester_id,
                 )
-                outcome = await self._add(scope, state, entry, kind, rendered, usage, now)
+                with agent_ai_policy_scope(config, scope.agent_name):
+                    outcome = await self._add(scope, state, entry, kind, rendered, usage, now)
                 if outcome is None:
                     return False if added else None
                 clean = clean and outcome

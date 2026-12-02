@@ -10,7 +10,7 @@ from __future__ import annotations
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, cast, get_args
 
-from mindroom.ai_policy import check_tags_allowed, model_tags
+from mindroom.ai_policy import check_tags_allowed, current_ai_policy_scope, model_tags, rebind_ai_policy_scope
 from mindroom.config.models import (
     fallback_references,
     split_model_reference,
@@ -51,7 +51,7 @@ from mindroom.tool_system.context_scope import current_budget_monitor, current_r
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from mindroom.ai_policy import AIPolicyError
+    from mindroom.ai_policy import AIPolicyError, AIPolicyScope
     from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.main import Config
     from mindroom.config.models import ModelConfig
@@ -197,20 +197,29 @@ def build_model_provider(
     does not accept. A model with ``fallbacks`` answers through its fallback chain (``fallback_chain``), whose
     providers are built on first use.
     """
+    bound_scope = current_ai_policy_scope()
     provider = _build_single_provider(
         config,
         runtime_paths,
         model_name,
         execution_identity=execution_identity,
         purpose=purpose,
+        bound_scope=bound_scope,
     )
     chain = fallback_chain(config, runtime_paths, model_name, execution_identity=execution_identity, purpose=purpose)
     if chain:
         bound_requester = execution_identity.requester_id if execution_identity is not None else None
 
         def allow_fallback(candidate_ref: str) -> bool:
-            if _model_denial(config, candidate_ref, purpose, site="model_fallback", consequence="excluded_fallback"):
-                return False
+            with rebind_ai_policy_scope(bound_scope):
+                if _model_denial(
+                    config,
+                    candidate_ref,
+                    purpose,
+                    site="model_fallback",
+                    consequence="excluded_fallback",
+                ):
+                    return False
             return config.budgets is None or _budget_allows_fallback(
                 config,
                 runtime_paths,
@@ -263,6 +272,7 @@ def fallback_chain(
 
     A fallback runs at the reasoning level of a ``name@level`` reference when it offers that level, else at its default.
     """
+    bound_scope = current_ai_policy_scope()
     chain: list[ChainModel] = []
     for reference in fallback_references(config.models, model_name):
         # Built once per chain, on its first failover, and logged at debug since that happens per request.
@@ -275,6 +285,7 @@ def fallback_chain(
                 execution_identity=execution_identity,
                 fallback=True,
                 purpose=purpose,
+                bound_scope=bound_scope,
             ),
         )
         chain.append(
@@ -295,11 +306,13 @@ def _build_single_provider(
     *,
     execution_identity: ToolExecutionIdentity | None,
     purpose: AIPurpose,
+    bound_scope: AIPolicyScope | None,
     fallback: bool = False,
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
-    if denial := _model_denial(config, model_name, purpose, site="model_provider"):
-        raise denial
+    with rebind_ai_policy_scope(bound_scope):
+        if denial := _model_denial(config, model_name, purpose, site="model_provider"):
+            raise denial
     model_config = configured_model(config, runtime_paths, model_name)
     adapter = _build_adapter(model_config, config, runtime_paths, execution_identity=execution_identity)
     # A reference ``configured_model`` left in place has no value, so it must not be sent as the key.
@@ -318,12 +331,20 @@ def _build_single_provider(
         debug=config.debug,
         storage_root=runtime_paths.storage_root,
     )
-    return wrap_provider(
+    provider = wrap_provider(
         adapter,
         idle_timeout_seconds=stream_idle_timeout_seconds(model_config, runtime_paths),
         media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
         request_log=request_log,
     )
+
+    def stream_in_scope(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        with rebind_ai_policy_scope(bound_scope):
+            if denial := _model_denial(config, model_name, purpose, site="model_provider"):
+                raise denial
+        return inner.stream(request)
+
+    return WrappedProvider(provider, stream_in_scope)
 
 
 def model_token_counter(config: Config, runtime_paths: RuntimePaths, model_name: str) -> TokenCounter:

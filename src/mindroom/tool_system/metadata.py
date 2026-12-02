@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.ai_policy import require_tool_allowed
+from mindroom.ai_policy import agent_ai_policy_scope, require_tool_allowed, with_ai_policy_scope
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
 from mindroom.file_access import agent_file_access
@@ -21,6 +22,7 @@ from mindroom.tool_system.dependencies import (
 )
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registry import ToolMetadataValidationError, factory_origin
+from mindroom.tool_system.runtime_context import current_execution_identity, live_runtime_config
 from mindroom.tool_system.sandbox_proxy import worker_stand_ins
 from mindroom.tool_system.settings import (
     load_toolkit_class,
@@ -36,6 +38,7 @@ from mindroom.workers.named import named_workers_refusal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -156,6 +159,20 @@ def _sandbox_settings_route_workspace_tools(runtime_paths: RuntimePaths, tools: 
     )
 
 
+def _construction_ai_policy_scope(
+    config: Config | None,
+    worker_target: ResolvedWorkerTarget | None,
+) -> AbstractContextManager[object]:
+    live = live_runtime_config() or config
+    agent_name = worker_target.routing_agent_name if worker_target is not None else None
+    if not agent_name and (identity := current_execution_identity()) is not None:
+        agent_name = identity.agent_name
+    return agent_ai_policy_scope(live, agent_name) if live is not None and agent_name else nullcontext()
+
+
+@with_ai_policy_scope(
+    lambda *, runtime_config, worker_target, **_: _construction_ai_policy_scope(runtime_config, worker_target),
+)
 def get_tool_by_name(
     tool_name: str,
     runtime_paths: RuntimePaths,
@@ -194,8 +211,11 @@ def get_tool_by_name(
     tool_name = canonical_tool_name(tool_name)
     factory = tools.factory(tool_name)
     metadata = tools.entries[tool_name]
-    if runtime_config is not None:
-        require_tool_allowed(runtime_config.ai_policy, tool_name, is_ai_service=is_ai_service_tool(tool_name, metadata))
+    require_tool_allowed(
+        runtime_config.ai_policy if runtime_config is not None else None,
+        tool_name,
+        is_ai_service=is_ai_service_tool(tool_name, metadata),
+    )
     sandbox_required = sandbox or worker_sandbox is not None
     routed = (
         _constructing_agent_runs_in_worker(tool_name, runtime_paths, tools, runtime_config, worker_target)

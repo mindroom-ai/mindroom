@@ -14,6 +14,7 @@ from mindroom.agent_cli.cli_approval_recovery import CliFollowUpTurn, continue_c
 from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agents import create_agent
 from mindroom.ai import agent_run_metadata_content, run_delegated_child_response, stream_agent_response
+from mindroom.ai_policy import entity_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_run_metadata import ai_run_error_from_metadata, model_payload, prior_usage_by_run
 from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.approval.receipt_readers import add_approval_receipt_reader
@@ -486,6 +487,13 @@ class AgentApprovalExecution:
 
     @owned_tool_execution(
         enabled=lambda self, *_args, **_kwargs: background_tool_jobs_enabled(self.config(), self.runtime_paths),
+    )
+    @with_ai_policy_scope(
+        lambda *, self, continuation, **_: entity_ai_policy_scope(
+            self.config(),
+            continuation.entity_name,
+            continuation.team_member_names,
+        ),
     )
     async def continue_run(
         self,

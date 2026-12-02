@@ -603,6 +603,18 @@ async def test_evaluate_triage_probability_providers(
 
 
 @pytest.mark.asyncio
+async def test_triage_uses_the_target_agents_zone(tmp_path: Path) -> None:
+    """An out-of-zone probability judgment is blocked before even looking for credentials."""
+    config = _config(tmp_path)
+    config.agents["research"].allow_ai_tags = []
+    rule = _rule(triage=TriageSpec(instructions="Act on critical alerts.", judgment="typesafe"))
+
+    outcome = await evaluate_triage(rule, _room_event(), config=config, runtime_paths=runtime_paths_for(config))
+
+    assert outcome == TriageOutcome(act=False, failure="policy_blocked")
+
+
+@pytest.mark.asyncio
 async def test_evaluate_triage_fails_closed_on_missing_credential_timeout_exception_and_redaction(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

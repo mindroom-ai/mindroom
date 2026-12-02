@@ -19,6 +19,7 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.agents import agent_build_can_overlap_file_memory, create_agent
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.ai_run_metadata import (
     build_ai_run_metadata_content,
     build_prepared_history_metadata_content,
@@ -120,7 +121,7 @@ from mindroom.timing import DispatchPipelineTiming, emit_timing_event, timed, ti
 from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_scope
-from mindroom.tool_system.context_bound_streams import closing_async_stream
+from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     FailedReply,
@@ -1525,7 +1526,7 @@ async def _stream_agent_attempt_chunks(
         state.error = e
 
 
-async def stream_agent_response(  # noqa: C901, PLR0915
+def stream_agent_response(
     ctx: ResponseTurnContext,
     runtime_paths: RuntimePaths,
     config: Config,
@@ -1540,6 +1541,20 @@ async def stream_agent_response(  # noqa: C901, PLR0915
     and ``resume`` restores an attempt to settle, or counts the same-turn attempts spent and their usage, before the
     first fresh request.
     """
+    return context_bound_async_stream(
+        context_factory=lambda: agent_ai_policy_scope(config, ctx.entity_label),
+        stream_factory=lambda: _stream_agent_response(ctx, runtime_paths, config, sinks=sinks, resume=resume),
+    )
+
+
+async def _stream_agent_response(  # noqa: C901, PLR0915
+    ctx: ResponseTurnContext,
+    runtime_paths: RuntimePaths,
+    config: Config,
+    *,
+    sinks: TurnSinks | None,
+    resume: TurnResume | None,
+) -> AsyncIterator[AIStreamChunk]:
     ctx = _with_background_tool_jobs(ctx, config, runtime_paths)
     sinks = sinks or TurnSinks()
     agent_name = ctx.entity_label
