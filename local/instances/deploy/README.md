@@ -219,7 +219,9 @@ On Tuwunel, register in a Matrix client with `MATRIX_REGISTRATION_TOKEN` as the 
 The Compose template sets `grant_admin_to_first_user = false`, so neither MindRoom's token-registered accounts nor any other account automatically becomes a homeserver admin at registration.
 It sets `admin_escape_commands = false`, so escaped `\!admin` commands outside `#admins:<server>` are ignored.
 
-Register your own Matrix account first, then run these commands in Bash from `local/instances/deploy/`, replacing `myapp` with your instance name and `alice` with your Matrix username:
+After updating the template on an existing instance, first run `./deploy.py restart myapp --only-matrix` from `local/instances/deploy/` to backfill a missing `MATRIX_REGISTRATION_TOKEN` and apply `admin_escape_commands = false` without revoking existing admins.
+
+Register your own Matrix account, then run these commands in Bash from `local/instances/deploy/`, replacing `myapp` with your instance name and `alice` with your Matrix username:
 ```bash
 compose=(docker compose --env-file envs/myapp.env -f docker-compose.yml -f docker-compose.tuwunel.yml -p myapp)
 "${compose[@]}" stop tuwunel  # Release the RocksDB lock before opening the same database
@@ -227,9 +229,8 @@ compose=(docker compose --env-file envs/myapp.env -f docker-compose.yml -f docke
   --execute "users make-user-admin alice" --execute "server shutdown"
 "${compose[@]}" start tuwunel
 ```
-Accept the invitation to `#admins:<server>` in your Matrix client.
-On an existing instance, restart Tuwunel after updating the template (`./deploy.py restart myapp --only-matrix`) to apply the new settings; this does not revoke existing admins.
-From your admin account in `#admins:<server>`, send `!admin users revoke-admin <username>` to remove any unintended admin.
+After Tuwunel starts again, open `#admins:<server>` in your Matrix client; Tuwunel joins local accounts directly.
+From your admin account in `#admins:<server>`, send `!admin users revoke-admin <username>` to remove any unintended admin (this requires a current `mindroom-tuwunel` image; pull it and recreate the container if you have an older cached image).
 
 ### Synapse Federation
 Synapse instances on a public domain keep Synapse's default refusal to send federation, `.well-known`, and identity server requests to loopback, private, and link-local addresses, so a remote server cannot point them at services inside the host's networks.
