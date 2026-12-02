@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -13,7 +14,14 @@ from mindroom.config.models import ModelConfig
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.llm.errors import AuthenticationFailed
 from mindroom.llm.provider import ModelRequest
-from mindroom.providers.credentials import missing_model_api_key_provider, own_api_key, unset_api_key_variable
+from mindroom.providers.credentials import (
+    _OPENAI_SDK_ROUTES,
+    missing_model_api_key_provider,
+    model_uses_shared_provider_key,
+    own_api_key,
+    unset_api_key_variable,
+)
+from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS
 from mindroom.providers.registry import build_model_provider, configured_model
 from mindroom.topic_generator import generate_room_topic_ai
 from tests.conftest import test_runtime_paths
@@ -53,6 +61,68 @@ def test_missing_model_api_key_provider_honors_model_credentials(tmp_path: Path)
     assert [name for name in config.models if missing_model_api_key_provider(config, runtime_paths, name)] == [
         "unkeyed",
     ]
+    assert not model_uses_shared_provider_key("dashboard", config.models["dashboard"], runtime_paths)
+
+
+@pytest.mark.parametrize(
+    ("provider", "settings", "shared"),
+    [
+        ("openai", {}, True),
+        ("openai", {"api_key": "own"}, False),
+        ("anthropic", {"auth_token": "alt"}, False),
+        ("openai", {"default_headers": {"AUTHORIZATION": "Bearer own"}}, False),
+        ("openai", {"request_params": {"extra_headers": {"X-Api-Key": "own"}}}, False),
+        ("anthropic", {"client_params": {"default_headers": {"Authorization": "Bearer alongside"}}}, True),
+        ("anthropic", {"extra_headers": {"X-Api-Key": "own"}}, False),
+        ("openai", {"client_params": []}, False),
+        ("openai", {"client_params": "unreadable"}, False),
+    ],
+)
+def test_model_uses_shared_provider_key(
+    tmp_path: Path,
+    provider: str,
+    settings: dict[str, object],
+    shared: bool,
+) -> None:
+    """Only consumers that actually use the provider key can bind a shared-key probe."""
+    paths = test_runtime_paths(tmp_path)
+    # Bypass authoring validation to exercise the guard on an already-constructed model like a runtime overlay.
+    model = ModelConfig(provider=provider, id="test").model_copy(update={"extra_kwargs": settings})
+    assert model_uses_shared_provider_key("default", model, paths) is shared
+
+
+def test_header_override_routes_match_openai_sdk_model_builders() -> None:
+    """Codex borrows CLI credentials; every other SDK route has model-level auth inputs."""
+    assert OPENAI_FAMILY_PROVIDERS - {"codex"} == _OPENAI_SDK_ROUTES
+
+
+@pytest.mark.parametrize(
+    ("headers", "sdk_provider", "shared"),
+    [
+        ("AUTHORIZATION: Bearer override", None, False),
+        ("X-Api-Key: auxiliary", None, True),
+        ("OpenAI-Project: project", None, True),
+        ("Authorization: Bearer ignored", {}, True),
+    ],
+)
+def test_shared_openai_key_respects_process_header_overrides(
+    tmp_path: Path,
+    headers: str,
+    sdk_provider: dict[str, str] | None,
+    shared: bool,
+) -> None:
+    """Custom auth headers replace the shared key only when the SDK reads them."""
+    paths = replace(test_runtime_paths(tmp_path), process_env={"OPENAI_CUSTOM_HEADERS": headers})
+    model = ModelConfig(provider="openai", id="test", extra_kwargs={"client_params": {"provider": sdk_provider}})
+    assert model_uses_shared_provider_key("default", model, paths) is shared
+
+
+def test_openai_authorization_override_does_not_satisfy_missing_key_check(tmp_path: Path) -> None:
+    """The builder still needs a key even though a probe cannot verify the one sent on the wire."""
+    paths = replace(test_runtime_paths(tmp_path), process_env={"OPENAI_CUSTOM_HEADERS": "Authorization: Bearer gw"})
+    model = ModelConfig(provider="openai", id="test")
+    assert missing_model_api_key_provider(Config(models={"default": model}), paths, "default") == "openai"
+    assert not model_uses_shared_provider_key("default", model, paths)
 
 
 def _keyed_models(tmp_path: Path) -> tuple[Config, RuntimePaths]:

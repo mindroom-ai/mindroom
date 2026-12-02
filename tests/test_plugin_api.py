@@ -333,7 +333,7 @@ _SIGNATURES = {
         "requester_scoped_credentials, tool_config_oauth_fallback_fields, allowed_email_domains, "
         "allowed_hosted_domains, allowed_email_domains_env, allowed_hosted_domains_env, status_capabilities, "
         "token_parser, token_exchanger, claim_validator, runtime_bootstrapper, account_claims_reader, "
-        "legacy_credentials, consent_group)"
+        "legacy_credentials, consent_group, optional_scopes)"
     ),
     "PluginContext": "(plugin_name, runtime_paths)",
     "PluginLifecycle": "(plugin_name, process_state)",
@@ -453,7 +453,7 @@ _SIGNATURES = {
     "is_human_user": "(user_id, config, runtime_paths)",
     "is_platform_administrator": "(user_id, config, runtime_paths)",
     "load_worker_target": "(data)",
-    "oauth_connect_url": "(provider, runtime_paths, *, worker_target)",
+    "oauth_connect_url": "(provider, runtime_paths, *, worker_target, include_optional_scopes)",
     "oauth_runtime_bootstrapper": "(config)",
     "open_directory_within_root": "(root, relative_path, *, create, mode)",
     "read_regular_file_within_root": "(root, relative_path, *, max_bytes, truncate)",
@@ -810,7 +810,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 49), "f5649d77ebed3a0cdb0bb7581fb06ba859042248e5e781d2df525e44613c1611")
+_PINNED_VERSION = ((1, 50), "b14292d1e1cd2fa0aa4c73191bd57fccbb10c5df2cd385e383d58843b89380f8")
 
 
 def _is_enum(obj: object) -> bool:

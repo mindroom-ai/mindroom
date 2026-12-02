@@ -28,6 +28,7 @@ from structlog.testing import capture_logs
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
 from mindroom.bot import AgentBot
+from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
@@ -517,6 +518,7 @@ def _manager(
     agent_reply_memberships: AgentReplyMembershipIndex | None = None,
     response_admission_gate: ResponseAdmissionGate | None = None,
     wait_for_admission_or_shutdown: Callable[[], Awaitable[bool]] | None = None,
+    is_accepting_work: Callable[[], bool] = lambda: True,
     bridge_factory: Callable[[str, bool], FakeBridge] | None = None,
     agent_name: str = "helper",
 ) -> CallManager:
@@ -537,6 +539,7 @@ def _manager(
         get_invited_rooms_by_agent=get_invited_rooms_by_agent or (lambda: invited_rooms_by_agent or {}),
         clock_ms=clock_ms,
         agent_reply_memberships=agent_reply_memberships or AgentReplyMembershipIndex(),
+        is_accepting_work=is_accepting_work,
         **_admission(admission_gate, wait_for_admission_or_shutdown or wait_for_admission),
     )
 
@@ -3242,6 +3245,42 @@ async def test_manager_shutdown_stops_sessions(tmp_path: Path) -> None:
     # Events after shutdown must not start new sessions.
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
     assert bridge.frame_keys == []
+
+
+@pytest.mark.asyncio
+async def test_generation_shutdown_refuses_new_call_joins_but_allows_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An open replacement gate lets a call end and post its transcript, but not start another."""
+    post, _ = _patch_call_writeback(monkeypatch)
+    config = _config()
+    generation = BotRuntimeState(_MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config))
+    client = _client()
+    bridge = FakeBridge()
+    manager = _manager(
+        client,
+        bridge,
+        tmp_path,
+        config,
+        tool_support=_origin_tool_support(),
+        response_admission_gate=generation.response_admission_gate,
+        wait_for_admission_or_shutdown=generation.wait_for_admission_or_shutdown,
+        is_accepting_work=lambda: generation.accepting_work,
+    )
+    await _reconcile_roster(manager, client, _room(), _remote_member_event(), _agent_call_state_event())
+    assert bridge.connected_grant is GRANT
+
+    generation.begin_process_shutdown()
+    assert not generation.response_admission_gate.closed
+    await _talk_then_hang_up(manager, client, bridge)
+    assert bridge.closed
+    post.assert_awaited_once()
+
+    await _reconcile_roster(manager, client, _room(), _remote_member_event())
+    assert _call_state(manager).session is None
+    assert _call_state(manager).retry_task is None
+    await manager.shutdown()
 
 
 @pytest.mark.asyncio
