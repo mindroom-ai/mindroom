@@ -15736,6 +15736,7 @@ depends_on = [
 path = "mindroom.config.contacts"
 depends_on = [
     "mindroom.config.judgment",
+    "mindroom.config.legacy_fields",
     "mindroom.config.schema_hints",
     "mindroom.config.tool_aliases",
     "mindroom.config.validation",

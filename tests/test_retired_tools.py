@@ -85,10 +85,11 @@ def test_stored_dynamic_workflow_settings_cannot_select_or_configure_workflow(tm
         "dynamic_workflow",
         {"_source": "ui", "allowed_tools": ["calculator"], "max_concurrent_runs": 1},
     )
+    manager.save_credentials("workflow", {"_source": "ui", "max_concurrent_runs": 3})
     tools = builtin_tool_registry()
 
     with pytest.raises(ToolMetadataValidationError, match=r"^Unknown tool: dynamic_workflow\."):
         get_tool_by_name("dynamic_workflow", paths, tools=tools, worker_target=None)
     settings = resolve_tool_settings("workflow", paths, tools=tools, worker_target=None)
-    assert settings.values["max_concurrent_runs"] == 8
+    assert settings.values["max_concurrent_runs"] == 3
     assert "allowed_tools" not in settings.values
