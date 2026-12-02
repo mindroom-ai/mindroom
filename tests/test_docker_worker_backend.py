@@ -4744,6 +4744,25 @@ def test_docker_backend_shutdown_removes_running_containers_and_keeps_idle_metad
     assert idle_handle.failure_reason is None
 
 
+def test_docker_backend_shutdown_keeps_network_when_container_removal_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Do not try to remove an owned network if a worker could still be attached."""
+    backend, client, _ = _backend(monkeypatch, tmp_path)
+    handle = backend.ensure_worker(_spec(backend, _TEST_UNSCOPED_WORKER_KEY), now=10.0)
+
+    def fail_removal(*, force: bool) -> Never:
+        assert force
+        msg = "Docker container removal denied"
+        raise _FakeDockerError(msg)
+
+    monkeypatch.setattr(client.containers.get(handle.worker_id), "remove", fail_removal)
+    with pytest.raises(WorkerBackendError, match="Docker container removal denied"):
+        backend.shutdown()
+    assert not client.networks.get(backend._worker_network_name()).removed
+
+
 @pytest.mark.parametrize(
     ("attr", "value", "error"),
     [("Labels", {}, "not owned"), ("Driver", "overlay", "must be a bridge"), ("Options", {}, "enable_icc=false")],
@@ -6519,7 +6538,7 @@ def test_docker_rejects_root_user(tmp_path: Path, user: str, policy: str, enable
         WORKER_COMPUTER_ENABLED_ENV: enabled,
     }
     paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env=env)
-    with pytest.raises(WorkerBackendError, match="non-root.*MINDROOM_DOCKER_WORKER_USER"):
+    with pytest.raises(WorkerBackendError, match=r"non-root.*MINDROOM_DOCKER_WORKER_USER"):
         DockerWorkerBackendConfig.from_runtime(paths)
 
 
