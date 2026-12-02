@@ -33,7 +33,7 @@ from mindroom.teams.spec import TeamMode
 from mindroom.thread_utils import analyze_message_mentions
 from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.turn_policy import ResponseAction
-from mindroom.turn_record import SourceEventMetadata, TurnRecord, canonicalize_turn_record
+from mindroom.turn_record import FixedReply, SourceEventMetadata, TurnRecord, canonicalize_turn_record
 from mindroom.turn_store import TurnStore
 from tests.conftest import make_ingress_facts, make_visible_message, request_envelope, unwrap_extracted_collaborator
 from tests.identity_helpers import entity_ids
@@ -109,8 +109,8 @@ class _Runner:
     async def generate_response_for_empty_prompt(self, request: ResponseRequest, **kwargs: object) -> SourceFate:
         return await self._claimed(self.empty_prompt_entry, request, **kwargs)
 
-    async def deliver_team_rejection(self, request: ResponseRequest, **kwargs: object) -> SourceFate:
-        return await self._claimed(self.rejection_entry, request, **kwargs)
+    async def deliver_fixed_reply(self, request: ResponseRequest, reply: object) -> SourceFate:
+        return await self._claimed(self.rejection_entry, request, reply=reply)
 
     @property
     def inbox(self) -> _Runner:
@@ -1432,9 +1432,7 @@ async def test_a_rejected_team_regeneration_shows_why_in_the_reply_it_regenerate
     request = harness.runner.rejection_entry.await_args.args[0]
     assert request.existing_event_id == RESPONSE_EVENT_ID
     assert harness.runner.rejection_entry.await_args.kwargs == {
-        "member_names": [MEMBER_NAME],
-        "team_mode": "coordinate",
-        "rejection_message": "Team 'assistant' cannot answer: member is unavailable.",
+        "reply": FixedReply("Team 'assistant' cannot answer: member is unavailable."),
     }
     # The claimed reply answers the edited text from then on.
     harness.turn_store.record_edit.assert_called_once()

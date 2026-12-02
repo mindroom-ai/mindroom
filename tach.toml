@@ -4645,6 +4645,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.edit_regenerator"
 depends_on = [
+    "mindroom.turns.facts",
     "mindroom.thread_utils",
     "mindroom.reply_turn.enrichment",
     "mindroom.entity_resolution",
@@ -5780,6 +5781,7 @@ expose = ["InboxResponses"]
 [[modules]]
 path = "mindroom.response_runner"
 depends_on = [
+    "mindroom.teams.formation",
     "mindroom.ai_policy",
     "mindroom.bot_runtime_view",
     "mindroom.conversation_resolver",
@@ -6066,6 +6068,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.response_runner",
     "mindroom.router.relay",
     "mindroom.custom_tools.matrix_agent_discovery",
     "mindroom.responder_availability",
@@ -9850,6 +9853,7 @@ visibility = ["mindroom.turns.ingress"]
 [[modules]]
 path = "mindroom.response_payload_preparation"
 depends_on = [
+    "mindroom.turns.facts",
     "mindroom.matrix.client_visible_messages",
     "mindroom.thread_utils",
     "mindroom.reply_turn.enrichment",
@@ -10033,7 +10037,6 @@ visibility = ["mindroom.bot"]
 path = "mindroom.turns.dispatch"
 depends_on = [
     "mindroom.ai_policy",
-    "mindroom.teams.spec",
     "mindroom.bot_runtime_view",
     "mindroom.constants",
     "mindroom.dispatch_replay_guard",
@@ -19225,7 +19228,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.router.route_event"
-depends_on = ["mindroom.constants", "mindroom.event_sources", "mindroom.matrix.identity"]
+depends_on = ["mindroom.turn_record", "mindroom.constants", "mindroom.event_sources", "mindroom.matrix.identity"]
 visibility = ["mindroom.router.relay", "mindroom.journal_dispatch", "mindroom.matrix.journal_ingress"]
 
 [[modules]]

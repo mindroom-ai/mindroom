@@ -15,6 +15,7 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
+    ROUTE_DISPOSITION_KEY,
     SOURCE_KIND_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
 )
@@ -112,11 +113,16 @@ async def _select_responder(
     thread_id: str | None,
     message: str | None,
     requester_user_id: str,
+    *,
+    fixed_reply: bool,
 ) -> ResponderSelection:
     """Return the solo responder or thread team selected to answer one turn."""
     if not responder_candidates:
         deps.logger.debug("No responders to route to in this room for sender", sender=requester_user_id)
         return ResponderSelection()
+    if fixed_reply:
+        candidate = min(responder_candidates, key=lambda candidate: candidate.full_id)
+        return ResponderSelection(deps.ingress.managed_entity_name_for_sender(candidate.full_id))
     with bound_log_context(room_id=room.room_id, thread_id=thread_id):
         config, paths = deps.runtime.config, deps.runtime_paths
         if thread_id is not None and not has_multiple_non_agent_users_in_thread(
@@ -290,6 +296,7 @@ def _router_handoff_extra_content(
         ),
     )
     routed_extra_content.pop(ORIGINAL_SENDER_KEY, None)
+    routed_extra_content.pop(ROUTE_DISPOSITION_KEY, None)
     if handoff_original_sender is not None:
         routed_extra_content[SOURCE_KIND_KEY] = TRUSTED_INTERNAL_RELAY_SOURCE_KIND
         routed_extra_content[ORIGINAL_SENDER_KEY] = handoff_original_sender
@@ -372,6 +379,7 @@ async def execute_router_relay(  # noqa: PLR0911
 ) -> ResponseAction | None:
     """Route as the room's steward, returning a response action only when the steward answers locally."""
     source_turn = handled_turn or TurnRecord.create([event.event_id])
+    disposition = source_turn.disposition_for()
     replayed = await _earlier_attempt_outcome(deps, room, event.event_id)
     if replayed is not None:
         return replayed if replayed is not False else None
@@ -392,6 +400,7 @@ async def execute_router_relay(  # noqa: PLR0911
         thread_id,
         message,
         requester_user_id,
+        fixed_reply=disposition is not None and disposition.fixed_reply is not None,
     )
     selected_team = _selected_team(deps, selection.team_members, responder_pool) if selection.team_members else None
     if selected_team is not None:
@@ -453,6 +462,8 @@ async def execute_router_relay(  # noqa: PLR0911
     entity = entity_identity_registry(deps.runtime.config, deps.runtime_paths).current_id(suggested_entity).full_id
     # Every message of the routed batch, the one the answer replies to last.
     event_ids = [*(i for i in turn.source_event_ids if i != event.event_id), event.event_id]
+    if (disposition := turn.disposition_for()) is not None:
+        routed_extra_content[ROUTE_DISPOSITION_KEY] = disposition.value
     transcripts = await _voice_transcripts(deps, event_ids)
     content = build_route_content(
         entity=entity,

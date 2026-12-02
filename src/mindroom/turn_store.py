@@ -22,6 +22,7 @@ from mindroom.logging_config import get_logger
 from mindroom.turn_record import (
     PreparedVoiceSource,
     RevisionSnapshotChangedError,
+    SourceDisposition,
     SourceEventRevision,
     TurnRecord,
     canonicalize_turn_record,
@@ -429,8 +430,9 @@ class TurnStore:
         edited_event_id: str,
         prompt: str,
         revision: SourceEventRevision,
+        disposition: SourceDisposition | None = None,
     ) -> None:
-        """Commit an edit's text and revision to the turn it loaded as its regeneration claims the reply.
+        """Commit an edit's selected revision, text, and disposition when its regeneration claims the reply.
 
         Whether the turn was answered stays as it was: the regeneration's answer records that.
         """
@@ -442,6 +444,7 @@ class TurnStore:
             edited_event_id=edited_event_id,
             prompt=prompt,
             revision=revision,
+            disposition=disposition,
         )
 
     async def record_visible_echo(self, room_id: str, source_event_id: str, echo_event_id: str) -> None:
@@ -638,7 +641,7 @@ class TurnStore:
         requester_user_id: str | None = None,
     ) -> HistoryScope:
         """Return the persisted history scope used by one response action."""
-        if response_action.kind == "individual":
+        if response_action.kind in {"individual", "reject"}:
             return self.deps.state_writer.history_scope()
         if response_action.kind == "team":
             assert response_action.form_team is not None

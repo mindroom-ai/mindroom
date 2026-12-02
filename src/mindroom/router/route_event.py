@@ -14,6 +14,7 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
+    ROUTE_DISPOSITION_KEY,
     ROUTE_EVENT_TYPE,
     ROUTE_HAS_MEDIA_KEY,
     ROUTE_PROMPT_STRUCTURED_KEY,
@@ -31,6 +32,7 @@ from mindroom.constants import (
 )
 from mindroom.event_sources import is_event_source_watch_turn
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
+from mindroom.turn_record import SourceDisposition
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -54,12 +56,14 @@ _ROUTE_CONTEXT_KEYS = (
     MID_TURN_MODE_KEY,
 )
 ROUTE_SOURCE_MARKS = (ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY, ROUTE_HAS_MEDIA_KEY)
-ROUTE_CONTENT_FORBIDDEN_KEYS = (ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY)
+ROUTE_CONTENT_FORBIDDEN_KEYS = (ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY, ROUTE_DISPOSITION_KEY)
 
 
 def route_context_extra_content(content: Mapping[str, Any]) -> dict[str, Any]:
     """Retain relay context and watch restrictions, but do not give the message to an arbitrary hook."""
     extra = {key: content[key] for key in _ROUTE_CONTEXT_KEYS if key in content}
+    if (disposition := SourceDisposition.from_value(content.get(ROUTE_DISPOSITION_KEY))) is not None:
+        extra[ROUTE_DISPOSITION_KEY] = disposition.value
     if isinstance(hook := content.get(HOOK_SOURCE_KEY), str) and is_event_source_watch_turn(hook):
         extra[HOOK_SOURCE_KEY] = hook
     return extra
@@ -101,7 +105,7 @@ def build_route_content(
     if voice_transcripts and len(json.dumps(voice_transcripts)) <= ROUTE_VOICE_TRANSCRIPTS_LIMIT:
         content[ROUTE_VOICE_TRANSCRIPTS_KEY] = voice_transcripts
     content |= {"body": body, ROUTE_PROMPT_STRUCTURED_KEY: prompt_is_structured}
-    if ROUTE_REVISION_KEY in source_content:
+    if len(event_ids) == 1 and ROUTE_REVISION_KEY in source_content:
         content[ROUTE_REVISION_KEY] = source_content[ROUTE_REVISION_KEY]
     if len(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode()) > max_bytes:
         content |= {"body": ROUTE_TOO_LARGE_NOTICE, ROUTE_TOO_LARGE_KEY: True}

@@ -169,6 +169,11 @@ def _without_leading_mentions(text: str, names: tuple[str, ...]) -> str:
     return rest if rest.startswith(("!", "/")) else text
 
 
+def command_input(message: str, mention_names: tuple[str, ...]) -> str:
+    """Normalize an authored command or modifier candidate without recognizing it."""
+    return _without_leading_mentions(message.strip().removeprefix(VOICE_PREFIX), mention_names)
+
+
 class _CommandParser:
     """Parser for user commands in messages."""
 
@@ -217,7 +222,7 @@ class _CommandParser:
             Parsed command or None if no command found
 
         """
-        raw_text = _without_leading_mentions(message.strip().removeprefix(VOICE_PREFIX), mention_names)
+        raw_text = command_input(message, mention_names)
         # `/cmd` parses like `!cmd`, but only a known command: other `/` text (paths, `/s`) is conversation.
         is_slash = raw_text.startswith("/")
         message = f"!{raw_text[1:]}" if is_slash else raw_text

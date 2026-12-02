@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.turn_record import SourceDisposition
     from mindroom.turn_store import SourcePreparation
 
 
@@ -94,6 +95,7 @@ class ResponseRequest:
     response_envelope: MessageEnvelope
     sources: ResponseSources
     participation: ParticipationConfig | None = None
+    disposition: SourceDisposition | None = None
     # Runs once ``participation`` approves this reply, before it shows anything.
     on_participation_approved: Callable[[], Awaitable[None]] | None = None
     member_display_names: Mapping[str, str] = field(default_factory=dict)

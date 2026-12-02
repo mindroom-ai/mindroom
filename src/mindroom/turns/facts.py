@@ -5,18 +5,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from mindroom.commands.parsing import command_parser
+from mindroom.commands.parsing import command_input, command_parser
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_source import (
+    EDIT_SOURCE_KIND,
     MESSAGE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
     is_visible_router_voice_echo_content,
 )
-from mindroom.turn_origin import TurnOrigin, classify_turn_origin
+from mindroom.turn_origin import TurnIntent, TurnOrigin, classify_turn_origin
 
 if TYPE_CHECKING:
     from mindroom.commands.parsing import Command
+    from mindroom.turn_record import SourceDisposition
 
 _USER_RELAY_SOURCE_KINDS: frozenset[str] = frozenset({TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND})
 
@@ -61,6 +63,7 @@ class IngressFacts:
     aimed_at_owner: bool = False
     # Whether contact admission refused the event; only an active contact's agents can take turns in its room.
     contact_refused: bool = False
+    physical_sender_is_human: bool = False
 
     @property
     def routed_event_id(self) -> str | None:
@@ -113,6 +116,18 @@ class IngressFacts:
     def _routed(self) -> bool:
         """Return whether the room's steward routed this event to its responder."""
         return bool(self.routed_event_ids) or self.sender_entity_name == ROUTER_AGENT_NAME
+
+    @property
+    def human_route(self) -> bool:
+        """Only a journal-authenticated hidden handoff can carry authored proof."""
+        return (
+            bool(self.routed_event_ids)
+            and self.sender_is_managed
+            and self.original_sender_is_human
+            and not self.acts_for_requester
+            and self.automation_origin is None
+            and self.origin.intent is TurnIntent.ROUTER_HANDOFF
+        )
 
     @property
     def router_relay(self) -> bool:
@@ -168,3 +183,22 @@ def command_for(facts: IngressFacts, command_text: str, source_count: int = 1) -
     if source_count != 1 or facts.source_kind != MESSAGE_SOURCE_KIND or facts.aimed_at_owner:
         return None
     return command_parser.parse(command_text, facts.mention_names)
+
+
+def recognize_source_disposition(_text: str) -> SourceDisposition | None:
+    """Recognize a normalized modifier candidate; no authored syntax is enabled yet."""
+    return None
+
+
+def source_disposition_for(facts: IngressFacts, text: str) -> SourceDisposition | None:
+    """Classify only a conversational revision the physical human sender authored."""
+    if (
+        not facts.physical_sender_is_human
+        or facts.sender_is_managed
+        or facts.acts_for_requester
+        or facts.aimed_at_owner
+        or facts.source_kind not in {MESSAGE_SOURCE_KIND, EDIT_SOURCE_KIND, VOICE_SOURCE_KIND}
+        or facts.origin.intent is not TurnIntent.USER_MESSAGE
+    ):
+        return None
+    return recognize_source_disposition(command_input(text, facts.mention_names))

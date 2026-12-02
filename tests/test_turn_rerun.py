@@ -18,7 +18,7 @@ from mindroom.hooks import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, Tur
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
-from mindroom.turn_record import SourceEventMetadata, TurnRecord
+from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord
 from tests.bot_helpers import dispatch_reaction_durably, make_test_agent_bot
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD, drain_coalescing, make_matrix_client_mock
 from tests.fakes.scripted_model import answer, calls, tool_call
@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.hooks import ReactionReceivedContext, TurnPlanContext, TurnRerunResult
+    from mindroom.reply_turn.request import ResponseRequest
     from tests.runtime_fakes import ReadyRuntime
     from tests.test_reply_endings_characterization import _Turn
 
@@ -48,6 +49,7 @@ async def _original(
     echo: bool = False,
     routed: bool = False,
     legacy: bool = False,
+    disposition: SourceDisposition | None = None,
 ) -> str:
     request = _plain_request(_target(thread_id="$root"))
     store = turn.bot._turn_store
@@ -60,6 +62,7 @@ async def _original(
                 has_media=None if legacy else False,
                 discovery_event_ids=["$visible"] if routed else [],
                 source_event_prompts={"$event": request.prompt},
+                source_dispositions={"$event": disposition} if disposition is not None else None,
                 source_event_metadata={"$event": SourceEventMetadata("@other:localhost" if mixed else request.user_id)},
                 visible_echoes={"$event": "$echo"} if echo else None,
                 requester_id=request.user_id,
@@ -121,7 +124,7 @@ async def test_rerun_creates_a_new_reply_and_durable_deduplication_survives_task
         streaming=False,
         scripts={"default": [answer("Original.")], "other": [answer("Rerun.")]},
     )
-    original = await _original(turn)
+    original = await _original(turn, disposition=SourceDisposition.GOAL)
     before = await turn.reply()
     turn.bot.config.models["other"] = ModelConfig(provider="openai", id="alternative")
     requests: list[TurnRerunResult] = []
@@ -149,10 +152,11 @@ async def test_rerun_creates_a_new_reply_and_durable_deduplication_survives_task
 
     actual_generate = turn.runner.generate_response
 
-    async def blocked_generate(*args: object) -> None:
+    async def blocked_generate(request: ResponseRequest) -> None:
+        assert request.disposition is SourceDisposition.GOAL
         rerun_ready.set()
         await release_rerun.wait()
-        await actual_generate(*args)
+        await actual_generate(request)
 
     _publish_hooks(turn.bot, [rerun, ignored, plan])
     with patch.object(turn.runner, "generate_response", side_effect=blocked_generate):

@@ -204,6 +204,7 @@ async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
         thread_history=(),
         member_display_names=room_member_display_names(room),
         prompt=prompt,
+        disposition=record.disposition_for(),
         response_envelope=MessageEnvelope(
             source_event_id=rerun_id,
             target=replace(target, reply_to_event_id=target_id),

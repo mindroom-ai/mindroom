@@ -62,6 +62,12 @@ def _upgrade_turn_media_provenance(transaction: Transaction, inspector: SchemaIn
         transaction.execute("ALTER TABLE turns ADD COLUMN has_media BOOLEAN")
 
 
+def _upgrade_source_disposition(transaction: Transaction, inspector: SchemaInspector) -> None:
+    columns = inspector.columns("turn_sources")
+    if columns and "disposition" not in columns:
+        transaction.execute("ALTER TABLE turn_sources ADD COLUMN disposition TEXT")
+
+
 type _JournalUpgrade = Callable[[Transaction, SchemaInspector], None]
 
 _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
@@ -75,6 +81,7 @@ _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     drop_replaced_indexes,
     upgrade_tool_jobs_metadata,
     _upgrade_turn_media_provenance,
+    _upgrade_source_disposition,
 )
 
 
