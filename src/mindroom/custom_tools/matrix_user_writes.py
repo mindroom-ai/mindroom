@@ -332,7 +332,9 @@ def _delivered(outcome: MatrixSendOutcome) -> str:
     if outcome.kind in _PROVES_NOTHING_SENT:
         msg = f"Nothing was sent: {why}."
         raise MatrixRequestError(msg)
-    if outcome.status is not None and HTTPStatus.BAD_REQUEST <= outcome.status < HTTPStatus.INTERNAL_SERVER_ERROR:
+    if outcome.kind is MatrixDeliveryFailureKind.SEND_REFUSED or (
+        outcome.status is not None and HTTPStatus.BAD_REQUEST <= outcome.status < HTTPStatus.INTERNAL_SERVER_ERROR
+    ):
         msg = f"The homeserver refused it: {why}."
         raise MatrixRequestError(msg)
     raise MatrixRequestError(_UNCONFIRMED)

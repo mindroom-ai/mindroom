@@ -133,6 +133,7 @@ async def consume_one_ingestion_batch(
     on_decryption_failure: Callable[[SyncRecord], None] | None = None,
     on_timeline_record: Callable[[SyncRecord], None] | None = None,
     sender_is_managed: Callable[[str], bool] = lambda _sender: False,
+    allow_unresolved_prompt_delivery: bool = False,
 ) -> ej.AdmissionFacts | None:
     """Commit the whole batch, run ordered hooks and callbacks, then acknowledge."""
     batch = await session.next_batch()
@@ -147,7 +148,10 @@ async def consume_one_ingestion_batch(
     if before_admission is not None:
         for record, converted_record in zip(batch.records, converted.records, strict=True):
             before_admission(converted_record, record.provenance)
-    result = await admission.admit_ingestion_batch(converted)
+    result = await admission.admit_ingestion_batch(
+        converted,
+        allow_unresolved_prompt_delivery=allow_unresolved_prompt_delivery,
+    )
     for record, converted_record, facts in zip(batch.records, converted.records, result.record_facts, strict=True):
         if after_admission is not None:
             await after_admission(converted_record, facts, record.provenance)
@@ -213,7 +217,7 @@ async def run_ingestion_pump(
     on_timeline_record: Callable[[SyncRecord], None] | None = None,
     sender_is_managed: Callable[[str], bool] = lambda _sender: False,
 ) -> None:
-    """Drain batches, waiting on work or the existing delivery projection barrier."""
+    """Drain batches, giving blocked input one delivery projection pass before admitting it."""
     loop = asyncio.get_running_loop()
     last_wake = loop.time()
     recheck: asyncio.TimerHandle | None = None
@@ -225,6 +229,7 @@ async def run_ingestion_pump(
         last_wake, recheck = loop.time(), None
         wake_semantic_dispatch()
 
+    allow_unresolved_prompt_delivery = False
     while True:
         await asyncio.sleep(0)
         try:
@@ -238,12 +243,17 @@ async def run_ingestion_pump(
                 on_decryption_failure=on_decryption_failure,
                 on_timeline_record=on_timeline_record,
                 sender_is_managed=sender_is_managed,
+                allow_unresolved_prompt_delivery=allow_unresolved_prompt_delivery,
             )
         except ej.DeliveryProjectionPendingError:
-            if wait_for_delivery_projection is None:
+            if wait_for_delivery_projection is None or allow_unresolved_prompt_delivery:
                 raise
             await wait_for_delivery_projection()
+            # nio will replay the unacked head. Snapshot what is visible after one pass,
+            # even if an unresolved delivery remains, so other rooms can make progress.
+            allow_unresolved_prompt_delivery = True
             continue
+        allow_unresolved_prompt_delivery = False
         if facts is None:
             await wait_for_work()
         else:

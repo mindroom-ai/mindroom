@@ -369,7 +369,8 @@ async def test_ingestion_batch_forwards_live_cleartext_and_skips_history_replay_
     async def run_batch(*, receipt_new: bool) -> None:
         session = MagicMock(next_batch=AsyncMock(side_effect=[batch, None]), ack=AsyncMock(), dispatch=AsyncMock())
 
-        async def admit(c: IngestionBatchAdmission) -> AdmissionFacts:
+        async def admit(c: IngestionBatchAdmission, *, allow_unresolved_prompt_delivery: bool) -> AdmissionFacts:
+            assert not allow_unresolved_prompt_delivery
             return AdmissionFacts(
                 receipt_new,
                 receipt_new,

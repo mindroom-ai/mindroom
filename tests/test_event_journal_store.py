@@ -3052,6 +3052,43 @@ class TestProjectedInteractivePrompts:
 
         assert await alice.load_event("$reaction") is None
 
+    @pytest.mark.parametrize("prompt_location", [None, "target", "payload"])
+    async def test_only_an_interactive_edit_holds_the_projection_gate(
+        self,
+        journal_store: EventJournalStore,
+        alice: PrincipalStore,
+        prompt_location: str | None,
+    ) -> None:
+        """An ordinary edit cannot change a prompt unless its target or new content is a prompt."""
+        await admit(alice, "$turn", sender=BOB)
+        prompt = interactive_prompt("Choose?", "yes", source_event_id="$turn")
+        content = prompt if prompt_location == "target" else {"msgtype": "m.text", "body": "Original"}
+        await admit(alice, "$target", sender="alice", content=content)
+        payload = (
+            interactive_edit("$target", "New?", "yes", source_event_id="$turn")
+            if prompt_location == "payload"
+            else edit("$target", "Revised")
+        )
+        await alice.enqueue_matrix_delivery(
+            delivery_id="$edit",
+            stage=DeliveryStage.FINAL,
+            room_id=ROOM,
+            thread_id=None,
+            payload=payload,
+            edits_event_id="$target",
+        )
+        assert await alice.claim_matrix_delivery(delivery_id="$edit", stage=DeliveryStage.FINAL) is not None
+
+        pending = await journal_store.backend.read(
+            lambda tx: outbox.has_attempted_unacknowledged_prompt_delivery(
+                tx,
+                alice.principal_id,
+                room_id=ROOM,
+                membership_epoch=0,
+            ),
+        )
+        assert pending is (prompt_location is not None)
+
     async def test_old_prompt_delivery_does_not_park_a_current_reaction(
         self,
         alice: PrincipalStore,
@@ -9994,6 +10031,9 @@ class TestHotQueriesAreIndexCovered:
         assert len(steps) == len(columns), steps
         for column, plan in zip(columns, steps, strict=True):
             assert column in plan, plan
+            if column == "membership_epoch=?":
+                assert "question_event_id=?" in plan, plan
+                assert "SCAN " not in plan, plan
 
     async def test_room_activity_titles_load_by_primary_key(self, tmp_path: Path) -> None:
         """Roots and summary notices are loaded by their IDs, not by walking the room's index to find them."""

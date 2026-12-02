@@ -825,12 +825,12 @@ async def test_malformed_message_does_not_block_following_valid_message(tmp_path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("process_shutdown", [False, True], ids=["source-quiesce", "process-shutdown"])
-@pytest.mark.parametrize("projection_recovers", [False, True], ids=["unavailable", "recovered"])
+@pytest.mark.parametrize("recovery", ["in-flight", "unavailable", "recovered"])
 async def test_quiesce_retains_projection_ownership_until_drain_or_timeout(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     process_shutdown: bool,
-    projection_recovers: bool,
+    recovery: str,
 ) -> None:
     """Projection shutdown retains the source until it drains or the bounded owner cancels it."""
     monkeypatch.setattr("mindroom.bot.SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS", 0.05)
@@ -881,14 +881,14 @@ async def test_quiesce_retains_projection_ownership_until_drain_or_timeout(  # n
         async def recover_projection() -> bool:
             recovery_attempted.set()
             await release_recovery.wait()
-            if projection_recovers:
+            if recovery == "recovered":
                 await principal.acknowledge_matrix_delivery(
                     delivery_id="$edit",
                     stage=DeliveryStage.FINAL,
                     event_id="$edit-event",
                     delivered_projections=(projection("$edit-event", sender=account, ts=2500, content=edit),),
                 )
-            return projection_recovers
+            return recovery == "recovered"
 
         monkeypatch.setattr(bot, "_recover_unacknowledged_matrix_deliveries", recover_projection)
         sync = asyncio.create_task(bot.sync_forever())
@@ -900,9 +900,10 @@ async def test_quiesce_retains_projection_ownership_until_drain_or_timeout(  # n
                 bot.begin_process_shutdown()
             quiescing = asyncio.create_task(bot.quiesce_matrix_ingestion())
             await asyncio.sleep(0)
-            release_recovery.set()
+            if recovery != "in-flight":
+                release_recovery.set()
             await asyncio.wait_for(quiescing, timeout=1)
-            if projection_recovers:
+            if recovery != "in-flight":
                 await asyncio.wait_for(sync, timeout=1)
                 assert not source.cancelled()
                 assert await session.next_batch() is None
@@ -920,7 +921,7 @@ async def test_quiesce_retains_projection_ownership_until_drain_or_timeout(  # n
                 await asyncio.gather(bot._delivery_recovery_task, return_exceptions=True)
     async with _owned_session(bot) as session:
         retained = await session.next_batch()
-        if projection_recovers:
+        if recovery != "in-flight":
             assert retained is None
         else:
             assert retained is not None

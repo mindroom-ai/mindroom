@@ -474,13 +474,34 @@ async def test_send_message_outcome_maps_server_too_large_response() -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_message_outcome_keeps_other_server_refusals_retryable() -> None:
-    """A server refusal is not permanent merely because it is a client error."""
+@pytest.mark.parametrize(
+    ("errcode", "status", "permanent"),
+    [
+        ("M_FORBIDDEN", 403, True),
+        ("M_NOT_FOUND", 404, True),
+        ("M_BAD_JSON", 400, True),
+        ("M_NOT_JSON", 400, True),
+        ("M_INVALID_PARAM", 400, True),
+        ("M_UNRECOGNIZED", 400, True),
+        ("M_LIMIT_EXCEEDED", 429, False),
+        ("M_UNKNOWN_TOKEN", 401, False),
+        ("M_UNKNOWN", 400, False),
+        ("M_FORBIDDEN", 503, False),
+    ],
+)
+async def test_send_message_outcome_distinguishes_authoritative_refusals(
+    errcode: str,
+    status: int,
+    *,
+    permanent: bool,
+) -> None:
+    """Only known, non-retryable Matrix errors from a client-error response are terminal."""
     client = _mock_client()
     client.room_send.return_value = nio.RoomSendError(
-        message="forbidden",
-        status_code="M_FORBIDDEN",
+        message="not delivered",
+        status_code=errcode,
         room_id="!room:localhost",
+        http_status=status,
     )
 
     outcome = await send_message_outcome(
@@ -491,7 +512,10 @@ async def test_send_message_outcome_keeps_other_server_refusals_retryable() -> N
     )
 
     assert isinstance(outcome, MatrixDeliveryFailure)
-    assert outcome.kind is MatrixDeliveryFailureKind.UNEXPECTED_RESPONSE
+    expected_kind = (
+        MatrixDeliveryFailureKind.SEND_REFUSED if permanent else MatrixDeliveryFailureKind.UNEXPECTED_RESPONSE
+    )
+    assert outcome.kind is expected_kind
 
 
 @pytest.mark.asyncio
@@ -526,8 +550,8 @@ async def test_send_message_outcome_maps_a_homeserver_that_refuses_encryption(me
         (False, "Encryption has been disabled"),
     ],
 )
-async def test_send_message_outcome_keeps_other_forbidden_sends_retryable(encrypted: bool, message: str) -> None:
-    """Only an encrypted send refused for its encryption is permanent; other refusals may lift."""
+async def test_send_message_outcome_distinguishes_other_forbidden_sends(encrypted: bool, message: str) -> None:
+    """A refusal not caused by encryption must not be classified as ENCRYPTION_REFUSED."""
     client = _mock_client(encrypted=encrypted)
     client.room_send.return_value = nio.RoomSendError(
         message=message,
@@ -543,7 +567,7 @@ async def test_send_message_outcome_keeps_other_forbidden_sends_retryable(encryp
     )
 
     assert isinstance(outcome, MatrixDeliveryFailure)
-    assert outcome.kind is MatrixDeliveryFailureKind.UNEXPECTED_RESPONSE
+    assert outcome.kind is MatrixDeliveryFailureKind.SEND_REFUSED
 
 
 @pytest.mark.asyncio

@@ -1106,7 +1106,7 @@ async def test_frozen_delivery_failure_preserves_retry_identity(
     monkeypatch: pytest.MonkeyPatch,
     kind: client_delivery.MatrixDeliveryFailureKind,
 ) -> None:
-    """Even a terminal-looking transport failure cannot discard an already frozen trigger."""
+    """An outbox-terminal refusal still preserves a frozen recurring trigger and its transaction ID."""
     task = workflow()
     client = client_for(task)
     occurrence = await plan_at(tmp_path, task, datetime(2026, 1, 15, 6, 58, tzinfo=UTC))

@@ -849,16 +849,23 @@ def has_attempted_unacknowledged_prompt_delivery(
     membership_epoch: int,
 ) -> bool:
     """Return whether this membership may show an unprojected prompt or edit."""
+    # Keep room_id as a filter on the question lookup. Otherwise SQLite prefers the
+    # room/revision index and walks the room instead of seeking the question ID.
     row = transaction.fetchone(
         """
-        SELECT 1 AS present FROM matrix_delivery_outbox
+        SELECT 1 AS present FROM matrix_delivery_outbox AS delivery
         WHERE principal_id = ? AND room_id = ? AND membership_epoch = ?
           AND event_type = 'm.room.message'
           AND attempted = 1 AND retired = 0 AND acknowledged_event_id IS NULL
           AND permanent_failure_reason IS NULL
           AND (
-              edits_event_id IS NOT NULL
-              OR payload_json LIKE ?
+              payload_json LIKE ?
+              OR (edits_event_id IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM interactive_questions AS question
+                  WHERE question.principal_id = delivery.principal_id
+                    AND question.question_event_id = delivery.edits_event_id
+                    AND (question.room_id = delivery.room_id) IS TRUE
+              ))
           )
         LIMIT 1
         """,

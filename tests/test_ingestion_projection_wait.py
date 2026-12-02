@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
@@ -20,6 +21,7 @@ from mindroom.matrix.durable_ingestion import run_ingestion_pump
 from tests.test_bot_ready_hook import _agent_bot
 from tests.test_durable_ingestion_admission import ACCOUNT as ACCOUNT_ID
 from tests.test_durable_ingestion_admission import ROOM as ROOM_ID
+from tests.test_durable_ingestion_admission import ScriptedSession, message
 from tests.test_durable_ingestion_admission import Session as _AdapterSession
 from tests.test_event_journal_store import (
     _interactive_selection_rows,
@@ -184,6 +186,53 @@ async def test_pump_waits_for_projection_without_committing_or_spinning(  # noqa
         pumping.cancel()
         with suppress(asyncio.CancelledError):
             await pumping
+
+
+@pytest.mark.asyncio
+async def test_a_pass_with_unresolved_prompt_delivery_does_not_block_other_rooms(
+    journal_database: Callable[[], EventJournalStore],
+) -> None:
+    store = journal_database()
+    principal, _, first = await _projection_case(store)
+    await store.close()
+    reopened = journal_database()
+    principal = reopened.principal(principal.principal_id)
+    answer = message("$answer")
+    answer.source["content"] = {"msgtype": "m.text", "body": "1"}
+    other = replace(answer, room_id="!other:example.org", source=answer.source | {"event_id": "$other"})
+    batches = [first, SyncBatch(STREAM_ID, 2, (other,)), SyncBatch(STREAM_ID, 3, (answer,))]
+    session = ScriptedSession(batches)
+    passes: list[int] = []
+
+    async def wait_for_projection() -> None:
+        acked = len(session.acked)
+        assert acked not in passes, "waited for delivery projection twice for the same batch"
+        passes.append(acked)
+
+    pumping = asyncio.create_task(
+        run_ingestion_pump(
+            session,
+            principal,
+            account_id=ACCOUNT_ID,
+            wait_for_work=session.wait_for_work,
+            wake_semantic_dispatch=lambda: None,
+            wait_for_delivery_projection=wait_for_projection,
+        ),
+    )
+    try:
+        await asyncio.wait_for(session.idle.wait(), timeout=5)
+    finally:
+        pumping.cancel()
+        with suppress(asyncio.CancelledError):
+            await pumping
+    assert session.acked == batches
+    assert passes == [0, 2]
+    await reopened.close()
+    after_restart = journal_database().principal(principal.principal_id)
+    assert await after_restart.is_pending("$other")
+    selection = await after_restart.claim_interactive_reaction(source_event_id="$reaction")
+    assert selection is not None
+    assert selection.selected_value == "old"
 
 
 @pytest.mark.asyncio

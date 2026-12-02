@@ -355,6 +355,8 @@ def admit_ingestion_batch(
     transaction: Transaction,
     principal_id: str,
     admission: IngestionBatchAdmission,
+    *,
+    allow_unresolved_prompt_delivery: bool = False,
 ) -> AdmissionFacts:
     """Commit semantic effects and the consumer's acceptance in one transaction."""
     validate_ingestion_batch_admission(admission)
@@ -379,7 +381,12 @@ def admit_ingestion_batch(
     for record in admission.records:
         semantic_new = _apply_ingestion_disposition(transaction, principal_id, record)
         if semantic_new and record.event is not None:
-            _snapshot_interactive_source(transaction, principal_id, record.event)
+            _snapshot_interactive_source(
+                transaction,
+                principal_id,
+                record.event,
+                allow_unresolved_prompt_delivery=allow_unresolved_prompt_delivery,
+            )
         facts.append(AdmissionFacts(True, semantic_new))
     return AdmissionFacts(True, any(f.semantic_event_new for f in facts), tuple(facts))
 
@@ -942,17 +949,19 @@ def _snapshot_interactive_source(
     transaction: Transaction,
     principal_id: str,
     event: InboundEvent,
+    *,
+    allow_unresolved_prompt_delivery: bool = False,
 ) -> None:
-    """Freeze an interactive source only after its visible target is durable."""
-    if interactive_questions.snapshot_source_candidate(
-        transaction,
-        principal_id,
-        event,
-    ) and outbox.has_attempted_unacknowledged_prompt_delivery(
-        transaction,
-        principal_id,
-        room_id=event.room_id,
-        membership_epoch=current_membership_epoch(transaction, principal_id, event.room_id),
+    """Freeze the currently visible prompt, normally waiting for any in-flight revisions."""
+    if (
+        interactive_questions.snapshot_source_candidate(transaction, principal_id, event)
+        and not allow_unresolved_prompt_delivery
+        and outbox.has_attempted_unacknowledged_prompt_delivery(
+            transaction,
+            principal_id,
+            room_id=event.room_id,
+            membership_epoch=current_membership_epoch(transaction, principal_id, event.room_id),
+        )
     ):
         msg = f"Matrix delivery projection is pending in room {event.room_id!r}"
         raise DeliveryProjectionPendingError(msg)
