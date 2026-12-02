@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -38,12 +39,14 @@ from mindroom.script_runs import manager
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec
+from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
+from mindroom.workflow_runs.store import WorkflowRunStore
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
-from tests.fakes.scripted_model import answer, calls, tool_call, usage
+from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     agent_cli_api,
     cli_window,
@@ -138,8 +141,10 @@ def _planner(
     return plans, terminal
 
 
-async def _start(turn: _Turn, stack: WorkflowStack) -> asyncio.Task[SourceFate]:
-    task = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
+async def _start(turn: _Turn, stack: WorkflowStack, *, hook_source: str | None = None) -> asyncio.Task[SourceFate]:
+    request = _plain_request(_target())
+    request = replace(request, response_envelope=replace(request.response_envelope, hook_source=hook_source))
+    task = asyncio.create_task(turn.runner.generate_response(request))
 
     def running() -> bool:
         return any(run.state is WorkflowRunState.RUNNING for run in stack.store.list_runs())
@@ -149,6 +154,36 @@ async def _start(turn: _Turn, stack: WorkflowStack) -> asyncio.Task[SourceFate]:
     (run,) = stack.store.list_runs()
     stack.run_id = run.run_id
     return task
+
+
+async def test_reply_owned_watch_workflow_persists_provenance_for_its_child(
+    direct: tuple[_Turn, WorkflowStack],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A planned workflow derives its watch restriction from the reply, not a job or an in-memory caller."""
+    turn, stack = direct
+    _planner(turn)
+    hook_source = "github_pr:poll"
+    observations: list[tuple[str | None, str | None]] = []
+
+    async def observe() -> None:
+        context = get_tool_runtime_context()
+        assert context is not None
+        observations.append((context.hook_source, context.parent_turn_id))
+
+    stack.child_script([Await(observe), *answer("Done.")], agent="general")
+    stack.script_agents(monkeypatch, provider=pipeline_provider)
+    task = await _start(turn, stack, hook_source=hook_source)
+    try:
+        with closing(WorkflowRunStore(stack.store.database_path)) as reopened:
+            run = reopened.get_run(stack.run_id)
+        assert run.job_id is None
+        assert run.hook_source == stack.attempt.hook_source == hook_source
+        assert await stack.result("@0", "agent", {"prompt": "Check CI."}) == "Done."
+        assert observations == [(hook_source, f"run:{run.run_id}")]
+    finally:
+        await stack.finish_attempt("Finished.")
+        await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
 
 
 async def _finish_and_read_run(

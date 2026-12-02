@@ -48,6 +48,7 @@ from mindroom.event_journal import (
     job_delegation_id_from_payload,
     tool_job_updated_at_us,
 )
+from mindroom.event_sources import is_event_source_watch_turn
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
 from mindroom.shell.background_scope import bind_shell_background_scope
@@ -93,6 +94,7 @@ _JOB_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,63}")
 _JOB_SUMMARY_MAX_CHARS = 500
 PRE_EXECUTION_APPROVAL_KEY = "pre_execution_approval"
 SOURCE_TURN_KEY = "source_turn"
+WATCH_HOOK_SOURCE_KEY = "watch_hook_source"
 _SOURCE_TURN_TEXT = ("automation_origin", "hook_source", "correlation_id", "turn_id")
 SOURCE_TURN_FIELDS = (*_SOURCE_TURN_TEXT, "message_received_depth")
 # Ended jobs, read or not, are deleted this long after their last change, once their originating turn has finished.
@@ -237,8 +239,10 @@ class BackgroundJob:
 
 
 def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
-    """A reattaching call matches the operation, not the runtime's source turn or approval phase."""
-    ignored = {SOURCE_TURN_KEY, PRE_EXECUTION_APPROVAL_KEY} if job.kind == "tool" else {SOURCE_TURN_KEY}
+    """A reattaching call matches the operation, not its provenance or approval phase."""
+    ignored = {SOURCE_TURN_KEY, WATCH_HOOK_SOURCE_KEY}
+    if job.kind == "tool":
+        ignored.add(PRE_EXECUTION_APPROVAL_KEY)
     adapter = {key: value for key, value in job.adapter.items() if key not in ignored}
     return (job.tool_name, job.toolkit_name, job.kind, job.source_event_id, job.source_kind, adapter)
 
@@ -1343,7 +1347,9 @@ class ToolJobRuntime:
     async def _admit(self, entry: _Entry, operation: _Operation, span_stopped: Callable[[], bool] | None) -> None:
         """Publish accepted ownership, then launch it unless its reply span was stopped; callers finish this first."""
         adapter_patch = None
-        if self._continues(entry.job) and (turn := self._source_turn()) is not None:
+        if (turn := self._source_turn()) is not None and (
+            self._continues(entry.job) or is_event_source_watch_turn(turn.get("hook_source"))
+        ):
             adapter_patch = {SOURCE_TURN_KEY: turn}
         await self._publish(entry, entry.job, accepted=True, adapter_patch=adapter_patch)
         self._add_entry(entry)

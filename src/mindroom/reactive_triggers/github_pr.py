@@ -23,6 +23,8 @@ from mindroom.oauth.providers import OAuthProviderError
 from mindroom.reactive_triggers import models as rm
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.reactive_triggers.store import ReactiveTriggerStore
@@ -88,13 +90,34 @@ def is_ignored_activity_actor(
     return source.ignore_bots and (normalized.endswith("[bot]") or (actor_type or "").lower() == "bot")
 
 
-def _webhook_source_covers_events(source: GitHubEventSourceConfig, events: Sequence[rm.GitHubPREventType]) -> bool:
-    watched = set(events)
+def _missing_webhook_events(source: GitHubEventSourceConfig, events: Sequence[rm.GitHubPREventType]) -> list[str]:
     allowed_events = {event_name.lower() for event_name in source.allowed_events}
-    required = {"pull_request"} | (_ACTIVITY_WEBHOOK_EVENTS if "activity" in watched else set())
-    if not required <= allowed_events:
-        return False
-    return "ci" not in watched or bool(_CI_WEBHOOK_EVENTS & allowed_events)
+    missing = [] if "pull_request" in allowed_events else ["pull_request"]
+    if "activity" in events:
+        missing.extend(sorted(_ACTIVITY_WEBHOOK_EVENTS - allowed_events))
+    if "ci" in events and not _CI_WEBHOOK_EVENTS & allowed_events:
+        missing.append("check_run or check_suite")
+    return missing
+
+
+def _webhook_source_covers_events(source: GitHubEventSourceConfig, events: Sequence[rm.GitHubPREventType]) -> bool:
+    return not _missing_webhook_events(source, events)
+
+
+def _authorized_github_webhook_sources(
+    owner: str,
+    repo: str,
+    config: Config,
+    paths: RuntimePaths,
+) -> Iterator[tuple[str, GitHubEventSourceConfig]]:
+    target_repo = repo.lower()
+    for source_id, source in sorted(config.triggers.event_sources.items()):
+        if (
+            isinstance(source, GitHubEventSourceConfig)
+            and any(allowed_repo.lower() == target_repo for allowed_repo in source.allowed_repos)
+            and is_source_subscriber_allowed(source, owner, config, paths)
+        ):
+            yield source_id, source
 
 
 def find_covering_github_webhook_source(
@@ -105,15 +128,27 @@ def find_covering_github_webhook_source(
     paths: RuntimePaths,
 ) -> str | None:
     """Return the first authorized GitHub webhook source covering ``repo`` and ``events``, or None."""
-    target_repo = repo.lower()
-    for source_id, source in sorted(config.triggers.event_sources.items()):
-        if not isinstance(source, GitHubEventSourceConfig):
-            continue
-        if not any(allowed_repo.lower() == target_repo for allowed_repo in source.allowed_repos):
-            continue
-        if _webhook_source_covers_events(source, events) and is_source_subscriber_allowed(source, owner, config, paths):
+    for source_id, source in _authorized_github_webhook_sources(owner, repo, config, paths):
+        if _webhook_source_covers_events(source, events):
             return source_id
     return None
+
+
+def missing_github_webhook_coverage_hint(
+    owner: str,
+    repo: str,
+    events: Sequence[rm.GitHubPREventType],
+    config: Config,
+    paths: RuntimePaths,
+) -> str | None:
+    """Explain the first authorized source's missing events only if no authorized source covers them all."""
+    hint = None
+    for source_id, source in _authorized_github_webhook_sources(owner, repo, config, paths):
+        if not (missing := _missing_webhook_events(source, events)):
+            return None
+        if hint is None:
+            hint = f"GitHub webhook source {source_id!r} covers {repo}, but allowed_events is missing: {', '.join(missing)}."
+    return hint
 
 
 def check_github_pr_source_access(

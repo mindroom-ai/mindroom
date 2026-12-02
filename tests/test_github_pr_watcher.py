@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -20,9 +21,15 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.approval.tool_approval import evaluate_tool_approval, tool_may_require_approval, toolkit_approval_alias
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
-from mindroom.config.triggers import GitHubEventSourceConfig, TriggersConfig
+from mindroom.config.triggers import (
+    Ed25519EventSourceConfig,
+    GitHubEventSourceConfig,
+    HmacEventSourceConfig,
+    TriggersConfig,
+)
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.credentials.manager import CredentialsUnreadableError
+from mindroom.custom_tools.scheduler import SchedulerTools
 from mindroom.custom_tools.triggers import TriggersTools
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.state import MatrixState
@@ -39,12 +46,13 @@ from mindroom.reactive_triggers.models import (
 )
 from mindroom.reactive_triggers.service import ReactiveTriggerService
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
+from mindroom.scheduling.errors import SchedulingError
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_approval_grants import grant_operation
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
+from tests.conftest import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup, thread_reply_client
 from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
@@ -1027,6 +1035,151 @@ async def test_service_notify_work_repoll_and_stop_cancels_inflight_poll(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("allowed_events", [["pull_request", "check_suite"], ["pull_request"]], ids=["webhook", "poll"])
+async def test_github_event_source_turn_can_watch_ci_in_its_own_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    allowed_events: list[str],
+) -> None:
+    """An authorized source can start a repeatable CI watch for the same agent and thread with either delivery mode."""
+    fake = _FakeGitHub()
+    fake.seed_open("org/owned", 1)
+    cfg, paths = _config(tmp_path, event_sources={"gh": _gh_source(["ORG/Owned"], allowed_events=allowed_events)})
+    context = replace(_tool_ctx(cfg, paths), hook_source="event_source:github:gh")
+    async with _patch_github(monkeypatch, fake):
+        with tool_runtime_context(context):
+            result = await _watch(
+                TriggersTools(),
+                repo="org/owned",
+                number=1,
+                events=["ci"],
+                trigger_id="ci-watch",
+                target_room_id="lobby",
+                target_agent="dev",
+                target_thread_id=_THREAD,
+                once=False,
+            )
+            delete = await _trig(TriggersTools(), action="delete", trigger_id="ci-watch")
+            with pytest.raises(SchedulingError, match="Ask me in a new message to change or run scheduled tasks"):
+                await SchedulerTools().scheduler(
+                    action="create",
+                    message="Check CI",
+                    new_thread=False,
+                    delay_seconds=60,
+                )
+
+    assert result["status"] == "ok", result
+    assert result["delivery_mode"] == ("webhook" if "check_suite" in allowed_events else "poll")
+    assert (delete["status"], delete["message"]) == ("error", "Ask me in a new message to change your triggers.")
+    watch = _rule(ReactiveTriggerStore(paths), "ci-watch")
+    assert (watch.target.room_id, watch.target.thread_id, watch.target.agent) == (_ROOM, _THREAD, "dev")
+    assert not watch.target.new_thread
+    assert not watch.once
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source_id",
+    ["private", "gone", "", "hmac", "ed25519", "delegated", "workflow-copy", "room-level"],
+)
+async def test_watch_pr_checks_source_eligibility_before_arguments(tmp_path: Path, source_id: str) -> None:
+    """Ineligible watch turns get the ordinary mutation refusal even without PR arguments."""
+    cfg, paths = _config(
+        tmp_path,
+        event_sources={
+            "gh": _gh_source(["org/owned"]),
+            "private": _gh_source(["org/owned"], subscribers=[_OTHER]),
+            "hmac": HmacEventSourceConfig(secret_env=_GH_ENV_NAME, subscribers=[_OWNER]),
+            "ed25519": Ed25519EventSourceConfig(
+                public_key="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                subscribers=[_OWNER],
+            ),
+        },
+    )
+    context = _tool_ctx(cfg, paths)
+    hook_id = "gh" if source_id in {"delegated", "workflow-copy", "room-level"} else source_id
+    prefix = "event_source:" if source_id in {"hmac", "ed25519"} else "event_source:github:"
+    context = replace(
+        context,
+        hook_source=prefix + hook_id,
+        parent_turn_id="parent" if source_id in {"delegated", "workflow-copy"} else None,
+        _delegated_child=False if source_id == "workflow-copy" else None,
+        target=MessageTarget.resolve(room_id=_ROOM, thread_id=None, reply_to_event_id=None)
+        if source_id == "room-level"
+        else context.target,
+    )
+    with tool_runtime_context(context):
+        result = await _watch(TriggersTools())
+    assert (result["status"], result["message"]) == ("error", "Ask me in a new message to change your triggers.")
+
+
+@pytest.mark.asyncio
+async def test_plain_event_source_marker_cannot_gain_github_authority_after_reload(tmp_path: Path) -> None:
+    """A shared source ID can change kinds, but old deliveries do not become GitHub turns."""
+    cfg, paths = _config(tmp_path, event_sources={"shared": _gh_source(["org/owned"])})
+    with tool_runtime_context(replace(_tool_ctx(cfg, paths), hook_source="event_source:shared")):
+        result = await _watch(TriggersTools())
+    assert (result["status"], result["message"]) == ("error", "Ask me in a new message to change your triggers.")
+
+
+@pytest.mark.asyncio
+async def test_github_marker_does_not_keep_authority_after_source_kind_changes(tmp_path: Path) -> None:
+    """A GitHub marker identifies the delivery but does not replace the current configuration check."""
+    cfg, paths = _config(tmp_path, event_sources={"shared": _gh_source(["org/owned"])})
+    live, _ = _config(
+        tmp_path,
+        event_sources={"shared": HmacEventSourceConfig(secret_env=_GH_ENV_NAME, subscribers=[_OWNER])},
+    )
+    context = replace(_tool_ctx(cfg, paths), hook_source="event_source:github:shared", config_provider=lambda: live)
+    with tool_runtime_context(context):
+        result = await _watch(TriggersTools())
+    assert (result["status"], result["message"]) == ("error", "Ask me in a new message to change your triggers.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"repo": "org/unowned"}, "repository"),
+        ({"auto_disable_on_close": False}, "auto_disable_on_close"),
+        ({"expires_in_hours": 721}, "720"),
+        ({"new_thread": True}, "current thread"),
+        ({"target_thread_id": "room"}, "current thread"),
+        ({"target_agent": "other"}, "current agent"),
+        ({"target_room_id": "!other:example.org"}, "current room"),
+        ({"target_room_id": "not-a-room"}, "current room"),
+        ({"target_thread_id": "$elsewhere"}, "current thread"),
+    ],
+)
+async def test_github_watch_turn_refuses_out_of_scope_watch_before_io(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, object],
+    reason: str,
+) -> None:
+    """Scope checks run before Matrix membership, thread resolution, or GitHub calls."""
+    cfg, paths = _config(tmp_path, event_sources={"gh": _gh_source(["org/owned"])})
+    lookup_client = thread_reply_client("$elsewhere", "$another-root")
+    context = replace(
+        _tool_ctx(cfg, paths),
+        hook_source="event_source:github:gh",
+        relations=make_relation_lookup(client=lookup_client),
+    )
+    fake = _FakeGitHub()
+    async with _patch_github(monkeypatch, fake):
+        with tool_runtime_context(context):
+            result = await _watch(TriggersTools(), **({"repo": "org/owned", "number": 1} | overrides))
+
+    assert result["status"] == "error", result
+    assert reason in result["message"]
+    assert fake.calls == []
+    assert ReactiveTriggerStore(paths).list_triggers() == []
+    lookup_client.room_get_event.assert_not_awaited()
+    context.client.room_get_state.assert_not_awaited()
+    context.client.joined_members.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_webhook_allowed_events_coverage_and_owner_quota_on_pr_closed_revive(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1038,19 +1191,36 @@ async def test_webhook_allowed_events_coverage_and_owner_quota_on_pr_closed_revi
     _patch_github(monkeypatch, fake)
 
     narrow_src = _gh_source(["org/owned"], allowed_events=["pull_request"])
-    cfg, paths = _config(tmp_path, event_sources={"gh": narrow_src}, max_triggers=1, max_watches=5)
+    cfg, paths = _config(
+        tmp_path,
+        event_sources={
+            "z_ci": _gh_source(["org/owned"], allowed_events=["check_run"]),
+            "aaa_private": _gh_source(["org/owned"], subscribers=[_OTHER]),
+            "gh": narrow_src,
+        },
+        max_triggers=1,
+        max_watches=5,
+    )
     tool, store = TriggersTools(), ReactiveTriggerStore(paths)
+    act_hint = (
+        "GitHub webhook source 'gh' covers org/owned, but allowed_events is missing: "
+        "issue_comment, pull_request_review, pull_request_review_comment."
+    )
+    ci_hint = "GitHub webhook source 'gh' covers org/owned, but allowed_events is missing: check_run or check_suite."
     with tool_runtime_context(_tool_ctx(cfg, paths)):
         m_only = await _watch(tool, repo="org/owned", number=1, events=["merge", "close"], trigger_id="pr-narrow-wh")
         assert (m_only["status"], m_only["delivery_mode"], m_only["webhook_source_id"]) == ("ok", "webhook", "gh")
+        assert "webhook_fallback_hint" not in m_only
         assert (await _trig(tool, action="delete", trigger_id="pr-narrow-wh"))["status"] == "ok"
 
         act_poll = await _watch(tool, repo="org/owned", number=2, events=["activity"], trigger_id="pr-act-poll")
         assert (act_poll["status"], act_poll["delivery_mode"], act_poll["webhook_source_id"]) == ("ok", "poll", None)
+        assert act_poll["webhook_fallback_hint"] == act_hint
         assert (await _trig(tool, action="delete", trigger_id="pr-act-poll"))["status"] == "ok"
 
         ci_poll = await _watch(tool, repo="org/owned", number=3, events=["ci"], trigger_id="pr-ci-poll")
         assert (ci_poll["status"], ci_poll["delivery_mode"], ci_poll["webhook_source_id"]) == ("ok", "poll", None)
+        assert ci_poll["webhook_fallback_hint"] == ci_hint
 
         cp = _cp(store, "pr-ci-poll").model_copy(update={"pr_state": "closed", "updated_at": time.time()})
         store.update_github_pr_checkpoint_and_enqueue("pr-ci-poll", cp, disable_reason="pr_closed")
@@ -1062,9 +1232,18 @@ async def test_webhook_allowed_events_coverage_and_owner_quota_on_pr_closed_revi
 
     np_cfg, np_paths = _config(tmp_path / "np", event_sources={"gh": narrow_src}, github_pr_polling_enabled=False)
     with tool_runtime_context(_tool_ctx(np_cfg, np_paths)):
-        assert (await _watch(tool, repo="org/owned", number=1, events=["activity"]))["status"] == "error"
-        assert (await _watch(tool, repo="org/owned", number=1, events=["ci"]))["status"] == "error"
+        for event, hint in (("activity", act_hint), ("ci", ci_hint)):
+            refused = await _watch(tool, repo="org/owned", number=1, events=[event])
+            assert refused["status"] == "error"
+            assert hint in refused["message"]
         assert (await _watch(tool, repo="org/owned", number=1, events=["merge"]))["delivery_mode"] == "webhook"
+
+    private_src = _gh_source(["org/owned"], allowed_events=["pull_request"], subscribers=[_OTHER])
+    private_cfg, private_paths = _config(tmp_path / "private", event_sources={"private": private_src})
+    with tool_runtime_context(_tool_ctx(private_cfg, private_paths)):
+        private_poll = await _watch(tool, repo="org/owned", number=1, events=["ci"])
+        assert (private_poll["status"], private_poll["delivery_mode"]) == ("ok", "poll")
+        assert "webhook_fallback_hint" not in private_poll
 
     full_src = _gh_source(["org/owned"])
     f_cfg, f_paths = _config(tmp_path / "full", event_sources={"gh": full_src}, github_pr_polling_enabled=False)

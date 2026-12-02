@@ -868,7 +868,7 @@ def test_migrations_run_in_order_from_version_zero(
     path = tmp_path / "w.sqlite3"
     store = open_store(path)
     store.reserve_run(_run())
-    assert _schema_version(path) == store_module.SCHEMA_VERSION == 2
+    assert _schema_version(path) == store_module.SCHEMA_VERSION == 3
 
     calls: list[str] = []
 
@@ -884,14 +884,14 @@ def test_migrations_run_in_order_from_version_zero(
     for _ in range(2):
         open_store(path)
     assert calls == ["second", "third"]
-    assert _schema_version(path) == 4
+    assert _schema_version(path) == store_module.SCHEMA_VERSION + 2
     with closing(sqlite3.connect(path)) as connection, connection:
         assert connection.execute("SELECT placeholder FROM workflow_runs").fetchall() == [("migrated",)]
 
     fresh = tmp_path / "fresh.sqlite3"
     open_store(fresh)
     assert calls == ["second", "third", "second", "third"]
-    assert _schema_version(fresh) == 4
+    assert _schema_version(fresh) == store_module.SCHEMA_VERSION + 2
 
 
 def test_failed_migration_leaves_the_version_unchanged(
@@ -1195,7 +1195,7 @@ def test_v1_to_v2_migration_adds_attempt_column_and_scopes_log_queries(open_stor
         conn.commit()
 
     store = open_store(path)
-    assert _schema_version(path) == 2
+    assert _schema_version(path) == store_module.SCHEMA_VERSION
     with closing(sqlite3.connect(path)) as conn, conn:
         cols = [row[1] for row in conn.execute("PRAGMA table_info(workflow_log)")]
         indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
@@ -1214,6 +1214,21 @@ def test_v1_to_v2_migration_adds_attempt_column_and_scopes_log_queries(open_stor
     assert store.log(_RUN_A) == ["legacy attempt 1", "attempt 1 after upgrade", "attempt 2"]
     assert store.log(_RUN_A, attempt=1) == ["legacy attempt 1", "attempt 1 after upgrade"]
     assert store.log(_RUN_A, attempt=2) == ["attempt 2"]
+
+
+def test_v2_migration_preserves_runs_and_adds_hook_source(open_store: OpenStore, tmp_path: Path) -> None:
+    """A pre-provenance database opens without guessing old origins and can persist new ones."""
+    path = tmp_path / "workflow.sqlite3"
+    with closing(WorkflowRunStore(path)) as legacy:
+        legacy.reserve_run(_run())
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("ALTER TABLE workflow_runs DROP COLUMN hook_source")
+        connection.execute("UPDATE workflow_schema SET version = 2")
+
+    migrated = open_store(path)
+    assert migrated.get_run(_RUN_A).hook_source is None
+    migrated.reserve_run(_run(_RUN_B, hook_source="event_source:slack"))
+    assert open_store(path).get_run(_RUN_B).hook_source == "event_source:slack"
 
 
 def test_usage_summary_scopes_by_node_to_current_generations_while_keeping_totals(

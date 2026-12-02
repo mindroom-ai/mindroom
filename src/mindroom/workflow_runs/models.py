@@ -123,6 +123,7 @@ class WorkflowRun:
     error: str | None = None
     created_at: str = field(default_factory=utc_timestamp)
     finished_at: str | None = None
+    hook_source: str | None = None
 
     @property
     def entry(self) -> Literal["workflow"]:

@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from mindroom.delegation.parent_updates import latest_blocker_seq
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.event_sources import combine_watch_hook_sources, is_event_source_watch_turn
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.message_target import MessageTarget
 from mindroom.tool_jobs.conversation_key import ConversationKey
-from mindroom.tool_jobs.runtime import parent_channel
+from mindroom.tool_jobs.runtime import SOURCE_TURN_KEY, WATCH_HOOK_SOURCE_KEY, parent_channel
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 
 if TYPE_CHECKING:
@@ -66,6 +68,16 @@ def next_blocker_follow_up_id(key: ConversationKey, jobs: Sequence[BackgroundJob
     )
 
 
+def follow_up_watch_hook_source(jobs: Sequence[BackgroundJob]) -> str | None:
+    """Return the watch provenance a follow-up must inherit from its jobs."""
+    sources: list[str | None] = []
+    for job in jobs:
+        if isinstance(turn := job.adapter.get(SOURCE_TURN_KEY), Mapping):
+            sources.append(turn.get("hook_source"))
+        sources.append(job.adapter.get(WATCH_HOOK_SOURCE_KEY))
+    return combine_watch_hook_sources(sources)
+
+
 def follow_up_event(
     key: ConversationKey,
     follow_up_id: str,
@@ -73,6 +85,7 @@ def follow_up_event(
     sender_id: str,
     now_ms: int,
     subagent_update: bool = False,
+    hook_source: str | None = None,
 ) -> InboundEvent:
     """Return a follow-up's journal source, which is not a Matrix event."""
     source: dict[str, object] = {"requester_id": key.requester_id}
@@ -80,6 +93,8 @@ def follow_up_event(
         source["silent"] = True
     if subagent_update:
         source["subagent_update"] = True
+    if is_event_source_watch_turn(hook_source):
+        source["hook_source"] = hook_source
     return InboundEvent(
         event_id=follow_up_id,
         room_id=key.room_id,
@@ -117,6 +132,7 @@ def follow_up_envelope(
     sender_id: str,
     prompt: str,
     requester_entity_name: str | None = None,
+    hook_source: str | None = None,
 ) -> MessageEnvelope:
     """Address a follow-up to its conversation, as runtime work on behalf of the jobs' requester."""
     return MessageEnvelope(
@@ -127,6 +143,7 @@ def follow_up_envelope(
         attachment_ids=(),
         mentioned_agents=(),
         agent_name=key.recipient,
+        hook_source=hook_source,
         origin=TurnOrigin(
             transport_sender_id=sender_id,
             requester_id=key.requester_id,

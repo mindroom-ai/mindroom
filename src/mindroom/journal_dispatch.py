@@ -47,7 +47,7 @@ from mindroom.matrix.journal_ingress import (
 from mindroom.matrix.media import MATRIX_MEDIA_EVENT_TYPES, MatrixMediaEvent
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.pending_event_worker import PendingEventWorker
-from mindroom.router.route_event import ROUTE_CONTEXT_KEYS, parse_route_payload
+from mindroom.router.route_event import parse_route_payload, route_context_extra_content
 from mindroom.runtime_shutdown import GENERIC_SHUTDOWN
 
 if TYPE_CHECKING:
@@ -544,7 +544,7 @@ def _route_as_message(event: nio.UnknownEvent) -> nio.RoomMessageFormatted:
             mentioned_user_ids=route.entities,
             thread_event_id=route.thread_id,
             reply_to_event_id=route.event_ids[-1],
-            extra_content={key: content[key] for key in ROUTE_CONTEXT_KEYS if key in content}
+            extra_content=route_context_extra_content(content)
             | {ROUTE_PROMPT_FILE_KEY: {key: content[key] for key in _LONG_TEXT_FILE_KEYS if key in content}},
         ),
     )
