@@ -8,13 +8,16 @@ import hmac
 import json
 from dataclasses import replace
 from pathlib import Path  # noqa: TC003 - Required at runtime for test fixtures
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 
 from mindroom.egress_broker.tokens import TokenSigner, WorkerClaims
 from mindroom.redaction import REDACTED, redact_sensitive_text
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 @pytest.fixture
@@ -145,6 +148,57 @@ _VALID_CLAIMS: dict[str, object] = {
 
 def _payload(claims: object = None, *, exp: object = 2000) -> bytes:
     return json.dumps({"claims": _VALID_CLAIMS if claims is None else claims, "exp": exp}).encode()
+
+
+def _with_nonzero_trailing_bits(segment: str) -> str:
+    """Set the low bit of the last sextet without changing the decoded bytes."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    assert len(segment) % 4 in (2, 3)
+    return segment[:-1] + alphabet[alphabet.index(segment[-1]) | 1]
+
+
+@pytest.mark.parametrize("segment_index", [pytest.param(1, id="payload"), pytest.param(2, id="mac")])
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        pytest.param(lambda segment: segment[:-1] + "::" + segment[-1], id="two-colons"),
+        pytest.param(lambda segment: segment[:-1] + "::::" + segment[-1], id="four-colons"),
+        pytest.param(lambda segment: segment[:-1] + " \t\r\n" + segment[-1], id="whitespace"),
+        pytest.param(lambda segment: segment[:-1] + "!!!!" + segment[-1], id="exclamation-marks"),
+        pytest.param(lambda segment: segment + "=", id="padding"),
+        pytest.param(lambda segment: segment.replace("-", "+"), id="standard-base64-plus"),
+        pytest.param(lambda segment: segment.replace("_", "/"), id="standard-base64-slash"),
+        pytest.param(_with_nonzero_trailing_bits, id="trailing-bits"),
+    ],
+)
+def test_noncanonical_token_segments_are_rejected(
+    signer: TokenSigner,
+    claims: WorkerClaims,
+    segment_index: int,
+    mutate: Callable[[str], str],
+) -> None:
+    """Reject a changed spelling of either segment even when it decodes to the same bytes."""
+    # With the fixed key and expiry, both encoded segments contain '-' and '_' and have unused trailing bits.
+    agent_name = "agent_1>>>???x"
+    token = _signed_token(_payload({**_VALID_CLAIMS, "agent_name": agent_name}))
+    assert signer.verify(token, now=1000) == replace(claims, agent_name=agent_name)
+
+    segments = token.split(".")
+    original = segments[segment_index]
+    mutated = mutate(original)
+    assert mutated != original
+    assert base64.urlsafe_b64decode(mutated + "=" * (-len(mutated) % 4)) == base64.urlsafe_b64decode(
+        original + "=" * (-len(original) % 4),
+    )
+    segments[segment_index] = mutated
+    assert signer.verify(".".join(segments), now=1000) is None
+
+
+def test_empty_token_segments_are_rejected(signer: TokenSigner) -> None:
+    """Reject an empty payload or MAC even when the other segment has the expected encoding."""
+    prefix, payload, mac = _signed_token(_payload()).split(".")
+    assert signer.verify(f"{prefix}..{mac}", now=1000) is None
+    assert signer.verify(f"{prefix}.{payload}.", now=1000) is None
 
 
 def test_signed_legacy_payload_without_a_nonce_is_accepted(signer: TokenSigner, claims: WorkerClaims) -> None:

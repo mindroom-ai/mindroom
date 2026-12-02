@@ -338,6 +338,7 @@ _TOKEN = _SIGNER.mint(DEFAULT_CLAIMS, now=1_000_000.0)
 
 
 @FUZZ
+@example(value=b"Bearer " + (_TOKEN[:-1] + "::" + _TOKEN[-1]).encode("ascii"))
 @given(
     value=st.one_of(
         st.binary(max_size=64),
