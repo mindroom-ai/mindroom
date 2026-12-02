@@ -274,7 +274,7 @@ def _snapshot_selection(
     )
 
 
-def _source_candidate(event: InboundEvent) -> tuple[str | None, str] | None:
+def source_candidate(event: InboundEvent) -> tuple[str | None, str] | None:
     """Parse the prompt target and selection key; a text answer has no specific target."""
     if event.event_class is not EventClass.ACTIONABLE or event.kind not in {EventKind.MESSAGE, EventKind.REACTION}:
         return None
@@ -294,11 +294,6 @@ def _source_candidate(event: InboundEvent) -> tuple[str | None, str] | None:
     if relation.get("rel_type") == "m.annotation" and isinstance(target, str) and isinstance(key, str):
         return target, key
     return None
-
-
-def is_source_candidate(event: InboundEvent) -> bool:
-    """Return whether the event could select an interactive prompt without consulting storage."""
-    return _source_candidate(event) is not None
 
 
 def _snapshot_reaction_candidate(
@@ -449,11 +444,9 @@ def snapshot_source_candidate(
     transaction: Transaction,
     principal_id: str,
     event: InboundEvent,
+    candidate: tuple[str | None, str],
 ) -> None:
     """Freeze the visible prompt for an eligible source."""
-    candidate = _source_candidate(event)
-    if candidate is None:
-        return
     target, key = candidate
     if target is None:
         _snapshot_text_candidate(transaction, principal_id, event, key)

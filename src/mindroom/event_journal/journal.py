@@ -953,19 +953,23 @@ def _snapshot_interactive_source(
     allow_unresolved_prompt_delivery: bool = False,
 ) -> None:
     """Freeze a prompt only when no unresolved delivery could change the selection."""
-    if not interactive_questions.is_source_candidate(event):
+    candidate = interactive_questions.source_candidate(event)
+    if candidate is None:
         return
+    target_event_id, _key = candidate
     if outbox.has_attempted_unacknowledged_prompt_delivery(
         transaction,
         principal_id,
         room_id=event.room_id,
         membership_epoch=current_membership_epoch(transaction, principal_id, event.room_id),
+        target_event_id=target_event_id,
+        thread_id=event.thread_id,
     ):
         if allow_unresolved_prompt_delivery:
             return  # Admit the event without binding it to a possibly stale revision.
         msg = f"Matrix delivery projection is pending in room {event.room_id!r}"
         raise DeliveryProjectionPendingError(msg)
-    interactive_questions.snapshot_source_candidate(transaction, principal_id, event)
+    interactive_questions.snapshot_source_candidate(transaction, principal_id, event, candidate)
 
 
 def _project_with_redactions(

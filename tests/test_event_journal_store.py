@@ -3063,7 +3063,7 @@ class TestProjectedInteractivePrompts:
         await admit(alice, "$turn", sender=BOB)
         prompt = interactive_prompt("Choose?", "yes", source_event_id="$turn")
         content = prompt if prompt_location == "target" else {"msgtype": "m.text", "body": "Original"}
-        await admit(alice, "$target", sender="alice", content=content)
+        await admit(alice, "$target", sender="alice", content=content, thread_id="$actual-thread")
         payload = (
             interactive_edit("$target", "New?", "yes", source_event_id="$turn")
             if prompt_location == "payload"
@@ -3079,15 +3079,23 @@ class TestProjectedInteractivePrompts:
         )
         assert await alice.claim_matrix_delivery(delivery_id="$edit", stage=DeliveryStage.FINAL) is not None
 
-        pending = await journal_store.backend.read(
-            lambda tx: outbox.has_attempted_unacknowledged_prompt_delivery(
+        def pending(tx: Transaction) -> tuple[bool, ...]:
+            lookup = partial(
+                outbox.has_attempted_unacknowledged_prompt_delivery,
                 tx,
                 alice.principal_id,
                 room_id=ROOM,
                 membership_epoch=0,
-            ),
-        )
-        assert pending is (prompt_location is not None)
+            )
+            return (
+                lookup(),
+                lookup(target_event_id="$target"),
+                lookup(thread_id="$actual-thread"),
+                lookup(thread_id=None),
+            )
+
+        is_prompt = prompt_location is not None
+        assert await journal_store.backend.read(pending) == (is_prompt, is_prompt, is_prompt, False)
 
     async def test_old_prompt_delivery_does_not_park_a_current_reaction(
         self,
@@ -10034,6 +10042,29 @@ class TestHotQueriesAreIndexCovered:
             if column == "membership_epoch=?":
                 assert "question_event_id=?" in plan, plan
                 assert "SCAN " not in plan, plan
+
+    @pytest.mark.parametrize("target", ["$prompt", None], ids=["reaction", "text"])
+    async def test_scoped_prompt_delivery_seeks_the_membership_and_exact_events(
+        self,
+        tmp_path: Path,
+        target: str | None,
+    ) -> None:
+        """Both the edited prompt and its visible target are looked up by event ID, not a room scan."""
+        with closing(_plan_database(tmp_path / "prompt-delivery-plan.db")) as database:
+            recorder = PlanRecorder(database)
+            outbox.has_attempted_unacknowledged_prompt_delivery(
+                cast("Transaction", recorder),
+                "principal",
+                room_id=ROOM,
+                membership_epoch=1,
+                target_event_id=target,
+                thread_id="$thread",
+            )
+        [plan] = recorder.plans
+        assert "membership_epoch=?" in plan, plan
+        assert "question_event_id=?" in plan, plan
+        assert "logical_event_id=?" in plan, plan
+        assert "SCAN " not in plan, plan
 
     async def test_room_activity_titles_load_by_primary_key(self, tmp_path: Path) -> None:
         """Roots and summary notices are loaded by their IDs, not by walking the room's index to find them."""

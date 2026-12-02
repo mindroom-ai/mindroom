@@ -29,6 +29,7 @@ from tests.test_event_journal_store import (
     interactive_edit,
     interactive_prompt,
     projection,
+    reaction_content,
 )
 
 if TYPE_CHECKING:
@@ -47,6 +48,7 @@ async def _projection_case(
     store: EventJournalStore,
     *,
     attempt_edit: bool = True,
+    prompt_thread_id: str | None = None,
 ) -> tuple[PrincipalStore, dict[str, object], SyncBatch]:
     principal_id = journal_principal_id("agent", ACCOUNT_ID)
     principal = store.principal(principal_id)
@@ -58,6 +60,7 @@ async def _projection_case(
         "$prompt",
         sender=ACCOUNT_ID,
         content=interactive_prompt("Old?", "old", source_event_id="$turn"),
+        thread_id=prompt_thread_id,
         ts=2_000,
     )
     edit = interactive_edit("$prompt", "New?", "new", source_event_id="$turn")
@@ -66,7 +69,7 @@ async def _projection_case(
             delivery_id="$edit",
             stage=DeliveryStage.FINAL,
             room_id=ROOM_ID,
-            thread_id=None,
+            thread_id=prompt_thread_id,
             payload=edit,
             edits_event_id="$prompt",
         )
@@ -106,7 +109,7 @@ async def test_pump_waits_for_projection_without_committing_or_spinning(  # noqa
     cancel: bool,
 ) -> None:
     store = journal_database()
-    principal, edit, batch = await _projection_case(store)
+    principal, edit, batch = await _projection_case(store, prompt_thread_id="$thread")
     principal_id = journal_principal_id("agent", ACCOUNT_ID)
     session = _AdapterSession(batch)
     blocked = asyncio.Event()
@@ -267,6 +270,69 @@ async def test_ordinary_edit_does_not_delay_interactive_admission(
     selection = await principal.claim_interactive_reaction(source_event_id="$reaction")
     assert selection is not None
     assert selection.selected_value == "old"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_kind", "answer_thread_id", "delivery_thread_id", "create"),
+    [
+        ("reaction", "$thread-a", "$thread-a", False),
+        ("reaction", "$thread-a", "$thread-a", True),
+        ("text", "$thread-b", "$thread-a", False),
+        ("text", None, "$thread-a", False),
+        ("text", "$thread-b", "$thread-b", False),
+    ],
+    ids=["reaction-edit", "reaction-create", "other-thread", "main-timeline", "edit-thread-mismatch"],
+)
+async def test_unrelated_prompt_delivery_does_not_delay_selection(
+    journal_database: Callable[[], EventJournalStore],
+    source_kind: str,
+    answer_thread_id: str | None,
+    delivery_thread_id: str,
+    *,
+    create: bool,
+) -> None:
+    principal, edit, batch = await _projection_case(
+        journal_database(),
+        attempt_edit=False,
+        prompt_thread_id="$thread-a",
+    )
+    await admit(
+        principal,
+        "$other-prompt",
+        sender=ACCOUNT_ID,
+        thread_id=answer_thread_id,
+        content=interactive_prompt("Other?", "other", source_event_id="$turn"),
+    )
+    await principal.enqueue_matrix_delivery(
+        delivery_id="$pending",
+        stage=DeliveryStage.FINAL,
+        room_id=ROOM_ID,
+        thread_id=delivery_thread_id,
+        payload=interactive_prompt("Pending?", "pending", source_event_id="$turn") if create else edit,
+        edits_event_id=None if create else "$prompt",
+    )
+    assert await principal.claim_matrix_delivery(delivery_id="$pending", stage=DeliveryStage.FINAL) is not None
+
+    if source_kind == "reaction":
+        (record,) = batch.records
+        record = replace(record, source=record.source | {"content": reaction_content("$other-prompt", "1")})
+        claim = principal.claim_interactive_reaction
+    else:
+        record = message("$answer")
+        content: dict[str, object] = {"msgtype": "m.text", "body": "1"}
+        if answer_thread_id is not None:
+            content["m.relates_to"] = {"rel_type": "m.thread", "event_id": answer_thread_id}
+        record.source["content"] = content
+        claim = principal.claim_interactive_text
+    batch = replace(batch, records=(record,))
+    session = _AdapterSession(batch)
+    await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT_ID)
+
+    assert session.acked == [batch]
+    selection = await claim(source_event_id=str(record.source["event_id"]))
+    assert selection is not None
+    assert selection.selected_value == "other"
 
 
 @pytest.mark.asyncio
