@@ -82,8 +82,11 @@ def shown_progress(text: str) -> str:
 
 
 def cap_report(text: str) -> str:
-    """Bound the unmasked report while preserving lookbehind for credential redaction."""
-    return text[-_REPORT_WINDOW_CHARS:]
+    """Bound the report, dropping a clipped first line that could contain an unlabeled credential."""
+    if len(text) <= _REPORT_WINDOW_CHARS:
+        return text
+    tail = text[-_REPORT_WINDOW_CHARS:]
+    return tail.split("\n", 1)[1] if text[-_REPORT_WINDOW_CHARS - 1] != "\n" and "\n" in tail else tail
 
 
 def report_tool_progress(text: str) -> None:

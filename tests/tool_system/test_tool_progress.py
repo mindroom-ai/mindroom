@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 from mindroom.redaction import REDACTED
-from mindroom.tool_system.progress import cap_progress, report_tool_progress, shown_progress, tool_progress_reporter
+from mindroom.tool_system.progress import (
+    _REPORT_WINDOW_CHARS,
+    cap_progress,
+    cap_report,
+    report_tool_progress,
+    shown_progress,
+    tool_progress_reporter,
+)
 
 
 def test_a_nested_progress_reporter_keeps_its_reports_from_the_one_it_shadows() -> None:
@@ -46,3 +53,12 @@ def test_job_progress_masks_a_long_private_key_before_capping() -> None:
         report_tool_progress("setup\n" * 100 + key + tail)
 
     assert progress == [REDACTED + tail]
+
+
+def test_report_drops_a_credential_clipped_by_the_window() -> None:
+    """Masking the output below Token: must not pull a clipped credential into visible progress."""
+    headless = "fixture-credential-fragment\nToken:\n"
+    padding = "x" * (_REPORT_WINDOW_CHARS - len(headless))
+    report = cap_report("API_KEY=prefix-" + headless + padding)
+
+    assert cap_progress(report) == shown_progress(report) == f"Token:\n{REDACTED}"
