@@ -14,7 +14,7 @@ register_builtin_tool_metadata(
         name="compact_context",
         file_access=ToolFileAccess.NONE,
         display_name="Context Compaction",
-        description="Compact conversation context mid-turn in this conversation scope",
+        description="Compact conversation context with optional summary focus",
         docs_url="https://docs.mindroom.chat/configuration/history/#manual-compaction",
         category=ToolCategory.PRODUCTIVITY,
         icon="Minimize2",

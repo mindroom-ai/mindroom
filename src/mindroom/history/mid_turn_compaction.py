@@ -290,7 +290,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     if scope_fold is not None:
         store, session = scope_fold
         remember_fork_frame(warm_frame_key(store.path, owner_scope(session), session.session_id), live_request)
-    requested = _consume_request(state.run.compaction_requests, compaction.scope)
+    requested, focus = _consume_request(state.run.compaction_requests, compaction.scope)
     if (compaction.stopped and not requested) or (policy := compaction.policy) is None:
         return
     if not requested and (not policy.inputs.execution_plan.automatic_compaction or policy.limit is None):
@@ -335,6 +335,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
             replace(state.request(rewritten), native_compaction=None),
         ),
         hook_mode=hook_mode,
+        focus=focus,
         tool_output_reader=state.run.tool_output_reader,
     )
     if fold is None:
@@ -424,11 +425,13 @@ async def _prune_before_fold(
     return True
 
 
-def _consume_request(requests: set[HistoryScope] | None, scope: HistoryScope) -> bool:
+def _consume_request(
+    requests: dict[HistoryScope, str | None] | None,
+    scope: HistoryScope,
+) -> tuple[bool, str | None]:
     if requests is None or scope not in requests:
-        return False
-    requests.discard(scope)
-    return True
+        return False, None
+    return True, requests.pop(scope)
 
 
 def _disable_native_compaction(state: LoopState, *, requested: bool, client_triggered: bool) -> None:
@@ -478,6 +481,7 @@ async def _summarize(
     size_request: Callable[[list[Message]], int],
     *,
     hook_mode: CompactionMode = "auto",
+    focus: str | None = None,
     tool_output_reader: ToolOutputReader | None = None,
 ) -> _Fold | None:
     """Fold the history and every exchange of the turn into a summary and rewrite the request.
@@ -509,6 +513,7 @@ async def _summarize(
                     session_id=record.session_id or "",
                     scope=compaction.scope,
                     on_usage=_summary_usage_recorder(compaction, record),
+                    focus=focus,
                 ),
                 layout.previous_run_local_summary,
                 snapshots,
@@ -586,6 +591,7 @@ async def _summarize(
             session=session,
             max_summary_tokens=None if policy.limit is None else policy.limit - kept_tokens,
             hook_mode=hook_mode,
+            focus=focus,
         )
     except Exception:
         logger.exception("Mid-turn compaction failed; continuing without it", run_id=record.run_id)
@@ -607,6 +613,7 @@ async def _compact_scope(
     session: ConversationSession,
     max_summary_tokens: int | None,
     hook_mode: CompactionMode = "auto",
+    focus: str | None = None,
 ) -> _Fold | None:
     """Append one summary row to ``session``'s scope, covering its runs after the latest row and this run's exchanges.
 
@@ -681,6 +688,7 @@ async def _compact_scope(
                 runtime_paths=compaction.runtime_paths,
                 session_id=session.session_id,
                 scope=scope,
+                focus=focus,
                 # A first turn's fold records its summary usage before any run of the conversation is stored.
                 on_usage=scope_usage_recorder(
                     store,

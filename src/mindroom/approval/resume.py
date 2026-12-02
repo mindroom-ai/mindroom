@@ -97,7 +97,7 @@ def resume_inputs(
     user_id: str | None,
     model_name: str,
     history_scope: HistoryScope | None,
-    compaction_requests: set[HistoryScope] | None = None,
+    compaction_requests: dict[HistoryScope, str | None] | None = None,
     tool_output_reader: ToolOutputReader | None = None,
 ) -> tuple[list[Message], Callable[[str], RunContext]]:
     """Return the resume request of ``paused`` where ``storage`` stores it, and the context of its resumed run.
@@ -117,7 +117,7 @@ def resume_inputs(
             session=session,
             history_scope=history_scope,
             model_name=model_name,
-            compaction_requests=set() if compaction_requests is None else compaction_requests,
+            compaction_requests={} if compaction_requests is None else compaction_requests,
             tool_output_reader=tool_output_reader or bind_tool_output_reader(storage),
         ),
     )
@@ -136,7 +136,7 @@ def resume_from_session(
     persist: Persist[RunRecord],
     request_template: ModelRequest,
     model_name: str,
-    compaction_requests: set[HistoryScope] | None = None,
+    compaction_requests: dict[HistoryScope, str | None] | None = None,
     tool_output_reader: ToolOutputReader | None = None,
 ) -> AsyncIterator[RunEvent]:
     """Resume ``paused`` where ``storage`` stores it with ``decisions``: the history ``plan`` replays, then the request.
@@ -251,8 +251,8 @@ class ResumeRunner:
         return configured_replay_plan(history_settings=self.build.history_settings, estimated_tokens=0)
 
     @cached_property
-    def _compaction_requests(self) -> set[HistoryScope]:
-        return set()
+    def _compaction_requests(self) -> dict[HistoryScope, str | None]:
+        return {}
 
     @cached_property
     def _hooks(self) -> LoopHooks:

@@ -716,7 +716,7 @@ class _TurnRunContinuation:
     hooks: LoopHooks
     storage: RunStorage
     terminal: TerminalRecord[RunRecord]
-    compaction_requests: set[HistoryScope] | None = None
+    compaction_requests: dict[HistoryScope, str | None] | None = None
     tool_output_reader: ToolOutputReader | None = None
 
     def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:

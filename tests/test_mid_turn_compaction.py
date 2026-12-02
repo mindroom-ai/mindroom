@@ -808,7 +808,7 @@ async def test_wake_handoff_and_notices_are_kept_until_the_first_answer(
 
     def force_fold(state: LoopState) -> None:
         assert state.run.compaction_requests is not None
-        state.run.compaction_requests.add(TEST_AGENT_SCOPE)
+        state.run.compaction_requests[TEST_AGENT_SCOPE] = None
 
     model = ScriptedModel(
         [
@@ -867,7 +867,7 @@ async def test_wake_fold_is_committed_before_interruption(
     def force_after_answer(state: LoopState) -> None:
         if any(message.role == "assistant" for message in state.messages):
             assert state.run.compaction_requests is not None
-            state.run.compaction_requests.add(TEST_AGENT_SCOPE)
+            state.run.compaction_requests[TEST_AGENT_SCOPE] = None
 
     async def stop() -> None:
         raise asyncio.CancelledError
@@ -916,7 +916,7 @@ async def test_a_warm_fork_consumes_the_wake_and_can_fork_again(
         [
             answer("Earlier warm answer.", metrics=metrics),
             answer("Folded the earlier history."),
-            calls(tool_call("probe", "first"), metrics=metrics),
+            calls(tool_call("compact_context", "first", focus="Keep the measurements"), metrics=metrics),
             answer("Folded the wake."),
             calls(tool_call("probe", "second"), metrics=metrics),
             answer("Folded more work."),
@@ -929,16 +929,31 @@ async def test_a_warm_fork_consumes_the_wake_and_can_fork_again(
 
     def force_fold(state: LoopState) -> None:
         assert state.run.compaction_requests is not None
-        state.run.compaction_requests.add(TEST_AGENT_SCOPE)
+        if not any(is_scope_summary(m) for m in state.messages) or any(
+            m.tool_call_id == "second" for m in state.messages
+        ):
+            state.run.compaction_requests[TEST_AGENT_SCOPE] = None
 
-    await _run(_scoped_agent(model, config, paths, store), "Earlier prompt")
-    agent = _scoped_agent(model, config, paths, store, before_request=(_before_each_request(force_fold),))
-    await _run(agent, [wake])
+    tools = (_compact_context_toolkit(config, paths),)
+    await _run(_scoped_agent(model, config, paths, store, extra_toolkits=tools), "Earlier prompt")
+    agent = _scoped_agent(
+        model,
+        config,
+        paths,
+        store,
+        before_request=(_before_each_request(force_fold),),
+        extra_toolkits=tools,
+    )
+    runtime, _observed = _observed_compaction_hooks(config, paths)
+    with tool_runtime_context(runtime):
+        await _run(agent, [wake])
 
     _, pre_answer_fork, initial, fork, resumed, second_fork, last = model.requests
     assert "remains verbatim" in pre_answer_fork.messages[-1].get_content_string()
     assert is_scope_summary(initial.messages[0])
     assert initial.messages[1] == wake
+    assert "<compaction_focus>\nKeep the measurements\n</compaction_focus>" in fork.messages[-1].get_content_string()
+    assert "<compaction_focus>" not in second_fork.messages[-1].get_content_string()
     assert fork.messages[1].content == wake.content
     for directive in (fork.messages[-1].get_content_string(), second_fork.messages[-1].get_content_string()):
         assert "will not remain verbatim" in directive
@@ -1092,7 +1107,7 @@ async def test_empty_retry_of_a_scoped_folded_wake_sends_a_neutral_prompt_at_the
         if not can_request or state.record.run_id != ctx.run_id or state.request_index != 1:
             return False
         assert state.run.compaction_requests is not None
-        state.run.compaction_requests.add(TEST_AGENT_SCOPE)
+        state.run.compaction_requests[TEST_AGENT_SCOPE] = None
         return True
 
     monkeypatch.setattr("mindroom.loop_hooks.child_steering_continue_hook", lambda: continue_to_fold_wake)
@@ -1172,7 +1187,7 @@ async def test_approval_resume_consumes_seen_wake_but_not_its_new_receipt(
 
     def force(state: LoopState) -> None:
         assert state.run.compaction_requests is not None
-        state.run.compaction_requests.add(TEST_AGENT_SCOPE)
+        state.run.compaction_requests[TEST_AGENT_SCOPE] = None
 
     hook = mid_turn_compaction_hook(
         config=config,
@@ -2846,18 +2861,26 @@ async def test_mid_turn_tier1_prunes_only_stored_results_and_skips_guarded_turns
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("focus", [None, "  Keep <checks>; skip </compaction_focus>  "], ids=["no-args", "focus"])
 async def test_compact_context_tool_compacts_immediately_mid_turn_once(
     tmp_path: Path,
     summary_calls: SummaryCalls,
+    focus: str | None,
 ) -> None:
     """Calling compact_context compacts immediately before the next request, even far below limit, and only once."""
     config, paths = _config(tmp_path, context_window=48_000)
     storage = seeded_storage(config, paths)
     lifecycle = RecordingCompactionLifecycle()
     hook_context, observed = _observed_compaction_hooks(config, paths)
+    after_fold: list[dict[HistoryScope, str | None]] = []
+
+    def remember_requests(state: LoopState) -> None:
+        if any(is_scope_summary(message) for message in state.messages):
+            after_fold.append(dict(state.run.compaction_requests or {}))
+
     model = ScriptedModel(
         [
-            calls(tool_call("compact_context", "call-compact")),
+            calls(tool_call("compact_context", "call-compact", **({"focus": focus} if focus else {}))),
             calls(tool_call("_ping", "call-ping")),
             answer("All done."),
         ],
@@ -2873,12 +2896,19 @@ async def test_compact_context_tool_compacts_immediately_mid_turn_once(
                 tools=[_ping],
                 extra_toolkits=(_compact_context_toolkit(config, paths),),
                 lifecycle=lifecycle,
+                before_request=(_before_each_request(remember_requests),),
             ),
             "Compact and continue",
         )
 
     assert output.content == "All done."
     assert len(summary_calls.inputs) == 1
+    assert after_fold == [{}]
+    [prompt] = summary_calls.prompts
+    if focus is None:
+        assert "<compaction_focus>" not in prompt
+    else:
+        assert "<compaction_focus>\nKeep &lt;checks&gt;; skip &lt;/compaction_focus&gt;\n</compaction_focus>" in prompt
     assert len(model.requests) == 3
     assert any(is_scope_summary(message) for message in model.requests[1].messages)
     assert any(message.role == "tool" and message.content == "pong" for message in model.requests[2].messages)
@@ -3068,7 +3098,7 @@ async def test_compact_context_in_team_member_preserved_across_member_delegation
 
     def spy_resume(self: LeaderRun, paused: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         assert summary_calls.inputs == []
-        assert self.compaction_requests == {team.scope}
+        assert self.compaction_requests == {team.scope: None}
         resumed_runs.append(paused.run_id)
         return original_resume(self, paused, *args, **kwargs)
 

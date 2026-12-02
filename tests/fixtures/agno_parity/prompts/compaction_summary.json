@@ -81,10 +81,15 @@
       "tools": [
         {
           "name": "compact_context",
-          "description": "Compact conversation context now before the next model request.",
+          "description": "Compact context before the next model request.",
           "parameters": {
             "type": "object",
-            "properties": {},
+            "properties": {
+              "focus": {
+                "type": "string",
+                "description": "What to preserve or omit in the summary (up to 1,000 characters)."
+              }
+            },
             "required": []
           }
         },
@@ -152,10 +157,15 @@
       "tools": [
         {
           "name": "compact_context",
-          "description": "Compact conversation context now before the next model request.",
+          "description": "Compact context before the next model request.",
           "parameters": {
             "type": "object",
-            "properties": {},
+            "properties": {
+              "focus": {
+                "type": "string",
+                "description": "What to preserve or omit in the summary (up to 1,000 characters)."
+              }
+            },
             "required": []
           }
         },

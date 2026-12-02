@@ -78,10 +78,9 @@ class RunContext:
     run stores none of its team's. ``history_scope`` is the stored conversation a team run and its member runs belong
     to, which tools that address history by scope read; None for an agent's own run, whose scope is its agent's.
     ``model_name`` is the configured model the run resolved, which its tool calls carry; a team's member runs carry
-    the leader's. ``compaction_requests`` holds the history scopes for which tools in this run requested immediate
-    mid-turn compaction before the next model request of that scope (a team's member runs share the leader's set), or
-    None for callers that execute tool calls without a following model loop. ``tool_output_reader`` gives the
-    run's tools lookup access to its pruned history results, when one is bound.
+    the leader's. ``compaction_requests`` maps scopes queued for immediate compaction to their optional focus.
+    Team members share the leader's requests. None means the caller executes tools without a following model loop.
+    ``tool_output_reader`` lets the run's tools recall eligible tool results.
     """
 
     run_id: str
@@ -91,7 +90,7 @@ class RunContext:
     metadata: dict[str, Any] | None = None
     history_scope: HistoryScope | None = None
     model_name: str | None = None
-    compaction_requests: set[HistoryScope] | None = field(default_factory=set)
+    compaction_requests: dict[HistoryScope, str | None] | None = field(default_factory=dict)
     tool_output_reader: ToolOutputReader | None = None
 
     @property

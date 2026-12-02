@@ -172,6 +172,7 @@ The default idle threshold is half the foreground trigger. Set either `threshold
 ### Manual compaction
 
 Add the `compact_context` tool to an agent's `tools` to let it request compaction itself.
+Its optional `focus` tells the summary what to emphasize or omit, for example `compact_context(focus="Keep the benchmark results; drop the setup attempts")`.
 When called inside a running turn, it triggers immediate mid-turn compaction before the next model request of that turn (for a team member, before the team leader's next request in the team scope) and always uses text compaction, even when automatic compaction is disabled.
 When called outside a running turn, it falls back to scheduling compaction before the next reply in the same conversation.
 It requires a summary model with a `context_window` and the same 2,000-token summary input budget; otherwise the tool returns `Error: Compaction is unavailable for this scope because ...` with the reason.

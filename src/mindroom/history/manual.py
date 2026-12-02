@@ -68,6 +68,7 @@ async def schedule_compaction_before_next_reply(
     room_id: str | None,
     thread_id: str | None = None,
     budget: TurnBudget | None = None,
+    focus: str | None = None,
 ) -> str | None:
     """Schedule text compaction before the next reply in ``scope``; return why it is unavailable, else None.
 
@@ -78,9 +79,9 @@ async def schedule_compaction_before_next_reply(
     if isinstance(plan, str):
         return plan
 
-    # The flag merges into the metadata the stored row holds, in the database's lane as the session's other writes
+    # The request merges into the metadata the stored row holds, in the database's lane as the session's other writes
     # run; a new session names that row, which the write creates when the scope has none yet. No run save writes
-    # session metadata, so the requesting run's own saves keep the flag.
+    # session metadata, so the requesting run's own saves keep the request.
     await run_session_storage_operation(
         partial(
             create_scope_session_storage,
@@ -89,7 +90,12 @@ async def schedule_compaction_before_next_reply(
             runtime_paths=runtime_paths,
             execution_identity=execution_identity,
         ),
-        partial(set_force_compaction, session=new_scope_session(session_id=session_id, scope=scope), forced=True),
+        partial(
+            set_force_compaction,
+            session=new_scope_session(session_id=session_id, scope=scope),
+            forced=True,
+            focus=focus,
+        ),
     )
     logger.info(
         "Manual compaction scheduled",

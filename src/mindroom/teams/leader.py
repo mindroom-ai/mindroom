@@ -50,7 +50,7 @@ class LeaderRun:
     hooks: LoopHooks
     request_template: ModelRequest
     model_name: str
-    compaction_requests: set[HistoryScope] = field(default_factory=set)
+    compaction_requests: dict[HistoryScope, str | None] = field(default_factory=dict)
     on_usage_updated: TeamUsageHook | None = None
     include_folded_tool_outputs: bool = False
 

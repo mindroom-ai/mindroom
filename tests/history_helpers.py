@@ -775,6 +775,7 @@ class SummaryCalls:
     """
 
     inputs: list[str] = field(default_factory=list)
+    prompts: list[str] = field(default_factory=list)
     fail: bool = False
     cancel: bool = False
     summary: str | None = None
@@ -784,13 +785,14 @@ class SummaryCalls:
         *,
         model: ModelProvider,
         summary_input: str,
-        summary_prompt: str,  # noqa: ARG002
+        summary_prompt: str,
         timeout_seconds: float,  # noqa: ARG002
         on_usage: SummaryUsageRecorder | None = None,
         keep_thinking_setting: bool = False,  # noqa: ARG002
         allow_transient_fallback: bool = False,  # noqa: ARG002
     ) -> str:
         self.inputs.append(summary_input)
+        self.prompts.append(summary_prompt)
         if on_usage is not None:
             await on_usage(model.identity, MessageMetrics(tokens=TokenCounts(input_tokens=7, output_tokens=3)))
         if self.cancel:

@@ -433,9 +433,11 @@ async def test_prepare_history_for_run_clears_forced_flag_when_no_visible_runs(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("focus", [None, "Keep the benchmark result"], ids=["legacy-flag", "focus"])
 async def test_prepare_history_for_run_forced_compaction_compacts_single_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    focus: str | None,
 ) -> None:
     """Forced compaction of a single run produces a summary and clears the flag."""
     config, runtime_paths = _make_config(tmp_path)
@@ -446,16 +448,19 @@ async def test_prepare_history_for_run_forced_compaction_compacts_single_run(
             _completed_run("run-1", agent_id="test_agent"),
         ],
     )
-    session.metadata = with_force_compaction(session.metadata)
+    if focus is None:
+        session.metadata = with_force_compaction(session.metadata)
     seed_session(storage, session)
+    if focus is not None:
+        tool = CompactContextTools("test_agent", config, runtime_paths, _execution_identity())
+        assert await tool.compact_context(focus=f"  {focus}\n") == COMPACT_CONTEXT_SUCCESS
+        session = storage.load_session("session-1")
+        assert session is not None
+        assert read_scope_state(session).compaction_focus == focus
 
     install_model_providers(monkeypatch, {"default": summary_model()})
-    with patch(
-        "mindroom.history.summarizer.generate_compaction_summary",
-        new=AsyncMock(
-            return_value="single run summary",
-        ),
-    ):
+    summarize = AsyncMock(return_value="single run summary")
+    with patch("mindroom.history.summarizer.generate_compaction_summary", new=summarize):
         prepared = await prepare_history_for_run_for_test(
             agent_name="test_agent",
             full_prompt="Current question",
@@ -473,6 +478,12 @@ async def test_prepare_history_for_run_forced_compaction_compacts_single_run(
     assert persisted.summary.text == "single run summary"
     assert persisted.runs == []
     assert not has_queued_force_compaction(storage, "session-1")
+    assert read_scope_state(persisted).compaction_focus is None
+    prompt = summarize.await_args.kwargs["summary_prompt"]
+    if focus is None:
+        assert "<compaction_focus>" not in prompt
+    else:
+        assert f"<compaction_focus>\n{focus}\n</compaction_focus>" in prompt
     assert len(folded_run_ids(storage)) == 1
     assert prepared.compaction_reply_outcome == "success"
 
@@ -833,7 +844,7 @@ async def test_compact_context_with_delegation_compacts_on_parent_resume(
     ) -> Any:  # noqa: ANN401
         assert paused.status is RunStatus.paused
         assert summary_mock.await_count == 0
-        assert self.compaction_requests == {HistoryScope(kind="agent", scope_id="coder")}
+        assert self.compaction_requests == {HistoryScope(kind="agent", scope_id="coder"): None}
         continued_runs.append(paused.run_id)
         return original_continue(self, paused, decisions)
 
@@ -882,7 +893,7 @@ def test_compact_context_stays_in_loop_and_detached_job_clears_compaction_reques
     assert approval_can_run_as_job(function, tool) is False
     assert wait_mode(job_tool, depth=0, context=runtime_context) == "native"
 
-    live_requests = {_AGENT_SCOPE}
+    live_requests: dict[HistoryScope, str | None] = {_AGENT_SCOPE: "Stay focused"}
     job_call = JobCall(
         tool=job_tool,
         arguments={},
@@ -896,7 +907,7 @@ def test_compact_context_stays_in_loop_and_detached_job_clears_compaction_reques
     )
     detached = _detached(job_call)
     assert detached.context.compaction_requests is None
-    assert live_requests == {_AGENT_SCOPE}
+    assert live_requests == {_AGENT_SCOPE: "Stay focused"}
 
 
 @pytest.mark.asyncio
