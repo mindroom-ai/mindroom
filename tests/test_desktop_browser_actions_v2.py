@@ -601,6 +601,22 @@ async def test_foreground_css_click_respects_overlay_on_aria_hidden_button(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_foreground_css_click_on_aria_hidden_icon_hits_button(tmp_path: Path) -> None:
+    """A pointer-transparent icon may delegate a foreground click to its containing button."""
+    html = """<!doctype html><button id="save" onclick="this.dataset.clicked = event.isTrusted">
+      <span id="icon" aria-hidden="true" style="pointer-events:none">Save</span>
+    </button>"""
+    async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
+        opened = await provider.execute("open", {"targetUrl": base_url, "focus": True, "observation": "none"})
+        target_id = str(opened.payload["targetId"])
+        page = provider.registry.tabs[target_id].page
+        assert await page.evaluate("document.hidden") is False
+        async with asyncio.timeout(5):
+            await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "#icon"}})
+        assert await page.locator("#save").get_attribute("data-clicked") == "true"
+
+
+@pytest.mark.asyncio
 async def test_stale_and_removed_ref_error_attaches_fresh_snapshot_and_updates_refs(tmp_path: Path) -> None:
     """Unknown snapshot ref and detached DOM element attach a fresh snapshot; ordinary timeouts do not."""
     # Narrow stale-ref detection unit checks.
@@ -1617,9 +1633,7 @@ async def test_hidden_tab_drag_missing_end_ref_triggers_stale_ref_recovery_and_t
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Hidden-tab drag on a stale/detached endRef raises BrowserRefError with fresh snapshot; real two-tab click/hover keeps Tab 2 active."""
-    from mindroom.browser.page_act_schema import BrowserRefError  # noqa: PLC0415
-
+    """Distinguish pre-input drag failures from post-input ones while keeping Tab 2 active."""
     html = """<!doctype html><html><head><title>Tab One</title></head><body>
       <button id="bg-btn" type="button" style="padding:10px 20px;">Background Click</button>
       <div id="bg-hover" style="width:120px;height:40px;background:#ddd;">Background Hover</div>
@@ -1687,14 +1701,10 @@ async def test_hidden_tab_drag_missing_end_ref_triggers_stale_ref_recovery_and_t
               document.getElementById("drag-dst").remove();
             }""",
         )
-        with pytest.raises(BrowserRefError, match="Fresh page snapshot") as stale_exc:
-            await execute_act(
-                tab1,
-                drag,
-                on_close=lambda: None,
-                settle_ms=0,
-            )
-        assert stale_exc.value.snapshot_obs is not None
+        with pytest.raises(PlaywrightBrowserError, match="Fresh page snapshot") as caught:
+            await provider.execute("act", {"targetId": tab1_id, "request": drag, "settleMs": 0})
+        assert type(caught.value) is PlaywrightBrowserError
+        assert await tab1.page.locator("#drag-cover").count() == 0
 
 
 @pytest.mark.asyncio
@@ -2292,6 +2302,13 @@ async def test_cdp_click_oopif_regular_and_hidden_toggle_parent_modal_obstructio
             assert await oopif_frame.evaluate("() => window.__oopifClicks") == 3
             assert await oopif_frame.evaluate("() => document.getElementById('oopif-cb').checked") is True
             assert await tab.page.evaluate("() => window.__modalClicks") == 0
+
+            # The original ref is still in the snapshot, but its frame is gone before any click can run.
+            await tab.page.locator("#oopif-frame").evaluate("el => el.remove()")
+            with pytest.raises(PlaywrightBrowserError, match=r"Target iframe.*no longer attached") as caught:
+                await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": btn_ref}})
+            assert type(caught.value) is PlaywrightBrowserError
+            assert "Fresh page snapshot" in str(caught.value)
 
 
 @pytest.mark.asyncio

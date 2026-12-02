@@ -32,7 +32,11 @@ from mindroom.browser.fetch_guard import (
     continue_or_abort_browser_websocket,
     validate_browser_websocket_url,
 )
-from mindroom.browser.page_snapshot import friendly_playwright_browser_error_message, give_chromium_a_short_tmpdir
+from mindroom.browser.page_snapshot import (
+    ResolvedRef,
+    friendly_playwright_browser_error_message,
+    give_chromium_a_short_tmpdir,
+)
 from mindroom.desktop.browser_contract import (
     STABLE_BROWSER_CONTROL_ACTIONS,
     PlaywrightActionOutcomeUnknownError,
@@ -1075,19 +1079,36 @@ async def test_post_dispatch_control_failure_reports_unknown_outcome(
         await provider.execute("act", {"targetId": target_id, "request": {"kind": "wait", "text": "Missing"}})
     assert type(caught.value) is PlaywrightBrowserError
 
-    for error, detail in (
-        ("TypeError: not a function", "TypeError"),
-        ("SyntaxError: Illegal return statement", "bare return"),
+    with pytest.raises(PlaywrightBrowserError, match="not a bare return statement") as caught:
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "evaluate", "fn": "return 1"}})
+    assert type(caught.value) is PlaywrightBrowserError
+
+    for fn, error in (
+        ("run()", "TypeError: not a function"),
+        ("() => eval('return 1')", "SyntaxError: Illegal return statement"),
     ):
         page.evaluate_error = PlaywrightError(error)
-        with pytest.raises(PlaywrightActionOutcomeUnknownError, match=detail):
-            await provider.execute("act", {"targetId": target_id, "request": {"kind": "evaluate", "fn": "run()"}})
+        with pytest.raises(PlaywrightActionOutcomeUnknownError, match=error):
+            await provider.execute("act", {"targetId": target_id, "request": {"kind": "evaluate", "fn": fn}})
 
     # Even when stale-ref recovery attaches a snapshot, it cannot prove a locator click sent no input.
     error = PlaywrightTimeoutError("Locator.click: element is not attached to the DOM")
     monkeypatch.setattr(_FakeLocator, "click", AsyncMock(side_effect=error))
     with pytest.raises(PlaywrightActionOutcomeUnknownError, match="Fresh page snapshot"):
         await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "#submit"}})
+
+    # A known refusal on the second field does not make a multi-field fill safe to replay.
+    provider.registry.tabs[target_id].ref_targets["e99"] = ResolvedRef(
+        ref="e99",
+        selector="#other",
+        backend_dom_node_id=99,
+        is_main_frame=False,
+        is_oopif=True,
+    )
+    fields = [{"selector": "#email", "value": "changed"}, {"ref": "e99", "value": "never filled"}]
+    with pytest.raises(PlaywrightActionOutcomeUnknownError, match=r"Target iframe.*no longer attached"):
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "fill", "fields": fields}})
+    assert ("fill", "#email", "changed") in page.actions
     await provider.close()
 
 

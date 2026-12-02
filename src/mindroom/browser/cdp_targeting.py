@@ -438,7 +438,7 @@ async def _run_with_target_cdp[T](
     if target.is_oopif:
         if (frame := _find_live_oopif_frame(page, target)) is None:
             msg = f"Target iframe for ref {target.ref!r} is no longer attached"
-            raise RuntimeError(msg)
+            raise BrowserActionNotSentError(msg)
         async with _open_cdp_session(page, frame, label=f"ref {target.ref!r}") as cdp:
             return await operation(cdp, frame)
     return await _run_with_main_cdp(page, warm_cdp, lambda cdp: operation(cdp, None), retry_on_detach=retry_on_detach)

@@ -16,7 +16,7 @@ _POINTER_INTERCEPT_MARKERS = ("intercepts pointer events", "another element woul
 
 
 class BrowserActionNotSentError(RuntimeError):
-    """A click was refused before any click input was sent."""
+    """An action was refused before dispatching its input or user script."""
 
 
 DOM_POINTER_HELPERS_JS = """
@@ -120,7 +120,7 @@ DOM_POINTER_HELPERS_JS = """
     if (res.status !== "hidden_toggle") { scrollInstant(probeTarget); res = test(); }
     return res;
   };
-  const probePointerTarget = () => {
+  const probePointerTarget = (allowInteractiveAncestor = false) => {
     const style = win.getComputedStyle(el);
     if (style.visibility === "hidden" || style.visibility === "collapse" || hasDisplayNone(el)) {
       return { status: "hidden" };
@@ -132,7 +132,9 @@ DOM_POINTER_HELPERS_JS = """
       if (!center) return { status: rect ? "outside_viewport" : "hidden" };
       const topHit = pierceTopHit(center[0], center[1], el);
       const slotted = Boolean(el.assignedSlot && topHit && isIn(topHit, el.assignedSlot));
-      if (!topHit || (!isIn(topHit, el) && !isLabelFor(topHit) && !slotted)) {
+      const interactiveAncestor = allowInteractiveAncestor && topHit?.contains(el)
+        && topHit.matches('button,a,label,[role="button"],[role="link"]');
+      if (!topHit || (!isIn(topHit, el) && !isLabelFor(topHit) && !slotted && !interactiveAncestor)) {
         return { status: "obscured", blocker: desc(topHit) };
       }
       return { status: "ok", cx: center[0], cy: center[1] };
@@ -155,7 +157,7 @@ _INSPECT_POINTER_TARGET_JS = (
       el.getAttribute("tabindex") === "-1" && 'tabindex="-1"',
     ].filter(Boolean);
     if (hiddenToggle === null && opts?.requireEnabled && flags.length) {
-      const probe = probePointerTarget();
+      const probe = probePointerTarget(true);
       if (probe.status === "obscured") return { documentHidden: false, ...probe, flags: flags.join(", ") };
     }
     return { documentHidden: false, hiddenToggle };
@@ -472,7 +474,7 @@ async def resilient_drag(page: Page, start_selector: str, end_selector: str) -> 
     end_locator = page.locator(end_selector).first
     missing_end = f"Element is not attached to the DOM: {end_selector!r}"
     if callable(getattr(end_locator, "count", None)) and await end_locator.count() == 0:
-        raise RuntimeError(missing_end)
+        raise BrowserActionNotSentError(missing_end)
     pressed = False
     try:
         await page.mouse.move(sx, sy)
