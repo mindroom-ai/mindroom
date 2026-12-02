@@ -31,6 +31,7 @@ from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context
+from mindroom.turn_restrictions import turn_restrictions_extra_content, turn_restrictions_from_trusted_content
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.models import FileAccess
     from mindroom.tool_system.tool_function import ToolFunction
+    from mindroom.turn_restrictions import TurnRestrictions
 
 _SettingsSection = Literal[
     "general",
@@ -108,15 +110,29 @@ _CANVAS_REMOTE_ASSETS_HINT = (
 )
 
 
-def _canvas_edit_content(canvas_event_id: str, replacement: dict[str, object], body: str) -> dict[str, object]:
+def _canvas_edit_content(
+    canvas_event_id: str,
+    body: str,
+    metadata: dict[str, object],
+    restrictions: TurnRestrictions,
+) -> dict[str, object]:
     """Replace a canvas; the page travels once, in m.new_content, with plain text as the fallback.
 
     The generic edit envelope copies the replacement into the fallback, which would carry the page twice.
     """
+    policy_content = turn_restrictions_extra_content(restrictions, derived=True)
     return {
         "msgtype": "m.notice",
         "body": f"* {body}",
-        "m.new_content": replacement,
+        **policy_content,
+        "m.new_content": {
+            "msgtype": "m.notice",
+            "body": body,
+            "format": "org.matrix.custom.html",
+            "formatted_body": html_lib.escape(body),
+            UI_ACTION_CONTENT_KEY: metadata,
+            **policy_content,
+        },
         "m.relates_to": {"rel_type": "m.replace", "event_id": canvas_event_id},
     }
 
@@ -349,6 +365,7 @@ class ChatUITools(Toolkit):
             extra_content={
                 "msgtype": "m.notice",
                 UI_ACTION_CONTENT_KEY: metadata,
+                **turn_restrictions_extra_content(context.turn_restrictions, derived=True),
             },
         )
         delivered = await send_message_result(
@@ -472,7 +489,8 @@ class ChatUITools(Toolkit):
         target = await self._canvas_metadata(context, requester_id, canvas_event_id, title, share_state=share_state)
         if isinstance(target, str):
             return target
-        metadata, title = target
+        metadata, title, original_restrictions = target
+        context = context.with_turn_restrictions(original_restrictions)
         body = f"Interactive panel: {title}. Open it in MindRoom Chat to respond."
         canvas = await self._canvas_field(
             context,
@@ -520,9 +538,10 @@ class ChatUITools(Toolkit):
                 action=action,
                 message=_CANVAS_EVENT_ID_ERROR,
             )
-        original = await self._canvas_target(context, requester_id, canvas_event_id, action=action)
-        if isinstance(original, str):
-            return original
+        target = await self._canvas_target(context, requester_id, canvas_event_id, action=action)
+        if isinstance(target, str):
+            return target
+        original, _ = target
         if original.get("share_state") is not True:
             return self._payload(
                 "error",
@@ -558,14 +577,15 @@ class ChatUITools(Toolkit):
         title: str,
         *,
         share_state: bool = False,
-    ) -> tuple[dict[str, object], str] | str:
-        """Return the request metadata and the title; an update without one keeps the canvas's first title."""
+    ) -> tuple[dict[str, object], str, TurnRestrictions] | str:
+        """Return the request metadata, title, and restrictions inherited on update."""
         metadata = cls._action_metadata(context, requester_id, "show_canvas", {})
         if canvas_event_id is None:
-            return metadata, title
-        original = await cls._canvas_target(context, requester_id, canvas_event_id)
-        if isinstance(original, str):
-            return original
+            return metadata, title, context.turn_restrictions
+        target = await cls._canvas_target(context, requester_id, canvas_event_id)
+        if isinstance(target, str):
+            return target
+        original, original_restrictions = target
         # Chat accepts an edit only when its authority fields equal the original request's, and
         # whether a canvas shares its state is one of them, so the user is told before anything is shared.
         metadata["thread_id"] = original.get("thread_id")
@@ -583,7 +603,7 @@ class ChatUITools(Toolkit):
                 title = first_title
         if not _canvas_title_is_valid(title):
             return cls._canvas_error(_CANVAS_TITLE_ERROR)
-        return metadata, title
+        return metadata, title, original_restrictions
 
     @classmethod
     def _canvas_input_error(
@@ -663,17 +683,6 @@ class ChatUITools(Toolkit):
             return self._canvas_error("Canvas file is empty.", path=path)
         return page
 
-    @staticmethod
-    def _canvas_replacement(body: str, metadata: dict[str, object]) -> dict[str, object]:
-        """Return the notice content shared by a new canvas and an edit's m.new_content."""
-        return {
-            "msgtype": "m.notice",
-            "body": body,
-            "format": "org.matrix.custom.html",
-            "formatted_body": html_lib.escape(body),
-            UI_ACTION_CONTENT_KEY: metadata,
-        }
-
     @classmethod
     async def _canvas_field(
         cls,
@@ -701,8 +710,9 @@ class ChatUITools(Toolkit):
             inline: dict[str, object] = {"title": title, "html": page.decode("utf-8"), **presentation}
             probe = _canvas_edit_content(
                 canvas_event_id or _CANVAS_SIZE_PROBE_EVENT_ID,
-                cls._canvas_replacement(body, {**metadata, "canvas": inline}),
                 body,
+                {**metadata, "canvas": inline},
+                context.turn_restrictions,
             )
             if calculate_event_size(probe) <= EDIT_MESSAGE_SIZE_LIMIT:
                 return inline
@@ -743,7 +753,7 @@ class ChatUITools(Toolkit):
         delivered = await send_message_result(
             context.client,
             context.room_id,
-            _canvas_edit_content(canvas_event_id, cls._canvas_replacement(body, metadata), body),
+            _canvas_edit_content(canvas_event_id, body, metadata, context.turn_restrictions),
             operation="chat_ui_canvas_update",
         )
         if delivered is None:
@@ -772,8 +782,8 @@ class ChatUITools(Toolkit):
         canvas_event_id: str,
         *,
         action: str = "show_canvas",
-    ) -> dict[str, object] | str:
-        """Return the original request of this agent's own canvas for the same requester and room."""
+    ) -> tuple[dict[str, object], TurnRestrictions] | str:
+        """Read the metadata and denials of the agent's own canvas for this requester and room."""
         update = action == "show_canvas"
         instead = "; call show_canvas without canvas_event_id instead." if update else "."
 
@@ -821,7 +831,8 @@ class ChatUITools(Toolkit):
                 "That canvas belongs to another conversation"
                 + ("; show a new canvas here instead." if update else "."),
             )
-        return metadata
+        # The ownership check above matches the managed sender verified by _validated_context.
+        return metadata, turn_restrictions_from_trusted_content(content).derived()
 
 
 async def _send_computer_notice(context: ToolRuntimeContext, requester_id: str, notice: _ComputerNotice) -> str:

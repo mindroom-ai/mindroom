@@ -8,7 +8,7 @@ import json
 import os
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from mindroom.attachments.storage import (
     AttachmentRecord,
@@ -63,6 +63,7 @@ from mindroom.tool_system.sandbox_proxy import (
     view_file_from_worker,
 )
 from mindroom.tool_system.tool_function import ToolValue
+from mindroom.turn_restrictions import turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     from mindroom.config.models import FileAccess
@@ -474,7 +475,10 @@ async def send_resolved_attachments(
         thread_id=thread_id,
         known_latest_thread_event_id=known_latest_thread_event_id,
     )
-    extra_content: dict[str, Any] = {SKIP_MENTIONS_KEY: True}
+    extra_content = {
+        SKIP_MENTIONS_KEY: True,
+        **turn_restrictions_extra_content(context.turn_restrictions, derived=True),
+    }
     if suppress_push:
         extra_content[SUPPRESS_PUSH_KEY] = True
     for attachment in attachments:

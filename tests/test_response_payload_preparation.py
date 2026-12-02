@@ -37,6 +37,7 @@ from mindroom.response_payload_preparation import (
 )
 from mindroom.response_sources import Owned, ResponseSources
 from mindroom.turn_policy import PreparedDispatch
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
 from tests.bot_helpers import _hook_plugin
 from tests.conftest import (
     unwrap_extracted_collaborator,
@@ -163,6 +164,38 @@ def _held(
     )
     message.edited_timestamp = None if revision is None else edited_at
     return message
+
+
+@pytest.mark.asyncio
+async def test_route_refresh_and_prepare_preserve_targets_and_union_denials(tmp_path: Path) -> None:
+    """A routed edit and replay restrictions must not replace the dispatch's independent target."""
+    preparer = _bot(tmp_path)._request_payload_preparer
+    locked_target = _target(thread_id="$locked")
+    dispatch_target = _target(thread_id="$dispatch")
+    preparation = _preparation(dispatch_target)
+    dispatch = preparation.dispatch
+    slack_denials = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    dispatch_envelope = replace(dispatch.envelope, origin=replace(dispatch.envelope.origin, restrictions=slack_denials))
+    request = _request(
+        locked_target,
+        replace(preparation, dispatch=replace(dispatch, envelope=dispatch_envelope)),
+        thread_history=[_held("$first", "edited route", revision="$edit")],
+        prompt_source_event_ids=("$first",),
+    )
+    envelope = request.response_envelope
+    automation_denials = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    origin = replace(envelope.origin, restrictions=automation_denials)
+    request = replace(request, response_envelope=replace(envelope, origin=origin))
+
+    refreshed = await preparer.refresh_route(request)
+    assert refreshed.prompt == "edited route"
+    assert refreshed.response_envelope.target == locked_target
+    prepared = await preparer.prepare(refreshed)
+    assert prepared.response_envelope.target == dispatch_target
+    assert prepared.response_envelope.origin.restrictions.denied == {
+        AUTOMATION_WRITE_CAPABILITY,
+        SLACK_WRITE_CAPABILITY,
+    }
 
 
 @pytest.mark.parametrize(

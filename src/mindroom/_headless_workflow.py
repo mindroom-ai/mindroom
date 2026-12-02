@@ -38,7 +38,11 @@ from mindroom.tool_jobs.runtime import JobAccessError, ToolJobRuntime, is_workfl
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execution_scope
+from mindroom.tool_system.runtime_context import (
+    DetachedToolRuntime,
+    tool_execution_scope,
+    with_derived_turn_restrictions,
+)
 from mindroom.tool_system.worker_routing import durable_conversation_scope, serialize_tool_execution_identity
 from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
@@ -227,7 +231,8 @@ class _Owner:
         if not self.is_authorized(run):
             msg = "Script attempt does not belong to this headless workflow."
             raise ValueError(msg)
-        return replace(self.context, correlation_id=correlation_id)
+        context = with_derived_turn_restrictions(self.context, run.turn_restrictions)
+        return context if context.correlation_id == correlation_id else replace(context, correlation_id=correlation_id)
 
     def resolve_worker_authority(
         self,
@@ -373,6 +378,7 @@ async def execute_workflow(
 ) -> HeadlessWorkflowResult:
     """Reserve, launch and settle an inline root, returning its durable report and ledger."""
     paths = authority.runtime_paths
+    authority = replace(authority, turn_restrictions=authority.turn_restrictions.derived())
     context = DetachedToolRuntime(authority, identity, config_plugins(authority.config, paths))
     assert paths.control_state_root is not None
     directory = paths.control_state_root / "workflow_runs"

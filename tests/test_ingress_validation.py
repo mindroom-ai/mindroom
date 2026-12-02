@@ -18,11 +18,13 @@ from mindroom.constants import (
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
+    PER_FIRE_THREAD_ROOT_KEY,
     ROUTE_EVENT_TYPE,
     SOURCE_KIND_KEY,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     TOOL_TRACE_CONTENT_KEY,
+    TURN_RESTRICTIONS_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
 )
 from mindroom.contacts.store import _contacts_path
@@ -35,6 +37,7 @@ from mindroom.dispatch_source import (
     IMAGE_SOURCE_KIND,
     INTERACTIVE_SELECTION_SOURCE_KIND,
     MEDIA_SOURCE_KIND,
+    REACTIVE_TRIGGER_SOURCE_KIND,
     SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
@@ -44,6 +47,12 @@ from mindroom.entity_resolution import mindroom_user_id
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.journal_dispatch import _route_as_message
 from mindroom.turn_origin import TurnIntent
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from mindroom.turns.facts import command_for, is_voice_echo
 from tests.access_schema_support import with_current_room_member_access
 from tests.conftest import bind_runtime_paths, parsed_route, runtime_paths_for, test_runtime_paths
@@ -216,6 +225,35 @@ def _validator(tmp_path: Path) -> tuple[IngressValidator, dict[str, MatrixID]]:
         ),
     )
     return validator, ids
+
+
+def test_only_trusted_ingress_reads_policy_and_binds_a_per_fire_scope_once(tmp_path: Path) -> None:
+    """A managed trigger can bind its scope at the native root; raw user content cannot."""
+    validator, ids = _validator(tmp_path)
+    room_id = "!room:localhost"
+    sender = ids["research"].full_id
+    scope = GitHubPRScope("github", "@user:localhost", "general", room_id, None, "1" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    content = {
+        SOURCE_KIND_KEY: REACTIVE_TRIGGER_SOURCE_KIND,
+        PER_FIRE_THREAD_ROOT_KEY: True,
+        TURN_RESTRICTIONS_KEY: restrictions.to_dict(),
+    }
+    source = {"event_id": "$created", "content": content}
+    assert not validator.classify_source("@user:localhost", source, room_id=room_id).origin.restrictions.is_restricted
+    facts = validator.classify_source(sender, source, room_id=room_id)
+    bound = replace(restrictions, github_pr_scope=replace(scope, thread_id="$created"))
+    assert facts.restrictions == facts.origin.restrictions == bound
+
+    content[TURN_RESTRICTIONS_KEY] = bound.to_dict()
+    assert validator.classify_source(sender, {**source, "event_id": "$other"}, room_id=room_id).restrictions == bound
+
+    content[TURN_RESTRICTIONS_KEY] = {"denied": "malformed"}
+    # The same untrusted field is ignored, whereas a trusted corrupt value fails closed.
+    assert not validator.classify_source("@user:localhost", source, room_id=room_id).restrictions.is_restricted
+    assert validator.classify_source(sender, source, room_id=room_id).restrictions == TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
+    )
 
 
 @pytest.mark.asyncio

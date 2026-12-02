@@ -29,8 +29,7 @@ __all__ = [
 ]
 
 
-# These act on the calling turn's context, loaded tools, or tool ceiling. Slack's write guard reads the turn's
-# hook source, which the rebuilt tool context does not carry.
+# These act on the calling turn's context, loaded tools, or tool ceiling.
 _WORKFLOW_RESTRICTED_TOOLKITS = frozenset({"compact_context", "dynamic_tools", "script", "slack"})
 
 _SCRIPT_RESTRICTED_TOOLKITS = _WORKFLOW_RESTRICTED_TOOLKITS | frozenset(

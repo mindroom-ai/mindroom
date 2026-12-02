@@ -64,6 +64,7 @@ from mindroom.tool_system.progress import tool_progress_through
 from mindroom.tool_system.runtime_context import (
     current_execution_identity,
     current_plugins,
+    get_detached_requester_context,
     get_tool_runtime_context,
     live_runtime_config,
 )
@@ -73,8 +74,14 @@ from mindroom.tool_system.tool_environment import (
     collected_primary_shell_broker_environment,
     collected_tool_environment,
 )
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import (
+    ToolOutcome,
+    ToolValue,
+    check_turn_restrictions,
+    turn_restrictions_refusal,
+)
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
+from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
@@ -86,6 +93,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.invocation import ToolCall, ToolMiddleware, ToolNext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 _DECLINED_RESULT_TEMPLATE = (
@@ -221,6 +229,7 @@ class _ResolvedToolContext:
     runtime_paths: RuntimePaths
     correlation_id: str
     origin: BackgroundScriptToolOrigin | None
+    turn_restrictions: TurnRestrictions
     message_received_depth: int = 0
     # Whether the reply the call runs in shows it; a call without a Matrix conversation runs in none.
     shown: bool = False
@@ -338,11 +347,13 @@ def _resolve_tool_context(
             correlation_id=_correlation_id_for_runtime_context(context, origin),
             origin=origin,
             message_received_depth=context.message_received_depth,
+            turn_restrictions=context.turn_restrictions,
             shown=context.tool_calls_shown,
             turn_id=context.turn_id,
             parent_turn_id=context.parent_turn_id,
         )
     reply_to_event_id = current_llm_request_log_context().get("reply_to_event_id")
+    detached = get_detached_requester_context()
     return _ResolvedToolContext(
         execution_identity=identity,
         reply_to_event_id=reply_to_event_id if isinstance(reply_to_event_id, str) else None,
@@ -351,6 +362,7 @@ def _resolve_tool_context(
         runtime_paths=runtime_paths,
         correlation_id=_correlation_id_for_runtime_context(None, origin),
         origin=origin,
+        turn_restrictions=detached.turn_restrictions if detached else TurnRestrictions(),
     )
 
 
@@ -475,6 +487,8 @@ def _checked_results(
 
     async def checked(**kwargs: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
         result = await func(**kwargs)
+        if isinstance(result, ToolOutcome) and result.refused_by == "turn_restrictions":
+            return result
         text = result.content if isinstance(result, ToolValue) else str(result)
         stops = isinstance(result, ToolOutcome) and result.stop_after_call
         control = stops or is_oauth_connection_required_result(text if isinstance(result, ToolValue) else result)
@@ -724,17 +738,17 @@ def _live_tool_ai_policy_scope(config: Config) -> AbstractContextManager[object]
 
 @with_ai_policy_scope(lambda *, config, **_: _live_tool_ai_policy_scope(config))
 async def _execute_bridge(  # noqa: C901, PLR0915
-    tool_name: str,
+    function: ToolFunction,
     func: Callable[..., Awaitable[_ToolHookResult]],
     args: dict[str, Any],
     *,
-    registered_toolkit: str | None,
     detached_hooks: HookBindings,
     config: Config,
     runtime_paths: RuntimePaths,
     origin: BackgroundScriptToolOrigin | None,
     approval_gate: _ToolApprovalGate | None,
 ) -> _ToolHookResult:
+    tool_name, registered_toolkit = function.name, function.registered_toolkit
     timing = _ToolBridgeTiming(started_at=time.perf_counter())
     job_checkpoint()
     resolved_context = _resolve_tool_context(
@@ -746,6 +760,18 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     )
     admitted_config = resolved_context.current_config
     _require_live_ai_tool_policy(resolved_context, registered_toolkit, config, admitted_config)
+
+    def restriction_refusal(arguments: Mapping[str, Any]) -> ToolOutcome | None:
+        denial = check_turn_restrictions(
+            resolved_context.turn_restrictions,
+            function=function,
+            arguments=arguments,
+            runtime_context=get_tool_runtime_context(),
+        )
+        return turn_restrictions_refusal(function, denial) if denial is not None else None
+
+    if (refusal := restriction_refusal(args)) is not None:
+        return refusal
     hook_registry = resolved_context.hooks.registry
     has_before_hooks = hook_registry.has_hooks(EVENT_TOOL_BEFORE_CALL)
     has_after_hooks = hook_registry.has_hooks(EVENT_TOOL_AFTER_CALL)
@@ -865,6 +891,8 @@ async def _execute_bridge(  # noqa: C901, PLR0915
         ):
             if live is not admitted_config:
                 _require_live_ai_tool_policy(resolved_context, registered_toolkit, config, live)
+            if (refusal := restriction_refusal(kwargs)) is not None:
+                return refusal
             return await masked(**kwargs)
 
     # The result-transform hooks check the masked result outside the call's environment, and the record gets what
@@ -1152,10 +1180,9 @@ def build_tool_hook_middleware(
             return await call_next(arguments)
 
         return await _execute_bridge(
-            call.function.name,
+            call.function,
             run,
             call.arguments,
-            registered_toolkit=call.function.registered_toolkit,
             detached_hooks=detached_hooks,
             config=config,
             runtime_paths=runtime_paths,

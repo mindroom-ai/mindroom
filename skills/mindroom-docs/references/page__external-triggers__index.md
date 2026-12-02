@@ -581,13 +581,11 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
 - **Health notices:** Both delivery modes post passive failure and recovery notices for GitHub poll errors, even when the successful poll closes the watch.
 - **Auto-disable (`pr_closed`):** When `auto_disable_on_close=True` (default), closing or merging the PR disables the watch with `disabled_reason="pr_closed"` once any terminal firing settles (or immediately if close/merge is not subscribed). Retired `pr_closed` watches do not consume `max_reactive_triggers_per_owner` or `max_github_pr_watches_per_owner`, and re-enabling enforces both quotas and silently re-seeds the checkpoint.
 
-External event-source watch turns cannot change triggers, create or change scheduled tasks, run pre-approved scheduled calls, or mint callbacks; they can still list schedules.
-The exception is `watch_pr` in a non-delegated turn from a configured GitHub event source the requester may subscribe to: the repository must be on that source's allowlist, the watch must stay with the current agent in the same room and thread, expire within 720 hours, and auto-disable on close.
-Leave `target_thread_id` unset or use the current thread's root event ID, not a reply event ID.
-Both webhook and poll deliveries from `watch_pr` are leaf watch turns (`github_pr:*`), so they cannot create another watch.
-Delegated children, including workflow agent turns, keep the write restrictions and cannot use the GitHub exception.
-Automatic follow-ups to background jobs keep watch restrictions, even when they also report jobs from a human turn; jobs from distinct watch sources do not inherit the GitHub exception.
-Scripts and workflows started or resumed from a watch turn also keep its write restrictions, without the GitHub exception; read-only trigger and schedule calls remain available if granted.
+External event-source watch turns cannot change triggers, create or change schedules, run pre-approved calls, or mint callbacks. They can still use granted read tools, including listing schedules. Slack watch turns also cannot write to Slack.
+
+A verified YAML GitHub event can grant one exception: `watch_pr` for the admitted requester and agent in the same room and thread, for an allowed repository, expiring within 720 hours and auto-disabling on close. Leave `target_thread_id` unset or use the current thread's root event ID. The live source must still authorize the subscriber and have the same repository allowlist. Webhook and poll deliveries from `watch_pr` cannot create another watch.
+
+Denials carry into delegated turns, Matrix relays (including trusted bot messages seen by `watch_room`), scripts, workflows, and background job follow-ups. Those derived turns do not get the GitHub exception. A direct router handoff preserves the original binding without changing who or where it authorizes. Ordinary human room messages do not inherit a watch's restrictions.
 
 ## Sending Events
 

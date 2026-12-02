@@ -38,6 +38,7 @@ from mindroom.tool_jobs.client_cancel import conversation_jobs
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.publication import _jobs_state_content
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions, default_capability_denial_message
 from mindroom.workflow_runs import agent_nodes, peers
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
@@ -108,25 +109,26 @@ async def test_agent_node_runs_a_child_job_and_saves_the_raw_answer_and_usage(st
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hook_source", [None, "event_source:github:gh"], ids=["human", "watch"])
-async def test_inline_workflow_preserves_watch_origin_for_tool_nodes_and_self_copies(
+@pytest.mark.parametrize("restricted", [False, True], ids=["human", "watch"])
+async def test_inline_workflow_preserves_restrictions_for_tool_nodes_and_self_copies(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    hook_source: str | None,
+    restricted: bool,
 ) -> None:
-    """An inline workflow keeps watch provenance without needing a parent job; reads still work."""
+    """An inline workflow keeps denials without needing a parent job; reads still work."""
     monkeypatch.setattr(script_manager, "background_script_supervision_supported", lambda: True)
     denied = [
         tool_args("triggers", "triggers_write", action="watch_pr", repo="org/repo", number=1),
         tool_args("scheduler", "scheduler", action="create", message="Check CI", delay_seconds=30, new_thread=False),
         tool_args("callback_manager", "mint_callback", label="old-task"),
     ]
-    turns: list[tuple[str | None, str | None]] = []
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})) if restricted else TurnRestrictions()
+    turns: list[TurnRestrictions] = []
 
     async def observe() -> None:
         context = get_tool_runtime_context()
         assert context is not None
-        turns.append((context.hook_source, context.parent_turn_id))
+        turns.append(context.turn_restrictions)
 
     with workflow_stack(
         tmp_path,
@@ -136,7 +138,7 @@ async def test_inline_workflow_preserves_watch_origin_for_tool_nodes_and_self_co
         await stack.open_jobs()
         try:
             stack.script_agents(monkeypatch)
-            context = replace(stack.context, hook_source=hook_source, turn_id="watch-turn")
+            context = replace(stack.context, turn_restrictions=restrictions)
             async with asyncio.TaskGroup() as group:
                 call = group.create_task(
                     stack.call(
@@ -151,16 +153,21 @@ async def test_inline_workflow_preserves_watch_origin_for_tool_nodes_and_self_co
                 (run,) = stack.store.list_runs()
                 stack.run_id = run.run_id
                 assert run.job_id is None
-                assert run.hook_source == stack.attempt.hook_source == hook_source
+                assert run.turn_restrictions == stack.attempt.turn_restrictions == restrictions
                 listing = await stack.result("@0", "tool", tool_args("triggers", "triggers_read", action="list"))
                 assert json.loads(listing)["status"] == "ok"
-                if hook_source is not None:
+                if restricted:
                     for index, args in enumerate(denied, start=1):
                         receipt = await stack.settled(await stack.submit(f"@{index}", "tool", args))
-                        assert "Ask me in a new message" in str(receipt.error or receipt.result)
+                        expected = (
+                            "Ask me in a new message to change your triggers."
+                            if index == 1
+                            else default_capability_denial_message(AUTOMATION_WRITE_CAPABILITY)
+                        )
+                        assert expected in str(receipt.error or receipt.result)
                 stack.child_script([Await(observe), *answer("Done")])
                 assert await stack.result("@4", "agent", _PROMPT) == "Done"
-                assert turns == [(hook_source, f"run:{run.run_id}" if hook_source is not None else None)]
+                assert turns == [restrictions]
                 await stack.finish_attempt("finished")
                 assert "finished" in await call
         finally:

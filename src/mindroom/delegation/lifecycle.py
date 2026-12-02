@@ -222,6 +222,7 @@ def child_tool_runtime_context(
         persona=child.persona,
         turn_id=observation.turn_id,
         parent_turn_id=context.turn_id,
+        turn_restrictions=context.turn_restrictions.derived(),
         _delegated_child=not is_workflow_self_copy,
         tool_calls_shown=False,
         runtime_attachment_ids=(

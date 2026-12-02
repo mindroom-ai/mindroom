@@ -24,15 +24,20 @@ from mindroom.approval.tool_approval import evaluate_tool_approval, tool_may_req
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.triggers import (
-    Ed25519EventSourceConfig,
     GitHubEventSourceConfig,
     HmacEventSourceConfig,
     TriggersConfig,
 )
-from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
+from mindroom.constants import (
+    HOOK_SOURCE_KEY,
+    SKIP_MENTIONS_KEY,
+    TURN_RESTRICTIONS_KEY,
+    RuntimePaths,
+    resolve_primary_runtime_paths,
+)
 from mindroom.credentials.manager import CredentialsUnreadableError
-from mindroom.custom_tools.scheduler import SchedulerTools
 from mindroom.custom_tools.triggers import TriggersTools
+from mindroom.event_sources import EventSourceRegistry
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
@@ -48,18 +53,29 @@ from mindroom.reactive_triggers.models import (
 )
 from mindroom.reactive_triggers.service import ReactiveTriggerService
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
-from mindroom.scheduling.errors import SchedulingError
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_approval_grants import grant_operation
+from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
+from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+    github_allowed_repos_digest,
+)
+from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup, thread_reply_client
+from tests.event_source_fakes import FakeEventSource
 from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
+
+    from mindroom.tool_system.invocation import CallResult
 
 _OWNER, _OTHER = "@owner:example.org", "@other:example.org"
 _ROOM, _THREAD = "!lobby:example.org", "$thread_root"
@@ -171,6 +187,7 @@ def _room_client(*, resolved_thread: bool = False) -> SimpleNamespace:
 def _tool_ctx(config: Config, paths: RuntimePaths) -> ToolRuntimeContext:
     client = _room_client()
     orch = SimpleNamespace(
+        config=config,
         agent_bots={"dev": SimpleNamespace(running=True, client=client, agent_name="dev")},
         agent_reply_memberships=AgentReplyMembershipIndex(),
         reactive_triggers=SimpleNamespace(notify_work=MagicMock(), event_sources=None),
@@ -196,6 +213,35 @@ async def _trig(tool: TriggersTools, **kwargs: object) -> dict[str, Any]:
     action = kwargs.get("action")
     fn = cast("Any", tool).triggers_read if action in {"list", "history", "test"} else cast("Any", tool).triggers_write
     return cast("dict[str, Any]", json.loads(await fn(**kwargs)))
+
+
+def _scoped_turn(config: Config, paths: RuntimePaths) -> ToolRuntimeContext:
+    source = config.triggers.event_sources["gh"]
+    assert isinstance(source, GitHubEventSourceConfig)
+    return replace(
+        _tool_ctx(config, paths),
+        turn_restrictions=TurnRestrictions(
+            denied=frozenset({AUTOMATION_WRITE_CAPABILITY}),
+            github_pr_scope=GitHubPRScope(
+                source_id="gh",
+                requester_id=_OWNER,
+                agent_name="dev",
+                room_id=_ROOM,
+                thread_id=_THREAD,
+                allowed_repos_digest=github_allowed_repos_digest(source.allowed_repos),
+            ),
+        ),
+    )
+
+
+async def _policy_write(context: ToolRuntimeContext, action: str, **arguments: object) -> CallResult:
+    with tool_runtime_context(context):
+        return await run_tool_call(
+            toolkit_offers(TriggersTools(), "triggers_write"),
+            {"action": action, **arguments},
+            ToolCallContext(run_id="run", session_id="session", user_id=context.requester_id),
+            middleware=(build_tool_hook_middleware(context.hooks, context.config, context.runtime_paths),),
+        )
 
 
 def _cp(store: ReactiveTriggerStore, tid: str) -> GitHubPRCheckpoint:
@@ -987,6 +1033,12 @@ async def test_pr_health_notices_survive_rate_limit_revocation_and_terminal_reco
     assert await service.drain_due_health_notices_once() == 2
     assert send.await_args_list[0].args[2]["msgtype"] == "m.notice"
     assert send.await_args_list[1].args[2]["body"] == "✅ Trigger `pr-health` recovered."
+    for call in send.await_args_list:
+        content = call.args[2]
+        assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+        assert content[SKIP_MENTIONS_KEY] is True
+        assert content["m.mentions"] == {}
+        assert HOOK_SOURCE_KEY not in content
     assert store.list_due_health_notices() == []
 
 
@@ -1455,102 +1507,136 @@ async def test_github_event_source_turn_can_watch_ci_in_its_own_thread(
     fake = _FakeGitHub()
     fake.seed_open("org/owned", 1)
     cfg, paths = _config(tmp_path, event_sources={"gh": _gh_source(["ORG/Owned"], allowed_events=allowed_events)})
-    context = replace(_tool_ctx(cfg, paths), hook_source="event_source:github:gh")
+    context = _scoped_turn(cfg, paths)
     async with _patch_github(monkeypatch, fake):
-        with tool_runtime_context(context):
-            result = await _watch(
-                TriggersTools(),
-                repo="org/owned",
-                number=1,
-                events=["ci"],
-                trigger_id="ci-watch",
-                target_room_id="lobby",
-                target_agent="dev",
-                target_thread_id=_THREAD,
-                once=False,
-            )
-            delete = await _trig(TriggersTools(), action="delete", trigger_id="ci-watch")
-            with pytest.raises(SchedulingError, match="Ask me in a new message to change or run scheduled tasks"):
-                await SchedulerTools().scheduler(
-                    action="create",
-                    message="Check CI",
-                    new_thread=False,
-                    delay_seconds=60,
-                )
+        call = await _policy_write(
+            context,
+            "watch_pr",
+            repo="https://github.com/org/owned/",
+            number=1,
+            events=["ci"],
+            trigger_id="ci-watch",
+            target_room_id="lobby",
+            target_agent="dev",
+            target_thread_id=_THREAD,
+            once=False,
+        )
+        delete = await _policy_write(context, "delete", trigger_id="ci-watch")
 
+    assert call.status == "ok", call.failure_text
+    result = json.loads(str(call.value))
     assert result["status"] == "ok", result
     assert result["delivery_mode"] == ("webhook" if "check_suite" in allowed_events else "poll")
-    assert (delete["status"], delete["message"]) == ("error", "Ask me in a new message to change your triggers.")
+    assert delete.status == "denied"
     watch = _rule(ReactiveTriggerStore(paths), "ci-watch")
     assert (watch.target.room_id, watch.target.thread_id, watch.target.agent) == (_ROOM, _THREAD, "dev")
+    assert isinstance(watch.source, GitHubPRSourceSpec)
+    assert watch.source.repo == "org/owned"
     assert not watch.target.new_thread
     assert not watch.once
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "source_id",
-    ["private", "gone", "", "hmac", "ed25519", "delegated", "workflow-copy", "room-level"],
+    "change",
+    ["derived", "unbound", "delegated", "workflow", "thread", "requester", "kind", "widen"],
 )
-async def test_watch_pr_checks_source_eligibility_before_arguments(tmp_path: Path, source_id: str) -> None:
-    """Ineligible watch turns get the ordinary mutation refusal even without PR arguments."""
-    cfg, paths = _config(
-        tmp_path,
-        event_sources={
-            "gh": _gh_source(["org/owned"]),
-            "private": _gh_source(["org/owned"], subscribers=[_OTHER]),
-            "hmac": HmacEventSourceConfig(secret_env=_GH_ENV_NAME, subscribers=[_OWNER]),
-            "ed25519": Ed25519EventSourceConfig(
-                public_key="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-                subscribers=[_OWNER],
-            ),
-        },
-    )
-    context = _tool_ctx(cfg, paths)
-    hook_id = "gh" if source_id in {"delegated", "workflow-copy", "room-level"} else source_id
-    prefix = "event_source:" if source_id in {"hmac", "ed25519"} else "event_source:github:"
-    context = replace(
-        context,
-        hook_source=prefix + hook_id,
-        parent_turn_id="parent" if source_id in {"delegated", "workflow-copy"} else None,
-        _delegated_child=False if source_id == "workflow-copy" else None,
-        target=MessageTarget.resolve(room_id=_ROOM, thread_id=None, reply_to_event_id=None)
-        if source_id == "room-level"
-        else context.target,
-    )
-    with tool_runtime_context(context):
-        result = await _watch(TriggersTools())
-    assert (result["status"], result["message"]) == ("error", "Ask me in a new message to change your triggers.")
+async def test_watch_pr_checks_bound_scope_before_arguments(tmp_path: Path, change: str) -> None:
+    """Only the original requester, thread and source grant can use a dispatched GitHub exception."""
+    config, paths = _config(tmp_path, event_sources={"gh": _gh_source(["org/owned"])})
+    context = _scoped_turn(config, paths)
+    restrictions = context.turn_restrictions
+    scope = restrictions.github_pr_scope
+    assert scope is not None
+    args: dict[str, object] = {}
+    if change == "derived":
+        context = replace(context, turn_restrictions=restrictions.derived())
+    elif change == "unbound":
+        context = replace(
+            context,
+            turn_restrictions=replace(restrictions, github_pr_scope=replace(scope, thread_id=None)),
+        )
+    elif change in ("delegated", "workflow"):
+        context = replace(context, parent_turn_id="parent", _delegated_child=change == "delegated")
+    elif change == "thread":
+        context = replace(
+            context,
+            target=MessageTarget.resolve(room_id=_ROOM, thread_id="$other", reply_to_event_id=None),
+        )
+    elif change == "requester":
+        context = replace(context, requester_id=_OTHER)
+    else:
+        source = (
+            HmacEventSourceConfig(secret_env=_GH_ENV_NAME, subscribers=[_OWNER])
+            if change == "kind"
+            else _gh_source(["org/owned", "org/new"])
+        )
+        live, _ = _config(tmp_path, event_sources={"gh": source})
+        context = replace(context, config_provider=lambda: live)
+        if change == "widen":
+            args = {"repo": "org/new", "number": 1}
+    result = await _policy_write(context, "watch_pr", **args)
+    assert result.status == "denied"
+    assert json.loads(result.failure_text)["message"] == "Ask me in a new message to change your triggers."
+    context.client.joined_members.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_plain_event_source_marker_cannot_gain_github_authority_after_reload(tmp_path: Path) -> None:
-    """A shared source ID can change kinds, but old deliveries do not become GitHub turns."""
-    cfg, paths = _config(tmp_path, event_sources={"shared": _gh_source(["org/owned"])})
-    with tool_runtime_context(replace(_tool_ctx(cfg, paths), hook_source="event_source:shared")):
-        result = await _watch(TriggersTools())
-    assert (result["status"], result["message"]) == ("error", "Ask me in a new message to change your triggers.")
-
-
-@pytest.mark.asyncio
-async def test_github_marker_does_not_keep_authority_after_source_kind_changes(tmp_path: Path) -> None:
-    """A GitHub marker identifies the delivery but does not replace the current configuration check."""
-    cfg, paths = _config(tmp_path, event_sources={"shared": _gh_source(["org/owned"])})
-    live, _ = _config(
-        tmp_path,
-        event_sources={"shared": HmacEventSourceConfig(secret_env=_GH_ENV_NAME, subscribers=[_OWNER])},
+@pytest.mark.parametrize("change", ["revoked", "deleted", "widened", "shadowed"])
+async def test_watch_pr_rechecks_live_grant_before_persisting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """A valid scope at middleware admission cannot commit after its source grant changes during seeding."""
+    config, paths = _config(tmp_path, event_sources={"gh": _gh_source(["org/owned"])})
+    without_gh, _ = _config(tmp_path)
+    live = config
+    registry = EventSourceRegistry(lambda: live, AsyncMock())
+    context = _scoped_turn(config, paths)
+    orchestrator = SimpleNamespace(
+        config=config,
+        agent_bots={"dev": SimpleNamespace(running=True, client=context.client, agent_name="dev")},
+        reactive_triggers=SimpleNamespace(event_sources=registry, notify_work=MagicMock()),
     )
-    context = replace(_tool_ctx(cfg, paths), hook_source="event_source:github:shared", config_provider=lambda: live)
-    with tool_runtime_context(context):
-        result = await _watch(TriggersTools())
-    assert (result["status"], result["message"]) == ("error", "Ask me in a new message to change your triggers.")
+    context = replace(context, orchestrator=orchestrator, config_provider=lambda: live)
+    fake = _FakeGitHub()
+    fake.seed_open("org/owned", 1)
+
+    async def change_grant(*_args: object) -> tuple[str | None, ghc.GitHubAuthMode]:
+        nonlocal live
+        if change in ("deleted", "shadowed"):
+            live = without_gh
+            if change == "shadowed":
+                registry.register(FakeEventSource("gh"), owner_plugin="gh")
+                live = config  # A later config publication can collide with the registration.
+        else:
+            source = (
+                _gh_source(["org/owned"], subscribers=[_OTHER])
+                if change == "revoked"
+                else _gh_source(["org/owned", "org/new"])
+            )
+            live, _ = _config(tmp_path, event_sources={"gh": source})
+        return ("tok-owner", "token")
+
+    async with _patch_github(monkeypatch, fake, token_fn=change_grant):
+        result = await _policy_write(context, "watch_pr", repo="org/owned", number=1)
+
+    assert fake.calls  # Admission and GitHub seeding succeeded before the commit-time refusal.
+    assert json.loads(result.failure_text) == {
+        "tool": "triggers",
+        "status": "error",
+        "message": "Ask me in a new message to change your triggers.",
+    }
+    assert ReactiveTriggerStore(paths).list_triggers() == []
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("overrides", "reason"),
     [
-        ({"repo": "org/unowned"}, "repository"),
+        ({"repo": "https://github.com/org/unowned"}, "repository"),
+        ({"repo": "https://github.com.example.test/org/owned"}, "repository"),
         ({"auto_disable_on_close": False}, "auto_disable_on_close"),
         ({"expires_in_hours": 721}, "720"),
         ({"new_thread": True}, "current thread"),
@@ -1570,18 +1656,13 @@ async def test_github_watch_turn_refuses_out_of_scope_watch_before_io(
     """Scope checks run before Matrix membership, thread resolution, or GitHub calls."""
     cfg, paths = _config(tmp_path, event_sources={"gh": _gh_source(["org/owned"])})
     lookup_client = thread_reply_client("$elsewhere", "$another-root")
-    context = replace(
-        _tool_ctx(cfg, paths),
-        hook_source="event_source:github:gh",
-        relations=make_relation_lookup(client=lookup_client),
-    )
+    context = replace(_scoped_turn(cfg, paths), relations=make_relation_lookup(client=lookup_client))
     fake = _FakeGitHub()
     async with _patch_github(monkeypatch, fake):
-        with tool_runtime_context(context):
-            result = await _watch(TriggersTools(), **({"repo": "org/owned", "number": 1} | overrides))
+        result = await _policy_write(context, "watch_pr", **({"repo": "org/owned", "number": 1} | overrides))
 
-    assert result["status"] == "error", result
-    assert reason in result["message"]
+    assert result.status == "denied"
+    assert reason in json.loads(result.failure_text)["message"]
     assert fake.calls == []
     assert ReactiveTriggerStore(paths).list_triggers() == []
     lookup_client.room_get_event.assert_not_awaited()

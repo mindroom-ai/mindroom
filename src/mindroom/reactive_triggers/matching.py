@@ -10,7 +10,8 @@ import regex
 from mindroom.constants import SOURCE_KIND_KEY
 from mindroom.dispatch_source import EXTERNAL_TRIGGER_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.logging_config import get_logger
-from mindroom.requester_identity import equivalent_requester_ids
+from mindroom.requester_identity import equivalent_requester_ids, is_persisted_managed_entity_id
+from mindroom.turn_restrictions import turn_restrictions_from_trusted_content
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
@@ -35,6 +36,19 @@ def is_reactive_trigger_event_content(content: Mapping[str, object]) -> bool:
     if content.get(SOURCE_KIND_KEY) in (REACTIVE_TRIGGER_SOURCE_KIND, EXTERNAL_TRIGGER_SOURCE_KIND):
         return True
     return REACTIVE_TRIGGER_ID_KEY in content or _EXTERNAL_TRIGGER_ID_KEY in content
+
+
+def observed_room_message_denials(
+    sender: str,
+    content: Mapping[str, object],
+    *,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> tuple[str, ...]:
+    """Only current managed senders can pass along denials; a wake-up never inherits their scope."""
+    if not is_persisted_managed_entity_id(sender, config, runtime_paths):
+        return ()
+    return tuple(sorted(turn_restrictions_from_trusted_content(content).denied))
 
 
 def matches_room_message(

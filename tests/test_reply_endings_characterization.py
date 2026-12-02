@@ -43,6 +43,7 @@ from mindroom.constants import (
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
     STREAM_STATUS_KEY,
     TOOL_TRACE_CONTENT_KEY,
+    TURN_RESTRICTIONS_KEY,
 )
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import DeliveryStage, EventClass, EventKind, InboundEvent
@@ -65,6 +66,7 @@ from mindroom.hooks import (
     SessionHookContext,
     hook,
 )
+from mindroom.ingress_validation import IngressValidator
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
@@ -77,8 +79,10 @@ from mindroom.response_sources import Owned, SourceFate
 from mindroom.streaming import RESTART_INTERRUPTED_RESPONSE_NOTE, _flush_phase_boundary_if_needed
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.events import tool_markers_in_text
+from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import SourceDisposition, TurnRecord
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 from tests.access_schema_support import with_current_room_member_access
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.bot_helpers import make_test_agent_bot
@@ -114,9 +118,11 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import MatrixDelivery
     from mindroom.history.types import HistoryScope
+    from mindroom.ingress_validation import _InboundEvent
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_runner import ResponseRunner
+    from mindroom.turns.facts import IngressFacts
 
 pytestmark = pytest.mark.asyncio
 
@@ -1729,7 +1735,18 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
 ) -> None:
     """Restart restores the authored goal, but its stored native receipt prevents reopening it."""
     reached = asyncio.Event()
-    script = [calls(tool_call("complete_goal", "finish")), answer("Done.")]
+    policy = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    classify = IngressValidator.classify
+
+    def admit_aggregate(validator: IngressValidator, event: _InboundEvent, **kwargs: str) -> IngressFacts:
+        facts = classify(validator, event, **kwargs)
+        # Model a coalesced input that contributed denials on the first attempt but is absent on source replay.
+        return replace(facts, restrictions=policy) if event.event_id == _SOURCE else facts
+
+    async def check_recovered_policy() -> None:
+        assert require_tool_runtime_context().turn_restrictions == policy
+
+    script = [calls(tool_call("complete_goal", "finish")), [Await(check_recovered_policy), *answer("Done.")]]
     if completed:
         script.insert(1, [_blocks(reached)])
     turn = await _turn(tmp_path, monkeypatch, streaming=True, seed_source=False, scripts={"default": script})
@@ -1742,6 +1759,7 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
         await asyncio.Event().wait()
 
     with monkeypatch.context() as startup:
+        startup.setattr(IngressValidator, "classify", admit_aggregate)
         if not completed:
             startup.setattr("mindroom.ai._prepare_agent_run_context", block_preparation)
         await _dispatch_room_message(turn, _SOURCE, 2, {"msgtype": "m.text", "body": task})
@@ -1751,6 +1769,7 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
 
     assert await turn.pending()
     before = await turn.reply()
+    assert decode_presentation(before.presentation).turn_restrictions == policy
     record = await turn.bot._turn_store.get_turn_record(_SOURCE)
     assert record is not None
     assert record.conversation_target is not None
@@ -1782,6 +1801,8 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
     assert after.event_id == before.event_id
     assert after.state is rl.ReplyState.COMPLETED
     assert "Done." in turn.homeserver.bodies[-1]
+    final = turn.homeserver.writes[-1]
+    assert final[TURN_RESTRICTIONS_KEY] == final["m.new_content"][TURN_RESTRICTIONS_KEY] == policy.to_dict()
     assert not await turn.pending()
 
 

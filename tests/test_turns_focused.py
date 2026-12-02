@@ -155,6 +155,7 @@ from mindroom.tool_system.runtime_context import ToolRuntimeSupport
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import PreparedDispatch, ResponseAction, TurnPolicy
 from mindroom.turn_record import PreparedVoiceSource, SourceDisposition, TurnRecord
+from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turn_store import (
     ClaimContended,
     ClaimRefused,
@@ -7089,6 +7090,7 @@ async def test_router_relay_replay_picks_nobody_new_past_its_own_unreadable_hist
             event,
             (),
             requester_user_id=_SENDER,
+            restrictions=TurnRestrictions(),
             handled_turn=handled_turn,
         )
 
@@ -7128,6 +7130,7 @@ async def test_router_relay_replay_adopts_durable_response(config: Config, tmp_p
             event,
             (),
             requester_user_id=_SENDER,
+            restrictions=TurnRestrictions(),
             handled_turn=handled_turn,
         )
 
@@ -7142,6 +7145,7 @@ async def test_router_relay_replay_adopts_durable_response(config: Config, tmp_p
         event,
         (),
         requester_user_id=_SENDER,
+        restrictions=TurnRestrictions(),
         handled_turn=handled_turn,
     )
 
@@ -10406,6 +10410,7 @@ async def test_a_route_names_every_message_of_the_batch_it_routes(
         event,
         (),
         requester_user_id=_SENDER,
+        restrictions=TurnRestrictions(),
         handled_turn=TurnRecord.create(["$first:localhost", "$second:localhost"], completed=False),
     )
 
@@ -10421,7 +10426,14 @@ async def test_a_steward_routes_an_event_without_content_with_no_revision(config
     room = _room_with_members(config, ROUTER_AGENT_NAME, "general")
     event = PreparedIngress(sender=_SENDER, event_id="$question:localhost", body="who can help?", source={})
 
-    await execute_router_relay(harness.dispatcher.deps, room, event, (), requester_user_id=_SENDER)
+    await execute_router_relay(
+        harness.dispatcher.deps,
+        room,
+        event,
+        (),
+        requester_user_id=_SENDER,
+        restrictions=TurnRestrictions(),
+    )
 
     [route] = harness.gateway.routes
     assert route["body"] == "who can help?"
@@ -10690,6 +10702,7 @@ async def test_steward_routes_only_participants_and_answers_or_relays_with_exact
             (),
             _THREAD_ROOT,
             requester_user_id=_SENDER,
+            restrictions=TurnRestrictions(),
         )
         assert resumed is not None
         assert resumed.kind == "team"
@@ -10729,6 +10742,7 @@ async def test_steward_relay_keeps_the_thread_with_its_only_available_participan
         history,
         _THREAD_ROOT,
         requester_user_id=_SENDER,
+        restrictions=TurnRestrictions(),
     )
 
     [content] = harness.gateway.routes

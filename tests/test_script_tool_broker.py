@@ -63,7 +63,7 @@ from mindroom.script_runs.store import (
     mint_script_capability,
 )
 from mindroom.tool_system import sandbox_proxy, toolkit_builder
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.progress import report_tool_metadata
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate, ToolValue
 from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
@@ -73,6 +73,7 @@ from mindroom.tool_system.worker_routing import (
     resolved_worker_key_scope,
     serialize_tool_execution_identity,
 )
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions, default_capability_denial_message
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
@@ -294,6 +295,7 @@ def _broker(
     *,
     events: list[str],
     require_approval: bool = False,
+    turn_restrictions: TurnRestrictions | None = None,
     log_tool_calls: bool = False,
     approval_decision: ToolApprovalDecision | None = None,
     execution_identity: dict[str, object] | None = None,
@@ -327,6 +329,8 @@ def _broker(
         private=private,
         worker_tools=worker_tools,
     )
+    if turn_restrictions is not None:
+        context = context.with_turn_restrictions(turn_restrictions)
     store = ScriptRunStore(context.runtime_paths)
     token, token_hash = mint_script_capability()
     resolved_durable_local_unsafe = durable_worker_key is None if durable_local_unsafe is None else durable_local_unsafe
@@ -938,6 +942,37 @@ async def test_script_broker_requests_approval_before_body_and_denial_prevents_e
         "approval:run-1:approval-call",
         "tool:after_call",
     ]
+
+
+@pytest.mark.asyncio
+async def test_script_capability_refusal_is_not_approval_denial(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The broker reports a policy refusal without requesting approval."""
+    events: list[str] = []
+
+    @tool(required_capability=AUTOMATION_WRITE_CAPABILITY)
+    def calculate(action: str, a: int, b: int) -> int:
+        """Perform a write for this test."""
+        del action, a, b
+        pytest.fail("Policy must prevent the body")
+
+    _replace_calculator_toolkit(monkeypatch, lambda: Toolkit(name="calculator", tools=[calculate]))
+    broker, token = _broker(
+        tmp_path,
+        events=events,
+        require_approval=True,
+        turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})),
+    )
+    receipt = await _call_through_gateway(broker, _request(), token)
+    assert receipt.state is ScriptCallState.FAILED
+    assert receipt.error == {
+        "kind": "tool_failure",
+        "message": default_capability_denial_message(AUTOMATION_WRITE_CAPABILITY),
+        "retryable": False,
+    }
+    assert not events
 
 
 @pytest.mark.asyncio

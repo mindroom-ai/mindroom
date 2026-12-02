@@ -66,6 +66,7 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.construction import ToolConstruction
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
+from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
@@ -393,10 +394,8 @@ class _StackResolver:
         return True
 
     def resolve(self, run: ScriptRunRecord | WorkflowRun, *, correlation_id: str) -> ToolRuntimeContext:
-        return replace(self.context, correlation_id=correlation_id).with_run_watch_provenance(
-            run.run_id,
-            run.hook_source,
-        )
+        restrictions = TurnRestrictions.combine((self.context.turn_restrictions, run.turn_restrictions)).derived()
+        return replace(self.context, correlation_id=correlation_id, turn_restrictions=restrictions)
 
     def resolve_worker_authority(
         self,
@@ -477,7 +476,7 @@ class FakeScripts:
                 grants=(),
                 token_hash=token_hash,
                 workflow_run_id=workflow_run_id,
-                hook_source=context.hook_source,
+                turn_restrictions=context.turn_restrictions.derived(),
                 resource_profile=resource_profile,
                 local_unsafe=True,
                 max_tool_calls_per_minute=600 if limits is None else limits.max_tool_calls_per_minute,
@@ -847,9 +846,9 @@ class WorkflowStack:
         assert node is not None
         return next(job for job in self.jobs.retained_jobs() if job.job_id == node.links["job_id"])
 
-    def _owner_access(self, run: WorkflowRun) -> ResumeAccess:
+    def _owner_access(self, _run: WorkflowRun) -> ResumeAccess:
         """Answer for the run's saved owner as the live runtime does: the stack's own context, or what `access` says."""
-        return self.access or self.context.with_run_watch_provenance(run.run_id, run.hook_source)
+        return self.access or self.context
 
     def _owner_limits(self, _context: ToolRuntimeContext, _agent_name: str) -> WorkflowLimits:
         return self.limits or WorkflowLimits()

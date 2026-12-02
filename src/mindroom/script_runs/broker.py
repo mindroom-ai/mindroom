@@ -57,10 +57,11 @@ from mindroom.tool_system.invocation import (
 from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.runtime_context import (
     DetachedToolRuntime,
+    get_tool_runtime_context,
     tool_execution_scope,
 )
 from mindroom.tool_system.tool_calls import sanitize_failure_text
-from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
+from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, check_turn_restrictions, turn_restrictions_refusal
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkit_connections import (
     RetainedToolkitCleanups,
@@ -746,7 +747,14 @@ class ScriptToolBroker:
                 message = sanitize_failure_text(result.failure_text)
                 self._mark_script_check_tool_denied(run.run_id, when=tool_refused, reason=message)
                 error = {
-                    "kind": "approval_denied" if result.status == "denied" else "tool_failure",
+                    "kind": (
+                        "approval_denied"
+                        if result.status == "denied"
+                        and not (
+                            isinstance(result.value, ToolOutcome) and result.value.refused_by == "turn_restrictions"
+                        )
+                        else "tool_failure"
+                    ),
                     "message": message,
                     "retryable": False,
                 }
@@ -814,6 +822,14 @@ class ScriptToolBroker:
         function = prepared.function
         tick_slot = self._check_ticks.get(run.run_id) if run.run_kind == "script_check" else None
         with tool_execution_scope(context):
+            denial = check_turn_restrictions(
+                context.turn_restrictions,
+                function=function,
+                arguments=arguments,
+                runtime_context=get_tool_runtime_context(),
+            )
+            if denial is not None:
+                return CallResult("denied", turn_restrictions_refusal(function, denial))
             authored_decision = await _request_authored_confirmation(
                 runtime_resolver=self.runtime_resolver,
                 origin=origin,

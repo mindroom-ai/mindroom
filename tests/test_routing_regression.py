@@ -44,6 +44,7 @@ from mindroom.teams.formation import TeamOutcome, TeamResolution
 from mindroom.thread_utils import AgentResponseDecision
 from mindroom.turn_policy import PreparedDispatch, ResponseAction, TurnPolicy, _ResponderAvailability
 from mindroom.turn_record import TurnRecord
+from mindroom.turn_restrictions import TurnRestrictions
 from tests.access_schema_support import with_current_room_member_access
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
@@ -349,6 +350,7 @@ def _router_relay(router_bot: AgentBot, room: nio.MatrixRoom, event_id: str) -> 
         _router_readiness_event(event_id),
         [],
         requester_user_id="@user:localhost",
+        restrictions=TurnRestrictions(),
     )
 
 
@@ -931,6 +933,7 @@ class TestRoutingRegression:
             _router_readiness_event("$second"),
             [],
             requester_user_id="@user:localhost",
+            restrictions=TurnRestrictions(),
             handled_turn=batch,
         )
 
@@ -1286,6 +1289,7 @@ class TestRoutingRegression:
             [],
             None,
             requester_user_id="@bob:localhost",
+            restrictions=TurnRestrictions(),
             extra_content={ORIGINAL_SENDER_KEY: "@stale:localhost"},
         )
 
@@ -1336,6 +1340,7 @@ class TestRoutingRegression:
             [],
             None,
             requester_user_id=ids["alpha"].full_id,
+            restrictions=TurnRestrictions(),
             extra_content=extra_content,
         )
 
@@ -1391,6 +1396,7 @@ class TestRoutingRegression:
             [],
             None,
             requester_user_id="@user:localhost",
+            restrictions=TurnRestrictions(),
         )
 
         if relayed_to is None:
@@ -1514,6 +1520,7 @@ class TestRoutingRegression:
             [],
             None,
             requester_user_id="@user:localhost",
+            restrictions=TurnRestrictions(),
         )
 
         mock_suggest_responder.assert_not_awaited()

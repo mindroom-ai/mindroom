@@ -15,6 +15,7 @@ from mindroom.llm.runs import FailingTool, ToolExecution
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import callback_event_stream, closing_async_stream
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.invocation import (
     MISSING_TOOL_ERROR_TEXT,
     ToolArgumentError,
@@ -22,6 +23,8 @@ from mindroom.tool_system.invocation import (
     parse_tool_arguments,
 )
 from mindroom.tool_system.progress import shown_progress, tool_progress_reporter, track_tool_output_writes
+from mindroom.tool_system.tool_function import check_turn_restrictions, turn_restrictions_refusal
+from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
@@ -294,6 +297,9 @@ def plan_tool_batch(
     refused_for_failures: dict[str, None] = {}
     calls: list[PlannedCall | RefusedCall] = []
     count = calls_so_far
+    context = get_tool_runtime_context()
+    authority = context or get_detached_requester_context()
+    restrictions = authority.turn_restrictions if authority is not None else TurnRestrictions()
     for tool_call in tool_calls:
         call_id = tool_call["id"]
         function_data = tool_call.get("function") or {}
@@ -324,6 +330,16 @@ def plan_tool_batch(
         if max_tool_calls_per_turn is not None and count > max_tool_calls_per_turn:
             limit_text = _LIMIT_ERROR_TEXT.format(name=function.name)
             calls.append(_refused(call_id, function.name, limit_text, arguments, counts=True))
+            continue
+        denial = check_turn_restrictions(
+            restrictions,
+            function=function,
+            arguments=arguments or {},
+            runtime_context=context,
+        )
+        if denial is not None:
+            outcome = turn_restrictions_refusal(function, denial)
+            calls.append(_refused(call_id, function.name, outcome.content, arguments, counts=True))
             continue
         calls.append(PlannedCall(function=function, execution=function.planned_execution(call_id, arguments)))
     return ToolBatch(calls=tuple(calls), refused_for_failures=tuple(refused_for_failures))

@@ -12,6 +12,7 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload, serialize_tool_execution_identity
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
+from mindroom.turn_restrictions import from_legacy_hook_source, parse_turn_restrictions
 
 from . import approval_calls, approval_signals, membership_state, outbox, reply_messages, reply_spans
 from .models import DeliveryStage
@@ -174,10 +175,11 @@ def _origin_to_dict(origin: TurnOrigin) -> dict[str, object]:
         "trust": origin.trust.value,
         "acts_for_requester": origin.acts_for_requester,
         "automation_origin": origin.automation_origin,
+        "restrictions": origin.restrictions.to_dict(),
     }
 
 
-def _origin_from_dict(stored: Mapping[str, object]) -> TurnOrigin:
+def _origin_from_dict(stored: Mapping[str, object], *, legacy_hook_source: object) -> TurnOrigin:
     """Restore one exact hook origin from the durable snapshot."""
     return TurnOrigin(
         transport_sender_id=cast("str", stored["transport_sender_id"]),
@@ -199,6 +201,16 @@ def _origin_from_dict(stored: Mapping[str, object]) -> TurnOrigin:
         # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_origin_without_the_acts_for_requester_flag_loads_with_it_unset.
         acts_for_requester=stored.get("acts_for_requester") is True,
         automation_origin=(raw_origin if isinstance(raw_origin := stored.get("automation_origin"), str) else None),
+        # LEGACY_COMPAT: Approval continuations with watch provenance only on the outer context.
+        # Legacy format: `context_json.hook_source` when `origin.restrictions` is absent.
+        # Last legacy release: v2026.12.80 is the newest native writer at implementation; replacement: unreleased.
+        # Handling: restore legacy denials only; a new snapshot retains the exact bound scope of the paused turn.
+        # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_restores_turn_restrictions.
+        restrictions=(
+            parse_turn_restrictions(stored["restrictions"])
+            if "restrictions" in stored
+            else from_legacy_hook_source(legacy_hook_source if isinstance(legacy_hook_source, str) else None)
+        ),
     )
 
 
@@ -372,7 +384,10 @@ def _from_rows(
     claimed = row["state"] == "ready" and claim_span_id is not None
     claim_span = None if claim_span_id is None else reply_spans.load(transaction, principal_id, claim_span_id)
     generation = int(row["generation"])
-    origin = _origin_from_dict(cast("dict[str, object]", stored["origin"]))
+    origin = _origin_from_dict(
+        cast("dict[str, object]", stored["origin"]),
+        legacy_hook_source=stored.get("hook_source"),
+    )
     return ApprovalContinuation(
         cli_call=cast("dict[str, object] | None", stored["cli_call"]),
         approval_id=str(row["approval_id"]),

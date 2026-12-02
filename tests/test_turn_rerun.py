@@ -14,17 +14,19 @@ from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ModelConfig
-from mindroom.constants import CONTINUED_RUNS_METADATA_KEY
+from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.event_journal import ApprovalDecisionMetadata, EventClass, EventKind
 from mindroom.hooks import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, TurnPlan, hook
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
+from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, UNRESTRICTED, GitHubPRScope, TurnRestrictions
 from tests.bot_helpers import dispatch_reaction_durably, make_test_agent_bot
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD, drain_coalescing, make_matrix_client_mock
-from tests.fakes.scripted_model import answer, calls, tool_call
+from tests.fakes.scripted_model import Await, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _plain_request, _target
@@ -60,13 +62,18 @@ async def _original(
     routed: bool = False,
     legacy: bool = False,
     goal: str | None = None,
+    restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> str:
     request = _plain_request(_target(thread_id="$root"))
     if goal is not None:
         request = replace(
             request,
             prompt=goal,
-            response_envelope=replace(request.response_envelope, body=goal),
+            response_envelope=replace(
+                request.response_envelope,
+                body=goal,
+                origin=replace(request.response_envelope.origin, restrictions=restrictions),
+            ),
             disposition=SourceDisposition.GOAL,
         )
     store = turn.bot._turn_store
@@ -215,9 +222,17 @@ async def test_reaction_rerun_has_its_own_goal_completion(
     *,
     restart: bool,
 ) -> None:
-    """Rerun the goal afresh but don't reopen it after its own native completion receipt was stored."""
+    """A rerun keeps only the original denials through prose continuation and restart."""
     task = "/goal Summarize the report"
     writing_final = asyncio.Event()
+    target = _target(thread_id="$root")
+    scope = GitHubPRScope("gh", "@user:localhost", "general", target.room_id, "$root", "1" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    checked: list[TurnRestrictions] = []
+
+    async def check_policy() -> None:
+        checked.append(require_tool_runtime_context().turn_restrictions)
+
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -226,13 +241,14 @@ async def test_reaction_rerun_has_its_own_goal_completion(
             "default": [
                 calls(tool_call("complete_goal", "finish-original")),
                 answer("Original."),
-                calls(tool_call("complete_goal", "finish-rerun")),
+                [Await(check_policy), *answer("Checking.")],
+                [Await(check_policy), *calls(tool_call("complete_goal", "finish-rerun"))],
                 *([[_blocks(writing_final)]] if restart else []),
-                answer("Rerun."),
+                [Await(check_policy), *answer("Rerun.")],
             ],
         },
     )
-    original = await _original(turn, goal=task)
+    original = await _original(turn, goal=task, restrictions=restrictions)
     results: list[TurnRerunResult] = []
 
     @hook(EVENT_REACTION_RECEIVED)
@@ -273,7 +289,14 @@ async def test_reaction_rerun_has_its_own_goal_completion(
     if restart:
         assert (rerun_runs[-1].metadata or {})[CONTINUED_RUNS_METADATA_KEY] == [rerun_runs[0].run_id]
         assert "complete_goal" not in {tool.name for tool in requests[-1].tools}
+    assert checked == [restrictions.derived()] * 3
     assert any("Rerun." in body for body in turn.homeserver.bodies)
+    final = turn.homeserver.writes[-1]
+    assert (
+        final[TURN_RESTRICTIONS_KEY]
+        == final["m.new_content"][TURN_RESTRICTIONS_KEY]
+        == restrictions.derived().to_dict()
+    )
 
 
 @pytest.mark.parametrize(

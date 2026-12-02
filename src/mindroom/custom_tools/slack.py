@@ -34,7 +34,7 @@ from mindroom.slack.api import (
     slack_http_client,
 )
 from mindroom.slack.app import SLACK_APP_NOT_CONFIGURED, SlackAppCredentials, load_slack_app, slack_bot_identity
-from mindroom.slack.event_source import started_by_slack_trigger, usable_slack_credentials
+from mindroom.slack.event_source import usable_slack_credentials
 from mindroom.slack.files import MAX_FILE_BYTES, SlackFileError, fetch_file, save_download, share_file
 from mindroom.slack.identity import NOT_PROJECT_CHANNEL, project_channel_refusal, slack_channel_info
 from mindroom.slack.oauth import slack_oauth_provider
@@ -48,9 +48,9 @@ from mindroom.slack.render import (
     render_person,
     slack_display_name,
 )
-from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tools.native_helpers import restrict_actions, unexpected_action_args_error
+from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping
@@ -92,8 +92,6 @@ _WRITE_UNANSWERED = (
     'Slack did not answer; the message may have been sent, so check with slack_read(action="read") before retrying'
 )
 _PROJECT_POSTS_IN_CHANNELS = "Project agents post only in their channels"
-# A turn a Slack watch started carries Slack users' words, not the owner's; only the owner's own message may write.
-_WATCH_TURN_WRITE_REFUSAL = "Ask me in a new message to post to Slack"
 _REPLY_MIRRORED = (
     "Your final reply in a thread that started from a Slack message is posted to that Slack thread automatically, "
     'so do not call slack_send(action="post", ...) to answer it.'
@@ -406,8 +404,10 @@ class SlackTools(Toolkit):
         self.project_channels = frozenset(channels) if channels else None
         # A project agent answers a Slack-started thread in its room, and MindRoom mirrors that reply to Slack itself.
         self._reply_mirrored = self.project_channels is not None and bool(room)
-        tools = [self.slack_read, self.slack_send, self.slack_manage] if write else [self.slack_read]
-        super().__init__(name=_TOOL_NAME, tools=tools)
+        super().__init__(name=_TOOL_NAME, tools=[self.slack_read, self.slack_send, self.slack_manage])
+        if not write:
+            for function in _WRITE_FUNCTIONS:
+                del self.functions[function]
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         """Set per-function meta-schema flags and hide ``recent``/``days`` in project mode."""
@@ -458,14 +458,9 @@ class SlackTools(Toolkit):
         return _Session(client, token, app)
 
     async def _run(self, function: str, operation: Callable[[_Session], Awaitable[Mapping[str, object]]]) -> str:
-        """Run one operation of the named function and render its result, connect prompt, or error as the tool's JSON.
-
-        A write function is refused first in a turn a Slack watch started, before any credential or Slack call.
-        """
+        """Run one operation of the named function and render its result, connect prompt, or error as the tool's JSON."""
         personal = self.project_channels is None
         write = function in _WRITE_FUNCTIONS
-        if write and started_by_slack_trigger(get_tool_runtime_context()):
-            return _error(_WATCH_TURN_WRITE_REFUSAL)
         try:
             async with slack_http_client() as client:
                 fields = await operation(await self._session(client))
@@ -751,6 +746,7 @@ class SlackTools(Toolkit):
             "path": str(path),
         }
 
+    @tool
     async def slack_read(
         self,
         action: Literal["search", "recent", "read", "download"],
@@ -810,6 +806,7 @@ class SlackTools(Toolkit):
 
         return await self._run("slack_read", operation)
 
+    @tool(required_capability=SLACK_WRITE_CAPABILITY, capability_error_formatter=_error)
     async def slack_send(
         self,
         action: Literal["post", "upload"],
@@ -886,6 +883,7 @@ class SlackTools(Toolkit):
 
         return await self._run("slack_send", operation)
 
+    @tool(required_capability=SLACK_WRITE_CAPABILITY, capability_error_formatter=_error)
     async def slack_manage(
         self,
         action: Literal["edit", "delete", "react"],

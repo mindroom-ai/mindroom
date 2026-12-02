@@ -16,6 +16,7 @@ from mindroom.matrix.room_history_reads import find_response_event_ids_via_room_
 from mindroom.model_selection import command_result_content_to_dict
 from mindroom.response_sources import Unclaimed, UnclaimedReason
 from mindroom.turn_record import canonicalize_turn_record
+from mindroom.turn_restrictions import UNRESTRICTED
 from mindroom.turn_store import SourcePreparation
 
 if TYPE_CHECKING:
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
     from mindroom.response_sources import SourceFate
     from mindroom.runtime_protocols import SupportsClientConfig
     from mindroom.turn_record import TurnRecord
+    from mindroom.turn_restrictions import TurnRestrictions
     from mindroom.turn_store import TurnStore
 
 
@@ -237,6 +239,7 @@ class VisibleResponseReconciler:
         response_text: str,
         delivery_turn_id: str,
         ai_run_content: Mapping[str, Any],
+        turn_restrictions: TurnRestrictions = UNRESTRICTED,
     ) -> tuple[str | None, str | None]:
         """Send an interactive selection's acknowledgement, which creates the reply its answer then edits.
 
@@ -262,6 +265,7 @@ class VisibleResponseReconciler:
                     room_id=target.room_id,
                     thread_id=target.resolved_thread_id,
                     text=response_text,
+                    turn_restrictions=turn_restrictions,
                 ),
             ),
         )

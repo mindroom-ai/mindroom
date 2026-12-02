@@ -48,6 +48,7 @@ from mindroom.thread_utils import RoomMentionAnalysis
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.turn_record import TurnRecord
+from mindroom.turn_restrictions import TurnRestrictions
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
@@ -502,6 +503,7 @@ class TestRouterHandoffThreadMode:
                 [],
                 "$thread_root",
                 requester_user_id="@user:localhost",
+                restrictions=TurnRestrictions(),
             )
         mock_get_latest.assert_not_called()
         assert captured_content[ROUTE_EVENT_TYPE] == {
@@ -552,6 +554,7 @@ class TestRouterHandoffThreadMode:
                 [],
                 "$thread_root",
                 requester_user_id="@user:localhost",
+                restrictions=TurnRestrictions(),
             )
         mock_get_latest.assert_not_called()
         assert captured_content[ROUTE_EVENT_TYPE] == {
