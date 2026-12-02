@@ -77,12 +77,12 @@ def cap_progress(text: str) -> str:
     return text[-_MAX_PROGRESS_CHARS:]
 
 
-def shown_progress(text: str) -> str:
-    """Mask credentials in a report and keep the latest characters a live reply shows.
+def shown_progress(text: str, *, limit: int = _SHOWN_PROGRESS_CHARS) -> str:
+    """Mask credentials in a report and keep the latest characters the caller can show.
 
     Masking sees the whole report, so a long credential keeps the label that identifies it.
     """
-    return redact_sensitive_text(text)[-_SHOWN_PROGRESS_CHARS:]
+    return redact_sensitive_text(text)[-limit:]
 
 
 def cap_report(text: str) -> str:

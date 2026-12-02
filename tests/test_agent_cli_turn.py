@@ -51,6 +51,7 @@ from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.sleep import SleepTools
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, ToolBeforeCallContext, hook
 from mindroom.llm.media import Image
+from mindroom.redaction import REDACTED
 from mindroom.runtime_state import get_api_server_address
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import ConversationStore
@@ -61,6 +62,7 @@ from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
 from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_tool
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
+from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_functions
@@ -348,6 +350,36 @@ async def _start_call(
 
 async def _allow(key, arguments) -> None:
     return None
+
+
+@pytest.mark.asyncio
+async def test_nested_shell_receipt_masks_progress_before_keeping_its_latest_tail(tmp_path: Path) -> None:
+    secret = "top-secret-token-" + "a" * 400
+    lead = "old output\n" + "x" * 300 + "\nAuthorization: Bearer "
+    latest = "\nlatest output"
+    release = asyncio.Event()
+
+    async def run_shell_command() -> str:
+        report_tool_progress(lead + secret + latest)
+        await release.wait()
+        return "done"
+
+    owner = await _native_owner(tmp_path, [], _allow, extra_toolkits=(_toolkit("shell", run_shell_command),))
+
+    async def outer_shell() -> dict[str, object]:
+        queued = await _start_call(owner, "shell", "run_shell_command")
+        try:
+            return await owner.get_call(str(queued["call_id"]), wait=SETTLE_TIMEOUT_SECONDS, after_progress=0)
+        finally:
+            release.set()
+
+    try:
+        receipt = await owner.run_native_shell(outer_shell)
+    finally:
+        await owner.close()
+
+    assert receipt["status"] == "running"
+    assert receipt["progress"] == (lead + REDACTED + latest)[-256:]
 
 
 @pytest.mark.asyncio

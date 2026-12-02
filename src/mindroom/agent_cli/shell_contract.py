@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Iterator
 
 # The shell tool's command function; minimal Bash and the native shell window run commands through it.
 SHELL_FUNCTION = "run_shell_command"
@@ -42,32 +42,6 @@ class AgentCliShellEnv:
 
 
 _CURRENT: ContextVar[AgentCliShellEnv | None] = ContextVar("agent_cli_shell_env", default=None)
-_SECRET_SUPPLIER: ContextVar[Callable[[], Sequence[str]] | None] = ContextVar("agent_cli_secret_supplier", default=None)
-
-
-@contextmanager
-def agent_cli_secret_supplier(supplier: Callable[[], Sequence[str]]) -> Iterator[None]:
-    """Bind a response's changing set of CLI secrets, including those of closed windows."""
-    token = _SECRET_SUPPLIER.set(supplier)
-    try:
-        yield
-    finally:
-        _SECRET_SUPPLIER.reset(token)
-
-
-def has_agent_cli_secret_context() -> bool:
-    """Whether a tool may see CLI secrets now or open a window during execution."""
-    return _SECRET_SUPPLIER.get() is not None or _CURRENT.get() is not None
-
-
-def active_agent_cli_secrets() -> tuple[str, ...]:
-    """Read exact secret values at display time, not when the tool starts."""
-    supplier = _SECRET_SUPPLIER.get()
-    values = [value for value in supplier() if value] if supplier is not None else []
-    env = current_agent_cli_shell_env()
-    if env is not None:
-        values.extend(value for value in (env.token, env.window) if value)
-    return tuple(values)
 
 
 @contextmanager

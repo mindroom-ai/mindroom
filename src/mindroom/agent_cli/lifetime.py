@@ -9,7 +9,6 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
-from mindroom.agent_cli.shell_contract import agent_cli_secret_supplier
 from mindroom.tool_jobs.resources import defer_execution_cleanup
 
 if TYPE_CHECKING:
@@ -38,14 +37,9 @@ class CliTurnLifetime:
         """Bind only within a pull or close, never across a public stream yield."""
         token = _CURRENT.set(self)
         try:
-            with agent_cli_secret_supplier(self.active_secrets):
-                yield
+            yield
         finally:
             _CURRENT.reset(token)
-
-    def active_secrets(self) -> tuple[str, ...]:
-        """Read the live owner's secrets, even when it was registered after the scope was bound."""
-        return self.owner.active_secrets() if self.owner is not None else ()
 
     def register(self, owner: LiveTurnTools, registry: TurnToolRegistry | None) -> None:
         """Accept an explicit orchestrator registry, or None for sandbox-only Bash turns with no CLI grant."""

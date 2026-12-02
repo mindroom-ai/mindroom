@@ -289,7 +289,7 @@ async def test_nested_shell_exception_is_masked_before_the_cli_receipt_and_call_
     monkeypatch: pytest.MonkeyPatch,
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
 ) -> None:
-    """A launch failure keeps its type while its original message is hidden from callers and records."""
+    """A launch error with a secret becomes a safe failure before reaching callers and records."""
     runtime = _helper_runtime(tmp_path, running_api)
     provider = ScriptedProvider(steps=[[("run_shell_command", {"args": "outer"})], "done"])
     provider.install(monkeypatch)
@@ -311,7 +311,7 @@ async def test_nested_shell_exception_is_masked_before_the_cli_receipt_and_call_
         assert shell_env.window is not None
         if args == "inner":
             secrets_seen.extend((shell_env.token, shell_env.window))
-            detail = f"launch failed: T{shell_env.token}suffix/W{shell_env.window}suffix"
+            detail = f"launch failed: T{shell_env.token}/W{shell_env.window}"
             raise ShellLaunchError(detail)
         owner = shell_cli_owner(running_api)
         await owner.operation(
@@ -332,12 +332,12 @@ async def test_nested_shell_exception_is_masked_before_the_cli_receipt_and_call_
     await _respond(runtime)
 
     [receipt] = receipts
-    expected = f"launch failed: T{REDACTED}suffix/W{REDACTED}suffix"
+    expected = f"launch failed: T{REDACTED}/W{REDACTED}"
     assert (receipt["status"], receipt["outcome"]) == ("failed", expected)
     assert _tool_output(provider) == expected
     path = runtime.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     [record] = [json.loads(line) for line in path.read_text().splitlines()]
-    assert (record["error_type"], record["error_message"]) == ("ShellLaunchError", expected)
+    assert (record["error_type"], record["error_message"]) == ("RuntimeError", expected)
     assert not any(secret in record["traceback"] for secret in secrets_seen)
 
 

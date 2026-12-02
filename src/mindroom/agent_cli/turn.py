@@ -67,7 +67,12 @@ from mindroom.tool_system.agent_tool_calls import (
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.invocation import client_tool_result, tool_outcome
-from mindroom.tool_system.progress import structured_result_requested, structured_tool_result, tool_progress_reporter
+from mindroom.tool_system.progress import (
+    shown_progress,
+    structured_result_requested,
+    structured_tool_result,
+    tool_progress_reporter,
+)
 from mindroom.tool_system.runtime_context import CallOutputStream, call_progress_sink_scope
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
@@ -259,7 +264,6 @@ class LiveTurnTools(TurnToolBridge):
         self._active: dict[asyncio.Task[None], str] = {}
         # Open Bash windows, which may overlap, and the context their admitted calls run in.
         self._windows: dict[str, _OpenWindow] = {}
-        self._issued_windows: list[str] = []
         self._binding_retired = False
         # Retired attempt catalogs that open shell windows still call through, closed with this owner.
         self._retired_catalogs: list[PreparedAgentToolCatalog] = []
@@ -273,10 +277,9 @@ class LiveTurnTools(TurnToolBridge):
         """Whether this owner's shell reaches CLI routes via the isolated gateway listener."""
         return self.shell_env is not None and self.shell_env.gateway_only
 
-    def active_secrets(self) -> tuple[str, ...]:
-        """Keep closed-window secrets masked too: a later call can read what a shell command wrote."""
-        env = self.shell_env
-        return (*self._issued_windows, env.token) if env is not None else tuple(self._issued_windows)
+    def window_parent(self, window: str) -> str | None:
+        """Return the logical parent call ID of an open window without exposing its secret."""
+        return entry.parent_bash_call_id if (entry := self._windows.get(window)) is not None else None
 
     def bind_response_task(self, task: asyncio.Task | None) -> None:
         """Retain the real response task before the run creates unmarked children."""
@@ -620,7 +623,7 @@ class LiveTurnTools(TurnToolBridge):
     @staticmethod
     def _progress_reporter(call: _Call, loop: asyncio.AbstractEventLoop) -> Callable[[str], None]:
         def report(message: str) -> None:
-            bounded = message[:_MAX_PROGRESS_LENGTH]
+            bounded = shown_progress(message, limit=_MAX_PROGRESS_LENGTH)
 
             def _apply() -> None:
                 if call.receipt.status in _TERMINAL_STATUSES or call.receipt.progress == bounded:
@@ -654,7 +657,6 @@ class LiveTurnTools(TurnToolBridge):
         window = f"mrwin_{secrets.token_urlsafe(24)}"
         async with self._admission:
             self._check_live()
-            self._issued_windows.append(window)
             self._windows[window] = _OpenWindow(parent_bash_call_id, copy_context())
         try:
             yield window
@@ -1320,7 +1322,6 @@ class LiveTurnTools(TurnToolBridge):
         for call in self._calls.values():
             self._release_raw_result(call)
         self._calls.clear()
-        self._issued_windows.clear()
         self.shell_env = None
         for catalog in (*self._retired_catalogs, self.catalog):
             await catalog.close()

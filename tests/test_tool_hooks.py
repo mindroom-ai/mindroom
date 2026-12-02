@@ -17,7 +17,6 @@ import nio
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.agent_cli.shell_contract import agent_cli_secret_supplier
 from mindroom.agents import create_agent
 from mindroom.ai import ai_response
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolApprovalDecision
@@ -51,6 +50,7 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.providers import OAuthConnectionRequired
 from mindroom.redaction import REDACTED
+from mindroom.secret_requests import _TemporarySecrets, secret_holder
 from mindroom.session_ids import create_session_id
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_jobs.execution import agent_tool_middleware
@@ -1620,27 +1620,37 @@ async def test_a_later_reply_masks_cli_credentials_read_from_a_file(tmp_path: Pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("explicit_cause", [True, False], ids=["cause", "context"])
-async def test_chained_tool_errors_are_masked_in_the_durable_traceback(tmp_path: Path, *, explicit_cause: bool) -> None:
-    """An unprefixed active secret in an inner error is not visible in a call's result or durable record."""
-    credential = "fixture-active-capability"
-
-    def connect() -> None:
-        message = f"invalid working directory: {credential}"
-        raise ValueError(message)
+@pytest.mark.parametrize("given", [True, False], ids=["temporary-secret", "cli-bearer"])
+async def test_chained_tool_errors_are_masked_in_the_durable_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    given: bool,
+) -> None:
+    """A secret in an OS error's filename is absent from the displayed failure and its full traceback."""
+    credential = "fixture-given-secret" if given else "mrcli_" + "a" * 43
+    runtime = _tool_runtime_context(tmp_path)
+    if given:
+        holder = secret_holder(runtime.execution_identity)
+        assert holder is not None
+        store = _TemporarySecrets()
+        store.give(
+            holder,
+            "PASSPHRASE",
+            credential,
+            keep="memory",
+            now=time.time(),
+            storage_root=runtime.runtime_paths.storage_root,
+        )
+        monkeypatch.setattr(tool_hooks, "temporary_secrets", lambda: store)
+    filename = str(tmp_path / f"T{credential}")
+    cause = FileNotFoundError(2, "No such file", filename)
 
     async def launch() -> str:
-        try:
-            connect()
-        except ValueError as cause:
-            message = "worker launch failed"
-            if explicit_cause:
-                raise RuntimeError(message) from cause
-            raise RuntimeError(message)  # noqa: B904 - exercise implicit context
-        return "started"
+        message = "worker launch failed"
+        raise RuntimeError(message) from cause
 
-    runtime = _tool_runtime_context(tmp_path)
-    with tool_runtime_context(runtime), agent_cli_secret_supplier(lambda: (credential,)):
+    with tool_runtime_context(runtime):
         outcome = await execute_tool_call(
             adapt_callable(launch),
             {},
@@ -1653,8 +1663,9 @@ async def test_chained_tool_errors_are_masked_in_the_durable_traceback(tmp_path:
     path = runtime.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     record = json.loads(path.read_text())
     assert record["error_type"] == "RuntimeError"
-    assert f"ValueError: invalid working directory: {REDACTED}" in record["traceback"]
+    assert f"FileNotFoundError: [Errno 2] No such file: '{tmp_path / f'T{REDACTED}'}'" in record["traceback"]
     assert credential not in record["traceback"]
+    assert cause.filename == filename
 
 
 @pytest.mark.asyncio

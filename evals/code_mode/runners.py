@@ -344,6 +344,7 @@ def _record_cli_shell_calls(cli_log: Path | None) -> Iterator[dict[str, str]]:
         yield window_parents
         return
 
+    from mindroom.agent_cli.lifetime import current_cli_lifetime
     from mindroom.agent_cli.shell_contract import AGENT_CLI_WINDOW_ENV
     from mindroom.tool_system.context_scope import current_call
     from mindroom.tool_system.tool_environment import ToolEnvironment
@@ -354,9 +355,12 @@ def _record_cli_shell_calls(cli_log: Path | None) -> Iterator[dict[str, str]]:
     def recorded_environment() -> ToolEnvironment:
         call = current_call()
         environment = original()
-        # Standard-mode CLI windows have their own IDs, not the model's shell call IDs.
+        # Receipts name the logical parent, not the window credential exported to the command.
         if call and call.call_id and (window := environment.values.get(AGENT_CLI_WINDOW_ENV)):
-            window_parents.setdefault(window, call.call_id)
+            lifetime = current_cli_lifetime()
+            owner = lifetime.owner if lifetime is not None else None
+            parent = owner.window_parent(window) if owner is not None else None
+            window_parents.setdefault(parent or window, call.call_id)
         # The CLI grant prepends MindRoom's own launcher to PATH. Put the recorder ahead of that launcher, too.
         return environment.then(
             ToolEnvironment(

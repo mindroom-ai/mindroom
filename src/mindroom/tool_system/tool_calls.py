@@ -17,6 +17,7 @@ from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
@@ -191,15 +192,18 @@ def _sanitize_duration_ms(duration_ms: float) -> float:
     return round(duration_ms, 2)
 
 
-def _safe_error_message(error: BaseException) -> str:
-    return sanitize_failure_text(_safe_str(error))
+def _safe_error_message(error: BaseException, text_mask: Callable[[str], str] | None = None) -> str:
+    message = _safe_str(error)
+    return sanitize_failure_text(text_mask(message) if text_mask is not None else message)
 
 
-def _safe_traceback(error: BaseException) -> str:
+def _safe_traceback(error: BaseException, text_mask: Callable[[str], str] | None = None) -> str:
     try:
         formatted_traceback = "".join(traceback.format_exception(type(error), error, error.__traceback__))
     except BaseException:
         formatted_traceback = _unrepresentable_placeholder(error)
+    if text_mask is not None:
+        formatted_traceback = text_mask(formatted_traceback)
     return sanitize_failure_text(formatted_traceback, max_length=_MAX_TRACEBACK_LENGTH)
 
 
@@ -218,6 +222,7 @@ def _build_tool_failure_record(
     session_id: str | None,
     correlation_id: str,
     origin: BackgroundScriptToolOrigin | None = None,
+    text_mask: Callable[[str], str] | None = None,
 ) -> _ToolCallRecord:
     """Build one sanitized durable record for a failing tool call."""
     return _ToolCallRecord(
@@ -234,7 +239,7 @@ def _build_tool_failure_record(
         arguments=sanitize_failure_value(arguments),
         success=False,
         timing=timing,
-        **_error_record_fields(error),
+        **_error_record_fields(error, text_mask),
         **_origin_record_fields(origin),
     )
 
@@ -275,17 +280,17 @@ def _build_tool_success_record(
     )
 
 
-def _error_record_fields(error: BaseException | str) -> dict[str, str]:
+def _error_record_fields(error: BaseException | str, text_mask: Callable[[str], str] | None = None) -> dict[str, str]:
     """Return what a failure record says about its cause: the error's type, message, and traceback, or the text alone.
 
     A call that answered with a failed outcome raised nothing, so its record holds only the text it answered with.
     """
     if isinstance(error, str):
-        return {"error_message": sanitize_failure_text(error)}
+        return {"error_message": sanitize_failure_text(text_mask(error) if text_mask is not None else error)}
     return {
         "error_type": type(error).__name__,
-        "error_message": _safe_error_message(error),
-        "traceback": _safe_traceback(error),
+        "error_message": _safe_error_message(error, text_mask),
+        "traceback": _safe_traceback(error, text_mask),
     }
 
 
@@ -375,10 +380,12 @@ def record_tool_failure(
     correlation_id: str,
     runtime_paths: RuntimePaths | None,
     origin: BackgroundScriptToolOrigin | None = None,
+    text_mask: Callable[[str], str] | None = None,
 ) -> _ToolCallRecord:
     """Persist one sanitized tool failure record when runtime paths are available.
 
     ``error`` is the exception the call raised, or the text of the failed outcome it answered with.
+    ``text_mask`` masks scoped secrets in the rendered failure before general redaction and truncation.
     """
     record = _build_tool_failure_record(
         tool_name=tool_name,
@@ -394,6 +401,7 @@ def record_tool_failure(
         session_id=session_id,
         correlation_id=correlation_id,
         origin=origin,
+        text_mask=text_mask,
     )
     return _persist_tool_call_record(record, runtime_paths, outcome="failure")
 
