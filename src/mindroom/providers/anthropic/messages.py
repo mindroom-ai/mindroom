@@ -101,6 +101,7 @@ from mindroom.providers.assistant_turn import (
     stamp_finished_turn,
     turn_end,
 )
+from mindroom.providers.cache_ladder import contains_cache_marker
 from mindroom.providers.claude_wire_blocks import SERVER_TOOL_USE_BLOCK_TYPE, as_dict
 from mindroom.providers.credentials import model_api_key
 from mindroom.providers.errors import (
@@ -621,11 +622,12 @@ class ClaudeProvider:
 
     def _cache_ttl_override(self, overrides: RequestOverrides) -> PromptCacheTtl | None:
         settings = self.settings
+        # Raw blocks can carry breakpoints too. Keep the configured ladder so we don't put a 5m marker before a 1h one.
         if (
             overrides.prompt_cache_ttl is not None
             and settings.cache_system_prompt
             and overrides.prompt_cache
-            and settings.effective_cache_control() is None
+            and not contains_cache_marker(settings.request_params)
         ):
             return overrides.prompt_cache_ttl
         return None

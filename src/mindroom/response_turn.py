@@ -369,6 +369,7 @@ class ResponseTurnContext:
     thread_id: str | None
     requester_id: str | None
     matrix_run_metadata: dict[str, Any] | None
+    # A newly claimed Matrix reply's intent; recovery retains provenance in metadata but does not opt in to a short TTL.
     turn_intent: TurnIntent | None = None
     # The current message's author when it is not the requester: an entity's reply written for that human.
     current_sender_id: str | None = None
@@ -447,16 +448,27 @@ class ResponseTurnContext:
         return self.execution_identity is not None and self.execution_identity.channel in ("openai_compat", "headless")
 
     def prompt_cache_ttl(self, scope: ScopeSessionContext | None) -> PromptCacheTtl | None:
-        """Shorten cache writes only for top-level turns in a wholly automated conversation."""
+        """Shorten cache writes only for top-level turns in a wholly automated thread."""
         intent = self.turn_intent
         if (
             self.delegation_depth
             or scope is None
+            or self.thread_id is None
             or intent not in (*_AUTOMATION_CACHE_ORIGINS, TurnIntent.JOB_FOLLOW_UP)
         ):
             return None
-        runs = scope_visible_runs(scope.session) if scope.session is not None else ()
-        if intent is TurnIntent.JOB_FOLLOW_UP and not runs:
+        session = scope.session
+        # Compaction may have covered earlier human runs, so the surviving runs cannot prove a pure thread.
+        if session is not None and session.summary is not None:
+            return None
+        runs = scope_visible_runs(session) if session is not None else ()
+        # No runs is evidence of a pure thread only for a new root without other messages in the history read.
+        if not runs and (
+            intent is TurnIntent.JOB_FOLLOW_UP
+            or self.thread_id != self.reply_to_event_id
+            or self.thread_history is None
+            or any(message.event_id != self.reply_to_event_id for message in self.thread_history)
+        ):
             return None
         if all((run.metadata or {}).get(TURN_INTENT_RUN_METADATA_KEY) in _AUTOMATION_CACHE_RUN_INTENTS for run in runs):
             return "5m"

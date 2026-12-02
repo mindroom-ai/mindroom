@@ -5021,6 +5021,7 @@ visibility = ["mindroom.providers.anthropic.messages", "mindroom.providers.claud
 path = "mindroom.providers.cache_ladder"
 depends_on = ["mindroom.hooks.enrichment", "mindroom.providers.claude_wire_blocks"]
 visibility = [
+    "mindroom.providers.anthropic.messages",
     "mindroom.providers.anthropic.prompt_cache",
     "mindroom.providers.openai.openrouter_cache",
 ]
@@ -5059,6 +5060,7 @@ depends_on = [
     "mindroom.providers.anthropic.settings",
     "mindroom.providers.anthropic.wire",
     "mindroom.providers.assistant_turn",
+    "mindroom.providers.cache_ladder",
     "mindroom.providers.claude_wire_blocks",
     "mindroom.providers.credentials",
     "mindroom.providers.errors",

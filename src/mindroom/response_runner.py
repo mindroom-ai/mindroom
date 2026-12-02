@@ -1240,6 +1240,7 @@ class ResponseRunner:
         )
         if fork_item is not None:
             transient_enrichment_items = (*transient_enrichment_items, fork_item)
+        handle = current_span()
         return ResponseTurnContext(
             entity_label=self.deps.agent_name,
             session_id=runtime.tool_context.target.session_id,
@@ -1250,7 +1251,12 @@ class ResponseRunner:
             thread_id=target.resolved_thread_id,
             requester_id=requester_id,
             matrix_run_metadata=_turn_run_metadata(request),
-            turn_intent=request.response_envelope.origin.intent,
+            # A replay may have stored or shown nothing before it stopped, and so look like the first turn.
+            turn_intent=(
+                request.response_envelope.origin.intent
+                if handle is not None and handle.span.kind is rl.SpanKind.TURN
+                else None
+            ),
             current_sender_id=request.response_envelope.origin.speaker_id,
             history_boundary_event_id=request.history_boundary_event_id,
             prompt_source_event_ids=request.prompt_source_event_ids,

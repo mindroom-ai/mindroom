@@ -48,6 +48,7 @@ from mindroom.hooks import render_transient_context
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.messages import Message, MessageMeta, stable_serialize, system_text
+from mindroom.llm.prompt_cache import EXTENDED_PROMPT_CACHE
 from mindroom.llm.provider import TokenCounter, TurnCompleted
 from mindroom.llm.runs import RunStatus
 from mindroom.media_inputs import MediaInputs
@@ -58,6 +59,7 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
+from mindroom.turn_origin import TurnIntent
 from tests.conftest import (
     bind_runtime_paths,
     make_turn_context,
@@ -1389,6 +1391,35 @@ async def test_memory_md_stays_while_the_cache_may_be_warm_and_reloads_once_it_i
 
     conversation.add_after_idling("Fact three.", 400)
     assert "Fact three." in await conversation.system_prompt_of_turn("Third prompt")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("automated", [False, True])
+async def test_memory_snapshot_expires_at_the_last_answers_write_ttl(
+    tmp_path: Path,
+    provider: _Provider,
+    automated: bool,
+) -> None:
+    """A human following a short automation write reloads MEMORY.md even on a one-hour route."""
+    conversation = _MemoryConversation.start(tmp_path, provider)
+    provider.model.capabilities = replace(provider.model.capabilities, prompt_cache=EXTENDED_PROMPT_CACHE)
+    ttl = "5m" if automated else None
+    provider.model.turns[0] = [
+        TurnCompleted(message=Message(role="assistant", content="OK", meta=MessageMeta(cache_ttl=ttl))),
+    ]
+    first = await conversation.system_prompt_of_turn(
+        "First prompt",
+        turn_intent=TurnIntent.SCHEDULED_FIRE if automated else TurnIntent.USER_MESSAGE,
+        reply_to_event_id="$root",
+        thread_id="$root",
+        thread_history=(),
+    )
+    assert "Fact one." in first
+    assert provider.model.requests[-1].overrides.prompt_cache_ttl == ttl
+    conversation.add_after_idling("Fact two.", 600)
+    second = await conversation.system_prompt_of_turn("Human follow-up", turn_intent=TurnIntent.USER_MESSAGE)
+    assert provider.model.requests[-1].overrides.prompt_cache_ttl is None
+    assert ("Fact two." in second) is automated
 
 
 @pytest.mark.asyncio

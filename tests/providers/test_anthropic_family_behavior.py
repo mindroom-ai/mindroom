@@ -2998,6 +2998,30 @@ async def test_request_cache_ttl_only_changes_the_automatic_ladder(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_an_authored_system_breakpoint_keeps_the_generated_tool_marker_at_one_hour(tmp_path: Path) -> None:
+    """Putting a generated 5m tool before an authored 1h system block is invalid on the Messages wire."""
+    long = {"type": "ephemeral", "ttl": "1h"}
+    system = [{"type": "text", "text": "Operator instructions.", "cache_control": long}]
+    wire = Wire(sse_reply([{"type": "text", "text": "Hello."}]))
+    provider = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        extra_kwargs={"request_params": {"extra_body": {"system": system}}},
+    )
+    request = ModelRequest(
+        messages=_user(),
+        tools=(ToolSpec(name="lookup", description=None, parameters={"type": "object"}, strict=None),),
+        overrides=RequestOverrides(prompt_cache_ttl="5m"),
+    )
+    turn = await claude_turn(provider, request)
+    body = wire.body()
+    assert body["system"] == system
+    assert body["tools"][0]["cache_control"] == long
+    assert turn.message.meta.cache_ttl is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("route", sorted(ROUTE_CONFIGS))
 @pytest.mark.parametrize("cache", ["extended", "short", "disabled"])
 async def test_the_stable_prompt_stays_cacheable_when_the_turn_context_changes(

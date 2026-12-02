@@ -80,6 +80,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.turn_origin import TurnIntent
 from tests.agent_tool_helpers import UnansweredCallTools
 from tests.ai_user_id_helpers import _install_inert_post_response_effects
 from tests.approval_continuation_helpers import (
@@ -445,6 +446,18 @@ async def test_a_collaborate_team_puts_the_task_to_every_member_and_reads_them_i
     assert record.tools[0].result == "Agent Writer: Writer fact.\n\nAgent Checker: Checker fact."
     assert sorted(member.agent_id or "" for member in members) == ["checker", "writer"]
     assert "collaborate mode" in str(team.models["default"].requests[0].messages[0].content)
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_team_reply_keeps_the_leaders_configured_cache_ttl(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even a fresh automation thread opts in only for agent replies, not team leaders."""
+    team = squad_turn(tmp_path, monkeypatch, leader=[answer("Done.")])
+    await team.stream(ctx=team.ctx(turn_intent=TurnIntent.SCHEDULED_FIRE, thread_id=EVENT_ID, thread_history=()))
+    [request] = team.models["default"].requests
+    assert request.overrides.prompt_cache_ttl is None
 
 
 @pytest.mark.asyncio

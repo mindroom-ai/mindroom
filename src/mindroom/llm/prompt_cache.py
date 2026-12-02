@@ -267,12 +267,26 @@ def assess_request_prompt_cache(
         and not answered_audio
     ):
         earliest, latest = prompt_activity_window(newest) or (None, None)
-        return assess_idle_prompt_cache(
-            effective_prompt_cache_policy(policy, meta.cache_ttl),
+        effective_policy = effective_prompt_cache_policy(policy, meta.cache_ttl)
+        idle = assess_idle_prompt_cache(
+            effective_policy,
             last_touched_at=latest,
             earliest_touched_at=earliest,
             now=now,
         )
+        if idle.is_cold and meta.cache_ttl == "5m" and effective_policy != policy:
+            # A shorter write can expire before an older, still reusable prefix on the same route.
+            earlier = _assess_unanchored(
+                model,
+                policy,
+                messages[boundary + 1 : newest_index],
+                now=now,
+                routing=routing,
+                reason="prefix_unverified",
+            )
+            if earlier.should_preserve_prefix:
+                return earlier
+        return idle
     reason: PromptCacheReason = (
         "prefix_mismatch"
         if not answered_audio

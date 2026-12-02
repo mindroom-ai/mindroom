@@ -114,6 +114,19 @@ def scope_visible_runs(session: ConversationSession) -> list[AnyRunRecord]:
     return [run for run in session.runs if replays_in_scope(run, scope)]
 
 
+def latest_answer(visible_runs: Sequence[AnyRunRecord]) -> Message | None:
+    """Find the newest assistant message a visible run wrote, not one it copied from an earlier run."""
+    return next(
+        (
+            message
+            for run in reversed(visible_runs)
+            for message in reversed(run.messages)
+            if message.role == "assistant" and not message.from_history
+        ),
+        None,
+    )
+
+
 def current_summary_text(session: ConversationSession) -> str | None:
     """Return the session's durable summary as replay reads it (``replayed_summary_text``), or None without one."""
     return replayed_summary_text(session.summary.text) if session.summary is not None else None

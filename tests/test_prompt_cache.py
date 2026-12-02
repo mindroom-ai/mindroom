@@ -180,6 +180,23 @@ def test_each_answer_controls_its_own_cache_expiry() -> None:
     assert assess_request_prompt_cache(model, request, now=3400).is_warm
 
 
+def test_expiry_of_a_matching_short_anchor_does_not_rule_out_an_older_long_prefix() -> None:
+    """Only a complete expiry permits pruning, and an older prefix never proves the newest one warm."""
+    model, original = _cache_request()
+    model.capabilities = replace(model.capabilities, prompt_cache=EXTENDED_PROMPT_CACHE)
+    short_request = replace(original, messages=(*original.messages, Message(role="user", content="Follow up")))
+    short_answer = Message(role="assistant", created_at=1200, meta=MessageMeta(cache_ttl="5m"))
+    stamp_request_identity(short_answer, model, short_request)
+    mixed = replace(short_request, messages=(*short_request.messages, short_answer))
+
+    assert assess_request_prompt_cache(model, mixed, now=1300).is_warm
+    recent = assess_request_prompt_cache(model, mixed, now=1800)
+    assert (recent.status, recent.reason) == (PromptCacheStatus.UNKNOWN, "prefix_unverified")
+    assert recent.should_preserve_prefix
+    assert assess_request_prompt_cache(model, mixed, now=1800, boundary=2).is_cold
+    assert assess_request_prompt_cache(model, mixed, now=4900).is_cold
+
+
 def test_cache_ttl_stamp_round_trips_without_changing_the_replayed_prefix() -> None:
     """The TTL is local bookkeeping; invalid stored values don't become metadata or provider payload."""
     plain = Message(role="assistant", content="Done")
