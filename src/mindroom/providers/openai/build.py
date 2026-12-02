@@ -39,7 +39,8 @@ from mindroom.providers.errors import CliLoginError, missing_api_key_error, prov
 from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings_keys
 from mindroom.providers.identity import model_identity
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
-from mindroom.providers.names import ENDPOINT_VARIABLES, provider_route
+from mindroom.providers.names import ENDPOINT_VARIABLES as PROVIDER_ENDPOINT_VARIABLES
+from mindroom.providers.names import provider_route
 from mindroom.providers.openai.adapter_common import SDKClients, uses_openai_local_tokenizer
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.chat_wire import ChatWire, deepseek_request_thinks
@@ -74,6 +75,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
+    "ENDPOINT_VARIABLES",
     "OPENAI_FAMILY_PROVIDERS",
     "ProviderRuntime",
     "accepted_extra_kwargs",
@@ -157,6 +159,9 @@ _CHAT_ROUTES: dict[str, _ChatRoute] = {
 }
 # Every route this module builds, as ``provider_route`` names it.
 OPENAI_FAMILY_PROVIDERS = frozenset(_CHAT_ROUTES) | {"codex"}
+ENDPOINT_VARIABLES = {
+    route: name for route, name in PROVIDER_ENDPOINT_VARIABLES.items() if route in OPENAI_FAMILY_PROVIDERS
+}
 # The ``extra_kwargs`` keys each Responses route accepts.
 type _ResponsesRoute = Literal["openai", "openrouter", "codex"]
 _RESPONSES_ACCEPTED: dict[_ResponsesRoute, frozenset[str]] = {
