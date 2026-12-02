@@ -29,6 +29,7 @@ from mindroom.mid_turn import MidTurnMode
 from mindroom.thread_utils import AgentResponseDecision
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import TurnRecord
+from mindroom.turn_restrictions import UNRESTRICTED
 from tests.bot_helpers import make_test_agent_bot
 from tests.conftest import (
     TEST_ACCESS_TOKEN,
@@ -1262,6 +1263,7 @@ class TestRouterSkipsSingleAgent:
         assert routed_call.kwargs == {
             "message": None,
             "requester_user_id": "@user:localhost",
+            "restrictions": UNRESTRICTED,
             "extra_content": None,
             "media_events": None,
             "handled_turn": None,
