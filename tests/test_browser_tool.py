@@ -45,6 +45,7 @@ from mindroom.custom_tools.browser import (
     _goto,
     _persistent_launch_kwargs,
     _profile_dir,
+    _validate_desktop_browser_url,
 )
 from mindroom.desktop.credentials import delete_desktop_credentials, save_desktop_credentials
 from mindroom.desktop.protocol import DesktopResponse, EncryptedDesktopMedia
@@ -1251,6 +1252,197 @@ async def test_desktop_target_dispatches_full_stable_targeting_parity(monkeypatc
         "targetId": "tab-1",
         "timeoutMs": 5000,
     }
+
+
+@pytest.mark.asyncio
+async def test_desktop_target_forwards_loopback_urls_while_blocking_private_and_host_loopback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Desktop browser dispatches localhost/loopback to the Mac bridge while keeping host loopback and LAN/metadata blocked."""
+    dns_queries: list[str] = []
+
+    def fake_getaddrinfo(host: str, port: object, *_args: object, **_kwargs: object) -> list[Any]:
+        dns_queries.append(host)
+        if host == "rebind.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", int(port or 80)))]
+        raise socket.gaierror
+
+    monkeypatch.setattr("mindroom.server_fetch_url.socket.getaddrinfo", fake_getaddrinfo)
+    forwarded_urls = [
+        ("open", "http://localhost:3000/app"),
+        ("open", "http://sub.localhost:5173/dev"),
+        ("navigate", "http://127.0.0.1:5173/dashboard"),
+        ("navigate", "http://[::1]:8000/api"),
+    ]
+    ok_resp = lambda rid, act: DesktopResponse(  # noqa: E731
+        request_id=rid,
+        session_id="session",
+        ok=True,
+        result={"action": act, "mode": "profile", "stable_targeting": True, "status": "ok"},
+    )
+    request = AsyncMock(
+        side_effect=[ok_resp("status", "status"), *(ok_resp(f"req-{i}", a) for i, (a, _) in enumerate(forwarded_urls))],
+    )
+    tool = _desktop_browser(monkeypatch, request)
+    await tool.browser_read(action="status")
+    for action, url in forwarded_urls:
+        await tool.browser_control(action=action, targetUrl=url)
+
+    assert [call.args[1].parameters["browser_parameters"]["targetUrl"] for call in request.await_args_list[1:]] == [
+        url for _action, url in forwarded_urls
+    ]
+    assert dns_queries == []
+
+    # Server-side desktop validation still blocks file://, LANs, link-local, metadata, and DNS-rebound hosts up front.
+    request.reset_mock()
+    for blocked_url in (
+        "file:///etc/passwd",
+        "http://10.0.0.1/internal",
+        "http://192.168.1.10/admin",
+        "http://169.254.169.254/latest/meta-data",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://[fe80::1]/",
+        "http://rebind.example/steal",
+    ):
+        with pytest.raises(ServerFetchUrlError):
+            await tool.browser_control(action="open", targetUrl=blocked_url)
+    request.assert_not_awaited()
+    assert dns_queries == ["rebind.example"]
+
+    # Host browser target (without worker display) still blocks loopback on both open and navigate.
+    host_tool = BrowserTools(TEST_RUNTIME_PATHS)
+    open_tab, navigate = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(host_tool, "_open_tab", open_tab)
+    monkeypatch.setattr(host_tool, "_navigate", navigate)
+    for host_action, host_url in (
+        ("open", "http://localhost:3000/"),
+        ("open", "http://127.0.0.1:5173/"),
+        ("navigate", "http://[::1]:8000/"),
+    ):
+        with pytest.raises(ServerFetchUrlError):
+            await host_tool.browser_control(action=host_action, targetUrl=host_url)
+    open_tab.assert_not_awaited()
+    navigate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "loopback_url", "expected_error"),
+    [
+        ("open", "http://127.0.0.1:8080/", ServerFetchUrlError),
+        ("open", "http://localhost:3000/", ServerFetchUrlError),
+        ("open", "http://[::1]:8080/", ServerFetchUrlError),
+        ("open", "http://[::ffff:127.0.0.1]:8080/", ServerFetchUrlError),
+        ("navigate", "http://127.0.0.1:8080/", ValueError),
+        ("navigate", "http://localhost:3000/", ValueError),
+    ],
+)
+async def test_desktop_legacy_bridge_cold_cache_probes_once_and_rejects_loopback(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    loopback_url: str,
+    expected_error: type[Exception],
+) -> None:
+    """Legacy bridges (stable_targeting=False) with cold cache probe once and block loopback server-side."""
+    dns_queries: list[str] = []
+
+    def fail_dns(host: str, *_args: object, **_kwargs: object) -> list[Any]:
+        dns_queries.append(host)
+        raise socket.gaierror
+
+    monkeypatch.setattr("mindroom.server_fetch_url.socket.getaddrinfo", fail_dns)
+    status_resp = DesktopResponse(
+        request_id="probe-legacy",
+        session_id="session",
+        ok=True,
+        result={"action": "status", "provider": "playwright_mcp_extension", "stable_targeting": False},
+    )
+    request = AsyncMock(return_value=status_resp)
+    tool = _desktop_browser(monkeypatch, request)
+
+    with pytest.raises(expected_error):
+        await tool.browser_control(action=action, targetUrl=loopback_url)
+
+    assert request.await_count == 1
+    probe_cmd = request.await_args.args[1]
+    assert probe_cmd.action == "browser_observe"
+    assert probe_cmd.parameters == {"browser_action": "status", "browser_parameters": {}}
+
+    # Repeat call within the negative-cache TTL fails closed locally with zero extra Matrix round trips.
+    with pytest.raises(expected_error):
+        await tool.browser_control(action=action, targetUrl=loopback_url)
+    assert request.await_count == 1
+    assert dns_queries == []
+
+    # Direct URL validation never relaxes loopback when stable_targeting is False or uncached (None).
+    for unverified_stable in (False, None):
+        with pytest.raises(ServerFetchUrlError):
+            _validate_desktop_browser_url(
+                loopback_url,
+                allow_private_networks=False,
+                stable_targeting=unverified_stable,
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_url",
+    [
+        "http://localhost:3000/",
+        "http://127.0.0.1:8080/",
+        "http://[::1]:8080/",
+        "http://[::ffff:127.0.0.1]:8080/",
+    ],
+)
+async def test_desktop_modern_bridge_cold_cache_probes_once_and_forwards_loopback(
+    monkeypatch: pytest.MonkeyPatch,
+    first_url: str,
+) -> None:
+    """Modern bridges (stable_targeting=True) with cold cache probe once and forward loopback URLs without DNS."""
+    dns_queries: list[str] = []
+
+    def fail_dns(host: str, *_args: object, **_kwargs: object) -> list[Any]:
+        dns_queries.append(host)
+        raise socket.gaierror
+
+    monkeypatch.setattr("mindroom.server_fetch_url.socket.getaddrinfo", fail_dns)
+    request = AsyncMock(
+        side_effect=[
+            DesktopResponse(
+                request_id="probe-modern",
+                session_id="session",
+                ok=True,
+                result={"action": "status", "mode": "profile", "stable_targeting": True},
+            ),
+            DesktopResponse(
+                request_id="open-1",
+                session_id="session",
+                ok=True,
+                result={"action": "open", "mode": "profile", "stable_targeting": True, "status": "ok"},
+            ),
+            DesktopResponse(
+                request_id="open-2",
+                session_id="session",
+                ok=True,
+                result={"action": "open", "mode": "profile", "stable_targeting": True, "status": "ok"},
+            ),
+        ],
+    )
+    tool = _desktop_browser(monkeypatch, request)
+
+    await tool.browser_control(action="open", targetUrl=first_url)
+    # Second loopback call reuses the cached stable_targeting=True without re-probing.
+    await tool.browser_control(action="open", targetUrl="http://127.0.0.1:8080/next")
+
+    commands = [call.args[1] for call in request.await_args_list]
+    assert [(cmd.action, cmd.parameters["browser_action"]) for cmd in commands] == [
+        ("browser_observe", "status"),
+        ("browser_control", "open"),
+        ("browser_control", "open"),
+    ]
+    assert commands[1].parameters["browser_parameters"] == {"targetUrl": first_url}
+    assert commands[2].parameters["browser_parameters"] == {"targetUrl": "http://127.0.0.1:8080/next"}
+    assert dns_queries == []
 
 
 @pytest.mark.asyncio

@@ -1850,7 +1850,7 @@ def test_app_only_save_preserves_browser_config_when_paths_disappear(tmp_path: P
 
 def _setup_edit_host(tmp_path: Path) -> NativeDesktopHost:
     payload = _config_payload()
-    payload.update(enabled=False, capture={"max_screenshot_width": 1200, "jpeg_quality": 65})
+    payload.update(enabled=False, capture={"max_screenshot_width": 1200, "jpeg_quality": 65}, pairing_id="reviewed-id")
     payload["browser"] = {
         "enabled": True,
         "executable_path": str(tmp_path / "removed-browser"),
@@ -1913,6 +1913,7 @@ def test_finish_setup_enables_only_reviewed_config_under_session_lock(
     assert load_native_config(path).to_payload() == original | {"revision": 2, "enabled": True}
     assert session_path.read_bytes() == original_session
     assert result["status"]["config"]["enabled"] is True
+    assert result["status"]["config"]["controllers"][0]["pairing_id"] == "reviewed-id"
 
 
 @pytest.mark.parametrize("field", ["homeserver", "user_id", "device_id"])
@@ -2171,7 +2172,10 @@ def test_host_login_and_pair_never_echo_secrets(tmp_path: Path) -> None:
         return {"verification": "ABCD-EFGH", "confirmation_command": "!desktop confirm code ABCD-EFGH"}
 
     host = _host(tmp_path, FakeRuntime(), login=login, pair=pair)
-    asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
+    configured = asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
+    reviewed = configured["status"]["config"]
+    path = native_config_path(tmp_path)
+    before_pair = path.read_bytes()
     login_result = asyncio.run(
         host.handle(
             _request(
@@ -2183,7 +2187,9 @@ def test_host_login_and_pair_never_echo_secrets(tmp_path: Path) -> None:
             ),
         ),
     )
-    pair_result = asyncio.run(host.handle(_request("pair", code="code")))
+    pair_result = asyncio.run(host.handle(_request("pair", code="code", expected_revision=reviewed["revision"])))
+    assert pair_result["status"]["config"] == reviewed
+    assert path.read_bytes() == before_pair
     rendered = repr((login_result, pair_result, host.status()))
     assert "secret-value" not in rendered
     assert pair_result["confirmation_command"].startswith("!desktop confirm")
@@ -2525,6 +2531,53 @@ def _upsert_request(
     )
 
 
+@pytest.mark.asyncio
+async def test_upsert_rotates_only_target_pairing_id(tmp_path: Path) -> None:
+    host = _host(tmp_path)
+    first = PinnedMatrixDevice("@controller:example.org", "DEVICE", "key")
+    second = PinnedMatrixDevice("@other:example.org", "OTHER", "other-key")
+    initial = await host.handle(_upsert_request(0, first))
+    first_status = initial["status"]["config"]["controllers"][0]
+    assert first_status["pairing_id"] is not None
+
+    added = await host.handle(_upsert_request(1, second))
+    saved_first, saved_second = added["status"]["config"]["controllers"]
+    assert saved_first == first_status
+    assert saved_second["pairing_id"] not in {None, first_status["pairing_id"]}
+
+    edit = _upsert_request(2, second)
+    with pytest.raises(NativeProtocolError) as caught:
+        await host.handle(_request(edit.action, **edit.parameters, pairing_id=saved_second["pairing_id"]))
+    assert caught.value.code == "invalid_request"
+
+    rotated = await host.handle(edit)
+    unchanged, updated = rotated["status"]["config"]["controllers"]
+    assert unchanged == saved_first
+    assert updated["pairing_id"] not in {None, first_status["pairing_id"], saved_second["pairing_id"]}
+    removed = await host.handle(
+        _request("remove_controller", expected_revision=3, controller_key=first_status["controller_key"]),
+    )
+    assert removed["status"]["config"]["controllers"] == [updated]
+
+
+@pytest.mark.asyncio
+async def test_v2_configure_replaces_every_supplied_pairing_id(tmp_path: Path) -> None:
+    host = _host(tmp_path)
+    await host.handle(_upsert_request(0, PinnedMatrixDevice("@controller:example.org", "DEVICE", "key")))
+    await host.handle(_upsert_request(1, PinnedMatrixDevice("@other:example.org", "OTHER", "other-key")))
+    path = native_config_path(tmp_path)
+    previous = load_native_config(path)
+    old_ids = {entry.pairing_id for entry in previous.controllers}
+    assert len(old_ids) == 2
+    assert None not in old_ids
+
+    result = await host.handle(_request("configure", expected_revision=2, config=previous.to_payload()))
+    status_ids = [entry["pairing_id"] for entry in result["status"]["config"]["controllers"]]
+    assert status_ids == [entry.pairing_id for entry in load_native_config(path).controllers]
+    assert len(set(status_ids)) == 2
+    assert not set(status_ids).intersection(old_ids | {None})
+
+
 def _enable_primary_screen_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", ManualBridge)
     monkeypatch.setattr("mindroom.desktop.bridge_session.PyAutoGuiDesktopProvider", lambda **_kw: FakeProvider())
@@ -2658,6 +2711,60 @@ async def test_upsert_and_remove_controller_actions(
         final["shell"]["ready"],
     ) == ([], None, False, None, "stopped", False)
     await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_index", [0, 1], ids=["primary", "secondary"])
+async def test_live_repair_revokes_only_target_grants(
+    offline_runtime_session: _OfflineMatrix,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target_index: int,
+) -> None:
+    _enable_primary_screen_offline(monkeypatch)
+    devices = (
+        PinnedMatrixDevice("@controller:example.org", "DEVICE", "key"),
+        PinnedMatrixDevice("@controller2:example.org", "DEVICE2", "key2"),
+    )
+    keys = [controller_journal_key(device) for device in devices]
+    host = _offline_host(tmp_path, offline_runtime_session)
+    payload = _config_payload() | {
+        "allowed_app_ids": ["primary-screen"],
+        "files": {"roots": []},
+        "shell": {"enabled": True},
+    }
+    await host.handle(_request("configure", expected_revision=0, config=payload))
+    await host.handle(_upsert_request(1, devices[1]))
+    await host.handle(_request("start"))
+    try:
+        for key in keys:
+            await host.handle(_request("grant_control", until_revoked=True, scope="computer", controller_key=key))
+            await host.handle(_request("grant_shell", until_revoked=True, controller_key=key))
+        before = host.status()
+        for key in keys:
+            assert before["authority"]["controllers"][key]["control_available"] is True
+            assert before["shell"]["controllers"][key]["auto_approve_until_revoked"] is True
+
+        old_entry = before["config"]["controllers"][target_index]
+        updated = await host.handle(
+            _upsert_request(
+                2,
+                devices[target_index],
+                requester_ids=old_entry["allowed_requester_ids"],
+                agent_names=old_entry["allowed_agent_names"],
+            ),
+        )
+        status = updated["status"]
+        assert [entry["controller_key"] for entry in status["config"]["controllers"]] == keys
+        assert status["config"]["controllers"][target_index]["pairing_id"] != old_entry["pairing_id"]
+        other_key = keys[1 - target_index]
+        target_key = keys[target_index]
+        assert status["authority"]["controllers"][target_key]["control_available"] is False
+        assert status["shell"]["controllers"][target_key]["auto_approve_until_revoked"] is False
+        assert status["authority"]["controllers"][other_key] == before["authority"]["controllers"][other_key]
+        assert status["shell"]["controllers"][other_key] == before["shell"]["controllers"][other_key]
+    finally:
+        await host.shutdown()
 
 
 @pytest.mark.asyncio
@@ -2960,7 +3067,8 @@ async def test_legacy_v1_configure_replaces_single_rotates_multi_and_refuses_new
     assert saved_single.shell.enabled is True
 
     # Add secondary controller B via upsert_controller.
-    await host.handle(_upsert_request(5, ctrl_2))
+    added = await host.handle(_upsert_request(5, ctrl_2))
+    primary, secondary = added["status"]["config"]["controllers"]
     assert [c["controller_key"] for c in host.status()["config"]["controllers"]] == [key_1_rot, key_2]
 
     # Multi-controller v1 configure updating A preserves B and keeps files/shell.
@@ -2972,9 +3080,12 @@ async def test_legacy_v1_configure_replaces_single_rotates_multi_and_refuses_new
             "ed25519": ctrl_1_rot.ed25519,
         },
         "allowed_app_ids": ["com.example.Updated"],
+        "pairing_id": primary["pairing_id"],
     }
     updated = (await host.handle(_request("configure", expected_revision=6, config=v1_update_a)))["status"]
     assert [c["controller_key"] for c in updated["config"]["controllers"]] == [key_1_rot, key_2]
+    assert updated["config"]["controllers"][0]["pairing_id"] not in {None, primary["pairing_id"]}
+    assert updated["config"]["controllers"][1] == secondary
     assert updated["config"]["allowed_app_ids"] == ["com.example.Updated"]
     assert load_native_config(native_config_path(tmp_path)).files.roots == (empty_selected_root.resolve(),)
     assert load_native_config(native_config_path(tmp_path)).shell.enabled is True
@@ -3173,6 +3284,68 @@ def test_set_browser_config_supports_profile_and_cdp_modes_and_connects_without_
     loaded = load_native_config(native_config_path(tmp_path))
     assert loaded.browser.mode == "cdp"
     assert loaded.browser.cdp_url == "http://127.0.0.1:9222"
+
+
+def test_native_host_browser_allow_loopback_status_update_and_preservation(tmp_path: Path) -> None:
+    """Native host advertises allow_loopback, updates it via set_browser_config, and preserves it when omitted."""
+    host = _host(tmp_path, FakeRuntime())
+    assert cast("dict[str, object]", host.status()["browser"])["allow_loopback"] is False
+
+    asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
+    initial_browser = cast("dict[str, object]", host.status()["browser"])
+    assert initial_browser["allow_loopback"] is False
+    assert initial_browser["allow_private_networks"] is False
+
+    enabled = asyncio.run(
+        host.handle(
+            _request(
+                "set_browser_config",
+                expected_revision=1,
+                browser={"enabled": True, "mode": "profile", "allow_loopback": True},
+            ),
+        ),
+    )
+    enabled_browser = cast("dict[str, object]", enabled["status"]["browser"])
+    assert enabled_browser["allow_loopback"] is True
+    assert enabled_browser["allow_private_networks"] is False
+
+    # Omitting allow_loopback in a subsequent update preserves the saved True value.
+    preserved = asyncio.run(
+        host.handle(
+            _request(
+                "set_browser_config",
+                expected_revision=2,
+                browser={"enabled": True, "mode": "cdp", "cdp_url": "http://127.0.0.1:9222"},
+            ),
+        ),
+    )
+    assert cast("dict[str, object]", preserved["status"]["browser"])["allow_loopback"] is True
+    assert load_native_config(native_config_path(tmp_path)).browser.allow_loopback is True
+
+    # Explicitly setting allow_loopback=False disables it again; non-boolean values fail closed.
+    disabled = asyncio.run(
+        host.handle(
+            _request(
+                "set_browser_config",
+                expected_revision=3,
+                browser={"enabled": True, "allow_loopback": False},
+            ),
+        ),
+    )
+    assert cast("dict[str, object]", disabled["status"]["browser"])["allow_loopback"] is False
+    assert load_native_config(native_config_path(tmp_path)).browser.allow_loopback is False
+
+    with pytest.raises(NativeProtocolError) as invalid_flag:
+        asyncio.run(
+            host.handle(
+                _request(
+                    "set_browser_config",
+                    expected_revision=4,
+                    browser={"enabled": True, "allow_loopback": "true"},
+                ),
+            ),
+        )
+    assert invalid_flag.value.code == "invalid_request"
 
 
 @pytest.mark.asyncio

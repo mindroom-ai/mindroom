@@ -21,6 +21,7 @@ from structlog.testing import capture_logs
 
 import mindroom.orchestrator as orchestrator_module
 import mindroom.tool_system.plugin_imports as plugin_module
+from mindroom.ai_policy import AIPolicyError, is_mem0_extraction_allowed
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig
 from mindroom.config.ai_policy import AIPolicyConfig
@@ -35,6 +36,8 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.file_watcher import _tree_snapshot
 from mindroom.hooks import EVENT_MESSAGE_RECEIVED, ConfigReloadedContext, hook
+from mindroom.knowledge.availability import KnowledgeAvailability
+from mindroom.knowledge.refresh_runner import KnowledgeRefreshResult
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.orchestration.config_updates import (
     _AGENT_LIVE_FIELDS,
@@ -53,7 +56,7 @@ from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import Owned, ResponseSources, SourceFate
-from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
+from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, ENTITY_REMOVED_SHUTDOWN, SYNC_RESTART_SHUTDOWN
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_system.plugins import PluginGeneration, PluginReloadResult, config_plugins
 from tests.bot_helpers import make_test_agent_bot
@@ -79,7 +82,7 @@ from tests.test_personal_agents_config import _entry as personal_agent_entry
 from tests.test_plugins import _write_import_task_plugin
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Awaitable, Callable, Iterable
     from collections.abc import Set as AbstractSet
 
     from mindroom.constants import RuntimePaths
@@ -3304,6 +3307,8 @@ async def _reload_with_bots(
     current_config: Config,
     new_config: Config,
     entities: Iterable[str],
+    *,
+    on_bot_stop: Callable[[_MultiAgentOrchestrator], None] | None = None,
 ) -> tuple[_MultiAgentOrchestrator, dict[str, AsyncMock], MagicMock]:
     """Reload a running runtime from one config to another; return it, its first bots, and the whole-index fence."""
     orchestrator = _MultiAgentOrchestrator(runtime_paths_for(current_config), config=current_config)
@@ -3320,6 +3325,9 @@ async def _reload_with_bots(
         )
         for name in entities
     }
+    if on_bot_stop is not None:
+        for bot in bots.values():
+            bot.stop.side_effect = lambda **_: on_bot_stop(orchestrator)
     install_bots(orchestrator, bots)
     with (
         patch.object(orchestrator.config_reload, "load_config", return_value=published_config_load(new_config)),
@@ -3376,9 +3384,57 @@ async def test_replacing_an_agent_unreadies_only_rooms_it_observes() -> None:
 
 
 @pytest.mark.asyncio
+async def test_startup_embedder_health_uses_policy_reloaded_during_first_sync(tmp_path: Path) -> None:
+    """Startup schedules its health probe with the config a reload published while it waited for Matrix."""
+    config = _runtime_bound_config(Config(server_emoji={"enabled": True}), tmp_path)
+    incoming = config.model_copy(update={"ai_policy": AIPolicyConfig(default="any", purposes={"embedding": []})})
+    runtime = _MultiAgentOrchestrator(runtime_paths_for(config), config=config)
+    install_bots(runtime, {"general": AsyncMock(spec=AgentBot, agent_name="general", running=False)})
+
+    async def publish_config(_previous: Config, plan: ConfigUpdatePlan) -> bool:
+        runtime._publish_config(plan, staged=None)
+        return False
+
+    async def reload_during_sync(*_args: object, **_kwargs: object) -> bool:
+        assert await runtime.config_reload._update_config() is False
+        assert runtime.config is incoming
+        return True
+
+    async def stop_after_probe(*_args: object, **_kwargs: object) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        assert task.get_name() == "embedder_startup_health_check"
+        assert runtime._runtime_shutdown_event is not None
+        runtime._runtime_shutdown_event.set()
+
+    probe = AsyncMock(side_effect=stop_after_probe)
+
+    def check_health(cfg: Config, runtime_paths: RuntimePaths, *, reason: str) -> Awaitable[None]:
+        assert runtime.config_reload._response_admission_apply_lock.locked()
+        return probe(cfg, runtime_paths, reason=reason)
+
+    with (
+        patch("mindroom.orchestrator.wait_for_matrix_homeserver", new=AsyncMock()),
+        patch.object(runtime, "_end_unconfigured_entity_replies", new=AsyncMock()),
+        patch.object(runtime, "_start_runtime_support", new=AsyncMock()),
+        patch.object(runtime.fleet, "start_sync"),
+        patch.object(runtime._startup_maintenance, "start"),
+        patch.object(runtime.config_reload, "load_config", return_value=published_config_load(incoming)),
+        patch.object(runtime.config_reload, "apply_update_plan", new=publish_config),
+        patch.object(runtime, "_wait_for_first_syncs", side_effect=reload_during_sync) as wait_for_sync,
+        patch("mindroom.orchestrator.check_embedder_health", new=check_health),
+    ):
+        await asyncio.wait_for(runtime._start_runtime(), timeout=5)
+
+    wait_for_sync.assert_awaited_once()
+    probe.assert_awaited_once_with(incoming, runtime.runtime_paths, reason="startup")
+    assert probe.await_args.args[0] is incoming
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blocked_purpose", ["memory", "embedding", "all"])
 async def test_reload_passes_incoming_mem0_denial_to_replaced_and_removed_bots(blocked_purpose: str) -> None:
-    """Teardown happens under the retiring config but receives the incoming Mem0 decision."""
+    """Both removal and restart stop their bots before publication, but see the incoming policy."""
     old = _owner_reload_config(["lobby"])
     new = _owner_reload_config(["lobby"], display_name="Generalist")
     new.agents.pop("other")
@@ -3388,12 +3444,60 @@ async def test_reload_passes_incoming_mem0_denial_to_replaced_and_removed_bots(b
         else AIPolicyConfig.model_validate({"default": "any", "purposes": {blocked_purpose: []}})
     )
 
-    _, bots, _ = await _reload_with_bots(old, new, (ROUTER_AGENT_NAME, "general", "other"))
+    def assert_incoming_policy(runtime: _MultiAgentOrchestrator) -> None:
+        assert runtime.config is old
+        effective = runtime.effective_policy_config()
+        assert effective is new
+        assert not is_mem0_extraction_allowed(old, effective)
 
-    for name in ("general", "other"):
-        bots[name].stop.assert_awaited_once()
-        intent = bots[name].stop.await_args.kwargs["shutdown_intent"]
-        assert not intent.allow_mem0_extraction
+    runtime, bots, _ = await _reload_with_bots(
+        old,
+        new,
+        (ROUTER_AGENT_NAME, "general", "other"),
+        on_bot_stop=assert_incoming_policy,
+    )
+
+    bots["other"].stop.assert_awaited_once_with(shutdown_intent=ENTITY_REMOVED_SHUTDOWN)
+    bots["general"].stop.assert_awaited_once_with(shutdown_intent=CONFIG_RELOAD_SHUTDOWN)
+    assert runtime.config is new
+    assert runtime.effective_policy_config() is runtime.config
+
+
+@pytest.mark.asyncio
+async def test_knowledge_reindex_waits_for_publication_before_using_looser_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reindex using the dashboard's incoming config cannot start until the runtime publishes it."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    published = Config(
+        ai_policy=AIPolicyConfig(default=[]),
+        knowledge_bases={"docs": KnowledgeBaseConfig(path=str(docs))},
+    )
+    incoming = published.model_copy(update={"ai_policy": None})
+    paths = test_runtime_paths(tmp_path)
+    runtime = _MultiAgentOrchestrator(paths, config=published)
+    scheduler = runtime._knowledge_refresh_scheduler
+    result = KnowledgeRefreshResult(indexed_count=1, index_published=True, availability=KnowledgeAvailability.READY)
+    refresh = AsyncMock(return_value=result)
+    monkeypatch.setattr("mindroom.knowledge.refresh_runner.refresh_knowledge_binding_in_subprocess", refresh)
+
+    try:
+        with (
+            runtime._use_incoming_reload_config(incoming),
+            pytest.raises(AIPolicyError, match="AI destinations or policy changed; retry after reload"),
+        ):
+            await scheduler.refresh_now("docs", config=incoming, runtime_paths=paths, force_reindex=True)
+        refresh.assert_not_awaited()
+        assert runtime.config is published
+
+        runtime._publish_config(ConfigUpdatePlan(new_config=incoming), staged=None)
+        assert await scheduler.refresh_now("docs", config=incoming, runtime_paths=paths, force_reindex=True) is result
+        refresh.assert_awaited_once()
+        assert refresh.await_args.kwargs["config"] is incoming
+    finally:
+        await scheduler.shutdown()
 
 
 @pytest.mark.asyncio

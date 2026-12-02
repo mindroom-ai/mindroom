@@ -6,16 +6,19 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from mindroom.desktop.command_journal import controller_journal_key
 from mindroom.desktop.native_config import (
+    NativeBrowserConfig,
     NativeConfigError,
     NativeControllerEntry,
     NativeDesktopConfig,
@@ -111,8 +114,8 @@ def test_extended_config_round_trips_without_checking_saved_root_availability(tm
 @pytest.mark.parametrize(
     "payload",
     [
-        {**_payload(), "files": {"roots": []}},
-        {**_payload(), "shell": {"enabled": False}},
+        {**_payload(pairing_id="pair-a"), "files": {"roots": []}},
+        {**_payload(pairing_id="pair-a"), "shell": {"enabled": False}},
         {**_extended([]), "files": {"roots": [], "writable": True}},
         {**_extended([]), "shell": {"enabled": False, "auto_approve_seconds": 60}},
         {**_extended([]), "files": []},
@@ -141,7 +144,7 @@ def test_local_access_edit_canonicalizes_only_new_roots_and_preserves_other_sett
     new_root.mkdir()
     link = tmp_path / "link-to-new"
     link.symlink_to(new_root, target_is_directory=True)
-    current = NativeDesktopConfig.from_payload(_extended([str(saved_root)], allowed_app_ids=[]))
+    current = NativeDesktopConfig.from_payload(_extended([str(saved_root)], allowed_app_ids=[], pairing_id="pair-a"))
 
     updated = current.with_local_access({"roots": [str(saved_root), str(link)]}, {"enabled": True})
 
@@ -385,10 +388,12 @@ def _controller_entry_payload(
     }
 
 
-def test_v1_payload_loads_into_single_controller_entry(tmp_path: Path) -> None:
+@pytest.mark.parametrize("pairing_id", [None, "pair-a"])
+def test_v1_payload_loads_into_single_controller_entry(tmp_path: Path, pairing_id: str | None) -> None:
     path = native_config_path(tmp_path)
     path.parent.mkdir(mode=0o700)
-    path.write_text(json.dumps(_payload(revision=2)), encoding="utf-8")
+    fields = {} if pairing_id is None else {"pairing_id": pairing_id}
+    path.write_text(json.dumps(_payload(revision=2) | fields), encoding="utf-8")
     path.chmod(0o600)
 
     loaded = load_native_config(path)
@@ -396,16 +401,28 @@ def test_v1_payload_loads_into_single_controller_entry(tmp_path: Path) -> None:
         controller=PinnedMatrixDevice("@controller:example.org", "DEVICE", "key"),
         allowed_requester_ids=("@person:example.org",),
         allowed_agent_names=("assistant",),
+        pairing_id=pairing_id,
     )
     assert loaded.controllers == (expected_entry,)
     assert loaded.controller == expected_entry.controller
     assert loaded.allowed_requester_ids == expected_entry.allowed_requester_ids
     assert loaded.allowed_agent_names == expected_entry.allowed_agent_names
-    assert loaded.to_payload()["v"] == 1
+    payload = loaded.to_payload()
+    assert payload["v"] == 1
+    assert ("pairing_id" in payload) is (pairing_id is not None)
+    assert NativeDesktopConfig.from_payload(payload) == loaded
 
-    explicit_v2 = NativeDesktopConfig.from_payload(_v2_payload([_controller_entry_payload()], revision=2))
+    explicit_v2 = NativeDesktopConfig.from_payload(_v2_payload([_controller_entry_payload() | fields], revision=2))
     assert explicit_v2 == loaded
     assert explicit_v2.to_payload()["v"] == 1
+
+
+@pytest.mark.parametrize("pairing_id", [None, "", " pad", "pad ", 123])
+def test_rejects_invalid_pairing_ids(pairing_id: object) -> None:
+    entry = _controller_entry_payload() | {"pairing_id": pairing_id}
+    for payload in (_payload(pairing_id=pairing_id), _v2_payload([entry])):
+        with pytest.raises(NativeConfigError, match="pairing_id"):
+            NativeDesktopConfig.from_payload(payload)
 
 
 def test_v2_roundtrip_and_upsert_remove_controller(tmp_path: Path) -> None:
@@ -423,12 +440,19 @@ def test_v2_roundtrip_and_upsert_remove_controller(tmp_path: Path) -> None:
 
     cfg = NativeDesktopConfig.from_payload(_payload())
     multi = cfg.with_upserted_controller(second)
+    second_id = multi.controllers[1].pairing_id
+    assert second_id is not None
+    assert re.fullmatch(r"[0-9a-f]{32}", second_id)
+    second = replace(second, pairing_id=second_id)
     assert multi.controllers == (first, second)
+    assert multi.with_allowed_apps([]).controllers == multi.controllers
     assert multi.controller == first.controller
     assert multi.allowed_requester_ids == first.allowed_requester_ids
     assert multi.allowed_agent_names == first.allowed_agent_names
     assert multi.to_payload()["v"] == 2
     assert "controller" not in multi.to_payload()
+    assert "pairing_id" not in multi.to_payload()["controllers"][0]
+    assert multi.to_payload()["controllers"][1]["pairing_id"] == second_id
 
     saved = save_native_config(path, multi, expected_revision=0)
     assert json.loads(path.read_text(encoding="utf-8"))["v"] == 2
@@ -440,13 +464,19 @@ def test_v2_roundtrip_and_upsert_remove_controller(tmp_path: Path) -> None:
         allowed_agent_names=("assistant", "reviewer"),
     )
     upserted = saved.with_upserted_controller(updated_first)
-    assert upserted.controllers == (updated_first, second)
+    first_id = upserted.controllers[0].pairing_id
+    assert first_id not in {None, second_id}
+    assert upserted.controllers == (replace(updated_first, pairing_id=first_id), second)
+    reupserted = upserted.with_upserted_controller(updated_first)
+    assert reupserted.controllers[0].pairing_id not in {None, first_id, second_id}
+    assert reupserted.controllers[1] == second
 
     one_left = upserted.with_removed_controller(controller_journal_key(first.controller))
     assert one_left.enabled is True
     assert one_left.controllers == (second,)
     assert one_left.controller == second.controller
     assert one_left.to_payload()["v"] == 1
+    assert one_left.to_payload()["pairing_id"] == second_id
 
     empty = one_left.with_removed_controller(controller_journal_key(second.controller))
     assert empty.enabled is False
@@ -561,6 +591,8 @@ def test_browser_modes_profile_and_cdp_round_trip(tmp_path: Path) -> None:
         {"mode": "profile", "profile_dir": "relative/profile"},
         {"mode": "profile", "profile_dir": "/selected/a/../b"},
         {"allow_private_networks": "yes"},
+        {"allow_loopback": "yes"},
+        {"allow_loopback": 1},
     ],
 )
 def test_browser_mode_validation_rejects_invalid_settings(browser_updates: dict[str, object]) -> None:
@@ -593,3 +625,54 @@ def test_browser_profile_dir_rejects_existing_regular_file(tmp_path: Path) -> No
             ),
         )
     assert caught.value.code == "invalid_request"
+
+
+def test_browser_allow_loopback_defaults_false_and_round_trips(tmp_path: Path) -> None:
+    default_cfg = NativeDesktopConfig.from_payload(_payload())
+    assert default_cfg.browser.allow_loopback is False
+    assert default_cfg.browser.allow_private_networks is False
+    assert "allow_loopback" not in default_cfg.to_payload()["browser"]
+
+    loopback_cfg = NativeDesktopConfig.from_payload(
+        _payload(
+            browser={
+                "enabled": True,
+                "executable_path": None,
+                "user_data_dir": None,
+                "timeout_seconds": 60,
+                "mode": "profile",
+                "allow_loopback": True,
+            },
+        ),
+    )
+    assert loopback_cfg.browser.allow_loopback is True
+    assert loopback_cfg.browser.allow_private_networks is False
+    assert loopback_cfg.to_payload()["browser"]["allow_loopback"] is True
+    assert "allow_private_networks" not in loopback_cfg.to_payload()["browser"]
+
+    path = native_config_path(tmp_path)
+    saved = save_native_config(path, loopback_cfg, expected_revision=0)
+    reloaded = load_native_config(path)
+    assert reloaded == saved
+    assert reloaded.browser.allow_loopback is True
+    assert reloaded.browser.allow_private_networks is False
+
+    with pytest.raises(NativeConfigError) as bad_direct:
+        NativeBrowserConfig(allow_loopback="yes")  # type: ignore[arg-type]
+    assert bad_direct.value.code == "invalid_request"
+    assert str(bad_direct.value) == "Native desktop browser allow_loopback must be a boolean."
+
+    with pytest.raises(NativeConfigError) as bad_payload:
+        NativeDesktopConfig.from_payload(
+            _payload(
+                browser={
+                    "enabled": False,
+                    "executable_path": None,
+                    "user_data_dir": None,
+                    "timeout_seconds": 90,
+                    "allow_loopback": "yes",
+                },
+            ),
+        )
+    assert bad_payload.value.code == "invalid_request"
+    assert str(bad_payload.value) == "Native desktop browser allow_loopback must be a boolean."

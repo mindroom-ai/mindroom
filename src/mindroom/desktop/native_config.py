@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import stat
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -44,7 +45,8 @@ _V2_TOP_LEVEL_KEYS = frozenset(
     },
 )
 _V2_EXTENDED_KEYS = _V2_TOP_LEVEL_KEYS | {"files", "shell"}
-_CONTROLLER_ENTRY_KEYS = frozenset({"controller", "allowed_requester_ids", "allowed_agent_names"})
+_CONTROLLER_ENTRY_REQUIRED_KEYS = frozenset({"controller", "allowed_requester_ids", "allowed_agent_names"})
+_CONTROLLER_ENTRY_ALLOWED_KEYS = _CONTROLLER_ENTRY_REQUIRED_KEYS | {"pairing_id"}
 _MAX_CONTROLLERS = 64
 _MAX_ROOTS = 32
 _MAX_ROOT_LENGTH = 4_096
@@ -53,7 +55,7 @@ MAX_JPEG_QUALITY = 95
 type NativeBrowserMode = Literal["extension", "profile", "cdp"]
 NATIVE_BROWSER_MODES = frozenset({"extension", "profile", "cdp"})
 _BROWSER_REQUIRED_KEYS = frozenset({"enabled", "executable_path", "user_data_dir", "timeout_seconds"})
-_BROWSER_OPTIONAL_KEYS = frozenset({"mode", "cdp_url", "profile_dir", "allow_private_networks"})
+_BROWSER_OPTIONAL_KEYS = frozenset({"mode", "cdp_url", "profile_dir", "allow_private_networks", "allow_loopback"})
 _BROWSER_ALLOWED_KEYS = _BROWSER_REQUIRED_KEYS | _BROWSER_OPTIONAL_KEYS
 _CDP_SCHEMES = frozenset({"http", "https", "ws", "wss"})
 _LOCAL_CDP_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -81,22 +83,26 @@ class NativeConfigError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class NativeControllerEntry:
-    """One pinned controller and its local requester/agent allowlist."""
+    """One pinned controller, its local requester/agent allowlist, and optional pairing ID."""
 
     controller: PinnedMatrixDevice
     allowed_requester_ids: tuple[str, ...]
     allowed_agent_names: tuple[str, ...]
+    pairing_id: str | None = None
 
     def __post_init__(self) -> None:
-        """Validate non-empty unique requester and agent allowlists."""
+        """Validate non-empty unique allowlists and any pairing ID."""
         _validate_text_items(self.allowed_requester_ids, "allowed requester")
         _validate_text_items(self.allowed_agent_names, "allowed agent")
+        if self.pairing_id is not None:
+            _pairing_id(self.pairing_id)
 
     @classmethod
     def from_payload(cls, raw: object) -> NativeControllerEntry:
         """Parse one strict controller entry payload."""
         entry_raw = _mapping(raw, "controller entry")
-        if set(entry_raw) != _CONTROLLER_ENTRY_KEYS:
+        keys = set(entry_raw)
+        if not _CONTROLLER_ENTRY_REQUIRED_KEYS <= keys <= _CONTROLLER_ENTRY_ALLOWED_KEYS:
             raise NativeConfigError("invalid_request", "Native desktop controller entry has unsupported fields.")
         return _controller_entry_from_fields(entry_raw)
 
@@ -121,9 +127,10 @@ class NativeBrowserConfig:
     cdp_url: str | None = None
     profile_dir: Path | None = None
     allow_private_networks: bool = False
+    allow_loopback: bool = False
 
     def __post_init__(self) -> None:
-        """Validate browser mode, optional local CDP endpoint, and private-network flag."""
+        """Validate browser mode, optional local CDP endpoint, and network access flags."""
         if self.mode not in NATIVE_BROWSER_MODES:
             raise NativeConfigError(
                 "invalid_request",
@@ -133,6 +140,11 @@ class NativeBrowserConfig:
             raise NativeConfigError(
                 "invalid_request",
                 "Native desktop browser allow_private_networks must be a boolean.",
+            )
+        if not isinstance(self.allow_loopback, bool):
+            raise NativeConfigError(
+                "invalid_request",
+                "Native desktop browser allow_loopback must be a boolean.",
             )
         if self.cdp_url is not None:
             validate_local_cdp_url(self.cdp_url)
@@ -230,7 +242,8 @@ class NativeDesktopConfig:
         payload = _mapping(raw, "configuration")
         version = payload.get("v")
         keys = set(payload)
-        if type(version) is int and version == 1 and keys in {_V1_TOP_LEVEL_KEYS, _V1_EXTENDED_KEYS}:
+        base_keys = keys - {"pairing_id"}
+        if type(version) is int and version == 1 and base_keys in {_V1_TOP_LEVEL_KEYS, _V1_EXTENDED_KEYS}:
             controllers = (_controller_entry_from_fields(payload),)
         elif type(version) is int and version == 2 and keys in {_V2_TOP_LEVEL_KEYS, _V2_EXTENDED_KEYS}:
             controllers = _controllers_from_payload(payload.get("controllers"))
@@ -305,6 +318,8 @@ class NativeDesktopConfig:
 
     def with_upserted_controller(self, entry: NativeControllerEntry) -> NativeDesktopConfig:
         """Update an existing matching controller or append a new one; reject key changes for the same device."""
+        if entry.pairing_id is None:
+            entry = replace(entry, pairing_id=new_pairing_id())
         device_key = (entry.controller.user_id, entry.controller.device_id)
         updated: list[NativeControllerEntry] = []
         matched = False
@@ -355,6 +370,7 @@ class NativeDesktopConfig:
                 "controller": _controller_payload(entry.controller),
                 "allowed_requester_ids": list(entry.allowed_requester_ids),
                 "allowed_agent_names": list(entry.allowed_agent_names),
+                **({"pairing_id": entry.pairing_id} if entry.pairing_id is not None else {}),
                 **common,
             }
         return {
@@ -364,11 +380,17 @@ class NativeDesktopConfig:
                     "controller": _controller_payload(entry.controller),
                     "allowed_requester_ids": list(entry.allowed_requester_ids),
                     "allowed_agent_names": list(entry.allowed_agent_names),
+                    **({"pairing_id": entry.pairing_id} if entry.pairing_id is not None else {}),
                 }
                 for entry in self.controllers
             ],
             **common,
         }
+
+
+def new_pairing_id() -> str:
+    """Mint an opaque ID for a new pairing instance."""
+    return secrets.token_hex(16)
 
 
 def merge_single_controller_update(
@@ -543,6 +565,7 @@ def _controller_entry_from_fields(payload: dict[str, object]) -> NativeControlle
         controller=_controller_from_payload(payload.get("controller")),
         allowed_requester_ids=_text_tuple(payload.get("allowed_requester_ids"), "allowed requester"),
         allowed_agent_names=_text_tuple(payload.get("allowed_agent_names"), "allowed agent"),
+        pairing_id=_pairing_id(payload["pairing_id"]) if "pairing_id" in payload else None,
     )
 
 
@@ -638,6 +661,13 @@ def _text(raw: object, label: str) -> str:
     if not isinstance(raw, str) or not raw.strip() or len(raw) > 512:
         raise NativeConfigError("invalid_request", f"Native desktop {label} must be non-empty text.")
     return raw
+
+
+def _pairing_id(raw: object) -> str:
+    value = _text(raw, "pairing_id")
+    if value != value.strip():
+        raise NativeConfigError("invalid_request", "Native desktop pairing_id must not have surrounding whitespace.")
+    return value
 
 
 def _validate_text_items(items: tuple[str, ...], label: str, *, allow_empty: bool = False) -> tuple[str, ...]:
@@ -766,12 +796,6 @@ def _browser_from_payload(raw: object, *, validate_browser_paths: bool) -> Nativ
     profile_dir = _optional_absolute_path(browser_raw.get("profile_dir"), "browser profile_dir")
     if profile_dir is not None and (".." in profile_dir.parts or "\x00" in str(profile_dir)):
         raise NativeConfigError("invalid_request", "Native desktop browser profile_dir must be a clean absolute path.")
-    allow_private = browser_raw.get("allow_private_networks", False)
-    if not isinstance(allow_private, bool):
-        raise NativeConfigError(
-            "invalid_request",
-            "Native desktop browser allow_private_networks must be a boolean.",
-        )
     browser = NativeBrowserConfig(
         enabled=browser_enabled,
         executable_path=_optional_absolute_path(browser_raw.get("executable_path"), "browser executable_path"),
@@ -785,7 +809,8 @@ def _browser_from_payload(raw: object, *, validate_browser_paths: bool) -> Nativ
         mode=cast("NativeBrowserMode", raw_mode),
         cdp_url=cdp_url,
         profile_dir=profile_dir,
-        allow_private_networks=allow_private,
+        allow_private_networks=cast("bool", browser_raw.get("allow_private_networks", False)),
+        allow_loopback=cast("bool", browser_raw.get("allow_loopback", False)),
     )
     if validate_browser_paths and browser.executable_path is not None and not browser.executable_path.is_file():
         raise NativeConfigError("invalid_request", "Native desktop browser executable_path must be a file.")
@@ -816,6 +841,8 @@ def _browser_to_payload(browser: NativeBrowserConfig) -> dict[str, object]:
         payload["profile_dir"] = str(browser.profile_dir)
     if browser.allow_private_networks:
         payload["allow_private_networks"] = True
+    if browser.allow_loopback:
+        payload["allow_loopback"] = True
     return payload
 
 
@@ -834,6 +861,7 @@ __all__ = [
     "load_native_config",
     "merge_single_controller_update",
     "native_config_path",
+    "new_pairing_id",
     "require_supported_local_access",
     "save_native_config",
     "validate_local_cdp_url",

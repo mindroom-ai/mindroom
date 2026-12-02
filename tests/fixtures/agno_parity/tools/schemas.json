@@ -2945,12 +2945,15 @@
     "functions": [
       {
         "name": "code_mode",
-        "description": "Use sandboxed Python for pagination, parallel calls, or filtering large tool results. Only prints and the final value are shown.\nCall tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs); action-dispatched <toolkit>(action=...) tools repeat toolkit as function. Failed calls raise RuntimeError.\nTools may return structured dicts or lists, or JSON strings you can parse with json.loads(...) when needed.\nDiscover callable tools with list_tools(limit=100, offset=0), search_tools(query, toolkit=None, limit=20), and\ndescribe_tool(toolkit, function=None). The latter returns one schema for a function or a list for a toolkit.\nbatch(calls, max_concurrent=8) runs a list of (toolkit, function, kwargs) triples concurrently, returning one\n{\"ok\": True, \"result\": ...} or {\"ok\": False, \"error\": ...} per item in input order. Failures don't undo other calls.\nNo direct OS access, shell, or approval-gated tools.",
+        "description": "Use sandboxed Python for pagination, parallel calls, or filtering large tool results. Only prints and the final value are shown.\nCall tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs); action-dispatched <toolkit>(action=...) tools repeat toolkit as function. Failed calls raise RuntimeError.\nTools may return structured dicts or lists, or JSON strings you can parse with json.loads(...) when needed.\nDiscover callable tools with list_tools(limit=100, offset=0), search_tools(query, toolkit=None, limit=20), and\ndescribe_tool(toolkit, function=None). The latter returns one schema for a function or a list for a toolkit.\nbatch(calls, max_concurrent=8) runs a list of (toolkit, function, kwargs) triples concurrently, returning one\n{\"ok\": True, \"result\": ...} or {\"ok\": False, \"error\": ...} per item in input order. Failures don't undo other calls.\nAn in-memory JSON-serializable `state` dict (up to 64 KiB) persists across `code_mode` calls within the current\nexecution turn and resets when the turn finishes or pauses for approval (never written to disk/storage).\nPass reset_state=True to start a call with an empty dict.\nMedia from inner tools (images, audio, video, files; up to 8 items / 20 MiB) attaches natively to the result.\nNo direct OS access, shell, or approval-gated tools.",
         "parameters": {
           "type": "object",
           "properties": {
             "code": {
               "type": "string"
+            },
+            "reset_state": {
+              "type": "boolean"
             }
           },
           "required": [

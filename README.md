@@ -21,7 +21,7 @@ Open source under Apache 2.0 · Any model, local or cloud · Self-host the whole
 
 </div>
 
-https://github.com/user-attachments/assets/ef8486d4-afb1-49c1-9894-b908e10baaae
+https://github.com/user-attachments/assets/dc4009a5-fb1d-41da-bfc3-4b265ef0291a
 
 MindRoom gives you a personal agent for your calendar, notes, trips, and homelab, and shared agents for your team's email, documents, and code.
 Every agent is a real user on [Matrix](https://matrix.org/), the open chat standard, so you talk to it in [MindRoom Chat](https://github.com/mindroom-ai/mindroom-chat), in any other Matrix client, or in Slack, Telegram, WhatsApp, and Discord through bridges.
@@ -54,47 +54,47 @@ See [Quick start](#quick-start) for every way to run it.
 <table>
 <tr>
 <td width="50%" valign="top">
-<a href="https://docs.mindroom.chat/showcase/#ask-approve-done"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/9f34ec06-102a-4ee6-8e34-555183669f86" /><img src="https://github.com/user-attachments/assets/5a0aaf55-1276-48fe-87e9-e4545f470b87" alt="A review dialog where the user approves an agent's calendar booking" /></picture></a>
+<a href="https://docs.mindroom.chat/showcase/#ask-approve-done"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/e1a982c1-be16-4fc9-9e37-041e7f5633ec" /><img src="https://github.com/user-attachments/assets/bb920631-4518-49f4-8ec0-f87bfe3332d4" alt="An approval dialog for the shell command an agent wants to run, with its full arguments and Approve once and Deny buttons" /></picture></a>
 <p><b>Approve before it acts</b><br />Actions you choose wait for your OK, with the exact arguments in view.</p>
 </td>
 <td width="50%" valign="top">
-<a href="https://docs.mindroom.chat/showcase/#one-thread-the-whole-team"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/a07dcd60-a261-40ae-ac99-8425eda0158e" /><img src="https://github.com/user-attachments/assets/5a23cdc1-70d1-4fd8-bd3d-36efa4fc5b3d" alt="Three colleagues see the same agent thread side by side" /></picture></a>
-<p><b>The whole team, one thread</b><br />Colleagues share an agent in a thread and see every answer stream in live.</p>
+<a href="https://docs.mindroom.chat/showcase/#tag-two-agents-get-a-team"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/5f18fbc0-0b6d-4b90-9797-5e1b98bd5d7d" /><img src="https://github.com/user-attachments/assets/51d5ae55-0182-4cd8-9d3a-7e9b640b0c91" alt="A team reply from two agents: each agent's checks in a table, then the team consensus" /></picture></a>
+<p><b>Two agents, one plan</b><br />Mention two agents in one message, and they answer together with one consensus.</p>
 </td>
 </tr>
 <tr>
 <td width="50%" valign="top">
-<a href="https://docs.mindroom.chat/showcase/#canvases"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/010bf718-4e6f-4b92-a03a-21fcd9c41741" /><img src="https://github.com/user-attachments/assets/709f541f-6ed4-4671-8328-72e6caba5fd6" alt="Two agent canvases: a week grid of free meeting slots and a weekend trip planner with a budget" /></picture></a>
-<p><b>Canvases you can click</b><br />An agent lays out free slots or a trip budget beside the chat and acts on what you pick.</p>
+<a href="https://docs.mindroom.chat/showcase/#canvases"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/2ced9222-2ab7-4d1d-8c7f-fc2368dfa20e" /><img src="https://github.com/user-attachments/assets/11d8b8ef-0465-4da4-a98d-e8b534601f7b" alt="A launch window planner canvas with a swell and wind chart, glider cards, and a mission margin score, with the user's choice sent back below it" /></picture></a>
+<p><b>Canvases you can click</b><br />An agent sends a planner you can work in, and your choices go back to it.</p>
 </td>
 <td width="50%" valign="top">
-<a href="https://docs.mindroom.chat/showcase/#canvases"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/dbe34552-4ad6-4339-98eb-4e3c759fe610" /><img src="https://github.com/user-attachments/assets/fd142a74-3f45-40af-be42-b05ec0829833" alt="A data canvas with a fitted curve, its parameters, and one point left out" /></picture></a>
+<a href="https://docs.mindroom.chat/showcase/#canvases"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/6ff82fc5-a8bf-40f7-b0f5-70185fa04ba1" /><img src="https://github.com/user-attachments/assets/656f4e0a-28fe-49c7-9631-109470d65d0f" alt="A calibration fit canvas with one sample left out, and the agent confirming the refit is within tolerance" /></picture></a>
 <p><b>Data you can explore</b><br />Leave a point out of a fit, then send the new result back to the agent.</p>
 </td>
 </tr>
 <tr>
 <td width="50%" valign="top">
-<a href="https://docs.mindroom.chat/showcase/#it-drives-you-take-the-wheel"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/5351b7c9-7ed4-4d65-9b28-c0f127c9c3a9" /><img src="https://github.com/user-attachments/assets/23e5ee6c-e9c1-48cc-aa81-b3ec2155dcb5" alt="The agent hands over the passkey step next to its browser on the order page" /></picture></a>
-<p><b>It drives, you take the wheel</b><br />Watch an agent work in its own browser and take over when it needs your passkey.</p>
+<a href="https://docs.mindroom.chat/showcase/#it-drives-you-take-the-wheel"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/ce054aed-e1a1-40bd-b972-17d2a9e1ff8a" /><img src="https://github.com/user-attachments/assets/ee119ec9-f998-439a-955e-d0b98bec1668" alt="The agent's browser on a checklist page in the Computer panel, with a Take control button, next to the agent's handoff message" /></picture></a>
+<p><b>It drives, you take the wheel</b><br />An agent works in its own browser and hands you control for the step that needs you.</p>
 </td>
 <td width="50%" valign="top">
-<a href="https://docs.mindroom.chat/showcase/#connect-once-then-just-ask"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/95b82db4-bd6f-4cc8-82e1-3987eac6f00b" /><img src="https://github.com/user-attachments/assets/ebaeed54-6c1f-4e15-90eb-7c70e008d8d5" alt="A thread answered from a wiki next to the connections page where the wiki account is connected" /></picture></a>
-<p><b>Connect once, then just ask</b><br />Connect an account once, and the agent answers from it from then on.</p>
+<a href="https://docs.mindroom.chat/agent-contacts/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/58a20cd8-df3e-4459-9aa4-5390501e3719" /><img src="https://github.com/user-attachments/assets/d79c3e2f-aa9d-483a-9f9a-8cceeceabbbe" alt="Two agents in a room of their own agree on a 30-minute meeting slot and confirm it in a table" /></picture></a>
+<p><b>Your agent talks to theirs</b><br />After both owners approve, two people's agents agree on a meeting time in their own room.</p>
 </td>
 </tr>
 <tr>
 <td width="50%" valign="top">
-<a href="https://docs.mindroom.chat/showcase/#lock-up-on-the-way-out"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/e7957abf-4663-4299-ac39-9026055e50b8" /><img src="https://github.com/user-attachments/assets/29346ba0-1c76-4b58-9b8e-7fcaba09f0a1" alt="Two phone screens: a voice note locks up the house, and another sets a reminder" /></picture></a>
-<p><b>From your phone</b><br />One voice note locks up the house; another becomes a reminder.</p>
+<a href="https://docs.mindroom.chat/showcase/#say-it-and-its-handled"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/42e29df7-6c27-4c2c-b79a-e1122469987c" /><img src="https://github.com/user-attachments/assets/d70ee2b3-addd-4977-82a7-d679b2bc4150" alt="A transcribed voice message and the agent's reply scheduling a reminder for 9:00 AM" /></picture></a>
+<p><b>Say it, and it's handled</b><br />A voice message is transcribed and becomes a reminder.</p>
 </td>
 <td width="50%" valign="top">
-<a href="https://docs.mindroom.chat/showcase/#your-morning-already-handled"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/67573e4c-f25f-411f-9168-08abf270f400" /><img src="https://github.com/user-attachments/assets/4e785a12-5855-4282-b664-2258cd716322" alt="A scheduled morning brief with today's meetings and what needs attention" /></picture></a>
-<p><b>Your morning, already handled</b><br />A scheduled brief with today's meetings and what needs you.</p>
+<a href="https://docs.mindroom.chat/showcase/#a-brief-on-schedule"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/520ef0c8-cc15-48a6-a3a8-25c2c44084fd" /><img src="https://github.com/user-attachments/assets/ae996a70-390a-44c0-9bbf-0d88812f2f5c" alt="A scheduled telemetry brief with a status table for six gliders and a warning about one of them" /></picture></a>
+<p><b>A brief on schedule</b><br />Ask for a brief at a set time, and the agent posts it then.</p>
 </td>
 </tr>
 </table>
 
-These are stills from the [showcase](https://docs.mindroom.chat/showcase/) recordings: MindRoom Chat and a real MindRoom backend, with a fictional company and scripted model responses.
+These are screenshots of MindRoom Chat with a MindRoom backend, set in a fictional lab; the [showcase](https://docs.mindroom.chat/showcase/) has the recordings.
 
 ## What people use it for
 

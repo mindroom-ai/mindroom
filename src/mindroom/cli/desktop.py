@@ -485,6 +485,7 @@ def desktop_setup(
         NativeDesktopConfig,
         load_native_config,
         native_config_path,
+        new_pairing_id,
         save_native_config,
     )
     from mindroom.desktop.session import (  # noqa: PLC0415
@@ -536,6 +537,7 @@ def desktop_setup(
             controller=controller,
             allowed_requester_ids=tuple(allow_requester) if allow_requester else (session.user_id,),
             allowed_agent_names=tuple(allow_agent),
+            pairing_id=new_pairing_id(),
         )
         config = _build_setup_config(previous, base_revision=base_revision, entry=entry, allow_app=allow_app)
         config = NativeDesktopConfig.from_payload(config.to_payload(), validate_browser_paths=False)
