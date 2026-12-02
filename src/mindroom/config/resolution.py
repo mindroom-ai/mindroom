@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from mindroom.config.agent import AgentConfig, TeamConfig
     from mindroom.config.main import Config
     from mindroom.config.memory import MemoryBackend, MemorySearchConfig
-    from mindroom.config.models import FileAccess, IdleCompactionConfig
+    from mindroom.config.models import FileAccess, IdleCompactionConfig, ToolDeferMode
     from mindroom.config.room_activity import RoomActivityConfig
 
 # A deployment's approved-egress switch gives every agent that takes the default tools this tool.
@@ -299,7 +299,7 @@ def authored_tool_entries(config: Config, agent_name: str) -> tuple[EffectiveToo
     agent = config.get_agent(agent_name)
     defaults = {entry.name: entry for entry in config.defaults.tools} if agent.include_default_tools else {}
     named = {entry.name for entry in agent.tools}
-    entries: list[tuple[str, dict[str, object], bool, bool]] = [
+    entries: list[tuple[str, dict[str, object], ToolDeferMode, bool]] = [
         (
             entry.name,
             apply_authored_overrides(

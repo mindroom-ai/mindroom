@@ -87,7 +87,9 @@ Generate the registration file:
 ```
 
 #### For Tuwunel/Conduit:
-1. Join the admin room `#admins:m-yourinstance.mindroom.chat` using an authorized admin account.
+[Grant your own Matrix account server admin](../../README.md#tuwunel-server-admins) first on a Compose Tuwunel instance.
+
+1. Open the admin room `#admins:m-yourinstance.mindroom.chat` using an authorized admin account.
 2. Send the command and the complete generated YAML together as **one message**, with the YAML inside triple backticks:
 
    ````text

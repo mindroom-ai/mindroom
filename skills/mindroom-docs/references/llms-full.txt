@@ -1708,7 +1708,9 @@ Use `ai_policy: {default: any, tool_tags: {gemini: [approved-cloud]}}` to tag AI
 
 This is an execution policy, not a data isolation boundary: another authorized agent reading Matrix history or a completed job or workflow report uses its own live zone.
 Zones don't label, redact, or filter saved data and don't track the ancestry of persisted jobs or histories; for strict data isolation use a separate room or instance.
-Call speech transport, router judgments, voice-message STT and voice intelligence, call-transcript notes, room topics, and shared background knowledge-base refreshes use global `ai_policy` only.
+Inbound Matrix voice messages apply the intersection of the zones of all agents and teams available to the sender in the room as well as global `ai_policy`.
+If `voice.stt` is blocked, the voice message is not processed; if only `voice.intelligence.model` is blocked, MindRoom uses the raw transcript.
+Call speech transport, router judgments, composer dictation, call-transcript notes, room topics, and shared background knowledge-base refreshes use global `ai_policy` only.
 Agent turns and tools inside a call still use the agent's zone.
 
 ## Splitting the Configuration Into Multiple Files
@@ -2177,7 +2179,8 @@ List these only if you trust everyone whose messages the agent hears.
 
 MindRoom holds a silent turn to a few lines of its own:
 
-- Config load refuses `matrix_message`, presets, and the tools a contact turn never offers: `contacts`, `delegate`, `agent_manager`, `self_config`, `config_manager`, `workflow` (and its deprecated alias `dynamic_workflow`), `claude_agent`, `skill_manage`, `dynamic_tools`, and `matrix_user`.
+- Config load refuses `matrix_message`, presets, and the tools a contact turn never offers: `contacts`, `delegate`, `agent_manager`, `self_config`, `config_manager`, `workflow`, `claude_agent`, `skill_manage`, `dynamic_tools`, and `matrix_user`.
+- Remove any `dynamic_workflow` entry from `listen.tools`: the [retired toolkit](https://docs.mindroom.chat/tools/workflows/#moving-from-dynamic-workflows) fails config load and has no replacement for silent turns.
 - The turn's tool context carries `listen.tools`, so a tool that builds its own catalog from it, such as the functions a `script` may call, offers nothing outside the list.
 - No call may save its result to a file with `mindroom_output_path`, so a tool that writes no files of its own, such as `react`, cannot overwrite one.
 - A shell in a silent turn does not offer `mindroom-agent`, because no requester owns a grant for it.
@@ -3934,7 +3937,8 @@ Read one with matrix_message(action="read", thread_id="...") if it bears on this
 
 Each line has the thread's title (its current summary title, else the first line of its first message), who wrote there by display name, how many new messages and when the last one came, and whether the agent itself replied there.
 The note never quotes messages beyond the title, never lists the current thread or another room's threads, and lists only messages the agent's own Matrix account received in that room.
-The agent decides from the note whether to read a thread with `matrix_message`, so the note appears only for agents that have the `matrix_message` tool.
+The agent decides from the note whether to read a thread with `matrix_message`.
+The note appears only when the turn offers `matrix_message` directly or through tool search, not when it is configured with `defer: "code_mode"`.
 
 ```yaml
 defaults:
@@ -9149,7 +9153,8 @@ Rules, tools, the judge, the message policy, and `defaults.max_consecutive_agent
 | `remote_agents` | list of Matrix IDs | `[]` | Exact or wildcard Matrix IDs of agents of other MindRoom deployments that this agent may ask and be asked by; `[]` keeps contacts within this deployment (see [Contacts With Other Deployments](#contacts-with-other-deployments)) |
 
 `tools` names the agent's own toolkits, never function names.
-It cannot include `contacts`, `delegate`, `agent_manager`, `self_config`, `config_manager`, `workflow` (and its deprecated alias `dynamic_workflow`), `claude_agent`, `skill_manage`, `dynamic_tools`, or `matrix_user`, which fail validation with `contacts.tools may not include <tool>`.
+It cannot include `contacts`, `delegate`, `agent_manager`, `self_config`, `config_manager`, `workflow`, `claude_agent`, `skill_manage`, `dynamic_tools`, or `matrix_user`, which fail validation with `contacts.tools may not include <tool>`.
+Remove any `dynamic_workflow` entry from `contacts.tools`: the [retired toolkit](https://docs.mindroom.chat/tools/workflows/#moving-from-dynamic-workflows) fails config load and has no replacement for contact turns.
 Tools that need the room they run in, such as `scheduler`, `todo`, `attachments`, `script`, and the other `matrix_*` and `thread_*` tools, are never offered in contact turns even when listed; `matrix_message` is the only one a contact turn gets.
 Changes to `contacts` apply from the agent's next turn without a restart.
 MindRoom warns at startup or config reload when an agent has `contacts.rules` but no judge; set `judgment: disabled` to opt out intentionally and silence the warning.
@@ -9308,7 +9313,7 @@ Run `./bridge.py --help` there for every command and option.
 3. Register the bridge with the homeserver:
    - **Synapse:** `register` adds `/data/bridges/<type>/registration.yaml` to `app_service_config_files` in Synapse's `homeserver.yaml`, but you must place the generated registration file at that path in the Synapse container yourself.
      Make that copy readable only by the Synapse container's user (UID 1000), then restart Synapse with `./deploy.py restart <name> --only-matrix`.
-   - **Tuwunel:** follow the admin-room steps that `register` prints, or run `./bridge.py register-with-matrix <type> --instance <name>`.
+   - **Tuwunel:** [grant your own Matrix account server admin](https://github.com/mindroom-ai/mindroom/blob/main/local/instances/deploy/README.md#tuwunel-server-admins), then follow the admin-room steps that `register` prints.
 4. Start the bridge with `./bridge.py start <type> --instance <name>`.
 5. Check it with `./bridge.py status --instance <name>` and `./bridge.py logs <type> --instance <name>`.
 
@@ -9964,7 +9969,7 @@ Use them for agents with many optional tools.
 
 | Field | Type | Default | Effect |
 | --- | --- | --- | --- |
-| `defer` | bool | `false` | Keep the tool's function definitions out of the model's context until the agent searches for them. |
+| `defer` | bool or `"code_mode"` | `false` | Use `true` for tool search, or `"code_mode"` to offer the toolkit only through [Code Mode or `mindroom-agent`](https://docs.mindroom.chat/tools/code-mode/#keep-toolkit-schemas-out-of-standard-requests). |
 | `initial` | bool | `false` | Send a deferred tool as an ordinary tool on every request; requires `defer: true`. |
 
 A tool with neither flag is eager and appears in every request.
@@ -9987,6 +9992,7 @@ agents:
 These configurations fail validation:
 
 - `initial: true` without `defer: true` fails with `Tool entry initial=true requires defer=true`.
+- The `code_mode` toolkit itself cannot use `defer: "code_mode"`.
 - Deferral is per agent, so `defaults.tools` entries reject both flags with `defaults.tools does not support defer or initial flags: <tools>`.
 - Presets such as [`openclaw_compat`](https://docs.mindroom.chat/openclaw/) cannot be deferred; set the flags on the individual member tools instead.
 - The control-plane tools `agent_manager`, `contacts`, `delegate`, `dynamic_tools`, and `self_config` cannot be deferred and fail with `'<tool>' is a control-plane tool and cannot be deferred; defer/initial are only valid on runtime tools.`
@@ -10008,8 +10014,8 @@ Deferred tools keep their toolkit and function instructions.
 
 ## MindRoom Tool Search
 
-On every other model, an agent with at least one deferred tool gets the `dynamic_tools` toolkit, with `tool_search(query, max_results)` and `call_tool(name, arguments)`.
-Voice calls and subagent personas with their own tool list send deferred tools as ordinary tools instead.
+On every other model, an agent with a tool deferred to search (`defer: true`) gets the `dynamic_tools` toolkit, with `tool_search(query, max_results)` and `call_tool(name, arguments)`.
+Voice calls and turns with an explicit tool list can load `defer: true` toolkits up front instead; `defer: "code_mode"` toolkits stay out of direct calls.
 The system prompt lists the deferred toolkits with their descriptions.
 `tool_search` ranks function names, toolkit names, descriptions, and parameter names with BM25, and returns the full definitions of up to `max_results` functions (default 5, at most 20) with the instructions they and their toolkit would otherwise add to the system prompt.
 Within a single model run, repeat keyword searches return compact `already_returned: true` stubs for functions already shown earlier in that run and omit duplicate toolkit instructions; searching by a function's exact bare or `toolkit.function` name always re-fetches its full definition and instructions.
@@ -10209,6 +10215,16 @@ The guest catalog excludes the `shell` and `filesystem` toolkits, approval-gated
 An in-memory JSON-serializable `state` dict persists across calls within the current turn and resets when the turn finishes or pauses for approval (pass `reset_state=True` to start a call with an empty dict).
 Media returned by successful inner tool calls attaches natively to the `code_mode` result.
 Nested calls leave summaries in history, not their arguments or raw results.
+
+### Keep Toolkit Schemas Out Of Standard Requests
+
+Set [`defer: "code_mode"`](https://docs.mindroom.chat/tools/dynamic-tools/#configuration) on a toolkit to keep it out of standard-mode requests and both kinds of tool search, including `call_tool`.
+For example, `tools: [code_mode, {calculator: {defer: "code_mode"}}]` lets the agent discover and call `calculator` inside a Code Mode snippet without a top-level `calculate` tool.
+With an eligible standard-mode shell or in CLI-enabled minimal mode, `mindroom-agent` can also discover and call these toolkits.
+Both routes apply their own eligibility and approval rules; if neither route can reach the toolkit, the agent cannot use it in that turn.
+Voice calls, sandboxed subagents, and turns with an explicit tool list do not expose these toolkits directly.
+[Contact turns](https://docs.mindroom.chat/agent-contacts/) require direct `matrix_message` access, so set `defer: false` or `defer: true` on that agent's `matrix_message` entry instead of `defer: "code_mode"`.
+Use this setting to reduce request size, not to restrict access.
 
 # Minimal Agent Mode
 
@@ -11377,8 +11393,10 @@ Its description is the first line of its module docstring, and an optional top-l
 
 ## Moving From Dynamic Workflows
 
-`dynamic_workflow` is now a deprecated alias for `workflow` (any legacy `allowed_tools` option is ignored because a workflow inherits its caller's tools).
-The old Dynamic Workflows YAML engine has been removed; rewrite any YAML workflow you want to keep as a Python script with `def main(args):` under `workflows/<name>.py` and rename `dynamic_workflow` to `workflow` in your config.
+The Dynamic Workflows YAML engine was removed, and configs that still list `dynamic_workflow` fail to load with migration guidance.
+Remove the old entry and explicitly add `workflow` only if you intend to let the agent execute arbitrary Python.
+The legacy `allowed_tools` setting no longer applies because a workflow inherits its caller's tools.
+Rewrite any YAML workflows you want to keep as Python scripts with `def main(args):` under `workflows/<name>.py`, and review your `tool_approval` rules for `workflow_read` and `workflow_write`.
 
 - Old Dynamic Workflow runs and revisions are no longer queryable, while previously published public report links remain usable if their artifacts still exist.
 
@@ -17314,7 +17332,6 @@ These built-in tools let an agent hand tasks to other agents, publish reports th
 ## Tools On This Page
 
 - [`delegate`](#delegate) - Run a configured agent as a fresh subagent and wait for its answer.
-- [`dynamic_workflow`](#dynamic_workflow) - Deprecated alias for [`workflow`](https://docs.mindroom.chat/tools/workflows/#moving-from-dynamic-workflows).
 - [`report_publishing`](#report_publishing) - Publish workflow reports or workspace static sites through revocable public links.
 - [`config_manager`](#config_manager) - Inspect and patch the full configuration, and create, update, or validate agents and teams.
 - [`self_config`](#self_config) - Let an agent read and update only its own configuration.
@@ -17727,10 +17744,7 @@ The configured large-output policy can save long text to a file before that limi
 
 ## [`dynamic_workflow`]
 
-`dynamic_workflow` is a deprecated alias for [`workflow`](https://docs.mindroom.chat/tools/workflows/#moving-from-dynamic-workflows).
-The old Dynamic Workflows YAML engine has been removed; existing configs that still list `dynamic_workflow` automatically load `workflow` and log a one-line deprecation warning.
-Any legacy `allowed_tools` setting under `dynamic_workflow` is ignored because a `workflow` run inherits its caller's tools.
-Rename `dynamic_workflow` to `workflow` in `config.yaml` and write Python workflows under `workflows/<name>.py`.
+`dynamic_workflow` was removed, and configs that still list it fail to load with [migration guidance](https://docs.mindroom.chat/tools/workflows/#moving-from-dynamic-workflows).
 
 ## [`report_publishing`]
 

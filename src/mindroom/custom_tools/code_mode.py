@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from mindroom.llm.media import Audio, File, Image, Video
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolBinding
     from mindroom.tool_system.invocation import ToolCall, ToolNext
+    from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.tool_function import MediaKind, ToolFunction, ToolValue
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
@@ -118,7 +119,9 @@ def _state_error(message: str) -> NoReturn:
     raise _StateError(message)
 
 
-def _callable(function: ToolFunction, blocked: set[str]) -> bool:
+def code_mode_callable(function: ToolFunction, *, tools: ToolRegistry) -> bool:
+    """Return whether the function can be offered to the Monty guest catalog."""
+    toolkit = function.registered_toolkit
     return not (
         function.gate is not None
         or is_goal_tool_function(function)
@@ -126,9 +129,10 @@ def _callable(function: ToolFunction, blocked: set[str]) -> bool:
         or function.controls_run
         or function.requires_native_run
         or is_delegate_toolkit_function(function)
-        or function.registered_toolkit in blocked
         or function.name in {"call_tool", SHELL_FUNCTION}
-        or (function.registered_toolkit, function.name) in _BLOCKED_FUNCTIONS
+        or toolkit in _BLOCKED_TOOLKITS
+        or (toolkit, function.name) in _BLOCKED_FUNCTIONS
+        or (toolkit is not None and (metadata := tools.get(toolkit)) is not None and metadata.executes_code)
     )
 
 
@@ -288,8 +292,7 @@ class _CodeModeSession:
                 allow_team_member=True,
             )
             registry = current_plugins(catalog.config, catalog.runtime_paths).tools
-            blocked = _BLOCKED_TOOLKITS | {name for name, meta in registry.entries.items() if meta.executes_code}
-            await catalog.prepare(self.host.toolkits, include=lambda function: _callable(function, blocked))
+            await catalog.prepare(self.host.toolkits, include=partial(code_mode_callable, tools=registry))
             self.prepared = catalog, catalog.worker_target()
             return self.prepared
 
@@ -397,10 +400,12 @@ def _guest_parameters(binding: PreparedAgentToolBinding) -> dict[str, object]:
     return parameters
 
 
-def _guest_definition(binding: PreparedAgentToolBinding) -> dict[str, object]:
+def _guest_definition(binding: PreparedAgentToolBinding, *, include_instructions: bool) -> dict[str, object]:
     function = binding.function
     definition = replace(function.definition(), parameters=_guest_parameters(binding))
     result = {"toolkit": binding.key.toolkit, **tool_definition(definition)}
+    if include_instructions and binding.instructions:
+        result["instructions"] = list(binding.instructions)
     if function.output_schema is not None:
         result["output_schema"] = function.output_schema
     if function.returns is not None:
@@ -429,6 +434,10 @@ class _ScriptCalls:
         self.host = host
         self.catalog = catalog
         self.target = target
+        # Function names are unique in the run even when toolkits share a registered discovery namespace.
+        self.hidden_functions = frozenset(
+            function.name for toolkit in host.toolkits if not toolkit.model_visible for function in toolkit.functions
+        )
         self.calls: list[tuple[str, str]] = []
         self.refused = 0
         self.stdout = bytearray()
@@ -646,8 +655,15 @@ class _ScriptCalls:
         if function is not None:
             binding = await self.catalog.bind(ToolKey(toolkit, _name(function)))
             await self._authorize(binding)
-            return _guest_definition(binding)
-        return [_guest_definition(binding) for binding in await self._available_bindings(toolkit)]
+            return _guest_definition(binding, include_instructions=binding.function.name in self.hidden_functions)
+        definitions = []
+        emitted_instructions = False
+        for binding in await self._available_bindings(toolkit):
+            include_instructions = not emitted_instructions and binding.function.name in self.hidden_functions
+            definition = _guest_definition(binding, include_instructions=include_instructions)
+            emitted_instructions |= "instructions" in definition
+            definitions.append(definition)
+        return definitions
 
     def media(self) -> _MediaBundle:
         return self._media.ordered()

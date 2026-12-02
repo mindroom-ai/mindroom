@@ -6546,9 +6546,6 @@
     },
     {
       "agent_override_fields": null,
-      "aliases": [
-        "dynamic_workflow"
-      ],
       "auth_provider": null,
       "category": "development",
       "config_fields": [

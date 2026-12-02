@@ -108,6 +108,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.config.models import ToolConfigEntry
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import MatrixDelivery
     from mindroom.history.types import HistoryScope
@@ -408,7 +409,7 @@ async def _turn(
     streaming: bool,
     scripts: Mapping[str, Sequence[Sequence[ScriptStep]]],
     show_tool_calls: bool = True,
-    tools: Sequence[str] = (),
+    tools: Sequence[str | ToolConfigEntry] = (),
 ) -> _Turn:
     """Build one bot whose models play ``scripts``, with ``$event`` admitted and its turn pending, as ingress leaves it.
 

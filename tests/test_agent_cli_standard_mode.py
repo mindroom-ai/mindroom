@@ -12,11 +12,12 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom import agents, ai
-from mindroom.agent_cli.cli_shell_agent import _cli_callable
-from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE
+from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE, cli_callable
 from mindroom.agent_cli.lifetime import current_cli_lifetime
+from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.config.agent import AgentConfig, TeamConfig, ToolConfigEntry
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -125,6 +126,55 @@ async def test_standard_shell_command_calls_another_tool_through_mindroom_agent(
     assert '"status":"completed"' in output.replace(" ", ""), output
     assert "5" in output, output
     assert not running_api._owners
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("monty_enabled", [False, True], ids=["shell-only", "shell-and-monty"])
+async def test_standard_shell_python_discovers_and_calls_code_mode_only_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    *,
+    monty_enabled: bool,
+) -> None:
+    """The live standard shell grant reaches a toolkit the provider never receives."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime.config.agents["helper"].tools = ["shell", {"calculator": {"defer": "code_mode"}}]
+    if monty_enabled:
+        runtime.config.agents["helper"].tools.extend(
+            [ToolConfigEntry(name="code_mode"), ToolConfigEntry(name="filesystem", defer="code_mode")],
+        )
+    filesystem_probe = (
+        'assert describe_tool("filesystem.read_file")["function"] == "read_file"; ' if monty_enabled else ""
+    )
+    command = (
+        "mindroom-agent python -c 'import json; "
+        f"{filesystem_probe}"
+        'assert describe_tool("calculator.calculate")["function"] == "calculate"; '
+        'json.loads(tool("calculator.calculate", action="add", a=20, b=22))["result"]'
+        "'"
+    )
+    provider = ScriptedProvider(steps=[[("run_shell_command", {"args": command})], "done"])
+    provider.install(monkeypatch)
+
+    with capture_logs() as logs:
+        assert "done" in await _respond(runtime)
+
+    first = provider.requests[0]
+    assert {"calculate", "tool_search", "read_file"}.isdisjoint(offered_tools(first))
+    hints = [line for line in system_text(first.messages).splitlines() if "Discover and call these toolkits" in line]
+    (hint,) = hints
+    if monty_enabled:
+        assert (
+            "`code_mode` (use `search_tools()` and `describe_tool()`) or `mindroom-agent python` in the shell: calculator"
+            in hint
+        )
+        assert "`mindroom-agent` in the shell: filesystem" in hint
+    else:
+        assert "`code_mode`" not in hint
+        assert hint.endswith("`mindroom-agent` in the shell: calculator.")
+    assert not any(log["event"] == "code_mode_deferred_tools_unreachable" for log in logs)
+    assert _tool_output(provider) == "42.0"
 
 
 @pytest.mark.asyncio
@@ -365,12 +415,12 @@ async def test_the_builtin_completion_tool_is_native_only_not_callable_via_the_s
 
 def test_the_model_switch_is_not_offered_to_the_cli() -> None:
     """A switch for the current response stops the run, which a call a shell command makes cannot do."""
-    assert not _cli_callable(toolkit_offers(ThreadModelTools(), "thread_model"))
+    assert not cli_callable(toolkit_offers(ThreadModelTools(), "thread_model"))
 
 
 def test_the_job_controls_are_not_offered_to_the_cli(tmp_path: Path) -> None:
     """A job read through the CLI is never saved as the reply's own call, so the reply reads its jobs directly."""
-    assert not _cli_callable(toolkit_offers(JobTools(test_runtime_paths(tmp_path)), "job"))
+    assert not cli_callable(toolkit_offers(JobTools(test_runtime_paths(tmp_path)), "job"))
 
 
 def test_a_subagent_call_is_not_offered_to_the_cli() -> None:
@@ -381,8 +431,8 @@ def test_a_subagent_call_is_not_offered_to_the_cli() -> None:
 
     function = replace(adapt_callable(run_subagent), registered_toolkit="delegate")
 
-    assert not _cli_callable(function)
-    assert _cli_callable(replace(function, registered_toolkit="research"))
+    assert not cli_callable(function)
+    assert cli_callable(replace(function, registered_toolkit="research"))
 
 
 @pytest.mark.parametrize("gate", list(ToolGate))
@@ -394,8 +444,8 @@ def test_a_function_whose_calls_wait_is_not_offered_to_the_cli(gate: ToolGate) -
 
     function = adapt_callable(lookup)
 
-    assert _cli_callable(function)
-    assert not _cli_callable(replace(function, gate=gate))
+    assert cli_callable(function)
+    assert not cli_callable(replace(function, gate=gate))
 
 
 @pytest.mark.parametrize("jobs", [False, True], ids=["paused-run", "job-approval"])
@@ -455,8 +505,55 @@ def test_a_shell_gets_the_cli_whether_or_not_it_runs_as_a_job(tmp_path: Path, *,
 
 
 @pytest.mark.parametrize(
-    ("channel", "api_running", "response_turn"),
-    [("matrix", False, True), ("openai_compat", True, True), ("matrix", True, False), ("matrix", True, True)],
+    ("toolkit", "function_name", "prompt_name"),
+    [
+        ("temporary_secrets", "request_temporary_secret", "TEMPORARY_SECRETS_PROMPT"),
+        ("egress_credentials", "request_secret", "EGRESS_CREDENTIALS_PROMPT"),
+    ],
+)
+@pytest.mark.parametrize("cli_shell", [False, True], ids=["no-cli", "cli"])
+def test_code_mode_only_secret_cards_keep_safety_guidance_when_reachable_through_cli(
+    tmp_path: Path,
+    toolkit: str,
+    function_name: str,
+    prompt_name: str,
+    *,
+    cli_shell: bool,
+) -> None:
+    """Secret-card prompts follow shell reachability without exposing the toolkit's schemas."""
+    runtime = _helper_runtime(tmp_path)
+    config, paths = runtime.config, runtime.runtime_paths
+    config.agents["helper"].tools = ["shell", {toolkit: {"defer": "code_mode"}}]
+    set_api_server_address("127.0.0.1", 8765)
+    try:
+        agent = agents.create_agent(
+            "helper",
+            config,
+            paths,
+            runtime.execution_identity,
+            agent_cli_in_shell=cli_shell,
+            knowledge=None,
+            model=turn_model(config, paths, "helper"),
+            plugins=config_plugins(config, paths),
+        )
+    finally:
+        clear_api_server_address()
+
+    assert agent.surface.cli_shell is cli_shell
+    assert cli_callable(agent.spec.functions[function_name])
+    assert all(function.registered_toolkit != toolkit for function in agent.spec.model_functions.values())
+    assert (config.get_prompt(prompt_name) in system_text(prompt_for_turn(agent))) is cli_shell
+
+
+@pytest.mark.parametrize(
+    ("channel", "api_running", "response_turn", "hidden_shell"),
+    [
+        ("matrix", False, True, False),
+        ("openai_compat", True, True, False),
+        ("matrix", True, False, False),
+        ("matrix", True, True, False),
+        ("matrix", True, True, True),
+    ],
 )
 def test_cli_shell_agent_needs_a_matrix_response_turn_and_the_running_api(
     tmp_path: Path,
@@ -464,9 +561,12 @@ def test_cli_shell_agent_needs_a_matrix_response_turn_and_the_running_api(
     *,
     api_running: bool,
     response_turn: bool,
+    hidden_shell: bool,
 ) -> None:
-    """Without the API server, outside Matrix, or outside a response turn (teams, calls), there is no CLI or note."""
+    """A hidden shell, missing API server, or non-Matrix response cannot offer a standard CLI window."""
     runtime = _helper_runtime(tmp_path)
+    if hidden_shell:
+        runtime.config.agents["helper"].tools = [{"shell": {"defer": "code_mode"}}, "calculator"]
     identity = replace(runtime.execution_identity, channel=channel)
     if api_running:
         set_api_server_address("127.0.0.1", 8765)
@@ -484,9 +584,10 @@ def test_cli_shell_agent_needs_a_matrix_response_turn_and_the_running_api(
     finally:
         clear_api_server_address()
 
-    eligible = channel == "matrix" and api_running and response_turn
+    eligible = channel == "matrix" and api_running and response_turn and not hidden_shell
     assert agent.surface.cli_shell is eligible
     assert (STANDARD_CLI_NOTE in agent.prompt.instructions) is eligible
+    assert ("run_shell_command" in agent.spec.model_functions) is not hidden_shell
 
 
 @pytest.mark.asyncio

@@ -12,7 +12,7 @@ import pytest
 
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.config.models import ModelConfig, ModelPricing, ToolConfigEntry
 from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, is_goal_completed
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
+    from mindroom.config.models import ToolDeferMode
     from mindroom.hooks import BeforeResponseContext, ReactionReceivedContext
     from mindroom.reply_turn.request import ResponseRequest
     from tests.test_reply_endings_characterization import _Turn
@@ -113,7 +114,11 @@ def _attributed_request(*, structured: bool) -> tuple[ResponseRequest, str]:
     ), block
 
 
-@pytest.mark.parametrize("structured", [False, True], ids=["plain", "structured"])
+@pytest.mark.parametrize(
+    ("structured", "defer"),
+    [(False, False), (True, False), (True, "code_mode")],
+    ids=["plain", "structured", "code-mode"],
+)
 @pytest.mark.skipif(
     not manager.background_script_supervision_supported(),
     reason="Local execution requires process supervision",
@@ -123,9 +128,16 @@ async def test_saved_workflow_creates_one_reply_and_an_independent_graph_card(
     monkeypatch: pytest.MonkeyPatch,
     local_stack: LocalWorkflowStack,  # noqa: F811 - pytest fixture
     structured: bool,
+    defer: ToolDeferMode,
 ) -> None:
-    """An actual saved Python process receives JSON and ends in a linked no-model session record."""
-    turn = await _turn(tmp_path / "bot", monkeypatch, streaming=True, scripts={"default": []}, tools=("workflow",))
+    """The planner starts a saved workflow even when its toolkit is hidden from ordinary model calls."""
+    turn = await _turn(
+        tmp_path / "bot",
+        monkeypatch,
+        streaming=True,
+        scripts={"default": []},
+        tools=(ToolConfigEntry(name="workflow", defer=defer),),
+    )
     local_stack.script_store = ScriptRunStore(turn.bot.runtime_paths)
     local_stack.scripts.store = local_stack.broker.store = local_stack.script_store
     context = _wire(turn, local_stack)

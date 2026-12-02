@@ -18,13 +18,15 @@ from pydantic import AliasChoices, Field, ValidationError
 from structlog.testing import capture_logs
 
 from mindroom import monty_runtime, secret_requests
+from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.agents import create_agent
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.config.ai_policy import AIPolicyConfig
-from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ToolConfigEntry
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, resolve_runtime_paths
@@ -33,15 +35,16 @@ from mindroom.custom_tools.code_mode import _MAX_STATE_BYTES, _SESSION, CodeMode
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.lifecycle import child_run_context, child_tool_runtime_context, start_child_turn
-from mindroom.delegation.state import DelegationChild
+from mindroom.delegation.state import DelegationChild, SubagentPersona
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.goal_mode import goal_toolkit
 from mindroom.history.request_messages import build_resume_request
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, hook
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, system_text
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.mcp.errors import MCPToolCallError
 from mindroom.message_target import MessageTarget
 from mindroom.redaction import REDACTED
@@ -51,8 +54,10 @@ from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.declarations import ToolCategory, ToolExecutionTarget, ToolFileAccess, ToolStatus
+from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT
 from mindroom.tool_system.media_transport import MAX_MEDIA_BYTES
 from mindroom.tool_system.metadata import get_tool_by_name
+from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import report_tool_progress, structured_result_requested
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import (
@@ -76,6 +81,7 @@ from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import _hook_plugin
 from tests.conftest import make_conversation_reader_mock, make_relation_lookup
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Mapping
@@ -245,6 +251,213 @@ async def _script_result(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["full-turn", "narrowed-turn", "authored-persona"])
+async def test_code_mode_only_calculator_is_discoverable_and_callable_only_in_monty(
+    authority: DetachedRequesterContext,
+    *,
+    scope: str,
+) -> None:
+    """A real standard build admits the calculator in Monty, but never through a provider call or tool search."""
+    narrowed = scope != "full-turn"
+    config = authority.config
+    config.agents["code"].tools = [
+        "code_mode",
+        {"calculator": {"defer": "code_mode"}},
+    ]
+    if not narrowed:
+        config.agents["code"].tools.append(ToolConfigEntry(name="sleep", defer=True))
+    args = {"action": "add", "a": 40, "b": 2}
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call("calculate", "direct", **args),
+                tool_call("tool_search", "search", query="calculator.calculate"),
+                tool_call("call_tool", "wrapped", name="calculator.calculate", arguments=args),
+            ),
+            calls(
+                tool_call(
+                    "code_mode",
+                    "script",
+                    code="""\
+assert search_tools('calculate', toolkit='calculator')[0]['function'] == 'calculate'
+assert describe_tool('calculator.calculate')['name'] == 'calculate'
+tool('calculator.calculate', action='add', a=40, b=2)
+""",
+                ),
+            ),
+            answer("done"),
+        ],
+    )
+    paths = authority.runtime_paths
+    build = create_agent(
+        "code",
+        config,
+        paths,
+        current_execution_identity(),
+        outside_matrix=True,
+        knowledge=None,
+        model=turn_model(config, paths, "code"),
+        provider=model,
+        plugins=config_plugins(config, paths),
+        tool_names=("code_mode", "calculator") if scope == "narrowed-turn" else None,
+        persona=SubagentPersona("inline", "", "Do math.", tools=("code_mode", "calculator.calculate"))
+        if scope == "authored-persona"
+        else None,
+        delegation_depth=1 if scope == "authored-persona" else 0,
+    )
+    assert "calculate" not in build.spec.model_functions
+    run = replace(
+        context(),
+        user_id=authority.requester_id,
+        session=ConversationSession(session_id="session-1", kind="agent", owner_id="code"),
+    )
+    system = prompt_for_turn(build)
+    _, record = await collect(
+        run_agent(
+            replace(build.spec, system_messages=system),
+            [Message(role="user", content="Add forty and two")],
+            ctx=run,
+            hooks=LoopHooks(rewrite_tool_calls=resolve_call_tool_calls),
+            persist=None,
+            request_template=build.request_template,
+        ),
+    )
+
+    assert record.status is RunStatus.completed
+    assert "only through `code_mode` (use `search_tools()` and `describe_tool()`): calculator." in system_text(system)
+    assert all("calculate" not in {tool.name for tool in request.tools} for request in model.requests)
+    assert _result(record, 0, error=True) == MISSING_TOOL_ERROR_TEXT
+    if narrowed:
+        assert not build.request_template.deferred_tools.names
+        assert {"tool_search", "call_tool"}.isdisjoint(build.spec.model_functions)
+        assert _result(record, 1, error=True) == _result(record, 2, error=True) == MISSING_TOOL_ERROR_TEXT
+    else:
+        assert build.request_template.deferred_tools.names == frozenset({"sleep", "read_tool_output"})
+        assert json.loads(_result(record, 1))["matches"] == []
+        assert "'calculator.calculate' was not called" in _result(record, 2)
+    assert '"result": 42.0' in _result(record, 3)
+    assert record.nested_tool_calls == 1
+
+
+@pytest.mark.parametrize("tool_name", ["calculator", "calculator.calculate"])
+def test_authored_persona_refuses_code_mode_only_calculator_without_a_route(
+    authority: DetachedRequesterContext,
+    tool_name: str,
+) -> None:
+    """A standard child cannot start when its requested calculator has no nested route."""
+    config = authority.config
+    config.agents["code"].tools = ["code_mode", ToolConfigEntry(name="calculator", defer="code_mode")]
+    paths = authority.runtime_paths
+    with pytest.raises(ValueError, match=f"tool '{tool_name}' is not available to you"):
+        create_agent(
+            "code",
+            config,
+            paths,
+            current_execution_identity(),
+            outside_matrix=True,
+            knowledge=None,
+            model=turn_model(config, paths, "code"),
+            provider=ScriptedModel(answer("done")),
+            plugins=config_plugins(config, paths),
+            persona=SubagentPersona("inline", "", "Do math.", tools=(tool_name,)),
+            delegation_depth=1,
+        )
+
+
+@pytest.mark.parametrize(("toolkit_name", "function_name"), [("filesystem", "read_file"), ("calculator", "calculate")])
+def test_monty_does_not_advertise_unreachable_deferred_tools(
+    authority: DetachedRequesterContext,
+    toolkit_name: str,
+    function_name: str,
+) -> None:
+    """Monty cannot reach the filesystem or a toolkit whose only function is gated."""
+    config, paths = authority.config, authority.runtime_paths
+    config.agents["code"].tools = ["code_mode", {toolkit_name: {"defer": "code_mode"}}]
+    config.tool_approval = ToolApprovalConfig(rules=[ApprovalRuleConfig(match="calculate", action="require_approval")])
+    config.background_tool_jobs.enabled = False
+    with capture_logs() as logs:
+        build = create_agent(
+            "code",
+            config,
+            paths,
+            current_execution_identity(),
+            supports_native_tool_approval=True,
+            outside_matrix=True,
+            knowledge=None,
+            model=turn_model(config, paths, "code"),
+            provider=ScriptedModel([]),
+            plugins=config_plugins(config, paths),
+        )
+
+    assert "code_mode" in build.spec.model_functions
+    assert function_name in build.spec.functions
+    assert function_name not in build.spec.model_functions
+    if toolkit_name == "calculator":
+        assert build.spec.functions[function_name].gate is ToolGate.POLICY
+    assert "Discover and call these toolkits" not in system_text(prompt_for_turn(build))
+    assert [log for log in logs if log["event"] == "code_mode_deferred_tools_unreachable"] == [
+        {
+            "event": "code_mode_deferred_tools_unreachable",
+            "log_level": "warning",
+            "agent": "code",
+            "toolkits": [toolkit_name],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_visible", [False, True], ids=["hidden", "visible"])
+async def test_describe_tool_includes_hidden_guidance_without_repetition(
+    authority: DetachedRequesterContext,
+    *,
+    model_visible: bool,
+) -> None:
+    """Guidance missing from the prompt appears once per description, under the registered toolkit name."""
+    guidance = "Summarize the scores."
+    data = replace(
+        _data(),
+        name="authored-data",
+        model_visible=model_visible,
+        instructions=guidance if model_visible else None,
+        guidance=guidance,
+    )
+    expected = [] if model_visible else [guidance]
+    result = await _script_result(
+        f"""\
+rows = describe_tool('data')
+assert [row['name'] for row in rows] == ['read', 'total']
+assert rows[0].get('instructions', []) == {expected!r}
+assert 'instructions' not in rows[1]
+assert describe_tool('data.total').get('instructions', []) == {expected!r}
+len(rows)
+""",
+        authority,
+        data,
+    )
+    assert "Result: 2" in result
+
+
+@pytest.mark.asyncio
+async def test_describe_tool_puts_guidance_on_first_hidden_binding(authority: DetachedRequesterContext) -> None:
+    """A visible function first in the registered namespace does not suppress the hidden function's guidance."""
+    data = _data()
+    read, total = data.functions
+    result = await _script_result(
+        """\
+rows = describe_tool('data')
+assert [row['name'] for row in rows] == ['read', 'total']
+assert 'instructions' not in rows[0]
+assert rows[1]['instructions'] == ['Summarize the scores.']
+len(rows)
+""",
+        authority,
+        replace(data, functions=(read,)),
+        replace(data, name="hidden-data", functions=(total,), model_visible=False, guidance="Summarize the scores."),
+    )
+    assert "Result: 2" in result
+
+
+@pytest.mark.asyncio
 async def test_registered_native_composition_hides_intermediates(authority: DetachedRequesterContext) -> None:
     """Structured results stay in the guest; the inner dispatch uses native run identity, middleware, and connection."""
     opened = False
@@ -276,6 +489,7 @@ async def test_registered_native_composition_hides_intermediates(authority: Deta
     member_parent = replace(identity, agent_name="leader")
     with detached_authority_scope(authority, member_parent):
         model = _script("""\
+assert describe_tool('data.total')['instructions'] == ['Summarize the scores.']
 record = tool('data', 'read', toolkit='label1', function='label2')
 print(record['labels'])
 tool('data.total', scores=record['scores'])
@@ -283,7 +497,7 @@ tool('data.total', scores=record['scores'])
         events, record = await _run(
             model,
             authority,
-            replace(_data(), connect=connect),
+            replace(_data(), connect=connect, model_visible=False, guidance="Summarize the scores."),
             hooks=LoopHooks(tool_middleware=(middleware,)),
         )
     result = _result(record)

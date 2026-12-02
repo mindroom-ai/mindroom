@@ -3655,16 +3655,24 @@ async def test_realtime_agent_with_matrix_message_learns_to_start_work_in_the_or
     tmp_path: Path,
 ) -> None:
     """An agent that can message is told to start longer work in the origin thread, after the brief."""
+
+    async def fake_tools(**kwargs: object) -> CallAgentTooling:
+        return CallAgentTooling(
+            tools=(),
+            instructions="You are Helper.",
+            execution_identity=_call_execution_identity_from_tool_kwargs(kwargs),
+            matrix_message_available=True,
+        )
+
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", fake_tools)
     monkeypatch.setattr(
         "mindroom.matrix_rtc.call_manager.resolve_call_origin_context",
         AsyncMock(return_value=_ORIGIN_CONTEXT),
     )
-    config = _config()
-    config.agents["helper"].tools = ["matrix_message"]
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
     bridge = FakeBridge()
-    manager = _manager(client, bridge, tmp_path, config, tool_support=_origin_tool_support())
+    manager = _manager(client, bridge, tmp_path, tool_support=_origin_tool_support())
 
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
 
@@ -3682,7 +3690,7 @@ async def test_cascaded_call_without_origin_asks_the_caller_where_to_start_work(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Without an origin, an agent that can message asks which room to use instead of the call room."""
+    """Without an origin, the responder can tell an agent that can message to ask which room to use."""
     tooling_kwargs: dict[str, object] = {}
 
     async def fake_tools(**kwargs: object) -> CallAgentTooling:
@@ -3695,17 +3703,16 @@ async def test_cascaded_call_without_origin_asks_the_caller_where_to_start_work(
         )
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", fake_tools)
-    config = _cascaded_config()
-    config.agents["helper"].tools = ["matrix_message"]
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event())
     bridge = FakeBridge()
-    manager = _manager(client, bridge, tmp_path, config, tool_support=_origin_tool_support())
+    manager = _manager(client, bridge, tmp_path, _cascaded_config(), tool_support=_origin_tool_support())
 
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
 
     assert isinstance(bridge.agent_options, CascadedVoiceAgentOptions)
-    note = tooling_kwargs["origin_brief"](fake_token_counter())
+    note = tooling_kwargs["handoff_note"]
+    assert isinstance(note, str)
     assert note.startswith("## Starting work from this call")
     assert "ask which one" in note
     await manager.shutdown()
@@ -3867,6 +3874,7 @@ async def test_cascaded_delegate_receives_origin_brief(
 
     assert isinstance(bridge.agent_options, CascadedVoiceAgentOptions)
     assert "Book the 9am train" in tooling_kwargs["origin_brief"](fake_token_counter())
+    assert 'thread_id "$root"' in str(tooling_kwargs["handoff_note"])
     await manager.shutdown()
 
 
@@ -3907,6 +3915,7 @@ async def test_live_call_instructions_and_delegate_include_origin_brief(
     assert "Book the 9am train" in live_instructions
     assert live_instructions.endswith(_LIVE_VOICE_INSTRUCTIONS)
     assert "Book the 9am train" in tooling_kwargs["origin_brief"](fake_token_counter())
+    assert 'thread_id "$root"' in str(tooling_kwargs["handoff_note"])
     await manager.shutdown()
 
 

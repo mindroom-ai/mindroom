@@ -53,7 +53,6 @@ from mindroom.matrix_rtc.call_tools import (
     _spoken,
     _wrap_tool_function,
     build_call_tools,
-    matrix_message_available_during_call,
 )
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse
 from mindroom.memory import MemoryPromptParts
@@ -104,6 +103,7 @@ if TYPE_CHECKING:
     from mindroom.response_turn import ResponseTurnContext, TurnSinks
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.invocation import ToolMiddleware, ToolNext
+    from mindroom.tool_system.runtime_context import ToolRuntimeSupport
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 AGENT = "helper"
@@ -912,12 +912,13 @@ async def test_build_call_tools_returns_same_agent_prompt_and_tools(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The bridge materializes the chat agent's functions and system prompt for the call's requester."""
-    bound_filters: list[object] = []
     call_contexts: list[ToolCallContext] = []
 
     def add(a: int, b: int) -> int:
         runtime_context = get_tool_runtime_context()
-        bound_filters.append(runtime_context.tool_function_filter if runtime_context is not None else None)
+        assert runtime_context is not None
+        assert runtime_context.tool_function_filter is not None
+        assert runtime_context.tool_function_filter(native_only)
         return a + b
 
     async def record_call(call: ToolCall, call_next: ToolNext) -> object:
@@ -925,6 +926,7 @@ async def test_build_call_tools_returns_same_agent_prompt_and_tools(
         return await call_next(call.arguments)
 
     built = _build(_toolkit(_function(add)), policy=(record_call,))
+    native_only = replace(built.spec.model_functions["add"], bind_run=MagicMock())
     create_calls: list[tuple[object, ...]] = []
     create_kwargs: dict[str, object] = {}
     knowledge = object()
@@ -948,6 +950,9 @@ async def test_build_call_tools_returns_same_agent_prompt_and_tools(
         inspect.signature(create_agent).bind(*args, **kwargs)
         create_calls.append(args)
         create_kwargs.update(kwargs)
+        offered_filter = kwargs["tool_function_filter"]
+        assert callable(offered_filter)
+        assert not offered_filter(native_only)
         return built
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_tools.create_agent", fake_create_agent)
@@ -1005,16 +1010,15 @@ async def test_build_call_tools_returns_same_agent_prompt_and_tools(
     assert built_context.plugins is not config_plugins(config, runtime_paths)
     assert create_kwargs["knowledge"] is knowledge
     assert create_kwargs["refresh_scheduler"] is refresh_scheduler
-    assert create_kwargs["tool_function_filter"] is not None
-    assert create_calls
     # The call runs for the identity its context derives from the call's target and requester.
-    assert create_calls[0][3] == execution_identity
-    assert knowledge_calls[0]["execution_identity"] == execution_identity
-    assert tooling.execution_identity == execution_identity
+    assert (create_calls[0][3], knowledge_calls[0]["execution_identity"], tooling.execution_identity) == (
+        execution_identity,
+        execution_identity,
+        execution_identity,
+    )
     [seen_target] = seen_targets
     assert seen_target.session_id == "!room:example.org"
     assert await tooling.tools[0]({"a": 2, "b": 3}) == "5"
-    assert bound_filters[0] is create_kwargs["tool_function_filter"]
     [call_context] = call_contexts
     assert (call_context.user_id, call_context.session_id) == (REQUESTER, "!room:example.org")
 
@@ -2445,12 +2449,24 @@ async def test_build_call_tools_hides_offered_functions_needing_text_chat(
 
 
 @pytest.mark.asyncio
-async def test_code_mode_stays_on_native_call_turns_but_not_direct_realtime_tools(tmp_path: Path) -> None:
-    """Only native call turns have the prepared run needed for Code Mode."""
+@pytest.mark.parametrize("code_mode_only", [False, True], ids=["tool-search", "code-mode-only"])
+async def test_code_mode_stays_on_native_call_turns_but_not_direct_realtime_tools(
+    tmp_path: Path,
+    *,
+    code_mode_only: bool,
+) -> None:
+    """Only native call turns can run Code Mode; neither advertises Code Mode-only tools directly."""
     runtime_paths = test_runtime_paths(tmp_path)
-    config = _ollama_config(runtime_paths, tools=["calculator", "code_mode"], include_default_tools=False)
+    config = _ollama_config(
+        runtime_paths,
+        tools=[{"calculator": {"defer": "code_mode" if code_mode_only else True}}, "code_mode"],
+        include_default_tools=False,
+    )
     context = _runtime_context(config=config, runtime_paths=runtime_paths, target=_room_target())
-    assert _functions(_cached_call_build(config, runtime_paths, context))["code_mode"].registered_toolkit == "code_mode"
+    spec = _cached_call_build(config, runtime_paths, context).spec
+    assert spec.model_functions["code_mode"].registered_toolkit == "code_mode"
+    assert "calculate" in spec.functions
+    assert ("calculate" in spec.model_functions) is not code_mode_only
 
     tooling = await build_call_tools(
         agent_name=AGENT,
@@ -2463,8 +2479,9 @@ async def test_code_mode_stays_on_native_call_turns_but_not_direct_realtime_tool
     )
 
     names = _tool_names(tooling.tools)
-    assert "calculate" in names
+    assert ("calculate" in names) is not code_mode_only
     assert "code_mode" not in names
+    assert "Discover and call these toolkits" not in tooling.instructions
 
 
 @pytest.mark.asyncio
@@ -2545,20 +2562,69 @@ async def test_build_call_tools_requires_runtime_context(tmp_path: Path) -> None
         )
 
 
-def test_matrix_message_available_during_call_needs_the_tool_without_approval() -> None:
-    """Calls hide tools that may need approval, so only an unapproved matrix_message counts."""
-    config = _config()
-    assert not matrix_message_available_during_call(config, AGENT)
-    config.agents[AGENT].tools = ["matrix_message"]
-    assert matrix_message_available_during_call(config, AGENT)
-    config.tool_approval = ToolApprovalConfig(
-        rules=[ApprovalRuleConfig(match="matrix_message", agents="other", action="require_approval")],
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("defer_message", "code_mode", "approval", "realtime_available", "native_available"),
+    [
+        pytest.param(False, None, None, True, True, id="direct"),
+        pytest.param(False, None, "matrix_message", False, False, id="direct-refused"),
+        pytest.param(True, None, None, False, False, id="no-code-mode"),
+        pytest.param(True, "code_mode", None, False, True, id="monty"),
+        pytest.param(
+            True,
+            {"code_mode": {"exclude_tools": ["code_mode"]}},
+            None,
+            False,
+            False,
+            id="code-mode-filtered",
+        ),
+        pytest.param(True, "code_mode", "code_mode", False, False, id="code-mode-refused"),
+        pytest.param(True, "code_mode", "matrix_message", False, False, id="matrix-message-refused"),
+    ],
+)
+async def test_call_handoff_note_requires_a_callable_matrix_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    defer_message: bool,
+    code_mode: str | dict[str, object] | None,
+    approval: str | None,
+    realtime_available: bool,
+    native_available: bool,
+) -> None:
+    """Only the native responder can use Monty to send a message, and calls cannot answer approval prompts."""
+    pytest.importorskip("pydantic_monty")
+    runtime_paths = test_runtime_paths(tmp_path)
+    tools: list[str | dict[str, object]] = [
+        {"matrix_message": {"defer": "code_mode"}} if defer_message else "matrix_message",
+    ]
+    if code_mode is not None:
+        tools.append(code_mode)
+    config = _ollama_config(runtime_paths, tools=tools, include_default_tools=False, memory_backend="none")
+    if approval is not None:
+        config.tool_approval.rules = [ApprovalRuleConfig(match=approval, agents=AGENT, action="require_approval")]
+    model = ScriptedModel([answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+    build = partial(
+        build_call_tools,
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=cast("ToolRuntimeSupport", _tool_support(config, runtime_paths)),
+        room_id="!room:example.org",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
     )
-    assert matrix_message_available_during_call(config, AGENT)
-    config.tool_approval = ToolApprovalConfig(
-        rules=[ApprovalRuleConfig(match="matrix_message", agents=AGENT, action="require_approval")],
-    )
-    assert not matrix_message_available_during_call(config, AGENT)
+    note = "Start longer work in the origin thread."
+
+    realtime = await build()
+    native = await build(enable_responder=True, handoff_note=note)
+
+    assert realtime.matrix_message_available is realtime_available
+    assert ("matrix_message" in _tool_names(realtime.tools)) is realtime_available
+    assert native.responder is not None
+    assert (await native.responder("Can you do some work?", None)).text == "Done."
+    assert (note in system_text(model.requests[0].messages)) is native_available
 
 
 def test_an_interrupted_voice_reply_drops_the_tools_its_fold_summarized() -> None:

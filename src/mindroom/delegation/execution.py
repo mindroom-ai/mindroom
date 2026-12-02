@@ -440,6 +440,7 @@ async def _execute_child(
         tool_function_filter=context.tool_function_filter,
         required_tool_names=required_tool_names,
         persona=child.persona,
+        require_persona_tool_routes=False,
         worker_sandbox=child.worker_sandbox,
         delegation_executor=DelegationExecutor(run_child=run_child, build_job=delegation_call_job),
     )

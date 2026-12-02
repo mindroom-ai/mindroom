@@ -268,6 +268,17 @@ _RETIRED_TOOL_REPLACEMENTS = {
     "jira": "configure the `atlassian` tool and connect an Atlassian account",
     "confluence": "configure the `atlassian` tool and connect an Atlassian account",
     "python": "use `shell` to run Python and `filesystem` to read and write files",
+    # LEGACY_COMPAT: Dynamic Workflows and the alias that replaced them.
+    # Legacy format: `dynamic_workflow` selected YAML workflows (optionally scoped by `allowed_tools`),
+    #   then selected the Python `workflow` toolkit as an alias.
+    # Last legacy release: v2026.11.590 for the YAML engine; v2026.12.70 still accepted the alias.
+    # Handling: Reject the old name; enabling arbitrary Python requires an explicit choice.
+    # Coverage: tests/test_retired_tools.py and tests/contacts/test_config.py.
+    "dynamic_workflow": (
+        "remove it, or explicitly configure `workflow` in the agent's regular tools if you want Python workflows. "
+        "`workflow` executes arbitrary Python. "
+        "The legacy `allowed_tools` no longer applies because `workflow` inherits its caller's tools"
+    ),
 }
 
 
@@ -423,26 +434,6 @@ def approval_rule_a_file_rename_escapes(
 #   broad `slack_*` globs paired with an explicit exact `triggers_write` rule).
 # Coverage: tests/slack/test_event_source.py::test_retired_slack_watch_config_validation_fails_closed.
 _RETIRED_SLACK_FUNCTIONS: dict[str, str] = {"slack_watch": "triggers_write"}
-
-# LEGACY_COMPAT: Retired function names of the deleted `dynamic_workflow` toolkit in `tool_approval.rules`.
-# Legacy format: `tool_approval.rules[].match` could gate or allow the old Dynamic Workflows functions
-#   (`run_workflow`, `create_workflow`, `update_workflow`, `get_workflow_run`, `list_workflows`).
-# Last legacy release: v2026.11.590; replacement: unreleased; `dynamic_workflow` now aliases `workflow`, whose
-#   functions are `workflow_read` (`list`, `get`, `node`, `help`) and `workflow_write` (`start`, `cancel`, `resume`, `save`).
-# Handling: When the config authors `dynamic_workflow`, allow replacement functions when already decided by an exact
-#   `match` rule, and otherwise reject `tool_approval.rules` when a retired function is decided by an approval script or
-#   its effective approval decision differs from its replacement function's effective decision.
-# Coverage: tests/test_dynamic_workflow_alias.py::test_retired_dynamic_workflow_approval_rules_fail,
-#   tests/test_dynamic_workflow_alias.py::test_retired_dynamic_workflow_approval_rules_allowed,
-#   tests/test_dynamic_workflow_alias.py::test_wildcard_approval_script_rule_fails_closed_for_retired_dynamic_workflow_names,
-#   tests/test_dynamic_workflow_alias.py::test_canonical_workflow_wildcard_approval_rules_load_cleanly.
-_RETIRED_DYNAMIC_WORKFLOW_FUNCTIONS: dict[str, str] = {
-    "run_workflow": "workflow_write",
-    "create_workflow": "workflow_write",
-    "update_workflow": "workflow_write",
-    "get_workflow_run": "workflow_read",
-    "list_workflows": "workflow_read",
-}
 
 
 def _effective_approval_decision(
@@ -819,32 +810,29 @@ def _first_retired_approval_error(
 @dataclass(frozen=True)
 class _RetiredApprovalSpec:
     renames: Mapping[str, str]
-    reject_wildcard_scripts: bool = False
     broad_probe: str | None = None
 
 
 _BUILTIN_RETIRED_APPROVALS: dict[str, _RetiredApprovalSpec] = {
     # Probe historical broad globs like `slack_*` without matching `slack_w*`.
     "slack_watch": _RetiredApprovalSpec(_RETIRED_SLACK_FUNCTIONS, broad_probe="slack_post"),
-    "dynamic_workflow": _RetiredApprovalSpec(_RETIRED_DYNAMIC_WORKFLOW_FUNCTIONS, reject_wildcard_scripts=True),
 }
 
 
 def retired_builtin_approval_error(
-    target: Literal["slack_watch", "dynamic_workflow"],
+    target: Literal["slack_watch"],
     rules: Sequence[_ApprovalRule],
     default: str,
     default_timeout_days: float = 7.0,
     agent_names: Collection[str] = (),
 ) -> str | None:
-    """Return a migration error for a built-in retired approval target (`slack_watch`, `dynamic_workflow`)."""
+    """Return a migration error for a built-in retired approval target."""
     spec = _BUILTIN_RETIRED_APPROVALS[target]
     return _first_retired_approval_error(
         spec.renames.items(),
         rules=rules,
         default=default,
         default_timeout_days=default_timeout_days,
-        reject_wildcard_scripts=spec.reject_wildcard_scripts,
         broad_probe=spec.broad_probe,
         agent_names=agent_names,
     )
@@ -1337,34 +1325,3 @@ _RETIRED_MODEL_SETTINGS = {
 def retired_model_setting(keys: Iterable[str]) -> tuple[str, str] | None:
     """Return the first retired ``extra_kwargs`` setting among ``keys``, and its guidance."""
     return next(((key, _RETIRED_MODEL_SETTINGS[key]) for key in keys if key in _RETIRED_MODEL_SETTINGS), None)
-
-
-# LEGACY_COMPAT: Retired `dynamic_workflow` toolkit alias and its `allowed_tools` override.
-# Legacy format: `defaults.tools` and `agents.<name>.tools` accepted `dynamic_workflow` (optionally with an
-#   `allowed_tools` override restricting participant tools under the deleted Dynamic Workflows engine).
-# Last legacy release: v2026.11.590; replacement: unreleased; aliases `dynamic_workflow` to `workflow` and deletes
-#   the old Dynamic Workflows engine.
-# Handling: Canonicalize `dynamic_workflow` to `workflow` via TOOL_ALIASES, strip `allowed_tools` from entries
-#   authored under the legacy alias, and log one concise deprecation warning per config load.
-# Coverage: tests/test_dynamic_workflow_alias.py::test_dynamic_workflow_bare_agent_and_defaults_alias_with_warning,
-#   tests/test_dynamic_workflow_alias.py::test_dynamic_workflow_strips_allowed_tools_and_warns,
-#   tests/test_dynamic_workflow_alias.py::test_dynamic_workflow_deduplicates_with_workflow.
-def strip_legacy_dynamic_workflow_overrides(
-    tool_name: str,
-    overrides: dict[str, object],
-) -> tuple[dict[str, object], bool]:
-    """Strip retired `allowed_tools` from entries authored as `dynamic_workflow`."""
-    if tool_name != "dynamic_workflow" or "allowed_tools" not in overrides:
-        return overrides, False
-    return {key: value for key, value in overrides.items() if key != "allowed_tools"}, True
-
-
-def dynamic_workflow_deprecation_warning(*, ignored_allowed_tools: bool) -> str:
-    """Return the one-line deprecation warning for configs that still name `dynamic_workflow`."""
-    if ignored_allowed_tools:
-        return (
-            "Tool 'dynamic_workflow' is deprecated and now aliases 'workflow' "
-            "(ignoring 'allowed_tools' because a workflow inherits its caller's tools); "
-            "rename it to 'workflow' in your config."
-        )
-    return "Tool 'dynamic_workflow' is deprecated and now aliases 'workflow'; rename it to 'workflow' in your config."

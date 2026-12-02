@@ -8,16 +8,19 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
 from mindroom.agent_loop.helper import complete_prompt
-from mindroom.ai_policy import AIPolicyError, require_tags_allowed
+from mindroom.ai_policy import AIPolicyError, entity_ai_policy_scope, require_tags_allowed
 from mindroom.attachments.storage import register_audio_attachment
-from mindroom.authorization import responder_candidate_entities_from_cached_room
+from mindroom.authorization import (
+    classify_responder_candidates_from_cached_room,
+    responder_candidate_entities_from_cached_room,
+)
 from mindroom.config.voice import normalize_speech_base_url
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
@@ -27,6 +30,7 @@ from mindroom.constants import (
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_TRANSCRIPT_KEY,
 )
+from mindroom.contacts.turns import contact_admission
 from mindroom.credentials.sync import resolve_speech_api_key
 from mindroom.dispatch_source import VOICE_SOURCE_KIND
 from mindroom.entity_resolution import EntityIdentityRegistry, entity_identity_registry
@@ -44,10 +48,12 @@ from mindroom.matrix.media import (
     media_mime_type,
 )
 from mindroom.matrix.mentions import format_message_with_mentions, resolve_entity_name_for_mention_localpart
+from mindroom.matrix.room_membership import cached_joined_member_ids
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.providers import registry as provider_registry
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     import nio
@@ -264,7 +270,8 @@ async def prepare_voice_message(
     membership_index: AgentReplyMembershipIndex,
 ) -> _PreparedVoiceMessage | None:
     """Download/register audio and normalize it into a synthetic text event."""
-    require_voice_message_stt_allowed(config)
+    with room_voice_ai_policy_scope(room, event.sender, config, runtime_paths, membership_index):
+        require_voice_message_stt_allowed(config)
     normalized = await _normalize_voice_message(
         client,
         storage_path,
@@ -303,9 +310,11 @@ async def prepare_raw_voice_fallback_message(
     *,
     runtime_paths: RuntimePaths,
     thread_id: str | None,
+    membership_index: AgentReplyMembershipIndex,
 ) -> _PreparedVoiceMessage:
     """Download/register audio and build a fallback text event without STT."""
-    require_voice_message_stt_allowed(config)
+    with room_voice_ai_policy_scope(room, event.sender, config, runtime_paths, membership_index):
+        require_voice_message_stt_allowed(config)
     attachment_id = None
     try:
         async with asyncio.timeout(_VOICE_NORMALIZATION_TOTAL_TIMEOUT_SECONDS):
@@ -389,6 +398,47 @@ def _build_prepared_voice_message(
     )
 
 
+@contextmanager
+def room_voice_ai_policy_scope(
+    room: nio.MatrixRoom,
+    sender_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+) -> Iterator[None]:
+    """Intersect allowed, pending, and contact-admitted responders' trust zones for enabled inbound voice."""
+    with ExitStack() as stack:
+        if config.voice.enabled:
+            candidates = classify_responder_candidates_from_cached_room(
+                room,
+                sender_id,
+                config,
+                runtime_paths,
+                membership_index,
+            )
+            registry = entity_identity_registry(config, runtime_paths)
+            responders = (*candidates.allowed, *candidates.pending)
+            for responder in responders:
+                entity = registry.current_entity_name_for_user_id(responder.full_id, include_router=False)
+                if entity is not None:
+                    stack.enter_context(entity_ai_policy_scope(config, entity))
+            # A contact can start a turn as the personal agent's owner without a direct access grant.
+            for user_id in sorted(cached_joined_member_ids(room).difference(r.full_id for r in responders)):
+                entity = registry.current_entity_name_for_user_id(user_id, include_router=False)
+                if entity is None or entity not in config.agents:
+                    continue
+                admission = contact_admission(
+                    config,
+                    runtime_paths,
+                    room_id=room.room_id,
+                    agent_name=entity,
+                    sender_ids=(sender_id,),
+                )
+                if admission is not None and admission.requester_id is not None:
+                    stack.enter_context(entity_ai_policy_scope(config, entity))
+        yield
+
+
 async def _handle_voice_message(
     client: nio.AsyncClient,
     room: nio.MatrixRoom,
@@ -422,19 +472,6 @@ async def _handle_voice_message(
             logger.error("Failed to download audio file")
             return None
 
-        # Transcribe the audio
-        transcription = await _transcribe_audio(
-            voice_audio.content,
-            config,
-            runtime_paths,
-            mime_type=voice_audio.mime_type,
-        )
-        if not transcription:
-            logger.warning("Failed to transcribe audio or empty transcription")
-            return None
-
-        logger.info("voice_transcription_received", transcription=transcription)
-
         available_agent_names, available_team_names = _get_available_entities_for_sender(
             room,
             event.sender,
@@ -443,14 +480,28 @@ async def _handle_voice_message(
             membership_index,
         )
 
-        # Normalize mentions and light ASR errors without inventing commands
-        formatted_message = await _process_transcription(
-            transcription,
-            config,
-            runtime_paths,
-            available_agent_names=available_agent_names,
-            available_team_names=available_team_names,
-        )
+        with room_voice_ai_policy_scope(room, event.sender, config, runtime_paths, membership_index):
+            # Transcribe the audio
+            transcription = await _transcribe_audio(
+                voice_audio.content,
+                config,
+                runtime_paths,
+                mime_type=voice_audio.mime_type,
+            )
+            if not transcription:
+                logger.warning("Failed to transcribe audio or empty transcription")
+                return None
+
+            logger.info("voice_transcription_received", transcription=transcription)
+
+            # Normalize mentions and light ASR errors without inventing commands
+            formatted_message = await _process_transcription(
+                transcription,
+                config,
+                runtime_paths,
+                available_agent_names=available_agent_names,
+                available_team_names=available_team_names,
+            )
 
         logger.info("voice_message_formatted", formatted_message=formatted_message)
 
