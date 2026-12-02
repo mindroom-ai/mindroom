@@ -29,6 +29,9 @@ class AuditEntry(TypedDict):
     arguments: JSONObject
     error: str | None
     readback_incident_ids: NotRequired[list[str]]
+    next_cursor: NotRequired[str | None]
+    page_size: NotRequired[int]
+    deployment_ids: NotRequired[list[str]]
 
 
 Tier = Literal["all", "critical", "standard", "internal"]
@@ -129,7 +132,7 @@ for i, sid in enumerate(SERVICES, 1):
                     "deployed_at": f"2026-11-{8 + j * 5:02d}T{i % 24:02d}:{j:02d}:00Z",
                     "status": "canary" if bad else "completed",
                     "canary_delta_err_pct": 3.75 if bad else round(((i + j) % 18 - 5) * 0.09, 2),
-                }
+                },
             )
 DEPLOYMENTS.sort(key=lambda d: d["deployed_at"], reverse=True)
 BAD_DEPLOY = next(d for d in DEPLOYMENTS if d["service_id"] == BAD_SERVICE and d["status"] == "canary")
@@ -302,13 +305,20 @@ def _save() -> None:
         tmp.replace(_state_file)
 
 
-def _audit(name: str, arguments: dict[str, Any], error: str | None, readbacks: list[str] | None = None) -> None:
-    if _state_file is not None:
-        entry: AuditEntry = {"tool": name, "arguments": arguments, "error": error}
-        if readbacks:
+def _audit(name: str, arguments: JSONObject, error: str | None, result: object = None) -> None:
+    if _state_file is None:
+        return
+    entry: AuditEntry = {"tool": name, "arguments": arguments, "error": error}
+    if error is None:
+        if readbacks := _readbacks(name, arguments, result):
             entry["readback_incident_ids"] = readbacks
-        with trace_path(_state_file).open("a", encoding="utf-8") as file:
-            file.write(json.dumps(entry) + "\n")
+        if name == "list_incidents" and isinstance(result, Page):
+            entry["next_cursor"] = result.next_cursor
+            entry["page_size"] = len(result.items)
+        elif name == "list_deployments" and isinstance(result, dict):
+            entry["deployment_ids"] = [row["deploy_id"] for row in result["items"]]
+    with trace_path(_state_file).open("a", encoding="utf-8") as file:
+        file.write(json.dumps(entry) + "\n")
 
 
 def ops_tool[**P, R](*, structured: bool = True) -> Callable[[Callable[P, R]], Callable[P, R]]:
@@ -324,7 +334,7 @@ def ops_tool[**P, R](*, structured: bool = True) -> Callable[[Callable[P, R]], C
                 _audit(name, arguments, str(exc))
                 # MCP 2.x hides unexpected exception messages. These synthetic faults are intentional.
                 raise ToolError(str(exc)) from exc
-            _audit(name, arguments, None, _readbacks(name, arguments, result))
+            _audit(name, arguments, None, result)
             return result
 
         name = execute.__name__
@@ -386,7 +396,10 @@ def get_service_metrics(service_id: str, window: Literal["1h", "24h", "7d"] = "2
 
 @ops_tool()
 def list_deployments(
-    service_id: str | None = None, env: Stage = "prod", limit: int = 20, cursor: str | None = None
+    service_id: str | None = None,
+    env: Stage = "prod",
+    limit: int = 20,
+    cursor: str | None = None,
 ) -> dict[str, Any]:
     """List deployments newest first, including status, timestamp, SHA and canary error-rate change."""
     if service_id is not None:
@@ -565,7 +578,9 @@ def list_cost_records(month: str, cursor: str | None = None, limit: int = 25) ->
 
 @ops_tool()
 def create_budget_alert(
-    team: str, threshold_pct: int, channel: Literal["slack", "pagerduty", "email"]
+    team: str,
+    threshold_pct: int,
+    channel: Literal["slack", "pagerduty", "email"],
 ) -> dict[str, Any]:
     """Create a team budget threshold alert on the specified delivery channel."""
     _require(QUOTAS, team, "team")
@@ -588,7 +603,9 @@ def list_oncall_schedules() -> dict[str, Any]:
 def list_runbooks(tag: str | None = None) -> dict[str, Any]:
     """Find runbook IDs by covered error code or by optional domain tag."""
     return {
-        "items": [{k: v for k, v in rb.items() if k != "steps"} for rb in RUNBOOKS.values() if tag in (None, rb["tag"])]
+        "items": [
+            {k: v for k, v in rb.items() if k != "steps"} for rb in RUNBOOKS.values() if tag in (None, rb["tag"])
+        ],
     }
 
 
@@ -600,7 +617,9 @@ def get_runbook(runbook_id: str) -> dict[str, Any]:
 
 @ops_tool()
 def send_ops_notification(
-    channel: str, severity: Literal["info", "warning", "critical"], message: str
+    channel: str,
+    severity: Literal["info", "warning", "critical"],
+    message: str,
 ) -> dict[str, Any]:
     """Send a simulated notification to a named ops channel; return the stored notification."""
     row = {"channel": channel, "severity": severity, "message": message}
@@ -619,7 +638,9 @@ def compute_ground_truth() -> dict[str, tuple[JSONObject, JSONObject]]:
         return m["error_rate_pct"] - m["baseline_error_rate_pct"]
 
     ranked = sorted(
-        (metrics(sid, "24h") for sid, s in SERVICES.items() if s["tier"] == "critical"), key=delta, reverse=True
+        (metrics(sid, "24h") for sid, s in SERVICES.items() if s["tier"] == "critical"),
+        key=delta,
+        reverse=True,
     )[:3]
     regressions = []
     for metric in ranked:
@@ -701,7 +722,7 @@ def compute_ground_truth() -> dict[str, tuple[JSONObject, JSONObject]]:
                         "channel": channel,
                         "severity": "warning",
                         "message": f"Mitigated {BAD_INCIDENT} after {deploy_id}.",
-                    }
+                    },
                 ],
             },
         ),

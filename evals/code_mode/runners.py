@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import os
 import re
 import shlex
@@ -18,7 +17,6 @@ import time
 from collections import Counter
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -49,7 +47,6 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[2]
 OPS = Path(__file__).with_name("ops_mcp_server.py").resolve()
 SCRATCH_PREFIX = "mindroom-code-mode-eval-"
-PI_CWD = Path(tempfile.gettempdir()) / "mindroom-code-mode-eval-pi-cwd"
 MINDROOM_ARMS = ("mindroom_monty", "mindroom_monty_only", "mindroom_minimal", "mindroom_cli", "mindroom_direct")
 ARMS = (*MINDROOM_ARMS, "pi_codemode")
 CLI_ARMS = ("mindroom_minimal", "mindroom_cli")
@@ -119,141 +116,6 @@ class RunResult:
         self.total_tokens = self.input_tokens + self.cache_write_tokens + self.cache_read_tokens + self.output_tokens
 
 
-def _text(message: JSONObject) -> str:
-    return "".join(block["text"] for block in message.get("content", []) if block.get("type") == "text")
-
-
-def _pi_timestamp(event: JSONObject) -> float | None:
-    if isinstance(value := event.get("timestampMs"), (int, float)) and math.isfinite(value):
-        return value / 1000
-    if isinstance(value := event.get("timestamp"), (int, float)) and math.isfinite(value):
-        return value / 1000 if abs(value) >= 1e11 else float(value)  # JS epoch ms vs. epoch seconds.
-    if isinstance(value, str):
-        with suppress(ValueError, OSError, OverflowError):
-            return datetime.fromisoformat(value).timestamp()
-    return None
-
-
-class PiJSONL:
-    """Incremental Pi 1.7.0 JSON-mode parser using LF-only framing and final event counters."""
-
-    def __init__(self, result: RunResult) -> None:
-        self.result = result
-        self.final_text = ""
-        self._pending = b""
-        self._started: dict[str, Any] = {}
-        self._finished: dict[str, JSONObject] = {}
-        self._nested_ids: set[str] = set()
-        self._parse_error: str | None = None
-        self._seen_assistant = False
-        self._agent_start: float | None = None
-
-    def feed(self, data: bytes) -> None:
-        """Consume a possibly incomplete chunk of JSON Lines output."""
-        *lines, self._pending = (self._pending + data).split(b"\n")
-        for line in lines:
-            self._line(line)
-
-    def _line(self, line: bytes) -> None:
-        if not line.strip():
-            return
-        try:
-            self._event(json.loads(line.decode("utf-8")))
-        except (ValueError, KeyError, TypeError, AttributeError) as exc:
-            self._parse_error = self._parse_error or f"Invalid Pi JSONL record: {exc}"
-
-    def _event(self, event: JSONObject) -> None:
-        kind = event["type"]
-        result = self.result
-        if kind == "agent_start":
-            self._agent_start = self._agent_start or _pi_timestamp(event)
-        elif kind == "agent_settled":
-            ended = _pi_timestamp(event)
-            if self._agent_start is not None and ended is not None and ended >= self._agent_start:
-                result.loop_elapsed_s = ended - self._agent_start
-            if event.get("aborted"):
-                result.error = result.error or "Pi aborted"
-        elif kind == "turn_end":
-            result.turns += 1
-            for message in event.get("toolResults", []):
-                self._tool(message, message)
-        elif kind == "message_end":
-            self._message_end(event["message"])
-        elif kind == "tool_execution_start":
-            self._started[event["toolCallId"]] = event.get("args")
-        elif kind == "tool_execution_end":
-            self._tool(event, event.get("result") or {})
-
-    def _message_end(self, message: JSONObject) -> None:
-        if message.get("role") == "toolResult":
-            self._tool(message, message)
-        if message.get("role") != "assistant":
-            return
-        result = self.result
-        usage = message.get("usage") or {}
-        if not self._seen_assistant:
-            result.first_turn_input_tokens = (
-                sum((usage.get(k) or 0) for k in ("input", "cacheRead", "cacheWrite")) or None
-            )
-            self._seen_assistant = True
-        if usage:
-            for key in ("input", "output", "cacheRead", "cacheWrite", "totalTokens"):
-                result.raw_usage[key] = result.raw_usage.get(key, 0) + (usage.get(key) or 0)
-            # Pi's cost.total prefers OpenRouter's reported cost when available.
-            if (cost := (usage.get("cost") or {}).get("total")) is not None:
-                result.cost_usd = (result.cost_usd or 0.0) + cost
-        self.final_text = _text(message)
-        if message.get("stopReason") in ("error", "aborted"):
-            result.error = message.get("errorMessage") or message["stopReason"]
-        else:
-            result.error = None  # Pi may recover via its built-in retry.
-
-    def _tool(self, event: JSONObject, outcome: JSONObject) -> None:
-        call_id = event["toolCallId"]
-        name = event["toolName"]
-        # A result can appear in tool_execution_end, message_end, and turn_end; count only once.
-        entry = self._finished.setdefault(call_id, {"source": "agent", "id": call_id, "tool": name})
-        entry["is_error"] = bool(entry.get("is_error") or event.get("isError") or outcome.get("isError"))
-        if name == "codemode":
-            calls = (outcome.get("details") or {}).get("calls")
-            if isinstance(calls, list):
-                entry["nested"] = calls
-                self._nested_ids.update(call["id"] for call in calls if isinstance(call.get("id"), str))
-            # Compatibility with a result whose details were stripped by the transport, or failed before dispatch.
-            if not entry["is_error"]:
-                entry["is_error"] = _text(outcome).startswith(("Script failed\n", "Script error:\n"))
-        if entry["is_error"] and (text := _text(outcome)):
-            entry["result_preview"] = text[:600]
-        if "durationMs" in event:
-            entry["duration_ms"] = event["durationMs"]
-
-    def finish(self) -> None:
-        """Drain the final line and consolidate usage, calls, and errors."""
-        if self._pending:
-            self._line(self._pending)
-            self._pending = b""
-        result = self.result
-        for call_id, entry in self._finished.items():
-            if call_id in self._nested_ids:  # Already represented in the script's authoritative details.calls.
-                continue
-            if call_id in self._started:
-                entry["arguments"] = self._started[call_id]
-            result.call_trace.append(entry)
-            result.top_level_tool_calls += 1
-            if entry["tool"] == "codemode":
-                calls = entry.get("nested", [])
-                result.code_mode_calls += 1
-                result.script_errors += entry["is_error"]
-                result.nested_tool_calls += len(calls)
-        result.input_tokens = result.raw_usage.get("input", 0)
-        result.output_tokens = result.raw_usage.get("output", 0)
-        result.cache_read_tokens = result.raw_usage.get("cacheRead", 0)
-        result.cache_write_tokens = result.raw_usage.get("cacheWrite", 0)
-        result.set_total()
-        _count_tool_errors(result, [])
-        result.error = result.error or self._parse_error
-
-
 def _outcome(result: RunResult, final_text: str, state_file: Path, entries: list[AuditEntry]) -> None:
     state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
     result.final_text_preview = final_text[:1600]
@@ -320,6 +182,7 @@ def _isolated_process_options(directory: Path, cwd: Path | None = None) -> dict[
     process_variables.update(
         HOME=str(directory),
         TMPDIR=str(directory),
+        MINDROOM_NO_AUTO_INSTALL_TOOLS="1",
         PYTHONDONTWRITEBYTECODE="1",
         PYTHONPATH=os.pathsep.join((str(ROOT), str(ROOT / "src"))),
     )
@@ -344,7 +207,12 @@ def _process_group_signal(proc: asyncio.subprocess.Process, sig: signal.Signals)
 
 
 async def _subprocess(
-    command: list[str], directory: Path, timeout_s: float, consume: Callable[[bytes], None], *, cwd: Path | None = None
+    command: list[str],
+    directory: Path,
+    timeout_s: float,
+    consume: Callable[[bytes], None],
+    *,
+    cwd: Path | None = None,
 ) -> tuple[int | None, str, bool, float]:
     """Consume both pipes while running, and reap the process group on deadline or caller cancellation."""
     started = time.monotonic()
@@ -379,70 +247,6 @@ async def _subprocess(
                 with suppress(asyncio.CancelledError):
                     await readers
     return proc.returncode, stderr.decode("utf-8", errors="replace").strip(), timed_out, runtime_s
-
-
-async def run_pi_codemode(spec: RunSpec, directory: Path, result: RunResult) -> None:
-    """Run Pi with its built-in MCP and Code Mode extensions only."""
-    state_file = directory / "ops-state.json"
-    agent_dir = directory / "pi-agent"
-    agent_dir.mkdir()
-    (agent_dir / "mcp.json").write_text(
-        json.dumps(
-            {
-                "mcpServers": {
-                    "ops": {
-                        "command": spec.python_bin,
-                        "args": ["-B", str(OPS), "--state-file", str(state_file)],
-                        "exposure": "codemode",
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    cmd = [
-        spec.pi_bin,
-        "--mode",
-        "json",
-        "-p",
-        "--provider",
-        "openrouter",
-        "--model",
-        spec.model,
-        "--thinking",
-        spec.thinking,
-        "--agent-dir",
-        str(agent_dir),
-        "--append-system-prompt",
-        SHARED_PROMPT,
-        "--no-session",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--no-themes",
-        "--no-context-files",
-        "--no-builtin-tools",
-        "--no-extensions",
-        "-e",
-        "builtin:mcp",
-        "-e",
-        "builtin:codemode",
-        "--",
-        TASKS_BY_ID[spec.task_id].prompt,
-    ]
-    parser = PiJSONL(result)
-    PI_CWD.mkdir(mode=0o700, exist_ok=True)
-    if PI_CWD.is_symlink() or PI_CWD.resolve().is_relative_to(ROOT):
-        msg = "The Pi working directory must be outside the checkout and must not be a symlink"
-        raise ValueError(msg)
-    code, stderr, timed_out, runtime_s = await _subprocess(cmd, directory, spec.timeout_s, parser.feed, cwd=PI_CWD)
-    parser.finish()
-    if result.loop_elapsed_s is None:
-        result.loop_elapsed_s = runtime_s
-    if timed_out:
-        result.error = f"Timed out after {spec.timeout_s:g}s"
-    elif code:
-        result.error = result.error or f"Pi exited {code}: {stderr[-1200:]}"
-    _outcome(result, parser.final_text, state_file, _audit(result, state_file))
 
 
 @asynccontextmanager
@@ -493,7 +297,9 @@ def _cli_python_calls(command: str | list[str]) -> tuple[int, int]:
     executions = help_calls = 0
     boundaries = frozenset(";&|()\n")
     lexer = shlex.shlex(
-        shlex.join(command) if isinstance(command, list) else command, posix=True, punctuation_chars=";&|()<>\n"
+        shlex.join(command) if isinstance(command, list) else command,
+        posix=True,
+        punctuation_chars=";&|()<>\n",
     )
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
@@ -522,10 +328,23 @@ def _cli_python_calls(command: str | list[str]) -> tuple[int, int]:
     return executions, help_calls
 
 
-def _mindroom_metrics(result: RunResult, turn: TurnResult, records: list[AnyRunRecord], metadata: JSONObject) -> None:
-    usage = metadata.get("usage", {})
-    if not usage and turn.completed is not None and turn.completed.usage is not None:
-        usage = turn.completed.usage.tokens.to_dict()
+def _mindroom_metrics(
+    result: RunResult,
+    turn: TurnResult | None,
+    records: list[AnyRunRecord],
+    metadata: JSONObject,
+) -> None:
+    from mindroom.llm.usage import TokenCounts
+
+    completed = turn.completed if turn is not None else None
+    usage = metadata.get("usage")
+    if not usage:
+        counts = (
+            completed.usage.tokens
+            if completed is not None and completed.usage is not None
+            else sum((record.metrics.tokens for record in records if record.metrics is not None), TokenCounts())
+        )
+        usage = counts.to_dict()
     result.raw_usage = usage
     result.cache_read_tokens = usage.get("cache_read_tokens", 0)
     result.cache_write_tokens = usage.get("cache_write_tokens", 0)
@@ -541,12 +360,12 @@ def _mindroom_metrics(result: RunResult, turn: TurnResult, records: list[AnyRunR
         result.first_turn_input_tokens = assistants[0].metrics.tokens.input_tokens or None
     result.nested_tool_calls = sum(record.nested_tool_calls for record in records)
     tools = [tool for record in records for tool in (record.tools or ())]
-    if not records and turn.completed:
-        tools = list(turn.completed.tool_executions)
+    if not records and completed:
+        tools = list(completed.tool_executions)
     _mindroom_tool_metrics(result, tools)
-    if result.arm in CLI_ARMS and turn.completed:
+    if result.arm in CLI_ARMS and completed:
         # Shell CLI dispatch is recorded in the reply trace, not as an extra model tool message.
-        nested = [call for call in turn.completed.completed_tools if call.parent_bash_call_id]
+        nested = [call for call in completed.completed_tools if call.parent_bash_call_id]
         result.nested_tool_calls = max(result.nested_tool_calls, len(nested))
         result.call_trace.extend(
             {
@@ -593,7 +412,7 @@ def _mindroom_tool_metrics(result: RunResult, tools: list[ToolExecution]) -> Non
                 "is_script": script,
                 **({"nested_errors": dict(nested_errors)} if nested_errors else {}),
                 **({"result_preview": preview} if preview else {}),
-            }
+            },
         )
 
 
@@ -619,6 +438,9 @@ def _measure_mindroom_loop(result: RunResult) -> Iterator[None]:
         resumed: Sequence[RunRequirement] | None = None,
         nested_host: NestedToolHost | None = None,
     ) -> AsyncIterator[LoopEvent]:
+        if result.arm in ("mindroom_monty", "mindroom_monty_only") and "code_mode" not in tools.functions:
+            msg = "Code Mode tool was not built; install mindroom[code_mode]"
+            raise RuntimeError(msg)
         if result.arm == "mindroom_monty_only":
             # Keep the original NestedToolHost (which owns the full, connected toolkit catalog).
             # Strip both declarations and native dispatch; hidden tools can only be called through Monty.
@@ -646,6 +468,10 @@ def _measure_mindroom_loop(result: RunResult) -> Iterator[None]:
             async with closing_async_stream(stream):
                 async for event in stream:
                     yield event
+        except (asyncio.CancelledError, GeneratorExit):
+            # Read the live record before turn cancellation exits without final usage metadata.
+            _mindroom_metrics(result, None, [replace(record, messages=messages)], {})
+            raise
         finally:
             result.loop_elapsed_s = (result.loop_elapsed_s or 0.0) + (time.monotonic() - started)
 
@@ -673,9 +499,15 @@ async def _mindroom_turn(spec: RunSpec, state_file: Path, result: RunResult) -> 
     runtime_vars = {
         key: os.environ[key] for key in ("OPENROUTER_API_KEY", "PATH", "HOME", "TMPDIR") if key in os.environ
     }
-    runtime_vars.update(MATRIX_HOMESERVER="https://example.test", MATRIX_SERVER_NAME="example.test")
+    runtime_vars.update(
+        MATRIX_HOMESERVER="https://example.test",
+        MATRIX_SERVER_NAME="example.test",
+        MINDROOM_NO_AUTO_INSTALL_TOOLS="1",
+    )
     paths = resolve_runtime_paths(
-        config_path=directory / "config.yaml", storage_path=directory / "storage", process_env=runtime_vars
+        config_path=directory / "config.yaml",
+        storage_path=directory / "storage",
+        process_env=runtime_vars,
     )
     cli = spec.arm in CLI_ARMS
     minimal = spec.arm == "mindroom_minimal"
@@ -710,14 +542,14 @@ async def _mindroom_turn(spec: RunSpec, state_file: Path, result: RunResult) -> 
                     "display_name": "Ops benchmark",
                     "tools": tools,
                     "minimal_instructions" if minimal else "instructions": instructions,
-                }
+                },
             },
             "mcp_servers": {
                 "ops": {
                     "transport": "stdio",
                     "command": sys.executable,
                     "args": ["-B", str(OPS), "--state-file", str(state_file)],
-                }
+                },
             },
         },
         paths,
@@ -769,11 +601,9 @@ async def _mindroom_turn(spec: RunSpec, state_file: Path, result: RunResult) -> 
             with mcp_server_manager_scope(manager), tool_runtime_context(runtime), _measure_mindroom_loop(result):
                 turn = await ai.ai_response(ctx, paths, config)
             metadata = turn.run_metadata.get(AI_RUN_METADATA_KEY, {})
-            # CompletedAttempt has tool_executions/usage, not a record. Read authoritative stored run(s) for turns
-            # and Monty's nested_tool_calls; this is a brand-new session for each benchmark cell.
+            # This is a brand-new session for each cell; use its stored runs for turns and nested tool counts.
             store = create_session_storage("bench", config, paths, execution_identity=ctx.execution_identity)
-            records = store.list_runs(target.session_id)
-            _mindroom_metrics(result, turn, records, metadata)
+            _mindroom_metrics(result, turn, store.list_runs(target.session_id), metadata)
             if metadata.get("status") != "completed":
                 result.error = f"MindRoom {metadata.get('status', 'did not complete')}: {turn.text[:600]}"
             return turn.text
@@ -796,7 +626,7 @@ async def run_single_mindroom(spec: RunSpec, directory: Path) -> RunResult:
     return result
 
 
-async def run_arm(spec: RunSpec) -> RunResult:
+async def run_arm(spec: RunSpec, *, pi_cwd: Path | None = None) -> RunResult:
     """Run one isolated benchmark cell, preserving metrics available even when the answer fails."""
     started = time.monotonic()
     result = RunResult(spec.task_id, spec.arm, spec.model, seed=spec.seed)
@@ -807,7 +637,9 @@ async def run_arm(spec: RunSpec) -> RunResult:
         directory = Path(scratch)
         try:
             if spec.arm == "pi_codemode":
-                await run_pi_codemode(spec, directory, result)
+                from .pi import run_pi_codemode  # Avoid a cycle with the shared runner helpers.
+
+                await run_pi_codemode(spec, directory, result, cwd=pi_cwd)
             else:
                 cmd = [
                     spec.python_bin,
@@ -817,7 +649,8 @@ async def run_arm(spec: RunSpec) -> RunResult:
                     "--internal-mindroom-run",
                     json.dumps(asdict(spec)),
                 ]
-                code, stderr, timed_out, _ = await _subprocess(cmd, directory, spec.timeout_s, lambda _: None)
+                # Let the worker cancel its own turn, persist partial metrics, and exit first.
+                code, stderr, timed_out, _ = await _subprocess(cmd, directory, spec.timeout_s + 5.0, lambda _: None)
                 worker_result = directory / "result.json"
                 if worker_result.exists():
                     result = RunResult(**json.loads(worker_result.read_text(encoding="utf-8")))

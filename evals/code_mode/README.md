@@ -1,11 +1,13 @@
 # Code Mode A/B Eval
 
-Compare tool-use strategies against the same deterministic 22-tool stdio MCP server. Eight synthetic ops tasks cover fan-out, cursor pagination, discovery, mixed structured/text responses, partial failure and retry, bulk updates, large logs, and a write/read-back/notify flow. Every task checks the answer and exact final state; the retry and write/read-back tasks also verify procedure from the server audit log.
+Compare tool-use strategies against the same deterministic 22-tool stdio MCP server.
+Eight synthetic ops tasks cover fan-out, cursor pagination, discovery, mixed structured/text responses, partial failure and retry, bulk updates, large logs, and a write/read-back/notify flow.
+Every task checks the answer and exact final state; the pagination, retry, and write/read-back tasks also verify procedure from the server audit log.
 
 The default is all five MindRoom arms:
 
 - `mindroom_monty`: native Monty Code Mode with a deferred MCP catalog.
-- `mindroom_monty_only`: only the `code_mode` tool is offered; the MCP catalog is available inside Monty.
+- `mindroom_monty_only`: a synthetic loop-boundary arm modeling Code Mode-only exposure until config-level `defer: "code_mode"` lands; the MCP catalog is available inside Monty but not offered directly.
 - `mindroom_minimal`: minimal mode exposes Bash with `mindroom-agent python` for programmatic MCP calls.
 - `mindroom_cli`: standard mode exposes shell and deferred MCP tools, including the CLI bridge.
 - `mindroom_direct`: MCP tools are offered directly, without Code Mode or shell.
@@ -30,4 +32,4 @@ OPENROUTER_API_KEY=... uv run --extra code_mode python -m evals.code_mode.run \
   --arms pi_codemode,mindroom_monty --pi-bin /path/to/pi
 ```
 
-Markdown is printed to stdout. Files are written only when `--json-out` or `--md-out` is passed. Keep raw JSON reports and call traces out of git. The MCP server can also be run directly with `python -B -m evals.code_mode.ops_mcp_server --state-file /tmp/ops-state.json`.
+Markdown is printed to stdout and progress goes to stderr. Files are written only when `--json-out` or `--md-out` is passed. Keep raw JSON reports and call traces out of git. The MCP server can also be run directly with `python -B -m evals.code_mode.ops_mcp_server --state-file /tmp/ops-state.json`.

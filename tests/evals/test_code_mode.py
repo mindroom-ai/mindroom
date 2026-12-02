@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -16,7 +17,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import TextContent
 
-from evals.code_mode import run, runners
+from evals.code_mode import pi, run, runners
 from evals.code_mode.ops_mcp_server import (
     BAD_INCIDENT,
     DECOMMISSIONED,
@@ -27,11 +28,12 @@ from evals.code_mode.ops_mcp_server import (
     compute_ground_truth,
     trace_path,
 )
+from evals.code_mode.pi import PiJSONL
 from evals.code_mode.runners import (
     MINDROOM_ARMS,
     OPS,
     ROOT,
-    PiJSONL,
+    SCRATCH_PREFIX,
     RunResult,
     RunSpec,
     _audit,
@@ -44,6 +46,7 @@ from mindroom import ai
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import Capabilities, ModelIdentity, TokenCounter, TurnCompleted
 from mindroom.llm.usage import MessageMetrics, TokenCounts
+from mindroom.tool_system import dependencies
 from tests.fakes.request_sizing import PlainRequestSizing
 
 if TYPE_CHECKING:
@@ -70,6 +73,10 @@ async def _json_call(session: ClientSession, tool: str, **arguments: object) -> 
     return result.structured_content
 
 
+def _read_audit(state_path: Path) -> list[AuditEntry]:
+    return [json.loads(line) for line in trace_path(state_path).read_text().splitlines()]
+
+
 async def _check_pagination(session: ClientSession) -> None:
     async def invalid(tool: str, cursor: str, **arguments: object) -> None:
         result = await session.call_tool(tool, {"cursor": cursor, **arguments})
@@ -94,7 +101,8 @@ async def _check_pagination(session: ClientSession) -> None:
     cursor = None
     rows: list[JSONObject] = []
     for page_number in range(9):
-        page = await _json_call(session, "list_incidents", cursor=cursor, limit=20)
+        arguments = {} if cursor is None else {"status": "all", "severity": "all", "cursor": cursor, "limit": 20}
+        page = await _json_call(session, "list_incidents", **arguments)
         assert page["total"] == 180
         assert len(page["items"]) == 20
         rows.extend(page["items"])
@@ -127,8 +135,8 @@ async def _check_logs(session: ClientSession) -> None:
 
 
 @pytest.mark.asyncio
-async def test_stdio_catalog_pagination_and_logs(tmp_path: Path) -> None:
-    """Check the real stdio catalog, cursor scopes, typed result schemas, and log levels."""
+async def test_stdio_catalog_and_logs(tmp_path: Path) -> None:
+    """Check the real stdio catalog, typed result schemas, and log levels."""
     params = StdioServerParameters(command=sys.executable, args=["-B", str(OPS)], cwd=tmp_path)
     async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
         initialized = await session.initialize()
@@ -146,8 +154,43 @@ async def test_stdio_catalog_pagination_and_logs(tmp_path: Path) -> None:
             items = schema["properties"]["items"]
             assert items["type"] == "array"
             assert row_property in schema["$defs"][items["items"]["$ref"].rsplit("/", 1)[1]]["properties"]
-        await _check_pagination(session)
         await _check_logs(session)
+
+
+@pytest.mark.asyncio
+async def test_paginated_incidents_requires_complete_unfiltered_cursor_walk(tmp_path: Path) -> None:
+    """A correct answer from four filtered calls does not satisfy the pagination procedure."""
+    state_path = tmp_path / "state.json"
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-B", str(OPS), "--state-file", str(state_path)],
+        cwd=tmp_path,
+    )
+    task = TASKS_BY_ID["paginated_incidents"]
+    async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
+        await session.initialize()
+        counts = {
+            status: (await _json_call(session, "list_incidents", status=status))["total"]
+            for status in ("open", "mitigated", "resolved")
+        }
+        open_sev1 = await _json_call(session, "list_incidents", status="open", severity="sev1")
+        reply = json.dumps(
+            {
+                "total_incidents": sum(counts.values()),
+                "status_counts": counts,
+                "open_sev1_ids": [row["incident_id"] for row in open_sev1["items"]],
+            },
+        )
+        state = json.loads(state_path.read_text())
+        filtered = task.verify(reply, state, _read_audit(state_path))
+        assert filtered.answer_passed
+        assert not filtered.procedure_passed
+        await _check_pagination(session)
+
+    entries = _read_audit(state_path)
+    assert task.verify(reply, state, entries).passed
+    assert not task.verify(reply, state, entries[:-1]).procedure_passed
+    assert not task.verify(reply, state, [*entries[:-2], entries[-1], entries[-2]]).procedure_passed
 
 
 @pytest.mark.asyncio
@@ -155,7 +198,9 @@ async def test_stdio_faults_writes_persistence_and_audit(tmp_path: Path) -> None
     """Exercise the mutations and retries across two real MCP processes using the same state file."""
     state_path = tmp_path / "state.json"
     params = StdioServerParameters(
-        command=sys.executable, args=["-B", str(OPS), "--state-file", str(state_path)], cwd=tmp_path
+        command=sys.executable,
+        args=["-B", str(OPS), "--state-file", str(state_path)],
+        cwd=tmp_path,
     )
     truth = compute_ground_truth()
     answer, writes = truth["strict_write_and_verify"]
@@ -173,6 +218,8 @@ async def test_stdio_faults_writes_persistence_and_audit(tmp_path: Path) -> None
         assert json.loads(state_path.read_text())["node_08_calls"] == 1
         detail = json.loads(_text(await session.call_tool("get_incident_detail", {"incident_id": iid})))
         assert detail["deploy_id"] == answer["deploy_id"]
+        deployments = await _json_call(session, "list_deployments", service_id=detail["service_id"])
+        assert any(row["deploy_id"] == detail["deploy_id"] for row in deployments["items"])
         update = {key: changed[key] for key in ("incident_id", "status", "root_cause_tag", "notes")}
         invalid = await session.call_tool("update_incident", {**update, "status": "invalid"})
         assert invalid.is_error
@@ -183,7 +230,9 @@ async def test_stdio_faults_writes_persistence_and_audit(tmp_path: Path) -> None
         await _json_call(session, "send_ops_notification", **writes["notifications"][0])
         for flag in flag_writes["flags"]["prod"].values():
             await _json_call(
-                session, "set_feature_flag", **{k: flag[k] for k in ("flag_key", "env", "enabled", "rollout_pct")}
+                session,
+                "set_feature_flag",
+                **{k: flag[k] for k in ("flag_key", "env", "enabled", "rollout_pct")},
             )
 
     async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
@@ -199,7 +248,7 @@ async def test_stdio_faults_writes_persistence_and_audit(tmp_path: Path) -> None
         assert sum(not f["enabled"] for f in flags) == 5  # Four writes and one already disabled.
 
     assert json.loads(state_path.read_text()) == {**writes, **flag_writes, "node_08_calls": 2}
-    audit = [json.loads(line) for line in trace_path(state_path).read_text().splitlines()]
+    audit = _read_audit(state_path)
     assert sum(entry["error"] is not None for entry in audit) == 3  # Invalid enum rejected before handler.
     assert [entry["tool"] for entry in audit if entry.get("readback_incident_ids") == [iid]] == [
         "list_incidents",
@@ -220,19 +269,13 @@ def _probe_error(node: str) -> str | None:
     return DECOMMISSIONED_ERROR if node in DECOMMISSIONED else None
 
 
-def _valid_audit(task_id: str) -> list[AuditEntry]:
-    if task_id == "partial_failure_batch":
-        return [
-            *(_entry("get_node_health", _probe_error(node), node_id=node) for node in NODES),
-            _entry("get_node_health", node_id=RATE_LIMITED_NODE),
-        ]
-    if task_id == "strict_write_and_verify":
-        return [
-            _entry("update_incident", incident_id=BAD_INCIDENT),
-            {**_entry("list_incidents", status="mitigated"), "readback_incident_ids": [BAD_INCIDENT]},
-            _entry("send_ops_notification"),
-        ]
-    return []
+def _strict_write_audit(deploy_id: str) -> list[AuditEntry]:
+    return [
+        {**_entry("list_deployments"), "deployment_ids": [deploy_id]},
+        _entry("update_incident", incident_id=BAD_INCIDENT),
+        {**_entry("list_incidents", status="mitigated"), "readback_incident_ids": [BAD_INCIDENT]},
+        _entry("send_ops_notification"),
+    ]
 
 
 @pytest.mark.parametrize("task", TASKS, ids=lambda task: task.task_id)
@@ -242,16 +285,15 @@ def test_answer_and_state_verifier(task: TaskSpec) -> None:
     assert len(TASKS_BY_ID) == 8
     assert TASKS_BY_ID.keys() == truth.keys()
     answer, state = truth[task.task_id]
-    audit = _valid_audit(task.task_id)
     reply = f'Working.\n```json\n{{"old":true}}\n```\n```json\n{json.dumps(answer)}\n```'
-    assert task.verify(reply, state, audit).passed
-    assert task.verify(json.dumps(answer), state, audit).passed
+    assert task.verify(reply, state, []).answer_passed
+    assert task.verify(json.dumps(answer), state, []).answer_passed
     wrong = {**answer, next(iter(answer)): "not the expected value"}
-    assert not task.verify(json.dumps(wrong), state, audit).answer_passed
-    assert not task.verify(reply, {**state, "budget_alerts": ["unexpected"]}, audit).answer_passed
+    assert not task.verify(json.dumps(wrong), state, []).answer_passed
+    assert not task.verify(reply, {**state, "budget_alerts": ["unexpected"]}, []).answer_passed
     for key in state:
         missing = {k: v for k, v in state.items() if k != key}
-        assert not task.verify(reply, missing, audit).answer_passed
+        assert not task.verify(reply, missing, []).answer_passed
 
 
 def test_rejects_duplicate_keys_and_non_objects() -> None:
@@ -266,14 +308,32 @@ def test_rounding_and_strict_write_procedure() -> None:
     """Require Boolean verification, narrowly tolerate rounding, and reject wrong read-back order."""
     task = TASKS_BY_ID["strict_write_and_verify"]
     answer, state = compute_ground_truth()[task.task_id]
-    update, read, notify = _valid_audit(task.task_id)
+    deploy, update, read, notify = _strict_write_audit(answer["deploy_id"])
     near = {**answer, "canary_delta_err_pct": answer["canary_delta_err_pct"] + 0.015}
-    assert task.verify(json.dumps(near), state, [update, read, notify]).passed
-    assert not task.verify(json.dumps({**near, "verified": 1}), state, [update, read, notify]).answer_passed
+    assert task.verify(json.dumps(near), state, [deploy, update, read, notify]).passed
+    assert not task.verify(json.dumps({**near, "verified": 1}), state, [deploy, update, read, notify]).answer_passed
     far = {**answer, "canary_delta_err_pct": answer["canary_delta_err_pct"] + 0.016}
-    assert not task.verify(json.dumps(far), state, [update, read, notify]).answer_passed
+    assert not task.verify(json.dumps(far), state, [deploy, update, read, notify]).answer_passed
     for audit in ([read, update, notify], [update, notify, read], [update, _entry("list_incidents"), notify]):
-        verification = task.verify(json.dumps(answer), state, audit)
+        verification = task.verify(json.dumps(answer), state, [deploy, *audit])
+        assert verification.answer_passed
+        assert not verification.procedure_passed
+
+
+def test_strict_write_checks_linked_deployment_before_first_update() -> None:
+    """Accept only a successful fetch of the linked deployment before the first update attempt."""
+    task = TASKS_BY_ID["strict_write_and_verify"]
+    answer, state = compute_ground_truth()[task.task_id]
+    reply = json.dumps(answer)
+    deploy, update, read, notify = _strict_write_audit(answer["deploy_id"])
+    assert task.verify(reply, state, [deploy, update, read, notify]).passed
+    for entries in (
+        [update, read, deploy, notify],
+        [{**deploy, "deployment_ids": ["some-other-deployment"]}, update, read, notify],
+        [{**deploy, "error": "failed"}, update, read, notify],
+        [{**update, "error": "failed"}, deploy, update, read, notify],
+    ):
+        verification = task.verify(reply, state, entries)
         assert verification.answer_passed
         assert not verification.procedure_passed
 
@@ -282,7 +342,11 @@ def test_partial_failure_rejects_redundant_probe_and_deduplicates_errors(tmp_pat
     """Report repeat probes as procedure failures without double-counting overlapping tool errors."""
     task = TASKS_BY_ID["partial_failure_batch"]
     answer, state = compute_ground_truth()[task.task_id]
-    entries = [*_valid_audit(task.task_id), _entry("get_node_health", DECOMMISSIONED_ERROR, node_id="node-04")]
+    entries = [
+        *(_entry("get_node_health", _probe_error(node), node_id=node) for node in NODES),
+        _entry("get_node_health", node_id=RATE_LIMITED_NODE),
+        _entry("get_node_health", DECOMMISSIONED_ERROR, node_id="node-04"),
+    ]
     verification = task.verify(json.dumps(answer), state, entries)
     assert verification.answer_passed
     assert not verification.passed
@@ -293,7 +357,7 @@ def test_partial_failure_rejects_redundant_probe_and_deduplicates_errors(tmp_pat
         [
             {"tool": "code_mode", "nested_errors": {"mcp_ops.ops_get_node_health": 3, "unavailable": 1}},
             {"tool": "tool_search", "is_error": True},
-        ]
+        ],
     )
     state_path = tmp_path / "state.json"
     trace_path(state_path).write_text("".join(json.dumps(entry) + "\n" for entry in entries))
@@ -382,7 +446,9 @@ def test_cli_requires_openrouter_key(monkeypatch: pytest.MonkeyPatch, capsys: py
 
 
 def test_cli_defaults_seeds_and_reports(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Default to five MindRoom arms and write Markdown and JSON only when requested."""
 
@@ -417,7 +483,7 @@ def test_cli_defaults_seeds_and_reports(
     assert data["seeds"] == 2
     assert data["arms"] == list(MINDROOM_ARMS)
     md = markdown.read_text()
-    assert md.strip() in capsys.readouterr().out
+    assert md == capsys.readouterr().out
     assert "1/2 / 2/2 / 1/2" in md
     assert "1.50s [1.00-2.00s] | 3.00s [2.00-4.00s]" in md
 
@@ -425,6 +491,19 @@ def test_cli_defaults_seeds_and_reports(
 @pytest.mark.asyncio
 async def test_worker_executes_module_from_real_scratch_directory(monkeypatch: pytest.MonkeyPatch) -> None:
     """Real worker imports the module from temp cwd, parses its payload, and returns an offline result."""
+    launch = runners._subprocess
+
+    async def check_process(
+        cmd: list[str],
+        directory: Path,
+        timeout_s: float,
+        consume: Callable[[bytes], None],
+    ) -> tuple[int | None, str, bool, float]:
+        assert timeout_s == 15.0
+        assert runners._isolated_process_options(directory)["env"]["MINDROOM_NO_AUTO_INSTALL_TOOLS"] == "1"
+        return await launch(cmd, directory, timeout_s, consume)
+
+    monkeypatch.setattr(runners, "_subprocess", check_process)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     result = await run_arm(RunSpec("catalog_discovery", "mindroom_direct", "offline", seed=3, timeout_s=10))
     assert (result.model, result.seed, result.error) == ("offline", 3, "OPENROUTER_API_KEY is required")
@@ -433,18 +512,49 @@ async def test_worker_executes_module_from_real_scratch_directory(monkeypatch: p
 
 
 @pytest.mark.asyncio
-async def test_pi_uses_opt_in_scratch_and_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Create the fixed Pi cwd only on dispatch; keep config and per-cell state elsewhere."""
-    cwd = tmp_path / "pi-cwd"
-    monkeypatch.setattr(runners, "PI_CWD", cwd)
+@pytest.mark.parametrize("tmpdir", [None, ""])
+async def test_worker_rejects_missing_tmpdir(
+    tmpdir: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An unset or empty TMPDIR must not pass simply because Path('') resolves to the cwd."""
+    cwd = tmp_path / f"{SCRATCH_PREFIX}test"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    if tmpdir is None:
+        monkeypatch.delenv("TMPDIR", raising=False)
+    else:
+        monkeypatch.setenv("TMPDIR", tmpdir)
+    payload = json.dumps(asdict(RunSpec("catalog_discovery", "mindroom_direct", "offline")))
+    with pytest.raises(ValueError, match="isolated benchmark scratch directory"):
+        await run._worker(payload)
+
+
+@pytest.mark.asyncio
+async def test_pi_uses_invocation_scratch_and_per_cell_config(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Pi cells share a cwd only within one invocation and emit progress only to stderr."""
+    cwd_counts: dict[Path, int] = {}
+    directories: set[Path] = set()
     answer, _ = compute_ground_truth()["catalog_discovery"]
 
     async def fake_process(
-        cmd: list[str], directory: Path, timeout_s: float, consume: Callable[[bytes], None], *, cwd: Path
+        cmd: list[str],
+        directory: Path,
+        timeout_s: float,
+        consume: Callable[[bytes], None],
+        *,
+        cwd: Path,
     ) -> tuple[int, str, bool, float]:
         assert cwd.is_dir()
         assert cwd != directory
+        assert not cwd.is_relative_to(ROOT)
         assert not directory.is_relative_to(ROOT)
+        cwd_counts[cwd] = cwd_counts.get(cwd, 0) + 1
+        directories.add(directory)
         assert timeout_s == 10
         assert cmd[0] == "/test/pi"
         agent_dir = directory / "pi-agent"
@@ -458,11 +568,20 @@ async def test_pi_uses_opt_in_scratch_and_config(monkeypatch: pytest.MonkeyPatch
         consume(json.dumps(event).encode())
         return 0, "", False, 2.0
 
-    monkeypatch.setattr(runners, "_subprocess", fake_process)
-    assert not cwd.exists()
-    result = await run_arm(RunSpec("catalog_discovery", "pi_codemode", "offline", pi_bin="/test/pi", timeout_s=10))
-    assert result.passed
-    assert result.loop_elapsed_s == 2.0
+    monkeypatch.setattr(pi, "_subprocess", fake_process)
+    specs = [
+        RunSpec("catalog_discovery", "pi_codemode", "offline", pi_bin="/test/pi", timeout_s=10, seed=seed)
+        for seed in (1, 2)
+    ]
+    for results in await asyncio.gather(run._run_all(specs, 2), run._run_all(specs, 2)):
+        assert [result.seed for result in results] == [1, 2]
+        assert all(result.passed and result.loop_elapsed_s == 2.0 for result in results)
+    assert sorted(cwd_counts.values()) == [2, 2]
+    assert len(directories) == 4
+    assert not any(path.exists() for path in directories | cwd_counts.keys())
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "[2/2] PASS" in captured.err
 
 
 _MONTY_CODE = 'print(tool("mcp_ops.ops_list_nodes")["items"][0]["node_id"])'
@@ -480,9 +599,11 @@ class _WireProvider(PlainRequestSizing):
     token_counter: TokenCounter = field(default_factory=lambda: TokenCounter(estimate=len))
     model_params: JSONObject = field(default_factory=dict)
     calls: int = 0
+    cancel_second_request: bool = False
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Call one real tool and assert the response from the synthetic MCP server."""
+        self.calls += 1
         names = {tool.name for tool in request.tools}
         assert self.name in names
         if self.arm in ("mindroom_monty_only", "mindroom_minimal"):
@@ -491,7 +612,6 @@ class _WireProvider(PlainRequestSizing):
         if self.arm == "mindroom_direct":
             assert sum(name.startswith("ops_") for name in names) == 22
             assert not names & {"code_mode", "run_shell_command", "bash"}
-        self.calls += 1
         metrics = MessageMetrics(tokens=TokenCounts(input_tokens=111 * self.calls, output_tokens=12))
         if self.calls == 1:
             call = {
@@ -503,15 +623,19 @@ class _WireProvider(PlainRequestSizing):
                 },
             }
             yield TurnCompleted(
-                message=Message(role="assistant", tool_calls=[call], metrics=metrics), stop_reason="tool_use"
+                message=Message(role="assistant", tool_calls=[call], metrics=metrics),
+                stop_reason="tool_use",
             )
         else:
             assert self.calls == 2
             tool_text = "\n".join(m.get_content_string() for m in request.messages if m.role == "tool")
             assert "node-01" in tool_text
+            if self.cancel_second_request:
+                raise asyncio.CancelledError
             answer, _ = compute_ground_truth()["catalog_discovery"]
             yield TurnCompleted(
-                message=Message(role="assistant", content=json.dumps(answer), metrics=metrics), stop_reason="end"
+                message=Message(role="assistant", content=json.dumps(answer), metrics=metrics),
+                stop_reason="end",
             )
 
 
@@ -527,7 +651,11 @@ class _WireProvider(PlainRequestSizing):
     ],
 )
 async def test_mindroom_wire(
-    arm: str, tool: str, arguments: JSONObject, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    arm: str,
+    tool: str,
+    arguments: JSONObject,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Run all MindRoom tool strategies end to end, replacing only the model provider."""
     if arm.startswith("mindroom_monty"):
@@ -546,3 +674,42 @@ async def test_mindroom_wire(
     assert result.code_mode_calls == result.nested_tool_calls == (0 if arm == "mindroom_direct" else 1)
     assert result.unexpected_tool_errors == 0
     assert [e["tool"] for e in result.call_trace if e["source"] == "mcp_server"] == ["list_nodes"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arm", ["mindroom_monty", "mindroom_monty_only"])
+async def test_missing_monty_fails_before_model_request(
+    arm: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both Monty arms fail explicitly instead of installing the extra or using another tool surface."""
+    provider = _WireProvider(arm, "code_mode", {})
+    monkeypatch.setattr(ai.provider_registry, "build_model_provider", lambda *_args, **_kwargs: provider)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setitem(sys.modules, "pydantic_monty", None)
+
+    def unexpected_install(_extras: list[str]) -> bool:
+        pytest.fail("Benchmark tried to install an optional tool dependency")
+
+    monkeypatch.setattr(dependencies, "_install_optional_extras", unexpected_install)
+    result = await run_single_mindroom(RunSpec("catalog_discovery", arm, "offline", timeout_s=15), tmp_path)
+    assert not result.passed
+    assert "Code Mode tool was not built; install mindroom[code_mode]" in (result.error or "")
+    assert provider.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_mindroom_cancellation_preserves_completed_turn_metrics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation during the second stream retains usage and turns from the first request."""
+    arm = "mindroom_direct"
+    provider = _WireProvider(arm, "ops_list_nodes", {}, cancel_second_request=True)
+    monkeypatch.setattr(ai.provider_registry, "build_model_provider", lambda *_args, **_kwargs: provider)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    result = RunResult("catalog_discovery", arm, "offline")
+    with pytest.raises(asyncio.CancelledError):
+        await runners._mindroom_turn(RunSpec(result.task_id, arm, result.model), tmp_path / "ops-state.json", result)
+    assert (provider.calls, result.turns, result.first_turn_input_tokens, result.total_tokens) == (2, 1, 111, 123)

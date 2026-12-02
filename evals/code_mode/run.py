@@ -15,6 +15,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .pi import pi_working_directory
 from .runners import ARMS, MINDROOM_ARMS, ROOT, SCRATCH_PREFIX, RunResult, RunSpec, run_arm, run_single_mindroom
 from .tasks import TASKS_BY_ID
 
@@ -99,7 +100,7 @@ def render_markdown(results: list[RunResult], models: list[str], arms: list[str]
             "Pi loop wall falls back to subprocess runtime without event timestamps. "
             "Pi cost is reported or estimated by Pi; MindRoom cost uses catalog base rates. "
             "A timeout can leave partial counters.",
-        ]
+        ],
     )
 
     for model in models:
@@ -112,7 +113,7 @@ def render_markdown(results: list[RunResult], models: list[str], arms: list[str]
                 "",
                 "| Task | " + " | ".join(arms) + " |",
                 "| --- |" + " --- |" * len(arms),
-            ]
+            ],
         )
         for task in tasks:
             cells = []
@@ -122,7 +123,7 @@ def render_markdown(results: list[RunResult], models: list[str], arms: list[str]
                     f"{sum(r.passed for r in rows)}/{len(rows)} · "
                     f"{_median_range([r.turns for r in rows], '.1f')} · "
                     f"{_median_range([r.total_tokens for r in rows], ',.0f')} · "
-                    f"{_median_range([r.elapsed_s for r in rows], '.1f', 's')}"
+                    f"{_median_range([r.elapsed_s for r in rows], '.1f', 's')}",
                 )
             lines.append(f"| {task} | " + " | ".join(cells) + " |")
 
@@ -142,31 +143,35 @@ async def _run_all(specs: list[RunSpec], concurrency: int) -> list[RunResult]:
 
     async def run(index: int, spec: RunSpec) -> tuple[int, RunResult]:
         async with semaphore:
-            return index, await run_arm(spec)
+            return index, await run_arm(spec, pi_cwd=pi_cwd)
 
     results: dict[int, RunResult] = {}
-    async with asyncio.TaskGroup() as group:
-        pending = [group.create_task(run(i, spec)) for i, spec in enumerate(specs)]
-        for future in asyncio.as_completed(pending):
-            index, r = await future
-            results[index] = r
-            print(
-                f"[{len(results)}/{len(specs)}] {'PASS' if r.passed else 'FAIL'} {r.model} {r.arm} {r.task_id} seed {r.seed} "
-                f"· {r.turns} turns · {r.code_mode_calls} code / {r.help_calls} help / "
-                f"{r.top_level_tool_calls} top / {r.nested_tool_calls} nested / {r.mcp_server_calls} mcp "
-                f"· {r.total_tokens:,} tokens · {r.elapsed_s:.1f}s",
-                flush=True,
-            )
+    with pi_working_directory(enabled=any(spec.arm == "pi_codemode" for spec in specs)) as pi_cwd:
+        async with asyncio.TaskGroup() as group:
+            pending = [group.create_task(run(i, spec)) for i, spec in enumerate(specs)]
+            for future in asyncio.as_completed(pending):
+                index, r = await future
+                results[index] = r
+                print(
+                    f"[{len(results)}/{len(specs)}] {'PASS' if r.passed else 'FAIL'} {r.model} {r.arm} {r.task_id} seed {r.seed} "
+                    f"· {r.turns} turns · {r.code_mode_calls} code / {r.help_calls} help / "
+                    f"{r.top_level_tool_calls} top / {r.nested_tool_calls} nested / {r.mcp_server_calls} mcp "
+                    f"· {r.total_tokens:,} tokens · {r.elapsed_s:.1f}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
     return [results[i] for i in range(len(specs))]
 
 
 async def _worker(payload: str) -> None:
     spec = RunSpec(**json.loads(payload))
     directory = Path.cwd()
+    tmpdir = os.environ.get("TMPDIR")
     if (
         directory.is_relative_to(ROOT)
         or not directory.name.startswith(SCRATCH_PREFIX)
-        or directory != Path(os.environ.get("TMPDIR", "")).resolve()
+        or not tmpdir
+        or directory != Path(tmpdir).resolve()
         or spec.arm not in MINDROOM_ARMS
     ):
         msg = "Internal MindRoom worker must run from an isolated benchmark scratch directory"
@@ -198,15 +203,22 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     parser.add_argument("--tasks", default="all", help="Comma-separated task IDs, or all")
     parser.add_argument(
-        "--thinking", default="medium", choices=("off", "minimal", "low", "medium", "high", "xhigh", "max")
+        "--thinking",
+        default="medium",
+        choices=("off", "minimal", "low", "medium", "high", "xhigh", "max"),
     )
     parser.add_argument("--pi-bin", default="pi", help="Pi 1.7.0 executable (the earendil-works implementation)")
     parser.add_argument(
-        "--python-bin", default=sys.executable, help="Python in a MindRoom venv with the code_mode extra"
+        "--python-bin",
+        default=sys.executable,
+        help="Python in a MindRoom venv with the code_mode extra",
     )
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument(
-        "--seeds", type=int, default=1, help="Independent repetitions per cell (not a provider RNG seed)"
+        "--seeds",
+        type=int,
+        default=1,
+        help="Independent repetitions per cell (not a provider RNG seed)",
     )
     parser.add_argument("--timeout", type=float, default=180, metavar="SECONDS")
     parser.add_argument("--json-out", type=Path, help="Write the full JSON report")
@@ -243,7 +255,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     ]
     results = asyncio.run(_run_all(specs, args.concurrency))
     markdown = render_markdown(results, models, arms, tasks)
-    print("\n" + markdown)
+    print(markdown)
     if args.md_out is not None:
         args.md_out.parent.mkdir(parents=True, exist_ok=True)
         args.md_out.write_text(markdown + "\n", encoding="utf-8")
@@ -260,7 +272,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         }
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(
-            json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8"
+            json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
         )
 
 

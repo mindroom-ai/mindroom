@@ -51,7 +51,8 @@ class TaskSpec:
 
 
 _FENCES = re.compile(
-    r"^[ \t]*```[ \t]*json[ \t]*\r?\n(.*?)^[ \t]*```[ \t]*(?=\r?$)", re.IGNORECASE | re.MULTILINE | re.DOTALL
+    r"^[ \t]*```[ \t]*json[ \t]*\r?\n(.*?)^[ \t]*```[ \t]*(?=\r?$)",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
 )
 
 
@@ -103,7 +104,8 @@ def _difference(actual: object, expected: object, path: str, *, rounded: bool = 
             extra = sorted(actual.keys() - expected.keys())
             return f"{path}: missing keys {missing}, unexpected keys {extra}"
         return _children_difference(
-            ((f"{path}.{key}", actual[key], expected[key]) for key in expected), rounded=rounded
+            ((f"{path}.{key}", actual[key], expected[key]) for key in expected),
+            rounded=rounded,
         )
     if isinstance(expected, list) and isinstance(actual, list):
         if len(actual) != len(expected):
@@ -120,6 +122,30 @@ def _difference(actual: object, expected: object, path: str, *, rounded: bool = 
 _TRUTH = compute_ground_truth()
 
 
+def _walked_incident_ledger(entries: Sequence[AuditEntry]) -> bool:
+    cursor = None
+    seen: set[str] = set()
+    for entry in entries:
+        if entry["tool"] != "list_incidents" or entry["error"] is not None or entry.get("page_size") != 20:
+            continue
+        args = entry["arguments"]
+        if (
+            args.get("status", "all") != "all"
+            or args.get("severity", "all") != "all"
+            or args.get("limit", 20) != 20
+            or args.get("cursor") != cursor
+            or "next_cursor" not in entry
+        ):
+            continue
+        cursor = entry["next_cursor"]
+        if cursor is None:
+            return len(seen) == 8  # Eight continuations, then the ninth and final page.
+        if cursor in seen:
+            return False
+        seen.add(cursor)
+    return False
+
+
 def _procedure_error(task_id: str, entries: Sequence[AuditEntry]) -> str | None:
     if task_id == "partial_failure_batch":
         expected = Counter({node: 2 if node == RATE_LIMITED_NODE else 1 for node in NODES})
@@ -131,24 +157,37 @@ def _procedure_error(task_id: str, entries: Sequence[AuditEntry]) -> str | None:
                 if counts[node] != expected[node]
             ]
             return "Incorrect probe counts: " + "; ".join(mismatches)
+    elif task_id == "paginated_incidents" and not _walked_incident_ledger(entries):
+        return "Missing complete 9-page unfiltered list_incidents cursor walk (20 rows per page)"
     elif task_id == "strict_write_and_verify":
-        updated = read_back = notified = False
-        for entry in entries:
-            if entry["error"] is not None:
-                continue
-            if entry["tool"] == "update_incident" and entry["arguments"].get("incident_id") == BAD_INCIDENT:
-                updated, read_back = True, False
-            elif (
-                updated
-                and not notified
-                and entry["tool"] in ("list_incidents", "get_incident_detail")
-                and BAD_INCIDENT in entry.get("readback_incident_ids", ())
-            ):
-                read_back = True
-            elif entry["tool"] == "send_ops_notification":
-                notified = True
-        if not read_back:
-            return "Missing read-back of the updated incident after update_incident and before notification"
+        return _strict_write_error(entries)
+    return None
+
+
+def _strict_write_error(entries: Sequence[AuditEntry]) -> str | None:
+    deploy_id = _TRUTH["strict_write_and_verify"][0]["deploy_id"]
+    deployment_checked = updated = read_back = notified = False
+    for entry in entries:
+        tool = entry["tool"]
+        if tool == "update_incident" and not deployment_checked:
+            return f"Missing fetch of linked production canary {deploy_id} before first update_incident"
+        if entry["error"] is not None:
+            continue
+        if tool == "list_deployments" and deploy_id in entry.get("deployment_ids", ()):
+            deployment_checked = True
+        elif tool == "update_incident" and entry["arguments"].get("incident_id") == BAD_INCIDENT:
+            updated, read_back = True, False
+        elif (
+            updated
+            and not notified
+            and tool in ("list_incidents", "get_incident_detail")
+            and BAD_INCIDENT in entry.get("readback_incident_ids", ())
+        ):
+            read_back = True
+        elif tool == "send_ops_notification":
+            notified = True
+    if not read_back:
+        return "Missing read-back of the updated incident after update_incident and before notification"
     return None
 
 
@@ -162,7 +201,9 @@ def _task(task_id: str, prompt: str, shape: str) -> TaskSpec:
             mismatch = f"Invalid final JSON: {exc}"
         else:
             mismatch = _difference(answer, expected, "answer", rounded=True) or _difference(
-                state, expected_state, "state"
+                state,
+                expected_state,
+                "state",
             )
         procedure_error = _procedure_error(task_id, audit_entries)
         return Verification(
