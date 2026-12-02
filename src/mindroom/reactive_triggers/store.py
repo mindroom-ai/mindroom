@@ -622,6 +622,27 @@ class ReactiveTriggerStore:
             sql = f"UPDATE github_pr_checkpoints SET next_poll_at = ?, updated_at = ? WHERE trigger_id IN ({q})"  # noqa: S608
             return int(conn.execute(sql, (now, now, *ids)).rowcount)
 
+    def nudge_idle_webhook_github_pr_checkpoints(self, *, now: float) -> int:
+        """Schedule a catch-up poll for idle webhook watches without replacing pending polls or backoff."""
+        with self._write_transaction() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE github_pr_checkpoints AS cp SET next_poll_at = ?, updated_at = ?
+                WHERE cp.next_poll_at IS NULL AND cp.seeded = 1 AND EXISTS (
+                    SELECT 1 FROM reactive_triggers rt WHERE rt.trigger_id = cp.trigger_id
+                    AND rt.source_type = 'github_pr' AND rt.enabled = 1
+                    AND (rt.expires_at IS NULL OR rt.expires_at > ?)
+                    AND CASE WHEN json_valid(rt.spec_json) THEN
+                        json_extract(rt.spec_json, '$.source.webhook_source_id') IS NOT NULL
+                        AND (cp.pr_state IS NULL OR cp.pr_state = 'open'
+                             OR json_extract(rt.spec_json, '$.source.auto_disable_on_close') = 0)
+                    END
+                )
+                """,
+                (now, now, now),
+            )
+            return int(cursor.rowcount)
+
     def update_github_pr_checkpoint_and_enqueue(
         self,
         trigger_id: str,

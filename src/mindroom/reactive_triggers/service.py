@@ -453,6 +453,14 @@ class ReactiveTriggerService:
         """Poll due github_pr triggers once and return the number of enqueued firings."""
         return 0 if self._github_pr_poller is None else await self._github_pr_poller.poll_due_once()
 
+    async def _reconcile_idle_webhook_github_pr_watches(self) -> None:
+        if (
+            self._store is not None
+            and self._github_pr_poller is not None
+            and self.config_provider().triggers.is_reactive_active
+        ):
+            await asyncio.to_thread(self._store.nudge_idle_webhook_github_pr_checkpoints, now=time.time())
+
     def _schedule_github_pr_poll(self) -> None:
         if self._github_pr_poller is None:
             return
@@ -496,6 +504,10 @@ class ReactiveTriggerService:
         next_script_check_poll_at = 0.0
         next_prune_at = time.monotonic() + _PRUNE_INTERVAL_SECONDS
         try:
+            await self._run_guarded(
+                self._reconcile_idle_webhook_github_pr_watches,
+                "Reactive trigger github_pr startup reconcile failed",
+            )
             while True:
                 now_mono = time.monotonic()
                 if now_mono >= next_poll_at:

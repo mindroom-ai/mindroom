@@ -1188,6 +1188,8 @@ class TriggersTools(Toolkit):
             pr_state=cp.pr_state,
             head_sha=cp.head_sha,
             **({"webhook_fallback_hint": fallback_hint} if fallback_hint is not None else {}),
+            **({"ci": seeded.ci} if seeded.ci is not None else {}),
+            **({"note": seeded.note} if seeded.note is not None else {}),
         )
 
     async def _watch_script(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
