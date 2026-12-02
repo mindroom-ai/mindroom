@@ -124,7 +124,7 @@ async def test_pump_waits_for_projection_without_committing_or_spinning(  # noqa
     waits = 0
     wakes = []
 
-    async def wait_for_projection() -> None:
+    async def wait_for_projection(_room_id: str | None = None) -> None:
         nonlocal waits
         waits += 1
         blocked.set()
@@ -218,7 +218,7 @@ async def test_a_pass_with_unresolved_prompt_delivery_does_not_block_other_rooms
     session = ScriptedSession(batches)
     passes: list[int] = []
 
-    async def wait_for_projection() -> None:
+    async def wait_for_projection(_room_id: str | None = None) -> None:
         acked = len(session.acked)
         assert acked not in passes, "waited for delivery projection twice for the same batch"
         passes.append(acked)
@@ -475,10 +475,10 @@ async def test_recovery_skip_waits_for_the_live_prompt_edit_to_project(
         outcomes.append(outcome)
         return outcome
 
-    async def wait_for_projection() -> bool:
+    async def wait_for_projection(room_id: str | None = None) -> bool:
         if outcomes:
             rechecked.set()
-        return await bot._wait_for_delivery_projection()
+        return await bot._wait_for_delivery_projection(room_id)
 
     async def wait_for_work() -> None:
         rechecked.set()
@@ -519,7 +519,7 @@ async def test_recovery_skip_waits_for_the_live_prompt_edit_to_project(
         await asyncio.wait_for(rechecked.wait(), timeout=5)
         assert session.acked == []
         [outcome] = outcomes
-        assert outcome.skipped_busy == 1
+        assert outcome.busy_attempted_prompt_rooms == {ROOM_ID}
         assert not outcome.complete
 
         release.set()
@@ -533,6 +533,156 @@ async def test_recovery_skip_waits_for_the_live_prompt_edit_to_project(
         with suppress(asyncio.CancelledError):
             await pumping
         await asyncio.wait_for(live, timeout=5)
+        bot._runtime_view.begin_draining()
+        bot._delivery_recovery_wake.set()
+        if bot._delivery_recovery_task is not None:
+            await asyncio.wait_for(bot._delivery_recovery_task, timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_live_upload_in_another_room_does_not_block_ingestion(
+    journal_database: Callable[[], EventJournalStore],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("mindroom.bot._DELIVERY_RECOVERY_RETRY_INITIAL_DELAY_SECONDS", 30.0)
+    bot = _agent_bot(tmp_path)
+    principal, _, blocked = await _projection_case(journal_database())
+    await principal.enqueue_matrix_delivery(
+        delivery_id="$upload",
+        stage=DeliveryStage.FINAL,
+        room_id="!upload:example.org",
+        thread_id=None,
+        response_intent={"content": {"msgtype": "m.text", "body": "Needs a sidecar"}},
+    )
+    following = SyncBatch(STREAM_ID, 2, (replace(message("$later"), room_id="!later:example.org"),))
+    session = ScriptedSession([blocked, following])
+    uploading, release = asyncio.Event(), asyncio.Event()
+    outcomes: list[RecoveryOutcome] = []
+
+    async def prepare(_delivery: MatrixDelivery, **_options: object) -> bool:
+        uploading.set()
+        await release.wait()
+        return False
+
+    worker = MatrixDeliveryWorker(
+        store=principal,
+        send=AsyncMock(side_effect=OSError("prompt edit still unavailable")),
+        prepare_before_claim=prepare,
+    )
+
+    async def recover() -> RecoveryOutcome:
+        outcome = await worker.recover()
+        outcomes.append(outcome)
+        return outcome
+
+    async def pump() -> None:
+        await uploading.wait()
+        await run_ingestion_pump(
+            session,
+            principal,
+            account_id=ACCOUNT_ID,
+            wait_for_work=session.wait_for_work,
+            wake_semantic_dispatch=lambda: None,
+            wait_for_delivery_projection=bot._wait_for_delivery_projection,
+        )
+
+    monkeypatch.setattr(DeliveryGateway, "recover_deliveries", AsyncMock(side_effect=recover))
+    live = asyncio.create_task(worker.flush(delivery_id="$upload", stage=DeliveryStage.FINAL))
+    pumping = asyncio.create_task(pump())
+    try:
+        await asyncio.wait_for(session.idle.wait(), timeout=5)
+        assert session.acked == [blocked, following]
+        assert not live.done()
+        [outcome] = outcomes
+        assert outcome.failed_deliveries == {("$edit", DeliveryStage.FINAL), ("$upload", DeliveryStage.FINAL)}
+        assert not outcome.busy_attempted_prompt_rooms
+        assert await principal.claim_interactive_reaction(source_event_id="$reaction") is None
+    finally:
+        release.set()
+        pumping.cancel()
+        with suppress(asyncio.CancelledError):
+            await pumping
+        await asyncio.wait_for(live, timeout=5)
+        bot._runtime_view.begin_draining()
+        bot._delivery_recovery_wake.set()
+        if bot._delivery_recovery_task is not None:
+            await asyncio.wait_for(bot._delivery_recovery_task, timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_bypass_keeps_another_rooms_prompt_unresolved_in_the_same_batch(
+    journal_database: Callable[[], EventJournalStore],
+) -> None:
+    principal, _, batch = await _projection_case(journal_database())
+    other_room = "!other:example.org"
+    await admit(principal, "$other-turn", room_id=other_room, sender=SENDER)
+    prompt = interactive_prompt("Other?", "other", source_event_id="$other-turn")
+    await principal.enqueue_matrix_delivery(
+        delivery_id="$other-turn",
+        stage=DeliveryStage.FINAL,
+        room_id=other_room,
+        thread_id=None,
+        payload=prompt,
+    )
+    assert await principal.claim_matrix_delivery(delivery_id="$other-turn", stage=DeliveryStage.FINAL) is not None
+    (reaction,) = batch.records
+    other_reaction = replace(
+        reaction,
+        room_id=other_room,
+        source=reaction.source
+        | {
+            "event_id": "$other-reaction",
+            "content": reaction_content("$other-prompt", "1"),
+        },
+    )
+    batch = replace(batch, records=(reaction, other_reaction))
+    session = ScriptedSession([batch])
+    waited_rooms: list[str | None] = []
+
+    async def wait_for_projection(room_id: str | None) -> bool:
+        waited_rooms.append(room_id)
+        if room_id != other_room:
+            return True
+        await principal.acknowledge_matrix_delivery(
+            delivery_id="$other-turn",
+            stage=DeliveryStage.FINAL,
+            event_id="$other-prompt",
+            delivered_projections=(projection("$other-prompt", room_id=other_room, sender=ACCOUNT_ID, content=prompt),),
+        )
+        return False
+
+    pumping = asyncio.create_task(
+        run_ingestion_pump(
+            session,
+            principal,
+            account_id=ACCOUNT_ID,
+            wait_for_work=session.wait_for_work,
+            wake_semantic_dispatch=lambda: None,
+            wait_for_delivery_projection=wait_for_projection,
+        ),
+    )
+    try:
+        await asyncio.wait_for(session.idle.wait(), timeout=5)
+    finally:
+        pumping.cancel()
+        with suppress(asyncio.CancelledError):
+            await pumping
+    assert session.acked == [batch]
+    assert waited_rooms == [ROOM_ID, other_room]
+    assert await principal.claim_interactive_reaction(source_event_id="$reaction") is None
+    selection = await principal.claim_interactive_reaction(source_event_id="$other-reaction")
+    assert selection is not None
+    assert selection.selected_value == "other"
+
+
+@pytest.mark.asyncio
+async def test_failed_recovery_pass_does_not_authorize_bypass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bot = _agent_bot(tmp_path)
+    monkeypatch.setattr(DeliveryGateway, "recover_deliveries", AsyncMock(side_effect=OSError("journal unavailable")))
+    try:
+        assert await asyncio.wait_for(bot._wait_for_delivery_projection(), timeout=5) is False
+    finally:
         bot._runtime_view.begin_draining()
         bot._delivery_recovery_wake.set()
         if bot._delivery_recovery_task is not None:

@@ -54,7 +54,7 @@ class RecoveryOutcome:
     recovered: int
     failed: int
     failed_deliveries: frozenset[tuple[str, DeliveryStage]] = field(default_factory=frozenset, compare=False)
-    skipped_busy: int = 0
+    busy_attempted_prompt_rooms: frozenset[str] = field(default_factory=frozenset, compare=False)
 
     @property
     def complete(self) -> bool:
@@ -800,7 +800,7 @@ class MatrixDeliveryWorker:
         """
         cancellation = _DeliveryPass(self.process_shutdown_requested, for_recovery=True)
         recovered = 0
-        skipped_busy = 0
+        busy_attempted_prompt_rooms: set[str] = set()
         failed_deliveries = cancellation.failed_deliveries
         # A failure leaves the row unacknowledged, so it stays in the query's
         # window. Filtering it in memory is not enough: a whole page of
@@ -814,7 +814,7 @@ class MatrixDeliveryWorker:
                     recovered=recovered,
                     failed=len(failed_deliveries),
                     failed_deliveries=frozenset(failed_deliveries),
-                    skipped_busy=skipped_busy,
+                    busy_attempted_prompt_rooms=frozenset(busy_attempted_prompt_rooms),
                 )
             cursor = (batch[-1].created_at_ns, batch[-1].delivery_id, batch[-1].stage.value)
             for delivery in batch:
@@ -848,7 +848,12 @@ class MatrixDeliveryWorker:
                 if sent is None:
                     if outcome.retry_required:
                         failed_deliveries.add((delivery.delivery_id, delivery.stage))
-                        skipped_busy += int(outcome.skipped_busy)
+                        if (
+                            outcome.skipped_busy
+                            and delivery.attempted
+                            and (delivery.edits_event_id is not None or delivery.has_interactive_prompt)
+                        ):
+                            busy_attempted_prompt_rooms.add(delivery.room_id)
                         continue
                     # The row was retired, permanently failed, or superseded.
                     # Nothing remains for a later recovery pass.

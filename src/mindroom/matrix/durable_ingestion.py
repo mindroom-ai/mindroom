@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from typing import Protocol
+from typing import Literal, Protocol
 
 import nio
 from nio.durable import RecordKind, SyncBatch, SyncRecord
@@ -133,7 +133,7 @@ async def consume_one_ingestion_batch(
     on_decryption_failure: Callable[[SyncRecord], None] | None = None,
     on_timeline_record: Callable[[SyncRecord], None] | None = None,
     sender_is_managed: Callable[[str], bool] = lambda _sender: False,
-    allow_unresolved_prompt_delivery: bool = False,
+    allow_unresolved_prompt_delivery: bool | frozenset[str] = False,
 ) -> ej.AdmissionFacts | None:
     """Commit the whole batch, run ordered hooks and callbacks, then acknowledge."""
     batch = await session.next_batch()
@@ -208,7 +208,7 @@ async def run_ingestion_pump(
     account_id: str,
     wait_for_work: Callable[[], Awaitable[None]],
     wake_semantic_dispatch: Callable[[], None],
-    wait_for_delivery_projection: Callable[[], Awaitable[bool | None]] | None = None,
+    wait_for_delivery_projection: Callable[[str | None], Awaitable[bool | None]] | None = None,
     before_admission: _BeforeAdmission | None = None,
     after_admission: _AfterAdmission | None = None,
     after_sync: Callable[[bool], Awaitable[None]] | None = None,
@@ -229,7 +229,7 @@ async def run_ingestion_pump(
         last_wake, recheck = loop.time(), None
         wake_semantic_dispatch()
 
-    allow_unresolved_prompt_delivery = False
+    bypass_rooms: Literal[True] | frozenset[str] = frozenset()
     while True:
         await asyncio.sleep(0)
         try:
@@ -243,16 +243,18 @@ async def run_ingestion_pump(
                 on_decryption_failure=on_decryption_failure,
                 on_timeline_record=on_timeline_record,
                 sender_is_managed=sender_is_managed,
-                allow_unresolved_prompt_delivery=allow_unresolved_prompt_delivery,
+                allow_unresolved_prompt_delivery=bypass_rooms,
             )
-        except ej.DeliveryProjectionPendingError:
-            if wait_for_delivery_projection is None or allow_unresolved_prompt_delivery:
+        except ej.DeliveryProjectionPendingError as error:
+            room_id = error.room_id
+            if wait_for_delivery_projection is None or bypass_rooms is True or room_id in bypass_rooms:
                 raise
-            progressed = await wait_for_delivery_projection()
-            # nio replays the unacked head. A stale or shutdown wake only retries normal admission.
-            allow_unresolved_prompt_delivery = progressed is not False
+            progressed = await wait_for_delivery_projection(room_id)
+            # A replay can still be blocked behind a live prompt in a different room of the same batch.
+            granted = True if room_id is None else bypass_rooms | {room_id}
+            bypass_rooms = granted if progressed is not False else bypass_rooms
             continue
-        allow_unresolved_prompt_delivery = False
+        bypass_rooms = frozenset()
         if facts is None:
             await wait_for_work()
         else:

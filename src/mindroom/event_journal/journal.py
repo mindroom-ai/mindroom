@@ -356,7 +356,7 @@ def admit_ingestion_batch(
     principal_id: str,
     admission: IngestionBatchAdmission,
     *,
-    allow_unresolved_prompt_delivery: bool = False,
+    allow_unresolved_prompt_delivery: bool | frozenset[str] = False,
 ) -> AdmissionFacts:
     """Commit semantic effects and the consumer's acceptance in one transaction."""
     validate_ingestion_batch_admission(admission)
@@ -385,7 +385,11 @@ def admit_ingestion_batch(
                 transaction,
                 principal_id,
                 record.event,
-                allow_unresolved_prompt_delivery=allow_unresolved_prompt_delivery,
+                allow_unresolved_prompt_delivery=(
+                    allow_unresolved_prompt_delivery
+                    if isinstance(allow_unresolved_prompt_delivery, bool)
+                    else record.event.room_id in allow_unresolved_prompt_delivery
+                ),
             )
         facts.append(AdmissionFacts(True, semantic_new))
     return AdmissionFacts(True, any(f.semantic_event_new for f in facts), tuple(facts))
@@ -979,7 +983,7 @@ def _snapshot_interactive_source(
         if allow_unresolved_prompt_delivery:
             return  # Admit the event without binding it to a possibly stale revision.
         msg = f"Matrix delivery projection is pending in room {event.room_id!r}"
-        raise DeliveryProjectionPendingError(msg)
+        raise DeliveryProjectionPendingError(msg, room_id=event.room_id)
     interactive_questions.snapshot_source_candidate(
         transaction,
         principal_id,

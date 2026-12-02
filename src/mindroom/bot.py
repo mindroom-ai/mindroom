@@ -274,7 +274,9 @@ class AgentBot:
     _delivery_recovery_wake: asyncio.Event
     _delivery_projection_progress: asyncio.Event
     _delivery_projection_pass: int
-    _last_delivery_recovery_skipped_busy: bool
+    _last_delivery_recovery_busy_prompt_rooms: frozenset[str]
+    _last_delivery_recovery_crashed: bool
+    _delivery_projection_busy_prompt_rooms: frozenset[str]
     _delivery_recovery_task: asyncio.Task[None] | None
     _next_handled_turn_cleanup_at: float
     _ingestion_session: DurableSync | None
@@ -343,7 +345,9 @@ class AgentBot:
         self._delivery_recovery_wake = asyncio.Event()
         self._delivery_projection_progress = asyncio.Event()
         self._delivery_projection_pass = 0
-        self._last_delivery_recovery_skipped_busy = False
+        self._last_delivery_recovery_busy_prompt_rooms = frozenset()
+        self._last_delivery_recovery_crashed = False
+        self._delivery_projection_busy_prompt_rooms = frozenset()
         self._delivery_recovery_task = None
         # Jitter the first pass so bots started together do not all prune at once.
         self._next_handled_turn_cleanup_at = time.monotonic() + _HANDLED_TURN_CLEANUP_INTERVAL_SECONDS * (
@@ -1572,9 +1576,10 @@ class AgentBot:
             self._replies_ended(await self._reply_runtime.deletions_ended())
             outcome = await self._delivery_gateway.recover_deliveries()
         except Exception:
+            self._last_delivery_recovery_crashed = True
             self.logger.exception("Delivery recovery failed")
             return False
-        self._last_delivery_recovery_skipped_busy = outcome.skipped_busy > 0
+        self._last_delivery_recovery_busy_prompt_rooms = outcome.busy_attempted_prompt_rooms
         if outcome.recovered:
             self.logger.info("Resent unacknowledged deliveries", deliveries=outcome.recovered)
         if not outcome.complete:
@@ -1597,7 +1602,7 @@ class AgentBot:
             context=Context(),
         )
 
-    async def _wait_for_delivery_projection(self) -> bool:
+    async def _wait_for_delivery_projection(self, room_id: str | None = None) -> bool:
         """Wait for recovery progress and permit bypass only after a fresh pass while accepting work.
 
         The prior pass's signal can unblock a retry during backoff, but does not permit bypass.
@@ -1610,8 +1615,18 @@ class AgentBot:
             self._schedule_delivery_recovery()
         await self._delivery_projection_progress.wait()
         self._delivery_projection_progress.clear()
+        blocked_room_busy = (
+            bool(self._delivery_projection_busy_prompt_rooms)
+            if room_id is None
+            else room_id in self._delivery_projection_busy_prompt_rooms
+        )
         # Source-only quiescence still allows recovery to project, but must retain unresolved input.
-        return self._delivery_projection_pass > pass_before and self._accepting_work and not self.ingestion_quiesced
+        return (
+            self._delivery_projection_pass > pass_before
+            and not blocked_room_busy
+            and self._accepting_work
+            and not self.ingestion_quiesced
+        )
 
     async def _run_scheduled_delivery_recovery(self) -> None:
         """Recover outbox debt without making Matrix receive progress wait."""
@@ -1620,10 +1635,12 @@ class AgentBot:
             while self._accepting_work:
                 self._delivery_recovery_wake.clear()
                 self._delivery_projection_progress.clear()
-                self._last_delivery_recovery_skipped_busy = False
+                self._last_delivery_recovery_busy_prompt_rooms = frozenset()
+                self._last_delivery_recovery_crashed = False
                 complete = await self._recover_unacknowledged_matrix_deliveries()
-                if not self._last_delivery_recovery_skipped_busy:
+                if not self._last_delivery_recovery_crashed:
                     self._delivery_projection_pass += 1
+                    self._delivery_projection_busy_prompt_rooms = self._last_delivery_recovery_busy_prompt_rooms
                 self._delivery_projection_progress.set()
                 if complete:
                     retry_delay = _DELIVERY_RECOVERY_RETRY_INITIAL_DELAY_SECONDS
