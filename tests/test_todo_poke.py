@@ -1695,8 +1695,12 @@ async def test_worker_sleeps_first_continues_after_failure_and_stops(
 
 
 @pytest.mark.asyncio
-async def test_legacy_poke_stays_deduplicated_until_new_human_message(tmp_path: Path) -> None:
-    """Upgrade an unchanged delivery before unrelated todo churn can invalidate the old hash."""
+@pytest.mark.parametrize("first_scan_busy", [False, True], ids=["idle", "busy-and-in-cooldown"])
+async def test_legacy_poke_adopts_current_work_and_keeps_delivery_boundary(
+    tmp_path: Path,
+    first_scan_busy: bool,
+) -> None:
+    """Adopt despite pre-upgrade todo churn, and never move the delivery baseline back to repaired history."""
     items = [
         _item("ready", priority="high"),
         _item("later", depends_on=["ready"]),
@@ -1712,14 +1716,24 @@ async def test_legacy_poke_stays_deduplicated_until_new_human_message(tmp_path: 
     }
     state_path = tmp_path / "poke_state.json"
     state_path.write_text(json.dumps({"scopes": {key: old_record}}), encoding="utf-8")
-    deps, rooms, _ = _deps(tmp_path, clock=lambda: _NOW + timedelta(hours=3))
+    unrelated = _item("unrelated", assigned_agent="reviewer", depends_on=["ready"])
+    items.append(unrelated)
+    _write_thread(tmp_path, "scope", items=items)
+    unrelated["status"] = "cancelled"
+    _write_thread(tmp_path, "scope", items=items)
+
+    now = _NOW + (timedelta(seconds=1) if first_scan_busy else timedelta(hours=3))
+    idle_check = Mock(return_value=not first_scan_busy)
+    deps, rooms, sent = _deps(tmp_path, clock=lambda: now, idle_check=idle_check)
     ts = int(_NOW.timestamp() * 1000)
-    activity_query = AsyncMock(return_value=ThreadHumanActivity((ts, "$old")))
+    activity_query = AsyncMock(return_value=ThreadHumanActivity((ts - 2000, "$old")))
     deps = replace(deps, thread_activity_query=activity_query)
     policy = TodoPokePolicy()
 
     assert await scan_todo_pokes(policy, deps) == 0
     assert rooms == []
+    if first_scan_busy:
+        activity_query.assert_not_awaited()
     upgraded = json.loads(state_path.read_bytes())["scopes"][key]
     assert upgraded["last_fingerprint"] != old_hash
     assert upgraded == {
@@ -1727,15 +1741,13 @@ async def test_legacy_poke_stays_deduplicated_until_new_human_message(tmp_path: 
         "last_delivered_at": old_record["last_poked_at"],
         "last_fingerprint": upgraded["last_fingerprint"],
         "last_poke_event_id": None,
-        "last_human_cursor": [ts, "$old"],
+        "last_human_cursor": None,
     }
 
-    unrelated = _item("unrelated", assigned_agent="reviewer", depends_on=["ready"])
-    items.append(unrelated)
-    for status in ("open", "cancelled"):
-        unrelated["status"] = status
-        _write_thread(tmp_path, "scope", items=items)
-        assert await scan_todo_pokes(policy, deps) == 0
+    now = _NOW + timedelta(hours=3)
+    idle_check.return_value = True
+    activity_query.return_value = ThreadHumanActivity((ts - 1000, "$repaired"))
+    assert await scan_todo_pokes(policy, deps) == 0
     assert rooms == []
     assert json.loads(state_path.read_bytes()) == {"scopes": {key: upgraded}}
 
@@ -1750,3 +1762,6 @@ async def test_legacy_poke_stays_deduplicated_until_new_human_message(tmp_path: 
         "last_poke_event_id": "$event-1",
         "last_human_cursor": [ts + 1, "$new"],
     }
+    now += timedelta(hours=3)
+    assert await scan_todo_pokes(policy, deps) == 0
+    assert len(sent) == 1

@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, Any, cast
 from mindroom.constants import AGENT_NAME_PATTERN
 from mindroom.custom_tools.todo_state import (
     PRIORITY_ORDER,
-    TERMINAL_STATUSES,
     NoWriteResult,
     TodoItemSnapshot,
     is_actionable,
@@ -139,7 +138,6 @@ class _TodoPokeScope:
     actionable_items: tuple[TodoItemSnapshot, ...]
     latest_actionable_update: datetime
     fingerprint: str
-    snapshot: _TodoThreadSnapshot
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,8 +313,8 @@ def _read_thread_snapshots(
     return _TodoSnapshotBatch(tuple(snapshots), had_io_failure)
 
 
-def _serialized_items(actionable_items: tuple[TodoItemSnapshot, ...]) -> list[dict[str, Any]]:
-    return [
+def _fingerprint(actionable_items: tuple[TodoItemSnapshot, ...]) -> str:
+    serialized_items = [
         {
             "id": item.item_id,
             "title": item.title,
@@ -327,36 +325,8 @@ def _serialized_items(actionable_items: tuple[TodoItemSnapshot, ...]) -> list[di
         }
         for item in sorted(actionable_items, key=lambda item: item.item_id)
     ]
-
-
-def _hash_fingerprint(payload: Mapping[str, Any]) -> str:
-    canonical = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    canonical = json.dumps({"items": serialized_items}, separators=(",", ":"), sort_keys=True)
     return hashlib.sha256(canonical.encode()).hexdigest()
-
-
-def _fingerprint(actionable_items: tuple[TodoItemSnapshot, ...]) -> str:
-    return _hash_fingerprint({"items": _serialized_items(actionable_items)})
-
-
-# LEGACY_COMPAT: Todo poke records with a thread-wide fingerprint.
-# Legacy format: A delivered `last_fingerprint` includes thread item counts, and the record lacks `last_delivered_at`.
-# Last legacy release: v2026.12.78 (latest tagged at implementation); replacement: actionable-only fingerprints with a separate delivery timestamp.
-# Handling: Match the old hash only for these records and migrate unchanged work as soon as it matches; subsequent thread-wide churn cannot wake it.
-# Coverage: tests/test_todo_poke.py::test_legacy_poke_stays_deduplicated_until_new_human_message.
-def _legacy_fingerprint(snapshot: _TodoThreadSnapshot, actionable_items: tuple[TodoItemSnapshot, ...]) -> str:
-    return _hash_fingerprint(
-        {
-            "items": _serialized_items(actionable_items),
-            "thread_total_count": len(snapshot.items),
-            "thread_terminal_count": sum(item.status in TERMINAL_STATUSES for item in snapshot.items),
-        },
-    )
-
-
-def _fingerprint_matches(previous: _PokeRecord, scope: _TodoPokeScope) -> bool:
-    return previous.last_fingerprint == scope.fingerprint or (
-        previous.is_legacy and previous.last_fingerprint == _legacy_fingerprint(scope.snapshot, scope.actionable_items)
-    )
 
 
 def _poke_scopes(
@@ -419,7 +389,6 @@ def _poke_scopes(
                     actionable_items=actionable_items,
                     latest_actionable_update=max(item.updated_at for item in actionable_items),
                     fingerprint=_fingerprint(actionable_items),
-                    snapshot=snapshot,
                 ),
             )
     return scopes
@@ -444,6 +413,11 @@ def _record_timestamp(value: object) -> float | None:
     return seconds if math.isfinite(seconds * 1000) else None
 
 
+# LEGACY_COMPAT: Todo poke deliveries recorded without a delivery timestamp or cursors.
+# Legacy format: A nonempty `last_fingerprint` and no `last_delivered_at` key in `poke_state.json`.
+# Last legacy release: v2026.12.78 (latest tagged at implementation); replacement: actionable-only fingerprints with a separate delivery timestamp.
+# Handling: Use `last_poked_at` as the delivery baseline and leave both cursors unset. Before eligibility checks the scanner adopts the current scope fingerprint without comparing the old hash or sampling history, so todo churn or backfill cannot cause an upgrade wake.
+# Coverage: tests/test_todo_poke.py::test_legacy_poke_adopts_current_work_and_keeps_delivery_boundary.
 def _poke_record(state: Mapping[str, Any], scope: _TodoPokeScope) -> _PokeRecord | None:
     scopes = state.get("scopes")
     raw_record = scopes.get(_scope_key(scope)) if isinstance(scopes, dict) else None
@@ -453,13 +427,15 @@ def _poke_record(state: Mapping[str, Any], scope: _TodoPokeScope) -> _PokeRecord
     last_fingerprint = raw_record.get("last_fingerprint")
     if last_poked_at is None or not isinstance(last_fingerprint, str):
         return None
-    is_legacy = "last_delivered_at" not in raw_record and bool(last_fingerprint)
+    if "last_delivered_at" not in raw_record and last_fingerprint:
+        return _PokeRecord(last_poked_at, last_fingerprint, last_delivered_at=last_poked_at, is_legacy=True)
+
     raw_delivered_at = raw_record.get("last_delivered_at")
-    last_delivered_at = last_poked_at if is_legacy else _record_timestamp(raw_delivered_at)
-    if raw_delivered_at is not None and last_delivered_at is None:
-        return None
+    last_delivered_at = _record_timestamp(raw_delivered_at)
     event_id = raw_record.get("last_poke_event_id")
-    if event_id is not None and (not isinstance(event_id, str) or not event_id):
+    if (raw_delivered_at is not None and last_delivered_at is None) or (
+        event_id is not None and (not isinstance(event_id, str) or not event_id)
+    ):
         return None
     raw_cursor = raw_record.get("last_human_cursor")
     cursor = None
@@ -479,7 +455,6 @@ def _poke_record(state: Mapping[str, Any], scope: _TodoPokeScope) -> _PokeRecord
         last_delivered_at=last_delivered_at,
         last_poke_event_id=event_id,
         last_human_cursor=cursor,
-        is_legacy=is_legacy,
     )
 
 
@@ -643,7 +618,7 @@ def _activity_since_ts_ms(previous: _PokeRecord | None) -> int | None:
 async def _eligible_pokes(
     scopes: list[_TodoPokeScope],
     poke_state: Mapping[str, Any],
-    session_poke_records: dict[str, _PokeRecord],
+    session_poke_records: Mapping[str, _PokeRecord],
     policy: TodoPokePolicy,
     deps: TodoPokeDeps,
     now: float,
@@ -683,19 +658,9 @@ async def _eligible_pokes(
             continue
         if (
             previous is not None
-            and _fingerprint_matches(previous, scope)
+            and previous.last_fingerprint == scope.fingerprint
             and not _has_new_human_message(previous, activity)
         ):
-            if previous.is_legacy:
-                upgraded = replace(
-                    previous,
-                    last_fingerprint=scope.fingerprint,
-                    last_poke_event_id=None,
-                    last_human_cursor=latest,
-                    is_legacy=False,
-                )
-                session_poke_records[scope_key] = upgraded
-                await _try_persist_poke(deps.state_root, scope, upgraded)
             continue
         candidates.append((scope, previous, activity))
     return candidates
@@ -809,6 +774,18 @@ async def scan_todo_pokes(
             error=str(exc),
         )
         return 0
+
+    for scope in all_scopes:
+        scope_key = _scope_key(scope)
+        previous = remembered_pokes.get(scope_key) or _poke_record(poke_state, scope)
+        if previous is not None and previous.is_legacy:
+            migrated = _PokeRecord(
+                last_poked_at=previous.last_poked_at,
+                last_fingerprint=scope.fingerprint,
+                last_delivered_at=previous.last_delivered_at,
+            )
+            remembered_pokes[scope_key] = migrated
+            await _try_persist_poke(todo_root, scope, migrated)
 
     now_timestamp = deps.clock().astimezone(UTC).timestamp()
     candidates = await _eligible_pokes(all_scopes, poke_state, remembered_pokes, policy, deps, now_timestamp)

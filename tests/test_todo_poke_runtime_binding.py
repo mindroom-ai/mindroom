@@ -37,7 +37,7 @@ from mindroom.custom_tools.todo_poke import (
 )
 from mindroom.custom_tools.todo_state import state_root as todo_state_root
 from mindroom.entity_resolution import MissingManagedEntityAccountError, mindroom_user_id
-from mindroom.event_journal import ConversationCursor, ConversationPage, VisibleMessage
+from mindroom.event_journal import ConversationCursor, ConversationPage, RefreshRequest, VisibleMessage
 from mindroom.hooks.sender import build_hook_message_sender
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.logging_config import get_logger
@@ -821,13 +821,14 @@ async def test_thread_activity_uses_only_admitted_human_messages(tmp_path: Path)
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 async def test_thread_activity_pages_past_bots_to_the_delivery_boundary(tmp_path: Path) -> None:
-    """An admitted reply behind two pages of bots still counts, even if the server clock lagged the send."""
+    """Find a reply behind bots and a refresh-only page, even if the server clock lagged the send."""
     config = _restricted_config(tmp_path)
     runtime_paths = runtime_paths_for(config)
     bot_id = entity_ids(config, runtime_paths)["secret"].full_id
     agent_bot = _bot()
     agent_bot.conversation_reader = make_conversation_reader_mock()
     coordinator = _coordinator(runtime_paths, config, {"secret": agent_bot})
+    room, thread = "!room:localhost", "$thread"
     since_ts_ms = 100_000
     human = _thread_message("$human", since_ts_ms - 500, "@alice:localhost")
     poke = _thread_message("$poke", since_ts_ms - 1000, bot_id)
@@ -836,12 +837,16 @@ async def test_thread_activity_pages_past_bots_to_the_delivery_boundary(tmp_path
         oldest = messages[0]
         return ConversationPage(messages, (), ConversationCursor(oldest.created_ts, oldest.logical_event_id))
 
-    newest = page(tuple(_thread_message(f"$bot-{ts}", ts, bot_id) for ts in range(100_050, 100_100)))
+    newest = page(tuple(_thread_message(f"$bot-{ts}", ts, bot_id) for ts in range(100_100, 100_150)))
+    refresh_only = ConversationPage(
+        messages=(),
+        refresh_pending=(RefreshRequest(room, thread, "$redacted", "$revision", 1, 1),),
+        next_cursor=ConversationCursor(100_050, "$redacted"),
+    )
     middle = page(tuple(_thread_message(f"$bot-{ts}", ts, bot_id) for ts in range(100_000, 100_050)))
     human_page = page((human,))
     reader = agent_bot.conversation_reader
-    reader.read.side_effect = [newest, newest, middle, human_page, page((poke,))]
-    room, thread = "!room:localhost", "$thread"
+    reader.read.side_effect = [newest, newest, refresh_only, middle, human_page, page((poke,))]
 
     assert await coordinator._thread_activity_query("secret", room, thread, None) == ThreadHumanActivity(None)
     reader.read.assert_awaited_once_with(room_id=room, thread_id=thread, limit=50, before=None)
@@ -852,7 +857,7 @@ async def test_thread_activity_pages_past_bots_to_the_delivery_boundary(tmp_path
     )
     assert reader.read.await_args_list == [
         call(room_id=room, thread_id=thread, limit=50, before=before)
-        for before in (None, newest.next_cursor, middle.next_cursor, human_page.next_cursor)
+        for before in (None, newest.next_cursor, refresh_only.next_cursor, middle.next_cursor, human_page.next_cursor)
     ]
     reader.read_strict.assert_not_awaited()
 

@@ -216,15 +216,16 @@ class TodoPokeRuntimeCoordinator:
                     if latest_human_cursor is not None and (poke_cursor is not None or last_poke_event_id is None):
                         return ThreadHumanActivity(latest_human_cursor, poke_cursor)
 
-                if page.next_cursor is None or since_ts_ms is None or not page.messages:
+                next_cursor = page.next_cursor
+                if next_cursor is None or next_cursor == before or since_ts_ms is None:
                     break
                 # When the poke is still missing, allow a little server-clock skew around the local delivery time.
                 missing_poke = last_poke_event_id is not None and poke_cursor is None
                 human_after_boundary = latest_human_cursor is not None and latest_human_cursor[0] > since_ts_ms
                 grace_ms = _POKE_SEARCH_CLOCK_SKEW_MS if missing_poke and not human_after_boundary else 0
-                if page.messages[0].created_ts < since_ts_ms - grace_ms:
+                if next_cursor.created_ts < since_ts_ms - grace_ms:
                     break
-                before = page.next_cursor
+                before = next_cursor
         except ReplyMembershipPendingError:
             return None
         return ThreadHumanActivity(latest_human_cursor=latest_human_cursor, poke_cursor=poke_cursor)
