@@ -936,7 +936,7 @@ class TodoTools(Toolkit):
             return assignee_error
         requester_id = _runtime_context().requester_id
 
-        def create_item(data: dict[str, Any]) -> dict[str, Any] | str | NoWriteResult:
+        def create_item(data: dict[str, Any]) -> dict[str, Any] | NoWriteResult:
             _ensure_thread_state(data, room_id, thread_id)
             items_by_id = {item["id"]: item for item in data["items"]}
             for dep_id in dep_ids:

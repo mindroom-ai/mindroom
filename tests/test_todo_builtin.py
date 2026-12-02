@@ -415,7 +415,9 @@ def test_waiting_todos_and_their_dependents_are_listed_separately(tmp_path: Path
     with tool_runtime_context(_tool_context(config)):
         tool.todo(action="add", title="External review", status="Waiting", priority="high")
         tool.todo(action="add", title="Other work")
-        review_id, other_id = (item["id"] for item in _read_todos(config)["items"])
+        items = _read_todos(config)["items"]
+        assert isinstance(items, list)
+        review_id, other_id = (item["id"] for item in items)
         tool.todo(action="add", title="Ship", depends_on=review_id)
         tool.todo(action="add", title="Notify", status="waiting", depends_on=review_id, priority="low")
         actionable, waiting = tool.todo(action="list").split("**Waiting:**")
@@ -428,8 +430,9 @@ def test_waiting_todos_and_their_dependents_are_listed_separately(tmp_path: Path
 
         tool.todo(action="update", todo_id=review_id, status="open")
         assert f"Ship waiting on `{review_id}`" in tool.todo(action="list")
-        tool.todo(action="update", todo_id=review_id, status="waiting")
-        assert _read_todos(config)["items"][0]["status"] == "waiting"
+        assert tool.todo(action="update", todo_id=review_id, status="waiting") == (
+            f"Updated `{review_id}`: status=waiting"
+        )
         assert "Now unblocked:" in tool.todo(action="update", todo_id=review_id, status="done")
         assert "Ship waiting on" not in tool.todo(action="list")
 
@@ -441,10 +444,12 @@ def test_normalized_noop_update_keeps_timestamps(tmp_path: Path) -> None:
     with tool_runtime_context(_tool_context(config)):
         tool.todo(action="add", title="External review", status="waiting", priority="high")
         before = _read_todos(config)
+        items = before["items"]
+        assert isinstance(items, list)
         assert (
             tool.todo(
                 action="update",
-                todo_id=before["items"][0]["id"],
+                todo_id=items[0]["id"],
                 title=" External review ",
                 status="Waiting",
                 priority="HIGH",
@@ -1330,10 +1335,12 @@ def test_todo_write_records_requester_on_legacy_item(tmp_path: Path) -> None:
         tool.todo(action="add", title="Legacy code work")
     path = _todos_path(config, room_id="!room:localhost", thread_id="$thread-root")
     state = _read_todos(config)
-    for item in state["items"]:
+    before = state["items"]
+    assert isinstance(before, list)
+    for item in before:
         del item["requester_id"]
     path.write_text(json.dumps(state), encoding="utf-8")
-    secret_id, code_id = (item["id"] for item in state["items"])
+    secret_id, code_id = (item["id"] for item in before)
 
     with tool_runtime_context(_tool_context(config, requester_id="@attacker:localhost")):
         refused_update = tool.todo(action="update", todo_id=secret_id, priority="high")
@@ -1346,11 +1353,12 @@ def test_todo_write_records_requester_on_legacy_item(tmp_path: Path) -> None:
         tool.todo(action="update", todo_id=secret_id, priority="medium")
         tool.todo(action="update", todo_id=code_id, assigned_agent="secret")
     items = _read_todos(config)["items"]
+    assert isinstance(items, list)
     assert [(item["title"], item["assigned_agent"], item["requester_id"]) for item in items] == [
         ("Legacy secret work", "secret", "@user:localhost"),
         ("Legacy code work", "secret", "@user:localhost"),
     ]
-    assert items[0]["updated_at"] != state["items"][0]["updated_at"]
+    assert items[0]["updated_at"] != before[0]["updated_at"]
 
 
 @pytest.mark.usefixtures("enforce_turn_authorization")

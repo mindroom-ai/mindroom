@@ -494,7 +494,6 @@ _.cancel_outcome  # Agent CLI protocol receipt field serialized on the wire (src
 _.oauth_logins  # Pydantic API response field (src/mindroom/api/egress_credentials.py)
 _.set_cdata_mode  # HTMLParser override preventing raw-text mode for disallowed tags (src/mindroom/matrix/message_builder.py)
 _.is_conditional  # LEGACY_COMPAT Pydantic field preserving byte-identical workflow serialization (src/mindroom/scheduling/tasks.py)
-get_pending_schedule_thread_ids_for_room  # Scheduler read API; auto-pokes reuse their existing room snapshot instead.
 _.remaining_percent  # PassiveWindow dataclass field serialized via fields(self) (src/mindroom/usage/limit_store.py)
 _.get_firing  # Public store inspection method exercised by tests (src/mindroom/reactive_triggers/store.py)
 _.pending_responses  # Public journal inspection method exercised by tests (src/mindroom/desktop/command_journal.py)
