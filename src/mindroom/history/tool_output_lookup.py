@@ -20,6 +20,9 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
 
 
+type ToolOutputMatch = tuple[Message, tuple[int, int]]
+
+
 @dataclass(frozen=True, slots=True)
 class PrunedToolOutputLookupResult:
     """The outcome of a lookup, with the original result text and metadata on success."""
@@ -71,15 +74,19 @@ class ToolOutputReader:
         offset: int,
         message_id: str | None,
         limit: int,
-    ) -> list[Message]:
-        """Return at most ``limit`` matching outputs, newest first; scan off the event loop."""
-        return await asyncio.to_thread(
-            self._matches,
-            None,
-            message_id,
-            lambda message: pattern.search(message.get_content_string(), offset) is not None,
-            limit,
-        )
+    ) -> list[ToolOutputMatch]:
+        """Return at most ``limit`` newest matching outputs with their first match spans, scanned off-loop."""
+        spans: dict[str, tuple[int, int]] = {}
+
+        def matches(message: Message) -> bool:
+            match = pattern.search(message.get_content_string(), offset)
+            if match is None:
+                return False
+            spans[message.id] = match.span()
+            return True
+
+        messages = await asyncio.to_thread(self._matches, None, message_id, matches, limit)
+        return [(message, spans[message.id]) for message in messages]
 
     def _matches(
         self,
@@ -143,4 +150,4 @@ def bind_tool_output_reader(
     return ToolOutputReader((storage.store, storage.session.session_id, storage.scope), include_folded)
 
 
-__all__ = ["PrunedToolOutputLookupResult", "ToolOutputReader", "bind_tool_output_reader"]
+__all__ = ["PrunedToolOutputLookupResult", "ToolOutputMatch", "ToolOutputReader", "bind_tool_output_reader"]

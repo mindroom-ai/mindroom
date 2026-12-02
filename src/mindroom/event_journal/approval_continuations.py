@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.history.types import HistoryScope
 from mindroom.redaction import redact_sensitive_text
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
@@ -247,6 +248,7 @@ class ApprovalContinuation:
     # The paused turn's ID, which its resumed run keeps.
     turn_id: str = field(kw_only=True)
     history_scope: HistoryScope | None = None
+    scheduled_history_budget: ScheduledHistoryBudget | None = None
     # Who sent and who requested the paused turn, restored for the resumed hooks.
     origin: TurnOrigin = field(kw_only=True)
     memory_prompt: str | None = None
@@ -268,6 +270,11 @@ class ApprovalContinuation:
     # The span that runs a claimed continuation: its reply's resume, or the
     # response that waited in place. A pointer to the claim, like ``span_id``.
     claim_span_id: str | None = field(default=None, compare=False)
+
+    @property
+    def history_replay_disabled(self) -> bool:
+        """Return whether this scheduled turn was explicitly barred from prior history."""
+        return self.scheduled_history_budget is not None and self.scheduled_history_budget.limit == 0
 
     @property
     def source_event_ids(self) -> tuple[str, ...]:
@@ -306,6 +313,11 @@ def _context(continuation: ApprovalContinuation) -> dict[str, object]:
         "reply_to_event_id": continuation.reply_to_event_id,
         "turn_id": continuation.turn_id,
         "history_scope": continuation.history_scope.to_metadata() if continuation.history_scope is not None else None,
+        **(
+            {"scheduled_history_budget": asdict(continuation.scheduled_history_budget)}
+            if continuation.scheduled_history_budget is not None
+            else {}
+        ),
         "origin": _origin_to_dict(continuation.origin),
         "memory_prompt": continuation.memory_prompt,
         "memory_thread_history": [
@@ -313,6 +325,14 @@ def _context(continuation: ApprovalContinuation) -> dict[str, object]:
         ],
         "thread_summary_message_count_hint": continuation.thread_summary_message_count_hint,
     }
+
+
+def _scheduled_history_budget(value: object) -> ScheduledHistoryBudget | None:
+    match value:
+        case {"limit": int() as limit, "source_event_id": str() as event_id} if type(limit) is int and limit >= 0:
+            return ScheduledHistoryBudget(limit=limit, source_event_id=event_id)
+        case _:
+            return None
 
 
 def _json(value: Mapping[str, object]) -> str:
@@ -441,6 +461,7 @@ def _from_rows(
         # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_without_a_turn_id_loads_with_its_approval_id.
         turn_id=cast("str | None", stored.get("turn_id")) or str(row["approval_id"]),
         history_scope=HistoryScope.from_metadata(stored["history_scope"]),
+        scheduled_history_budget=_scheduled_history_budget(stored.get("scheduled_history_budget")),
         origin=origin,
         memory_prompt=cast("str | None", stored["memory_prompt"]),
         memory_thread_history=tuple(

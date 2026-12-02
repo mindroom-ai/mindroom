@@ -113,6 +113,7 @@ Text compaction keeps every run in the conversation database and replays a merge
 On a cold turn or to avoid compaction, MindRoom may replay large earlier tool results as short notices instead of their full text.
 The original results remain in stored history, and a notice for saved output still names the file.
 Agents can retrieve pruned and compacted inline tool outputs with `read_tool_output(tool_call_id=...)`, or find them with `read_tool_output(query=...)`.
+Recall covers pruned outputs and text-compacted folds, not outputs hidden only by a provider-native checkpoint.
 Run-local compaction keeps recall available for the current run only; replies resuming after approval cannot recall compacted outputs from stored history.
 
 Compaction deletes no stored history; only Matrix redaction, regenerating an edited message, and conversation deletion remove runs.

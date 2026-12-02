@@ -379,6 +379,9 @@ class ResolvedReplayPlan:
     num_history_messages: int | None = None
 
 
+NO_STORED_HISTORY = ResolvedReplayPlan(mode="disabled", estimated_tokens=0, add_history_to_context=False)
+
+
 @dataclass(frozen=True)
 class CompactionDecision:
     """Resolved compaction lifecycle decision for one history preparation."""

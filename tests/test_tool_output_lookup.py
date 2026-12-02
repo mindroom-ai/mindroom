@@ -213,7 +213,8 @@ async def test_search_prioritizes_live_outputs_then_newer_folds_within_one_run(s
             [(old_fold, older.id), (new_fold, newer.id), (new_fold, excerpt.id)],
         )
     reader = bind_tool_output_reader(RunStorage(store, session, _SCOPE), include_folded=True)
-    assert [m.id for m in await reader.search(re.compile("common marker"), 0, None, 4)] == ["live", "newer", "older"]
+    matches = await reader.search(re.compile("common marker"), 2, None, 4)
+    assert [(m.id, span) for m, span in matches] == [(name, (14, 27)) for name in ("live", "newer", "older")]
 
 
 @pytest.mark.asyncio

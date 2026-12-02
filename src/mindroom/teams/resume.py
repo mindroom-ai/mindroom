@@ -378,6 +378,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
     quiet: bool,
     live_ai_run: ReplyAiRunProgress | None = None,
     telemetry: TurnTelemetry | None = None,
+    replay_stored_history: bool = True,
 ) -> CompletedApprovalRun | PausedAttempt:
     """Rebuild a team and continue its exact persisted paused run.
 
@@ -496,7 +497,11 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             runtime_model_name=model_name,
             prepared_history=None,
         )
-        plan = configured_replay_plan(history_settings=built.history_settings, estimated_tokens=0)
+        plan = configured_replay_plan(
+            history_settings=built.history_settings,
+            estimated_tokens=0,
+            add_history_to_context=replay_stored_history,
+        )
         # The resumed turn goes on from what its subagents had cost before the pause, and its reply reports it.
         subagent_cost = SubagentCost.from_metadata(persisted.metadata)
         leader = LeaderRun(

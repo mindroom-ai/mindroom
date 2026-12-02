@@ -486,7 +486,7 @@ async def test_mid_turn_fold_keeps_verbatim_tool_output_recallable(
         [reader] = readers
         assert (await reader("source", None)).content == "pong"
         hits = await reader.search(re.compile("pong"), 0, None, 2)
-        assert [hit.tool_call_id for hit in hits] == ["source"]
+        assert [(hit.tool_call_id, span) for hit, span in hits] == [("source", (0, 4))]
 
 
 @pytest.mark.asyncio

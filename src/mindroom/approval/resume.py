@@ -239,6 +239,7 @@ class ResumeRunner:
     storage: RunStorage
     user_id: str | None
     turn_recorder: TurnRecorder | None = None
+    replay_stored_history: bool = True
     steering: bool = False
     """Whether the resumed run owns its reply, as a top-level approval's does; a delegated child's does not."""
     continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
@@ -249,7 +250,11 @@ class ResumeRunner:
 
     @cached_property
     def _replay_plan(self) -> ResolvedReplayPlan:
-        return configured_replay_plan(history_settings=self.build.history_settings, estimated_tokens=0)
+        return configured_replay_plan(
+            history_settings=self.build.history_settings,
+            estimated_tokens=0,
+            add_history_to_context=self.replay_stored_history,
+        )
 
     @cached_property
     def _compaction_requests(self) -> dict[HistoryScope, str | None]:

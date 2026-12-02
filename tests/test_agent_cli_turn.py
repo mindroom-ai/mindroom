@@ -67,8 +67,8 @@ from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
 from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_tool
-from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
+from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolValue

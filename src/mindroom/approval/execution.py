@@ -248,6 +248,7 @@ async def _continue_persisted_agent(
         storage=storage,
         user_id=continuation.requester_id,
         steering=True,
+        replay_stored_history=not continuation.history_replay_disabled,
         continue_after_text=continue_after_text,
         turn_recorder=turn_recorder,
         on_usage_updated=on_usage_updated,
@@ -384,6 +385,7 @@ def _continuation_turn_context(
         owner_run=owner_run,
         active_model_name=model_name,
         active_event_ids=frozenset(continuation.source_event_ids),
+        scheduled_history_budget=continuation.scheduled_history_budget,
         prompt_meta=prompt_meta,
     )
 

@@ -13,8 +13,7 @@ from mindroom.tool_system.invocation import current_tool_call
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from mindroom.history.tool_output_lookup import PrunedToolOutputLookupResult
-    from mindroom.llm.messages import Message
+    from mindroom.history.tool_output_lookup import PrunedToolOutputLookupResult, ToolOutputMatch
     from mindroom.tool_system.tool_function import ToolFunction
 
 READ_TOOL_OUTPUT_NAME = "read_tool_output"
@@ -114,30 +113,27 @@ def _search(content: str, offset: int, limit: int, query: str, continue_at: Call
 
 
 def _search_outputs(
-    messages: Sequence[Message],
-    pattern: re.Pattern[str],
+    matches: Sequence[ToolOutputMatch],
     offset: int,
     limit: int,
 ) -> str:
-    if not messages:
+    if not matches:
         return "No matches in retained tool output."
     pieces: list[str] = []
     bytes_left = _MAX_BYTES - len(_SEARCH_TRUNCATED)
-    for message in messages[:_SEARCH_RESULTS]:
+    for message, (match_start, match_end) in matches[:_SEARCH_RESULTS]:
         text = message.get_content_string()
-        match = pattern.search(text, offset)
-        assert match is not None
         ids = (
             f"tool_call_id={_metadata(message.tool_call_id or '')} message_id={_metadata(message.id)} "
             f"tool={_metadata(message.tool_name or 'unknown')}"
         )
-        start = max(offset, match.start() - _SEARCH_CONTEXT)
-        desired_end = min(len(text), match.end() + _SEARCH_CONTEXT)
+        start = max(offset, match_start - _SEARCH_CONTEXT)
+        desired_end = min(len(text), match_end + _SEARCH_CONTEXT)
         # Reserve for the longest possible offset label and the separator before the next hit.
-        budget = bytes_left - len(f"[tool_output {ids} chars={match.start()}-{desired_end}]\n\n\n".encode())
+        budget = bytes_left - len(f"[tool_output {ids} chars={match_start}-{desired_end}]\n\n\n".encode())
         snippet = _utf8_prefix(text[start : min(desired_end, start + limit)], budget) if budget > 0 else ""
-        if start + len(snippet) <= match.start():
-            start = match.start()
+        if start + len(snippet) <= match_start:
+            start = match_start
             snippet = _utf8_prefix(text[start : min(desired_end, start + limit)], budget) if budget > 0 else ""
         if not snippet:
             break
@@ -147,7 +143,7 @@ def _search_outputs(
             return "\n\n".join(pieces) + _SEARCH_TRUNCATED
         limit -= len(snippet)
         bytes_left -= len(piece.encode()) + 2
-    return "\n\n".join(pieces) + (_SEARCH_TRUNCATED if len(pieces) < len(messages) else "")
+    return "\n\n".join(pieces) + (_SEARCH_TRUNCATED if len(pieces) < len(matches) else "")
 
 
 class ReadToolOutputTools(Toolkit):
@@ -204,7 +200,7 @@ class ReadToolOutputTools(Toolkit):
             assert query is not None
             pattern = re.compile(re.escape(query), re.IGNORECASE)
             matches = await reader.search(pattern, offset, message_id, _SEARCH_RESULTS + 1)
-            return _search_outputs(matches, pattern, offset, limit)
+            return _search_outputs(matches, offset, limit)
         result = await reader(tool_call_id, message_id)
         if result.status != "ok":
             return _AMBIGUOUS if result.status == "ambiguous" else _NOT_FOUND

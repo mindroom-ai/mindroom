@@ -428,6 +428,7 @@ class ApprovalContinuationRunner:
                 reply_to_event_id=target.reply_to_event_id,
                 turn_id=request.turn_id,
                 history_scope=history_scope,
+                scheduled_history_budget=request.scheduled_history_budget,
                 origin=request.response_envelope.origin,
                 memory_prompt=request.prompt,
                 memory_thread_history=tuple(
@@ -1229,6 +1230,7 @@ class ApprovalContinuationRunner:
             attachment_ids=continuation.attachment_ids,
             correlation_id=continuation.correlation_id,
             turn_id=continuation.turn_id,
+            scheduled_history_budget=continuation.scheduled_history_budget,
             participating_agent_names=continuation.team_member_names or (continuation.entity_name,),
         )
 
@@ -1446,6 +1448,7 @@ class ApprovalContinuationRunner:
                             member_model_names=dict(continuation.team_member_model_names) or None,
                             approval_calls=continuation.calls,
                             history_scope=continuation.history_scope,
+                            replay_stored_history=not continuation.history_replay_disabled,
                             prior_tool_trace=paused_answer.tool_trace,
                             prior_presentation_state=paused_answer.team_state,
                             show_tool_calls=continuation.show_tool_calls,
