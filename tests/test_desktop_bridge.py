@@ -2304,6 +2304,147 @@ async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # n
 
 
 @pytest.mark.asyncio
+async def test_stop_access_does_not_launch_profile_after_proxy_setup(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The driver and proxy can finish setup, but cannot launch a window after the fence."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def start_proxy() -> None:
+        entered.set()
+        await release.wait()
+
+    proxy = SimpleNamespace(endpoint="socks5://127.0.0.1:1234", start=start_proxy, close=AsyncMock())
+    manager = _FakePlaywrightManager()
+    monkeypatch.setattr("mindroom.desktop.local_browser.BrowserDestinationProxy", lambda **_kw: proxy)
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+    browser = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    bridge = DesktopBridge(
+        object(),
+        FakeProvider(),
+        _policy(allow_control=True, browser_enabled=True),
+        browser,
+        clock=lambda: NOW_SECONDS,
+    )
+    command = _command("browser_control", parameters={"browser_action": "start", "browser_parameters": {}})
+    active = asyncio.create_task(_handle(bridge, _event(command)))
+    stop = None
+    try:
+        async with asyncio.timeout(4):
+            await entered.wait()
+            stop = asyncio.create_task(bridge.stop())
+            await asyncio.sleep(0)
+            assert bridge.local_status()["gui_mode"] == "stopped"
+            assert not stop.done()
+            release.set()
+            await stop
+            await active
+        assert _response(transport).result["action_outcome"] == "unknown"
+        assert manager.launch_calls == []
+        assert manager.stopped == 1
+        proxy.close.assert_awaited_once()
+    finally:
+        release.set()
+        await asyncio.gather(active, return_exceptions=True)
+        await (bridge.stop() if stop is None else stop)
+        await browser.close()
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "stopping"), [("locator", True), ("cdp", True), ("locator", False)])
+async def test_stop_access_fences_input_parked_at_a_dialog(  # noqa: PLR0915
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    path: str,
+    *,
+    stopping: bool,
+) -> None:
+    """A returned dialog receipt does not let its parked fill submit after Stop Access."""
+    resume, draining, finish_stop = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    page = _FakePage()
+    dialog = SimpleNamespace(
+        type="alert",
+        message="Fixture dialog",
+        default_value="",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
+    manager = _FakePlaywrightManager(cdp_browser=_FakeBrowser([_FakeContext([page])]))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+    browser = LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="ws://127.0.0.1:9222")
+    bridge = DesktopBridge(
+        object(),
+        FakeProvider(),
+        _policy(allow_control=True, browser_enabled=True),
+        browser,
+        clock=lambda: NOW_SECONDS,
+    )
+
+    async def fill_and_open_dialog(*_args: object, **_kwargs: object) -> None:
+        page.actions.append(("fill",))  # Already sent before the browser opens its modal.
+        page.emit("dialog", dialog)
+        await resume.wait()
+
+    async def drain_reply() -> bool:
+        draining.set()
+        await finish_stop.wait()
+        return True
+
+    stop = None
+    try:
+        async with asyncio.timeout(4):
+            (entry,) = (await browser.execute("start", {})).payload["tabs"]
+            target = entry["targetId"]
+            tab = browser.registry.tabs[target]
+            if path == "cdp":
+                monkeypatch.setattr("mindroom.browser.cdp_targeting._cdp_fill", fill_and_open_dialog)
+                tab.ref_targets["e1"] = pc.ResolvedRef(ref="e1", selector=None, backend_dom_node_id=1)
+                ref, submit = "e1", ("press", "Enter")
+            else:
+                monkeypatch.setattr("mindroom.browser.page_act.resilient_fill", fill_and_open_dialog)
+                ref, submit = "#field", ("locator_press", "#field", "Enter")
+            command = _command(
+                "browser_control",
+                parameters={
+                    "browser_action": "act",
+                    "browser_parameters": {
+                        "targetId": target,
+                        "request": {"kind": "type", "ref": ref, "text": "fixture", "submit": True},
+                        "observation": "none",
+                        "settle_ms": 0,
+                    },
+                },
+            )
+            await _handle(bridge, _event(command))
+            assert _response(transport).result["interruptedByDialog"] is True
+            assert tab.active_dialog is not None
+            parked = tab.active_dialog.interrupted_task
+            assert parked is not None
+            assert page.actions == [("fill",)]
+            if stopping:
+                monkeypatch.setattr(bridge, "deliver_pending", drain_reply)
+                stop = asyncio.create_task(bridge.stop())
+                await draining.wait()
+                assert not stop.done()
+            page.emit("dialogclosed", dialog)
+            resume.set()
+            await asyncio.gather(parked, return_exceptions=True)
+            assert page.actions == ([("fill",)] if stopping else [("fill",), submit])
+            dialog.accept.assert_not_awaited()
+            dialog.dismiss.assert_not_awaited()
+    finally:
+        resume.set()
+        finish_stop.set()
+        await (bridge.stop() if stop is None else stop)
+        await browser.close()
+        bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_escape_does_not_cancel_browser_stop_teardown(transport: AsyncMock) -> None:
     """A physical interrupt during exclusive cleanup cannot strand the browser teardown."""
     entered, release = asyncio.Event(), asyncio.Event()

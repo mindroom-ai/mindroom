@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, Protocol
@@ -71,7 +72,9 @@ class UploadSource(Protocol):
 
 INTERRUPTED_TASK_DRAIN_SECONDS = 0.5
 _DIALOG_TEARDOWN_TIMEOUT_SECONDS = 1.0
-_PARKED_DIALOG_TASKS: set[asyncio.Task[Any]] = set()
+PARKED_INPUT_STOPPING: ContextVar[Callable[[], bool] | None] = ContextVar("parked_input_stopping", default=None)
+# Keep dialog helpers and parked actions alive; only the latter have a Stop Access fence.
+_PARKED_DIALOG_TASKS: dict[asyncio.Task[Any], Callable[[], bool] | None] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,17 +147,30 @@ def _sanitize_dialog_value(value: object) -> str:
 
 
 def _suppress_task_exc(task: asyncio.Task[Any]) -> None:
-    _PARKED_DIALOG_TASKS.discard(task)
+    _PARKED_DIALOG_TASKS.pop(task, None)
     if not task.cancelled():
         with suppress(Exception):
             task.exception()
 
 
-def _track_parked_task(task: asyncio.Task[Any], *, cancel: bool = False) -> None:
-    _PARKED_DIALOG_TASKS.add(task)
+def _track_parked_task(
+    task: asyncio.Task[Any],
+    *,
+    cancel: bool = False,
+    stopping: Callable[[], bool] | None = None,
+) -> None:
+    _PARKED_DIALOG_TASKS[task] = stopping
     task.add_done_callback(_suppress_task_exc)
-    if cancel and not task.done():
+    if (cancel or (stopping is not None and stopping())) and not task.done():
         task.cancel()
+
+
+def cancel_stopped_parked_input() -> None:
+    """Cancel parked input whose owner's fence has closed, without answering its dialog."""
+    loop = asyncio.get_running_loop()
+    for task, stopping in tuple(_PARKED_DIALOG_TASKS.items()):
+        if task.get_loop() is loop and stopping is not None and stopping() and not task.cancelling():
+            task.cancel()
 
 
 def spawn_dialog_task(coro: Coroutine[Any, Any, None]) -> bool:
@@ -285,8 +301,8 @@ async def run_interruptible_by_dialog[T](
         raise
     if action_task in done:
         return action_task.result(), tab.active_dialog
-    _track_parked_task(action_task)
     if (active := tab.active_dialog) is not None:
+        _track_parked_task(action_task, stopping=PARKED_INPUT_STOPPING.get())
         active.interrupted_task = action_task
         return None, active
     return await action_task, tab.active_dialog
@@ -869,6 +885,7 @@ __all__ = [
     "INTERRUPTED_TASK_DRAIN_SECONDS",
     "MAX_CONSOLE_ENTRIES",
     "MAX_STAGED_UPLOAD_BYTES",
+    "PARKED_INPUT_STOPPING",
     "PLAYWRIGHT_INSTALL_COMMAND",
     "SNAPSHOT_JS",
     "VIEWPORT_HEIGHT",
@@ -881,6 +898,7 @@ __all__ = [
     "append_console",
     "attach_staged_upload",
     "cached_tab_title",
+    "cancel_stopped_parked_input",
     "capture_pdf",
     "capture_screenshot",
     "capture_snapshot",

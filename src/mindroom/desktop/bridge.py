@@ -16,6 +16,7 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from typing import TYPE_CHECKING, Literal, cast
 
+from mindroom.browser import page_controller as pc
 from mindroom.desktop import os_safety
 from mindroom.desktop.accessibility import (
     CHROMIUM_APP_IDS,
@@ -910,6 +911,7 @@ class DesktopBridge:
                     and key not in self._interrupted_controllers
                 ):
                     operation.cancel()
+        pc.cancel_stopped_parked_input()
         self.revoke_local_control()
         if self.shell is not None:
             # Pending approval can otherwise hold the shell lane until the command expires.
@@ -1756,7 +1758,9 @@ class DesktopBridge:
             return result
 
         may_answer = self._browser_dialog_guard(command, controller_key) if action == "dialog" else None
-        token = BROWSER_INPUT_GUARD.set(BrowserInputGuard(check_input, lambda: not self._accepting, may_answer))
+        guard = BrowserInputGuard(check_input, lambda: not self._accepting, may_answer)
+        token = BROWSER_INPUT_GUARD.set(guard)
+        parked_token = pc.PARKED_INPUT_STOPPING.set(guard.stopping)
         try:
             # These exclusive commands acquire handles under the provider's setup deadline.
             # Fence their next input, but do not cancel acquisition before the owner receives its handles.
@@ -1777,6 +1781,7 @@ class DesktopBridge:
                 raise PlaywrightActionOutcomeUnknownError(stopped) from exc
             raise
         finally:
+            pc.PARKED_INPUT_STOPPING.reset(parked_token)
             BROWSER_INPUT_GUARD.reset(token)
 
     def _gui_permission_error(self, command: DesktopCommand, *, mode: DesktopObservationMode) -> str | None:

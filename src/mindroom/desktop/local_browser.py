@@ -343,6 +343,7 @@ class LocalPlaywrightDesktopBrowser:
         if (executable := resolve_profile_chromium_executable(playwright, self._executable_path)) is not None:
             launch_kwargs["executable_path"] = str(executable)
         pc.give_chromium_a_short_tmpdir(launch_kwargs)
+        check_browser_input()
         context = await playwright.chromium.launch_persistent_context(**launch_kwargs)
         self._context = context
         context.on("close", lambda _ctx=None: self._on_external_disconnect(expected=context, current=self._context))
