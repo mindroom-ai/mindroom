@@ -29,6 +29,12 @@ def test_contacts_config_refuses_control_tools(name: str) -> None:
         ContactsConfig(tools=["calculator", name])
 
 
+def test_contacts_config_refuses_retired_dynamic_workflow() -> None:
+    """A removed workflow toolkit fails with guidance, not the replacement's contact-turn error."""
+    with pytest.raises(ValidationError, match=r"contacts\.tools: Tool 'dynamic_workflow' was removed"):
+        ContactsConfig(tools=["dynamic_workflow"])
+
+
 def test_contacts_config_accepts_ordinary_tools_and_rejects_unknown_fields() -> None:
     """Ordinary tool names pass, and a misspelled field fails instead of being ignored."""
     assert ContactsConfig(tools=["calculator"], rules=["Be brief."]).tools == ["calculator"]

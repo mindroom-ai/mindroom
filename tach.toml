@@ -1781,6 +1781,7 @@ depends_on = [
     "mindroom.approval.receipt_readers",
     "mindroom.approval.response",
     "mindroom.constants",
+    "mindroom.contacts.turns",
     "mindroom.delivery_gateway",
     "mindroom.event_journal",
     "mindroom.hooks",
@@ -4425,6 +4426,7 @@ path = "mindroom.custom_tools.matrix_message"
 depends_on = [
     "mindroom.delegation.lifecycle",
     "mindroom.contacts.parties",
+    "mindroom.contacts.store",
     "mindroom.contacts.turns",
     "mindroom.custom_tools.attachment_helpers",
     "mindroom.custom_tools.matrix_agent_discovery",
@@ -4588,6 +4590,7 @@ depends_on = [
 path = "mindroom.custom_tools.matrix_agent_discovery"
 depends_on = [
     "mindroom.agent_descriptions",
+    "mindroom.contacts.store",
     "mindroom.contacts.turns",
     "mindroom.entity_resolution",
     "mindroom.responder_availability",
@@ -9626,6 +9629,7 @@ depends_on = [
     "mindroom.ai_policy",
     "mindroom.helper_usage",
     "mindroom.constants",
+    "mindroom.contacts.turns",
     "mindroom.entity_resolution",
     "mindroom.llm",
     "mindroom.providers.registry",
@@ -9635,6 +9639,7 @@ depends_on = [
     "mindroom.matrix.identity",
     "mindroom.matrix.media",
     "mindroom.matrix.mentions",
+    "mindroom.matrix.room_membership",
     "mindroom.attachments.storage",
     "mindroom.authorization",
     "mindroom.dispatch_source",
@@ -15739,6 +15744,7 @@ depends_on = [
 path = "mindroom.config.contacts"
 depends_on = [
     "mindroom.config.judgment",
+    "mindroom.config.legacy_fields",
     "mindroom.config.schema_hints",
     "mindroom.config.tool_aliases",
     "mindroom.config.validation",

@@ -1561,6 +1561,21 @@ def test_tuwunel_registration_requires_the_instance_token(
     assert not config.get("allow_guest_registration", False)
 
 
+def test_tuwunel_admin_privileges_are_opt_in() -> None:
+    """Compose requires explicit admin grants and confines admin commands to the admin room."""
+    config = tomllib.loads(Path("local/instances/deploy/templates/tuwunel/tuwunel.toml").read_text())["global"]
+    assert config["grant_admin_to_first_user"] is False
+    assert config["admin_escape_commands"] is False
+
+    compose = yaml.safe_load(Path("local/instances/deploy/docker-compose.tuwunel.yml").read_text())
+    tuwunel_env = compose["services"]["tuwunel"]["environment"]
+    for prefix in ("TUWUNEL_", "CONDUWUIT_", "CONDUIT_"):
+        assert f"{prefix}GRANT_ADMIN_TO_FIRST_USER" not in tuwunel_env
+        assert f"{prefix}REGISTRATION__GRANT_ADMIN_TO_FIRST_USER" not in tuwunel_env
+        assert f"{prefix}ADMIN_ESCAPE_COMMANDS" not in tuwunel_env
+        assert f"{prefix}ADMIN__ESCAPE_COMMANDS" not in tuwunel_env
+
+
 def test_ensure_env_secrets_fills_only_empty_values(tmp_path: Path) -> None:
     """Existing secrets are preserved while empty template placeholders are replaced once."""
     env_file = tmp_path / "alpha.env"

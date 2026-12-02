@@ -328,13 +328,10 @@ def test_docker_worker_run_arguments_match_their_golden(
     labels["mindroom.ai/startup-manifest-hash"] = "<STARTUP_MANIFEST_HASH>"
     run_call["labels"] = labels
     # The seccomp profile is long and owned by its own tests, so the golden pins its digest.
-    if "security_opt" in run_call:
-        run_call["security_opt"] = [
-            f"seccomp=<sha256:{hashlib.sha256(option.encode()).hexdigest()}>"
-            if option.startswith("seccomp=")
-            else option
-            for option in run_call["security_opt"]
-        ]
+    run_call["security_opt"] = [
+        f"seccomp=<sha256:{hashlib.sha256(option.encode()).hexdigest()}>" if option.startswith("seccomp=") else option
+        for option in run_call["security_opt"]
+    ]
     # A projection directory is named after a digest of the projected files, which hold temporary paths.
     run_call["volumes"] = [
         re.sub(r"config-projection-[0-9a-f]+", "config-projection-<DIGEST>", volume) for volume in run_call["volumes"]
@@ -350,6 +347,7 @@ def test_docker_worker_run_arguments_match_their_golden(
                 str(tmp_path): "<TMP>",
                 backend._runtime_namespace: "<RUNTIME_NAMESPACE>",
                 handle.worker_id: "<CONTAINER_NAME>",
+                backend._worker_network_name(): "<WORKER_NETWORK>",
             },
         ),
     )

@@ -239,14 +239,15 @@ If the sandbox cannot start, the browser call fails instead of running unsandbox
 ### Docker
 
 `MINDROOM_DOCKER_WORKER_SECURITY_POLICY` accepts `runtime_default` (the default) or `computer`.
-`computer` drops all Linux capabilities, sets `no-new-privileges`, and applies a packaged seccomp profile that adds only the namespace and `chroot` operations Chromium's sandbox needs to Docker's default policy.
-It applies to every dedicated Docker worker, whether or not Computer is enabled or the agent uses a browser.
+All dedicated Docker workers drop all Linux capabilities (`cap_drop=ALL`), set `no-new-privileges`, and use a runtime-scoped bridge with direct container-to-container traffic disabled.
+`computer` additionally applies a packaged seccomp profile that adds only the namespace and `chroot` operations Chromium's sandbox needs to Docker's default policy.
+The selected profile applies to the whole Docker worker pool, whether or not an agent uses a browser.
 Changing the policy replaces existing workers.
 
 Configuration fails with `MINDROOM_WORKER_COMPUTER_ENABLED=true requires MINDROOM_DOCKER_WORKER_SECURITY_POLICY=computer.` when Computer is enabled under `runtime_default`.
-Computer workers must also run as a non-root user.
-`MINDROOM_DOCKER_WORKER_USER=root` or UID 0, including a runtime that itself runs as root and passes its UID to workers, fails configuration, and a worker that starts as root refuses requests.
-An empty `MINDROOM_DOCKER_WORKER_USER` uses the image's default user.
+Dedicated workers must run as a non-root user under either policy.
+`MINDROOM_DOCKER_WORKER_USER=root` or UID 0, including an inherited UID 0 from the primary, fails configuration.
+An empty `MINDROOM_DOCKER_WORKER_USER` uses the image's default user; the dedicated runner refuses to start if that user is root.
 
 With gVisor as the worker runtime (`MINDROOM_DOCKER_WORKER_RUNTIME=runsc`), Computer needs gVisor 20261005 or later, because gVisor 20260406 crashes Chromium's page loads.
 By default, gVisor does not apply the `computer` seccomp profile inside its sandbox.

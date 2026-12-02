@@ -47,6 +47,7 @@ _OUTBOX_COLUMNS = """
     reply_id, span_id, reply_sequence, reply_row_json
 """
 _DELIVERY_STAGE_VALUES = frozenset(item.value for item in DeliveryStage)
+_UNSET_THREAD = object()
 
 
 def matrix_delivery_payload(
@@ -847,22 +848,63 @@ def has_attempted_unacknowledged_prompt_delivery(
     *,
     room_id: str,
     membership_epoch: int,
+    target_event_id: str | None = None,
+    thread_id: str | None | object = _UNSET_THREAD,
+    oldest_question_event_id: str | None = None,
 ) -> bool:
-    """Return whether this membership may show an unprojected prompt or edit."""
-    row = transaction.fetchone(
+    """Return whether unresolved delivery could affect a prompt target, thread, or the whole membership."""
+    scope = ""
+    scope_params: tuple[str, ...] = ()
+    if target_event_id is not None:
+        # An unacknowledged create cannot be a different event we already projected.
+        scope = """
+          AND (
+              delivery.edits_event_id = ?
+              OR (delivery.edits_event_id IS NULL AND NOT EXISTS (
+                  SELECT 1 FROM visible_messages AS vm
+                  WHERE vm.principal_id = delivery.principal_id AND vm.room_id = delivery.room_id
+                    AND vm.logical_event_id = ?
+              ))
+          )
         """
-        SELECT 1 AS present FROM matrix_delivery_outbox
+        scope_params = (target_event_id, target_event_id)
+    elif thread_id is not _UNSET_THREAD:
+        # Replacements keep the original message's thread. The stored delivery target can differ from that
+        # projection (e.g. a hook overrode the original relation), so fall back to it only without a projection.
+        scope = """
+          AND COALESCE((
+              SELECT vm.thread_id FROM visible_messages AS vm
+              WHERE vm.principal_id = delivery.principal_id AND vm.room_id = delivery.room_id
+                AND vm.logical_event_id = delivery.edits_event_id
+          ), delivery.thread_id) = ?
+        """
+        scope_params = (encode_thread_id(cast("str | None", thread_id)),)
+        if oldest_question_event_id is not None:
+            # A numeric answer selects the oldest prompt. Its edits and pending creates can still change that choice.
+            scope += " AND (delivery.edits_event_id IS NULL OR delivery.edits_event_id = ?)"
+            scope_params += (oldest_question_event_id,)
+    # Keep room_id as a filter on the question lookup. Otherwise SQLite prefers the
+    # room/revision index and walks the room instead of seeking the question ID.
+    row = transaction.fetchone(
+        f"""
+        SELECT 1 AS present FROM matrix_delivery_outbox AS delivery
         WHERE principal_id = ? AND room_id = ? AND membership_epoch = ?
           AND event_type = 'm.room.message'
           AND attempted = 1 AND retired = 0 AND acknowledged_event_id IS NULL
           AND permanent_failure_reason IS NULL
+          {scope}
           AND (
-              edits_event_id IS NOT NULL
-              OR payload_json LIKE ?
+              payload_json LIKE ?
+              OR (edits_event_id IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM interactive_questions AS question
+                  WHERE question.principal_id = delivery.principal_id
+                    AND question.question_event_id = delivery.edits_event_id
+                    AND (question.room_id = delivery.room_id) IS TRUE
+              ))
           )
         LIMIT 1
-        """,
-        (principal_id, room_id, membership_epoch, f'%"{INTERACTIVE_PROMPT_KEY}"%'),
+        """,  # noqa: S608 - fixed scope clauses, not interpolated input
+        (principal_id, room_id, membership_epoch, *scope_params, f'%"{INTERACTIVE_PROMPT_KEY}"%'),
     )
     return row is not None
 
