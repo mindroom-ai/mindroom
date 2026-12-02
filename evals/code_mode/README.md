@@ -13,6 +13,7 @@ The default is all five MindRoom arms:
 - `mindroom_direct`: MCP tools are offered directly, without Code Mode or shell.
 
 **Security note:** the CLI arms run model-selected shell commands and local Python in temporary directories. The process environment is reduced, but a temporary directory is not a filesystem or network sandbox. Run live comparisons only on a machine or VM suitable for untrusted commands.
+The CLI arms run with the repo on `PYTHONPATH` and assume a cooperative model rather than providing adversarial anti-cheating isolation.
 
 ## Usage
 

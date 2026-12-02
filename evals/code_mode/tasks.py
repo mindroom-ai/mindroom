@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING
 
 from .ops_mcp_server import (
     BAD_INCIDENT,
-    BAD_SERVICE,
     BENCH_COMMENT,
     LOCK_ERROR,
     MITIGATION_NOTES,
@@ -68,9 +67,11 @@ def _unique_keys(pairs: list[tuple[str, object]]) -> JSONObject:
 
 
 def extract_answer(final_text: str) -> JSONObject:
-    """Parse the last complete JSON fence, or a reply consisting entirely of a JSON object."""
-    blocks = _FENCES.findall(final_text)
-    answer = json.loads(blocks[-1] if blocks else final_text.strip(), object_pairs_hook=_unique_keys)
+    """Parse a terminal JSON fence, or a reply consisting entirely of a JSON object."""
+    blocks = list(_FENCES.finditer(final_text))
+    match = blocks[-1] if blocks else None
+    payload = match[1] if match is not None and not final_text[match.end() :].strip() else final_text.strip()
+    answer = json.loads(payload, object_pairs_hook=_unique_keys)
     if not isinstance(answer, dict):
         msg = "answer must be a JSON object"
         raise TypeError(msg)
@@ -186,10 +187,7 @@ def _pre_update_error(entries: Sequence[AuditEntry]) -> str | None:
     ):
         return f"Missing get_incident_detail for {BAD_INCIDENT} before first update_incident"
     if not any(
-        entry["tool"] == "list_deployments"
-        and entry["arguments"].get("service_id") == BAD_SERVICE
-        and deploy_id in entry.get("deployment_ids", ())
-        for entry in entries
+        entry["tool"] == "list_deployments" and deploy_id in entry.get("deployment_ids", ()) for entry in entries
     ):
         return f"Missing fetch of linked production canary {deploy_id} before first update_incident"
     return None

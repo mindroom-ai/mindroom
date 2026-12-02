@@ -296,15 +296,21 @@ async def _cli_server(enabled: bool) -> AsyncIterator[TurnToolRegistry | None]:
             await serving
 
 
+def _shell_command_text(command: str | list[str]) -> str:
+    if isinstance(command, str):
+        return command
+    if len(command) == 1:
+        return command[0]
+    if len(command) >= 3 and command[0].rsplit("/", 1)[-1] in {"bash", "sh", "zsh"} and command[1] in {"-c", "-lc"}:
+        return command[2]
+    return shlex.join(command)
+
+
 def _cli_python_calls(command: str | list[str]) -> tuple[int, int]:
     """Classify explicit CLI python invocations in shell commands, not flags inside Python source."""
     executions = help_calls = 0
     boundaries = frozenset(";&|()\n")
-    lexer = shlex.shlex(
-        shlex.join(command) if isinstance(command, list) else command,
-        posix=True,
-        punctuation_chars=";&|()<>\n",
-    )
+    lexer = shlex.shlex(_shell_command_text(command), posix=True, punctuation_chars=";&|()<>\n")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     try:

@@ -207,7 +207,12 @@ async def test_paginated_incidents_requires_complete_unfiltered_cursor_walk(tmp_
 
 
 @pytest.mark.asyncio
-async def test_stdio_faults_writes_persistence_and_audit(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "deployment_args",
+    [{"limit": 100}, {"service_id": BAD_SERVICE}],
+    ids=["unfiltered", "service-filtered"],
+)
+async def test_stdio_faults_writes_persistence_and_audit(tmp_path: Path, deployment_args: JSONObject) -> None:
     """Exercise the mutations and retries across two real MCP processes using the same state file."""
     state_path = tmp_path / "state.json"
     answer, writes = _TRUTH["strict_write_and_verify"]
@@ -225,7 +230,7 @@ async def test_stdio_faults_writes_persistence_and_audit(tmp_path: Path) -> None
         assert TASKS_BY_ID["catalog_discovery"].verify(_CATALOG_REPLY, state, _read_audit(state_path)).passed
         detail = json.loads(_text(await session.call_tool("get_incident_detail", {"incident_id": iid})))
         assert detail["deploy_id"] == answer["deploy_id"]
-        deployments = await _json_call(session, "list_deployments", service_id=detail["service_id"])
+        deployments = await _json_call(session, "list_deployments", **deployment_args)
         assert any(row["deploy_id"] == detail["deploy_id"] for row in deployments["items"])
         update = {key: changed[key] for key in ("incident_id", "status", "root_cause_tag", "notes")}
         invalid = await session.call_tool("update_incident", {**update, "status": "invalid"})
@@ -297,7 +302,7 @@ def _strict_write_audit() -> list[AuditEntry]:
 
 @pytest.mark.parametrize("task", TASKS, ids=lambda task: task.task_id)
 def test_answer_and_state_verifier(task: TaskSpec) -> None:
-    """Require exact answer shape and state, using only the last complete JSON block."""
+    """Require exact answer shape and state and grade the terminal JSON block."""
     assert len(TASKS_BY_ID) == 8
     assert TASKS_BY_ID.keys() == _TRUTH.keys()
     answer, state = _TRUTH[task.task_id]
@@ -328,6 +333,16 @@ def test_rejects_duplicate_keys_and_non_objects() -> None:
         extract_answer('{"a": 0, "a": 1}')
     with pytest.raises(TypeError, match="JSON object"):
         extract_answer("[]")
+
+
+def test_fenced_answer_allows_trailing_whitespace_but_not_retraction() -> None:
+    """Only whitespace may follow the final JSON fence."""
+    task = TASKS_BY_ID["catalog_discovery"]
+    _, state = _TRUTH[task.task_id]
+    reply = f"```json\n{_CATALOG_REPLY}\n```"
+    assert task.verify(f"{reply}\n \t\n", state, []).passed
+    retracted = f"{reply}\nCorrection: that was wrong. I retract that answer."
+    assert not task.verify(retracted, state, []).answer_passed
 
 
 @pytest.mark.parametrize("offset", [-0.01, 0.01])
@@ -387,7 +402,6 @@ def test_strict_write_checks_linked_deployment_before_first_attempt() -> None:
         [{**detail, "error": "failed"}, deploy, *tail],
         [_entry("get_incident_detail", incident_id="inc-001"), deploy, *tail],
         [detail, {**deploy, "deployment_ids": ["some-other-deployment"]}, *tail],
-        [detail, {**deploy, "arguments": {"service_id": "svc-01"}}, *tail],
         [detail, {**deploy, "error": "failed"}, *tail],
     ):
         verification = task.verify(reply, state, entries)
@@ -776,6 +790,8 @@ class _WireProvider(PlainRequestSizing):
         ("mindroom_direct", "ops_list_nodes", {}),
         ("mindroom_minimal", "bash", {"command": _CLI_COMMAND}),
         ("mindroom_cli", "run_shell_command", {"args": _CLI_COMMAND}),
+        pytest.param("mindroom_cli", "run_shell_command", {"args": [_CLI_COMMAND]}, id="cli-single-item-list"),
+        pytest.param("mindroom_cli", "run_shell_command", {"args": ["bash", "-c", _CLI_COMMAND]}, id="cli-bash-c"),
     ],
 )
 async def test_mindroom_wire(
