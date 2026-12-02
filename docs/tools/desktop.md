@@ -271,6 +271,7 @@ Keep calls on the same tab in order, including snapshots and actions that use th
 On a helper that does not advertise `parallel_explicit_targets: true`, send browser calls one at a time or update the helper.
 Sequential `navigate` and `act` calls select the tab they use as the default, but overlapping calls have no guaranteed completion order; after a parallel batch, keep passing `targetId` or `focus` the tab before sending a call without a target.
 If physical `Esc` interrupts a browser action, wait for the interrupted calls to return and take a fresh browser snapshot before resuming (or list tabs if no tab is open); a browser-side effect may already have happened, so do not retry it automatically.
+Esc also blocks further input during browser startup or tab setup, but lets the helper settle that setup within its existing browser timeout.
 
 ## Security Model
 
@@ -465,7 +466,8 @@ Adding a rule matching `run_desktop_shell` adds a chat confirmation before a she
   Use the native helper's `upsert_controller` and `remove_controller` actions (used by MindRoom Chat) to add or remove controllers while keeping existing saved access intact. Run `mindroom desktop setup` (or the legacy macOS menu bar app) to re-pair or rotate an existing controller in place, or to replace a single-controller setup; when multiple controllers are configured, adding another agent requires `upsert_controller` or MindRoom Chat.
 - **Identity mismatch**: A device ID or Ed25519 mismatch is a hard failure; treat it as a rotation or possible substitution and do not bypass it.
 - **Stop**: `Ctrl+C` in the terminal or **Stop Access** in the macOS app stops the bridge and its shell commands.
-  An app or browser action already in progress can still finish, so observe local state before retrying it.
+  **Stop Access** blocks new browser input immediately. If browser startup or tab setup is already in progress, the helper lets it finish or reach its existing browser timeout, then cleans up before reporting that access has stopped.
+  An app action or browser input already sent can still take effect. Observe local state before retrying it.
 - **Stronger isolation**: Run the bridge in a dedicated operating-system account and expose only a non-sensitive desktop session.
 
 ### `!desktop`

@@ -27,6 +27,7 @@ from mindroom.desktop.browser_contract import (
     PlaywrightActionOutcomeUnknownError,
     PlaywrightBrowserError,
     browser_action_requires_control,
+    check_browser_input,
     reject_unexpected_browser_params,
     truncate_result_text,
 )
@@ -214,7 +215,7 @@ class LocalPlaywrightDesktopBrowser:
         if action in {"status", "tabs"}:
             if not self.running and self._extension is not None and self._extension.should_auto_connect():
                 with suppress(PlaywrightBrowserError):
-                    await self.ensure_started()
+                    await self.run_dispatched(action, self._ensure_started())
             return await run_tab_state(self, action, include_tab_count=action == "status")
         if action == "stop":
             if self._extension is not None:
@@ -223,7 +224,11 @@ class LocalPlaywrightDesktopBrowser:
             return BrowserProviderResult(self.base_payload("stop", running=False))
         if self._extension is not None:
             self._extension.user_disconnected = False
-        await self.ensure_started()
+        return await self.run_dispatched("start", self._start_browser())
+
+    async def _start_browser(self) -> BrowserProviderResult:
+        await self._ensure_started()
+        check_browser_input()
         return await run_tab_state(self, "start", include_tab_count=True)
 
     async def close(self) -> None:
@@ -259,19 +264,20 @@ class LocalPlaywrightDesktopBrowser:
             err_cls = PlaywrightActionOutcomeUnknownError if requires_control else PlaywrightBrowserError
             raise err_cls(detail) from exc
 
-    async def ensure_started(self) -> None:
-        """Ensure the local browser profile, CDP connection, or extension relay is live."""
+    async def _ensure_started(self) -> None:
         async with self._lifecycle_lock:
-            if self._closed:
-                msg = "Playwright browser provider is closed."
-                raise PlaywrightBrowserError(msg)
-            if self.running:
-                await self.sync_contexts()
-                return
-            await self._teardown_handles()
-            if (before_input := BROWSER_INPUT_GUARD.get()) is not None:
-                before_input()
-            await self.run_dispatched("start", self._launch_or_connect_locked())
+            await self._ensure_started_locked()
+
+    async def _ensure_started_locked(self) -> None:
+        if self._closed:
+            msg = "Playwright browser provider is closed."
+            raise PlaywrightBrowserError(msg)
+        if self.running:
+            await self.sync_contexts()
+            return
+        await self._teardown_handles()
+        check_browser_input()
+        await self._launch_or_connect_locked()
 
     async def _launch_or_connect_locked(self) -> None:
         pw_factory = load_async_playwright(override=_async_playwright)
@@ -342,6 +348,7 @@ class LocalPlaywrightDesktopBrowser:
         context.on("close", lambda _ctx=None: self._on_external_disconnect(expected=context, current=self._context))
         await self._attach_profile_context(context)
         if not self.registry.tabs:
+            check_browser_input()
             page = await context.new_page()
             self.registry.active_target_id = self.registry.register(page, attach_dialog_handler=True)
         elif self.registry.active_target_id is None:
@@ -389,8 +396,9 @@ class LocalPlaywrightDesktopBrowser:
     ) -> None:
         try:
             if relay is not None:
+                guard = BROWSER_INPUT_GUARD.get()
                 with suppress(Exception):
-                    await relay.stop(close_agent_tabs=close_agent_tabs)
+                    await relay.stop(close_agent_tabs=close_agent_tabs or (guard is not None and guard.stopping()))
         finally:
             try:
                 if playwright is not None:
@@ -531,6 +539,7 @@ class LocalPlaywrightDesktopBrowser:
         """Explicitly bring ``page`` (and its extension tab/window in extension mode) to the front."""
         await page.bring_to_front()
         if self._extension is not None:
+            check_browser_input()
             await self._extension.activate_tab(target_id)
 
     async def close_unattached_tab(self, target_id: str | None) -> str | None:
@@ -579,6 +588,7 @@ class LocalPlaywrightDesktopBrowser:
             if bcid is not None:
                 params["browserContextId"] = bcid
             async with expect_event("page", timeout=5_000) as page_info:
+                check_browser_input()
                 created = await cdp.send("Target.createTarget", params)
                 raw_tid = created.get("targetId") if isinstance(created, dict) else None
                 if isinstance(raw_tid, str) and raw_tid:
@@ -588,6 +598,7 @@ class LocalPlaywrightDesktopBrowser:
             if cdp is not None and created_target_id is not None:
                 with suppress(Exception):
                     await cdp.send("Target.closeTarget", {"targetId": created_target_id})
+            check_browser_input()
             return await context.new_page()
         finally:
             if cdp is not None:
@@ -596,8 +607,11 @@ class LocalPlaywrightDesktopBrowser:
     async def open_tab(self, *, focus: bool) -> pc.BrowserTabState:
         """Create a blank tab, install its guards, then make it available for input."""
         async with self._lifecycle_lock:
+            await self._ensure_started_locked()
+            check_browser_input()
             try:
                 context = await self.primary_context()
+                check_browser_input()
                 page = await (context.new_page() if focus else self.open_background_page(context))
                 if self._mode in {"cdp", "extension"}:
                     await self.install_page_route(page)

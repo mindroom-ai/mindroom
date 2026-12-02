@@ -10,7 +10,7 @@ import signal
 import sys
 import threading
 from collections import UserList
-from contextlib import nullcontext, suppress
+from contextlib import AsyncExitStack, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
@@ -43,11 +43,12 @@ from mindroom.desktop.bridge import (
     _DesktopBridgeStoppedError,
     _run_macos_application_events,
 )
+from mindroom.desktop.bridge_session import DesktopBridgeSession
 from mindroom.desktop.browser_contract import (
-    BROWSER_INPUT_GUARD,
     BrowserImage,
     BrowserProviderResult,
     PlaywrightActionOutcomeUnknownError,
+    check_browser_input,
 )
 from mindroom.desktop.command_journal import (
     DesktopCommandJournalError,
@@ -56,6 +57,7 @@ from mindroom.desktop.command_journal import (
     desktop_journal_path,
 )
 from mindroom.desktop.filesystem import DesktopFilesystem
+from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media
 from mindroom.desktop.os_safety import EscapeInterruptMonitor
 from mindroom.desktop.protocol import (
@@ -96,10 +98,18 @@ from tests.desktop_helpers import (
 )
 from tests.desktop_helpers import selected_root as selected_root  # noqa: PLC0414
 from tests.test_desktop_accessibility import _fake_mac_backend
+from tests.test_desktop_local_browser import (
+    _FakeBrowser,
+    _FakeContext,
+    _FakePlaywrightManager,
+    _install_public_url_validator,
+)
 from tests.test_olm_to_device import olm_transport
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from playwright.async_api import Page
 
 # The Matrix spec sets no to-device or EDU size limit (matrix-org/matrix-doc#3121). Synapse 1.148 caps
 # request bodies at 200 * 65,536 bytes and Tuwunel at 24 MiB, and one federation transaction carries up to
@@ -1906,7 +1916,7 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
                 on_close=lambda: None,
                 observation="none",
                 settle_ms=0,
-                before_step=BROWSER_INPUT_GUARD.get(),
+                before_step=check_browser_input,
             )
             return BrowserProviderResult(result)
 
@@ -1994,7 +2004,7 @@ async def test_browser_esc_recovers_from_empty_tabs_but_requires_snapshot_if_a_t
     no_tabs: bool,
 ) -> None:
     """A cancelled exclusive launch need not leave a tab available for snapshot recovery."""
-    entered = asyncio.Event()
+    entered, release = asyncio.Event(), asyncio.Event()
     replies: asyncio.Queue[DesktopResponse] = asyncio.Queue()
     transport.side_effect = lambda *_, content, **_kw: replies.put_nowait(DesktopResponse.from_content(content))
 
@@ -2010,7 +2020,7 @@ async def test_browser_esc_recovers_from_empty_tabs_but_requires_snapshot_if_a_t
             del parameters
             if action == "start" and not entered.is_set():
                 entered.set()
-                await asyncio.Future()
+                await release.wait()
             return BrowserProviderResult({"status": "ok", "tabs": [] if no_tabs else [{"targetId": "a"}]})
 
     bridge = DesktopBridge(
@@ -2039,6 +2049,7 @@ async def test_browser_esc_recovers_from_empty_tabs_but_requires_snapshot_if_a_t
                 started = group.create_task(send("browser_control", "start", 1))
                 await entered.wait()
                 await asyncio.to_thread(bridge._on_physical_escape)
+                release.set()
                 assert (await started).result["action_outcome"] == "unknown"
             assert (await send("browser_observe", "tabs", 2)).ok
             assert (await send("browser_control", "start", 3)).ok is no_tabs
@@ -2051,50 +2062,101 @@ async def test_browser_esc_recovers_from_empty_tabs_but_requires_snapshot_if_a_t
 
 
 @pytest.mark.asyncio
-async def test_stop_access_cancels_a_stalled_browser_open_and_drains_its_finally(transport: AsyncMock) -> None:
-    """Stopping access cannot wait for an in-flight browser input RPC to answer."""
+@pytest.mark.parametrize("phase", ["manager", "guards"])
+@pytest.mark.parametrize("expire", [False, True])
+async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # noqa: PLR0915
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    phase: str,
+    *,
+    expire: bool,
+) -> None:
+    """Stop fences immediately, then closes the handles acquired before the setup deadline."""
     entered, release = asyncio.Event(), asyncio.Event()
-    drained = asyncio.Event()
+    context = _FakeContext()
+    manager = _FakePlaywrightManager(cdp_browser=_FakeBrowser([context]))
+    browser = LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path, call_timeout_seconds=1)
+    extension = browser._extension
+    assert extension is not None
+    relay = SimpleNamespace(
+        peer=SimpleNamespace(connected=True),
+        stop=AsyncMock(),
+        list_tabs=AsyncMock(return_value=[]),
+    )
 
-    class Browser(FakeBrowserProvider):
-        async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
-            try:
-                entered.set()
-                await release.wait()
-                return await super().execute(action, parameters)
-            finally:
-                drained.set()
+    async def start_relay(**_kwargs: object) -> str:
+        monkeypatch.setattr(extension, "relay", relay)
+        return "ws://127.0.0.1:9222"
 
+    async def stall() -> None:
+        entered.set()
+        await release.wait()
+
+    if phase == "manager":
+        start_manager = manager.start
+
+        async def start() -> object:
+            await stall()
+            return await start_manager()
+
+        monkeypatch.setattr(manager, "start", start)
+        action, parameters = "start", {}
+    else:
+        install_route = browser.install_page_route
+
+        async def install(page: Page) -> None:
+            await stall()
+            await install_route(page)
+
+        monkeypatch.setattr(browser, "install_page_route", install)
+        action, parameters = "open", {"targetUrl": "https://example.org/", "focus": True}
+    _install_public_url_validator(monkeypatch)
+    monkeypatch.setattr(extension, "start_relay", start_relay)
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
     bridge = DesktopBridge(
         object(),
         FakeProvider(),
         _policy(allow_control=True, browser_enabled=True),
-        Browser(),
+        browser,
         clock=lambda: NOW_SECONDS,
     )
+    resources = AsyncExitStack()
+    resources.push_async_callback(browser.close)
     worker = asyncio.create_task(bridge.run())
-    stop = None
+    session = DesktopBridgeSession(bridge, browser, (worker,), resources)
     try:
-        await bridge.on_to_device_event(
-            _event(
-                _command(
-                    "browser_control",
-                    parameters={"browser_action": "open", "browser_parameters": {"targetUrl": "https://example.org/"}},
+        async with asyncio.timeout(4):
+            await bridge.on_to_device_event(
+                _event(
+                    _command(
+                        "browser_control",
+                        parameters={"browser_action": action, "browser_parameters": parameters},
+                    ),
                 ),
-            ),
-        )
-        await asyncio.wait_for(entered.wait(), 3)
-        stop = asyncio.create_task(bridge.stop())
-        done, _ = await asyncio.wait({stop}, timeout=3)
-        assert stop in done, "Stop Access waited for an unanswered browser input"
-        await stop
-        assert drained.is_set()
-        assert _response(transport).result["action_outcome"] == "unknown"
-        assert "interrupted_by_user" not in _response(transport).result
+            )
+            await entered.wait()
+            await bridge.on_to_device_event(_event(_browser_command("act", 2, "queued", kind="wait")))
+            stop = asyncio.create_task(session.close())
+            await asyncio.sleep(0)
+            assert bridge.local_status()["gui_mode"] == "stopped"
+            assert not stop.done()
+            if not expire:
+                release.set()
+            await stop
+        # An actual manager timeout never returned a driver handle to close.
+        assert manager.stopped == (0 if phase == "manager" and expire else 1)
+        assert all(not page.actions for page in context.pages)  # No focus or navigation after the fence.
+        relay.stop.assert_awaited_once_with(close_agent_tabs=True)
+        transport.assert_awaited_once()
+        response = _response(transport)
+        assert response.result["action_outcome"] == "unknown"
+        assert "interrupted_by_user" not in response.result
+        if expire:
+            assert "did not finish within 1 seconds" in str(response.result["warning"])
     finally:
         release.set()
-        await (bridge.stop() if stop is None else stop)
-        await asyncio.wait_for(worker, 3)
+        await session.close()
         bridge.close()
 
 

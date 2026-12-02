@@ -10,12 +10,12 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.browser import page_controller as pc
 from mindroom.desktop.browser_contract import (
-    BROWSER_INPUT_GUARD,
     MAX_RESULT_CHARS,
     BrowserProviderResult,
     PlaywrightActionOutcomeUnknownError,
     PlaywrightBrowserError,
     browser_act_target,
+    check_browser_input,
     optional_browser_bool,
     optional_browser_nonnegative_int,
     optional_browser_positive_int,
@@ -85,10 +85,6 @@ class LocalBrowserActionHost(Protocol):
         """Build standard action response metadata."""
         ...
 
-    async def ensure_started(self) -> None:
-        """Ensure the local browser session is started."""
-        ...
-
     async def sync_contexts(self) -> None:
         """Sync live contexts and pages."""
         ...
@@ -146,26 +142,19 @@ async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object])
     settle_ms = _optional_settle_ms(parameters)
     resolved_settle = pc.DEFAULT_SETTLE_MAX_WAIT_MS if settle_ms is None else settle_ms
     validated_url = await host.validate_url(required_browser_str(parameters, "targetUrl"))
-    await host.ensure_started()
-
-    before_input = BROWSER_INPUT_GUARD.get()
 
     async def do_open() -> tuple[str, str, str, dict[str, Any]]:
-        if before_input is not None:
-            before_input()
         tab = await host.open_tab(focus=focus)
-        if before_input is not None:
-            before_input()
+        check_browser_input()
         if focus:
             with suppress(Exception):
                 await host.activate_tab(tab.target_id, tab.page)
-            if before_input is not None:
-                before_input()
-        title, url = await pc.load_tab_interruptible(
-            tab,
-            pc.goto_page(tab.page, validated_url, timeout_ms=pc.DEFAULT_TIMEOUT_MS),
-            settle_ms=resolved_settle,
-        )
+
+        async def navigate() -> None:
+            check_browser_input()
+            await pc.goto_page(tab.page, validated_url, timeout_ms=pc.DEFAULT_TIMEOUT_MS)
+
+        title, url = await pc.load_tab_interruptible(tab, navigate(), settle_ms=resolved_settle)
         obs = await pc.capture_post_action_observation(tab, observation=observation, max_chars=MAX_RESULT_CHARS)
         return tab.target_id, title, url, obs
 
@@ -568,7 +557,7 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
             observation=observation,
             settle_ms=settle_ms,
             snapshot_max_chars=MAX_RESULT_CHARS,
-            before_step=BROWSER_INPUT_GUARD.get(),
+            before_step=check_browser_input,
         )
 
     try:

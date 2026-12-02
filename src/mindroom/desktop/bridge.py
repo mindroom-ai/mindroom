@@ -14,7 +14,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from mindroom.desktop import os_safety
 from mindroom.desktop.accessibility import (
@@ -32,6 +32,7 @@ from mindroom.desktop.browser_contract import (
     BROWSER_INPUT_GUARD,
     PARALLEL_EXPLICIT_TARGETS,
     BrowserImage,
+    BrowserInputGuard,
     BrowserProvider,
     BrowserProviderResult,
     PlaywrightActionOutcomeUnknownError,
@@ -141,6 +142,7 @@ _MAX_FUTURE_SKEW_MS = 30_000
 _EFFECTFUL_SHELL_ACTIONS = frozenset({"run_shell", "kill_shell"})
 _STOP_DELIVERY_TIMEOUT_SECONDS = 2.0
 _BROWSER_ESCAPE = object()
+type _ActiveControl = asyncio.Task[BrowserProviderResult] | Literal["browser_setup"] | None
 _MAX_ERROR_CHARS = 2_048
 _READ_STATE_PARAMETERS: dict[str, frozenset[str]] = {
     "get_app_state": frozenset({"app", "full_state", "window_id", *DESKTOP_APP_STATE_FILTER_PARAMETERS}),
@@ -351,7 +353,7 @@ class DesktopBridge:
     _control_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _user_interrupted_event: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     _interrupted_controllers: set[str] = field(default_factory=set, init=False, repr=False)
-    _active_controls: dict[asyncio.Task[BrowserProviderResult] | None, str] = field(
+    _active_controls: dict[_ActiveControl, str] = field(
         default_factory=dict,
         init=False,
         repr=False,
@@ -422,7 +424,7 @@ class DesktopBridge:
     def _active_control_scope(
         self,
         controller_key: str,
-        operation: asyncio.Task[BrowserProviderResult] | None = None,
+        operation: _ActiveControl = None,
     ) -> Iterator[None]:
         first = not self._active_controls
         armed = self._escape_monitor.start() if first else False
@@ -448,15 +450,14 @@ class DesktopBridge:
             if not self._escape_kill_switch_armed:
                 return
             self._user_interrupted_event.set()
-            browser_active = False
             for operation, key in self._active_controls.items():
-                if operation is not None:
-                    browser_active = True
-                    if self._accepting and key not in self._interrupted_controllers:
-                        operation.get_loop().call_soon_threadsafe(operation.cancel, _BROWSER_ESCAPE)
-            # A different controller may have browser input queued behind the interrupted commands.
+                if isinstance(operation, asyncio.Task) and self._accepting and key not in self._interrupted_controllers:
+                    operation.get_loop().call_soon_threadsafe(operation.cancel, _BROWSER_ESCAPE)
+            # A different controller may already have browser input queued behind the interrupted commands.
             self._interrupted_controllers.update(
-                self._controllers if browser_active else self._active_controls.values(),
+                self._controllers
+                if any(op is not None for op in self._active_controls)
+                else self._active_controls.values(),
             )
         logger.info("desktop_control_interrupted_by_user_escape")
 
@@ -901,7 +902,11 @@ class DesktopBridge:
         with self._control_lock:
             self._accepting = False
             for operation, key in self._active_controls.items():
-                if operation is not None and not operation.cancelling() and key not in self._interrupted_controllers:
+                if (
+                    isinstance(operation, asyncio.Task)
+                    and not operation.cancelling()
+                    and key not in self._interrupted_controllers
+                ):
                     operation.cancel()
         self.revoke_local_control()
         if self.shell is not None:
@@ -1676,16 +1681,14 @@ class DesktopBridge:
         browser = self.browser_provider
         assert browser is not None  # Checked by _browser_policy_error.
         action, parameters = browser_command_parameters(command.parameters)
-        if command.action == "browser_control":
-            if self.provider is None:
-                msg = "Desktop GUI is unavailable for browser control."
-                raise DesktopProtocolError(msg)
-            if action == "stop":
-                # The exclusive stop drains resources; it does not dispatch new input.
-                result = await browser.execute(action, parameters)
-            else:
-                result = await self._run_browser_control(browser, command, controller_key, action, parameters)
-            if result is None or (action != "stop" and self._is_controller_interrupted(controller_key)):
+        control = command.action == "browser_control"
+        if control and self.provider is None:
+            msg = "Desktop GUI is unavailable for browser control."
+            raise DesktopProtocolError(msg)
+        # Browser stop is exclusive cleanup, not an input operation that Esc can cancel.
+        if control and action != "stop":
+            result = await self._run_browser_control(browser, command, controller_key, action, parameters)
+            if result is None:
                 return self._user_interrupted_response(
                     command,
                     extra={"action": command.action, "action_outcome": "unknown"},
@@ -1714,35 +1717,45 @@ class DesktopBridge:
         action: str,
         parameters: dict[str, object],
     ) -> BrowserProviderResult | None:
-        def check_escape() -> None:
+        stopped = "Desktop access stopped while browser control was running."
+
+        def check_input() -> None:
+            if not self._accepting:
+                raise PlaywrightActionOutcomeUnknownError(stopped)
             if self._is_controller_interrupted(controller_key):
                 raise asyncio.CancelledError(_BROWSER_ESCAPE)
 
         async def run_control() -> BrowserProviderResult:
-            check_escape()
+            check_input()
             # The provider task may start on a later turn of the event loop.
             if (error := self._policy_error(command, controller_key)) is not None:
                 raise DesktopProtocolError(error)
-            token = BROWSER_INPUT_GUARD.set(check_escape)
-            try:
-                return await browser.execute(action, parameters)
-            finally:
-                BROWSER_INPUT_GUARD.reset(token)
+            result = await browser.execute(action, parameters)
+            check_input()
+            return result
 
-        task = asyncio.create_task(run_control(), name="desktop_browser_control")
-        with self._active_control_scope(controller_key, task):
-            try:
-                return await task
-            except asyncio.CancelledError as exc:
-                owner = asyncio.current_task()
-                if owner is not None and owner.cancelling():
-                    raise
-                if exc.args == (_BROWSER_ESCAPE,):
-                    return None
-                if not self._accepting:
-                    msg = "Desktop access stopped while browser control was running."
-                    raise PlaywrightActionOutcomeUnknownError(msg) from exc
+        token = BROWSER_INPUT_GUARD.set(BrowserInputGuard(check_input, lambda: not self._accepting))
+        try:
+            # These exclusive commands acquire handles under the provider's setup deadline.
+            # Fence their next input, but do not cancel acquisition before the owner receives its handles.
+            operation: _ActiveControl = (
+                "browser_setup"
+                if action in {"start", "open"}
+                else asyncio.create_task(run_control(), name="desktop_browser_control")
+            )
+            with self._active_control_scope(controller_key, operation):
+                return await operation if isinstance(operation, asyncio.Task) else await run_control()
+        except asyncio.CancelledError as exc:
+            owner = asyncio.current_task()
+            if owner is not None and owner.cancelling():
                 raise
+            if exc.args == (_BROWSER_ESCAPE,):
+                return None
+            if not self._accepting:
+                raise PlaywrightActionOutcomeUnknownError(stopped) from exc
+            raise
+        finally:
+            BROWSER_INPUT_GUARD.reset(token)
 
     def _gui_permission_error(self, command: DesktopCommand, *, mode: DesktopObservationMode) -> str | None:
         missing = missing_macos_desktop_permissions()
