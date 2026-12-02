@@ -1548,7 +1548,7 @@ def test_review_copy_numbers_each_distinct_token() -> None:
         _fake_token("github_pat_", 40),
         _fake_token("AIza", 35),
         _fake_jwt(),
-        _minted_broker_token(),
+        pytest.param(_minted_broker_token(), id="broker-token"),
     ],
 )
 def test_review_copy_hides_known_token_formats(token: str) -> None:
@@ -1557,11 +1557,12 @@ def test_review_copy_hides_known_token_formats(token: str) -> None:
 
     redacted, placeholders = _review_copy({"command": command})
 
+    placeholder = "⟦secret-1 --⟧" if "--" in token else "⟦secret-1⟧"
     assert redacted == {
-        "command": 'export KEY=⟦secret-1⟧; curl -H "Authorization: Bearer ⟦secret-1⟧" '
-        "https://⟦secret-1⟧@api.example.com && make",
+        "command": f'export KEY={placeholder}; curl -H "Authorization: Bearer {placeholder}" '
+        f"https://{placeholder}@api.example.com && make",
     }
-    assert placeholders == {token: "⟦secret-1⟧"}
+    assert placeholders == {token: placeholder}
 
 
 def test_review_copy_marks_hidden_comment_syntax() -> None:
