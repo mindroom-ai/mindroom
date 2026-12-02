@@ -463,6 +463,7 @@ async def handle_confirmation_reaction(
         )
         response_event_id = await context.delivery_gateway.send_text(
             SendTextRequest(
+                provenance=TurnOutput(UNRESTRICTED),
                 target=target,
                 response_text=response_text,
                 skip_mentions=True,

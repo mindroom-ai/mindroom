@@ -109,7 +109,7 @@ async def test_trigger_posted_and_answered_by_target_without_owner(tmp_path: Pat
     coordinator = ExternalTriggerRuntimeCoordinator()
     sent: list[tuple[object, str, dict[str, object]]] = []
 
-    async def send(client: object, room_id: str, content: dict[str, object]) -> DeliveredMatrixEvent:
+    async def send(client: object, room_id: str, content: dict[str, object], **_kwargs: object) -> DeliveredMatrixEvent:
         sent.append((client, room_id, content))
         return DeliveredMatrixEvent(event_id="$trigger", content_sent=content)
 

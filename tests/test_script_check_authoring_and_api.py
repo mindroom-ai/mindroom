@@ -70,7 +70,6 @@ from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tools.triggers import _NON_CODE_TRIGGER_ACTIONS
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
-from mindroom.turn_restrictions import TurnRestrictions
 from tests.access_schema_support import joined_members_response
 from tests.api.test_plugin_room_readers import _bound, _client
 from tests.authorization_helpers import make_test_tool_runtime_context
@@ -374,7 +373,6 @@ async def test_automation_router_relay_and_event_source_watch_turn_guards(tmp_pa
         extra_content={ORIGINAL_SENDER_KEY: _OWNER},
         requester_user_id=_OWNER,
         thread_event_id="$sched_root",
-        restrictions=TurnRestrictions(),
     )
     assert (routed_sched[SOURCE_KIND_KEY], routed_sched[AUTOMATION_ORIGIN_KEY]) == (
         TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
@@ -419,7 +417,6 @@ async def test_automation_router_relay_and_event_source_watch_turn_guards(tmp_pa
         extra_content={AUTOMATION_ORIGIN_KEY: SCHEDULED_SOURCE_KIND},
         requester_user_id=_OWNER,
         thread_event_id="$human_root",
-        restrictions=TurnRestrictions(),
     )
     assert routed_human[SOURCE_KIND_KEY] == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
     assert AUTOMATION_ORIGIN_KEY not in routed_human

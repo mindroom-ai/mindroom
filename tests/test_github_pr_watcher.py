@@ -39,6 +39,7 @@ from mindroom.credentials.manager import CredentialsUnreadableError
 from mindroom.custom_tools.triggers import TriggersTools
 from mindroom.event_sources import EventSourceRegistry
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.provenance import stamped
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers.dispatch import check_reactive_source_access
@@ -1034,7 +1035,7 @@ async def test_pr_health_notices_survive_rate_limit_revocation_and_terminal_reco
     assert send.await_args_list[0].args[2]["msgtype"] == "m.notice"
     assert send.await_args_list[1].args[2]["body"] == "✅ Trigger `pr-health` recovered."
     for call in send.await_args_list:
-        content = call.args[2]
+        content = stamped(call.args[2], call.kwargs["provenance"])
         assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
         assert content[SKIP_MENTIONS_KEY] is True
         assert content["m.mentions"] == {}

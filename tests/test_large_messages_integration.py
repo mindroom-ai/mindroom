@@ -120,7 +120,7 @@ async def test_regular_message_under_limit() -> None:
 
     assert len(client.messages_sent) == 1
     sent_content = client.messages_sent[0][2]
-    assert sent_content is content
+    assert sent_content == content
     assert sent_content["body"] == "Hello world"
     assert "io.mindroom.long_text" not in sent_content
 

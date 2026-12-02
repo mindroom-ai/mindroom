@@ -195,7 +195,7 @@ class TestAgentBot(AgentBotTestBase):
         with (
             patch.object(coordinator, "_prepare_claimed_request", new=change_room_default_during_preparation),
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$team")),
             ),
             patch_response_runner_module(
@@ -249,7 +249,7 @@ class TestAgentBot(AgentBotTestBase):
                 side_effect=lambda ctx: ctx,
             ) as activity,
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$team")),
             ),
             patch_response_runner_module(
@@ -300,7 +300,7 @@ class TestAgentBot(AgentBotTestBase):
 
         with (
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$team")),
             ),
             patch_response_runner_module(
@@ -352,7 +352,7 @@ class TestAgentBot(AgentBotTestBase):
 
         with (
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$team")),
             ) as send_message,
             patch_response_runner_module(
@@ -425,7 +425,7 @@ class TestAgentBot(AgentBotTestBase):
         with (
             patch.object(coordinator, "_prepare_claimed_request", new=change_room_default_during_preparation),
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$team")),
             ),
             patch_response_runner_module(
@@ -481,7 +481,7 @@ class TestAgentBot(AgentBotTestBase):
 
         with (
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$team")),
             ),
             patch_response_runner_module(
@@ -540,7 +540,7 @@ class TestAgentBot(AgentBotTestBase):
 
         with (
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$team")),
             ),
             patch_response_runner_module(
@@ -603,7 +603,7 @@ class TestAgentBot(AgentBotTestBase):
         )
         with (
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$team")),
             ) as mock_send_message,
             patch(
@@ -668,7 +668,7 @@ class TestAgentBot(AgentBotTestBase):
 
         with (
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$team")),
             ) as mock_send_message,
             patch_response_runner_module(
@@ -717,7 +717,7 @@ class TestAgentBot(AgentBotTestBase):
 
         with (
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$team")),
             ),
             patch(
@@ -777,7 +777,7 @@ class TestAgentBot(AgentBotTestBase):
 
         with (
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$team")),
             ),
             patch(
@@ -834,7 +834,7 @@ class TestAgentBot(AgentBotTestBase):
 
         with (
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$team")),
             ),
             patch(
@@ -911,7 +911,7 @@ class TestAgentBot(AgentBotTestBase):
         )
 
         with (
-            patch("mindroom.delivery_gateway.send_message_outcome", new=AsyncMock(side_effect=record_send)),
+            patch("mindroom.delivery_gateway.send_frozen_outcome", new=AsyncMock(side_effect=record_send)),
             patch(
                 "mindroom.delivery_gateway.edit_message_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$edit")),

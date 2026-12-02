@@ -31,11 +31,14 @@ from mindroom.constants import (
     VOICE_TRANSCRIPT_KEY,
 )
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
+from mindroom.matrix.provenance import stamped
 from mindroom.turn_record import SourceDisposition
-from mindroom.turn_restrictions import turn_restrictions_extra_content, turn_restrictions_from_trusted_content
+from mindroom.turn_restrictions import turn_restrictions_from_trusted_content
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+    from mindroom.matrix.provenance import OutboundProvenance
 
 # Relay context fields that survive normalization without additional validation.
 _ROUTE_CONTEXT_KEYS = (
@@ -65,13 +68,10 @@ def route_context_extra_content(content: Mapping[str, Any]) -> dict[str, Any]:
     extra = {key: content[key] for key in _ROUTE_CONTEXT_KEYS if key in content}
     if (disposition := SourceDisposition.from_value(content.get(ROUTE_DISPOSITION_KEY))) is not None:
         extra[ROUTE_DISPOSITION_KEY] = disposition.value
-    if TURN_RESTRICTIONS_KEY not in extra:
-        # LEGACY_COMPAT: Hidden watch routes with no structured policy.
-        # Legacy format: HOOK_SOURCE_KEY on a trusted hidden route with no TURN_RESTRICTIONS_KEY.
-        # Last legacy release: v2026.12.80; new routes write TURN_RESTRICTIONS_KEY.
-        # Handling: Decode conservative denials before dropping the hook field.
-        # Coverage: tests/test_route_event.py::test_legacy_hidden_watch_route_converts_to_denials_without_a_scope
-        extra.update(turn_restrictions_extra_content(turn_restrictions_from_trusted_content(content)))
+    # LEGACY_COMPAT: Through v2026.12.80 trusted watch routes carried HOOK_SOURCE_KEY without structured policy.
+    # Decode conservative denials before dropping the hook field (test_legacy_hidden_watch_route_converts_to_denials_without_a_scope).
+    if TURN_RESTRICTIONS_KEY not in extra and (legacy := turn_restrictions_from_trusted_content(content).to_dict()):
+        extra[TURN_RESTRICTIONS_KEY] = legacy
     return extra
 
 
@@ -100,6 +100,7 @@ def build_route_content(
     source_content: Mapping[str, Any],
     voice_transcripts: dict[str, str],
     max_bytes: int,
+    provenance: OutboundProvenance | None = None,
 ) -> dict[str, Any]:
     """Build the wire content, retaining any supplied revision and bounding the prompt and transcript sizes."""
     route = {"entity": entity, "event_ids": event_ids, "has_media": has_media}
@@ -113,7 +114,8 @@ def build_route_content(
     content |= {"body": body, ROUTE_PROMPT_STRUCTURED_KEY: prompt_is_structured}
     if ROUTE_REVISION_KEY in source_content:
         content[ROUTE_REVISION_KEY] = source_content[ROUTE_REVISION_KEY]
-    if len(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode()) > max_bytes:
+    sized = content if provenance is None else stamped(content, provenance, event_type=ROUTE_EVENT_TYPE)
+    if len(json.dumps(sized, ensure_ascii=False, separators=(",", ":")).encode()) > max_bytes:
         content |= {"body": ROUTE_TOO_LARGE_NOTICE, ROUTE_TOO_LARGE_KEY: True}
     return content
 

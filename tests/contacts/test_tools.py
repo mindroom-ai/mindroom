@@ -21,6 +21,7 @@ from mindroom.contacts.store import ContactParty, ContactRecord, contact_room_id
 from mindroom.custom_tools.contacts import ContactsTools
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.plugins import config_plugins
@@ -28,6 +29,7 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.turn_restrictions import UNRESTRICTED
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     make_conversation_reader_mock,
@@ -258,7 +260,10 @@ async def test_request_records_pending_and_posts_notice_with_txn_id(tmp_path: Pa
     send.assert_awaited_once()
     client, room_id, content = send.await_args.args
     assert (client, room_id) == (runtime.clients["mind_bob"], BOB_ROOM)
-    assert send.await_args.kwargs == {"transaction_id": f"contact-request-{record.id}"}
+    assert send.await_args.kwargs == {
+        "transaction_id": f"contact-request-{record.id}",
+        "provenance": TurnOutput(UNRESTRICTED),
+    }
     assert content["msgtype"] == "m.notice"
     assert content[SKIP_MENTIONS_KEY] is True
     # The notice asks for a reply, so MindRoom Chat lists it as a conversation and marks its room unread.
@@ -382,7 +387,10 @@ async def test_repeat_request_returns_existing_and_reposts_missing_notice(tmp_pa
     assert "Another reason" in str(send.await_args)
     assert reverse.id == missing.id
     send.assert_awaited_once()
-    assert send.await_args.kwargs == {"transaction_id": f"contact-request-{missing.id}"}
+    assert send.await_args.kwargs == {
+        "transaction_id": f"contact-request-{missing.id}",
+        "provenance": TurnOutput(UNRESTRICTED),
+    }
 
     _activate(paths, missing.id)
     with _delivered() as send:

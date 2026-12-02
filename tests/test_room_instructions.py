@@ -498,7 +498,7 @@ async def test_team_reply_turn_injects_room_instructions_into_system_enrichment(
 
     with (
         patch(
-            "mindroom.delivery_gateway.send_message_outcome",
+            "mindroom.delivery_gateway.send_frozen_outcome",
             new=AsyncMock(side_effect=delivered_matrix_side_effect("$team")),
         ),
         patch_response_runner_module(

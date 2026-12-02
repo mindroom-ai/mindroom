@@ -561,7 +561,7 @@ class TestSendMessageResult:
 
         content = {"body": "hello", "msgtype": "m.text"}
         with patch("mindroom.matrix.client_delivery.prepare_large_message", new_callable=AsyncMock) as mock_prepare:
-            mock_prepare.return_value = content
+            mock_prepare.side_effect = lambda _client, _room, payload, **_kwargs: payload
             result = await send_message_result(
                 client,
                 "!room:localhost",
@@ -571,7 +571,7 @@ class TestSendMessageResult:
 
         assert result is not None
         assert result.event_id == "$evt:localhost"
-        assert result.content_sent is content
+        assert result.content_sent == content
         mock_prepare.assert_awaited_once_with(
             client,
             "!room:localhost",
@@ -833,7 +833,10 @@ async def test_send_refused_by_a_stopped_owner_logs_at_warning(tmp_path: Path, c
     try:
         with capture_logs() as logs:
             result = await send_message_result(
-                client, room_id, {"body": "hello", "msgtype": "m.text"}, provenance=SYSTEM_OUTPUT
+                client,
+                room_id,
+                {"body": "hello", "msgtype": "m.text"},
+                provenance=SYSTEM_OUTPUT,
             )
     finally:
         await session.close()
@@ -1050,7 +1053,11 @@ class TestMediaWireContent:
             ),
         ):
             await send_audio_message(
-                client, "!room:localhost", b"audio-bytes", mimetype="audio/mpeg", provenance=SYSTEM_OUTPUT
+                client,
+                "!room:localhost",
+                b"audio-bytes",
+                mimetype="audio/mpeg",
+                provenance=SYSTEM_OUTPUT,
             )
 
         assert _wire_content(client) == {
@@ -1171,7 +1178,11 @@ class TestEncryptionEnabledDuringMediaUpload:
         with patch("mindroom.matrix.client_delivery.crypto.ENCRYPTION_ENABLED", True):
             assert (
                 await send_audio_message(
-                    client, "!room:localhost", b"audio", mimetype="audio/ogg", provenance=SYSTEM_OUTPUT
+                    client,
+                    "!room:localhost",
+                    b"audio",
+                    mimetype="audio/ogg",
+                    provenance=SYSTEM_OUTPUT,
                 )
                 is None
             )
@@ -1196,7 +1207,11 @@ class TestEncryptionEnabledDuringMediaUpload:
 
         assert (
             await send_audio_message(
-                client, "!room:localhost", b"audio", mimetype="audio/ogg", provenance=SYSTEM_OUTPUT
+                client,
+                "!room:localhost",
+                b"audio",
+                mimetype="audio/ogg",
+                provenance=SYSTEM_OUTPUT,
             )
             is None
         )
@@ -1231,7 +1246,11 @@ class TestEncryptionEnabledDuringMediaUpload:
             ),
         ):
             event_id = await send_audio_message(
-                client, "!room:localhost", b"audio", mimetype="audio/ogg", provenance=SYSTEM_OUTPUT
+                client,
+                "!room:localhost",
+                b"audio",
+                mimetype="audio/ogg",
+                provenance=SYSTEM_OUTPUT,
             )
 
         assert event_id == "$media:localhost"
@@ -1253,7 +1272,8 @@ async def _warm_cached_limit(tmp_path: Path, limit: int) -> AsyncMock:
     seed = tmp_path / "seed.bin"
     seed.write_bytes(b"a" * min(limit, 5))
     assert isinstance(
-        await send_file_message_outcome(client, "!room:localhost", seed, provenance=SYSTEM_OUTPUT), DeliveredMatrixEvent
+        await send_file_message_outcome(client, "!room:localhost", seed, provenance=SYSTEM_OUTPUT),
+        DeliveredMatrixEvent,
     )
     assert cached_homeserver_max_upload_size(client) == limit
     client.upload.reset_mock()
@@ -1436,7 +1456,8 @@ class TestMediaUploadTooLarge:
         eighteen.write_bytes(b"c" * 18)
 
         _assert_too_large(
-            await send_file_message_outcome(client, "!room:localhost", fifteen, provenance=SYSTEM_OUTPUT), "10 B"
+            await send_file_message_outcome(client, "!room:localhost", fifteen, provenance=SYSTEM_OUTPUT),
+            "10 B",
         )
         assert client.content_repository_config.await_count == 1
         client.upload.assert_not_awaited()

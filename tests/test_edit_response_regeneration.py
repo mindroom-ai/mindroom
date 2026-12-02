@@ -403,7 +403,7 @@ async def test_bot_regenerates_response_on_edit(tmp_path: Path) -> None:
         ),
         patch.object(bot._conversation_resolver, "extract_message_context", new_callable=AsyncMock) as mock_context,
         patch(
-            "mindroom.delivery_gateway.send_message_outcome",
+            "mindroom.delivery_gateway.send_frozen_outcome",
             new=AsyncMock(side_effect=delivered_matrix_side_effect("$edit")),
         ) as mock_edit,
     ):
@@ -1861,7 +1861,7 @@ async def test_handle_message_edit_does_not_mark_regeneration_success_when_exist
         ),
         patch("mindroom.turn_store.remove_runs_answering", return_value=False) as mock_remove_run,
         patch(
-            "mindroom.delivery_gateway.send_message_outcome",
+            "mindroom.delivery_gateway.send_frozen_outcome",
             return_value=MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "Matrix send failed"),
         ),
     ):

@@ -36,6 +36,7 @@ from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
@@ -1364,6 +1365,7 @@ class TestSendResponseRoomMode:
             )
             event_id = await bot._delivery_gateway.send_text(
                 SendTextRequest(
+                    provenance=SYSTEM_OUTPUT,
                     target=target,
                     response_text="Hello!",
                 ),

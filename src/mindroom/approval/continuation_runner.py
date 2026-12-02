@@ -103,6 +103,7 @@ from mindroom.interactive import InteractiveMetadata
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.presence import should_use_streaming
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_forks import fork_parent_scopes
 from mindroom.orchestration.runtime import (
     classify_cancel_source,
@@ -522,6 +523,7 @@ class ApprovalContinuationRunner:
         assert handle is not None, "a pause runs in its reply's span"
         shows_text = waiting_text is not None or bool(paused.response_text)
         initial = SendTextRequest(
+            provenance=TurnOutput(handle.base.turn_restrictions),
             target=target,
             response_text=visible_text,
             extra_content=self._pause_extra_content(
@@ -708,6 +710,7 @@ class ApprovalContinuationRunner:
             shown = replace(shown, ai_run=ai_run)
         return await self.deps.delivery_gateway.edit_text(
             EditTextRequest(
+                provenance=TurnOutput(handle.base.turn_restrictions),
                 target=target,
                 event_id=event_id,
                 new_text=text,

@@ -176,12 +176,12 @@ async def test_a_send_puts_the_fixture_wire_content_on_matrix(case: dict[str, An
 
     wire = _on_the_wire(client)
     if case["wire"] is None or not case.get("written", True):
-        assert wire is sent
+        assert wire == sent
         assert wire["body"] == case["sent"]["body"]
     else:
         assert wire == _wire(case)
     assert isinstance(delivered, DeliveredMatrixEvent)
-    assert delivered.content_sent is sent
+    assert delivered.content_sent == sent
     assert calculate_event_size(wire) <= calculate_event_size(sent)
     if case.get("rendered", True):
         assert case["sent"]["formatted_body"] == markdown_to_html(case["sent"]["body"])
@@ -230,7 +230,12 @@ async def test_an_edit_goes_out_with_the_fallback_of_its_converted_replacement(p
     client = _client()
 
     delivered = await edit_message_result(
-        client, _ROOM, "$reply", replacement, replacement["body"], provenance=SYSTEM_OUTPUT
+        client,
+        _ROOM,
+        "$reply",
+        replacement,
+        replacement["body"],
+        provenance=SYSTEM_OUTPUT,
     )
 
     edit = build_edit_event_content(event_id="$reply", new_content=replacement, new_text=replacement["body"])
@@ -365,13 +370,19 @@ async def test_a_late_bound_sidecar_preview_freezes_the_complete_edit_envelope(
         async with reply_span(outbox, source_event_id="$cause", room_id=_ROOM) as handle:
             # Matrix refuses the placeholder, so the answer is written before the reply has an event.
             placeholder = initial_write(handle, Presentation(), placeholder_only=True)
-            assert await gateway.send_text(SendTextRequest(target, "Thinking...", reply_write=placeholder)) is None
+            assert (
+                await gateway.send_text(
+                    SendTextRequest(target, "Thinking...", reply_write=placeholder, provenance=SYSTEM_OUTPUT),
+                )
+                is None
+            )
             await gateway._deliver_reply_write(
                 terminal_write(handle, Presentation(), state=rl.ReplyState.COMPLETED),
                 target=target,
                 content=replacement,
                 new_text=replacement["body"],
                 result=None,
+                provenance=SYSTEM_OUTPUT,
             )
 
     row = await outbox.load_matrix_delivery(delivery_id="$cause", stage=DeliveryStage.FINAL)
@@ -551,6 +562,7 @@ async def test_a_stream_that_opens_with_a_call_creates_its_reply_as_it_was_built
             content=built,
             new_text=None,
             result=None,
+            provenance=SYSTEM_OUTPUT,
         )
 
     row = await outbox.load_matrix_delivery(delivery_id="$cause", stage=DeliveryStage.INITIAL)
@@ -579,7 +591,7 @@ async def test_a_terminal_reply_of_calls_alone_is_sent_with_its_markers_in_its_t
     await send_message_result(client, _ROOM, content, provenance=SYSTEM_OUTPUT)
 
     wire = _on_the_wire(client)
-    assert wire is content
+    assert wire == content
     assert message_judgment_text(_message(wire.get("m.new_content", wire))) is not None
 
 
@@ -611,7 +623,7 @@ async def test_a_non_canonical_streaming_reply_of_calls_alone_stays_version_2(ed
     await send_message_result(client, _ROOM, content, provenance=SYSTEM_OUTPUT)
 
     wire = _on_the_wire(client)
-    assert wire is content
+    assert wire == content
     assert message_judgment_text(_message(wire.get("m.new_content", wire))) is not None
 
 
@@ -661,7 +673,7 @@ async def test_a_reply_whose_trace_has_an_entry_that_is_no_call_is_sent_as_it_is
 
     assert await send_message_result(client, _ROOM, content, provenance=SYSTEM_OUTPUT) is not None
 
-    assert _on_the_wire(client) is content
+    assert _on_the_wire(client) == content
     assert tool_markers_in_text(content) is content
 
 
@@ -1218,7 +1230,7 @@ async def test_only_an_account_mindroom_chat_takes_for_an_agent_sends_its_reply_
 
     wire = _on_the_wire(client)
     assert (wire == _wire(case)) is markers_leave
-    assert wire is sent or markers_leave
+    assert wire == sent or markers_leave
 
 
 @pytest.mark.asyncio

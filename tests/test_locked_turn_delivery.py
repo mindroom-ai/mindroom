@@ -99,11 +99,10 @@ class _FakeHomeserver:
         *,
         operation: str = "send_message",
         transaction_id: str | None = None,
-        content_is_prepared: bool = False,
         transient_failure_recoverable: bool = False,
     ) -> MatrixSendOutcome:
         """Accept one send, deduplicating on transaction ID like a homeserver."""
-        del operation, content_is_prepared, transient_failure_recoverable
+        del operation, transient_failure_recoverable
         if content.get("body") == "Thinking...":
             self.placeholder_sends.append((transaction_id, content.get(STREAM_STATUS_KEY)))
         if transaction_id is not None and transaction_id in self._event_id_by_transaction:
@@ -160,7 +159,7 @@ async def test_one_turn_never_shows_two_placeholders(
     homeserver = _FakeHomeserver(accepts_first=server_kept_the_placeholder)
 
     with (
-        patch("mindroom.delivery_gateway.send_message_outcome", new=homeserver.send),
+        patch("mindroom.delivery_gateway.send_frozen_outcome", new=homeserver.send),
         patch_response_runner_module(
             stream_agent_response=_turn_stream(error=RuntimeError("process died before the answer")),
             should_use_streaming=AsyncMock(return_value=False),

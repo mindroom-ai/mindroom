@@ -46,6 +46,8 @@ from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError, ProviderUnavaila
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader
+from mindroom.matrix.provenance import stamped
+from mindroom.matrix.source_provenance import TurnSource
 from mindroom.memory.functions import add_agent_memory, list_all_agent_memories
 from mindroom.response_admission import ResponseAdmissionGate, ResponseAdmissionRefusedError, admitted_response_decision
 from mindroom.response_turn import HandledAttempt
@@ -65,7 +67,6 @@ from mindroom.turn_restrictions import (
     GitHubPRScope,
     TurnRestrictions,
     github_allowed_repos_digest,
-    turn_restrictions_extra_content,
 )
 from tests.access_schema_support import (
     OBSERVER_USER_ID,
@@ -1527,7 +1528,7 @@ async def test_listening_applies_restrictions_only_from_heard_managed_messages(
     from_watch = {
         SOURCE_KIND_KEY: REACTIVE_TRIGGER_SOURCE_KIND,
         ORIGINAL_SENDER_KEY: ALICE,
-        **turn_restrictions_extra_content(policy),
+        **stamped({}, TurnSource(policy)),
     }
     await listening.service._poll_once(T0)
     # Only the oldest fits on the first poll; it is a human event even with the same wire metadata.
@@ -1554,7 +1555,7 @@ async def test_listening_applies_restrictions_only_from_heard_managed_messages(
         room_id=ROOM,
         sender=router,
         ts=_ms(12),
-        content={**text("Slack event"), **from_watch, **turn_restrictions_extra_content(slack_policy)},
+        content={**text("Slack event"), **from_watch, **stamped({}, TurnSource(slack_policy))},
     )
 
     await listening.service._poll_once(T0 + 100)

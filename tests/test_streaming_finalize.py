@@ -31,6 +31,7 @@ from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolStart
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import (
     PostResponseEffectsSupport,
@@ -426,7 +427,7 @@ async def test_refused_final_edit_stays_owed_until_recovery(
     )
     failure_edit = AsyncMock(return_value=None)
     with (
-        patch("mindroom.delivery_gateway.send_message_outcome", new=durable_edit),
+        patch("mindroom.delivery_gateway.send_frozen_outcome", new=durable_edit),
         patch("mindroom.delivery_gateway.edit_message_outcome", new=failure_edit),
     ):
         async with _reply_span(principal, placeholder_event_id="$placeholder"):
@@ -462,14 +463,13 @@ async def test_refused_final_edit_stays_owed_until_recovery(
     first_attempt = durable_edit.await_args
     durable_edit.return_value = DeliveredMatrixEvent("$final-edit", content_sent=owed.payload)
     with (
-        patch("mindroom.delivery_gateway.send_message_outcome", new=durable_edit),
+        patch("mindroom.delivery_gateway.send_frozen_outcome", new=durable_edit),
         patch("mindroom.delivery_gateway.edit_message_outcome", new=failure_edit),
     ):
         await gateway._recovery_worker().flush(delivery_id="$reply", stage=DeliveryStage.FINAL)
     assert durable_edit.await_count == 2
     assert durable_edit.await_args.args == first_attempt.args
-    for key in ("transaction_id", "content_is_prepared"):
-        assert durable_edit.await_args.kwargs[key] == first_attempt.kwargs[key]
+    assert durable_edit.await_args.kwargs["transaction_id"] == first_attempt.kwargs["transaction_id"]
     failure_edit.assert_not_awaited()
     delivered = await gateway.deps.outbox.load_matrix_delivery(delivery_id="$reply", stage=DeliveryStage.FINAL)
     assert delivered is not None
@@ -502,7 +502,7 @@ async def test_a_stream_whose_recorded_answer_was_refused_is_owed_like_a_whole_a
     refused = AsyncMock(
         return_value=MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "homeserver hiccup"),
     )
-    with patch("mindroom.delivery_gateway.send_message_outcome", new=refused):
+    with patch("mindroom.delivery_gateway.send_frozen_outcome", new=refused):
         async with _reply_span(principal, placeholder_event_id="$placeholder"):
             # The terminal update records the answer as the span's FINAL row before Matrix refuses it.
             recorded = await gateway.deliver_final(
@@ -549,7 +549,7 @@ async def test_refused_final_send_stays_owed(
     principal = journal_store.principal("code@alice")
     gateway = _delivery_gateway(tmp_path, principal)
     with patch(
-        "mindroom.delivery_gateway.send_message_outcome",
+        "mindroom.delivery_gateway.send_frozen_outcome",
         new=AsyncMock(
             return_value=MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "homeserver hiccup"),
         ),
@@ -890,6 +890,7 @@ async def test_an_oversized_send_freezes_the_payload_matrix_receives(tmp_path: P
 
     await gateway._send_content(
         SendTextRequest(
+            provenance=SYSTEM_OUTPUT,
             target=MessageTarget.resolve("!room:localhost", None, "$src"),
             response_text="",
             delivery_turn_id="$turn",

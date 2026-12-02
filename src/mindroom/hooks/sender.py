@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_delivery import DeliveredMatrixEvent
     from mindroom.matrix.conversation_reads import ConversationReader
+    from mindroom.matrix.provenance import OutboundProvenance
 
 
 async def send_matrix_message(
@@ -23,6 +24,7 @@ async def send_matrix_message(
     room_id: str,
     content: dict[str, Any],
     *,
+    provenance: OutboundProvenance,
     message_type: str = "m.room.message",
     transaction_id: str | None = None,
 ) -> DeliveredMatrixEvent | None:
@@ -34,7 +36,7 @@ async def send_matrix_message(
         client,
         room_id,
         content,
-        provenance=SYSTEM_OUTPUT,
+        provenance=provenance,
         message_type=message_type,
         transaction_id=transaction_id,
     )
@@ -80,7 +82,8 @@ async def send_hook_message(
     if not wake_mentioned:
         # Receivers keep the people this message mentions and drop the agents, so no agent is woken by it.
         content[WAKE_MENTIONED_KEY] = False
-    delivered = await send_matrix_message(client, room_id, content)
+    # HookContext.send_message keeps its existing independent hook-origin semantics.
+    delivered = await send_matrix_message(client, room_id, content, provenance=SYSTEM_OUTPUT)
     if delivered is not None:
         return delivered.event_id
     return None

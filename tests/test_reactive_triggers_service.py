@@ -41,8 +41,10 @@ from mindroom.event_journal.identity import journal_principal_id
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
+from mindroom.matrix.provenance import stamped
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
+from mindroom.matrix.source_provenance import TurnSource
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordinator
@@ -81,7 +83,6 @@ from mindroom.turn_restrictions import (
     GitHubPRScope,
     TurnRestrictions,
     github_allowed_repos_digest,
-    turn_restrictions_extra_content,
     turn_restrictions_from_trusted_content,
 )
 from tests.authorization_helpers import make_test_tool_runtime_context
@@ -1353,7 +1354,7 @@ async def test_drain_script_health_notices_posts_passive_failure_before_recovery
         assert content[REACTIVE_TRIGGER_ID_KEY] == rule.trigger_id
         assert content[SOURCE_KIND_KEY] == "trigger_health"
         assert content["io.mindroom.trigger_health"] == health
-        assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+        assert call.kwargs["provenance"].restrictions.denied == {AUTOMATION_WRITE_CAPABILITY}
         assert HOOK_SOURCE_KEY not in content
         assert PER_FIRE_THREAD_ROOT_KEY not in content
         if new_thread:
@@ -3077,7 +3078,7 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
             allowed_repos_digest=github_allowed_repos_digest(["org/repo"]),
         ),
     )
-    wire = turn_restrictions_extra_content(restrictions)
+    wire = stamped({}, TurnSource(restrictions))
     store = ReactiveTriggerStore(runtime_paths)
     page = RoomPage(
         messages=(
@@ -3155,7 +3156,10 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
         patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send),
     ):
         await service.drain_due_firings_once()
-    by_key = {call.args[2][REACTIVE_TRIGGER_DEDUPE_KEY]: call.args[2] for call in send.await_args_list}
+    by_key = {
+        call.args[2][REACTIVE_TRIGGER_DEDUPE_KEY]: stamped(call.args[2], call.kwargs["provenance"])
+        for call in send.await_args_list
+    }
     assert turn_restrictions_from_trusted_content(by_key["$m_persisted_helper"]) == restrictions.derived()
     assert turn_restrictions_from_trusted_content(by_key["$m_legacy_helper"]) == TurnRestrictions(
         denied=frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),

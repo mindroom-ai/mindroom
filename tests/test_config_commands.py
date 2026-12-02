@@ -40,11 +40,13 @@ from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.event_journal.opening import record_opened_event_journal
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_system.plugin_imports import SkippedPlugin
 from mindroom.tool_system.plugins import PluginReloadResult
+from mindroom.turn_restrictions import UNRESTRICTED
 from tests.authorization_helpers import (
     make_test_command_handler_context,
 )
@@ -925,6 +927,7 @@ async def test_handle_confirmation_reaction_respects_disabled_config_command(tmp
     mock_apply.assert_not_awaited()
     bot._delivery_gateway.send_text.assert_awaited_once_with(
         SendTextRequest(
+            provenance=TurnOutput(UNRESTRICTED),
             target=target,
             response_text="❌ Config command disabled.",
             skip_mentions=True,
@@ -972,6 +975,7 @@ async def test_handle_confirmation_reaction_requires_current_admin(tmp_path: Pat
     mock_apply.assert_not_awaited()
     bot._delivery_gateway.send_text.assert_awaited_once_with(
         SendTextRequest(
+            provenance=TurnOutput(UNRESTRICTED),
             target=target,
             response_text="❌ Admin only.",
             skip_mentions=True,
@@ -1053,6 +1057,7 @@ async def test_handle_confirmation_reaction_accepts_alias_backed_requester(tmp_p
     )
     bot._delivery_gateway.send_text.assert_awaited_once_with(
         SendTextRequest(
+            provenance=TurnOutput(UNRESTRICTED),
             target=target,
             response_text="✅ Configuration updated successfully.",
             skip_mentions=True,

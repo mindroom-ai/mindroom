@@ -30,6 +30,7 @@ from mindroom.external_triggers.models import ExternalTriggerPayload
 from mindroom.external_triggers.store import ExternalTriggerTarget, TriggerDeliverySnapshot
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.identity import managed_account_key
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state import MatrixState
 from mindroom.thread_tags import ThreadTagsPermissionError
 from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
@@ -535,7 +536,7 @@ async def test_heartbeat_notice_does_not_reopen_thread(
     reopen.assert_not_awaited()
     assert send.await_args is not None
     assert send.await_args.args[:2] == (client, "!fixed:localhost")
-    assert send.await_args.kwargs == {"transaction_id": "heartbeat-tx"}
+    assert send.await_args.kwargs == {"transaction_id": "heartbeat-tx", "provenance": SYSTEM_OUTPUT}
     content = send.await_args.args[2]
     assert content[SOURCE_KIND_KEY] == "trigger_health"
     assert content["io.mindroom.trigger_health"] == {

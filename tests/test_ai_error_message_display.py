@@ -200,7 +200,7 @@ class TestAIErrorDisplay:
                 "mindroom.response_runner.stream_agent_response",
                 new=streamed_answer(AsyncMock(return_value=error_msg)),
             ),
-            patch("mindroom.delivery_gateway.send_message_outcome", new=_record_reply_edits(edited_messages)),
+            patch("mindroom.delivery_gateway.send_frozen_outcome", new=_record_reply_edits(edited_messages)),
         ):
             _build_response_runner(bot)
             await _respond(bot, _response_request())
@@ -223,7 +223,7 @@ class TestAIErrorDisplay:
                 "mindroom.response_runner.stream_agent_response",
                 new=streamed_answer(AsyncMock(return_value=error_text)),
             ),
-            patch("mindroom.delivery_gateway.send_message_outcome", new=_record_reply_edits(edited_messages)),
+            patch("mindroom.delivery_gateway.send_frozen_outcome", new=_record_reply_edits(edited_messages)),
             patch(
                 "mindroom.delivery_gateway.DeliveryGateway.deliver_stream",
                 new=AsyncMock(return_value=stream_transport("$thinking_1", error_text)),
@@ -248,7 +248,7 @@ class TestAIErrorDisplay:
                 "mindroom.response_runner.stream_agent_response",
                 new=streamed_answer(AsyncMock(side_effect=asyncio.CancelledError())),
             ),
-            patch("mindroom.delivery_gateway.send_message_outcome", new=_record_reply_edits(edited_messages)),
+            patch("mindroom.delivery_gateway.send_frozen_outcome", new=_record_reply_edits(edited_messages)),
         ):
             _build_response_runner(bot)
             await _respond(bot, _response_request())
@@ -337,7 +337,7 @@ class TestAIErrorDisplay:
                     "mindroom.response_runner.stream_agent_response",
                     new=streamed_answer(AsyncMock(return_value=error_msg)),
                 ),
-                patch("mindroom.delivery_gateway.send_message_outcome", new=send_message_outcome),
+                patch("mindroom.delivery_gateway.send_frozen_outcome", new=send_message_outcome),
             ):
                 _build_response_runner(bot)
                 # Each iteration is a separate turn, so it needs a separate
@@ -365,7 +365,7 @@ class TestAIErrorDisplay:
                 "mindroom.response_runner.stream_agent_response",
                 new=streamed_answer(AsyncMock(side_effect=asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG))),
             ),
-            patch("mindroom.delivery_gateway.send_message_outcome", new=_record_reply_edits(edited_messages)),
+            patch("mindroom.delivery_gateway.send_frozen_outcome", new=_record_reply_edits(edited_messages)),
         ):
             _build_response_runner(bot)
             await _respond(bot, _response_request())
@@ -385,7 +385,7 @@ class TestAIErrorDisplay:
         with (
             patch("mindroom.response_runner.stream_agent_response", new=streamed_answer(mock_ai)),
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(
                     return_value=DeliveredMatrixEvent(
                         event_id="$response_id",

@@ -649,7 +649,7 @@ async def test_failed_pause_without_visible_response_shows_the_approval_failure(
         sent.append(content)
         return DeliveredMatrixEvent("$note", content)
 
-    with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(side_effect=send)):
+    with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(side_effect=send)):
         async with response_span(runner, request):
             handle = current_span()
             assert handle is not None

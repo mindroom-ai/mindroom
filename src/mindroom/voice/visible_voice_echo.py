@@ -22,6 +22,8 @@ from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.event_journal import turn_rows
 from mindroom.matrix.guarded_rooms import send_refused
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from mindroom.bot_runtime_view import BotRuntimeView
@@ -71,6 +73,7 @@ class VisibleVoiceEchoLifecycle:
                 return
             event_id = await self.delivery_gateway.send_text(
                 SendTextRequest(
+                    provenance=TurnOutput(UNRESTRICTED),
                     target=target,
                     response_text=transcript.body,
                     skip_mentions=True,

@@ -498,7 +498,7 @@ def _through_the_gateway(runner: ResponseRunner) -> Iterator[tuple[AsyncMock, As
     with (
         patch.object(DeliveryGateway, "edit_text", new=edit_text),
         patch.object(DeliveryGateway, "send_text", new=send_text),
-        patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(side_effect=transport)),
+        patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(side_effect=transport)),
     ):
         yield edit_text, send_text
 

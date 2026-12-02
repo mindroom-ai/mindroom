@@ -2415,7 +2415,7 @@ class TestStreamingBehavior:
         )
         runner = unwrap_extracted_collaborator(bot._response_runner)
         with (
-            patch("mindroom.delivery_gateway.send_message_outcome", new=record_send),
+            patch("mindroom.delivery_gateway.send_frozen_outcome", new=record_send),
             patch_response_runner_module(
                 stream_agent_response=MagicMock(return_value=response_stream()),
                 should_use_streaming=AsyncMock(return_value=True),

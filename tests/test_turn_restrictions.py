@@ -28,7 +28,6 @@ from mindroom.turn_restrictions import (
     from_legacy_hook_source,
     github_allowed_repos_digest,
     parse_turn_restrictions,
-    turn_restrictions_extra_content,
     turn_restrictions_from_trusted_content,
 )
 from tests.authorization_helpers import isolated_membership_index
@@ -69,7 +68,6 @@ def test_meet_and_bound_scope() -> None:
     assert TurnRestrictions.combine([policy, policy.derived()]) == TurnRestrictions(_AUTOMATION)
     assert TurnRestrictions.combine([policy, replace(policy, github_pr_scope=scope)]) == TurnRestrictions(_AUTOMATION)
     assert parse_turn_restrictions(json.loads(json.dumps(policy.to_dict()))) == policy
-    assert turn_restrictions_extra_content(policy, derived=True) == {TURN_RESTRICTIONS_KEY: policy.derived().to_dict()}
 
 
 @pytest.mark.parametrize(
@@ -96,7 +94,7 @@ def test_legacy_is_read_only_without_typed_metadata() -> None:
     explicit = TurnRestrictions(_SLACK)
     assert (
         turn_restrictions_from_trusted_content(
-            {HOOK_SOURCE_KEY: "event_source:slack", **turn_restrictions_extra_content(explicit)},
+            {HOOK_SOURCE_KEY: "event_source:slack", TURN_RESTRICTIONS_KEY: explicit.to_dict()},
         )
         == explicit
     )

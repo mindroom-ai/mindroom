@@ -163,12 +163,6 @@ def decode_stored_turn_restrictions(row: Row) -> TurnRestrictions:
     return parse_turn_restrictions(raw if payload is None else payload).derived()
 
 
-def turn_restrictions_extra_content(restrictions: TurnRestrictions, *, derived: bool = False) -> dict[str, object]:
-    """Return the reserved Matrix metadata for a restricted turn."""
-    policy = restrictions.derived() if derived else restrictions
-    return {TURN_RESTRICTIONS_KEY: value} if (value := policy.to_dict()) is not None else {}
-
-
 def turn_restrictions_from_trusted_content(trusted_content: Mapping[str, object]) -> TurnRestrictions:
     """Read policy metadata only after the caller has authenticated its sender."""
     if TURN_RESTRICTIONS_KEY in trusted_content:
