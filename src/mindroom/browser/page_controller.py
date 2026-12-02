@@ -13,7 +13,7 @@ from mindroom.browser.browser_settle import (
     normalize_settle_ms,
     wait_for_browser_settle,
 )
-from mindroom.browser.page_act import evaluate_script, execute_act
+from mindroom.browser.page_act import BrowserActionNotSentError, evaluate_script, execute_act
 from mindroom.browser.page_act_schema import (
     ACT_REQUEST_KINDS,
     BATCH_STEP_KINDS,
@@ -22,6 +22,7 @@ from mindroom.browser.page_act_schema import (
     capture_observation_snapshot,
     capture_post_action_observation,
     normalize_observation,
+    resolve_act_options,
     validate_act_request,
 )
 from mindroom.browser.page_snapshot import (
@@ -408,6 +409,7 @@ __all__ = [
     "VIEWPORT_HEIGHT",
     "VIEWPORT_WIDTH",
     "ActiveDialog",
+    "BrowserActionNotSentError",
     "BrowserRefError",
     "BrowserTabRegistry",
     "BrowserTabState",
@@ -446,6 +448,7 @@ __all__ = [
     "record_active_dialog",
     "register_tab",
     "remove_tab",
+    "resolve_act_options",
     "resolve_active_dialog",
     "resolve_dialog_and_settle",
     "resolve_ref",

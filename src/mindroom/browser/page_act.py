@@ -25,7 +25,7 @@ from mindroom.browser.page_act_schema import (
     step_raw_refs,
     validate_act_request,
 )
-from mindroom.browser.page_forms import resilient_fill, resilient_select
+from mindroom.browser.page_forms import BrowserActionNotSentError, resilient_fill, resilient_select
 from mindroom.browser.page_snapshot import (
     DEFAULT_TIMEOUT_MS,
     ActiveDialog,
@@ -207,7 +207,8 @@ async def _execute_single_act(
             _dispatch_single_act(tab, kind, request),
         )
     except Exception as exc:
-        if raw_refs and is_stale_ref_error(exc):
+        cause = exc.__cause__ if isinstance(exc, BrowserActionNotSentError) else None
+        if raw_refs and is_stale_ref_error(cause or exc):
             fresh_obs = await best_effort_snapshot(tab, max_chars=snapshot_max_chars)
             reason = f"Element ref {', '.join(repr(r) for r in raw_refs)} is stale, detached, or not found: {exc}"
             raise BrowserRefError(reason, snapshot_obs=fresh_obs) from exc
@@ -454,6 +455,7 @@ async def execute_act(
 
 
 __all__ = [
+    "BrowserActionNotSentError",
     "evaluate_script",
     "execute_act",
 ]

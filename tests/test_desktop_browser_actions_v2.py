@@ -34,7 +34,7 @@ from mindroom.browser.page_act import execute_act
 from mindroom.browser.page_act_schema import is_stale_ref_error
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
-from mindroom.desktop.browser_contract import PlaywrightBrowserError
+from mindroom.desktop.browser_contract import PlaywrightActionOutcomeUnknownError, PlaywrightBrowserError
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
 from mindroom.desktop.protocol import DesktopResponse, EncryptedDesktopMedia
 from mindroom.tool_system.tool_function import ToolValue
@@ -212,32 +212,29 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
         )
         assert still_there.payload["result"] is True
 
-        # Mid-batch failure: step 0 removes #vanish, step 1 tries to click it again -> stops & attaches fresh snapshot!
+        # Step 0 removes #vanish, so the failed second click must not look like a clean, retryable failure.
         refreshed = await provider.execute("snapshot", {"targetId": target_id})
         vanish_ref = _ref_for_name(str(refreshed.payload["snapshot"]), "Vanish Soon")
-        partial = await provider.execute(
-            "act",
-            {
-                "targetId": target_id,
-                "request": {
-                    "kind": "batch",
-                    "steps": [
-                        {"kind": "click", "ref": vanish_ref},
-                        {"kind": "click", "ref": vanish_ref},
-                        {"kind": "press", "key": "Escape"},
-                    ],
+        with pytest.raises(
+            PlaywrightActionOutcomeUnknownError,
+            match=r"1 of 3 steps completed, batch step 1 \(click\)",
+        ):
+            await provider.execute(
+                "act",
+                {
+                    "targetId": target_id,
+                    "request": {
+                        "kind": "batch",
+                        "steps": [
+                            {"kind": "click", "ref": vanish_ref},
+                            {"kind": "click", "ref": vanish_ref},
+                            {"kind": "press", "key": "Escape"},
+                        ],
+                    },
                 },
-            },
-        )
-        assert partial.payload["status"] == "error"
-        assert partial.payload["completedSteps"] == 1
-        assert partial.payload["totalSteps"] == 3
-        failed_step = partial.payload["failedStep"]
-        assert isinstance(failed_step, dict)
-        assert failed_step["index"] == 1
-        assert failed_step["kind"] == "click"
-        assert "Replacement Action" in str(partial.payload["snapshot"])
-        assert int(str(partial.payload["refCount"])) >= 1
+            )
+        recovered = await provider.execute("snapshot", {"targetId": target_id})
+        assert "Replacement Action" in str(recovered.payload["snapshot"])
 
 
 @pytest.mark.asyncio
@@ -541,6 +538,44 @@ async def test_hidden_checkbox_safety_overlay_blocking_and_open_select(tmp_path:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("overlay", ["persistent", "transient", "absent"])
+async def test_foreground_css_click_respects_overlay_on_aria_hidden_button(tmp_path: Path, overlay: str) -> None:
+    """A covered raw selector reports the blocker quickly without losing transient-overlay retries."""
+    html = """<!doctype html><div style="position:relative;width:max-content">
+      <button class="submit-btn" aria-hidden="true" tabindex="-1"
+        onclick="document.body.dataset.clicked = 'yes'">Submit</button>
+      <div id="cover" style="position:absolute;inset:0"></div>
+    </div>"""
+    async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
+        opened = await provider.execute("open", {"targetUrl": base_url, "focus": True})
+        target_id = str(opened.payload["targetId"])
+        page = provider.registry.tabs[target_id].page
+        assert await page.evaluate("document.hidden") is False
+        if overlay == "absent":
+            await page.evaluate("document.querySelector('#cover').remove()")
+        elif overlay == "transient":
+            await page.evaluate("() => { setTimeout(() => document.querySelector('#cover').remove(), 300); }")
+
+        params = {
+            "targetId": target_id,
+            "observation": "none",
+            "request": {"kind": "click", "ref": "button.submit-btn"},
+        }
+        async with asyncio.timeout(5):
+            if overlay == "persistent":
+                with pytest.raises(PlaywrightBrowserError) as caught:
+                    await provider.execute("act", params)
+                assert type(caught.value) is PlaywrightBrowserError
+                message = str(caught.value)
+                assert "No click was sent" in message
+                assert "obscured by <div#cover>" in message
+                assert '(target has aria-hidden="true", tabindex="-1")' in message
+            else:
+                await provider.execute("act", params)
+        assert await page.evaluate("document.body.dataset.clicked") == (None if overlay == "persistent" else "yes")
+
+
+@pytest.mark.asyncio
 async def test_stale_and_removed_ref_error_attaches_fresh_snapshot_and_updates_refs(tmp_path: Path) -> None:
     """Unknown snapshot ref and detached DOM element attach a fresh snapshot; ordinary timeouts do not."""
     # Narrow stale-ref detection unit checks.
@@ -586,6 +621,7 @@ async def test_stale_and_removed_ref_error_attaches_fresh_snapshot_and_updates_r
         t0 = time.monotonic()
         with pytest.raises(PlaywrightBrowserError) as missing_exc:
             await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "e999"}})
+        assert type(missing_exc.value) is PlaywrightBrowserError
         assert (time.monotonic() - t0) < 2.0
         assert "Fresh page snapshot" in str(missing_exc.value)
         assert "Old Button" in str(missing_exc.value)
@@ -597,6 +633,7 @@ async def test_stale_and_removed_ref_error_attaches_fresh_snapshot_and_updates_r
         )
         with pytest.raises(PlaywrightBrowserError) as stale_exc:
             await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": old_ref}})
+        assert type(stale_exc.value) is PlaywrightBrowserError
         err_msg = str(stale_exc.value)
         assert "Fresh page snapshot" in err_msg
         assert "Fresh Button" in err_msg
@@ -1601,17 +1638,33 @@ async def test_hidden_tab_drag_missing_end_ref_triggers_stale_ref_recovery_and_t
         assert await tab2.page.evaluate("() => document.hasFocus()") == tab2_focused_before
         assert await tab2.page.evaluate("() => document.title") == "Tab Two"
 
-        # 2. Hidden-tab drag with a detached/stale endRef raises BrowserRefError containing a fresh page snapshot.
+        # 2. A destination obstruction that appears after mouse-down is an unknown outcome, not a clean refusal.
         await tab1.page.evaluate(
             """() => {
               Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+              document.querySelector('#drag-src').onmousedown = () => {
+                const cover = document.createElement('div');
+                cover.id = 'drag-cover';
+                cover.style.cssText = 'position:fixed;inset:0';
+                document.body.append(cover);
+              };
+            }""",
+        )
+        drag = {"kind": "drag", "startRef": "#drag-src", "endRef": "#drag-dst"}
+        with pytest.raises(PlaywrightActionOutcomeUnknownError, match=r"obscured by <div#drag-cover>"):
+            await provider.execute("act", {"targetId": tab1_id, "request": drag, "settleMs": 0})
+
+        # 3. Hidden-tab drag with a detached endRef still triggers fresh snapshot recovery.
+        await tab1.page.evaluate(
+            """() => {
+              document.getElementById("drag-cover").remove();
               document.getElementById("drag-dst").remove();
             }""",
         )
         with pytest.raises(BrowserRefError, match="Fresh page snapshot") as stale_exc:
             await execute_act(
                 tab1,
-                {"kind": "drag", "startRef": "#drag-src", "endRef": "#drag-dst"},
+                drag,
                 on_close=lambda: None,
                 settle_ms=0,
             )
@@ -1743,11 +1796,12 @@ async def test_cdp_click_shadow_root_hit_test_modal_obstruction_and_user_gesture
             }""",
         )
         for blocked_ref in (main_ref, open_ref, closed_ref, "e90"):
-            with pytest.raises(PlaywrightBrowserError, match="intercepts pointer events"):
+            with pytest.raises(PlaywrightBrowserError, match=r"No click was sent.*intercepts pointer events") as caught:
                 await provider.execute(
                     "act",
                     {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": blocked_ref}},
                 )
+            assert type(caught.value) is PlaywrightBrowserError
         clicks = await tab.page.evaluate("() => window.__clicks")
         assert clicks == {"main": 1, "open": 1, "closed": 1, "zero": 0, "zeroActive": False, "insideHidden": 0}
         assert await tab.page.evaluate("() => document.getElementById('hidden-cb').checked") is False

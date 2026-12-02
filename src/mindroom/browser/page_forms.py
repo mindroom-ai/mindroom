@@ -14,6 +14,11 @@ if TYPE_CHECKING:
 _HIDDEN_TOGGLE_PROBE_TIMEOUT_MS = 1_000
 _POINTER_INTERCEPT_MARKERS = ("intercepts pointer events", "another element would receive the click")
 
+
+class BrowserActionNotSentError(RuntimeError):
+    """A click was refused before any click input was sent."""
+
+
 DOM_POINTER_HELPERS_JS = """
   const doc = el.ownerDocument || document;
   const win = doc.defaultView || window;
@@ -144,7 +149,17 @@ _INSPECT_POINTER_TARGET_JS = (
     + """
   const hiddenToggle = (opts && opts.checkHiddenToggle && el.isConnected && !isDisabled(el))
     ? hiddenToggleKind() : null;
-  if (!doc.hidden) return { documentHidden: false, hiddenToggle };
+  if (!doc.hidden) {
+    const flags = [
+      el.getAttribute("aria-hidden") === "true" && 'aria-hidden="true"',
+      el.getAttribute("tabindex") === "-1" && 'tabindex="-1"',
+    ].filter(Boolean);
+    if (opts?.requireEnabled && flags.length) {
+      const probe = probePointerTarget();
+      if (probe.status === "obscured") return { documentHidden: false, ...probe, flags: flags.join(", ") };
+    }
+    return { documentHidden: false, hiddenToggle };
+  }
   if (!el.isConnected) return { documentHidden: true, status: "detached" };
   if (isInert(el)) return { documentHidden: true, status: "inert" };
   if (hiddenToggle !== null) return { documentHidden: true, hiddenToggle };
@@ -246,15 +261,18 @@ _POINTER_STATUS_ERRORS: dict[str, str] = {
 }
 
 
-def raise_pointer_probe_error(label: str, probe: Mapping[str, Any]) -> NoReturn:
+def raise_pointer_probe_error(label: str, probe: Mapping[str, Any], *, action_not_sent: bool = False) -> NoReturn:
     """Raise a descriptive ``RuntimeError`` when a pointer-target probe fails."""
     status = str(probe.get("status") or "hidden")
     if status == "obscured":
         blocker = probe.get("blocker") or "another element"
         msg = f"Element {label!r} is obscured by {blocker}, which intercepts pointer events"
-        raise RuntimeError(msg)
-    template = _POINTER_STATUS_ERRORS.get(status, "Element {label!r} is not visible")
-    raise RuntimeError(template.format(label=label))
+        if flags := probe.get("flags"):
+            msg += f" (target has {flags})"
+    else:
+        msg = _POINTER_STATUS_ERRORS.get(status, "Element {label!r} is not visible").format(label=label)
+    error_type = BrowserActionNotSentError if action_not_sent else RuntimeError
+    raise error_type(msg)
 
 
 def _is_pointer_intercept_error(exc: BaseException) -> bool:
@@ -322,10 +340,38 @@ async def _probe_pointer_target(
     return None
 
 
-def _extract_hidden_pointer_point(selector: str, probe: Mapping[str, Any]) -> tuple[float, float]:
+async def _probe_unobscured_click(
+    locator: Any,  # noqa: ANN401 - Playwright Locator
+    selector: str,
+    *,
+    check_hidden_toggle: bool,
+) -> dict[str, Any] | None:
+    probe = await _probe_pointer_target(locator, check_hidden_toggle=check_hidden_toggle, require_enabled=True)
+    if probe and probe.get("documentHidden") is False and probe.get("status") == "obscured":
+        try:
+            async with asyncio.timeout(1.5):
+                while probe and probe.get("documentHidden") is False and probe.get("status") == "obscured":
+                    await asyncio.sleep(0.15)
+                    probe = await _probe_pointer_target(
+                        locator,
+                        check_hidden_toggle=check_hidden_toggle,
+                        require_enabled=True,
+                    )
+        except TimeoutError:
+            assert probe is not None
+            raise_pointer_probe_error(selector, probe, action_not_sent=True)
+    return probe
+
+
+def _extract_hidden_pointer_point(
+    selector: str,
+    probe: Mapping[str, Any],
+    *,
+    action_not_sent: bool = False,
+) -> tuple[float, float]:
     if probe.get("status") == "ok":
         return float(probe["cx"]), float(probe["cy"])
-    raise_pointer_probe_error(selector, probe)
+    raise_pointer_probe_error(selector, probe, action_not_sent=action_not_sent)
 
 
 async def _click_hidden_tab_target(
@@ -341,8 +387,8 @@ async def _click_hidden_tab_target(
         if await locator.evaluate(_ACTIVATE_HIDDEN_TOGGLE_JS, timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS) is True:
             return
         msg = f"Element {selector!r} is obscured or not clickable, another element intercepts pointer events"
-        raise RuntimeError(msg)
-    cx, cy = _extract_hidden_pointer_point(selector, probe)
+        raise BrowserActionNotSentError(msg)
+    cx, cy = _extract_hidden_pointer_point(selector, probe, action_not_sent=True)
     raw_button = kwargs.get("button", "left")
     if raw_button not in {"left", "middle", "right"}:
         msg = f"Unsupported click button {raw_button!r}; supported: left, middle, right"
@@ -371,7 +417,7 @@ async def resilient_click(
     is_plain_left_click = (
         kwargs.get("button", "left") == "left" and kwargs.get("click_count", 1) == 1 and not kwargs.get("modifiers")
     )
-    probe = await _probe_pointer_target(locator, check_hidden_toggle=is_plain_left_click, require_enabled=True)
+    probe = await _probe_unobscured_click(locator, selector, check_hidden_toggle=is_plain_left_click)
     if probe is not None and probe.get("documentHidden") is True:
         await _click_hidden_tab_target(
             page,
@@ -521,6 +567,7 @@ async def resilient_select(page: Page, selector: str, values: list[str]) -> None
 
 __all__ = [
     "DOM_POINTER_HELPERS_JS",
+    "BrowserActionNotSentError",
     "dispatch_mouse_click",
     "raise_pointer_probe_error",
     "resilient_click",

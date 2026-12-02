@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 import httpx
 import pytest
 from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from mindroom.browser.destination_proxy import PROXIED_WEBRTC_ONLY_ARG, RELAY_ONLY_PROXY_BYPASS
 from mindroom.browser.fetch_guard import (
@@ -1069,11 +1070,24 @@ async def test_post_dispatch_control_failure_reports_unknown_outcome(
     with pytest.raises(PlaywrightActionOutcomeUnknownError, match="ERR_CONNECTION_RESET"):
         await provider.execute("navigate", {"targetId": target_id, "targetUrl": "https://example.org"})
 
-    # Bare return statement in evaluate is a clean validation error, not unknown outcome.
-    page.evaluate_error = PlaywrightError("SyntaxError: Illegal return statement")
-    with pytest.raises(PlaywrightBrowserError, match="not a bare return statement") as caught:
-        await provider.execute("act", {"targetId": target_id, "request": {"kind": "evaluate", "fn": "return 1"}})
-    assert not isinstance(caught.value, PlaywrightActionOutcomeUnknownError)
+    monkeypatch.setattr(page, "wait_for_selector", AsyncMock(side_effect=PlaywrightTimeoutError("Missing text")))
+    with pytest.raises(PlaywrightBrowserError, match="Missing text") as caught:
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "wait", "text": "Missing"}})
+    assert type(caught.value) is PlaywrightBrowserError
+
+    for error, detail in (
+        ("TypeError: not a function", "TypeError"),
+        ("SyntaxError: Illegal return statement", "bare return"),
+    ):
+        page.evaluate_error = PlaywrightError(error)
+        with pytest.raises(PlaywrightActionOutcomeUnknownError, match=detail):
+            await provider.execute("act", {"targetId": target_id, "request": {"kind": "evaluate", "fn": "run()"}})
+
+    # Even when stale-ref recovery attaches a snapshot, it cannot prove a locator click sent no input.
+    error = PlaywrightTimeoutError("Locator.click: element is not attached to the DOM")
+    monkeypatch.setattr(_FakeLocator, "click", AsyncMock(side_effect=error))
+    with pytest.raises(PlaywrightActionOutcomeUnknownError, match="Fresh page snapshot"):
+        await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "#submit"}})
     await provider.close()
 
 

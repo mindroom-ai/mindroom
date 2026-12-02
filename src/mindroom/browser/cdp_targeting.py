@@ -16,6 +16,7 @@ from mindroom.browser.cdp_session import (
 )
 from mindroom.browser.page_forms import (
     DOM_POINTER_HELPERS_JS,
+    BrowserActionNotSentError,
     dispatch_mouse_click,
     raise_pointer_probe_error,
     resilient_click,
@@ -944,18 +945,26 @@ async def _cdp_click(
     assert target.backend_dom_node_id is not None
     backend_node_id = target.backend_dom_node_id
     is_plain_left = button == "left" and click_count == 1 and not modifiers
-    if target.is_oopif:
 
-        async def _run_oopif_click(oopif_cdp: CDPSession, oopif_frame: Frame | None) -> None:
-            coords = await _probe_click_target(
+    async def probe(cdp: CDPSession, frame: Frame | None = None) -> tuple[float, float] | None:
+        try:
+            return await _probe_click_target(
                 page,
-                oopif_cdp,
+                cdp,
                 target,
                 backend_node_id,
-                oopif_frame,
+                frame,
                 is_plain_left=is_plain_left,
                 warm_cdp=warm_cdp,
             )
+        except Exception as exc:
+            # This probe (including the main-frame hit test) runs before both mouse and JS clicks.
+            raise BrowserActionNotSentError(str(exc)) from exc
+
+    if target.is_oopif:
+
+        async def _run_oopif_click(oopif_cdp: CDPSession, oopif_frame: Frame | None) -> None:
+            coords = await probe(oopif_cdp, oopif_frame)
             if coords is None:
                 async with _resolved_object_id(oopif_cdp, backend_node_id) as obj_id:
                     await _call_cdp_function(oopif_cdp, obj_id, _JS_CLICK_FALLBACK_JS, user_gesture=True)
@@ -974,7 +983,7 @@ async def _cdp_click(
     coords = await _run_with_main_cdp(
         page,
         warm_cdp,
-        lambda cdp: _probe_click_target(page, cdp, target, backend_node_id, None, is_plain_left=is_plain_left),
+        probe,
         retry_on_detach=True,
     )
     if coords is None:
