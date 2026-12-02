@@ -13,7 +13,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 from zoneinfo import ZoneInfo
 
-from mindroom.ai_policy import AIPolicyError, require_embedder_allowed
+from mindroom.ai_policy import (
+    AIPolicyError,
+    check_tags_allowed,
+    require_embedder_allowed,
+    restricted_ai_policy_scope,
+    with_agent_ai_policy_scope,
+)
 from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
 from mindroom.config.resolution import entity_timezone, memory_search
 from mindroom.embeddings.errors import classified_embedder_error
@@ -446,6 +452,7 @@ def _visible_scopes(
     ]
 
 
+@with_agent_ai_policy_scope
 def _schedule_semantic_refresh(
     agent_name: str,
     scope: MemoryScope,
@@ -455,6 +462,15 @@ def _schedule_semantic_refresh(
 ) -> None:
     search_config = memory_search(config, agent_name)
     if search_config.mode != "semantic":
+        return
+    if restricted_ai_policy_scope() is not None and check_tags_allowed(
+        config.ai_policy,
+        purpose="embedding",
+        destination="memory.embedder",
+        tags=config.memory.embedder.tags,
+        site="knowledge_refresh",
+        consequence="skipped",
+    ):
         return
     schedule_semantic_file_memory_refresh(
         scope_user_id=scope.user_id,

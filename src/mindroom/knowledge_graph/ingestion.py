@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypedDict
 
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.automations.threads import automation_threads
 from mindroom.contacts.turns import contact_session_check
 from mindroom.durable_write import write_json_file_durable
@@ -403,7 +404,8 @@ class KnowledgeGraphIngestionWorker:
                     scope.execution_identity,
                     rendered.requester_id,
                 )
-                outcome = await self._add(scope, state, entry, kind, rendered, usage, now)
+                with agent_ai_policy_scope(config, scope.agent_name):
+                    outcome = await self._add(scope, state, entry, kind, rendered, usage, now)
                 if outcome is None:
                     return False if added else None
                 clean = clean and outcome

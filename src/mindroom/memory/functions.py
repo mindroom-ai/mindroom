@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy import entity_ai_policy_scope, with_agent_ai_policy_scope, with_ai_policy_scope
 from mindroom.logging_config import get_logger
 from mindroom.preload_cap import cap_preload_text
 from mindroom.prompt_templates import render_prompt_template
@@ -42,6 +43,7 @@ class MemoryPromptParts:
     transient_turn_context: str = ""
 
 
+@with_agent_ai_policy_scope
 async def add_agent_memory(
     content: str,
     agent_name: str,
@@ -62,6 +64,7 @@ async def add_agent_memory(
     )
 
 
+@with_agent_ai_policy_scope
 def append_agent_daily_memory(
     content: str,
     agent_name: str,
@@ -80,6 +83,7 @@ def append_agent_daily_memory(
 
 
 @timed("system_prompt_assembly.memory_search")
+@with_agent_ai_policy_scope
 async def search_agent_memories(
     query: str,
     agent_name: str,
@@ -107,6 +111,7 @@ async def search_agent_memories(
     )
 
 
+@with_agent_ai_policy_scope
 async def list_all_agent_memories(
     agent_name: str,
     config: Config,
@@ -125,6 +130,7 @@ async def list_all_agent_memories(
     )
 
 
+@with_agent_ai_policy_scope
 async def get_agent_memory(
     memory_id: str,
     agent_name: str,
@@ -143,6 +149,7 @@ async def get_agent_memory(
     )
 
 
+@with_agent_ai_policy_scope
 async def update_agent_memory(
     memory_id: str,
     content: str,
@@ -163,6 +170,7 @@ async def update_agent_memory(
     )
 
 
+@with_agent_ai_policy_scope
 async def delete_agent_memory(
     memory_id: str,
     agent_name: str,
@@ -327,6 +335,7 @@ async def build_memory_prompt_parts(
     )
 
 
+@with_ai_policy_scope(lambda *, config, caller, **_: entity_ai_policy_scope(config, caller))
 async def store_conversation_memory(
     prompt: str,
     caller: str | Sequence[str],

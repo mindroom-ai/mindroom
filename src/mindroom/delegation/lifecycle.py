@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
 from mindroom.agent_loop.model_loop import SendRequest
+from mindroom.ai_policy import team_ai_policy_scope
 from mindroom.ai_run_metadata import model_payload, prior_usage_by_run, prompt_input_tokens, turn_usage
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -632,11 +633,13 @@ async def child_run_context(
     cancelled, reason = False, "Delegated run ended without a retained terminal outcome."
     try:
         # The operator's current setting decides, not the snapshot the parent's response started with.
-        placement = child_placement(child, live_delegation_config(config), runtime_paths)
+        live = live_delegation_config(config)
+        placement = child_placement(child, live, runtime_paths)
         # The child's run collects what its subagents cost, a resumed run too, which has no turn of its own.
         # A parent's structured result request is for the delegation call, not the child's tools.
         async with shell_background_scope():
             with (
+                team_ai_policy_scope(live, (child.caller_agent_name, child.child_agent_name)),
                 dedicated_worker_placement(child.session_id, placement),
                 receiving_subagent_cost(observation.subagent_cost),
                 structured_tool_result(enabled=False),
@@ -958,17 +961,18 @@ def prepare_child_turn(
         )
         title = previous.title
     # Each turn checks the budget against the requested model, so a follow-up recovers once spend is under the cap.
-    turn_model = resolve_turn_model(
-        config,
-        runtime_paths,
-        ModelScope(
-            entity=agent_name,
-            room_id=identity.room_id,
-            thread_id=identity.resolved_thread_id,
-            explicit=model,
-        ),
-        TurnBudget(monitor=budget_monitor, requester_id=owner.requester_id),
-    )
+    with team_ai_policy_scope(live_delegation_config(config), (caller_name, agent_name)):
+        turn_model = resolve_turn_model(
+            config,
+            runtime_paths,
+            ModelScope(
+                entity=agent_name,
+                room_id=identity.room_id,
+                thread_id=identity.resolved_thread_id,
+                explicit=model,
+            ),
+            TurnBudget(monitor=budget_monitor, requester_id=owner.requester_id),
+        )
     return DelegationChild(
         delegation_id=delegation_id,
         parent_tool_call_id=parent_tool_call_id,

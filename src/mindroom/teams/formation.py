@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.agent_policy import unsupported_team_agent_message
+from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.config.judgment_resolution import router_judgment
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.helper_usage import record_system_usage
@@ -149,6 +150,7 @@ class _SelectedTeamRequest:
     requested_members: list[MatrixID]
 
 
+@with_ai_policy_scope(lambda *, config, member_names, **_: team_ai_policy_scope(config, member_names))
 async def select_ad_hoc_team_mode(
     message: str,
     member_names: Sequence[str],

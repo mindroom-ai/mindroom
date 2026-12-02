@@ -1107,8 +1107,10 @@ async def test_a_policy_reload_leaves_the_rest_of_the_flush_pass_due(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("agent_zone", [False, True], ids=["global-policy", "agent-zone"])
 async def test_a_standing_memory_policy_denial_leaves_turns_pending(
     tmp_path: Path,
+    agent_zone: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A policy denial does not enter failure backoff or discard turns after the stale TTL."""
@@ -1116,7 +1118,10 @@ async def test_a_standing_memory_policy_denial_leaves_turns_pending(
     worker = await _started(config, clock)
     session = _thread("t1")
     _seed(config, session, [_run("r1", session, T0 + 10)])
-    config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+    if agent_zone:
+        config.agents["general"].allow_ai_tags = []
+    else:
+        config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
     failure = Mock(wraps=auto_flush._record_failure)
     monkeypatch.setattr(auto_flush, "_record_failure", failure)
 
@@ -1127,6 +1132,7 @@ async def test_a_standing_memory_policy_denial_leaves_turns_pending(
     failure.assert_not_called()
     assert _general_notes(tmp_path) == []
     config.ai_policy = None
+    config.agents["general"].allow_ai_tags = None
     extract = _Extractor()
     monkeypatch.setattr(auto_flush, "_extract_memory_summary", extract)
     await worker._run_cycle(config)

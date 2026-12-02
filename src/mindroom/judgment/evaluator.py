@@ -9,7 +9,7 @@ from functools import partial
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.ai_policy import check_tags_allowed
+from mindroom.ai_policy import check_tags_allowed, current_ai_policy_scope, rebind_ai_policy_scope
 from mindroom.budgets.pricing import model_prices, price_provider_calls
 from mindroom.config.judgment import LLMJudgmentConfig, OpenAIDecisionsJudgmentConfig
 from mindroom.credentials.environment import get_secret_from_env
@@ -142,16 +142,17 @@ def create_batch_evaluator(
     )
 
 
-def _probability_blocked(settings: ProbabilityJudgmentConfig, config: Config) -> bool:
-    if config.ai_policy is None:
-        return False
-    alias = next((name for name, candidate in config.judgments.items() if candidate is settings), None)
-    if alias is None:
-        alias = next((name for name, candidate in config.judgments.items() if candidate == settings), settings.provider)
+def _probability_blocked(settings: ProbabilityJudgmentConfig, config: Config | None) -> bool:
+    alias = settings.provider
+    if config is not None:
+        alias = next((name for name, candidate in config.judgments.items() if candidate is settings), None) or next(
+            (name for name, candidate in config.judgments.items() if candidate == settings),
+            settings.provider,
+        )
     destination = f"judgments.{alias}"
     return (
         check_tags_allowed(
-            config.ai_policy,
+            config.ai_policy if config is not None else None,
             purpose="judgment",
             destination=destination,
             tags=settings.tags,
@@ -251,6 +252,7 @@ def _logged_evaluator[T](
     summary_question_id: str | None = None,
     config: Config | None = None,
 ) -> _JudgmentEvaluator[T]:
+    bound_scope = current_ai_policy_scope()
     model_alias = settings.model if isinstance(settings, LLMJudgmentConfig) else None
 
     def _emit(
@@ -314,7 +316,11 @@ def _logged_evaluator[T](
         failure: JudgmentFailure | Literal["cancelled"] | None = None
         with capture_provider_calls() if observer is not None else nullcontext(()) as calls:
             try:
-                result = await evaluate(request)
+                with rebind_ai_policy_scope(bound_scope):
+                    if not isinstance(settings, LLMJudgmentConfig) and _probability_blocked(settings, config):
+                        result = await _policy_blocked_evaluator(request)
+                    else:
+                        result = await evaluate(request)
             except asyncio.CancelledError:
                 failure = "cancelled"
                 raise

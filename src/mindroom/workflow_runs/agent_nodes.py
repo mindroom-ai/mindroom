@@ -13,6 +13,7 @@ from functools import partial
 from typing import TYPE_CHECKING, cast
 
 from mindroom.ai import run_delegated_child_response
+from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run, turn_usage
 from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
 from mindroom.constants import LEGACY_COST_ID
@@ -459,7 +460,11 @@ async def launch_child(
             context = replace(context, source_kind=source_kind)
 
     job_id = _turn_job_id(run, node.key, node.generation, turn)
-    with runtime.node_scope(run, node), tool_execution_scope(context):
+    with (
+        entity_ai_policy_scope(context.current_config, run.agent_name),
+        runtime.node_scope(run, node),
+        tool_execution_scope(context),
+    ):
         target, child, spec = _prepare_turn_spec(
             context,
             run,
@@ -1015,7 +1020,8 @@ async def _settle_turn(
         raise ScriptRuntimeUnavailableError(NO_AGENTS)
     try:
         waits = partial(node_waits, engine, node, epoch) if block else None
-        (kind, text), usage, claim = await await_child(run, node, runtime, on_waiting=waits)
+        with entity_ai_policy_scope(runtime.config, run.agent_name):
+            (kind, text), usage, claim = await await_child(run, node, runtime, on_waiting=waits)
     except ScriptRuntimeUnavailableError:
         raise
     except Exception as exc:

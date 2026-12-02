@@ -1737,8 +1737,8 @@ async def test_the_review_forks_the_final_request_and_runs_only_skill_tools(tmp_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("block_memory", [False, True], ids=["changed-fallback", "blocked-memory"])
-async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_path: Path, block_memory: bool) -> None:
+@pytest.mark.parametrize("scenario", ["changed-fallback", "blocked-memory", "agent-zone"])
+async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_path: Path, scenario: str) -> None:
     """A completed reply cannot fork its old provider after a model or policy change, or learn after disablement."""
     config, paths = _learning_agent_with_a_skill(tmp_path)
     config.models["default"].fallbacks = ["backup"]
@@ -1761,7 +1761,9 @@ async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_p
     await _answer(config, primary, prepared.skill_review_capture, _agent_tools(config, paths, []))
 
     reloaded = config.model_copy(deep=True)
-    if block_memory:
+    if scenario == "agent-zone":
+        reloaded.agents["mind"].allow_ai_tags = []
+    elif scenario == "blocked-memory":
         reloaded.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
     else:
         reloaded.models["backup"] = ModelConfig(provider="openai", id="new-backup")
@@ -1777,7 +1779,7 @@ async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_p
         execution_identity: ToolExecutionIdentity | None,
         purpose: AIPurpose,
     ) -> ModelProvider:
-        if not block_memory:
+        if scenario == "changed-fallback":
             return replay
         try:
             return build_model_provider(snapshot, paths, alias, execution_identity=execution_identity, purpose=purpose)
@@ -1793,7 +1795,7 @@ async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_p
         assert await wait_for_background_tasks(10)
         load.assert_called_once_with(reloaded, paths, "default", execution_identity=None, purpose="memory")
         assert len(primary.requests) == 1
-        if block_memory:
+        if scenario != "changed-fallback":
             [denial] = denials
             assert (denial.purpose, denial.destination) == ("memory", "models.default")
             build.assert_not_called()

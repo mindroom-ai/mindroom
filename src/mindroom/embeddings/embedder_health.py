@@ -138,7 +138,8 @@ def handle_embedder_config_reload(current_config: Config, new_config: Config, ru
     if (
         current_config.memory.embedder == new_config.memory.embedder
         and embedder_in_use(current_config) == embedder_in_use(new_config)
-        and allowed_tags(current_config.ai_policy, "embedding") == allowed_tags(new_config.ai_policy, "embedding")
+        and allowed_tags(current_config.ai_policy, "embedding", include_active_scope=False)
+        == allowed_tags(new_config.ai_policy, "embedding", include_active_scope=False)
     ):
         return
     reset_embedder_health_generation()

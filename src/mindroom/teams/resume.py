@@ -14,6 +14,7 @@ from functools import partial
 from typing import TYPE_CHECKING, cast
 
 from mindroom.ai import run_delegated_child_response
+from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.approval.receipt_readers import add_approval_receipt_reader
@@ -340,6 +341,13 @@ def hydrate_team_member_runs(
     return replace(persisted, ended_member_runs=list(by_id.values())), pre_pause_finished_ids
 
 
+@with_ai_policy_scope(
+    lambda *, config, member_names, configured_team_name, **_: team_ai_policy_scope(
+        config,
+        member_names,
+        team_name=config.configured_team_name(configured_team_name),
+    ),
+)
 @owned_tool_execution(
     enabled=lambda *, config, runtime_paths, **_kwargs: background_tool_jobs_enabled(config, runtime_paths),
 )
@@ -448,6 +456,7 @@ async def continue_paused_team_run(
                 None,
             ).member_model_names,
             required_tool_names={name: task.result() for name, task in required_tool_tasks.items()},
+            configured_team_name=team_name,
         )
         if team_name is None:
             entity_name = materialized_team_label(members.display_names)

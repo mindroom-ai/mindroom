@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -18,7 +18,12 @@ from functools import reduce
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
-from mindroom.ai_policy import require_tags_allowed
+from mindroom.ai_policy import (
+    agent_ai_policy_scope,
+    require_tags_allowed,
+    restricted_ai_policy_scope,
+    with_ai_policy_scope,
+)
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.config.resolution import authored_tool_entries
 from mindroom.egress_broker.env import egress_broker_enabled
@@ -72,6 +77,7 @@ from mindroom.tool_system.worker_proxy_client import to_json_compatible
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
     from concurrent.futures import Executor
+    from contextlib import AbstractContextManager
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolApprovalDecision
     from mindroom.config.main import Config
@@ -668,15 +674,16 @@ def _require_live_ai_tool_policy(
     resolved_context: _ResolvedToolContext,
     registered_toolkit: str | None,
     construction_config: Config,
+    live: Config,
 ) -> None:
     """Check live policy against the registered toolkit and its retained endpoint's tags."""
-    live = resolved_context.current_config
-    if registered_toolkit is None or (policy := live.ai_policy) is None:
+    policy = live.ai_policy
+    if registered_toolkit is None or (policy is None and restricted_ai_policy_scope() is None):
         return
     tools = current_plugins(resolved_context.config, resolved_context.runtime_paths).tools
     if not is_ai_service_tool(registered_toolkit, tools.get(registered_toolkit)):
         return
-    tags = policy.tool_tags.get(registered_toolkit, ())
+    tags = policy.tool_tags.get(registered_toolkit, ()) if policy is not None else ()
     if live is not construction_config:
         old_policy = construction_config.ai_policy
         old_tags = old_policy.tool_tags.get(registered_toolkit, ()) if old_policy is not None else ()
@@ -696,6 +703,14 @@ def _require_live_ai_tool_policy(
     )
 
 
+def _live_tool_ai_policy_scope(config: Config) -> AbstractContextManager[object]:
+    identity = current_execution_identity()
+    if identity is None or not identity.agent_name:
+        return nullcontext()
+    return agent_ai_policy_scope(live_runtime_config() or config, identity.agent_name)
+
+
+@with_ai_policy_scope(lambda *, config, **_: _live_tool_ai_policy_scope(config))
 async def _execute_bridge(  # noqa: C901, PLR0915
     tool_name: str,
     func: Callable[..., Awaitable[_ToolHookResult]],
@@ -717,7 +732,8 @@ async def _execute_bridge(  # noqa: C901, PLR0915
         runtime_paths=runtime_paths,
         origin=origin,
     )
-    _require_live_ai_tool_policy(resolved_context, registered_toolkit, config)
+    admitted_config = resolved_context.current_config
+    _require_live_ai_tool_policy(resolved_context, registered_toolkit, config, admitted_config)
     hook_registry = resolved_context.hooks.registry
     has_before_hooks = hook_registry.has_hooks(EVENT_TOOL_BEFORE_CALL)
     has_after_hooks = hook_registry.has_hooks(EVENT_TOOL_AFTER_CALL)
@@ -828,7 +844,14 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     masked = _without_given_secrets(func, given)
 
     async def tool(**kwargs: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
-        with collected_tool_environment(environment), collected_primary_shell_broker_environment(broker_env):
+        live, agent_name = resolved_context.current_config, resolved_context.agent_name
+        with (
+            agent_ai_policy_scope(live, agent_name) if agent_name is not None else nullcontext(),
+            collected_tool_environment(environment),
+            collected_primary_shell_broker_environment(broker_env),
+        ):
+            if live is not admitted_config:
+                _require_live_ai_tool_policy(resolved_context, registered_toolkit, config, live)
             return await masked(**kwargs)
 
     # The result-transform hooks check the masked result outside the call's environment, and the record gets what

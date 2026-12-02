@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from weakref import WeakValueDictionary
 
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.config.resolution import agent_policy
 from mindroom.config.tool_aliases import TOOL_ALIASES
@@ -810,6 +811,8 @@ class ScriptRunManager:
         ready = await asyncio.to_thread(self.store.get_run, run.run_id)
         if ready.cancel_requested_at is not None:
             return await self._complete_cancel_before_spawn(ready)
+        with agent_ai_policy_scope(context.current_config, ready.agent_name):
+            config_snapshot = runner_config_snapshot(context.runtime_paths, context.config)
         try:
             await self.worker_client.launch(
                 worker,
@@ -824,7 +827,7 @@ class ScriptRunManager:
                     if worker_spec.private_agent_names is not None
                     else None
                 ),
-                config_snapshot=runner_config_snapshot(context.runtime_paths, context.config),
+                config_snapshot=config_snapshot,
             )
         except BaseException as exc:
             await self._preserve_ambiguous_launch(run.run_id)

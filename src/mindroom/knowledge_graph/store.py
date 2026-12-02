@@ -14,6 +14,7 @@ import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from mindroom.ai_policy import require_embedder_allowed, require_tags_allowed, retained_destination
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.knowledge_graph.async_support import (
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.embeddings.base import Embedder
     from mindroom.knowledge_graph.embedded_server import EmbeddedServer
     from mindroom.knowledge_graph.names import KnownEntity
     from mindroom.knowledge_graph.scope import GraphScope
@@ -363,15 +365,22 @@ class GraphitiStore:
         )
         from mindroom.knowledge_graph.embedded_server import start_embedded_server  # noqa: PLC0415
 
-        # A local embedder installs packages and loads its model when built.
-        embedder = await asyncio.to_thread(create_configured_embedder, config, self._runtime_paths)
+        def check_embedder() -> None:
+            live = self._config_provider()
+            retained = retained_destination(config.memory.embedder, live.memory.embedder)
+            require_tags_allowed(live.ai_policy, purpose="embedding", destination="memory.embedder", tags=retained.tags)
+
+        # Loading an embedder is only needed for AI operations, not database edits or exact lookups.
+        async def load_embedder() -> Embedder:
+            return await asyncio.to_thread(create_configured_embedder, config, self._runtime_paths)
+
         server = await start_embedded_server(self._runtime_paths.storage_root / "knowledge_graph")
         self._embedded_server = server
         driver = MindRoomFalkorDriver(falkor_db=FalkorDB(unix_socket_path=server.socket_path))
         return Graphiti(
             graph_driver=driver,
             llm_client=MindRoomLLMClient(self._config_provider, self._runtime_paths, self._runtime_loop),
-            embedder=MindRoomEmbedder(embedder),
+            embedder=MindRoomEmbedder(load_embedder, check_policy=check_embedder),
             cross_encoder=UnusedCrossEncoder(),
         )
 
@@ -404,6 +413,7 @@ class GraphitiStore:
         return await self._run_edit(functools.partial(self._update_entity_summary, scope, entity_id, summary))
 
     async def _add_episode(self, scope: GraphScope, episode: EpisodeInput, usage: UsageTarget) -> None:
+        require_embedder_allowed(self._config_provider())
         # The client installs and imports Graphiti first, so the imports below find it loaded.
         graphiti = await self._graphiti_client()
         from graphiti_core.nodes import EpisodeType  # noqa: PLC0415
@@ -428,6 +438,7 @@ class GraphitiStore:
             )
 
     async def _search_facts(self, scope: GraphScope, query: str, limit: int) -> list[GraphFact]:
+        require_embedder_allowed(self._config_provider())
         graphiti = await self._graphiti_client()
         from graphiti_core.search.search_config_recipes import EDGE_HYBRID_SEARCH_RRF  # noqa: PLC0415
 

@@ -14,6 +14,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
+from mindroom.ai_policy import agent_ai_policy_scope, with_ai_policy_scope
 from mindroom.config.judgment_resolution import contacts_judgment
 from mindroom.contacts.parties import party_name, party_reference
 from mindroom.hooks import EVENT_CONTACT_BEFORE_SEND, ContactBeforeSendContext, emit_policy
@@ -83,6 +84,9 @@ def _contact_rules_question(config: Config, record: ContactRecord, side: SideNam
     )
 
 
+@with_ai_policy_scope(
+    lambda *, context, record, side, **_: agent_ai_policy_scope(context.current_config, record.party(side).id),
+)
 async def check_contact_message(
     context: ToolRuntimeContext,
     record: ContactRecord,

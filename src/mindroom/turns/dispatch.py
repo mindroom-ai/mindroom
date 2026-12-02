@@ -9,6 +9,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
+from mindroom.ai_policy import entity_ai_policy_scope, with_ai_policy_scope
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
 from mindroom.authorization import ReplyMembershipPendingError, addressable_responder_names, is_requester_joined_to_room
 from mindroom.background_tasks import create_background_task
@@ -494,7 +495,7 @@ class TurnDispatcher:
                     dispatch_timing.mark("dispatch_plan_ready")
                 # Only a turn this agent or its team answers; a routed one gets its title from its responder.
                 if plan.response_action is not None and plan.response_action.kind in {"individual", "team"}:
-                    self._queue_prompt_summary(prepared)
+                    self._queue_prompt_summary(prepared, plan.response_action)
                 await self._apply_turn_plan(prepared, plan, take_claim=take_claim, detach_notices=detach_notices)
         finally:
             if held is not None:
@@ -502,7 +503,14 @@ class TurnDispatcher:
             if timing_scope_token is not None:
                 timing_scope_context.reset(timing_scope_token)
 
-    def _queue_prompt_summary(self, prepared: _PreparedTextDispatch) -> None:
+    @with_ai_policy_scope(
+        lambda *, self, _action, **_: entity_ai_policy_scope(
+            self.deps.runtime.config,
+            self.deps.agent_name,
+            _action.form_team.eligible_member_names if _action.form_team is not None else (),
+        ),
+    )
+    def _queue_prompt_summary(self, prepared: _PreparedTextDispatch, _action: ResponseAction) -> None:
         """Start a new thread's title once selected to respond, before execution can block."""
         turn = prepared.turn
         thread_id = prepared.dispatch.target.resolved_thread_id
@@ -782,7 +790,7 @@ class TurnDispatcher:
                 await self._maybe_queue_passive_thread_summary(prepared, after_route=True)
                 return
             response_action = local_action
-            self._queue_prompt_summary(prepared)
+            self._queue_prompt_summary(prepared, local_action)
         else:
             assert plan.response_action is not None
             response_action = plan.response_action

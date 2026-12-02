@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from html import unescape
 from typing import TYPE_CHECKING
 
-from mindroom.ai_policy import AIPolicyError
+from mindroom.ai_policy import (
+    AIPolicyError,
+    current_ai_policy_scope,
+    entity_ai_policy_scope,
+    with_ai_policy_scope,
+)
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_reads import refetched_thread_history, with_delivered_response
@@ -59,6 +65,7 @@ from mindroom.thread_tags import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Sequence
+    from contextlib import AbstractContextManager
 
     import nio
 
@@ -542,6 +549,20 @@ async def _untitled_prompt(
     return prompt_message
 
 
+def _summary_ai_policy_scope(
+    config: Config,
+    entity_name: str,
+    *,
+    retitle: bool = False,
+    **_: object,
+) -> AbstractContextManager[object]:
+    # Call transcripts use global policy. Normal titles inherit the turn's exact member set, not its bot account.
+    if retitle or current_ai_policy_scope() is not None:
+        return nullcontext()
+    return entity_ai_policy_scope(config, entity_name)
+
+
+@with_ai_policy_scope(_summary_ai_policy_scope)
 async def maybe_generate_prompt_summary(  # noqa: PLR0911
     client: nio.AsyncClient,
     room_id: str,
@@ -676,6 +697,7 @@ def _record_generation_failure(room_id: str, thread_id: str, state: SummaryState
         baselines.record(room_id, thread_id, state.message_count)
 
 
+@with_ai_policy_scope(_summary_ai_policy_scope)
 async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
     client: nio.AsyncClient,
     room_id: str,

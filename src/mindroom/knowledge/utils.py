@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING
 
-from mindroom.ai_policy import retained_destination
+from mindroom.ai_policy import restricted_ai_policy_scope, retained_destination
 from mindroom.config.resolution import agent_knowledge_base_ids
 from mindroom.embeddings.errors import extract_classified_embedder_detail
 from mindroom.knowledge.availability import KnowledgeAvailability
@@ -370,7 +370,7 @@ class _DeferredReranker:
         config, policy = self.config, self.ai_policy
         if (live := live_runtime_config()) is not None:
             policy = live.ai_policy
-            if policy is not None:
+            if policy is not None or restricted_ai_policy_scope() is not None:
                 config = retained_destination(config, live.reranker)
         reranker = await build_reranker(config, self.runtime_paths, ai_policy=policy)
         return await reranker.ascore(query, documents)

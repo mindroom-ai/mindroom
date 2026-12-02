@@ -297,3 +297,15 @@ def test_inheritable_nullable_overrides_allow_explicit_null() -> None:
         ("ColdCacheConfig", "idle_seconds"),
         ("ColdCacheConfig", "judgment"),
     }
+
+
+def test_dashboard_schema_publishes_agent_not_default_ai_zone() -> None:
+    """The authored field accepts tags, inheritance by null or any, and an empty deny-all array."""
+    defs = dashboard_config_schema()["$defs"]
+    assert "allow_ai_tags" not in defs["DefaultsConfig"]["properties"]
+    schema = defs["AgentConfig"]["properties"]["allow_ai_tags"]
+    assert schema["default"] is None
+    assert schema[HINT_KEY] == {"explicit_empty": True}
+    assert {option["type"] for option in schema["anyOf"]} == {"array", "null", "string"}
+    [inherit] = [option for option in schema["anyOf"] if option["type"] == "string"]
+    assert inherit["const"] == "any"

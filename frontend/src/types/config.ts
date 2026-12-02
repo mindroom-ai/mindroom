@@ -272,6 +272,7 @@ export interface Agent {
   num_history_messages?: number | null; // Max messages from history (mutually exclusive with num_history_runs)
   max_tool_calls_from_history?: number | null; // Max tool call messages replayed from history
   max_tool_calls_per_turn?: number | null; // Max tool calls one turn may execute
+  allow_ai_tags?: string[] | "any" | null; // Optional further restriction on AI destinations
   allow_self_config?: boolean; // Allow agent to modify its own configuration via a tool
 }
 

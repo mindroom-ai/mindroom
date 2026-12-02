@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from threading import Event
 from typing import TYPE_CHECKING, Any, Protocol
 
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.approval.tool_approval import (
     BackgroundScriptToolOrigin,
     ToolApprovalDecision,
@@ -715,19 +716,20 @@ class ScriptToolBroker:
                 call,
                 correlation_id,
             )
-            # A failed connect raises before the call starts; the close finishes before its receipt is published.
-            async with toolkit_call_lifetime(prepared.toolkit, self._cleanups):
-                execution_started = True
-                # Workflows store whole results and their metadata; the shared shell SDK also needs the exit code.
-                structured = workflow or structured_shell
-                with structured_tool_result() if structured else nullcontext() as metadata:
-                    result = await self._run_prepared_execution(
-                        prepared,
-                        run=run,
-                        call=call,
-                        origin=origin,
-                        arguments=request.arguments,
-                    )
+            with agent_ai_policy_scope(prepared.context.current_config, run.agent_name):
+                # A failed connect raises before the call starts; the close finishes before its receipt is published.
+                async with toolkit_call_lifetime(prepared.toolkit, self._cleanups):
+                    execution_started = True
+                    # Workflows and the shared shell SDK use structured results.
+                    structured = workflow or structured_shell
+                    with structured_tool_result() if structured else nullcontext() as metadata:
+                        result = await self._run_prepared_execution(
+                            prepared,
+                            run=run,
+                            call=call,
+                            origin=origin,
+                            arguments=request.arguments,
+                        )
             if workflow:
                 # The tool's effect happened and its receipt is not saved yet: where a crash test stops MindRoom.
                 await hold("before_receipt")
@@ -909,12 +911,13 @@ class ScriptToolBroker:
         source_config = context.current_config
         if not self._live_authorization(run, config=source_config) or not run.launch_allows(call.grant):
             raise _CurrentGrantRevokedError
-        resolved = resolve_current_script_tool(
-            context,
-            call.grant,
-            run_kind=run.run_kind,
-            rejected_toolkit_cleanup=self._close_rejected_toolkit,
-        )
+        with agent_ai_policy_scope(source_config, run.agent_name):
+            resolved = resolve_current_script_tool(
+                context,
+                call.grant,
+                run_kind=run.run_kind,
+                rejected_toolkit_cleanup=self._close_rejected_toolkit,
+            )
         if resolved is None:
             raise _CurrentGrantRevokedError
         worker_authority = self.runtime_resolver.resolve_worker_authority(run, context=context)

@@ -66,7 +66,7 @@ class AIPolicyConfig(BaseModel):  # noqa: PLW1641 - the policy is mutable
 
     @model_validator(mode="after")
     def _require_restrictions(self) -> Self:
-        if self.default == "any" and not self.purposes:
-            msg = "AI policy with default: any must specify at least one purpose; omit ai_policy to leave it off"
+        if self.default == "any" and not (self.purposes or self.tool_tags):
+            msg = "AI policy with default: any must specify at least one purpose or tool tag; omit ai_policy to leave it off"
             raise ValueError(msg)
         return self

@@ -31,6 +31,12 @@ from uuid import uuid4
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.agents import create_agent, non_resumable_alias_refusal_message
+from mindroom.ai_policy import (
+    agent_ai_policy_scope,
+    restricted_ai_policy_scope,
+    with_agent_ai_policy_scope,
+    with_ai_policy_scope,
+)
 from mindroom.approval.tool_approval import tool_may_require_approval, toolkit_approval_alias
 from mindroom.background_tasks import (
     drain_tasks,
@@ -480,9 +486,11 @@ class _CallAgentCache:
     extra_toolkits: tuple[AdaptedToolkit, ...] = ()
     build: tuple[AgentBuild, frozenset[str]] | None = None
     knowledge_identity: tuple[int, ...] = ()
+    ai_tag_cap: frozenset[str] | None = None
     refresh_scheduler: KnowledgeRefreshScheduler | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
+    @with_ai_policy_scope(lambda *, self: agent_ai_policy_scope(self.context.current_config, self.agent_name))
     async def get_system_prompt(self) -> str:
         """Render the full caller-bound prompt and retain its build for the call's turns."""
         scheduler = (
@@ -525,6 +533,8 @@ class _CallAgentCache:
     ) -> T:
         """Run one turn, rebuilding only when call dependencies or the turn's model change."""
         knowledge_identity = knowledge_runtime_identity(knowledge)
+        scope = restricted_ai_policy_scope()
+        cap = scope.allowed if scope else None
         async with self.lock:
             build = self.build
             if (
@@ -532,6 +542,7 @@ class _CallAgentCache:
                 or self.knowledge_identity != knowledge_identity
                 or self.refresh_scheduler is not refresh_scheduler
                 or self.active_model_name != active_model_name
+                or self.ai_tag_cap != cap
             ):
                 self.build = None
                 self.active_model_name = active_model_name
@@ -543,6 +554,7 @@ class _CallAgentCache:
                 )
                 self.build = build
                 self.knowledge_identity = knowledge_identity
+                self.ai_tag_cap = cap
                 self.refresh_scheduler = refresh_scheduler
             return await operation(*build)
 
@@ -555,18 +567,19 @@ class _CallAgentCache:
         """Build the call's agent."""
         from mindroom.ai import run_delegated_child_response  # noqa: PLC0415 - heavy optional call path
 
+        config = self.context.current_config
         # Build the same tools and system prompt as text chat, less its Markdown output format, which a call speaks,
         # and the background-job guidance, which its calls cannot use: they all finish inside the call's turn.
         # The shell's mindroom-agent CLI stays off: call turns answer no inbound message to own it.
         build = create_agent(
             self.agent_name,
-            self.config,
+            config,
             self.runtime_paths,
             execution_identity=self.context.execution_identity,
             knowledge=knowledge,
             plugins=self.context.plugins,
             model=resolve_turn_model(
-                self.config,
+                config,
                 self.runtime_paths,
                 ModelScope(entity=self.agent_name, explicit=self.active_model_name),
                 None,
@@ -585,12 +598,13 @@ class _CallAgentCache:
             build = _append_call_toolkit(build, toolkit)
         return _refuse_text_chat_functions(
             _spoken(build),
-            self.config,
+            config,
             agent_name=self.agent_name,
             tools=self.context.plugins.tools,
         )
 
 
+@with_agent_ai_policy_scope
 async def build_call_tools(
     *,
     agent_name: str,
@@ -877,6 +891,7 @@ async def _run_call_agent(
         )
 
 
+@with_ai_policy_scope(lambda *, agent_name, context, **_: agent_ai_policy_scope(context.current_config, agent_name))
 async def _run_authorized_call_agent(
     transcript: str,
     on_tools_executed: Callable[[list[str]], None] | None = None,
@@ -899,6 +914,7 @@ async def _run_authorized_call_agent(
     from mindroom.ai import ai_response  # noqa: PLC0415 - heavy optional call path
     from mindroom.response_turn import ResponseTurnContext, TurnSinks  # noqa: PLC0415 - heavy optional call path
 
+    config = context.current_config
     if active_model_name is not None:
         # Spend can cross the cap during a call, so each reply checks the budget again.
         active_model_name = resolve_turn_model(
@@ -1240,13 +1256,14 @@ def _wrap_tool_function(
                 return "Call access was revoked before this tool could run."
             logger.info("call_tool_executing", tool=function.name, agent=agent_name, room_id=context.room_id)
             try:
-                await connect()
-                with (
-                    tool_runtime_context(context),
-                    helper_usage_owner_context(usage_owner),
-                    bind_shell_background_scope(shell_scope),
-                ):
-                    result = await run_tool_call(function, raw_arguments, call_context, middleware=middleware)
+                with agent_ai_policy_scope(context.current_config, agent_name):
+                    await connect()
+                    with (
+                        tool_runtime_context(context),
+                        helper_usage_owner_context(usage_owner),
+                        bind_shell_background_scope(shell_scope),
+                    ):
+                        result = await run_tool_call(function, raw_arguments, call_context, middleware=middleware)
             except Exception as error:
                 result = CallResult("failed", error=error)
             if result.error is not None:

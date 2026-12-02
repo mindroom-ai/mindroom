@@ -885,6 +885,7 @@ depends_on = ["mindroom.path_confinement", "mindroom.durable_write"]
 [[modules]]
 path = "mindroom.ai"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.constants",
     "mindroom.providers.names",
     "mindroom.agent_cli.session",
@@ -1093,6 +1094,7 @@ visibility = [
 [[modules]]
 path = "mindroom.agents"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.delegation.lifecycle",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.preload_cap",
@@ -1605,6 +1607,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.approval.execution"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.turn_origin",
     "mindroom.history.interrupted_replay",
     "mindroom.agent_loop.build",
@@ -1662,6 +1665,7 @@ visibility = ["mindroom.ai", "mindroom.approval.execution", "mindroom.delegation
 [[modules]]
 path = "mindroom.loop_hooks"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.agent_loop",
     "mindroom.ai_runtime",
     "mindroom.approval.receipt",
@@ -1763,6 +1767,7 @@ visibility = [
 [[modules]]
 path = "mindroom.approval.continuation_runner"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.agent_cli.cli_approval_waits",
     "mindroom.ai_run_metadata",
     "mindroom.approval.continuation_rules",
@@ -3827,6 +3832,7 @@ expose = ["AUTO_RESUME_REASONS", "NO_ACCESS", "recover_runs"]
 [[modules]]
 path = "mindroom.workflow_runs.agent_nodes"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.ai",
     "mindroom.ai_run_metadata",
     "mindroom.constants",
@@ -3963,6 +3969,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.nodes"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.delegation.state",
     "mindroom.tool_jobs.resources",
     "mindroom.tool_system.worker_routing",
@@ -4004,6 +4011,7 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.engine"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.cancellation",
     "mindroom.delegation.personas",
     "mindroom.tool_jobs.resources",
@@ -5376,6 +5384,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.orchestration.idle_compaction_runtime"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.background_tasks",
     "mindroom.history.compaction",
     "mindroom.history.idle_compaction",
@@ -5752,6 +5761,7 @@ expose = ["InboxResponses"]
 [[modules]]
 path = "mindroom.response_runner"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.bot_runtime_view",
     "mindroom.conversation_resolver",
     "mindroom.event_journal",
@@ -5940,6 +5950,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.teams"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.agent_loop",
     "mindroom.agent_loop.build",
     "mindroom.agent_loop.prompt",
@@ -6022,6 +6033,7 @@ visibility = [
 [[modules]]
 path = "mindroom.teams.formation"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.config.judgment_resolution",
     "mindroom.judgment.evaluator",
     "mindroom.judgment.state",
@@ -6380,6 +6392,7 @@ visibility = ["mindroom.memory", "mindroom.memory.functions"]
 [[modules]]
 path = "mindroom.memory.functions"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.preload_cap",
     "mindroom.memory._backend",
     "mindroom.memory._entrypoint_snapshots",
@@ -7821,6 +7834,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.matrix_rtc.call_tools"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.providers.registry",
     "mindroom.session_storage.agent_storage",
     "mindroom.agent_loop.build",
@@ -8761,6 +8775,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.metadata"
 depends_on = [
+    "mindroom.tool_system.runtime_context",
     "mindroom.ai_policy",
     "mindroom.constants",
     "mindroom.file_access",
@@ -9296,6 +9311,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_system.sandbox_proxy"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.egress_broker.env",
     "mindroom.tool_system.media_transport",
     "mindroom.tool_system.output_files",
@@ -9987,6 +10003,7 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.turns.dispatch"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.teams.spec",
     "mindroom.bot_runtime_view",
     "mindroom.constants",
@@ -13122,6 +13139,7 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.delegation.lifecycle"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.run_telemetry",
     "mindroom.delegation.steering",
     "mindroom.delegation.parent_updates",
@@ -14237,6 +14255,7 @@ visibility = ["mindroom.knowledge.collections", "mindroom.knowledge.index_reader
 [[modules]]
 path = "mindroom.tool_system.agent_tool_calls"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.runtime_resolution",
     "mindroom.workers.placements",
     "mindroom.agent_cli.shell_contract",
@@ -15375,6 +15394,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.knowledge_graph.store"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.embeddings.factory",
     "mindroom.entity_resolution",
     "mindroom.knowledge_graph.async_support",
@@ -15421,6 +15441,7 @@ visibility = [
 [[modules]]
 path = "mindroom.knowledge_graph.ingestion"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.automations.threads",
     "mindroom.contacts.turns",
     "mindroom.entity_resolution",
@@ -15724,6 +15745,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.contacts.policy"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.config.judgment_resolution",
     "mindroom.contacts.parties",
     "mindroom.hooks",
@@ -15931,6 +15953,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.reactive_triggers.triage"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.config.judgment_resolution",
     "mindroom.judgment.evaluator",
     "mindroom.judgment.state",
@@ -18504,6 +18527,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.config.agent"
 depends_on = [
+    "mindroom.config.ai_policy",
     "mindroom.config.access",
     "mindroom.config.automations",
     "mindroom.config.cold_cache",
@@ -19151,6 +19175,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.script_runs.broker"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.approval.tool_approval",
     "mindroom.background_tasks",
     "mindroom.failure_text",
@@ -19177,6 +19202,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.script_runs.manager"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.background_tasks",
     "mindroom.config.resolution",
     "mindroom.config.tool_aliases",

@@ -22,7 +22,7 @@ from structlog.testing import capture_logs
 
 from mindroom import timing
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.ai_policy import AIPolicyError
+from mindroom.ai_policy import AIPolicyError, require_tags_allowed, team_ai_policy_scope
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.coalescing.batch import PreparedTurn
 from mindroom.config.agent import AgentConfig, RoomConfig
@@ -2993,6 +2993,27 @@ class TestMaybeGenerateThreadSummary:
         self.client.room_send.assert_not_awaited()
         assert not any(log.get("exc_info") for log in logs)
         assert self.baselines.in_failure_cooldown(_ROOM, _THREAD)
+
+    async def test_team_title_uses_member_intersection_in_both_automatic_passes(self) -> None:
+        """A title built for the host cannot send content the team as a whole cannot send."""
+        config = _mock_config()
+        config.agents["writer"] = AgentConfig(display_name="Writer", allow_ai_tags=["local"])
+        config.agents["checker"] = AgentConfig(display_name="Checker", allow_ai_tags=["remote"])
+        persist_entity_accounts(config, self.rp)
+
+        async def summary(**_: object) -> None:
+            require_tags_allowed(None, purpose="summary", destination="models.default", tags=["local", "remote"])
+            pytest.fail("team titles must not clear the active team's policy")
+
+        generate = AsyncMock(side_effect=summary)
+        self.monkeypatch.setattr(automatic, "generate_summary", generate)
+        with team_ai_policy_scope(config, ("writer", "checker")):
+            self._history(_make_thread_history(1))
+            await self._provisional(config=config)
+            self._history(_make_thread_history(5))
+            await self._maybe_generate(config)
+        assert generate.await_count == 2
+        self.client.room_send.assert_not_awaited()
 
     async def test_failed_first_summary_does_not_skip_to_initial_enrichment(self) -> None:
         """A failed first summary must keep the next attempt summary-only after cooldown."""

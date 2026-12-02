@@ -323,6 +323,29 @@
             "reference": "model"
           }
         },
+        "allow_ai_tags": {
+          "anyOf": [
+            {
+              "const": "any",
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Further restrict AI destinations by tag (null or 'any' inherits; [] denies all)",
+          "title": "Allow Ai Tags",
+          "x-mindroom": {
+            "explicit_empty": true
+          }
+        },
         "cheap_model": {
           "anyOf": [
             {
