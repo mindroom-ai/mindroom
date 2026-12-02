@@ -296,9 +296,18 @@ class KnowledgeRefreshScheduler:
         if live is None:
             return saved
         base_id = target.base_id
+        # Check the published base before reattaching any overlay from the request.
+        live_base = live.knowledge_bases.get(base_id)
         incoming = self.policy_config_provider() if self.policy_config_provider is not None else live
+        incoming_base = incoming.knowledge_bases.get(base_id)
+        files_only = (
+            live_base is not None
+            and live_base.mode == "files"
+            and (incoming_base is None or incoming_base.mode == "files")
+        )
         if (
             incoming is not live
+            and not files_only
             and (incoming.ai_policy is not None or live.ai_policy is not None)
             and (
                 incoming.memory.embedder != live.memory.embedder
@@ -310,8 +319,6 @@ class KnowledgeRefreshScheduler:
         if live is saved or (live.ai_policy is None and saved.ai_policy is None):
             return saved
         saved_base = saved.knowledge_bases.get(base_id)
-        # Check any existing live base before reattaching the request's overlay.
-        live_base = live.knowledge_bases.get(base_id)
         saved_model = saved_base.chunk_context_model if saved_base else None
         live_model = live_base.chunk_context_model if live_base else None
         model = saved_model or live_model

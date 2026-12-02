@@ -368,6 +368,28 @@ async def test_call_memory_refresh_during_reload_teardown(
 
 
 @pytest.mark.asyncio
+async def test_files_refresh_ignores_embedding_policy_during_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Git-backed files base can sync and publish its listing without an embedder."""
+    published = _config(tmp_path, git=KnowledgeGitConfig(repo_url="https://example.com/docs.git"))
+    published.knowledge_bases["docs"].mode = "files"
+    incoming = published.model_copy(update={"ai_policy": AIPolicyConfig(default="any", purposes={"embedding": []})})
+    paths = test_runtime_paths(tmp_path)
+    runtime = _MultiAgentOrchestrator(paths, config=published)
+    ready = KnowledgeRefreshResult(0, True, KnowledgeAvailability.READY)
+    refresh = AsyncMock(return_value=ready)
+    monkeypatch.setattr(refresh_runner_module, "refresh_knowledge_binding_in_subprocess", refresh)
+
+    with runtime._use_incoming_reload_config(incoming):
+        result = await runtime.knowledge_refresh_scheduler.refresh_now("docs", config=published, runtime_paths=paths)
+    assert result is ready
+    refresh.assert_awaited_once()
+    assert refresh.await_args.kwargs["config"] is published
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["memory", "model", "fallback"])
 async def test_teardown_vetoes_changed_chunk_context_routes(
     tmp_path: Path,
