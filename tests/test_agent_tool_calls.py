@@ -432,6 +432,19 @@ async def _never_materialized() -> AdaptedToolkit:
 
 
 @pytest.mark.asyncio
+async def test_unknown_toolkit_error_does_not_suggest_unchecked_toolkits(tmp_path: Path) -> None:
+    """Binding alone does not authorize discovery or build deferred suggestions."""
+    catalog = await _catalog(tmp_path, [])
+    catalog.add_deferred(agent_tool_calls.DeferredAgentToolkit("mcp_ops", "Operations", _never_materialized))
+
+    for key, name in (("ops", "ops"), (ToolKey("mcp_osp", "check"), "mcp_osp")):
+        with pytest.raises(agent_tool_calls.UnknownToolkitError) as error:
+            await catalog.bind(key)
+        assert error.value.toolkit == name
+        assert str(error.value) == f"No toolkit {name!r}"
+
+
+@pytest.mark.asyncio
 async def test_lazy_metadata_and_single_materialization(tmp_path: Path) -> None:
     """Discovery stays lazy and concurrent describe builds only once."""
     builds = []

@@ -36,8 +36,33 @@ final class DesktopBridgeProtocolTests: XCTestCase {
 
         XCTAssertEqual(status.config.fileRoots, [])
         XCTAssertFalse(status.config.shellEnabled)
-        XCTAssertEqual(status.config.controllers, [])
+        XCTAssertNil(status.config.controllers)
         XCTAssertEqual(status.shell, DesktopShellStatus())
+    }
+
+    func testConfigDistinguishesExplicitControllersFromAnOlderHelper() throws {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Self.completeStatusData) as? [String: Any])
+        var config = try XCTUnwrap(object["config"] as? [String: Any])
+        let legacy = try JSONDecoder().decode(DesktopStatus.self, from: Self.completeStatusData)
+        XCTAssertNil(legacy.config.controllers)
+
+        func decodeWithControllers(_ controllers: [[String: Any]]) throws -> [DesktopControllerConfigStatus]? {
+            config["controllers"] = controllers
+            object["config"] = config
+            return try JSONDecoder().decode(DesktopStatus.self, from: JSONSerialization.data(withJSONObject: object)).config.controllers
+        }
+        XCTAssertEqual(try decodeWithControllers([]), [])
+        XCTAssertEqual(try decodeWithControllers([
+            ["controller_key": "first", "user_id": "@first:example.org", "device_id": "A", "ed25519": "one",
+             "allowed_requester_ids": ["@me:example.org"], "allowed_agent_names": ["assistant"]],
+            ["user_id": "@second:example.org", "device_id": "B", "ed25519": "two",
+             "allowed_requester_ids": ["@other:example.org"], "allowed_agent_names": ["researcher"]],
+        ]), [
+            DesktopControllerConfigStatus(controllerKey: "first", userID: "@first:example.org", deviceID: "A", ed25519: "one",
+                                          allowedRequesterIDs: ["@me:example.org"], allowedAgentNames: ["assistant"]),
+            DesktopControllerConfigStatus(controllerKey: nil, userID: "@second:example.org", deviceID: "B", ed25519: "two",
+                                          allowedRequesterIDs: ["@other:example.org"], allowedAgentNames: ["researcher"]),
+        ])
     }
 
     func testDecodesFolderRootsPendingShellCommandAndHandles() throws {

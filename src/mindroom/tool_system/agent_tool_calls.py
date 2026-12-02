@@ -151,6 +151,17 @@ class HeadlessToolAuthority:
     execution_identity: ToolExecutionIdentity
 
 
+class UnknownToolkitError(UnknownToolError):
+    """A toolkit is absent; only an authorizing caller may supply a suggestion."""
+
+    def __init__(self, toolkit: str, *, suggestion: str | None = None) -> None:
+        self.toolkit = toolkit
+        message = f"No toolkit {toolkit!r}"
+        if suggestion is not None:
+            message += f"; did you mean {suggestion!r}?"
+        super().__init__(message)
+
+
 @dataclass
 class PreparedAgentToolCatalog:
     """One turn's catalog of the agent's tools, each under the registered tool it comes from.
@@ -399,19 +410,17 @@ class PreparedAgentToolCatalog:
             matches = [binding for known, binding in self._bindings.items() if known.toolkit == key]
             if len(matches) == 1:
                 return matches[0]
-            if matches:
-                functions = sorted(binding.key.function for binding in matches)
-                msg = f"Toolkit {key!r} has multiple functions: {', '.join(functions)}; specify TOOLKIT.FUNCTION"
-            else:
-                msg = f"No toolkit {key!r}"
+            if not matches:
+                raise UnknownToolkitError(key)
+            functions = sorted(binding.key.function for binding in matches)
+            msg = f"Toolkit {key!r} has multiple functions: {', '.join(functions)}; specify TOOLKIT.FUNCTION"
             raise UnknownToolError(msg)
         binding = self._bindings.get(key)
         if binding is None:
             functions = sorted(known.function for known in self._bindings if known.toolkit == key.toolkit)
-            if functions:
-                msg = f"Toolkit {key.toolkit!r} has no function {key.function!r}; its functions: {', '.join(functions)}"
-            else:
-                msg = f"No toolkit {key.toolkit!r}"
+            if not functions:
+                raise UnknownToolkitError(key.toolkit)
+            msg = f"Toolkit {key.toolkit!r} has no function {key.function!r}; its functions: {', '.join(functions)}"
             raise UnknownToolError(msg)
         return binding
 
@@ -702,6 +711,7 @@ __all__ = [
     "HeadlessToolAuthority",
     "PreparedAgentToolBinding",
     "PreparedAgentToolCatalog",
+    "UnknownToolkitError",
     "cli_dispatch_active",
     "cli_dispatch_scope",
     "execute_agent_shell_call",

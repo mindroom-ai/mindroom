@@ -988,13 +988,14 @@ Optional browser settings and redacted diagnostics are in expandable sections; s
 
 ### Full Control of This Mac
 
-**Full control of this Mac**, at the top of **Computer access**, lets the paired agent see and use every app and the primary screen, with no expiry, the way Codex computer use works.
-Turning it on asks once for confirmation, naming the controller, requester, and agent, adds the primary screen to the saved apps if it is missing, makes MindRoom open at login, and starts access; the status reads **Full control** while it runs.
+**Full control of this Mac**, at the top of **Computer access**, lets the primary controller's allowed agents see and use every app and the primary screen with no expiry.
+Turning it on asks once for confirmation, names the primary controller's agents and shows all paired controllers and their allowlists, adds the primary screen to the saved apps if needed, makes MindRoom open at login, and starts access.
+The status reads **Full control** while the grant is live.
 If macOS needs approval for the login item, the app says so under the switch; allow it under System Settings > General > Login Items.
 While full control is on, **Settings** > **Open menu bar app at login** stays on and cannot be changed there.
 If the connection changes while the confirmation is open, full control is not turned on; review the connection and confirm again.
-At every later launch, including after a restart or reboot, MindRoom starts access by itself and grants full control again while the switch is on.
-The switch is a preference of the app on this Mac; the bridge itself never saves control.
+At later launches, including after a restart or reboot, MindRoom starts access by itself and grants full control again if it has consent for the unchanged pairing.
+MindRoom stores consent in macOS Keychain, bound to the signed and provisioned release; unsigned or unprovisioned builds cannot enable Full Control.
 
 Full control gives the agent your own authority over everything you can do at this Mac: Terminal, scripting apps, System Settings, password managers, and browsers and chat apps signed in as you.
 It does not add folder or shell access, which stay separate, and it never targets MindRoom's own app by name, though the agent can still click MindRoom's windows through the primary screen.
@@ -11830,13 +11831,15 @@ Leases are never saved or renewed automatically, so a restarted bridge is observ
 
 ### Full Control
 
-**Full control of this Mac** in the macOS app gives the paired agent control of every app and the `primary-screen` target with no expiry, until a person turns it off.
-It is a preference of the macOS app and is never saved in the bridge's setup: each time access starts for that pairing, the app grants the running bridge control until revoked over the whole computer, and at launch the app starts access by itself.
+**Full control of this Mac** in the macOS app gives the primary controller's allowed agents control of every app and the `primary-screen` target with no expiry, until a person turns it off.
+Consent is stored in macOS Keychain, bound to the signed and provisioned MindRoom release, not in an app preference or the bridge's setup.
+Unsigned builds and builds without the Keychain entitlement cannot enable Full Control.
+Each time access starts for that pairing, the app grants the running bridge control until revoked over the whole computer, and at launch the app starts access by itself.
 While that grant is live, `list_apps` returns the saved apps, every running app with a Dock icon, and `primary-screen`; any bundle ID except MindRoom's own and protected macOS security apps can be inspected, launched, and controlled, and `status` reports `control_scope` as `computer`.
 A list too long for one reply keeps `primary-screen` and the apps that fit, and sets `apps_truncated`; the bundle ID of any installed app is valid as `app` even when the list omits it.
 When the grant ends, the bridge is observe-only for the saved apps again, and an action that was still running returns its receipt without a new observation of an app that is no longer saved.
-**Revoke** in the macOS app or its menu ends it at once and turns the preference off, **Stop Access** ends it until access starts again, and turning the switch off does both.
-Connecting the computer to a different agent, requester, or controller, or removing `primary-screen` from the saved apps, turns the preference off.
+**Revoke** in the macOS app or its menu ends it at once and clears consent, **Stop Access** ends it until access starts again, and turning the switch off does both.
+Changing which controller is primary, changing any paired controller or its allowed agents or requesters, or removing `primary-screen` from the saved apps clears consent.
 Full control does not enable folders, shell commands, or the browser extension, and `mindroom desktop run` does not offer it.
 Only a person at the computer can turn it on; no chat message, agent, or cloud setting can.
 

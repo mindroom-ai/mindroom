@@ -11609,6 +11609,11 @@ visibility = ["mindroom.matrix.large_messages"]
 expose = ["build_tool_hook_middleware", "dispatch_external_tool_hooks", "owned_sync_tool_completion", "run_async_entrypoint_blocking_call", "run_sync_tool_entrypoint", "SyncToolCompletionTracker", "track_sync_tool_completion"]
 from = ["mindroom.tool_system.tool_hooks"]
 
+[[interfaces]]
+expose = ["mask_given_secret_text"]
+from = ["mindroom.tool_system.tool_hooks"]
+visibility = ["mindroom.custom_tools.code_mode"]
+
 [[modules]]
 path = "mindroom.api.mcp_gateway"
 depends_on = [
@@ -12811,6 +12816,7 @@ depends_on = []
 visibility = [
     "mindroom.judgment.client",
     "mindroom.judgment.llm",
+    "mindroom.mcp.results",
     "mindroom.participation_hook",
     "mindroom.private_storage.private_instance_identity_store",
     "mindroom.api.mcp_scim",
@@ -14258,6 +14264,7 @@ expose = [
     "HeadlessToolAuthority",
     "PreparedAgentToolBinding",
     "PreparedAgentToolCatalog",
+    "UnknownToolkitError",
     "execute_agent_tool_call",
     "execute_agent_shell_call",
     "cli_dispatch_active",
@@ -18013,6 +18020,7 @@ depends_on = [
     "mindroom.custom_tools.job",
     "mindroom.delegation.state",
     "mindroom.logging_config",
+    "mindroom.mcp.errors",
     "mindroom.monty_runtime",
     "mindroom.redaction",
     "mindroom.tool_system.agent_tool_calls",
@@ -18025,6 +18033,7 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_access",
     "mindroom.tool_system.tool_function",
+    "mindroom.tool_system.tool_hooks",
 ]
 
 [[modules]]
@@ -18471,7 +18480,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.mcp.results"
-depends_on = ["mindroom.llm", "mindroom.mcp.errors", "mindroom.tool_system.tool_function"]
+depends_on = ["mindroom.json_utils", "mindroom.llm", "mindroom.mcp.errors", "mindroom.tool_system.tool_function"]
 
 [[modules]]
 path = "mindroom.mcp.transports"
