@@ -3894,13 +3894,16 @@ def test_docker_backend_refuses_worker_root_swapped_after_identity_validation(
         follow_symlinks: bool = True,
     ) -> object:
         nonlocal swapped
-        if path == state_root.name and dir_fd is not None and not swapped:
-            descriptor_root = Path(f"/proc/self/fd/{dir_fd}").resolve()
-            if descriptor_root == backend._workers_root:
-                state_root.rename(retired_root)
-                replacement_root.rename(state_root)
-                replacement_root.symlink_to(state_root, target_is_directory=True)
-                swapped = True
+        if (
+            path == state_root.name
+            and dir_fd is not None
+            and not swapped
+            and os.path.samestat(os.fstat(dir_fd), original_stat(backend._workers_root))
+        ):
+            state_root.rename(retired_root)
+            replacement_root.rename(state_root)
+            replacement_root.symlink_to(state_root, target_is_directory=True)
+            swapped = True
         return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
     monkeypatch.setattr(worker_retirement_module.os, "stat", stat_after_swap)
@@ -3940,12 +3943,15 @@ def test_docker_backend_refuses_projection_root_swapped_after_validation(
         follow_symlinks: bool = True,
     ) -> object:
         nonlocal swapped
-        if path == worker_name and dir_fd is not None and not swapped:
-            descriptor_root = Path(f"/proc/self/fd/{dir_fd}").resolve()
-            if descriptor_root == projected_configs_root:
-                projection_root.rename(retired_projection_root)
-                replacement_root.rename(projection_root)
-                swapped = True
+        if (
+            path == worker_name
+            and dir_fd is not None
+            and not swapped
+            and os.path.samestat(os.fstat(dir_fd), original_stat(projected_configs_root))
+        ):
+            projection_root.rename(retired_projection_root)
+            replacement_root.rename(projection_root)
+            swapped = True
         return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
     monkeypatch.setattr(worker_retirement_module.os, "stat", stat_after_swap)
