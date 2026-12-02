@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from time import monotonic as real_monotonic
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
+from cryptography.hazmat.primitives.hashes import SHA256
 from fastapi import HTTPException
 from structlog.testing import capture_logs
 
@@ -73,9 +77,9 @@ class _Clock:
 
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
-    """Advance the cache clock without affecting event-loop timeouts."""
+    """Advance the JWKS cache clock without waiting in real time."""
     clock = _Clock()
-    monkeypatch.setattr(auth, "time", clock)
+    monkeypatch.setattr(auth.time, "monotonic", clock.monotonic)
     return clock
 
 
@@ -141,15 +145,36 @@ async def test_concurrent_and_sequential_key_misses_share_a_cooldown(jwks_server
 
 
 @pytest.mark.parametrize(
-    "headers",
-    [None, {}, {"kid": ""}, {"kid": "test-key"}],
+    ("algorithm", "headers"),
+    [(None, {}), ("RS256", {}), ("RS256", {"kid": ""}), ("HS256", {"kid": "test-key"})],
     ids=["non-compact", "missing-kid", "empty-kid", "unexpected-algorithm"],
 )
-def test_invalid_jwt_headers_do_not_fetch_jwks(jwks_server: _JwksServer, headers: dict[str, str] | None) -> None:
+def test_invalid_jwt_headers_do_not_fetch_jwks(
+    jwks_server: _JwksServer,
+    algorithm: str | None,
+    headers: dict[str, str],
+) -> None:
     """Reject invalid compact tokens, missing IDs, and disallowed algorithms before fetching."""
-    token = "not-a-jwt" if headers is None else jwt.encode({}, "x" * 32, algorithm="HS256", headers=headers)
-    asyncio.run(_reject(_client(f"{jwks_server.base_url}/jwks"), token))
+    if algorithm is None:
+        assertion = "not-a-jwt"
+    else:
+        signing_key = trusted_upstream_jwt_key() if algorithm == "RS256" else "x" * 32
+        assertion = jwt.encode({}, signing_key, algorithm=algorithm, headers=headers)
+    asyncio.run(_reject(_client(f"{jwks_server.base_url}/jwks"), assertion))
     assert jwks_server.fetches == 0
+
+
+def test_jwt_with_padded_base64url_segments_verifies(jwks_server: _JwksServer) -> None:
+    """Accept padded JWTs supported by PyJWT."""
+    key = trusted_upstream_jwt_key()
+    jwks_server.jwks = trusted_upstream_jwks(key)
+    header, payload, _signature = trusted_upstream_jwt(key).split(".")
+    signing_input = ".".join(segment + "=" * (-len(segment) % 4) for segment in (header, payload)).encode()
+    signature = key.sign(signing_input, PKCS1v15(), SHA256())
+    token = b".".join((signing_input, urlsafe_b64encode(signature))).decode()
+    assert "=" in token
+
+    assert asyncio.run(_verify(_client(f"{jwks_server.base_url}/jwks"), token))["sub"] == "user_123"
 
 
 @pytest.mark.asyncio
@@ -162,6 +187,8 @@ async def test_cancelled_miss_keeps_one_fetch_without_blocking_other_work(
     jwks = trusted_upstream_jwks(key)
     cached, unknown = trusted_upstream_jwt(key), trusted_upstream_jwt(key, kid="unknown")
     loop = asyncio.get_running_loop()
+    # Keep deadlock timeouts on real time while the cache clock is frozen.
+    monkeypatch.setattr(loop, "time", real_monotonic)
     loop.set_default_executor(ThreadPoolExecutor(max_workers=2))
     started, release = asyncio.Event(), threading.Event()
     fetches = 0

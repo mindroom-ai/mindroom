@@ -99,7 +99,7 @@ _TRUSTED_UPSTREAM_JWKS_CACHE_SECONDS = 60
 _TRUSTED_UPSTREAM_JWKS_TIMEOUT_SECONDS = 5
 _TRUSTED_UPSTREAM_JWKS_REFRESH_COOLDOWN_SECONDS = 30
 _JWT_MAX_BYTES = 16 * 1024
-_JWT_COMPACT_SHAPE = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+_SUPABASE_TOKEN_SHAPE = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 # Each Supabase token check is a blocking network call in a worker thread; cap how many run at once.
 _supabase_token_checks = asyncio.Semaphore(4)
 _REDIRECT_TARGET_DECODE_PASSES = 5
@@ -431,8 +431,6 @@ async def _verified_trusted_upstream_jwt_claims(
         raise HTTPException(status_code=401, detail=invalid_detail)
 
     try:
-        if _JWT_COMPACT_SHAPE.fullmatch(token) is None:
-            raise jwt.DecodeError
         unverified_header = jwt.get_unverified_header(token)
         kid = unverified_header.get("kid")
         if not isinstance(kid, str) or not kid:
@@ -567,7 +565,7 @@ async def _validate_supabase_token(token: str, auth_state: ApiAuthState) -> _Sup
     if auth_state.supabase_auth is None:
         return None
     # Supabase access tokens are JWTs, so any other bearer value is rejected without a network call.
-    if len(token) > _JWT_MAX_BYTES or _JWT_COMPACT_SHAPE.fullmatch(token) is None:
+    if len(token) > _JWT_MAX_BYTES or _SUPABASE_TOKEN_SHAPE.fullmatch(token) is None:
         return None
 
     try:
