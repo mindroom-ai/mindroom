@@ -12,7 +12,7 @@ import pytest
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.constants import ORIGINAL_SENDER_KEY, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.contacts.parties import remote_party
-from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
+from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, _contacts_path, update_contacts
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.custom_tools.matrix_api import MatrixApiTools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
@@ -34,7 +34,8 @@ from tests.conftest import (
     serve_conversation_reader,
     test_runtime_paths,
 )
-from tests.contacts.test_admission import _validator
+from tests.contacts.test_admission import _contact as _contact_to_bob
+from tests.contacts.test_admission import _event, _validator
 from tests.identity_helpers import persist_entity_accounts
 from tests.test_generated_agents import BASE, CO_OWNER, OWNER, _load, _personal
 from tests.test_tool_hooks import _plugin
@@ -778,6 +779,53 @@ async def test_the_other_agent_is_a_recipient_in_the_contact_room_and_runs_the_r
     assert content["m.mentions"] == {"user_ids": [bob_agent]}
     assert content[ORIGINAL_SENDER_KEY] == OWNER
     assert await _admitted_as(paths, config, "mind_bob", _received(paths, "mind_alice", content)) == CO_OWNER
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("status", ["pending", "declined", "removed", "active"])
+async def test_only_accepted_inbound_contacts_restrict_non_parties(tmp_path: Path, status: ContactStatus) -> None:
+    """A remote invite to an ordinary room cannot disable its other agents before acceptance."""
+    config, paths = _setup(tmp_path)
+    config.agents["creator"].access = ResponderAccessConfig(users=[CO_OWNER])
+    remote = "@mindroom_mind_dana:other.org"
+    _contact_to_bob(paths, requester=remote_party(remote), status=status, room_id=CONTACT_ROOM)
+    active = status == "active"
+    assert await _admitted_as(paths, config, "creator", _event(CO_OWNER)) == (None if active else CO_OWNER)
+
+    outsider = _context(config, paths, agent_name="creator", requester_id=CO_OWNER)
+    party = _context(config, paths, agent_name="mind_bob", requester_id=CO_OWNER)
+    discovery_cases = (
+        (outsider, [] if active else ["creator", "mind_bob"]),
+        (party, [remote] if active else []),
+    )
+    for context, expected in discovery_cases:
+        with tool_runtime_context(context):
+            listed = json.loads(await MatrixRoomTools().matrix_room(action="agents"))
+        assert listed["status"] == "ok"
+        assert [agent["name"] for agent in listed["agents"]] == expected
+
+    keyed = await _call(party, action="send", message="Dinner?", idempotency_key="dinner")
+    assert (keyed["status"], keyed["message"]) == ("error", CONTACT_ROOM_KEY_ERROR)
+    assert _sent(party) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_name", ["creator", "mind_alice"])
+async def test_unreadable_contacts_gives_a_controlled_tool_error(tmp_path: Path, agent_name: str) -> None:
+    """Neither sending nor discovering recipients falls back to ordinary dispatch when contact status is unknown."""
+    config, paths = _setup(tmp_path)
+    _contact(paths)
+    _contacts_path(paths).write_text("not json", encoding="utf-8")
+    context = _context(config, paths, agent_name=agent_name)
+    with tool_runtime_context(context):
+        listed = json.loads(await MatrixRoomTools().matrix_room(action="agents"))
+    send = await _call(context, action="send", message="Dinner?", recipient="mind_bob")
+    keyed = await _call(context, action="send", message="Dinner?", idempotency_key="dinner")
+
+    for result in (listed, send, keyed):
+        assert (result["status"], result["message"]) == ("error", "Error: contact status is unavailable")
+    assert _sent(context) == []
 
 
 @pytest.mark.asyncio

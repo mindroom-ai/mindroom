@@ -10,7 +10,7 @@ import nio
 from mindroom.agent_descriptions import describe_agent
 from mindroom.authorization import responder_candidate_entities_with_membership_refresh
 from mindroom.contacts.store import is_contact_room
-from mindroom.contacts.turns import contact_counterparty_agent
+from mindroom.contacts.turns import contact_counterparty_agent, contact_room
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.responder_availability import filter_materializable_responders
 from mindroom.teams.formation import resolve_live_shared_agent_names
@@ -18,6 +18,9 @@ from mindroom.tool_system.plugins import config_plugins
 
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+
+CONTACT_STATUS_UNAVAILABLE = "Error: contact status is unavailable"
 
 
 @dataclass(frozen=True)
@@ -30,20 +33,23 @@ class _MatrixRoomAgent:
     thread_mode: str
 
 
-async def available_room_agents(context: ToolRuntimeContext, room_id: str) -> list[_MatrixRoomAgent]:
+async def available_room_agents(context: ToolRuntimeContext, room_id: str) -> list[_MatrixRoomAgent] | None:
     """Apply current ingress authorization, room scope, and runtime availability.
 
     Only the active counterparty agent is eligible in a contact room, regardless of ordinary responder access.
+    Return None when contact status is unreadable.
     """
     context = replace(context, config=context.current_config, config_provider=None)
-    registry = entity_identity_registry(context.config, context.runtime_paths)
-    if is_contact_room(context.runtime_paths, room_id):
-        counterparty = contact_counterparty_agent(
-            context.config,
-            context.runtime_paths,
-            room_id=room_id,
-            agent_name=context.agent_name,
+    config, paths, name = context.config, context.runtime_paths, context.agent_name
+    registry = entity_identity_registry(config, paths)
+    try:
+        is_contact = contact_room(config, paths, room_id, name) is not None or is_contact_room(paths, room_id)
+        counterparty = (
+            contact_counterparty_agent(config, paths, room_id=room_id, agent_name=name) if is_contact else None
         )
+    except (OSError, ValueError):
+        return None
+    if is_contact:
         if counterparty is None:
             return []
         if counterparty.kind == "remote_agent":

@@ -60,6 +60,7 @@ from mindroom.constants import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
 )
+from mindroom.contacts.turns import contact_admission
 from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.delivery_gateway import (
     EditTextRequest,
@@ -1495,16 +1496,21 @@ class ApprovalContinuationRunner:
             if not isinstance(step, Resume):
                 await self._run_step(owned, step, target=target)
                 return
-            if not is_sender_allowed_for_entity_replies_in_room(
+            config, paths = self.deps.runtime.config, self.deps.runtime_paths
+            admission = contact_admission(
+                config,
+                paths,
+                room_id=owned.room_id,
+                agent_name=self.deps.agent_name,
+                sender_ids=(owned.requester_id,),
+            )
+            contact_refused = admission is not None and admission.requester_id is None
+            if contact_refused or not is_sender_allowed_for_entity_replies_in_room(
                 owned.requester_id,
-                reply_authorization_entity_names(
-                    self.deps.runtime.config,
-                    owned.entity_name,
-                    owned.team_member_names,
-                ),
-                self.deps.runtime.config,
+                reply_authorization_entity_names(config, owned.entity_name, owned.team_member_names),
+                config,
                 owned.room_id,
-                self.deps.runtime_paths,
+                paths,
                 self.deps.runtime.agent_reply_memberships,
                 require_resolved_membership=True,
             ):

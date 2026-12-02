@@ -1778,6 +1778,7 @@ depends_on = [
     "mindroom.approval.receipt_readers",
     "mindroom.approval.response",
     "mindroom.constants",
+    "mindroom.contacts.turns",
     "mindroom.delivery_gateway",
     "mindroom.event_journal",
     "mindroom.hooks",

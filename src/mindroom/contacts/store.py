@@ -204,8 +204,15 @@ def agent_contacts(
 
 
 def is_contact_room(runtime_paths: RuntimePaths, room_id: str) -> bool:
-    """Return whether ``room_id`` belongs to any recorded contact, in any status."""
-    return any(record.room_id == room_id for record in read_contacts(runtime_paths).contacts)
+    """Return whether the room is a contact room for everyone, not just the agent who received an invite.
+
+    An inbound invite may name an ordinary shared room, so only an active inbound contact restricts non-parties.
+    A locally created contact room stays restricted in any status.
+    """
+    return any(
+        record.room_id == room_id and (record.requester.kind != "remote_agent" or record.status == "active")
+        for record in read_contacts(runtime_paths).contacts
+    )
 
 
 def owner_contacts(runtime_paths: RuntimePaths, owner: str) -> list[tuple[ContactRecord, SideName]]:

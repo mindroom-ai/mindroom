@@ -19,7 +19,7 @@ from mindroom.custom_tools.attachment_helpers import (
     resolve_requested_room_id,
     room_access_allowed,
 )
-from mindroom.custom_tools.matrix_agent_discovery import available_room_agents
+from mindroom.custom_tools.matrix_agent_discovery import CONTACT_STATUS_UNAVAILABLE, available_room_agents
 from mindroom.custom_tools.matrix_helpers import check_rate_limit
 from mindroom.custom_tools.matrix_message_idempotency import (
     MatrixMessageIdempotencyError,
@@ -70,7 +70,9 @@ def _contact_target_error(
         if idempotency_key is not None
         else (_CONTACT_ROOM_TITLE_ERROR if title is not None else None)
     )
-    if blocked_error is not None and is_contact_room(paths, room_id):
+    if blocked_error is not None and (
+        contact_room(config, paths, room_id, context.agent_name) is not None or is_contact_room(paths, room_id)
+    ):
         return blocked_error
     contact = contact_room(config, paths, context.room_id, context.agent_name)
     if contact is None or room_id == context.room_id:
@@ -140,6 +142,8 @@ async def _resolve_dispatch_target(
     )
     if recipient is not None:
         candidates = await available_room_agents(context, room_id)
+        if candidates is None:
+            return CONTACT_STATUS_UNAVAILABLE
         selected = next((candidate for candidate in candidates if candidate.name == recipient), None)
         if selected is None:
             names = ", ".join(candidate.name for candidate in candidates) or "none"
@@ -311,18 +315,22 @@ class MatrixMessageTools(Toolkit):
         resolved_room_id, room_error = await resolve_requested_room_id(context, room_id)
         if room_error is not None or resolved_room_id is None:
             return self._payload("error", message=room_error)
-        target_error = _contact_target_error(
-            context,
-            resolved_room_id,
-            action=action,
-            recipient=recipient,
-            thread_id=thread_id,
-            idempotency_key=idempotency_key,
-            title=title,
-        )
-        if target_error is not None:
-            return self._payload("error", room_id=resolved_room_id, message=target_error)
-        if not await room_access_allowed(context, resolved_room_id, contact_room_ok=True):
+        try:
+            target_error = _contact_target_error(
+                context,
+                resolved_room_id,
+                action=action,
+                recipient=recipient,
+                thread_id=thread_id,
+                idempotency_key=idempotency_key,
+                title=title,
+            )
+            if target_error is not None:
+                return self._payload("error", room_id=resolved_room_id, message=target_error)
+            allowed = await room_access_allowed(context, resolved_room_id, contact_room_ok=True)
+        except (OSError, ValueError):
+            return self._payload("error", room_id=resolved_room_id, message=CONTACT_STATUS_UNAVAILABLE)
+        if not allowed:
             return self._payload("error", room_id=resolved_room_id, message="Not authorized to access the target room.")
         dispatch = partial(
             self._dispatch_action,

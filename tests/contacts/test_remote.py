@@ -945,7 +945,8 @@ async def test_two_deployments_ask_accept_talk_and_end_a_contact(tmp_path: Path)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("drift", ["none", "contacts_removed", "remote_agents_emptied"])
-async def test_invite_reconciliation_never_joins_a_request_room(tmp_path: Path, drift: str) -> None:
+@pytest.mark.parametrize("inviter", [REMOTE, OWNER], ids=["requester", "other"])
+async def test_invite_reconciliation_never_joins_a_request_room(tmp_path: Path, drift: str, inviter: str) -> None:
     """A request waits for its owner, so even accept_invites: true never joins its room at a reload or start.
 
     That holds after the config stops naming its inviter too, since the other side would read the join as acceptance.
@@ -959,7 +960,7 @@ async def test_invite_reconciliation_never_joins_a_request_room(tmp_path: Path, 
     _store(paths, _incoming_with_notice())
     lifecycle = _room_lifecycle(config, paths, "mind_bob")
     invited = nio.MatrixInvitedRoom(REMOTE_ROOM, _account(paths, "mind_bob"))
-    invited.inviter = REMOTE
+    invited.inviter = inviter
     lifecycle.deps.runtime.client.invited_rooms = {REMOTE_ROOM: invited}
     lifecycle.deps.runtime.client.rooms = {}
     await lifecycle.reconcile_pending_invites()

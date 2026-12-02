@@ -14,6 +14,7 @@ from mindroom.config.main import Config
 from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import FORK_CONTENT_KEY, ORIGINAL_SENDER_KEY, RuntimePaths
+from mindroom.contacts.parties import remote_party
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
@@ -318,24 +319,34 @@ async def test_encrypted_source_to_unencrypted_target_and_unknown_encryption_den
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("contact_room_id", [_SOURCE, _TARGET])
-async def test_contact_room_source_or_target_denied(tmp_path: Path, contact_room_id: str) -> None:
-    """Contact rooms are never allowed as cross-room fork source or target."""
+@pytest.mark.parametrize("incoming_pending", [False, True], ids=["active-local", "pending-remote"])
+async def test_contact_room_source_or_target(
+    tmp_path: Path,
+    contact_room_id: str,
+    incoming_pending: bool,
+) -> None:
+    """Contact rooms deny forks, but a pending remote invite does not restrict an ordinary shared room."""
     config, paths = _setup(tmp_path)
     record = ContactRecord(
         id="c1",
-        status="active",
-        requester=ContactParty(kind="agent", id="general", owner=_ALICE),
+        status="pending" if incoming_pending else "active",
+        requester=(
+            remote_party("@mindroom_mind:remote.example")
+            if incoming_pending
+            else ContactParty(kind="agent", id="general", owner=_ALICE)
+        ),
         target=ContactParty(kind="person", id=_BOB, owner=_BOB),
         reason="test",
         requester_side=ContactSide(),
         target_side=ContactSide(),
-        origin_room_id="!origin:localhost",
+        origin_room_id=None if incoming_pending else "!origin:localhost",
         origin_thread_id=None,
         room_id=contact_room_id,
     )
     update_contacts(paths, lambda book: book.contacts.append(record))
     client = _client({_SOURCE: _room(_SOURCE), _TARGET: _room(_TARGET)})
 
+    expected = CrossRoomForkDecision.ALLOWED if incoming_pending else CrossRoomForkDecision.DENIED
     assert (
         await authorize_cross_room_fork_access(
             client=client,
@@ -345,7 +356,7 @@ async def test_contact_room_source_or_target_denied(tmp_path: Path, contact_room
             requester_id=_ALICE,
             nonblocking=False,
         )
-    ).decision is CrossRoomForkDecision.DENIED
+    ).decision is expected
 
 
 @pytest.mark.asyncio

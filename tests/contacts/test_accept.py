@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -758,6 +758,40 @@ async def test_invite_reconciliation_never_joins_a_non_partys_contact_room(
 
     lifecycle.deps.change_membership.assert_not_awaited()
     assert lifecycle._pending_room_invites == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kept_by", ["saved-invite", "space-child"])
+async def test_room_cleanup_drops_a_non_partys_contact_membership(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kept_by: str,
+) -> None:
+    """A saved invite or a canonical room listing cannot keep a non-party in an active contact room."""
+    config, paths = _setup(tmp_path)
+    runtime = _runtime()
+    record = await _pending(config, paths, runtime)
+    with _matrix():
+        await _accept(config, paths, runtime, record.id)
+
+    outsider = _room_lifecycle(config, paths, "creator")
+    outsider.deps = replace(outsider.deps, get_configured_rooms=lambda: [ADHOC_ROOM])
+    if kept_by == "saved-invite":
+        remember_invited_room(invited_rooms_path(paths, "creator"), CONTACT_ROOM)
+    else:
+        client = outsider.deps.runtime.client
+        parent = nio.MatrixRoom(ADHOC_ROOM, _account(paths, "creator"))
+        parent.children.add(CONTACT_ROOM)
+        client.rooms = {ADHOC_ROOM: parent}
+        monkeypatch.setattr("mindroom.bot_room_lifecycle._listed_rooms", AsyncMock(return_value={CONTACT_ROOM: OWNER}))
+        monkeypatch.setattr("mindroom.bot_room_lifecycle.names_canonical_parent", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        "mindroom.bot_room_lifecycle.get_joined_rooms",
+        AsyncMock(return_value=[ADHOC_ROOM, CONTACT_ROOM]),
+    )
+
+    assert await outsider._rooms_to_leave() == [CONTACT_ROOM]
+    assert CONTACT_ROOM not in await _room_lifecycle(config, paths, "mind_bob")._rooms_to_leave()
 
 
 @pytest.mark.asyncio

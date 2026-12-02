@@ -20,6 +20,7 @@ import pytest
 from mindroom import reply_lifecycle as rl
 from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.cancellation import request_task_cancel
+from mindroom.contacts.store import update_contacts
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.event_journal import (
     ApprovalCall,
@@ -52,6 +53,7 @@ from tests.approval_continuation_helpers import (
 )
 from tests.bot_helpers import unique_room_send_responses
 from tests.conftest import unwrap_extracted_collaborator
+from tests.contacts.test_store import _record as _contact_record
 from tests.reply_span_helpers import paused_for_approval
 from tests.response_runner_helpers import _bot, _target
 
@@ -533,6 +535,24 @@ async def test_dispatch_settles_a_ready_reply_its_requester_may_no_longer_drive(
         ),
     ):
         await _dispatch(bot, owned)
+    assert await _outcome(bot, observer) == _settled(NoteKind.ERROR, _UNAUTHORIZED, ReplyState.FAILED)
+
+
+async def test_dispatch_settles_a_non_partys_ready_reply_in_a_contact_room(tmp_path: Path) -> None:
+    """Ordinary responder access cannot resume a persisted approval for a non-party in a contact room."""
+    bot = _new_bot(tmp_path)
+    runner = _runner(bot)
+    owned = await _paused(bot)
+    record = _contact_record(status="active", room_id=owned.room_id)
+    update_contacts(runner.deps.runtime_paths, lambda book: book.contacts.append(record))
+    await bot._take_over_replies()
+    with (
+        _observed(bot) as observer,
+        patch.object(runner.approvals, "_execute_claimed_approval", side_effect=_completed_resume(bot)) as resume,
+    ):
+        await _dispatch(bot, owned)
+
+    resume.assert_not_awaited()
     assert await _outcome(bot, observer) == _settled(NoteKind.ERROR, _UNAUTHORIZED, ReplyState.FAILED)
 
 
