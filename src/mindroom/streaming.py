@@ -41,6 +41,7 @@ from mindroom.matrix.client_delivery import build_edit_event_content, edit_messa
 from mindroom.matrix.large_messages import should_send_oversized_nonterminal_streaming_edit
 from mindroom.matrix.mentions import format_message_with_mentions, visible_markdown
 from mindroom.matrix.message_builder import markdown_to_html
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.room_membership import joined_mention_entity_names
 from mindroom.matrix.utf16 import utf16_length
 from mindroom.orchestration.runtime import (
@@ -66,6 +67,7 @@ from mindroom.tool_system.events import (
     tool_markers_match_trace,
 )
 from mindroom.tool_system.runtime_context import worker_progress_pump_scope
+from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -1785,6 +1787,7 @@ class StreamingResponse:
                 self.event_id,
                 content,
                 display_text,
+                provenance=TurnOutput(UNRESTRICTED),
                 transient_failure_recoverable=True,
             )
             if delivered is not None and self.compactions is not None and not progress.placeholder_only:

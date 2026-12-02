@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.constants import EXACT_MENTIONS_KEY, HOOK_SOURCE_KEY, SOURCE_KIND_KEY, WAKE_MENTIONED_KEY
 from mindroom.dispatch_source import HOOK_DISPATCH_SOURCE_KIND, HOOK_SOURCE_KIND
 from mindroom.hooks.types import HookMessageSender  # noqa: TC001
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 
 if TYPE_CHECKING:
     import nio
@@ -33,6 +34,7 @@ async def send_matrix_message(
         client,
         room_id,
         content,
+        provenance=SYSTEM_OUTPUT,
         message_type=message_type,
         transaction_id=transaction_id,
     )

@@ -38,10 +38,12 @@ from mindroom.matrix.invited_rooms_store import (
     update_pending_room_invites,
 )
 from mindroom.matrix.mentions import format_message_with_mentions
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.rooms import leave_non_dm_rooms
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_protocols import SupportsClientConfigMemberships  # noqa: TC001
 from mindroom.thread_summary.notices import send_welcome_thread_summary
+from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -666,7 +668,14 @@ class BotRoomLifecycle:
                 text,
                 extra_content={SKIP_MENTIONS_KEY: True},
             )
-            outcome = await edit_message_outcome(self._client(), room_id, sent.event_id, content, text)
+            outcome = await edit_message_outcome(
+                self._client(),
+                room_id,
+                sent.event_id,
+                content,
+                text,
+                provenance=TurnOutput(UNRESTRICTED),
+            )
             if not isinstance(outcome, DeliveredMatrixEvent):
                 self._logger().warning("Welcome message edit failed", room_id=room_id, error=str(outcome))
                 return

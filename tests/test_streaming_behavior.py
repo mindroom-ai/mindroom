@@ -43,6 +43,7 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent, build_edit_eve
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.large_messages import calculate_event_size
 from mindroom.matrix.mentions import format_message_with_mentions
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.reply_turn.inbox import InboxResponses
@@ -5187,6 +5188,7 @@ async def test_streaming_tool_calls_only_progress_edit_sends_thinking_placeholde
         "$reply",
         prepared.content,
         prepared.display_text,
+        provenance=SYSTEM_OUTPUT,
     )
     assert delivered is not None
     wire = mock_client.room_send.await_args.kwargs["content"]

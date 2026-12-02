@@ -37,6 +37,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.mentions import format_user_mention
 from mindroom.matrix.message_builder import build_message_content, markdown_to_html
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import is_human_requester_id
@@ -66,7 +67,6 @@ from mindroom.tool_jobs.runtime import (
 from mindroom.tool_system.catalog import ToolConfigOverrideError
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
-from mindroom.turn_restrictions import turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -239,10 +239,16 @@ async def _post_held_notice(
             CONVERSATION_CONTENT_KEY: True,
             EXACT_MENTIONS_KEY: True,
             "m.mentions": {"user_ids": mentioned_user_ids},
-            **turn_restrictions_extra_content(turn_restrictions, derived=True),
         },
     )
-    delivered = await send_message_result(client, key.room_id, content, operation="send_job_hold", transaction_id=txn)
+    delivered = await send_message_result(
+        client,
+        key.room_id,
+        content,
+        provenance=TurnOutput(turn_restrictions),
+        operation="send_job_hold",
+        transaction_id=txn,
+    )
     return delivered is not None
 
 

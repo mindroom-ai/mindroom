@@ -25,6 +25,7 @@ from mindroom.email_invites.receiver import (
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix import client_delivery
 from mindroom.matrix.client_delivery import send_message_result
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
@@ -545,7 +546,7 @@ async def test_notice_in_an_encrypted_room_survives_the_claimants_join(
     delivered: list[object] = []
 
     async def recorded_send(client: nio.AsyncClient, room_id: str, content: dict[str, Any]) -> object:
-        delivered.append(await send_message_result(client, room_id, content))
+        delivered.append(await send_message_result(client, room_id, content, provenance=SYSTEM_OUTPUT))
         return delivered[-1]
 
     monkeypatch.setattr(receiver_module, "send_message_result", recorded_send)

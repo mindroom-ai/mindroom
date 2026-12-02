@@ -43,6 +43,7 @@ from mindroom.matrix.client_session import (
     matrix_client_config,
 )
 from mindroom.matrix.large_messages import MatrixSidecarUploadError, prepare_large_message, upload_json_sidecar
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from tests.conftest import legacy_default_store_client
 
 if TYPE_CHECKING:
@@ -209,7 +210,10 @@ async def test_matrix_requests_give_up_on_a_homeserver_that_stays_down(
                 await client.room_get_event(_ROOM_ID, "$event")
             assert 60 < sum(waits) < 120
             waits.clear()
-            assert await send_room_event_result(client, _ROOM_ID, "m.room.message", _MESSAGE) is None
+            assert (
+                await send_room_event_result(client, _ROOM_ID, "m.room.message", _MESSAGE, provenance=SYSTEM_OUTPUT)
+                is None
+            )
             assert 60 < sum(waits) < 120
     finally:
         await client.close()
@@ -242,7 +246,7 @@ async def test_matrix_requests_give_up_on_a_homeserver_that_keeps_rate_limiting(
     try:
         async with asyncio.timeout(5):
             lookup = await client.room_get_event(_ROOM_ID, "$event")
-            send = await send_room_event_result(client, _ROOM_ID, "m.room.message", _MESSAGE)
+            send = await send_room_event_result(client, _ROOM_ID, "m.room.message", _MESSAGE, provenance=SYSTEM_OUTPUT)
     finally:
         await client.close()
         await runner.cleanup()

@@ -12,6 +12,7 @@ from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.thread_summary import schedule
 from mindroom.thread_summary.state import (
     THREAD_SUMMARY_MAX_LENGTH,
@@ -19,6 +20,7 @@ from mindroom.thread_summary.state import (
     current_thread_summary_from_history,
     load_complete_thread_history,
 )
+from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     import nio
@@ -179,9 +181,15 @@ async def send_thread_summary_notice(
         },
     )
     delivered = (
-        await send_message_result(client, room_id, content, transaction_id=transaction_id)
+        await send_message_result(
+            client,
+            room_id,
+            content,
+            provenance=TurnOutput(UNRESTRICTED),
+            transaction_id=transaction_id,
+        )
         if transaction_id is not None
-        else await send_message_result(client, room_id, content)
+        else await send_message_result(client, room_id, content, provenance=TurnOutput(UNRESTRICTED))
     )
     if delivered is not None:
         logger.info(

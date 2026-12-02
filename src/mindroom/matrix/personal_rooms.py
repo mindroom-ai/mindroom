@@ -43,6 +43,7 @@ from mindroom.matrix.personal_room_store import (
     read_personal_room,
     write_personal_room,
 )
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.room_power import privileged_creators, user_power_level
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.matrix.state_failures import StateFailure, state_failure
@@ -53,6 +54,7 @@ from mindroom.requester_identity import (
     resolve_human_requester_alias,
     runtime_matrix_domain,
 )
+from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
@@ -569,6 +571,7 @@ class PersonalRoomService:
             client,
             record.room_id,
             content,
+            provenance=TurnOutput(UNRESTRICTED),
             transaction_id=f"personal-guests-{personal_room_digest(f'{record.room_id}|{membership_event_ids}')}",
         )
         if delivered is None:
@@ -743,6 +746,7 @@ class PersonalRoomService:
             client,
             record.room_id,
             record.welcome_content,
+            provenance=TurnOutput(UNRESTRICTED),
             transaction_id=f"personal-welcome-{personal_room_digest(record.room_id)}",
             write_allowed=lambda: self._welcome_write_allowed(record, source_room_id, human_joined=human_joined),
         )
@@ -832,6 +836,7 @@ class PersonalRoomService:
             source_client,
             record.source_room_id,
             record.confirmation_content,
+            provenance=TurnOutput(UNRESTRICTED),
             transaction_id=f"personal-confirmation-{personal_room_digest(record.room_id or record.alias)}",
             write_allowed=lambda: self._current_settings(record.user_id, record.source_room_id) is not None,
         )

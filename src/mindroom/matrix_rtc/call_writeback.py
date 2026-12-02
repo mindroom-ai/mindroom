@@ -10,6 +10,8 @@ from mindroom.constants import CALL_TRANSCRIPT_CONTENT_KEY, SKIP_MENTIONS_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -88,6 +90,7 @@ async def post_call_writeback(*, context: ToolRuntimeContext, origin: CallOrigin
         context.client,
         origin.room_id,
         content,
+        provenance=TurnOutput(UNRESTRICTED),
         operation="call_transcript_writeback",
     )
     if delivered is None:

@@ -70,6 +70,7 @@ from mindroom.matrix.client_delivery import (
     build_edit_event_content,
     edit_message_outcome,
     resolve_room_encryption_outcome,
+    send_frozen_outcome,
     send_message_outcome,
     send_room_event_result,
 )
@@ -82,6 +83,7 @@ from mindroom.matrix.large_messages import (
 )
 from mindroom.matrix.mentions import room_message_formatter
 from mindroom.matrix.message_builder import build_message_content, build_reaction_content
+from mindroom.matrix.provenance import FrozenContent, TurnOutput
 from mindroom.matrix.room_history_reads import (
     find_outbox_delivery_event_id_via_room_messages,
     find_route_event_id_via_room_messages,
@@ -139,7 +141,7 @@ from mindroom.streaming import (
     stream_progress_edits,
 )
 from mindroom.tool_system.events import tool_markers_in_text
-from mindroom.turn_restrictions import turn_restrictions_extra_content
+from mindroom.turn_restrictions import UNRESTRICTED, turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
@@ -685,6 +687,7 @@ class DeliveryGateway:
             room_id,
             "m.reaction",
             build_reaction_content(event_id, key),
+            provenance=TurnOutput(UNRESTRICTED),
             transaction_id=transaction_id,
             operation=f"{kind}_reaction",
         )
@@ -756,13 +759,12 @@ class DeliveryGateway:
         operation: str = "send_message",
     ) -> DeliveredMatrixEvent:
         """Send one frozen event of a claimed delivery, mapping refusals to exceptions."""
-        outcome = await send_message_outcome(
+        outcome = await send_frozen_outcome(
             self._ready_client(),
             claimed.room_id,
-            content,
+            FrozenContent(content),
             operation=operation,
             transaction_id=transaction_id,
-            content_is_prepared=True,
             transient_failure_recoverable=True,
         )
         if isinstance(outcome, MatrixDeliveryFailure):
@@ -1011,7 +1013,13 @@ class DeliveryGateway:
                 failed_deliveries=request.failed_deliveries,
             )
         if request.delivery_turn_id is None:
-            return await send_message_outcome(client, room_id, content, transaction_id=request.transaction_id)
+            return await send_message_outcome(
+                client,
+                room_id,
+                content,
+                provenance=TurnOutput(UNRESTRICTED),
+                transaction_id=request.transaction_id,
+            )
         requested_delivery: DeliveredMatrixEvent | None = None
 
         async def send(claimed: MatrixDelivery) -> str:
@@ -1809,6 +1817,7 @@ class DeliveryGateway:
             self._ready_client(),
             room_id,
             content,
+            provenance=TurnOutput(UNRESTRICTED),
             message_type=ROUTE_EVENT_TYPE,
             sidecar_required=True,
         )
@@ -1852,6 +1861,7 @@ class DeliveryGateway:
             request.event_id,
             content,
             request.new_text,
+            provenance=TurnOutput(UNRESTRICTED),
         )
 
     async def edit_text(self, request: EditTextRequest) -> bool:
@@ -2137,7 +2147,12 @@ class DeliveryGateway:
                 SKIP_MENTIONS_KEY: True,
             },
         )
-        outcome = await send_message_outcome(self._ready_client(), target.room_id, content)
+        outcome = await send_message_outcome(
+            self._ready_client(),
+            target.room_id,
+            content,
+            provenance=TurnOutput(UNRESTRICTED),
+        )
         delivered = outcome if isinstance(outcome, DeliveredMatrixEvent) else None
         if delivered is not None:
             self.deps.logger.info("Sent compaction lifecycle notice", event_id=delivered.event_id, **target.log_context)
@@ -2232,6 +2247,7 @@ class DeliveryGateway:
             event_id,
             content,
             body,
+            provenance=TurnOutput(UNRESTRICTED),
         )
         delivered = outcome if isinstance(outcome, DeliveredMatrixEvent) else None
         if delivered is not None:

@@ -36,6 +36,7 @@ from mindroom.matrix.media import (
     upload_media_bytes,
 )
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_thread_relation
+from mindroom.matrix.provenance import FrozenContent, stamped
 from mindroom.matrix.state_failures import (
     StateFailure,
     is_transient_homeserver_status,
@@ -49,6 +50,7 @@ from mindroom.tool_system.events import tool_markers_out_of_text
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
+    from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 
 logger = get_logger(__name__)
@@ -326,6 +328,7 @@ async def send_room_event_result(
     message_type: str,
     content: dict[str, Any],
     *,
+    provenance: OutboundProvenance,
     transaction_id: str | None = None,
     operation: str = "send_room_event",
 ) -> nio.RoomSendResponse | nio.RoomSendError | None:
@@ -335,7 +338,7 @@ async def send_room_event_result(
     response = await _send_prepared_room_message(
         client,
         room_id,
-        content,
+        stamped(content, provenance, event_type=message_type),
         message_type=message_type,
         cache_bypass=False,
         operation=operation,
@@ -351,14 +354,11 @@ async def _prepare_matrix_message(
     *,
     room_encrypted: bool,
     operation: str,
-    content_is_prepared: bool,
     sidecar_required: bool = False,
 ) -> _PreparedMatrixMessage | MatrixDeliveryFailure:
     """Prepare one message, rebuilding once if encryption turns on while yielding."""
     rooms = client.rooms
     cache_bypass = rooms.get(room_id) is None and not room_encrypted
-    if content_is_prepared:
-        return _PreparedMatrixMessage(content, cache_bypass)
 
     while True:
         # Attach inline media keys before sizing so sidecar/reasoning limits see the full wire payload.
@@ -401,7 +401,9 @@ async def prepare_message_content(
     client: nio.AsyncClient,
     room_id: str,
     content: dict[str, Any],
-) -> dict[str, Any] | MatrixDeliveryFailure:
+    *,
+    provenance: OutboundProvenance,
+) -> FrozenContent | MatrixDeliveryFailure:
     """Freeze content safe for delivery even if room encryption later turns on."""
     encryption_outcome = await resolve_room_encryption_outcome(
         client,
@@ -410,15 +412,16 @@ async def prepare_message_content(
     )
     if isinstance(encryption_outcome, MatrixDeliveryFailure):
         return encryption_outcome
-    attached = attach_inline_media(content, room_id, room_encrypted=encryption_outcome)
+    attached = attach_inline_media(stamped(content, provenance), room_id, room_encrypted=encryption_outcome)
     try:
-        return await prepare_large_message(
+        prepared = await prepare_large_message(
             client,
             room_id,
             attached,
             room_encrypted=encryption_outcome,
             prepare_for_encrypted_delivery=True,
         )
+        return FrozenContent(prepared)
     except MatrixSidecarUploadError as error:
         return MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, str(error))
     except MatrixEventTooLargeError as error:
@@ -430,21 +433,15 @@ async def send_message_outcome(
     room_id: str,
     content: dict[str, Any],
     *,
+    provenance: OutboundProvenance,
     message_type: str = "m.room.message",
     operation: str = "send_message",
     transaction_id: str | None = None,
-    content_is_prepared: bool = False,
     write_allowed: Callable[[], bool] | None = None,
     sidecar_required: bool = False,
     transient_failure_recoverable: bool = False,
 ) -> MatrixSendOutcome:
-    """Send a message to a Matrix room and return the delivered payload or a typed failure.
-
-    ``content_is_prepared`` is reserved for payloads already frozen in
-    durable storage. They reach Matrix as frozen, but for the send's last step that takes tool
-    markers out of the text, so the durable record remains what the wire event reads back as. With ``sidecar_required`` a
-    message too large for one event is not sent when its sidecar cannot be uploaded.
-    """
+    """Publish a message, or return a typed failure instead of dropping a required sidecar."""
     room_encrypted = await resolve_room_encryption_outcome(client, room_id, operation=operation)
     if isinstance(room_encrypted, MatrixDeliveryFailure):
         return room_encrypted
@@ -452,13 +449,42 @@ async def send_message_outcome(
         client,
         room_id,
         content,
+        provenance=provenance,
         room_encrypted=room_encrypted,
         message_type=message_type,
         operation=operation,
         transaction_id=transaction_id,
-        content_is_prepared=content_is_prepared,
         write_allowed=write_allowed,
         sidecar_required=sidecar_required,
+        transient_failure_recoverable=transient_failure_recoverable,
+    )
+
+
+async def send_frozen_outcome(
+    client: nio.AsyncClient,
+    room_id: str,
+    frozen: FrozenContent,
+    *,
+    message_type: str = "m.room.message",
+    operation: str = "send_message",
+    transaction_id: str | None = None,
+    write_allowed: Callable[[], bool] | None = None,
+    transient_failure_recoverable: bool = False,
+) -> MatrixSendOutcome:
+    """Replay a durable payload as frozen, with only the usual wire encoding of tool markers."""
+    room_encrypted = await resolve_room_encryption_outcome(client, room_id, operation=operation)
+    if isinstance(room_encrypted, MatrixDeliveryFailure):
+        return room_encrypted
+    cache_bypass = client.rooms.get(room_id) is None and not room_encrypted
+    return await _deliver_prepared_message(
+        client,
+        room_id,
+        _PreparedMatrixMessage(frozen, cache_bypass),
+        room_encrypted=room_encrypted,
+        message_type=message_type,
+        operation=operation,
+        transaction_id=transaction_id,
+        write_allowed=write_allowed,
         transient_failure_recoverable=transient_failure_recoverable,
     )
 
@@ -468,11 +494,11 @@ async def _send_resolved_message(
     room_id: str,
     content: dict[str, Any],
     *,
+    provenance: OutboundProvenance,
     room_encrypted: bool,
     message_type: str,
     operation: str,
     transaction_id: str | None = None,
-    content_is_prepared: bool = False,
     write_allowed: Callable[[], bool] | None = None,
     sidecar_required: bool = False,
     transient_failure_recoverable: bool = False,
@@ -487,22 +513,46 @@ async def _send_resolved_message(
     prepared = await _prepare_matrix_message(
         client,
         room_id,
-        content,
+        stamped(content, provenance, event_type=message_type),
         room_encrypted=room_encrypted,
         operation=operation,
-        content_is_prepared=content_is_prepared,
         sidecar_required=sidecar_required,
     )
     if isinstance(prepared, MatrixDeliveryFailure):
         return prepared
-    content_sent = prepared.content
-    cache_bypass = prepared.cache_bypass
     emit_timing_event(
         "Matrix send timing",
         phase="prepare_finish",
         room_id=room_id,
         message_type=message_type,
     )
+    return await _deliver_prepared_message(
+        client,
+        room_id,
+        prepared,
+        room_encrypted=room_encrypted,
+        message_type=message_type,
+        operation=operation,
+        transaction_id=transaction_id,
+        write_allowed=write_allowed,
+        transient_failure_recoverable=transient_failure_recoverable,
+    )
+
+
+async def _deliver_prepared_message(
+    client: nio.AsyncClient,
+    room_id: str,
+    prepared: _PreparedMatrixMessage,
+    *,
+    room_encrypted: bool,
+    message_type: str,
+    operation: str,
+    transaction_id: str | None,
+    write_allowed: Callable[[], bool] | None,
+    transient_failure_recoverable: bool,
+) -> MatrixSendOutcome:
+    content_sent = prepared.content
+    cache_bypass = prepared.cache_bypass
     emit_timing_event(
         "Matrix send timing",
         phase="send_start",
@@ -583,6 +633,7 @@ async def send_message_result(
     room_id: str,
     content: dict[str, Any],
     *,
+    provenance: OutboundProvenance,
     message_type: str = "m.room.message",
     operation: str = "send_message",
     transaction_id: str | None = None,
@@ -594,6 +645,7 @@ async def send_message_result(
         client,
         room_id,
         content,
+        provenance=provenance,
         message_type=message_type,
         operation=operation,
         transaction_id=transaction_id,
@@ -902,6 +954,7 @@ async def _send_uploaded_media(
     mxc_uri: str,
     upload_payload: dict[str, Any],
     *,
+    provenance: OutboundProvenance,
     msgtype: str,
     body: str,
     filename: str | None,
@@ -925,6 +978,7 @@ async def _send_uploaded_media(
         client,
         room_id,
         content,
+        provenance=provenance,
         room_encrypted=encrypted_file is not None,
         message_type="m.room.message",
         operation="send_message",
@@ -936,6 +990,7 @@ async def send_file_message_outcome(
     room_id: str,
     file_path: str | Path,
     *,
+    provenance: OutboundProvenance,
     thread_id: str | None = None,
     latest_thread_event_id: str | None = None,
     filename: str | None = None,
@@ -973,6 +1028,7 @@ async def send_file_message_outcome(
         room_id,
         mxc_uri,
         upload_payload,
+        provenance=provenance,
         msgtype=msgtype,
         body=display_name,
         filename=display_name if msgtype == "m.file" else None,
@@ -987,6 +1043,7 @@ async def send_file_message(
     room_id: str,
     file_path: str | Path,
     *,
+    provenance: OutboundProvenance,
     thread_id: str | None = None,
     latest_thread_event_id: str | None = None,
     filename: str | None = None,
@@ -998,6 +1055,7 @@ async def send_file_message(
         client,
         room_id,
         file_path,
+        provenance=provenance,
         thread_id=thread_id,
         latest_thread_event_id=latest_thread_event_id,
         filename=filename,
@@ -1012,6 +1070,7 @@ async def send_runtime_encrypted_media_message(
     room_id: str,
     attachment: RuntimeEncryptedMediaAttachment,
     *,
+    provenance: OutboundProvenance,
     thread_id: str | None = None,
     caption: str | None = None,
     latest_thread_event_id: str | None = None,
@@ -1033,6 +1092,7 @@ async def send_runtime_encrypted_media_message(
         client,
         room_id,
         content,
+        provenance=provenance,
         operation="send_runtime_encrypted_media_message",
     )
     return delivered.event_id if delivered is not None else None
@@ -1043,6 +1103,7 @@ async def send_audio_message(
     room_id: str,
     audio_bytes: bytes,
     *,
+    provenance: OutboundProvenance,
     mimetype: str,
     filename: str = "voice-message.opus",
     caption: str | None = None,
@@ -1073,6 +1134,7 @@ async def send_audio_message(
         room_id,
         mxc_uri,
         upload_payload,
+        provenance=provenance,
         msgtype="m.audio",
         body=caption or filename,
         filename=filename if caption else None,
@@ -1124,6 +1186,7 @@ async def edit_message_outcome(
     new_content: dict[str, Any],
     new_text: str,
     *,
+    provenance: OutboundProvenance,
     extra_content: dict[str, Any] | None = None,
     transaction_id: str | None = None,
     transient_failure_recoverable: bool = False,
@@ -1140,6 +1203,7 @@ async def edit_message_outcome(
         client,
         room_id,
         edit_content,
+        provenance=provenance,
         operation="edit_message",
         transaction_id=transaction_id,
         transient_failure_recoverable=transient_failure_recoverable,
@@ -1153,6 +1217,7 @@ async def edit_message_result(
     new_content: dict[str, Any],
     new_text: str,
     *,
+    provenance: OutboundProvenance,
     extra_content: dict[str, Any] | None = None,
     transaction_id: str | None = None,
     transient_failure_recoverable: bool = False,
@@ -1164,6 +1229,7 @@ async def edit_message_result(
         event_id,
         new_content,
         new_text,
+        provenance=provenance,
         extra_content=extra_content,
         transaction_id=transaction_id,
         transient_failure_recoverable=transient_failure_recoverable,
@@ -1187,6 +1253,7 @@ __all__ = [
     "send_audio_message",
     "send_file_message",
     "send_file_message_outcome",
+    "send_frozen_outcome",
     "send_message_outcome",
     "send_message_result",
     "send_room_event_result",

@@ -91,6 +91,7 @@ from mindroom.matrix.client_delivery import (
     send_message_outcome,
 )
 from mindroom.matrix.conversation_reads import DeliveredResponse
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.message_target import MessageTarget
 from mindroom.reply_scope import ReplyRuntime
@@ -3045,7 +3046,7 @@ class TestAgentBot(AgentBotTestBase):
             async def defer(client: nio.AsyncClient, room_id: str, content: dict[str, Any], **kwargs: object) -> object:
                 if COMPACTIONS_CONTENT_KEY in content:
                     return MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "homeserver hiccup")
-                return await send_message_outcome(client, room_id, content, **kwargs)
+                return await send_message_outcome(client, room_id, content, **kwargs, provenance=SYSTEM_OUTPUT)
 
             with patch("mindroom.delivery_gateway.send_message_outcome", new=defer):
                 assert (await reply("$visible")).ending == Owed()

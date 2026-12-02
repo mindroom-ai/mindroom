@@ -18,9 +18,11 @@ from mindroom.durable_write import load_cached_override_records, write_override_
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_room_event_result
 from mindroom.matrix.message_builder import build_reaction_content
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.room_history_reads import find_response_event_ids_via_room_messages
 from mindroom.requester_identity import is_platform_administrator, resolve_human_requester_alias
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
+from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -238,6 +240,7 @@ async def _add_confirmation_reactions(
             room_id,
             "m.reaction",
             build_reaction_content(event_id, reaction_key),
+            provenance=TurnOutput(UNRESTRICTED),
             transaction_id=transaction_id,
             operation="add_config_confirmation_reaction",
         )

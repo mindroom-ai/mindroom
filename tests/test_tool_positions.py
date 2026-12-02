@@ -42,7 +42,7 @@ from mindroom.matrix.client_delivery import (
     build_edit_event_content,
     edit_message_result,
     prepare_message_content,
-    send_message_outcome,
+    send_frozen_outcome,
     send_message_result,
 )
 from mindroom.matrix.client_visible_messages import (
@@ -67,10 +67,12 @@ from mindroom.matrix.message_content import (
     extract_edit_body,
     resolve_event_source_content,
 )
+from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.room_history_reads import (
     find_outbox_delivery_event_id_via_room_messages,
     missing_outbox_delivery_copy_indices_via_room_messages,
 )
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.reply_presentation import Presentation
@@ -170,7 +172,7 @@ async def test_a_send_puts_the_fixture_wire_content_on_matrix(case: dict[str, An
     sent = _sent(case)
     client = _client()
 
-    delivered = await send_message_result(client, _ROOM, sent)
+    delivered = await send_message_result(client, _ROOM, sent, provenance=SYSTEM_OUTPUT)
 
     wire = _on_the_wire(client)
     if case["wire"] is None or not case.get("written", True):
@@ -227,7 +229,9 @@ async def test_an_edit_goes_out_with_the_fallback_of_its_converted_replacement(p
     replacement = _marked(f"{prefix}🔧 `shell` [1]\n\nAnswer.", [_SHELL])
     client = _client()
 
-    delivered = await edit_message_result(client, _ROOM, "$reply", replacement, replacement["body"])
+    delivered = await edit_message_result(
+        client, _ROOM, "$reply", replacement, replacement["body"], provenance=SYSTEM_OUTPUT
+    )
 
     edit = build_edit_event_content(event_id="$reply", new_content=replacement, new_text=replacement["body"])
     wire = _on_the_wire(client)
@@ -253,7 +257,7 @@ async def test_an_edit_that_mentions_an_agent_goes_out_without_markers_in_either
     )
     client = _client()
 
-    delivered = await edit_message_result(client, _ROOM, "$reply", replacement, text)
+    delivered = await edit_message_result(client, _ROOM, "$reply", replacement, text, provenance=SYSTEM_OUTPUT)
 
     wire = _on_the_wire(client)
     assert replacement["body"] == "Looking.\n\n🔧 `shell` [1]\n\nOver to @actual_calculator:localhost."
@@ -277,6 +281,7 @@ async def test_an_edit_bound_to_its_target_when_its_row_is_claimed_sends_no_mark
         client,
         _ROOM,
         matrix_delivery_payload("principal", "$turn", DeliveryStage.EDIT, replacement),
+        provenance=SYSTEM_OUTPUT,
     )
     assert isinstance(payload, dict)
     claimed = MatrixDelivery(
@@ -295,13 +300,12 @@ async def test_an_edit_bound_to_its_target_when_its_row_is_claimed_sends_no_mark
     )
     row = _reply_row_wire_content(claimed)
 
-    await send_message_outcome(
+    await send_frozen_outcome(
         client,
         _ROOM,
-        row,
+        FrozenContent(row),
         operation="edit_message",
         transaction_id="tx",
-        content_is_prepared=True,
     )
 
     wire = _on_the_wire(client)
@@ -441,7 +445,7 @@ async def test_a_canonical_streaming_reply_of_calls_alone_sends_thinking_placeho
     content = build_edit_event_content(event_id="$reply", new_content=built, new_text=body) if edit else built
     client = _client()
 
-    await send_message_result(client, _ROOM, content)
+    await send_message_result(client, _ROOM, content, provenance=SYSTEM_OUTPUT)
 
     wire = _on_the_wire(client)
     inner = wire["m.new_content"] if edit else wire
@@ -503,13 +507,12 @@ async def test_an_outbox_row_of_calls_alone_is_sent_with_its_markers_while_its_r
     sent = _reply_row_wire_content(claimed)
     client = _client()
 
-    await send_message_outcome(
+    await send_frozen_outcome(
         client,
         _ROOM,
-        sent,
+        FrozenContent(sent),
         operation="send_message" if row == "create" else "edit_message",
         transaction_id="tx",
-        content_is_prepared=True,
     )
 
     wire = _on_the_wire(client)
@@ -573,7 +576,7 @@ async def test_a_terminal_reply_of_calls_alone_is_sent_with_its_markers_in_its_t
     content = build_edit_event_content(event_id="$reply", new_content=built, new_text=body) if edit else built
     client = _client()
 
-    await send_message_result(client, _ROOM, content)
+    await send_message_result(client, _ROOM, content, provenance=SYSTEM_OUTPUT)
 
     wire = _on_the_wire(client)
     assert wire is content
@@ -605,7 +608,7 @@ async def test_a_non_canonical_streaming_reply_of_calls_alone_stays_version_2(ed
     content = build_edit_event_content(event_id="$reply", new_content=built, new_text=body) if edit else built
     client = _client()
 
-    await send_message_result(client, _ROOM, content)
+    await send_message_result(client, _ROOM, content, provenance=SYSTEM_OUTPUT)
 
     wire = _on_the_wire(client)
     assert wire is content
@@ -656,7 +659,7 @@ async def test_a_reply_whose_trace_has_an_entry_that_is_no_call_is_sent_as_it_is
     content = _marked(f"Before.\n\n🔧 `shell` [{index}]\n\nAfter.", events)
     client = _client()
 
-    assert await send_message_result(client, _ROOM, content) is not None
+    assert await send_message_result(client, _ROOM, content, provenance=SYSTEM_OUTPUT) is not None
 
     assert _on_the_wire(client) is content
     assert tool_markers_in_text(content) is content
@@ -712,7 +715,7 @@ async def test_a_message_too_large_for_one_event_strips_markers_from_its_preview
     upload = AsyncMock(return_value=upload_result)
 
     with patch("mindroom.matrix.large_messages.upload_json_sidecar", new=upload):
-        await send_message_result(client, _ROOM, content)
+        await send_message_result(client, _ROOM, content, provenance=SYSTEM_OUTPUT)
 
     preview = _on_the_wire(client)
     _assert_no_raw_markers_on_wire(preview)
@@ -744,7 +747,7 @@ async def test_a_large_terminal_edit_strips_markers_from_every_preview_layer_and
     upload = AsyncMock(return_value=upload_result)
 
     with patch("mindroom.matrix.large_messages.upload_json_sidecar", new=upload):
-        await edit_message_result(client, _ROOM, "$reply", replacement, replacement["body"])
+        await edit_message_result(client, _ROOM, "$reply", replacement, replacement["body"], provenance=SYSTEM_OUTPUT)
 
     preview = _on_the_wire(client)
     _assert_no_raw_markers_on_wire(preview)
@@ -778,7 +781,7 @@ async def test_a_large_nonterminal_streaming_edit_strips_markers_from_every_prev
     upload = AsyncMock(return_value=upload_result)
 
     with patch("mindroom.matrix.large_messages.upload_json_sidecar", new=upload):
-        await edit_message_result(client, _ROOM, "$reply", replacement, replacement["body"])
+        await edit_message_result(client, _ROOM, "$reply", replacement, replacement["body"], provenance=SYSTEM_OUTPUT)
 
     preview = _on_the_wire(client)
     _assert_no_raw_markers_on_wire(preview)
@@ -820,7 +823,7 @@ async def test_an_oversized_streaming_edit_of_calls_alone_says_thinking_only_ove
     upload = AsyncMock(return_value=upload_result)
 
     with patch("mindroom.matrix.large_messages.upload_json_sidecar", new=upload):
-        await edit_message_result(client, _ROOM, "$reply", replacement, replacement["body"])
+        await edit_message_result(client, _ROOM, "$reply", replacement, replacement["body"], provenance=SYSTEM_OUTPUT)
 
     preview = _on_the_wire(client)
     assert upload.await_args.args[2] == edit
@@ -884,7 +887,7 @@ async def test_an_edit_that_only_fits_without_its_markers_is_sized_with_them() -
         patch("mindroom.matrix.large_messages.EDIT_MESSAGE_SIZE_LIMIT", (marked + sent) // 2),
         patch("mindroom.matrix.large_messages.upload_json_sidecar", new=upload),
     ):
-        await edit_message_result(client, _ROOM, "$reply", replacement, replacement["body"])
+        await edit_message_result(client, _ROOM, "$reply", replacement, replacement["body"], provenance=SYSTEM_OUTPUT)
 
     preview = _on_the_wire(client)
     assert upload.await_args.args[2] == edit
@@ -1020,7 +1023,7 @@ async def test_a_read_puts_markers_back_for_just_the_accounts_a_send_takes_them_
     async def sends_without_markers(sender: str) -> bool:
         client = _client()
         client.user_id = sender
-        await send_message_result(client, _ROOM, sent)
+        await send_message_result(client, _ROOM, sent, provenance=SYSTEM_OUTPUT)
         return _on_the_wire(client) == wire
 
     async def read(sender: str) -> list[object]:
@@ -1211,7 +1214,7 @@ async def test_only_an_account_mindroom_chat_takes_for_an_agent_sends_its_reply_
     client = _client()
     client.user_id = user_id
 
-    await send_message_result(client, _ROOM, sent)
+    await send_message_result(client, _ROOM, sent, provenance=SYSTEM_OUTPUT)
 
     wire = _on_the_wire(client)
     assert (wire == _wire(case)) is markers_leave
@@ -1225,7 +1228,7 @@ async def test_recovery_finds_in_the_room_the_reply_an_earlier_device_sent(edit:
     sent = _sent(_case(_BETWEEN))
     frozen = build_edit_event_content(event_id="$reply", new_content=sent, new_text=sent["body"]) if edit else sent
     client = _client()
-    await send_message_outcome(client, _ROOM, frozen, transaction_id="tx", content_is_prepared=True)
+    await send_frozen_outcome(client, _ROOM, FrozenContent(frozen), transaction_id="tx")
     wire = _on_the_wire(client)
     assert wire != frozen
     in_room = nio.RoomMessage.parse_event(_event(wire, "$sent"))
@@ -1321,7 +1324,7 @@ async def test_an_edit_whose_fallback_has_no_html_is_sent_as_it_is() -> None:
     }
     client = _client()
 
-    await send_message_result(client, _ROOM, edit)
+    await send_message_result(client, _ROOM, edit, provenance=SYSTEM_OUTPUT)
 
     assert _on_the_wire(client) == edit
 

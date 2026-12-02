@@ -11,7 +11,6 @@ import nio
 
 from mindroom.attachments.storage import AttachmentRecord
 from mindroom.constants import (
-    ACTING_REQUESTER_KEY,
     ATTACHMENT_IDS_KEY,
     ORIGINAL_SENDER_KEY,
     SKIP_MENTIONS_KEY,
@@ -41,12 +40,12 @@ from mindroom.matrix.guarded_rooms import allowed_send
 from mindroom.matrix.inline_media import strip_inline_media_from_content
 from mindroom.matrix.mentions import room_message_formatter
 from mindroom.matrix.message_builder import build_reaction_content
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import with_fork_prefix
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import set_initial_thread_summary
 from mindroom.tool_system.events import body_without_tool_markers, has_tool_trace, strip_visible_tool_markers
-from mindroom.turn_restrictions import turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -206,7 +205,8 @@ class MatrixMessageOperations:
             thread_id=thread_id,
             known_latest_thread_event_id=known_latest_thread_event_id,
         )
-        extra_content: dict[str, Any] = turn_restrictions_extra_content(context.turn_restrictions, derived=True)
+        extra_content: dict[str, Any] = {}
+        acting_requester = None
         if recipient_user_id is None:
             extra_content[SKIP_MENTIONS_KEY] = True
         else:
@@ -220,7 +220,7 @@ class MatrixMessageOperations:
                 extra_content[SOURCE_KIND_KEY] = TRUSTED_INTERNAL_RELAY_SOURCE_KIND
             elif context.requester_id in context.config.bot_accounts:
                 # Name a bot-account requester the way ordinary agent replies do, so the recipient checks its access.
-                extra_content[ACTING_REQUESTER_KEY] = context.requester_id
+                acting_requester = context.requester_id
         if attachment_ids:
             extra_content[ATTACHMENT_IDS_KEY] = attachment_ids
         content = room_message_formatter(context.client, room_id, context.config, context.runtime_paths)(
@@ -233,9 +233,11 @@ class MatrixMessageOperations:
             # Formatting also finds names in quoted task text. Only the explicit
             # recipient should dispatch, regardless of those incidental mentions.
             content["m.mentions"] = {"user_ids": [recipient_user_id]}
+        provenance = TurnOutput(context.turn_restrictions, acting_requester=acting_requester)
         if send_claim is not None:
             await send_claim.prepare(
                 content,
+                provenance=provenance,
                 recipient=recipient_name,
                 recipient_user_id=recipient_user_id,
                 thread_id=thread_id,
@@ -244,7 +246,7 @@ class MatrixMessageOperations:
             )
             event_id, _ = await send_claim.deliver()
             return event_id
-        delivered = await send_message_result(context.client, room_id, content)
+        delivered = await send_message_result(context.client, room_id, content, provenance=provenance)
         return delivered.event_id if delivered is not None else None
 
     async def _send_message_attachments(
@@ -546,6 +548,7 @@ class MatrixMessageOperations:
                 room_id,
                 "m.reaction",
                 build_reaction_content(event_id, reaction),
+                provenance=TurnOutput(context.turn_restrictions),
                 operation="matrix_message_react",
             )
         if isinstance(response, nio.RoomSendResponse):
@@ -717,7 +720,6 @@ class MatrixMessageOperations:
             formatted_text = contact_verdict.text
         content = room_message_formatter(context.client, room_id, context.config, context.runtime_paths)(
             formatted_text,
-            extra_content=turn_restrictions_extra_content(context.turn_restrictions, derived=True) or None,
         )
         with _policy_approved(contact_verdict):
             delivered = await edit_message_result(
@@ -726,6 +728,7 @@ class MatrixMessageOperations:
                 event_id,
                 content,
                 formatted_text,
+                provenance=TurnOutput(context.turn_restrictions),
             )
         if delivered is None:
             return self._result(

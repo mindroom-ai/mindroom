@@ -26,10 +26,13 @@ from mindroom.matrix.client_delivery import (
     edit_message_result,
     prepare_message_content,
     resolve_room_encryption_outcome,
+    send_frozen_outcome,
     send_message_outcome,
     send_message_result,
 )
 from mindroom.matrix.large_messages import _MATRIX_EVENT_HARD_LIMIT, _calculate_delivery_event_size
+from mindroom.matrix.provenance import FrozenContent
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -62,7 +65,12 @@ async def test_delivery_exception_logs_only_the_safe_innermost_site() -> None:
     client.rooms[room_id] = nio.MatrixRoom(room_id, client.user_id)
     try:
         with capture_logs() as logs:
-            outcome = await send_message_outcome(client, room_id, {"body": "hello", "msgtype": "m.text"})
+            outcome = await send_message_outcome(
+                client,
+                room_id,
+                {"body": "hello", "msgtype": "m.text"},
+                provenance=SYSTEM_OUTPUT,
+            )
     finally:
         await client.close()
 
@@ -77,7 +85,12 @@ async def test_send_message_result_ignores_unverified_devices() -> None:
     """Bots cannot interactively verify devices, so delivery always ignores device trust."""
     client = _mock_client()
 
-    await send_message_result(client, "!room:localhost", {"body": "hello", "msgtype": "m.text"})
+    await send_message_result(
+        client,
+        "!room:localhost",
+        {"body": "hello", "msgtype": "m.text"},
+        provenance=SYSTEM_OUTPUT,
+    )
 
     assert client.room_send.await_args.kwargs["ignore_unverified_devices"] is True
 
@@ -88,8 +101,14 @@ async def test_send_message_result_forwards_explicit_event_type_and_defaults_to_
     client = _mock_client()
     content = {"body": "scheduled trigger", "msgtype": "m.text"}
 
-    await send_message_result(client, "!room:localhost", content, message_type="io.mindroom.scheduled.trigger")
-    await send_message_result(client, "!room:localhost", content)
+    await send_message_result(
+        client,
+        "!room:localhost",
+        content,
+        message_type="io.mindroom.scheduled.trigger",
+        provenance=SYSTEM_OUTPUT,
+    )
+    await send_message_result(client, "!room:localhost", content, provenance=SYSTEM_OUTPUT)
 
     assert client.room_send.await_args_list[0].kwargs["message_type"] == "io.mindroom.scheduled.trigger"
     assert client.room_send.await_args_list[1].kwargs["message_type"] == "m.room.message"
@@ -100,7 +119,12 @@ async def test_send_message_result_ignores_unverified_devices_in_encrypted_room(
     """Encrypted-room sends must not be blocked by nio's device-trust checks."""
     client = _mock_client(encrypted=True)
 
-    await send_message_result(client, "!room:localhost", {"body": "hello", "msgtype": "m.text"})
+    await send_message_result(
+        client,
+        "!room:localhost",
+        {"body": "hello", "msgtype": "m.text"},
+        provenance=SYSTEM_OUTPUT,
+    )
 
     assert client.room_send.await_args.kwargs["ignore_unverified_devices"] is True
 
@@ -111,7 +135,13 @@ async def test_a_hidden_route_sent_to_an_encrypted_room_keeps_its_event_type() -
     client = _mock_client(encrypted=True)
     content = {"io.mindroom.route": {"entity": "@mindroom_general:localhost", "event_ids": ["$question"]}}
 
-    delivered = await send_message_result(client, "!room:localhost", content, message_type="io.mindroom.route")
+    delivered = await send_message_result(
+        client,
+        "!room:localhost",
+        content,
+        message_type="io.mindroom.route",
+        provenance=SYSTEM_OUTPUT,
+    )
 
     assert delivered is not None
     sent = client.room_send.await_args.kwargs
@@ -358,7 +388,12 @@ async def test_send_message_outcome_maps_encryption_guard(monkeypatch: pytest.Mo
     monkeypatch.setattr(crypto, "ENCRYPTION_ENABLED", False)
     client = _mock_client(encrypted=True)
 
-    outcome = await send_message_outcome(client, "!room:localhost", {"body": "hello", "msgtype": "m.text"})
+    outcome = await send_message_outcome(
+        client,
+        "!room:localhost",
+        {"body": "hello", "msgtype": "m.text"},
+        provenance=SYSTEM_OUTPUT,
+    )
 
     assert isinstance(outcome, MatrixDeliveryFailure)
     assert outcome.kind is MatrixDeliveryFailureKind.ENCRYPTION_GUARD
@@ -370,7 +405,12 @@ async def test_send_message_outcome_supports_uncached_encrypted_room() -> None:
     """A remotely confirmed encrypted room can send before nio's room cache is populated."""
     client = _cache_bypass_client(encrypted=True)
 
-    outcome = await send_message_outcome(client, "!room:localhost", {"body": "hello", "msgtype": "m.text"})
+    outcome = await send_message_outcome(
+        client,
+        "!room:localhost",
+        {"body": "hello", "msgtype": "m.text"},
+        provenance=SYSTEM_OUTPUT,
+    )
 
     assert isinstance(outcome, DeliveredMatrixEvent)
     assert outcome.event_id == "$event:localhost"
@@ -381,7 +421,12 @@ async def test_send_message_outcome_maps_unknown_encryption_state() -> None:
     """An undeterminable room encryption state maps to the unknown-encryption-state kind."""
     client = _cache_bypass_client(encrypted=None)
 
-    outcome = await send_message_outcome(client, "!room:localhost", {"body": "hello", "msgtype": "m.text"})
+    outcome = await send_message_outcome(
+        client,
+        "!room:localhost",
+        {"body": "hello", "msgtype": "m.text"},
+        provenance=SYSTEM_OUTPUT,
+    )
 
     assert isinstance(outcome, MatrixDeliveryFailure)
     assert outcome.kind is MatrixDeliveryFailureKind.UNKNOWN_ENCRYPTION_STATE
@@ -394,7 +439,12 @@ async def test_send_message_outcome_maps_send_exception() -> None:
     client = _mock_client()
     client.room_send.side_effect = RuntimeError("boom")
 
-    outcome = await send_message_outcome(client, "!room:localhost", {"body": "hello", "msgtype": "m.text"})
+    outcome = await send_message_outcome(
+        client,
+        "!room:localhost",
+        {"body": "hello", "msgtype": "m.text"},
+        provenance=SYSTEM_OUTPUT,
+    )
 
     assert isinstance(outcome, MatrixDeliveryFailure)
     assert outcome.kind is MatrixDeliveryFailureKind.SEND_EXCEPTION
@@ -414,7 +464,7 @@ async def test_send_message_outcome_maps_an_unrepresentable_payload() -> None:
         "io.mindroom.required_metadata": "m" * 70_000,
     }
 
-    outcome = await send_message_outcome(client, "!room:localhost", content)
+    outcome = await send_message_outcome(client, "!room:localhost", content, provenance=SYSTEM_OUTPUT)
 
     assert isinstance(outcome, MatrixDeliveryFailure)
     assert outcome.kind is MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE
@@ -428,7 +478,7 @@ async def test_prepare_message_content_reports_a_local_sidecar_error_as_retryabl
     client.upload.side_effect = nio.LocalProtocolError("local transport detail")
     content = {"body": "x" * 70_000, "msgtype": "m.text"}
 
-    outcome = await prepare_message_content(client, "!room:localhost", content)
+    outcome = await prepare_message_content(client, "!room:localhost", content, provenance=SYSTEM_OUTPUT)
 
     assert outcome == MatrixDeliveryFailure(
         MatrixDeliveryFailureKind.SEND_EXCEPTION,
@@ -444,7 +494,12 @@ async def test_send_message_outcome_maps_unexpected_response() -> None:
     client = _mock_client()
     client.room_send.return_value = MagicMock(spec=nio.RoomSendError)
 
-    outcome = await send_message_outcome(client, "!room:localhost", {"body": "hello", "msgtype": "m.text"})
+    outcome = await send_message_outcome(
+        client,
+        "!room:localhost",
+        {"body": "hello", "msgtype": "m.text"},
+        provenance=SYSTEM_OUTPUT,
+    )
 
     assert isinstance(outcome, MatrixDeliveryFailure)
     assert outcome.kind is MatrixDeliveryFailureKind.UNEXPECTED_RESPONSE
@@ -460,11 +515,10 @@ async def test_send_message_outcome_maps_server_too_large_response() -> None:
         room_id="!room:localhost",
     )
 
-    outcome = await send_message_outcome(
+    outcome = await send_frozen_outcome(
         client,
         "!room:localhost",
-        {"body": "already prepared", "msgtype": "m.text"},
-        content_is_prepared=True,
+        FrozenContent({"body": "already prepared", "msgtype": "m.text"}),
     )
 
     assert outcome == MatrixDeliveryFailure(
@@ -483,11 +537,10 @@ async def test_send_message_outcome_keeps_other_server_refusals_retryable() -> N
         room_id="!room:localhost",
     )
 
-    outcome = await send_message_outcome(
+    outcome = await send_frozen_outcome(
         client,
         "!room:localhost",
-        {"body": "already prepared", "msgtype": "m.text"},
-        content_is_prepared=True,
+        FrozenContent({"body": "already prepared", "msgtype": "m.text"}),
     )
 
     assert isinstance(outcome, MatrixDeliveryFailure)
@@ -506,11 +559,10 @@ async def test_send_message_outcome_maps_a_homeserver_that_refuses_encryption(me
         room_id="!room:localhost",
     )
 
-    outcome = await send_message_outcome(
+    outcome = await send_frozen_outcome(
         client,
         "!room:localhost",
-        {"body": "already prepared", "msgtype": "m.text"},
-        content_is_prepared=True,
+        FrozenContent({"body": "already prepared", "msgtype": "m.text"}),
     )
 
     assert outcome == MatrixDeliveryFailure(MatrixDeliveryFailureKind.ENCRYPTION_REFUSED, message)
@@ -535,11 +587,10 @@ async def test_send_message_outcome_keeps_other_forbidden_sends_retryable(encryp
         room_id="!room:localhost",
     )
 
-    outcome = await send_message_outcome(
+    outcome = await send_frozen_outcome(
         client,
         "!room:localhost",
-        {"body": "already prepared", "msgtype": "m.text"},
-        content_is_prepared=True,
+        FrozenContent({"body": "already prepared", "msgtype": "m.text"}),
     )
 
     assert isinstance(outcome, MatrixDeliveryFailure)
@@ -552,7 +603,7 @@ async def test_send_message_outcome_success_returns_delivered_event() -> None:
     client = _mock_client(encrypted=True)
     content = {"body": "hello", "msgtype": "m.text"}
 
-    outcome = await send_message_outcome(client, "!room:localhost", content)
+    outcome = await send_message_outcome(client, "!room:localhost", content, provenance=SYSTEM_OUTPUT)
 
     assert isinstance(outcome, DeliveredMatrixEvent)
     assert outcome.event_id == "$event:localhost"
@@ -584,6 +635,7 @@ async def test_send_message_outcome_fits_for_encryption_enabled_during_sidecar_u
         client,
         "!room:localhost",
         {"body": "x" * 100_000, "msgtype": "m.text"},
+        provenance=SYSTEM_OUTPUT,
     )
 
     assert isinstance(outcome, DeliveredMatrixEvent)
@@ -641,6 +693,7 @@ async def test_uncached_room_encryption_enabled_during_upload_avoids_raw_send() 
         client,
         "!room:localhost",
         {"body": "x" * 100_000, "msgtype": "m.text"},
+        provenance=SYSTEM_OUTPUT,
     )
 
     assert outcome == MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "local delivery exception")
@@ -670,7 +723,12 @@ async def test_send_message_result_still_collapses_failures_to_none() -> None:
     client = _mock_client()
     client.room_send.side_effect = RuntimeError("boom")
 
-    delivered = await send_message_result(client, "!room:localhost", {"body": "hello", "msgtype": "m.text"})
+    delivered = await send_message_result(
+        client,
+        "!room:localhost",
+        {"body": "hello", "msgtype": "m.text"},
+        provenance=SYSTEM_OUTPUT,
+    )
 
     assert delivered is None
 
@@ -687,6 +745,7 @@ async def test_edit_message_result_still_collapses_failures_to_none() -> None:
         "$original",
         {"body": "updated", "msgtype": "m.text"},
         "updated",
+        provenance=SYSTEM_OUTPUT,
     )
 
     assert delivered is None
@@ -703,6 +762,7 @@ async def test_edit_message_outcome_success_returns_delivered_event() -> None:
         "$original",
         {"body": "updated", "msgtype": "m.text"},
         "updated",
+        provenance=SYSTEM_OUTPUT,
     )
 
     assert isinstance(outcome, DeliveredMatrixEvent)

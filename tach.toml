@@ -1603,6 +1603,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.event_journal",
     "mindroom.matrix.client_delivery",
+    "mindroom.matrix.provenance",
     "mindroom.matrix.room_history_reads",
     "mindroom.event_journal.matrix_delivery",
     "mindroom.approval.tool_approval",
@@ -1610,6 +1611,7 @@ depends_on = [
     "mindroom.matrix.message_builder",
     "mindroom.logging_config",
     "mindroom.matrix_identifiers",
+    "mindroom.turn_restrictions",
 ]
 visibility = ["mindroom.orchestrator"]
 
@@ -4050,9 +4052,10 @@ depends_on = [
     "mindroom.matrix.event_types",
     "mindroom.matrix.large_messages",
     "mindroom.matrix.message_builder",
+    "mindroom.matrix.provenance",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.store",
-    "mindroom.budgets.pricing", "mindroom.turn_restrictions",
+    "mindroom.budgets.pricing",
 ]
 
 [[interfaces]]
@@ -4250,6 +4253,7 @@ depends_on = [
     "mindroom.managed_room_notice",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.client_room_admin",
+    "mindroom.matrix.provenance",
     "mindroom.matrix.room_power",
     "mindroom.matrix.state",
     "mindroom.matrix_identifiers",
@@ -4263,6 +4267,7 @@ depends_on = [
     "mindroom.file_locks",
     "mindroom.logging_config",
     "mindroom.requester_identity",
+    "mindroom.turn_restrictions",
 ]
 visibility = [
     "mindroom.bot",
@@ -4298,11 +4303,13 @@ depends_on = [
     "mindroom.matrix.client_room_admin",
     "mindroom.matrix.invited_rooms_store",
     "mindroom.matrix.mentions",
+    "mindroom.matrix.provenance",
     "mindroom.matrix.rooms",
     "mindroom.runtime_protocols",
     "mindroom.thread_summary.notices",
     "mindroom.background_tasks",
     "mindroom.message_target",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -4326,6 +4333,7 @@ depends_on = [
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.inline_media",
     "mindroom.matrix.media",
+    "mindroom.matrix.provenance",
     "mindroom.matrix.runtime_media",
     "mindroom.media_delivery",
     "mindroom.path_confinement",
@@ -4335,7 +4343,7 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.sandbox_proxy",
     "mindroom.tool_system.tool_function",
-    "mindroom.attachments.storage", "mindroom.turn_restrictions",
+    "mindroom.attachments.storage",
 ]
 
 [[modules]]
@@ -4350,6 +4358,7 @@ depends_on = [
     "mindroom.matrix.large_messages",
     "mindroom.matrix.message_builder",
     "mindroom.matrix.message_content",
+    "mindroom.matrix.provenance",
     "mindroom.path_confinement",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.runtime_context",
@@ -4397,6 +4406,7 @@ visibility = ["mindroom.custom_tools.matrix_user", "mindroom.custom_tools.matrix
 path = "mindroom.custom_tools.matrix_user_writes"
 depends_on = [
     "mindroom.entity_resolution",
+    "mindroom.matrix.provenance",
     "mindroom.matrix.room_membership",
     "mindroom.constants",
     "mindroom.custom_tools.attachments",
@@ -4461,11 +4471,12 @@ depends_on = [
     "mindroom.custom_tools.matrix_helpers",
     "mindroom.custom_tools.tool_payloads",
     "mindroom.matrix.client_delivery",
+    "mindroom.matrix.provenance",
     "mindroom.matrix.voice_message",
     "mindroom.tool_system.authoring",
     "mindroom.logging_config",
     "mindroom.model_defaults",
-    "mindroom.voice.openai_realtime_speech", "mindroom.turn_restrictions",
+    "mindroom.voice.openai_realtime_speech",
 ]
 
 [[modules]]
@@ -4484,6 +4495,7 @@ depends_on = [
     "mindroom.matrix.inline_media",
     "mindroom.matrix.mentions",
     "mindroom.matrix.message_builder",
+    "mindroom.matrix.provenance",
     "mindroom.matrix.thread_fork_access",
     "mindroom.matrix.thread_forks",
     "mindroom.thread_summary.notices",
@@ -4491,7 +4503,7 @@ depends_on = [
     "mindroom.attachments.storage",
     "mindroom.dispatch_source",
     "mindroom.logging_config",
-    "mindroom.requester_identity", "mindroom.turn_restrictions",
+    "mindroom.requester_identity",
 ]
 visibility = [
     "mindroom.custom_tools.matrix_message",
@@ -4527,6 +4539,7 @@ depends_on = [
     "mindroom.custom_tools.tool_payloads",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.message_builder",
+    "mindroom.matrix.provenance",
     "mindroom.tool_system.authoring",
     "mindroom.dispatch_source",
     "mindroom.requester_identity",
@@ -4547,6 +4560,7 @@ depends_on = [
     "mindroom.matrix.media",
     "mindroom.matrix.member_display_names",
     "mindroom.matrix.message_builder",
+    "mindroom.matrix.provenance",
     "mindroom.matrix.sidecar_content",
     "mindroom.thread_tags",
     "mindroom.tool_system.authoring",
@@ -4618,6 +4632,7 @@ depends_on = [
     "mindroom.ai_run_metadata",
     "mindroom.cancellation",
     "mindroom.failure_text",
+    "mindroom.matrix.provenance",
     "mindroom.response_lifecycle",
     "mindroom.constants",
     "mindroom.event_journal",
@@ -6737,6 +6752,8 @@ depends_on = [
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.message_builder",
     "mindroom.logging_config",
+    "mindroom.matrix.provenance",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -6746,17 +6763,19 @@ depends_on = [
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.message_builder",
     "mindroom.logging_config",
+    "mindroom.matrix.provenance",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
 path = "mindroom.custom_tools.matrix_api"
 depends_on = [
-    "mindroom.constants",
     "mindroom.custom_tools.attachment_helpers",
     "mindroom.custom_tools.matrix_helpers",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.client_room_admin",
     "mindroom.matrix.inline_media",
+    "mindroom.matrix.provenance",
     "mindroom.matrix.reserved_content",
     "mindroom.matrix.thread_mutation_impact",
     "mindroom.tool_system.authoring",
@@ -6766,7 +6785,7 @@ depends_on = [
     "mindroom.custom_tools.tool_payloads",
     "mindroom.tools.native_helpers",
     "mindroom.logging_config",
-    "mindroom.requester_identity", "mindroom.turn_restrictions",
+    "mindroom.requester_identity",
 ]
 
 [[modules]]
@@ -6809,6 +6828,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.matrix.guarded_rooms",
     "mindroom.matrix.inline_media",
+    "mindroom.matrix.provenance",
     "mindroom.matrix_identifiers",
     "mindroom.tool_system.events",
     "mindroom.matrix.state_failures",
@@ -6950,6 +6970,8 @@ depends_on = [
     "mindroom.matrix.event_info",
     "mindroom.matrix.message_builder",
     "mindroom.logging_config",
+    "mindroom.matrix.provenance",
+    "mindroom.turn_restrictions",
 ]
 visibility = [
     "mindroom.api.main",
@@ -7141,12 +7163,14 @@ depends_on = [
     "mindroom.email_invites.policy",
     "mindroom.email_invites.store",
     "mindroom.matrix.client_delivery",
+    "mindroom.matrix.provenance",
     "mindroom.mcp_gateway.admission",
     "mindroom.matrix.state_failures",
     "mindroom.matrix.joined_members",
     "mindroom.matrix.message_builder",
     "mindroom.logging_config",
     "mindroom.requester_identity",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -7837,6 +7861,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.matrix_rtc.call_manager"
 depends_on = [
+    "mindroom.matrix.provenance",
     "mindroom.matrix_rtc.audio_process",
     "mindroom.matrix_rtc.call_backends",
     "mindroom.matrix.room_membership",
@@ -7864,6 +7889,7 @@ depends_on = [
     "mindroom.message_target",
     "mindroom.session_ids",
     "mindroom.timing",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -7941,6 +7967,8 @@ depends_on = [
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.message_builder",
     "mindroom.logging_config",
+    "mindroom.matrix.provenance",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -8520,6 +8548,7 @@ visibility = [
 [[modules]]
 path = "mindroom.commands.config_confirmation"
 depends_on = [
+    "mindroom.matrix.provenance",
     "mindroom.matrix.room_history_reads",
     "mindroom.commands.config_commands",
     "mindroom.constants",
@@ -8530,6 +8559,7 @@ depends_on = [
     "mindroom.durable_write",
     "mindroom.logging_config",
     "mindroom.requester_identity",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -8746,6 +8776,8 @@ depends_on = [
     "mindroom.matrix.client_delivery",
     "mindroom.constants",
     "mindroom.hooks",
+    "mindroom.matrix.provenance",
+    "mindroom.matrix.source_provenance",
     "mindroom.scheduling.recurring_schedule",
     "mindroom.failure_text",
     "mindroom.matrix.mentions",
@@ -9187,6 +9219,7 @@ depends_on = [
     "mindroom.active_runs",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.message_builder",
+    "mindroom.matrix.provenance",
     "mindroom.matrix_openid",
     "mindroom.origins",
     "mindroom.reply_scope",
@@ -9676,10 +9709,12 @@ depends_on = [
     "mindroom.constants",
     "mindroom.entity_resolution",
     "mindroom.matrix.client_delivery",
+    "mindroom.matrix.provenance",
     "mindroom.thread_summary.schedule",
     "mindroom.thread_summary.state",
     "mindroom.matrix.message_builder",
     "mindroom.logging_config",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -9714,6 +9749,7 @@ visibility = ["mindroom.streaming"]
 [[modules]]
 path = "mindroom.streaming"
 depends_on = [
+    "mindroom.matrix.provenance",
     "mindroom.matrix.room_membership",
     "mindroom.ai_run_metadata",
     "mindroom.constants",
@@ -9737,6 +9773,7 @@ depends_on = [
     "mindroom.final_delivery",
     "mindroom.logging_config",
     "mindroom.timing",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -9765,6 +9802,7 @@ depends_on = [
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.mentions",
     "mindroom.dispatch_source",
+    "mindroom.matrix.source_provenance",
 ]
 
 [[modules]]
@@ -10998,6 +11036,24 @@ visibility = [
 expose = ["single_attempt_transport"]
 from = ["mindroom.matrix.client_session"]
 visibility = ["mindroom.matrix.large_messages"]
+
+[[interfaces]]
+expose = ["OutboundProvenance", "PROVENANCE_CONTENT_KEYS", "TurnOutput", "stamped"]
+from = ["mindroom.matrix.provenance"]
+
+[[interfaces]]
+expose = ["FrozenContent"]
+from = ["mindroom.matrix.provenance"]
+visibility = ["mindroom.custom_tools.matrix_message_idempotency", "mindroom.delivery_gateway", "mindroom.matrix.client_delivery", "mindroom.scheduling.executor"]
+
+[[interfaces]]
+expose = ["SYSTEM_OUTPUT", "TurnSource"]
+from = ["mindroom.matrix.source_provenance"]
+
+[[interfaces]]
+expose = ["send_frozen_outcome"]
+from = ["mindroom.matrix.client_delivery"]
+visibility = ["mindroom.custom_tools.matrix_message_idempotency", "mindroom.delivery_gateway", "mindroom.scheduling.executor"]
 
 [[interfaces]]
 expose = [
@@ -13833,6 +13889,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.durable_write",
     "mindroom.file_locks",
+    "mindroom.matrix.provenance",
     "mindroom.requester_identity",
 ]
 visibility = [
@@ -14121,6 +14178,7 @@ depends_on = [
     "mindroom.delegation.parent_updates",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.contacts.parties",
+    "mindroom.matrix.provenance",
     "mindroom.tool_system.catalog",
     "mindroom.contacts.turns",
     "mindroom.tool_jobs.approvals",
@@ -14150,7 +14208,7 @@ depends_on = [
     "mindroom.authorization",
     "mindroom.logging_config",
     "mindroom.message_target",
-    "mindroom.requester_identity", "mindroom.turn_restrictions",
+    "mindroom.requester_identity",
 ]
 visibility = [
     "mindroom.orchestrator",
@@ -15378,6 +15436,7 @@ visibility = ["mindroom.skill_learning.runner"]
 path = "mindroom.skill_learning.runner"
 depends_on = [
     "mindroom.llm",
+    "mindroom.matrix.provenance",
     "mindroom.session_storage.agent_storage",
     "mindroom.constants",
     "mindroom.matrix.client_delivery",
@@ -15390,6 +15449,7 @@ depends_on = [
     "mindroom.matrix.message_builder",
     "mindroom.background_tasks",
     "mindroom.logging_config",
+    "mindroom.turn_restrictions",
 ]
 visibility = ["mindroom.orchestrator"]
 
@@ -15871,7 +15931,9 @@ depends_on = [
     "mindroom.matrix.message_builder",
     "mindroom.background_tasks",
     "mindroom.logging_config",
+    "mindroom.matrix.provenance",
     "mindroom.requester_identity",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -15975,8 +16037,10 @@ depends_on = [
     "mindroom.constants",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.message_builder",
+    "mindroom.matrix.provenance",
     "mindroom.matrix.room_power",
     "mindroom.logging_config",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -18465,7 +18529,7 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.matrix.source_provenance"
 depends_on = ["mindroom.turn_restrictions"]
-visibility = []
+visibility = ["mindroom.hooks.sender", "mindroom.scheduling.executor"]
 
 [[modules]]
 path = "mindroom.matrix.utf16"

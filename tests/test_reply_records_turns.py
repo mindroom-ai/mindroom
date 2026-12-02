@@ -48,6 +48,7 @@ from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.media import Image
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind, send_message_outcome
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.mid_turn import MidTurnGate
 from mindroom.participation import ParticipationDecision
@@ -1230,7 +1231,7 @@ async def test_an_edit_before_the_create_is_acknowledged_regenerates_the_event_i
     async def slow_homeserver(*args: object, **kwargs: object) -> object:
         sending.set()
         await acknowledged.wait()
-        return await send_message_outcome(*args, **kwargs)
+        return await send_message_outcome(*args, **kwargs, provenance=SYSTEM_OUTPUT)
 
     async def stream(*_args: object, **_kwargs: object) -> AsyncIterator[str]:
         yield "Original answer."

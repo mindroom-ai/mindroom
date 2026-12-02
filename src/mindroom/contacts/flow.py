@@ -59,7 +59,9 @@ from mindroom.matrix.client_room_admin import (
     kick_from_room,
 )
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.requester_identity import resolve_human_requester_alias
+from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -241,7 +243,13 @@ async def post_request_notice(actor: ContactActor, record: ContactRecord) -> Con
         _notice_body(config, paths, record),
         extra_content={"msgtype": "m.notice", SKIP_MENTIONS_KEY: True, CONVERSATION_CONTENT_KEY: True},
     )
-    delivered = await send_message_result(client, room_id, content, transaction_id=f"contact-request-{record.id}")
+    delivered = await send_message_result(
+        client,
+        room_id,
+        content,
+        provenance=TurnOutput(UNRESTRICTED),
+        transaction_id=f"contact-request-{record.id}",
+    )
     if delivered is None:
         msg = f"The request to {record.target.id} could not be posted to its owner's personal room; ask again to retry"
         raise ValueError(msg)
@@ -535,7 +543,7 @@ async def post_in_thread(
             latest_thread_event_id=latest_thread_event_id,
             extra_content={SKIP_MENTIONS_KEY: True, "m.mentions": {}},
         )
-        sent = await send_message_result(bot.client, room_id, content)
+        sent = await send_message_result(bot.client, room_id, content, provenance=TurnOutput(UNRESTRICTED))
     if sent is None:
         logger.warning("contact_thread_post_failed", contact_id=record.id, agent_name=agent_name, room_id=room_id)
 

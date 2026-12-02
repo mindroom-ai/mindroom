@@ -18,13 +18,15 @@ from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.custom_tools.attachment_helpers import requester_joined_target_room
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.file_locks import async_exclusive_file_lock
-from mindroom.matrix.client_delivery import DeliveredMatrixEvent, prepare_message_content, send_message_outcome
+from mindroom.matrix.client_delivery import DeliveredMatrixEvent, prepare_message_content, send_frozen_outcome
+from mindroom.matrix.provenance import FrozenContent
 from mindroom.requester_identity import resolve_human_requester_alias
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.matrix.provenance import TurnOutput
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 _RETENTION_SECONDS = 8 * 86400
@@ -167,6 +169,7 @@ class MatrixMessageSendClaim:
         self,
         content: dict[str, Any],
         *,
+        provenance: TurnOutput,
         recipient: str | None,
         recipient_user_id: str | None,
         thread_id: str | None,
@@ -176,7 +179,7 @@ class MatrixMessageSendClaim:
         """Persist exactly the payload Matrix will receive before attempting delivery."""
         context = self.context
         assert context.client.device_id is not None
-        prepared = await prepare_message_content(context.client, self.state.scope[2], content)
+        prepared = await prepare_message_content(context.client, self.state.scope[2], content, provenance=provenance)
         if not isinstance(prepared, dict):
             msg = "Matrix message could not be prepared; retry with the same idempotency_key."
             raise MatrixMessageIdempotencyError(msg)
@@ -210,12 +213,11 @@ class MatrixMessageSendClaim:
             # succeeded. Reaffirm its transaction before any transport attempt.
             await run_blocking_until_complete(_write, self.path, self.state)
             assert intent.payload is not None
-            outcome = await send_message_outcome(
+            outcome = await send_frozen_outcome(
                 self.context.client,
                 self.state.scope[2],
-                intent.payload,
+                FrozenContent(intent.payload),
                 transaction_id=intent.transaction_id,
-                content_is_prepared=True,
             )
             if not isinstance(outcome, DeliveredMatrixEvent):
                 msg = "Matrix delivery is unconfirmed; retry with the same idempotency_key."
