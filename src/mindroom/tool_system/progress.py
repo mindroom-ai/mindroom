@@ -93,12 +93,11 @@ def cap_report(text: str) -> str:
 def report_tool_progress(text: str) -> None:
     """Report the call's latest progress, replacing the previous report; nothing happens when nobody listens.
 
-    Listeners receive the report's latest characters unmasked; one that shows them masks credentials before it cuts
-    them, as ``shown_progress`` does.
+    Progress filters see the whole report before listeners receive its bounded tail.
     """
     reporter = _REPORTER.get()
     if reporter is not None:
-        reporter(cap_report(text))
+        reporter(text)
 
 
 @contextmanager
@@ -125,9 +124,10 @@ def tool_progress_reporter(reporter: Callable[[str], None], *, forward: bool = F
     shadowed = _REPORTER.get() if forward else None
 
     def report(text: str) -> None:
-        reporter(text)
+        bounded = cap_report(text)
+        reporter(bounded)
         if shadowed is not None:
-            shadowed(text)
+            shadowed(bounded)
 
     token = _REPORTER.set(report)
     try:

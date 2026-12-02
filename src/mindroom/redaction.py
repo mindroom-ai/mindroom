@@ -765,9 +765,9 @@ def _redact_sensitive_text(value: str, *, max_length: int | None, prose: bool = 
         redacted = _BEARER_TOKEN_PATTERN.sub(redact_phrase_token, redacted)
     if has_api_key_message:
         redacted = _API_KEY_MESSAGE_PATTERN.sub(redact_phrase_token, redacted)
+    redacted = redact_agent_cli_tokens(redacted)
     if has_token:
         redacted = _TOKEN_LIKE_PATTERN.sub(redact_token, redacted)
-    redacted = redact_agent_cli_tokens(redacted)
     if has_assignment:
         redacted = _redact_secret_assignments(redacted)
     if has_password_option:

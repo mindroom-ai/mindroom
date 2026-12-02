@@ -1620,6 +1620,28 @@ async def test_a_later_reply_masks_cli_credentials_read_from_a_file(tmp_path: Pa
 
 
 @pytest.mark.asyncio
+async def test_tool_progress_masks_a_cli_bearer_before_capping_the_report() -> None:
+    """Neither the primary nor forwarded listener receives a clipped piece of the bearer."""
+    bearer = "mrcli_" + "A" * 43
+    lead = "older output\n" * 800
+    tail = "\n" + "x" * 7979  # Capping the raw report would leave 20 characters of the bearer.
+
+    async def noisy_tool() -> str:
+        report_tool_progress(lead + bearer + tail)
+        return "done"
+
+    bridge = tool_policy(HookRegistry.empty())
+    outer: list[str] = []
+    inner: list[str] = []
+    with tool_progress_reporter(outer.append), tool_progress_reporter(inner.append, forward=True):
+        await bridge("noisy_tool", noisy_tool, {})
+
+    expected = [(lead + REDACTED + tail)[-8000:]]
+    assert inner == expected
+    assert outer == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("given", [True, False], ids=["temporary-secret", "cli-bearer"])
 async def test_chained_tool_errors_are_masked_in_the_durable_traceback(
     tmp_path: Path,

@@ -51,6 +51,12 @@ def test_agent_cli_secrets_are_redacted_without_a_bound_turn(name: str, prefix: 
     assert redact_sensitive_data(f"W{capability}.txt", token_placeholders={}) == "W⟦secret-1⟧.txt"
 
 
+def test_agent_cli_bearer_is_redacted_before_an_embedded_token_pattern() -> None:
+    """A token-like suffix must not leave the start of the CLI bearer visible."""
+    bearer = "mrcli_" + "A" * 20 + "_sk-" + "B" * 19
+    assert redact_sensitive_text(bearer) == REDACTED
+
+
 def test_redact_sensitive_data_redacts_nested_dicts_lists_and_header_variants() -> None:
     """Nested values and case-insensitive header spellings should be redacted."""
     payload = {
