@@ -1804,3 +1804,24 @@ async def test_legacy_poke_leaves_newer_actionable_work_eligible(tmp_path: Path)
     assert delivered["last_fingerprint"] != legacy["last_fingerprint"]
     assert delivered["last_delivered_at"] == now.timestamp()
     assert delivered["last_poke_event_id"] == "$event-recovered"
+
+
+@pytest.mark.asyncio
+async def test_legacy_poke_leaves_newly_unblocked_work_eligible(tmp_path: Path) -> None:
+    """Finishing the work in the old poke exposes its dependent even if the dependent itself was not edited."""
+    prerequisite = _item("prerequisite")
+    dependent = _item("dependent", depends_on=["prerequisite"])
+    _write_thread(tmp_path, "scope", items=[prerequisite, dependent])
+    key = '["code","!room:localhost","$thread"]'
+    (tmp_path / "poke_state.json").write_text(
+        json.dumps({"scopes": {key: {"last_poked_at": _NOW.timestamp(), "last_fingerprint": "old-prerequisite"}}}),
+        encoding="utf-8",
+    )
+    now = _NOW + timedelta(minutes=5)
+    prerequisite.update(status="done", updated_at=now.isoformat())
+    _write_thread(tmp_path, "scope", items=[prerequisite, dependent])
+    deps, _, sent = _deps(tmp_path, clock=lambda: now)
+
+    assert await scan_todo_pokes(TodoPokePolicy(), deps) == 1
+    assert "`dependent`" in sent[0][1]
+    assert "`prerequisite`" not in sent[0][1]

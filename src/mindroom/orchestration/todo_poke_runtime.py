@@ -173,7 +173,7 @@ class TodoPokeRuntimeCoordinator:
         room_id: str,
         thread_id: str | None,
         last_poke_event_id: str | None,
-        since_ts_ms: int | None = None,
+        since_ts_ms: int,
     ) -> ThreadHumanActivity | None:
         """Find admitted human activity and the previous poke without hydrating Matrix history."""
         agent_bot = self._agent_bot(assigned_agent)
@@ -217,7 +217,7 @@ class TodoPokeRuntimeCoordinator:
                         return ThreadHumanActivity(latest_human_cursor, poke_cursor)
 
                 next_cursor = page.next_cursor
-                if next_cursor is None or next_cursor == before or since_ts_ms is None:
+                if next_cursor is None or next_cursor == before:
                     break
                 # When the poke is still missing, allow a little server-clock skew around the local delivery time.
                 missing_poke = last_poke_event_id is not None and poke_cursor is None
