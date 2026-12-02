@@ -37,7 +37,7 @@ from mindroom.mcp.toolkit import mcp_server_manager_scope
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.response_turn import detached_turn_context
 from mindroom.script_runs.manager import ScriptRunManagerError
-from mindroom.tool_jobs.runtime import background_runtime_scope
+from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
 from mindroom.tool_system.placement import tool_placement

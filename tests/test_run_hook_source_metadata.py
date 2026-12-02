@@ -58,9 +58,11 @@ async def test_agent_turn_records_its_origin_in_run_metadata(
     intent: TurnIntent,
 ) -> None:
     """A stored run says which automation asked, if any, and whether MindRoom wrote its prompt, as a job follow-up."""
-    metadata = (await _turn(tmp_path, hook_source, intent)).matrix_run_metadata or {}
+    ctx = await _turn(tmp_path, hook_source, intent)
+    metadata = ctx.matrix_run_metadata or {}
     assert metadata.get(HOOK_SOURCE_RUN_METADATA_KEY) == hook_source
     assert metadata[TURN_INTENT_RUN_METADATA_KEY] == intent
+    assert ctx.prompt_meta.runtime_event == ("wake" if intent is TurnIntent.JOB_FOLLOW_UP else None)
 
 
 @pytest.mark.asyncio
@@ -103,6 +105,7 @@ async def test_team_turn_records_its_origin_in_run_metadata(
     metadata = ctx.matrix_run_metadata or {}
     assert metadata.get(HOOK_SOURCE_RUN_METADATA_KEY) == hook_source
     assert metadata[TURN_INTENT_RUN_METADATA_KEY] == intent
+    assert ctx.prompt_meta.runtime_event == ("wake" if intent is TurnIntent.JOB_FOLLOW_UP else None)
 
 
 @pytest.mark.asyncio

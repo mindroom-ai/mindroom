@@ -158,7 +158,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.media import MatrixMediaEvent
     from mindroom.room_settings import RoomSetting
     from mindroom.runtime_protocols import OrchestratorRuntime
-    from mindroom.tool_jobs.conversation import ConversationKey
+    from mindroom.tool_jobs.conversation_key import ConversationKey
 
     from .delivery_gateway import ResponseIdentity
     from .dispatch_callback_outcome import TurnDispatchOutcome
@@ -990,8 +990,12 @@ class AgentBot:
         return self._runtime_view.ingestion_quiesced
 
     def admission_fence(self) -> AbstractAsyncContextManager[None]:
-        """Reserve runtime-replacement admission for work done as this bot, refused once it stops accepting work."""
+        """Protect this bot's client from replacement, including for work already draining."""
         return self._runtime_view.admission_fence()
+
+    def new_work_admission_fence(self) -> AbstractAsyncContextManager[None]:
+        """Protect this bot's client from replacement and refuse work if it no longer accepts new work."""
+        return self._runtime_view.new_work_admission_fence()
 
     @property
     def _accepting_work(self) -> bool:
@@ -1001,7 +1005,7 @@ class AgentBot:
     @property
     def accepting_work(self) -> bool:
         """Return whether this generation still takes new work, which its removal, replacement, or shutdown ends."""
-        return self._accepting_work and not self.ingestion_quiesced
+        return self._runtime_view.accepting_work
 
     def create_owned_task(self, coro: Coroutine[object, object, None], *, name: str) -> asyncio.Task[None]:
         """Run work done as this bot outside its responses, in a task its stop waits for and then cancels.
@@ -1107,7 +1111,9 @@ class AgentBot:
             return any(
                 matches(job.owner.recipient, job.owner.room_id, job.owner.resolved_thread_id)
                 for job in runtime.live_jobs()
-            ) or any(matches(*key[:3]) for key in runtime.follow_up_candidate_revisions())
+            ) or any(
+                matches(key.recipient, key.room_id, key.thread_id) for key in runtime.follow_up_candidate_revisions()
+            )
 
         async def async_journal_blocked() -> bool:
             store = self.journal_principal()
@@ -1767,6 +1773,7 @@ class AgentBot:
             agent_reply_memberships=self._runtime_view.agent_reply_memberships,
             response_admission_gate=self._runtime_view.response_admission_gate,
             admission_fence=self._runtime_view.admission_fence,
+            is_accepting_work=lambda: self.accepting_work,
             policy_config_provider=self.orchestrator.effective_policy_config,
         )
 

@@ -10,6 +10,7 @@ tool, since its replay sends the prompt again; a run its user stopped, once a re
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -17,13 +18,14 @@ from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.agent_loop.tools import tool_result_message
 from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run
 from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, LEGACY_COST_ID, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
+from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_visibility import is_model_history_visible_run, run_in_scope
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import team_run_usage
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.store import source_event_ids, write_with_session_state
-from mindroom.session_storage.summary_rows import folded_tool_call_ids
+from mindroom.session_storage.summary_rows import folded_tool_call_ids, has_folded_wake
 from mindroom.usage.storage import carry_request_usage
 
 if TYPE_CHECKING:
@@ -225,11 +227,17 @@ def recover_stopped_run(
 
 
 class InterruptedTurn(NamedTuple):
-    """A turn's attempts that no answer links yet: their run ids, their usage by run id, their runs' stored metadata."""
+    """Unlinked attempts and their usage and metadata, and whether an attempt compacted the runtime wake."""
 
     attempts: list[str]
     usage: dict[str, RunMetrics]
     ran: dict[str, dict[str, Any] | None]
+    prompt_folded: bool = False
+
+
+async def wake_was_folded(store: ConversationStore, session_id: str, scope: HistoryScope, ids: Collection[str]) -> bool:
+    """Check the stored scope off the event loop before resuming a wake turn."""
+    return await asyncio.to_thread(has_folded_wake, store, session_id=session_id, scope_key=scope.key, event_ids=ids)
 
 
 def recover_interrupted_turn(
@@ -259,6 +267,7 @@ def recover_interrupted_turn(
     attempts: list[str] = []
     usage: list[Mapping[str, RunMetrics]] = []
     ran: dict[str, dict[str, Any] | None] = {}
+    prompt_folded = has_folded_wake(store, session_id=session_id, scope_key=scope.key, event_ids=event_ids)
     # The loaded session leaves out the runs a summary covers, so the turn's attempts are read from every stored run.
     runs = store.list_runs(session_id)
     for run in runs:
@@ -272,13 +281,14 @@ def recover_interrupted_turn(
             store.save_interrupted_record(session, replace(run, status=RunStatus.error, error=_CRASH_LOOP_ERROR))
         if MATRIX_RESPONSE_EVENT_ID_METADATA_KEY not in (run.metadata or {}):
             attempts.append(run.run_id)
+            prompt_folded = prompt_folded or stored_turn_input(run.messages).prompt_folded
             # A team run's stored member rows are the member runs its usage counts (``team_usage_runs``).
             members = [member for member in runs if member.parent_run_id == run.run_id]
             own = team_run_usage(run.metrics, (member.metrics for member in members))
             usage += [prior_usage_by_run(run.metadata), {} if own is None else {run.run_id: own}]
             ran.update({record.run_id: record.metadata for record in (run, *members)})
     spent = {run_id: used for run_id, used in merge_usage(*usage).items() if run_id != LEGACY_COST_ID}
-    return InterruptedTurn(attempts, spent, ran)
+    return InterruptedTurn(attempts, spent, ran, prompt_folded=prompt_folded)
 
 
 def link_response_event(store: ConversationStore, session_id: str, run_id: str, response_event_id: str) -> None:
@@ -306,4 +316,5 @@ __all__ = [
     "recover_interrupted_turn",
     "recover_stopped_run",
     "save_run_checkpoint",
+    "wake_was_folded",
 ]

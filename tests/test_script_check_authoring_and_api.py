@@ -60,7 +60,7 @@ from mindroom.script_runs.manager import ScriptRunManager
 from mindroom.script_runs.store import ScriptRunStore
 from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.tool_approval_grants import grant_operation
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
 from mindroom.tool_system.invocation import DETACHED_SESSION_ID, ToolCallContext, run_tool_call

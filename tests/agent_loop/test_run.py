@@ -12,6 +12,7 @@ import asyncio
 import json
 import time
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
@@ -23,15 +24,19 @@ from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
-from mindroom.history.request_messages import build_resume_request
-from mindroom.history.types import HistoryScope
+from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request, scope_history_messages
+from mindroom.history.storage import new_scope_session
+from mindroom.history.summary_message import compaction_summary_message, mark_summary_follows
+from mindroom.history.types import HistoryScope, ScopeSummary
 from mindroom.llm.errors import RateLimited
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, TextDelta, UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
+from mindroom.media_inputs import MediaInputs
 from mindroom.session_storage.agent_storage import create_agent_state_storage
+from mindroom.session_storage.store import persist_to
 from mindroom.tool_system.authoring import current_call
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT
@@ -1374,24 +1379,62 @@ def switch_thread_model(model_name: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_a_run_that_stopped_after_a_call_stores_no_turn_context() -> None:
-    """The attempt that continues the turn after a model switch replays this run and sends the turn context again."""
+@pytest.mark.parametrize("folded", [False, True], ids=["ordinary", "scope-folded"])
+async def test_a_run_that_stopped_after_a_call_keeps_only_the_scope_summary_stem(
+    tmp_path: Path,
+    *,
+    folded: bool,
+) -> None:
+    """A model switch drops ordinary context, but replay must preserve the scoped fold's request prefix."""
     model = ScriptedModel([calls(tool_call("switch_thread_model", "c-switch", model_name="opus"))])
     switch = toolkit(switch_thread_model, name="thread_model", stop_after_call=True)
+    [prompt] = _prompt()
+    standing = Message(role="user", content="standing context", is_turn_context=True)
+    summary = (
+        ScopeSummary(text="The earlier exchanges.", updated_at=datetime(2027, 1, 15, tzinfo=UTC)) if folded else None
+    )
+    rendered = [compaction_summary_message(summary.text, run_local=False)] if summary is not None else []
+    if folded:
+        mark_summary_follows(prompt)
+        mark_summary_follows(standing)
+    scope = HistoryScope(kind="agent", scope_id="code")
+    ctx = context()
+    store = create_agent_state_storage(scope.scope_id, tmp_path)
+    session = new_scope_session(session_id=ctx.session_id, scope=scope)
 
     _, record = await collect(
         run_agent(
             spec(model, switch),
-            [*_prompt(), Message(role="user", content="context", is_turn_context=True)],
-            ctx=context(),
-            persist=None,
+            [prompt, standing, *rendered],
+            ctx=ctx,
+            persist=persist_to(store, session),
             request_template=EMPTY_REQUEST,
         ),
     )
 
     assert record.status is RunStatus.completed
-    assert [message.role for message in record.messages] == ["system", "user", "assistant", "tool"]
-    assert all(not message.is_turn_context for message in record.messages)
+    [completed_switch] = record.tools or ()
+    assert completed_switch.stop_after_call
+    stored = store.get_run(record.run_id)
+    assert stored is not None
+    assert [message.id for message in stored.messages if message.is_turn_context] == ([standing.id] if folded else [])
+    history = scope_history_messages(
+        [stored],
+        scope=scope,
+        num_history_runs=None,
+        num_history_messages=20,
+        max_tool_calls_from_history=None,
+    )
+    replay = build_request(
+        summary=summary,
+        history=history,
+        turn=TurnMessages(prompt=Message(role="user", content="Next")),
+        media=MediaInputs(),
+    )
+    stem = [prompt, standing, *rendered] if folded else [prompt]
+    assert [(message.content, message.meta) for message in replay[: len(stem)]] == [
+        (message.content, message.meta) for message in stem
+    ]
 
 
 @pytest.mark.parametrize("stopping", ["approved", "before-pause"])

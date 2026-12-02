@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Protocol
 
-from mindroom.response_admission import admitted_response_decision
+from mindroom.response_admission import ResponseAdmissionRefusedError, admitted_response_decision
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
+    from collections.abc import AsyncIterator, Awaitable
     from contextlib import AbstractAsyncContextManager
 
     import nio
@@ -141,6 +142,19 @@ class BotRuntimeState:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(ready_task, stopping, return_exceptions=True)
+
+    @property
+    def accepting_work(self) -> bool:
+        """Return whether this generation still accepts new work."""
+        return self.phase is RunPhase.ACCEPTING and not self.ingestion_quiesced
+
+    @asynccontextmanager
+    async def new_work_admission_fence(self) -> AsyncIterator[None]:
+        """Require a live, accepting generation after taking the replacement slot."""
+        async with self.admission_fence():
+            if not self.accepting_work:
+                raise ResponseAdmissionRefusedError
+            yield
 
     def admission_fence(self) -> AbstractAsyncContextManager[None]:
         """Reserve runtime-replacement admission around one authorization decision and the effects it permits."""

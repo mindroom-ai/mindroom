@@ -1,0 +1,275 @@
+"""Durability and validation of the source turn retained by a continuable job."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import asdict, replace
+from types import MappingProxyType
+from typing import TYPE_CHECKING
+
+import pytest
+
+from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
+from mindroom.orchestration.tool_job_runtime import _continues
+from mindroom.tool_jobs.conversation import current_source_turn, restored_job_context
+from mindroom.tool_jobs.runtime import SOURCE_TURN_KEY, BackgroundJob, BackgroundOutcome, JobSpec
+from mindroom.tool_jobs.runtime import saved_jobs as readable_saved_jobs
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
+from tests.tool_job_helpers import (
+    delegating_config,
+    intercept_job_saves,
+    job_owner,
+    saved_jobs,
+    start_job,
+    tool_job_runtime,
+    write_saved_job,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+_SOURCE = {
+    "automation_origin": "job_follow_up",
+    "hook_source": "filter",
+    "correlation_id": "workflow:abc",
+    "turn_id": "original-turn",
+    "message_received_depth": 3,
+}
+_DEFAULT_SOURCE = dict.fromkeys(_SOURCE) | {"message_received_depth": 0}
+_PARTIAL_SOURCE = {name: value for name, value in _SOURCE.items() if name != "automation_origin"}
+
+
+def test_current_source_turn(tmp_path: Path) -> None:
+    """Capture only the source-turn fields, never the rest of the bound context."""
+    context = replace(_delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path)), **_SOURCE)
+    assert current_source_turn() is None
+    with tool_runtime_context(context):
+        assert current_source_turn() == _SOURCE
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        [],
+        _SOURCE | {"automation_origin": True},
+        _SOURCE | {"hook_source": 1},
+        _SOURCE | {"correlation_id": []},
+        _SOURCE | {"turn_id": {}},
+        *(_SOURCE | {"message_received_depth": value} for value in (True, -1, "2", 2.0, None)),
+    ],
+)
+def test_invalid_source_turn_payload(tmp_path: Path, payload: object) -> None:
+    """An explicitly corrupt value never becomes the default for a missing field."""
+    context = _delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path))
+    job = BackgroundJob("stopped", job_owner(), "code", 0, "delegation", adapter={SOURCE_TURN_KEY: payload})
+    with pytest.raises(ValueError, match="Saved source turn"):
+        restored_job_context(context, job)
+
+
+@pytest.mark.parametrize(
+    ("payload", "missing"),
+    [({}, ", ".join(_SOURCE)), (_PARTIAL_SOURCE, "automation_origin")],
+    ids=["empty", "partial"],
+)
+def test_incomplete_source_turn_rejects_follow_up(tmp_path: Path, payload: dict[str, object], missing: str) -> None:
+    """A visible follow-up never loses its origin because a saved current-format turn is incomplete."""
+    context = _delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path))
+    job = BackgroundJob(
+        "stopped",
+        job_owner(),
+        "code",
+        0,
+        "delegation",
+        source_event_id="job-follow-up:visible",
+        source_kind="message",
+        adapter={SOURCE_TURN_KEY: payload},
+    )
+    with pytest.raises(ValueError, match=f"^Saved source turn is missing {missing}$"):
+        restored_job_context(context, job)
+
+
+@pytest.mark.parametrize(
+    ("source_id", "kind", "adapter", "provenance"),
+    [
+        ("$event", "message", {SOURCE_TURN_KEY: MappingProxyType({**_SOURCE, "extra": []})}, _SOURCE),
+        ("job-follow-up:explicit", "message", {SOURCE_TURN_KEY: _DEFAULT_SOURCE}, {}),
+        ("job-follow-up:visible", "message", {}, {"automation_origin": "job_follow_up"}),
+        ("job-follow-up:silent", SILENT_SCHEDULE_SOURCE_KIND, {}, {"automation_origin": SILENT_SCHEDULE_SOURCE_KIND}),
+        ("$event", "message", {"child": {"workflow_run_id": "old"}}, {"correlation_id": "workflow:old"}),
+        ("$event", "message", {}, {}),
+    ],
+)
+def test_restore_source_turn(
+    tmp_path: Path,
+    source_id: str,
+    kind: str,
+    adapter: dict[str, object],
+    provenance: dict[str, object],
+) -> None:
+    """Saved provenance takes precedence, and old rows restore only what they can establish."""
+    context = replace(_delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path)), **_SOURCE)
+    job = BackgroundJob(
+        "stopped",
+        context.execution_identity,
+        "code",
+        0,
+        "delegation",
+        source_event_id=source_id,
+        source_kind=kind,
+        adapter=adapter,
+    )
+    restored = restored_job_context(context, job)
+    assert (restored.membership_turn_id, restored.source_kind) == (source_id, kind)
+    with tool_runtime_context(restored):
+        assert current_source_turn() == (_DEFAULT_SOURCE | provenance)
+
+
+async def _hold() -> BackgroundOutcome:
+    await asyncio.Event().wait()
+    raise AssertionError
+
+
+@pytest.mark.asyncio
+async def test_captures_only_continuable_admissions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only successful continuable starts retain provenance, in the exact dict admitted for execution."""
+    context = replace(_delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path)), **_SOURCE)
+    runtime = await tool_job_runtime(tmp_path, continues=_continues, source_turn=current_source_turn)
+
+    def fail(_row: dict[str, object], _payload: object) -> None:
+        msg = "accept failed"
+        raise OSError(msg)
+
+    try:
+        with tool_runtime_context(context):
+            adapter: dict[str, object] = {}
+            options = {"owner": job_owner(), "tool_name": "test", "depth": 0, "operation": _hold}
+            with monkeypatch.context() as patches:
+                intercept_job_saves(patches, before=fail)
+                with pytest.raises(OSError, match="accept failed"):
+                    await start_job(runtime, "rejected", kind="delegation", adapter=adapter, **options)
+            assert adapter == {}
+            for job_id, kind, fields in (
+                ("delegation", "delegation", {}),
+                ("workflow", "workflow", {}),
+                ("node", "delegation", {"child": {"workflow_run_id": "abc"}}),
+                ("tool", "tool", {}),
+            ):
+                adapter = fields.copy()
+                await start_job(runtime, job_id, kind=kind, adapter=adapter, **options)
+                assert runtime.owns_execution(job_id, adapter)
+                expected = fields | ({SOURCE_TURN_KEY: _SOURCE} if kind != "tool" else {})
+                assert adapter == (await saved_jobs(tmp_path))[job_id].adapter == expected
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("starts_bound", [False, True], ids=["keyless", "with-provenance"])
+async def test_reattach_ignores_source_turn(tmp_path: Path, starts_bound: bool) -> None:
+    """A repeated call matches old or new rows and does not rewrite admitted or incoming provenance."""
+    context = _delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path))
+    runtime = await tool_job_runtime(tmp_path, continues=_continues, source_turn=current_source_turn)
+    adapter: dict[str, object] = {"input": "same"}
+    options = {"owner": job_owner(), "tool_name": "test", "depth": 0, "kind": "workflow", "operation": _hold}
+    try:
+        with tool_runtime_context(replace(context, **_SOURCE) if starts_bound else None):
+            await start_job(runtime, "same", adapter=adapter, **options)
+        expected = adapter.copy()
+        other = {"input": "same", SOURCE_TURN_KEY: {"turn_id": "different"}}
+        with tool_runtime_context(replace(context, turn_id="reattaching")):
+            job, _ = await runtime.start("same", adapter=other, reattach=True, **options)
+        assert other[SOURCE_TURN_KEY] == {"turn_id": "different"}
+        assert job.adapter == adapter == expected
+        assert (SOURCE_TURN_KEY in adapter) is starts_bound
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_source_turn_survives_two_restarts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each successful continuation retains the original provenance in the new operation's exact mapping."""
+    job = BackgroundJob("stopped", job_owner(), "code", 0, "delegation", adapter={SOURCE_TURN_KEY: _SOURCE})
+    await write_saved_job(tmp_path, job.job_id, json.dumps(asdict(job)))
+
+    def fail(_row: dict[str, object], _payload: object) -> None:
+        msg = "relaunch failed"
+        raise OSError(msg)
+
+    for step in (1, 2):
+        runtime = await tool_job_runtime(tmp_path, continues=_continues)
+        try:
+            await runtime.recover()
+            adapter = {"step": step}
+            spec = JobSpec(tool_name="code", kind="delegation", adapter=adapter, operation=_hold)
+
+            with monkeypatch.context() as patches:
+                intercept_job_saves(patches, before=fail)
+                with pytest.raises(OSError, match="relaunch failed"):
+                    await runtime.continue_stopped(job.job_id, spec)
+            assert adapter == {"step": step}
+            assert not runtime.owns_execution(job.job_id, adapter)
+
+            await runtime.continue_stopped(job.job_id, spec)
+            assert runtime.owns_execution(job.job_id, adapter)
+            assert (
+                adapter == (await saved_jobs(tmp_path))[job.job_id].adapter == {"step": step, SOURCE_TURN_KEY: _SOURCE}
+            )
+        finally:
+            await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["delegation", "workflow"])
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({}, id="missing-adapter"),
+        pytest.param({"adapter": None}, id="null-adapter"),
+        pytest.param({"adapter": []}, id="list-adapter"),
+        pytest.param({"adapter": {SOURCE_TURN_KEY: None}}, id="null-source-turn"),
+        pytest.param({"adapter": {SOURCE_TURN_KEY: {}}}, id="empty-source-turn"),
+        pytest.param({"adapter": {SOURCE_TURN_KEY: _PARTIAL_SOURCE}}, id="missing-required-field"),
+        pytest.param({"adapter": {SOURCE_TURN_KEY: _SOURCE | {"turn_id": 1}}}, id="invalid-field-type"),
+        pytest.param({"adapter": {SOURCE_TURN_KEY: _SOURCE | {"message_received_depth": -1}}}, id="negative-depth"),
+    ],
+)
+async def test_recovery_rejects_corrupt_saved_source_turn(
+    tmp_path: Path,
+    kind: str,
+    overrides: dict[str, object],
+) -> None:
+    """Recovery fails without adopting or rewriting a corrupt row, and read-only scans skip it."""
+    job = BackgroundJob(
+        "stopped",
+        job_owner(),
+        "test",
+        0,
+        kind,
+        source_event_id="job-follow-up:visible",
+        source_kind="message",
+    )
+    snapshot = asdict(job)
+    del snapshot["adapter"]
+    raw = json.dumps(snapshot | overrides)
+    await write_saved_job(tmp_path, job.job_id, raw)
+
+    runtime = await tool_job_runtime(tmp_path, continues=_continues)
+    try:
+        with pytest.raises(ValueError, match="Invalid tool job snapshot"):
+            await runtime.recover()
+        assert not runtime._entries
+        assert await readable_saved_jobs(runtime.journal) == []
+        assert [row.job_json for row in await runtime.journal.tool_jobs("reader").load_all()] == [raw]
+    finally:
+        await runtime.shutdown()
+
+
+def test_restore_source_turn_rejects_non_mapping_adapter(tmp_path: Path) -> None:
+    """Restoration also rejects an invalid in-memory adapter, independently of saved snapshot validation."""
+    context = _delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path))
+    job = BackgroundJob("stopped", job_owner(), "workflow_write", 0, "workflow", adapter=None)
+    with pytest.raises(ValueError, match="Saved source turn adapter must be an object"):
+        restored_job_context(context, job)

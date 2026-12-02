@@ -446,6 +446,7 @@ async def maybe_build_call_manager(
     agent_reply_memberships: AgentReplyMembershipIndex,
     response_admission_gate: ResponseAdmissionGate,
     admission_fence: Callable[[], AbstractAsyncContextManager[None]],
+    is_accepting_work: Callable[[], bool] = lambda: True,
     policy_config_provider: Callable[[], Config] | None = None,
 ) -> CallManager | None:
     """Build a call manager when this agent is configured for voice calls, installing the call extra if needed."""
@@ -478,6 +479,7 @@ async def maybe_build_call_manager(
         agent_reply_memberships=agent_reply_memberships,
         response_admission_gate=response_admission_gate,
         admission_fence=admission_fence,
+        is_accepting_work=is_accepting_work,
         policy_config_provider=policy_config_provider,
     )
 
@@ -499,6 +501,7 @@ class CallManager:
         agent_reply_memberships: AgentReplyMembershipIndex,
         response_admission_gate: ResponseAdmissionGate,
         admission_fence: Callable[[], AbstractAsyncContextManager[None]],
+        is_accepting_work: Callable[[], bool] = lambda: True,
         policy_config_provider: Callable[[], Config] | None = None,
         clock_ms: Callable[[], int] = lambda: int(time.time() * 1000),
     ) -> None:
@@ -523,6 +526,7 @@ class CallManager:
         self._agent_reply_memberships = agent_reply_memberships
         self._response_admission_gate = response_admission_gate
         self._admission_fence = admission_fence
+        self._is_accepting_work = is_accepting_work
         self._key_transport = ToDeviceFrameKeyTransport(client)
         self._rooms: dict[str, _RoomCall] = {}
         # Rooms the bot left, which fence late events until it rejoins.
@@ -1002,6 +1006,8 @@ class CallManager:
     ) -> None:
         """Join a populated call unless it is blocked or backing off."""
         if logical_call.join_block is not None or (room_call.retry_attempts is not None and not retrying):
+            return
+        if not self._is_accepting_work():
             return
         if self._response_admission_gate.closed:
             # A forced replacement may have planned this agent as idle; join once it publishes its config.

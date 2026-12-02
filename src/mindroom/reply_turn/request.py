@@ -37,21 +37,19 @@ if TYPE_CHECKING:
     from mindroom.response_payload_preparation import ResponsePayloadPreparation
     from mindroom.skill_learning.capture import SkillReviewCapture
     from mindroom.timing import DispatchPipelineTiming
-    from mindroom.tool_jobs.conversation import ConversationKey
+    from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_store import SourcePreparation
 
 
 def merge_response_extra_content(
-    extra_content: dict[str, Any] | None,
+    extra_content: Mapping[str, Any] | None,
     attachment_ids: Sequence[str] | None,
 ) -> dict[str, Any] | None:
-    """Merge optional attachment IDs into response metadata."""
+    """Return completed response metadata with optional attachment IDs, without modifying the input."""
     if not attachment_ids:
-        return extra_content
-    merged = extra_content if extra_content is not None else {}
-    merged[ATTACHMENT_IDS_KEY] = list(attachment_ids)
-    return merged
+        return dict(extra_content) if extra_content is not None else None
+    return {**(extra_content or {}), ATTACHMENT_IDS_KEY: list(attachment_ids)}
 
 
 def reply_authorization_entity_names(
@@ -110,6 +108,7 @@ class ResponseRequest:
     interactive_span_id: str | None = None
     # Set for a follow-up: the conversation whose ended background jobs it reports in a new reply.
     follow_up_key: ConversationKey | None = None
+    follow_up_prompt_folded: bool = False
     user_id: str | None = None
     media: MediaInputs | None = None
     attachment_ids: tuple[str, ...] | None = None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from typing import Optional
 
@@ -13,6 +14,8 @@ from mindroom.llm.provider import ToolSpec
 from mindroom.tool_system.authoring import passthrough_tool
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_access import (
+    _PROPERTY_PREVIEW_LIMIT,
+    _VALIDATION_MESSAGE_LIMIT,
     InvalidToolArgumentsError,
     search_tool_metadata,
     tool_definition,
@@ -173,18 +176,78 @@ def test_search_tool_metadata_boosts_exact_identities(query: str) -> None:
             "$.rows[0].count: expected integer or null",
         ),
         (
-            {"properties": {"mode": {"enum": ["summary", "full"]}}},
+            {"properties": {"mode": {"enum": ["fast", "safe"]}}},
+            {"mode": "sk-test-do-not-echo"},
+            '$.mode: expected one of "fast", "safe"',
+        ),
+        (
+            {"properties": {"mode": {"enum": ('quote"\n', 2, 1.5, True, False, None)}}},
             {"mode": "wrong"},
-            "$.mode: expected an allowed enum value",
+            r'$.mode: expected one of "quote\"\n", 2, 1.5, true, false, null',
         ),
     ],
-    ids=["required", "typo", "nested-type", "enum"],
+    ids=["required", "typo", "nested-type", "enum-strings", "enum-mixed-scalars"],
 )
 def test_validate_tool_arguments_reports_safe_field_details(schema: dict, arguments: dict, detail: str) -> None:
     """Only safe, structured information (not raw validator output) reaches the caller."""
     with pytest.raises(InvalidToolArgumentsError) as exc:
         validate_tool_arguments(schema, arguments)
     assert str(exc.value) == f"Invalid tool arguments: {detail}"
+
+
+def test_validate_tool_arguments_bounds_enum_hints_at_value_boundaries() -> None:
+    """Every reported choice is a complete JSON value, and the omission marker fits too."""
+    values = [f"option_{index:02}" for index in range(50)]
+    schema = {"properties": {"mode": {"enum": values}}}
+
+    with pytest.raises(InvalidToolArgumentsError) as exc:
+        validate_tool_arguments(schema, {"mode": "wrong"})
+
+    message = str(exc.value)
+    prefix = "Invalid tool arguments: $.mode: expected one of "
+    assert message.startswith(prefix)
+    assert message.endswith(", ...")
+    assert len(message) <= _VALIDATION_MESSAGE_LIMIT
+    shown = json.loads(f"[{message.removeprefix(prefix).removesuffix(', ...')}]")
+    assert shown == values[: len(shown)]
+    assert 0 < len(shown) < len(values)
+    assert len(message) + len(f", {json.dumps(values[len(shown)])}") > _VALIDATION_MESSAGE_LIMIT
+
+
+def test_validate_tool_arguments_shows_all_enum_values_at_exact_limit() -> None:
+    """Do not reserve space for an omission marker when every encoded choice fits."""
+    value = "é" * 33 + "12345"
+    schema = {"properties": {"mode": {"enum": [value, 0]}}}
+
+    with pytest.raises(InvalidToolArgumentsError) as exc:
+        validate_tool_arguments(schema, {"mode": "wrong"})
+
+    message = str(exc.value)
+    assert message == f"Invalid tool arguments: $.mode: expected one of {json.dumps(value)}, 0"
+    assert len(message) == _VALIDATION_MESSAGE_LIMIT
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pytest.param([*(f"option_{index}" for index in range(50)), {}], id="object-after-fitting-prefix"),
+        pytest.param(["fast", ["safe"]], id="array"),
+        pytest.param(["fast", "x" * (_PROPERTY_PREVIEW_LIMIT + 1)], id="overlong-string"),
+        pytest.param([], id="empty"),
+        pytest.param("fast", id="not-a-sequence-of-choices"),
+        pytest.param([float("nan")], id="nan"),
+        pytest.param([float("inf")], id="infinite"),
+        pytest.param(["é" * _PROPERTY_PREVIEW_LIMIT, "fast"], id="first-encoded-value-exceeds-budget"),
+    ],
+)
+def test_validate_tool_arguments_omits_unusable_enum_hints(values: object) -> None:
+    """Do not preview malformed enums, unsafe choices, or a first token that cannot fit."""
+    schema = {"properties": {"mode": {"enum": values}}}
+
+    with pytest.raises(InvalidToolArgumentsError) as exc:
+        validate_tool_arguments(schema, {"mode": "wrong"})
+
+    assert str(exc.value) == "Invalid tool arguments: $.mode: expected an allowed enum value"
 
 
 @pytest.mark.parametrize(

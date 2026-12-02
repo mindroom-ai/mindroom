@@ -209,7 +209,10 @@ async def test_the_team_turn_frames_its_requests_with_the_leader_prompt_and_ever
         execution_identity=None,
         team_name="pair",
     )
-    await prepare_materialized_team_execution(
+    handoffs = tuple(Message(role="user", content=text, is_turn_context=True) for text in ("Ended job", "A blocker"))
+    start_notes = AsyncMock(return_value=handoffs)
+    monkeypatch.setattr("mindroom.teams.envelope.turn_start_job_context_messages", start_notes)
+    prepared = await prepare_materialized_team_execution(
         make_turn_context("pair", session_id="session-1"),
         scope_context=scope_context,
         built=built,
@@ -221,6 +224,8 @@ async def test_the_team_turn_frames_its_requests_with_the_leader_prompt_and_ever
         response_sender_id=None,
         current_sender_id=None,
     )
+    start_notes.assert_awaited_once_with()
+    assert prepared.turn.transient == handoffs
     events = start_team(
         built.spec,
         [Message(role="user", content="Current prompt")],
