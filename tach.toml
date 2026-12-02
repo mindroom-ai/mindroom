@@ -576,6 +576,7 @@ visibility = [
     "mindroom.shell.policy",
     "mindroom.custom_tools.terminal",
     "mindroom.terminal.resolution",
+    "mindroom.room_activity.note",
 ]
 
 [[interfaces]]
@@ -1905,6 +1906,7 @@ visibility = [
     "mindroom.script_runs.broker",
     "mindroom._headless_workflow",
     "mindroom.workflow_runs.start",
+    "mindroom.room_activity.note",
 ]
 
 [[modules]]
@@ -7701,13 +7703,20 @@ depends_on = [
 [[modules]]
 path = "mindroom.room_activity.note"
 depends_on = [
+    "mindroom.agent_cli.cli_shell_window",
+    "mindroom.agent_cli.shell_contract",
+    "mindroom.approval.tool_approval",
     "mindroom.config.resolution",
     "mindroom.constants",
+    "mindroom.delegation.personas",
     "mindroom.hooks.enrichment",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.conversation_reads",
+    "mindroom.runtime_resolution",
     "mindroom.thread_summary.state",
+    "mindroom.tool_jobs.settings",
     "mindroom.tool_system.agent_tools",
+    "mindroom.tool_system.runtime_context",
     "mindroom.logging_config",
 ]
 
@@ -14346,7 +14355,7 @@ depends_on = [
     "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.tool_function",
 ]
-visibility = ["mindroom.agent_cli.cli_shell_agent", "mindroom.agents"]
+visibility = ["mindroom.agent_cli.cli_shell_agent", "mindroom.agents", "mindroom.room_activity.note"]
 
 [[modules]]
 path = "mindroom.agent_cli.minimal_agent"
@@ -15309,6 +15318,7 @@ visibility = [
     "mindroom.approval.execution",
     "mindroom.commands.config_commands",
     "mindroom.delegation.execution",
+    "mindroom.room_activity.note",
     "mindroom.startup_pinned_settings",
     "mindroom.teams",
     "mindroom.tool_jobs.execution",

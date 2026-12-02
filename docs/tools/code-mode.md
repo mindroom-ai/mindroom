@@ -193,5 +193,5 @@ For example, `tools: [code_mode, {calculator: {defer: "code_mode"}}]` lets the a
 With an eligible standard-mode shell or in CLI-enabled minimal mode, `mindroom-agent` can also discover and call these toolkits.
 Both routes still apply their own eligibility and approval rules; a toolkit neither can reach stays hidden in ordinary standard-mode turns.
 
-Voice calls, narrowed subagent personas, silent listening turns with `listen.tools`, and standard sandboxed subagents load eligible Code Mode-only tools as ordinary tools instead.
+Voice calls and standard sandboxed subagents load eligible Code Mode-only tools as ordinary tools, as do turns with their own explicit tool list, such as contact turns, narrowed subagent personas, and silent listening turns with `listen.tools`.
 Use this setting to reduce request size, not to restrict access.

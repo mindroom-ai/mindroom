@@ -391,6 +391,26 @@ len(rows)
 
 
 @pytest.mark.asyncio
+async def test_describe_tool_puts_guidance_on_first_hidden_binding(authority: DetachedRequesterContext) -> None:
+    """A visible function first in the registered namespace does not suppress the hidden function's guidance."""
+    data = _data()
+    read, total = data.functions
+    result = await _script_result(
+        """\
+rows = describe_tool('data')
+assert [row['name'] for row in rows] == ['read', 'total']
+assert 'instructions' not in rows[0]
+assert rows[1]['instructions'] == ['Summarize the scores.']
+len(rows)
+""",
+        authority,
+        replace(data, functions=(read,)),
+        replace(data, name="hidden-data", functions=(total,), model_visible=False, guidance="Summarize the scores."),
+    )
+    assert "Result: 2" in result
+
+
+@pytest.mark.asyncio
 async def test_registered_native_composition_hides_intermediates(authority: DetachedRequesterContext) -> None:
     """Structured results stay in the guest; the inner dispatch uses native run identity, middleware, and connection."""
     opened = False

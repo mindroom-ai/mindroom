@@ -443,13 +443,14 @@ class _ScriptCalls:
             binding = await self.catalog.bind(ToolKey(toolkit, _name(function)))
             await self._authorize(binding)
             return _guest_definition(binding, include_instructions=binding.function.name in self.hidden_functions)
-        return [
-            _guest_definition(
-                binding,
-                include_instructions=index == 0 and binding.function.name in self.hidden_functions,
-            )
-            for index, binding in enumerate(await self._available_bindings(toolkit))
-        ]
+        definitions = []
+        emitted_instructions = False
+        for binding in await self._available_bindings(toolkit):
+            include_instructions = not emitted_instructions and binding.function.name in self.hidden_functions
+            definition = _guest_definition(binding, include_instructions=include_instructions)
+            emitted_instructions |= "instructions" in definition
+            definitions.append(definition)
+        return definitions
 
     def summary(self) -> str:
         counts = Counter(self.calls)

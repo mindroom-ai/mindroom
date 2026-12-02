@@ -13,6 +13,8 @@ from structlog.testing import capture_logs
 
 from mindroom.ai import ai_response
 from mindroom.config.agent import AgentConfig
+from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
+from mindroom.config.models import BackgroundToolJobsConfig, ToolConfigEntry
 from mindroom.config.resolution import room_activity
 from mindroom.config.room_activity import AgentRoomActivityConfig, RoomActivityConfig
 from mindroom.hooks.enrichment import is_transient_context
@@ -23,6 +25,7 @@ from mindroom.room_activity.note import (
     _room_activity_note,
     room_activity_context_message,
 )
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.conftest import make_turn_context, make_visible_message
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.history_helpers import _make_config
@@ -35,6 +38,7 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.config.main import Config
+    from mindroom.config.models import ToolDeferMode
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import EventJournalStore
     from mindroom.event_journal.store import PrincipalStore
@@ -50,6 +54,7 @@ NAMES = {MAX: "Max", DANIEL: "Daniel", KINSEY: "Kinsey", AGENT: "Helper"}
 MINUTE = 60_000
 NOW = 1_800_000_000_000
 FOOTER = 'Read one with matrix_message(action="read", thread_id="...") if it bears on this request.'
+NESTED_FOOTER = "Read one via the matrix_message tool if it bears on this request."
 
 
 def _ago(minutes: int) -> int:
@@ -93,6 +98,7 @@ async def _note(
         trusted_sender_ids=frozenset({AGENT}),
         authorize_human=lambda _sender: False,
         now_ms=NOW,
+        footer=FOOTER,
     )
 
 
@@ -261,7 +267,7 @@ def _config(
     tmp_path: Path,
     agent_settings: AgentRoomActivityConfig | None,
     *,
-    tools: list[str],
+    tools: list[str | ToolConfigEntry],
 ) -> tuple[Config, RuntimePaths]:
     config, runtime_paths = _make_config(tmp_path)
     config.agents["test_agent"] = AgentConfig(display_name="Helper", tools=tools, room_activity=agent_settings)
@@ -276,12 +282,18 @@ async def _turn_note(
     thread_id: str | None = "$current",
     agent_mode: AgentMode = "standard",
     reader: ConversationReader | None = None,
+    eager_deferred_tools: bool = False,
+    tool_names: tuple[str, ...] | None = None,
 ) -> Message | None:
     ctx = replace(
         make_turn_context("test_agent", room_id=ROOM, thread_id=thread_id),
         thread_history=_history((AGENT, 30)),
         member_display_names=NAMES,
         agent_mode=agent_mode,
+        execution_identity=ToolExecutionIdentity("matrix", "test_agent", MAX, ROOM, thread_id, thread_id, "session"),
+        supports_native_tool_approval=True,
+        eager_deferred_tools=eager_deferred_tools,
+        tool_names=tool_names,
     )
     with patch("mindroom.room_activity.note.time.time", return_value=NOW / 1000):
         return await room_activity_context_message(
@@ -309,11 +321,91 @@ async def test_the_turn_gets_the_note_only_when_the_setting_is_on(tmp_path: Path
     assert is_transient_context(note.content)
     assert 'key="room_activity"' in str(note.content)
     assert "Other threads in this room with activity since your last reply here:" in str(note.content)
+    assert FOOTER in str(note.content)
     assert await _turn_note(principal, config, runtime_paths, thread_id=None) is None
     assert await _turn_note(principal, config, runtime_paths, agent_mode="minimal") is None
 
     config, runtime_paths = _config(tmp_path, AgentRoomActivityConfig(enabled=True), tools=[])
     assert await _turn_note(principal, config, runtime_paths) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("defer", "other_tools", "eager", "tool_names", "expected"),
+    [
+        pytest.param(True, [], False, None, FOOTER, id="tool-search"),
+        pytest.param("code_mode", ["code_mode"], False, None, NESTED_FOOTER, id="code-mode"),
+        pytest.param("code_mode", [], False, None, None, id="no-route"),
+        pytest.param("code_mode", [], True, None, FOOTER, id="eager-override"),
+        pytest.param("code_mode", [], False, ("matrix_message.matrix_message",), FOOTER, id="explicit-function"),
+        pytest.param("code_mode", ["code_mode"], False, ("matrix_room",), None, id="narrowed-away"),
+        pytest.param(
+            "code_mode",
+            [ToolConfigEntry(name="code_mode", overrides={"exclude_tools": ["code_mode"]})],
+            False,
+            None,
+            None,
+            id="code-mode-disabled",
+        ),
+    ],
+)
+async def test_the_footer_matches_the_turns_read_route(
+    tmp_path: Path,
+    principal: PrincipalStore,
+    defer: ToolDeferMode,
+    other_tools: list[str | ToolConfigEntry],
+    *,
+    eager: bool,
+    tool_names: tuple[str, ...] | None,
+    expected: str | None,
+) -> None:
+    """A nested route gives neutral guidance, while an unreachable read gives no notice."""
+    await _busy_room(principal)
+    config, paths = _config(
+        tmp_path,
+        AgentRoomActivityConfig(enabled=True),
+        tools=[ToolConfigEntry(name="matrix_message", defer=defer), *other_tools],
+    )
+
+    note = await _turn_note(principal, config, paths, eager_deferred_tools=eager, tool_names=tool_names)
+
+    if expected is None:
+        assert note is None
+    else:
+        assert note is not None
+        assert expected in str(note.content)
+        assert (FOOTER in str(note.content)) is (expected == FOOTER)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("jobs", [False, True], ids=["paused-run", "job-approval"])
+async def test_a_gated_shell_only_offers_read_guidance_when_its_job_keeps_the_cli(
+    tmp_path: Path,
+    principal: PrincipalStore,
+    *,
+    jobs: bool,
+) -> None:
+    """A shell that pauses the reply cannot run nested calls; one approved as a job can."""
+    await _busy_room(principal)
+    config, paths = _config(
+        tmp_path,
+        AgentRoomActivityConfig(enabled=True),
+        tools=["shell", ToolConfigEntry(name="matrix_message", defer="code_mode")],
+    )
+    config.defaults.allow_shell_without_worker = True
+    config.background_tool_jobs = BackgroundToolJobsConfig(enabled=jobs, exclude_toolkits=[])
+    config.tool_approval = ToolApprovalConfig(
+        rules=[ApprovalRuleConfig(match="run_shell_command", action="require_approval")],
+    )
+
+    with patch("mindroom.agent_cli.shell_access.get_api_server_address", return_value=("127.0.0.1", 8765)):
+        note = await _turn_note(principal, config, paths)
+
+    if jobs:
+        assert note is not None
+        assert NESTED_FOOTER in str(note.content)
+    else:
+        assert note is None
 
 
 @pytest.mark.asyncio
