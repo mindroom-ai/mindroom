@@ -103,6 +103,7 @@ from tests.test_desktop_local_browser import (
     _FakeContext,
     _FakePage,
     _FakePlaywrightManager,
+    _install_fake_extension_page_identity,
     _install_public_url_validator,
 )
 from tests.test_olm_to_device import olm_transport
@@ -134,6 +135,10 @@ class FakeBrowserProvider:
     )
     calls: list[tuple[str, dict[str, object]]] = field(default_factory=list)
     error: Exception | None = None
+
+    def capabilities(self) -> dict[str, object]:
+        """Opt the bridge scheduling double in to explicit target parallelism."""
+        return {"parallel_explicit_targets": True}
 
     async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
         """Record and return the planned result."""
@@ -2227,6 +2232,8 @@ async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # n
         stop=AsyncMock(),
         list_tabs=AsyncMock(return_value=[]),
     )
+
+    _install_fake_extension_page_identity(monkeypatch, context, relay)
 
     async def start_relay(**_kwargs: object) -> str:
         monkeypatch.setattr(extension, "relay", relay)

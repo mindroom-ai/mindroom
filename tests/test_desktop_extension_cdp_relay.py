@@ -11,7 +11,7 @@ import stat
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -31,12 +31,16 @@ from tests.desktop_extension_sim import (
     wait_for_condition,
 )
 from tests.test_desktop_local_browser import (
+    _FakePage,
     _make_loopback_http_ws_handler,
     _patch_fake_dns,
     _probe_page_fetch,
     _probe_page_websocket,
     _stop_cdp_chromium,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _FIXTURE_HTML = """<!doctype html>
 <html>
@@ -412,33 +416,59 @@ async def test_extension_e2e_active_peer_switching_and_failover_across_two_brows
 
 
 @pytest.mark.asyncio
-async def test_extension_controller_drops_closed_pending_attach_and_wraps_hub_start_error(tmp_path: Path) -> None:
-    """Closing a tab before page init removes it from pending attaches; hub.start failures raise PlaywrightBrowserError."""
+async def test_extension_binds_pages_by_current_cdp_identity() -> None:
+    """Out-of-order page readiness preserves listed IDs; old relay callbacks cannot bind."""
     from types import SimpleNamespace  # noqa: PLC0415
+    from unittest.mock import AsyncMock  # noqa: PLC0415
 
     from mindroom.browser import page_controller as pc  # noqa: PLC0415
     from mindroom.desktop.local_browser_extension import ExtensionBrowserController  # noqa: PLC0415
 
     registry = pc.BrowserTabRegistry(fallback_active_on_close=False, fallback_to_any_tab=False)
     controller = ExtensionBrowserController(registry)
-    controller.unattached_tab_ids["tid-1"] = 101
-    controller._chrome_tab_to_target_id[101] = "tid-1"
-    controller._target_id_to_chrome_tab["tid-1"] = 101
-    controller.unattached_tab_ids["tid-2"] = 202
-    controller._chrome_tab_to_target_id[202] = "tid-2"
-    controller._target_id_to_chrome_tab["tid-2"] = 202
+    relay, peer, first, _ = _make_fake_relay_with_announced_tab()
+    second = relay._register_tab_session(8, {"targetId": "t-8"})
+    popup = relay._register_tab_session(9, {"targetId": "t-9"}, opener_target_id="t-7")
+    for session in (first, second, popup):
+        relay._emit_attached(session)
+    controller.relay = relay
+    relay.list_tabs = AsyncMock(return_value=[{"tabId": n, "attachable": True} for n in (7, 8)])
+    first_id, second_id = [tab["targetId"] for tab in await controller.list_tabs()]
 
-    controller._on_before_attach_event(101)
-    controller._on_before_attach_event(202)
-    # Tab 101 closes before its Playwright page arrives; tab 202 must still bind to "tid-2".
-    controller._on_tab_removed(101)
-    assert list(controller._pending_attached_chrome_tab_ids) == [202]
+    def page_for(session: Any) -> Any:  # noqa: ANN401
+        cdp = SimpleNamespace(
+            send=lambda method: relay._handle_session_command(session.session_id, method, {}),
+            detach=AsyncMock(),
+        )
+        page = _FakePage()
+        page.context = SimpleNamespace(new_cdp_session=AsyncMock(return_value=cdp))
+        return page
 
-    fake_page = SimpleNamespace(on=lambda *_args, **_kwargs: None, is_closed=lambda: False)
-    bound_id = controller.bind_new_page(fake_page)  # type: ignore[arg-type]
-    assert bound_id == "tid-2"
-    assert bound_id in registry.tabs
+    first_page, second_page, popup_page = map(page_for, (first, second, popup))
+    assert await controller.bind_new_page(second_page, relay) == second_id
+    popup_id = await controller.bind_new_page(popup_page, relay)
+    assert popup_id not in {None, first_id, second_id}
+    assert await controller.bind_new_page(first_page, relay) == first_id
+    first_page.url = "https://example.org/reloaded"
+    assert await controller.bind_new_page(first_page, relay) == first_id
+    assert registry.tabs[first_id].page is first_page
+    assert registry.tabs[second_id].page is second_page
+    assert registry.active_target_id is None
 
+    relay._on_peer_event(peer, "chrome.debugger.onDetach", [{"tabId": 7}, "detached"])
+    relay._register_tab_session(7, {"targetId": "t-7"})
+    assert await controller.bind_new_page(first_page, relay) is None
+    controller.reset_session_state()
+    assert await controller.bind_new_page(page_for(second), relay) is None
+
+
+@pytest.mark.asyncio
+async def test_extension_controller_wraps_hub_start_error(tmp_path: Path) -> None:
+    """Report a hub startup error as a browser error."""
+    from mindroom.browser import page_controller as pc  # noqa: PLC0415
+    from mindroom.desktop.local_browser_extension import ExtensionBrowserController  # noqa: PLC0415
+
+    registry = pc.BrowserTabRegistry()
     # Hub start failure (e.g. non-socket file occupying socket path) maps cleanly to PlaywrightBrowserError.
     occupied = tmp_path / "occupied" / "relay.sock"
     occupied.parent.mkdir(mode=0o700)
@@ -465,8 +495,11 @@ def _make_fake_relay_with_announced_tab() -> tuple[Any, Any, Any, list[tuple[str
             *,
             timeout_seconds: float = 30.0,
             on_response: Any = None,  # noqa: ANN401
+            before_send: Callable[[], None] | None = None,
         ) -> dict[str, Any]:
             _ = timeout_seconds
+            if before_send is not None:
+                before_send()
             rpc_calls.append((method, dict(params)))
             if method == "tabs.create":
                 tid = 8 + len(rpc_calls)
@@ -663,7 +696,7 @@ async def test_extension_background_open_focus_emulation_no_focus_steal_and_expl
     await relay._handle_root_command("Target.createTarget", {"url": "https://fg.example", "background": False})
     assert rpc_calls[-1] == ("tabs.create", {"url": "https://fg.example", "active": True})
 
-    await relay.activate_tab(7)
+    await relay._handle_root_command("Target.activateTarget", {"targetId": "t-7"})
     assert rpc_calls[-1] == ("tabs.activate", {"tabId": 7})
 
     # 2. Verify actual background.js behavior (focus emulation on attach, background tabs.create default, no focus steal on Page.bringToFront, explicit tabs.activate).
@@ -767,9 +800,9 @@ vm.runInNewContext(src + "\n;globalThis.__handleRpc = handleRpc;", sandbox);
             activated_tabs: list[int] = []
             orig_activate = provider._extension.relay.activate_tab
 
-            async def _spy_activate(chrome_tab_id: int) -> None:
+            async def _spy_activate(chrome_tab_id: int, *, before_send: Callable[[], None]) -> None:
                 activated_tabs.append(chrome_tab_id)
-                await orig_activate(chrome_tab_id)
+                await orig_activate(chrome_tab_id, before_send=before_send)
 
             provider._extension.relay.activate_tab = _spy_activate  # type: ignore[method-assign]
 

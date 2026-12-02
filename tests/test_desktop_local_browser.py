@@ -2311,6 +2311,21 @@ async def test_local_browser_cdp_allow_loopback_guards_http_and_websocket(
     await cdp_loopback.close()
 
 
+def _install_fake_extension_page_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    context: _FakeContext,
+    relay: SimpleNamespace,
+) -> None:
+    async def new_cdp_session(page: _FakePage) -> SimpleNamespace:
+        return SimpleNamespace(
+            send=AsyncMock(return_value={"targetInfo": {"targetId": str(context.pages.index(page) + 1)}}),
+            detach=AsyncMock(),
+        )
+
+    monkeypatch.setattr(context, "new_cdp_session", new_cdp_session, raising=False)
+    relay.tab_for_page_identity = lambda target: int(target)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("disconnect", [False, True])
 async def test_extension_detach_does_not_answer_kept_tab_dialog(
@@ -2335,6 +2350,8 @@ async def test_extension_detach_does_not_answer_kept_tab_dialog(
                 await page.close()
 
     relay = SimpleNamespace(peer=SimpleNamespace(connected=True), stop=AsyncMock(side_effect=stop_relay))
+
+    _install_fake_extension_page_identity(monkeypatch, context, relay)
 
     async def start_relay(**_kwargs: object) -> str:
         monkeypatch.setattr(extension, "relay", relay)

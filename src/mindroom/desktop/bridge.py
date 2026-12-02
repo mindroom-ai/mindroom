@@ -578,6 +578,7 @@ class DesktopBridge:
 
     async def _drain_desktop(self) -> None:  # noqa: C901
         active: dict[str, tuple[str, str]] = {}
+        parallel = self._parallel_browser_enabled()
 
         async def execute_tab(entry: DesktopCommandJournalEntry, target: str) -> None:
             try:
@@ -597,7 +598,7 @@ class DesktopBridge:
                     entry_key = (entry.controller_key, command.request_id)
                     if command.action == "run_shell" or entry_key in active.values():
                         continue
-                    target = parallel_browser_target(command)
+                    target = parallel_browser_target(command) if parallel else None
                     # A recovery snapshot waits until interrupted controls have exited.
                     if command.parameters.get("browser_action") == "snapshot" and self._is_controller_interrupted(
                         entry.controller_key,
@@ -1711,7 +1712,10 @@ class DesktopBridge:
             ):
                 with self._control_lock:
                     self._interrupted_controllers.discard(controller_key)
-        return _Execution({**result.payload, PARALLEL_EXPLICIT_TARGETS: True}, browser_image=result.image)
+        return _Execution(
+            {**result.payload, PARALLEL_EXPLICIT_TARGETS: self._parallel_browser_enabled()},
+            browser_image=result.image,
+        )
 
     def _browser_dialog_guard(self, command: DesktopCommand, controller_key: str) -> Callable[[], bool]:
         """Bind a deferred reply to the same live local grant that armed it."""
@@ -2545,13 +2549,19 @@ class DesktopBridge:
         else:
             _, expires_at_ms = self._top_level_lease_summary()
         if self.policy.browser_enabled and self.browser_provider is not None:
-            browser_caps = {**browser_provider_capabilities(self.browser_provider), PARALLEL_EXPLICIT_TARGETS: True}
+            browser_caps = browser_provider_capabilities(self.browser_provider)
             if browser_caps.get("stable_targeting") is True:
                 browser_caps["hint"] = _CHROMIUM_BROWSER_HINT
             status["browser"] = browser_caps
         if expires_at_ms is not None:
             status["control_lease_expires_at_ms"] = expires_at_ms
         return status
+
+    def _parallel_browser_enabled(self) -> bool:
+        return (
+            self.browser_provider is not None
+            and browser_provider_capabilities(self.browser_provider).get(PARALLEL_EXPLICIT_TARGETS) is True
+        )
 
     def _stable_browser_enabled(self) -> bool:
         return bool(

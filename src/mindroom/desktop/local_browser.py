@@ -21,6 +21,7 @@ from mindroom.desktop.browser_contract import (
     ALL_BROWSER_ACTIONS,
     BROWSER_INPUT_GUARD,
     MAX_RESULT_CHARS,
+    PARALLEL_EXPLICIT_TARGETS,
     STABLE_BROWSER_CONTROL_ACTIONS,
     BrowserProvider,
     BrowserProviderResult,
@@ -175,6 +176,7 @@ class LocalPlaywrightDesktopBrowser:
         fields: dict[str, object] = {
             "mode": self._mode,
             "stable_targeting": True,
+            PARALLEL_EXPLICIT_TARGETS: True,
             "supported_control_actions": list(STABLE_BROWSER_CONTROL_ACTIONS),
         }
         if self._mode in {"cdp", "extension"}:
@@ -496,33 +498,47 @@ class LocalPlaywrightDesktopBrowser:
 
     def _handle_cdp_new_page(self, page: Page) -> None:
         owned = page in self.owned_pages
-        if self._extension is not None:
-            self._extension.bind_new_page(page)
-        else:
-            self.registry.register(page, attach_dialog_handler=owned)
+        self.registry.register(page, attach_dialog_handler=owned)
         if not owned and self.owned_pages and callable(getattr(page, "opener", None)):
             self._spawn_background_task(self._inherit_owned_popup(page))
 
-    async def _inherit_owned_popup(self, page: Page) -> None:
+    async def _handle_extension_page(self, page: Page, relay: ExtensionCDPRelay) -> None:
+        assert self._extension is not None
+        target_id = await self._extension.bind_new_page(page, relay)
+        if target_id is not None and page not in self.owned_pages and self.owned_pages:
+            await self._inherit_owned_popup(page, target_id=target_id)
+
+    async def _inherit_owned_popup(self, page: Page, *, target_id: str | None = None) -> None:
         opener_fn = getattr(page, "opener", None)
         if not callable(opener_fn):
             return
         with suppress(Exception):
             result = opener_fn()
             opener = await result if inspect.isawaitable(result) else result
-            if opener is not None and opener in self.owned_pages:
-                self.owned_pages.add(page)
-                self.registry.register(page, attach_dialog_handler=self._extension is None)
-                await self.install_page_route(page)
+            if opener is None or opener not in self.owned_pages or page.is_closed():
+                return
+            if self._extension is not None:
+                if target_id is None or not self._extension.is_bound(target_id, page):
+                    return
+            else:
+                self.registry.register(page, attach_dialog_handler=True)
+            self.owned_pages.add(page)
+            await self.install_page_route(page)
 
     async def _attach_cdp_context(self, context: BrowserContext) -> None:
-        if id(context) not in self._watched_context_ids:
+        first = id(context) not in self._watched_context_ids
+        if first:
             self._watched_context_ids.add(id(context))
             context.on("dialog", _preserve_unarmed_dialog)
-            context.on("page", self._handle_cdp_new_page)
-        for page in context.pages:
-            if not page.is_closed():
-                self._handle_cdp_new_page(page)
+        if self._extension is None:
+            if first:
+                context.on("page", self._handle_cdp_new_page)
+            for page in context.pages:
+                if not page.is_closed():
+                    self._handle_cdp_new_page(page)
+        elif first and (relay := self._extension.relay) is not None:
+            context.on("page", lambda page: self._spawn_background_task(self._handle_extension_page(page, relay)))
+            await asyncio.gather(*(self._handle_extension_page(page, relay) for page in context.pages))
 
     async def sync_contexts(self) -> None:
         """Attach listeners and register any newly opened pages across live contexts."""
@@ -538,10 +554,10 @@ class LocalPlaywrightDesktopBrowser:
 
     async def activate_tab(self, target_id: str, page: Page) -> None:
         """Explicitly bring ``page`` (and its extension tab/window in extension mode) to the front."""
-        await page.bring_to_front()
         if self._extension is not None:
-            check_browser_input()
-            await self._extension.activate_tab(target_id)
+            await self._extension.activate_tab(target_id, page)
+        else:
+            await page.bring_to_front()
 
     async def close_unattached_tab(self, target_id: str | None) -> str | None:
         """Close an unattached extension tab directly without attaching the Chrome debugger."""
@@ -613,11 +629,18 @@ class LocalPlaywrightDesktopBrowser:
             try:
                 context = await self.primary_context()
                 check_browser_input()
+                relay = self._extension.relay if self._extension is not None else None
                 page = await (context.new_page() if focus else self.open_background_page(context))
                 if self._mode in {"cdp", "extension"}:
                     await self.install_page_route(page)
+                if self._extension is not None:
+                    target_id = await self._extension.bind_new_page(page, relay) if relay is not None else None
+                    if target_id is None:
+                        msg = "Could not verify the newly opened browser extension tab."
+                        raise PlaywrightActionOutcomeUnknownError(msg)  # noqa: TRY301 - retire incomplete setup
+                else:
+                    target_id = self.registry.register(page)
                 self.owned_pages.add(page)
-                target_id = self.registry.register(page, attach_dialog_handler=self._extension is None)
                 self.registry.active_target_id = target_id
                 return self.registry.tabs[target_id]
             except BaseException:
@@ -656,33 +679,31 @@ class LocalPlaywrightDesktopBrowser:
         if require_explicit and target_id is None:
             msg = f"targetId is required for action={action}."
             raise PlaywrightBrowserError(msg)
-        if self._extension is not None and target_id is not None:
-            await self._extension.ensure_target_attached(target_id)
-        await self.sync_contexts()
-        try:
-            tab = self.registry.find(target_id, live_pages=self._live_pages())
-        except ValueError:
+        if self._extension is not None:
             if target_id is not None:
-                self.registry.remove(target_id)
+                await self._extension.ensure_target_attached(target_id)
+        else:
+            await self.sync_contexts()
+        try:
+            tab = self.registry.find(target_id, live_pages=self._live_pages() if self._extension is None else None)
+        except ValueError:
+            tab = None
+        if tab is not None and (self._extension is None or self._extension.is_bound(tab.target_id, tab.page)):
+            return tab.target_id, tab
+        resolved_id = target_id or self.registry.active_target_id
+        if resolved_id is not None:
+            self.registry.remove(resolved_id)
             msg = (
-                f"Desktop browser tab {target_id!r} was not found or is already closed. "
+                f"Desktop browser tab {resolved_id!r} was not found or is already closed. "
                 "Run browser_read(action='tabs', target='desktop') to inspect open tabs."
             )
-            raise PlaywrightBrowserError(msg) from None
-        if tab is None:
-            if self.registry.active_target_id is not None:
-                self.registry.remove(self.registry.active_target_id)
+        else:
             msg = (
                 "No live desktop browser tab is currently active. "
                 "Pass an explicit targetId from browser_read(action='tabs', target='desktop'), "
                 "focus a tab, or open a new tab first."
             )
-            raise PlaywrightBrowserError(msg)
-        if tab.page.is_closed():
-            self.registry.remove(tab.target_id)
-            msg = f"Desktop browser tab {tab.target_id!r} closed before dispatch."
-            raise PlaywrightBrowserError(msg)
-        return tab.target_id, tab
+        raise PlaywrightBrowserError(msg)
 
     async def validate_url(self, raw_url: str) -> str:
         """Validate one target URL against the desktop browser's private-network, loopback, and scheme policy."""
