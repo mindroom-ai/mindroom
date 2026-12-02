@@ -1326,9 +1326,17 @@ async def test_drain_script_health_notices_posts_passive_failure_before_recovery
     else:
         assert latest.await_count == 2
     assert send.await_count == 2
-    for call, kind, body in zip(
+    for call, health, body in zip(
         send.await_args_list,
-        ("failed", "recovered"),
+        (
+            {
+                "status": "failed",
+                "trigger_id": rule.trigger_id,
+                "error_code": "placement_unavailable",
+                "detail": "worker is offline",
+            },
+            {"status": "recovered", "trigger_id": rule.trigger_id},
+        ),
         (
             "⚠️ Trigger `tr_health` failed (`placement_unavailable`): worker is offline",
             "✅ Trigger `tr_health` recovered.",
@@ -1343,9 +1351,10 @@ async def test_drain_script_health_notices_posts_passive_failure_before_recovery
         assert content[SKIP_MENTIONS_KEY] is True
         assert content["m.mentions"] == {}
         assert content[REACTIVE_TRIGGER_ID_KEY] == rule.trigger_id
+        assert content[SOURCE_KIND_KEY] == "trigger_health"
+        assert content["io.mindroom.trigger_health"] == health
         assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
         assert HOOK_SOURCE_KEY not in content
-        assert SOURCE_KIND_KEY not in content
         assert PER_FIRE_THREAD_ROOT_KEY not in content
         if new_thread:
             assert "m.relates_to" not in content
@@ -1353,7 +1362,7 @@ async def test_drain_script_health_notices_posts_passive_failure_before_recovery
             assert content["m.relates_to"]["rel_type"] == "m.thread"
             assert content["m.relates_to"]["event_id"] == _THREAD_B
             assert content["m.relates_to"]["m.in_reply_to"] == {"event_id": "$thread_tip"}
-        digest = hashlib.sha256(f"{rule.rule_uid}:{notice.streak_id}:{kind}".encode()).hexdigest()[:32]
+        digest = hashlib.sha256(f"{rule.rule_uid}:{notice.streak_id}:{health['status']}".encode()).hexdigest()[:32]
         assert call.kwargs["transaction_id"] == f"rt_health_{digest}"
     assert store.get_trigger(rule.trigger_id) == rule
     assert store.list_firings(trigger_id=rule.trigger_id) == []
@@ -1375,7 +1384,14 @@ async def test_drain_script_health_notices_rechecks_source_on_retry(tmp_path: Pa
         assert deferred.attempt_count == 1
         assert deferred.failure_sent_at is None
         assert deferred.next_retry_at is not None
-        assert send.await_args_list[0].args[2]["body"] == "⚠️ Trigger `tr_health` failed (`placement_unavailable`)."
+        content = send.await_args_list[0].args[2]
+        assert content["body"] == "⚠️ Trigger `tr_health` failed (`placement_unavailable`)."
+        assert content[SOURCE_KIND_KEY] == "trigger_health"
+        assert content["io.mindroom.trigger_health"] == {
+            "status": "failed",
+            "trigger_id": rule.trigger_id,
+            "error_code": "placement_unavailable",
+        }
 
         _record_script_health_recovery(store, rule)
         if owner_leaves:

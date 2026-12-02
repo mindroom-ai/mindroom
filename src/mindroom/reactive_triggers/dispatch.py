@@ -18,6 +18,8 @@ from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
+    TRIGGER_HEALTH_KEY,
+    TRIGGER_HEALTH_SOURCE_KIND,
 )
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.entity_resolution import configured_routable_entity_names_for_room
@@ -606,10 +608,14 @@ async def dispatch_reactive_trigger_health_notice(
         return DispatchResult(status="skipped", reason="unsupported_health_notice_source")
 
     body = f"✅ Trigger `{rule.trigger_id}` recovered."
+    health = {"status": kind, "trigger_id": rule.trigger_id}
     if kind == "failed":
         body = f"⚠️ Trigger `{rule.trigger_id}` failed (`{notice.error_code}`)"
         detail = " ".join((notice.error_message or "").split())
         body += f": {detail}" if detail else "."
+        health["error_code"] = notice.error_code
+        if detail:
+            health["detail"] = detail
     thread_id = None if rule.target.new_thread else rule.target.thread_id
     content = build_message_content(
         body=body,
@@ -621,6 +627,8 @@ async def dispatch_reactive_trigger_health_notice(
             SKIP_MENTIONS_KEY: True,
             "m.mentions": {},
             REACTIVE_TRIGGER_ID_KEY: rule.trigger_id,
+            SOURCE_KIND_KEY: TRIGGER_HEALTH_SOURCE_KIND,
+            TRIGGER_HEALTH_KEY: health,
             # Error details may come from external responses. Keep denials if the passive notice is read later.
             **turn_restrictions_extra_content(_POLL_OUTPUT_RESTRICTIONS),
         },
