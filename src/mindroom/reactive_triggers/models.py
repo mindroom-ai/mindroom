@@ -418,8 +418,6 @@ class GitHubPRCheckpoint(BaseModel):
     seeded: bool = False
     next_poll_at: float | None = Field(default=None, allow_inf_nan=False)
     consecutive_errors: int = Field(default=0, ge=0)
-    last_error_code: str | None = None
-    last_error_message: str | None = None
     active_error_streak_id: str | None = None
     state: dict[str, Any] = Field(default_factory=dict)
     updated_at: float = Field(allow_inf_nan=False)

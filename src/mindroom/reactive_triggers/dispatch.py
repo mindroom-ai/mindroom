@@ -593,8 +593,8 @@ async def dispatch_reactive_trigger_health_notice(
     body = f"✅ Trigger `{rule.trigger_id}` recovered."
     if kind == "failed":
         body = f"⚠️ Trigger `{rule.trigger_id}` failed (`{notice.error_code}`)"
-        if detail := " ".join((notice.error_message or "").split()):
-            body += f": {detail}"
+        detail = " ".join((notice.error_message or "").split())
+        body += f": {detail}" if detail else "."
     thread_id = None if rule.target.new_thread else rule.target.thread_id
     content = build_message_content(
         body=body,

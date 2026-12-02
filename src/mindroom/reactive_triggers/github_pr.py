@@ -352,8 +352,6 @@ class GitHubPRPoller:
                 next_checkpoint = base.model_copy(
                     update={
                         "consecutive_errors": errors,
-                        "last_error_code": code,
-                        "last_error_message": message,
                         "next_poll_at": now + backoff,
                         "updated_at": now,
                     },

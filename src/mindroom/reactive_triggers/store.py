@@ -441,7 +441,7 @@ class ReactiveTriggerStore:
             reenabling = not was_on and now_on
             old, new = live.source, persisted.source
             script_check = isinstance(old, ScriptCheckSourceSpec) and isinstance(new, ScriptCheckSourceSpec)
-            if not persisted.enabled or (reenabling and not script_check):
+            if (live.enabled and not persisted.enabled) or (reenabling and not script_check):
                 _clear_trigger_health(
                     conn,
                     persisted.trigger_id,
@@ -479,14 +479,17 @@ class ReactiveTriggerStore:
             ex = conn.execute(ex_q, (trigger_id,)).fetchone()
             if ex is None or (expected_rule_uid is not None and str(ex["rule_uid"]) != expected_rule_uid):
                 return None
-            if _try_record_from_row(ex) is None:
+            live = _try_record_from_row(ex)
+            if live is None:
                 return None
+            if not enabled and not live.enabled:
+                return live
             owner = str(ex["owner_user_id"])
-            reason = None if enabled else ("pr_closed" if ex["disabled_reason"] == "pr_closed" else "manual")
+            reason = None if enabled else "manual"
             if enabled and ex["disabled_reason"] == "pr_closed":
                 _check_owner_quota(conn, owner, max_per_owner, trigger_id)
             unexp = ex["expires_at"] is None or float(ex["expires_at"]) > now
-            reenabling = enabled and not bool(ex["enabled"])
+            reenabling = enabled and not live.enabled
             if reenabling and str(ex["source_type"]) == "github_pr" and unexp:
                 _check_pr_quota(conn, owner, max_github_pr_per_owner, now, trigger_id)
             if reenabling and str(ex["source_type"]) == "script_check" and unexp:
@@ -497,7 +500,7 @@ class ReactiveTriggerStore:
                 return None
             if reenabling and str(ex["source_type"]) == "script_check":
                 _reset_script_check_checkpoint_on_reenable(conn, trigger_id=trigger_id, now=now)
-            elif not enabled or reenabling:
+            elif live.enabled != enabled:
                 _clear_trigger_health(conn, trigger_id, reset_github_pr=reenabling and ex["source_type"] == "github_pr")
             row = conn.execute(
                 "SELECT * FROM reactive_triggers WHERE trigger_id = ?",
@@ -938,14 +941,22 @@ class ReactiveTriggerStore:
             )
 
     def list_due_health_notices(self, *, now: float | None = None, limit: int = 50) -> list[TriggerHealthNoticeRecord]:
-        """Return pending failures and recoveries ordered by streak creation."""
+        """Return each trigger's oldest outstanding notice if due; retries block newer streaks."""
         if limit <= 0:
             return []
         ts = time.time() if now is None else now
         with self._read_connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM trigger_health_notices WHERE (failure_sent_at IS NULL OR recovered_at IS NOT NULL) "
-                "AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY id ASC LIMIT ?",
+                """
+                SELECT n.* FROM trigger_health_notices AS n
+                JOIN (
+                    SELECT MIN(id) AS id FROM trigger_health_notices
+                    WHERE failure_sent_at IS NULL OR recovered_at IS NOT NULL
+                    GROUP BY trigger_id
+                ) AS head ON n.id = head.id
+                WHERE n.next_retry_at IS NULL OR n.next_retry_at <= ?
+                ORDER BY n.id ASC LIMIT ?
+                """,
                 (ts, limit),
             )
             return [TriggerHealthNoticeRecord.model_validate(dict(row)) for row in rows]
@@ -2100,14 +2111,7 @@ def _script_check_checkpoint_from_row(row: sqlite3.Row, *, prefix: str = "") -> 
 def _clear_trigger_health(conn: sqlite3.Connection, trigger_id: str, *, reset_github_pr: bool) -> None:
     conn.execute("DELETE FROM trigger_health_notices WHERE trigger_id = ?", (trigger_id,))
     if reset_github_pr and (cp := _get_github_pr_checkpoint(conn, trigger_id)) is not None:
-        healthy = cp.model_copy(
-            update={
-                "consecutive_errors": 0,
-                "last_error_code": None,
-                "last_error_message": None,
-                "active_error_streak_id": None,
-            },
-        )
+        healthy = cp.model_copy(update={"consecutive_errors": 0, "active_error_streak_id": None})
         _upsert_github_pr_checkpoint(conn, trigger_id, healthy)
 
 

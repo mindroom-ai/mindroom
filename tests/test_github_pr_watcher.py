@@ -841,7 +841,6 @@ async def test_pr_health_notices_survive_rate_limit_revocation_and_terminal_reco
     assert failure.error_code == "network_error"
     assert failure.error_message is not None
     assert "placeholder-secret" not in failure.error_message
-    assert _cp(store, tid).last_error_message == failure.error_message
     assert _cp(store, tid).next_poll_at == start + 70.5
     await poll(71)
     assert _cp(store, tid).consecutive_errors == 2
@@ -882,6 +881,66 @@ async def test_pr_health_notices_survive_rate_limit_revocation_and_terminal_reco
     assert send.await_args_list[0].args[2]["msgtype"] == "m.notice"
     assert send.await_args_list[1].args[2]["body"] == "✅ Trigger `pr-health` recovered."
     assert store.list_due_health_notices() == []
+
+
+@pytest.mark.asyncio
+async def test_terminal_pr_health_recovery_survives_metadata_edit_and_redundant_disable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After failure was posted, edits and a no-op disable must leave the terminal recovery deliverable."""
+    fake = _FakeGitHub()
+    fake.seed_open("ext/repo", 7, tag="terminal")
+    http = _patch_github(monkeypatch, fake)
+    cfg, paths = _config(tmp_path)
+    store = ReactiveTriggerStore(paths)
+    tid = "pr-terminal-health"
+    with tool_runtime_context(_tool_ctx(cfg, paths)):
+        assert (await _watch(TriggersTools(), repo="ext/repo", number=7, trigger_id=tid, events=["activity"]))[
+            "status"
+        ] == "ok"
+    bot = SimpleNamespace(
+        running=True,
+        client=_room_client(),
+        agent_name="dev",
+        conversation_reader=make_conversation_reader_mock(),
+    )
+    send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$health", content_sent={}))
+    monkeypatch.setattr("mindroom.reactive_triggers.dispatch.send_matrix_message", send)
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: cfg,
+        bots=lambda: {"dev": cast("Any", bot)},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
+    path = "/repos/ext/repo/pulls/7"
+    now = time.time() + 1000
+    fake.set_json(path, {}, status=503)
+    assert await poller.poll_due_once(now=now) == 0
+    (failure,) = store.list_due_health_notices()
+    assert failure.error_code == "github_api_error"
+    assert await service.drain_due_health_notices_once() == 1
+    assert "failed" in send.await_args.args[2]["body"]
+
+    fake.set_json(path, _pr("ext/repo", 7, state="closed"))
+    next_poll_at = _cp(store, tid).next_poll_at
+    assert next_poll_at is not None
+    assert await poller.poll_due_once(now=next_poll_at) == 0
+    closed = _rule(store, tid)
+    assert closed.disabled_reason == "pr_closed"
+    (notice,) = store.list_due_health_notices()
+    assert notice.failure_sent_at is not None
+    assert notice.recovered_at is not None
+    edited = store.update_trigger(closed.model_copy(update={"description": "Edited by owner"}))
+    assert edited is not None
+    assert edited.description == "Edited by owner"
+    assert store.list_due_health_notices() == [notice]
+    assert store.set_enabled(tid, False) is not None
+    assert store.list_due_health_notices() == [notice]
+    assert await service.drain_due_health_notices_once() == 1
+    assert send.await_args.args[2]["body"] == f"✅ Trigger `{tid}` recovered."
 
 
 @pytest.mark.asyncio

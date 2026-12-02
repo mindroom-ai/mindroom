@@ -376,8 +376,7 @@ def test_sqlite_migration_to_v6_preserves_existing_data(tmp_path: Path, legacy_v
     with closing(sqlite3.connect(store.db_path)) as conn:
         conn.execute("DROP TABLE trigger_health_notices")
         conn.execute(
-            "UPDATE github_pr_checkpoints SET checkpoint_json=json_remove(checkpoint_json, "
-            "'$.active_error_streak_id', '$.last_error_code', '$.last_error_message')",
+            "UPDATE github_pr_checkpoints SET checkpoint_json=json_remove(checkpoint_json, '$.active_error_streak_id')",
         )
         if legacy_version >= 4:
             conn.execute("ALTER TABLE script_check_checkpoints DROP COLUMN active_error_streak_id")
@@ -675,9 +674,10 @@ async def test_script_check_poller_outcomes_and_health_streaks(tmp_path: Path) -
     assert (recovery.id, recovery.recovered_at, enqueued_cb.call_count) == (failure.id, 5600.0, 3)
 
     assert await poller.poll_due_once(now=6000.0) == 0
-    first, second = store.list_due_health_notices()
-    assert first == recovery
-    assert second.streak_id != first.streak_id
+    assert store.list_due_health_notices() == [recovery]
+    assert store.delete_health_notice(recovery.id)
+    (second,) = store.list_due_health_notices()
+    assert second.streak_id != recovery.streak_id
     assert second.recovered_at is None
     assert enqueued_cb.call_count == 4
 

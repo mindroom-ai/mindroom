@@ -1346,7 +1346,7 @@ async def test_drain_script_health_notices_rechecks_source_on_retry(tmp_path: Pa
         assert deferred.attempt_count == 1
         assert deferred.failure_sent_at is None
         assert deferred.next_retry_at is not None
-        assert send.await_args_list[0].args[2]["body"] == "⚠️ Trigger `tr_health` failed (`placement_unavailable`)"
+        assert send.await_args_list[0].args[2]["body"] == "⚠️ Trigger `tr_health` failed (`placement_unavailable`)."
 
         _record_script_health_recovery(store, rule)
         if owner_leaves:
@@ -1365,6 +1365,46 @@ async def test_drain_script_health_notices_rechecks_source_on_retry(tmp_path: Pa
         assert send.await_args_list[0].kwargs["transaction_id"] == send.await_args_list[1].kwargs["transaction_id"]
         assert send.await_args_list[2].args[2]["body"] == "✅ Trigger `tr_health` recovered."
     assert list_due(now=time.time() + 3600) == []
+
+
+@pytest.mark.asyncio
+async def test_backed_off_recovery_blocks_next_failure_for_same_trigger(tmp_path: Path) -> None:
+    """Recovery from one streak must reach the room before a newer failure."""
+    service, _, rule = _seed_script_health_notice(tmp_path)
+    store = service.store
+    assert store is not None
+    delivered = DeliveredMatrixEvent(event_id="$health_notice", content_sent={})
+    send = AsyncMock(side_effect=[delivered, None, delivered, delivered])
+    list_due = store.list_due_health_notices
+    now = time.time()
+    with (
+        patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send),
+        patch.object(store, "list_due_health_notices", side_effect=lambda: list_due(now=now)),
+    ):
+        assert await service.drain_due_health_notices_once() == 1
+        _record_script_health_recovery(store, rule)
+        assert await service.drain_due_health_notices_once() == 0
+        (recovery,) = list_due(now=now + 3600)
+        assert recovery.next_retry_at is not None
+        checkpoint = store.get_script_check_checkpoint(rule.trigger_id)
+        assert checkpoint is not None
+        assert store.record_script_check_error(
+            rule.trigger_id,
+            checkpoint,
+            error_code="timeout",
+            error_message=None,
+            expected_rule_uid=rule.rule_uid,
+            expected_revision=checkpoint.revision,
+        )
+
+        assert await service.drain_due_health_notices_once() == 0
+        assert send.await_count == 2
+        now = recovery.next_retry_at
+        assert await service.drain_due_health_notices_once() == 1
+        assert send.await_args.args[2]["body"] == "✅ Trigger `tr_health` recovered."
+        assert await service.drain_due_health_notices_once() == 1
+        assert send.await_args.args[2]["body"] == "⚠️ Trigger `tr_health` failed (`timeout`)."
+        assert await service.drain_due_health_notices_once() == 0
 
 
 @pytest.mark.asyncio
