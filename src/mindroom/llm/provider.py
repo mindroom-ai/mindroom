@@ -212,6 +212,10 @@ class ProviderCallSink:
     workflow_run_id: str | None = None
 
 
+# An entrypoint sidecar's path and the inode whose preamble was actually rendered.
+type EntrypointSnapshot = tuple[Path, int]
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ModelRequest:
     """One provider request.
@@ -248,6 +252,7 @@ class ModelRequest:
     retry_budget: object | None = None
     on_send: Callable[[Mapping[str, Any]], Awaitable[None]] = field(default=_unobserved, compare=False, repr=False)
     provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)
+    entrypoint_snapshot: EntrypointSnapshot | None = None
     prompt_hold: Path | None = None
     prompt_hold_pin: list[dict[str, Any] | None] | None = None
 
@@ -571,6 +576,7 @@ __all__ = [
     "STRUCTURED_OUTPUT_TOOL",
     "Capabilities",
     "DeferredTools",
+    "EntrypointSnapshot",
     "MediaKind",
     "ModelIdentity",
     "ModelProvider",

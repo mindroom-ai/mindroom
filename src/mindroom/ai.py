@@ -58,6 +58,7 @@ from mindroom.history.replay import compaction_marker
 from mindroom.history.request_messages import build_request, replayed_history
 from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import ScopeSessionContext, load_scope_session
+from mindroom.history.summary_fork import lookup_fork_frame, remember_fork_frame, warm_frame_key
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import (
@@ -154,7 +155,7 @@ if TYPE_CHECKING:
     from mindroom.history.types import PreparedHistoryState, ScopeSummary
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import RunEvent
-    from mindroom.llm.provider import ModelProvider, ModelRequest
+    from mindroom.llm.provider import EntrypointSnapshot, ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.llm.usage import RunMetrics
     from mindroom.media_inputs import MediaInputs
@@ -888,7 +889,8 @@ async def _system_messages_after_compaction(
     runtime_paths: RuntimePaths,
     scope_context: ScopeSessionContext | None,
     conversation: ConversationRef | None,
-) -> tuple[Message, ...]:
+    snapshot: EntrypointSnapshot | None,
+) -> tuple[tuple[Message, ...], EntrypointSnapshot | None]:
     """Render the system messages again with the current MEMORY.md when this turn's history preparation compacted.
 
     That compaction already changes the request after the system prompt, so reloading here costs nothing, while
@@ -896,7 +898,7 @@ async def _system_messages_after_compaction(
     """
     compacted = _memory_conversation(ctx, config, scope_context, provider=build.spec.model)
     if compacted is None or compacted == conversation:
-        return system_messages
+        return system_messages, snapshot
     fresh = await conversation_entrypoint_preamble(
         ctx.entity_label,
         config,
@@ -904,7 +906,7 @@ async def _system_messages_after_compaction(
         ctx.execution_identity,
         conversation=compacted,
     )
-    return _turn_system_messages(build, ctx, fresh)
+    return _turn_system_messages(build, ctx, fresh.session_preamble), fresh.entrypoint_snapshot
 
 
 async def _turn_model_and_provider(
@@ -1111,7 +1113,7 @@ async def _prepare_agent_and_prompt(
         pipeline_timing=pipeline_timing,
         pruned_tool_output_version=offered_tool_output_version(build.spec) if owns_scoped_replay else 1,
     )
-    system_messages = await _system_messages_after_compaction(
+    system_messages, snapshot = await _system_messages_after_compaction(
         system_messages,
         build,
         ctx,
@@ -1119,6 +1121,7 @@ async def _prepare_agent_and_prompt(
         runtime_paths,
         scope_context,
         memory_conversation,
+        prompt_parts.entrypoint_snapshot,
     )
     history, summary = (
         replayed_history(
@@ -1146,7 +1149,7 @@ async def _prepare_agent_and_prompt(
         full_prompt=render_prepared_messages_text(turn.in_request_order()),
     )
     return _PreparedAgentRun(
-        build=build,
+        build=replace(build, request_template=replace(build.request_template, entrypoint_snapshot=snapshot)),
         spec=replace(build.spec, system_messages=system_messages),
         turn=turn,
         history=tuple(history),
@@ -1155,7 +1158,7 @@ async def _prepare_agent_and_prompt(
         prepared_history=prepared_execution.prepared_history,
         runtime_model_name=runtime_model.model_name,
         cli_context=cli_context,
-        memory_copy=memory_conversation.snapshot if memory_conversation is not None else None,
+        memory_copy=snapshot[0] if snapshot is not None else None,
         media=prepared_execution.media,
     )
 
@@ -1213,6 +1216,15 @@ async def _prepare_agent_run_context(
 
     build = prepared_run.build
     request_template = with_native_history(build.request_template, prepared_run.prepared_history.native_history)
+    if scope_context is not None:
+        key = warm_frame_key(scope_context.storage.path, scope_context.scope, scope_context.session_id)
+        if (frame := lookup_fork_frame(key)) is not None:
+            # Use the system prompt and copy this turn will actually send, not the ones history fitting sized.
+            remember_fork_frame(
+                key,
+                replace(frame[0], entrypoint_snapshot=request_template.entrypoint_snapshot),
+                prepared_run.spec.system_messages,
+            )
     run_extra_content = build_prepared_history_metadata_content(prepared_run.prepared_history)
     metadata = build_matrix_run_metadata(
         ctx.reply_to_event_id,

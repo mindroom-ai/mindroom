@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from mindroom.config.cold_cache import ColdCacheConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.prompt_cache import SessionWarmKey
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
 logger = get_logger(__name__)
@@ -56,7 +57,7 @@ def idle_seconds_before_turn(
     agent_user_id: str,
     source_event_ids: tuple[str, ...],
     now: float,
-    session_key: tuple[str, str] | None = None,
+    session_key: SessionWarmKey | None = None,
 ) -> float | None:
     """Return how long the agent's last reply before this turn has been idle, or None when it never replied."""
     last_ms = None
@@ -69,7 +70,7 @@ def idle_seconds_before_turn(
     if last_ms is None:
         return None
     last_reply = last_ms / 1000
-    touched_at = session_warm_touch(*session_key) if session_key is not None else None
+    touched_at = session_warm_touch(session_key) if session_key is not None else None
     return now - (touched_at if touched_at is not None and last_reply < touched_at <= now else last_reply)
 
 

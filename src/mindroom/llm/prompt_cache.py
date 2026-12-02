@@ -14,6 +14,7 @@ from mindroom.llm.request_context import has_bound_request_headers
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelIdentity, ModelProvider, ModelRequest
@@ -28,6 +29,7 @@ __all__ = [
     "PromptCacheReason",
     "PromptCacheState",
     "PromptCacheStatus",
+    "SessionWarmKey",
     "assess_idle_prompt_cache",
     "assess_request_prompt_cache",
     "carried_answered_audio",
@@ -35,6 +37,7 @@ __all__ = [
     "effective_activity_window",
     "prompt_activity_window",
     "record_prompt_cache_refresh",
+    "session_warm_key",
     "session_warm_touch",
 ]
 
@@ -139,20 +142,28 @@ def prompt_activity_window(message: Message) -> tuple[float, float] | None:
     )
 
 
+type SessionWarmKey = tuple[Path, str, str, str, str]
+
+
+def session_warm_key(state_root: Path, entity: str, session: str, model: ModelIdentity) -> SessionWarmKey:
+    """Partition pre-storage warmth hints by the session's store and configured model identity."""
+    return state_root, entity, session, model.provider, model.id
+
+
 _REFRESH_LOCK = Lock()
 _MAX_REFRESHES = 512
 _CACHE_REFRESHES: OrderedDict[tuple[str, str], tuple[float, float]] = OrderedDict()
-_SESSION_WARM_TOUCHES: OrderedDict[tuple[str, str], float] = OrderedDict()
+_SESSION_WARM_TOUCHES: OrderedDict[SessionWarmKey, float] = OrderedDict()
 
 
-def _remember[T](ledger: OrderedDict[tuple[str, str], T], key: tuple[str, str], value: T) -> None:
+def _remember[K, T](ledger: OrderedDict[K, T], key: K, value: T) -> None:
     ledger[key] = value
     ledger.move_to_end(key)
     if len(ledger) > _MAX_REFRESHES:
         ledger.popitem(last=False)
 
 
-def _lookup[T](ledger: OrderedDict[tuple[str, str], T], key: tuple[str, str]) -> T | None:
+def _lookup[K, T](ledger: OrderedDict[K, T], key: K) -> T | None:
     value = ledger.get(key)
     if value is not None:
         ledger.move_to_end(key)
@@ -165,7 +176,7 @@ def record_prompt_cache_refresh(
     cache_route_key: str,
     started_at: float,
     finished_at: float,
-    session_key: tuple[str, str] | None = None,
+    session_key: SessionWarmKey | None = None,
 ) -> None:
     """Record a confirmed cache hit without modifying the answer or session it refreshed."""
     key, window = (request_identity, cache_route_key), (started_at, finished_at)
@@ -189,10 +200,10 @@ def effective_activity_window(message: Message, *, routing: str | None = None) -
     return refreshed if refreshed is not None and refreshed[0] >= base[0] and refreshed[1] >= base[1] else base
 
 
-def session_warm_touch(entity_name: str, session_id: str) -> float | None:
+def session_warm_touch(key: SessionWarmKey) -> float | None:
     """Read the last keep-warm hit without loading the conversation store."""
     with _REFRESH_LOCK:
-        return _lookup(_SESSION_WARM_TOUCHES, (entity_name, session_id))
+        return _lookup(_SESSION_WARM_TOUCHES, key)
 
 
 def clear_prompt_cache_refreshes() -> None:

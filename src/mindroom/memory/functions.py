@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import entity_ai_policy_scope, with_agent_ai_policy_scope, with_ai_policy_scope
@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.provider import EntrypointSnapshot
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -41,6 +42,7 @@ class MemoryPromptParts:
 
     session_preamble: str = ""
     transient_turn_context: str = ""
+    entrypoint_snapshot: EntrypointSnapshot | None = None
 
 
 @with_agent_ai_policy_scope
@@ -208,7 +210,7 @@ async def _entrypoint_preamble(
     config: Config,
     execution_identity: ToolExecutionIdentity | None,
     conversation: ConversationRef | None,
-) -> str:
+) -> MemoryPromptParts:
     """Render the agent's `MEMORY.md` preamble, cut like every preloaded file, or the copy ``conversation`` keeps."""
     # The file backend reads the scoped MEMORY.md from disk; keep it off the
     # event loop (#1260).
@@ -231,8 +233,8 @@ async def _entrypoint_preamble(
     if body and cut:
         preamble += "\n" + render_prompt_template(marker_template, path=entrypoint.source_path, max_chars=max_chars)
     if conversation is None or entrypoint.source_path is None:
-        return preamble
-    return await asyncio.to_thread(
+        return MemoryPromptParts(session_preamble=preamble)
+    preamble, snapshot = await asyncio.to_thread(
         stable_entrypoint_preamble,
         conversation,
         entrypoint.source_path,
@@ -248,6 +250,7 @@ async def _entrypoint_preamble(
         lines=None if cut else tuple(entrypoint.text.split("\n")),
         now=time.time(),
     )
+    return MemoryPromptParts(session_preamble=preamble, entrypoint_snapshot=snapshot)
 
 
 async def conversation_entrypoint_preamble(
@@ -257,10 +260,10 @@ async def conversation_entrypoint_preamble(
     execution_identity: ToolExecutionIdentity | None,
     *,
     conversation: ConversationRef,
-) -> str:
+) -> MemoryPromptParts:
     """Return the `MEMORY.md` preamble for ``conversation``, loading the file again when its history was compacted."""
     if (backend := resolve_memory_backend(agent_name, config, runtime_paths)) is None:
-        return ""
+        return MemoryPromptParts()
     return await _entrypoint_preamble(
         backend,
         agent_name,
@@ -301,7 +304,7 @@ async def build_memory_prompt_parts(
     if agent_memories:
         logger.debug("Agent memories added", count=len(agent_memories))
 
-    session_preamble = await _entrypoint_preamble(
+    parts = await _entrypoint_preamble(
         backend,
         agent_name,
         config,
@@ -329,10 +332,7 @@ async def build_memory_prompt_parts(
         else ""
     )
     transient_turn_context = "\n\n".join(part for part in (degradation_notice, memory_context) if part)
-    return MemoryPromptParts(
-        session_preamble=session_preamble,
-        transient_turn_context=transient_turn_context,
-    )
+    return replace(parts, transient_turn_context=transient_turn_context)
 
 
 @with_ai_policy_scope(lambda *, config, caller, **_: entity_ai_policy_scope(config, caller))

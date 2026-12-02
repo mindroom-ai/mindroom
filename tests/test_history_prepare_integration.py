@@ -1381,6 +1381,10 @@ async def test_memory_md_stays_while_the_cache_may_be_warm_and_reloads_once_it_i
     conversation = _MemoryConversation.start(tmp_path, provider)
     first = await conversation.system_prompt_of_turn("First prompt")
     assert "Fact one." in first
+    assert provider.model.requests[-1].entrypoint_snapshot == (
+        conversation.snapshot,
+        conversation.snapshot.stat().st_ino,
+    )
     assert conversation.snapshot.stat().st_mtime == pytest.approx(time.time(), abs=60)
 
     conversation.add_after_idling("Fact two.", 300)
@@ -1428,6 +1432,7 @@ async def test_a_turn_that_sends_another_preamble_leaves_the_copy_s_idle_time_al
         scheduled_history_budget=ScheduledHistoryBudget(limit=0, source_event_id="$schedule"),
     )
     assert "Fact two." in scheduled
+    assert provider.model.requests[-1].entrypoint_snapshot is None
     assert conversation.snapshot.stat().st_mtime == idle_since
 
     after = await conversation.system_prompt_of_turn("Second prompt")

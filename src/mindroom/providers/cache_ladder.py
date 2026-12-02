@@ -13,6 +13,7 @@ The Claude adapter (``providers/anthropic/prompt_cache.py``) and the OpenRouter 
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from mindroom.hooks.enrichment import is_transient_context
@@ -21,6 +22,7 @@ from mindroom.providers.claude_wire_blocks import TOOL_SEARCH_TOOL_TYPE, Rebuilt
 __all__ = [
     "MAX_CACHE_MARKERS",
     "MESSAGE_RUNG_COUNT",
+    "contains_cache_marker",
     "has_cache_marker",
     "mark_last_tool",
     "mark_message_cache_rungs",
@@ -40,6 +42,15 @@ def prompt_cache_control(*, extended_cache_time: bool) -> dict[str, str]:
     if extended_cache_time:
         cache_control["ttl"] = "1h"
     return cache_control
+
+
+def contains_cache_marker(value: object) -> bool:
+    """Return whether ``value`` holds an authored ``cache_control``, which turns the automatic markers off."""
+    if isinstance(value, Mapping):
+        return "cache_control" in value or any(contains_cache_marker(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(contains_cache_marker(item) for item in value)
+    return False
 
 
 def has_cache_marker(block: object) -> bool:

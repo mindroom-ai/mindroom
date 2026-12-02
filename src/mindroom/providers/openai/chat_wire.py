@@ -636,6 +636,7 @@ def chat_completion_parts(reply: ChatCompletion) -> ChatTurnParts:
         )
         or None,
         tool_calls=[call.model_dump() for item in reply.choices for call in item.message.tool_calls or ()],
+        provider_data=_reply_metadata(reply),
         usage=_usage_metrics(reply.usage.model_dump()) if reply.usage is not None else None,
         finish_reason=(
             "error"
@@ -668,8 +669,8 @@ def _completed_tool_calls(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return calls
 
 
-def _reply_metadata(reply: ChatCompletionChunk) -> dict[str, Any]:
-    """Return the ``id`` and unknown fields a chunk carried, for stored provider data."""
+def _reply_metadata(reply: ChatCompletion | ChatCompletionChunk) -> dict[str, Any]:
+    """Return the response ID and provider extensions, including the reported upstream."""
     data: dict[str, Any] = {}
     if reply.id:
         data["id"] = reply.id

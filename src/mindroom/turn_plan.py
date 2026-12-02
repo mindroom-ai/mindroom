@@ -11,7 +11,8 @@ from mindroom.agent_cli.minimal_mode_preflight import minimal_mode_problems
 from mindroom.agent_modes import resolve_agent_mode_override
 from mindroom.hooks import EVENT_TURN_RESOLVE_PLAN, TurnPlan, TurnPlanContext, TurnPromptCacheEstimate, emit_turn_plan
 from mindroom.judgment.cold_cache import idle_seconds_before_turn
-from mindroom.llm.prompt_cache import assess_idle_prompt_cache
+from mindroom.llm.prompt_cache import assess_idle_prompt_cache, session_warm_key
+from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.reply_turn.request import correlation_id_for_request
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -41,14 +42,18 @@ def _context(
     storage = resolve_agent_storage(agent, config, paths, identity)
     mode = resolve_agent_mode_override(paths, storage.state_root, agent, session_id)
     now = time.time()
+    configured = config.models.get(model.model_name)
     idle = idle_seconds_before_turn(
         request.thread_history,
         agent_user_id=runtime.matrix_id.full_id,
         source_event_ids=request.sources.logical_source_event_ids,
         now=now,
-        session_key=(agent, session_id),
+        session_key=(
+            session_warm_key(storage.session_state_root, agent, session_id, model_identity(configured))
+            if configured is not None
+            else None
+        ),
     )
-    configured = config.models.get(model.model_name)
     cache = assess_idle_prompt_cache(
         configured_prompt_cache_policy(configured) if configured is not None else None,
         last_touched_at=now - idle if idle is not None else None,

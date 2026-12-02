@@ -140,7 +140,7 @@ def touch_file_version(path: Path, version: os.stat_result, *, now: float) -> No
     """Advance a sidecar's mtime only if it still holds the captured version, never a replacement."""
     with suppress(OSError), advisory_file_lock(path.parent / ".lock"):
         current = path.stat()
-        if current.st_ino == version.st_ino and version.st_mtime_ns <= current.st_mtime_ns and current.st_mtime <= now:
+        if current.st_ino == version.st_ino and version.st_mtime_ns == current.st_mtime_ns and current.st_mtime <= now:
             os.utime(path, (now, now))
 
 
