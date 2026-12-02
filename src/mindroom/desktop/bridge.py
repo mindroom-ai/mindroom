@@ -118,6 +118,7 @@ if TYPE_CHECKING:
 
     from mindroom.desktop.accessibility import AccessibilityState
     from mindroom.desktop.protocol import EncryptedDesktopMedia
+    from mindroom.desktop.shell import DesktopShellRequest
 
 logger = get_logger(__name__)
 
@@ -203,9 +204,9 @@ class DesktopControllerPolicy:
             msg = "Desktop bridge agent names must not be empty."
             raise ValueError(msg)
 
-    def caller_allowed(self, command: DesktopCommand) -> bool:
+    def caller_allowed(self, request: DesktopCommand | DesktopShellRequest) -> bool:
         """Return whether this controller's allowlist admits the human and agent provenance."""
-        return command.requester_id in self.allowed_requester_ids and command.agent_name in self.allowed_agent_names
+        return request.requester_id in self.allowed_requester_ids and request.agent_name in self.allowed_agent_names
 
 
 @dataclass(frozen=True, slots=True)
@@ -804,6 +805,13 @@ class DesktopBridge:
         removed_keys = [key for key in self._controllers if key not in new_map]
         self._controllers = new_map
         self.policy = next_policy
+
+        def caller_allowed(request: DesktopShellRequest) -> bool:
+            entry = new_map.get(request.controller_key)
+            return entry is not None and entry.caller_allowed(request)
+
+        if self.shell is not None:
+            self.shell.cancel_disallowed_pending(caller_allowed)
         with self._control_lock:
             for removed_key in removed_keys:
                 self._control_grants.pop(removed_key, None)

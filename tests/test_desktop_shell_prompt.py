@@ -15,6 +15,7 @@ import pytest_asyncio
 
 from mindroom.desktop.shell import DesktopShell, DesktopShellError, DesktopShellRequest, DesktopShellResult
 from mindroom.desktop.shell_prompt import (
+    _approval_id,
     _describe_pending_request,
     _escape_terminal_text,
     _parse_shell_approval,
@@ -117,6 +118,11 @@ async def _stop(task: asyncio.Task[None]) -> None:
 
 def _release(result: DesktopShellResult) -> None:
     result.output.close()
+
+
+def test_whitespace_only_approval_id_cannot_be_prompted() -> None:
+    """The terminal ignores unusable approval IDs instead of asking for a decision."""
+    assert _approval_id({"approval_id": " \t\n"}) is None
 
 
 @pytest.mark.parametrize(

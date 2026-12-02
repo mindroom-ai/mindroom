@@ -2812,6 +2812,69 @@ async def test_queued_shell_request_with_same_id_needs_its_own_local_approval(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requester", "agent", "held"),
+    [(BOB, "agent_a", False), (ALICE, "other_agent", False), (BOB, "agent_a", True), (ALICE, "agent_a", False)],
+    ids=["requester-removed", "agent-removed", "held-behind-input", "still-allowed"],
+)
+async def test_controller_update_withdraws_only_disallowed_shell_approvals(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    requester: str,
+    agent: str,
+    *,
+    held: bool,
+) -> None:
+    """A still-paired controller cannot get a withdrawn command approved after narrowing its allowlist."""
+    monkeypatch.setattr("mindroom.desktop.bridge.authenticated_sender_matches", _match_pinned)
+    shell = _local_shell()
+    bridge, ctrl_a, _, policy_a, policy_b = _two_controller_bridge(provider=FakeProvider(), shell=shell)
+    broader = replace(
+        policy_a,
+        allowed_requester_ids=frozenset({ALICE, BOB}),
+        allowed_agent_names=frozenset({"agent_a", "other_agent"}),
+    )
+    bridge.update_controllers((broader, policy_b))
+    run = replace(_run_shell("touch marker", tmp_path, requester_id=requester), agent_name=agent)
+    await bridge.on_to_device_event(_controller_event(ctrl_a, run))
+    allowed = (requester, agent) == (ALICE, "agent_a")
+    try:
+        with shell.agent_input() if held else nullcontext():
+            start_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+            if held:
+                await asyncio.sleep(0)
+                with pytest.raises(DesktopShellError, match="waiting for local approval"), shell.agent_input():
+                    pytest.fail("the request never reached the approval gate")
+                assert shell.status()["pending"] is None
+                approval_id = None
+            else:
+                approval_id = str((await _wait_for_pending_shell(bridge))["approval_id"])
+
+            status = bridge.update_controllers((policy_a, policy_b))
+            if allowed:
+                assert approval_id is not None
+                assert status["shell"]["pending"]["approval_id"] == approval_id
+                bridge.decide_local_shell(approval_id, approved=True, auto_approve_seconds=0)
+            else:
+                assert status["shell"]["pending"] is None
+                if approval_id is not None:
+                    with pytest.raises(DesktopShellError, match="No matching pending shell command"):
+                        bridge.decide_local_shell(approval_id, approved=True, auto_approve_seconds=300)
+
+        await asyncio.wait_for(start_lane, timeout=3)
+        await bridge.deliver_pending()
+        response = _response(transport)
+        assert response.ok is allowed
+        assert (tmp_path / "marker").exists() is allowed
+        if not allowed:
+            assert "cancelled before approval" in str(response.error)
+    finally:
+        await bridge.stop()
+        bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_two_controllers_per_controller_full_access_isolation(
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,

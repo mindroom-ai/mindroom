@@ -396,11 +396,47 @@ final class DesktopControlPresentationTests: XCTestCase {
         XCTAssertEqual(DesktopShellAutoApproval.choices.map(\.title), ["5 Minutes", "15 Minutes", "60 Minutes", "Until I Stop"])
     }
 
+    func testAutoApprovalConfirmationNamesOnlyTheTargetControllersAllowlist() {
+        let primary = DesktopControllerConfigStatus(
+            controllerKey: "a", userID: "@ctrl-a:example.org", deviceID: "DEV_A", ed25519: "key-a",
+            allowedRequesterIDs: ["@alice:example.org"], allowedAgentNames: ["agent-a"]
+        )
+        let secondary = DesktopControllerConfigStatus(
+            controllerKey: "b", userID: "@ctrl-b:example.org", deviceID: "DEV_B", ed25519: "key-b",
+            allowedRequesterIDs: ["@bob:example.org"], allowedAgentNames: ["agent-b"]
+        )
+        let value = status(
+            bridge: "observe_only", helper: "running", config: "ready", shellEnabled: true,
+            requesterIDs: primary.allowedRequesterIDs, agentNames: primary.allowedAgentNames, controllers: [primary, secondary]
+        )
+
+        let request = shellRequest(controllerKey: secondary.controllerKey)
+        XCTAssertEqual(value.controllerLabel(for: request), "@ctrl-b:example.org (DEV_B)")
+        let scoped = value.shellAutoApprovalScope(.minutes(15), for: request)
+        XCTAssertTrue(scoped.contains("Controller: @ctrl-b:example.org (DEV_B)"), scoped)
+        XCTAssertTrue(scoped.contains("Agents: agent-b\nRequesters: @bob:example.org"), scoped)
+        XCTAssertFalse(scoped.contains("agent-a"), scoped)
+        XCTAssertFalse(scoped.contains("@alice:example.org"), scoped)
+
+        let standalone = value.shellAutoApprovalScope(.minutes(15), for: nil)
+        XCTAssertTrue(standalone.contains("Agents: agent-a\nRequesters: @alice:example.org"), standalone)
+        XCTAssertFalse(standalone.contains("agent-b"), standalone)
+        XCTAssertEqual(value.shellAutoApprovalScope(.minutes(15), for: shellRequest()), standalone)
+
+        let unknown = shellRequest(controllerKey: "unknown")
+        XCTAssertNil(value.controllerLabel(for: unknown))
+        let unavailable = value.shellAutoApprovalScope(.minutes(15), for: unknown)
+        XCTAssertTrue(unavailable.contains("The allowlist for this controller is unavailable."), unavailable)
+        XCTAssertFalse(unavailable.contains("agent-a"), unavailable)
+        XCTAssertFalse(unavailable.contains("@alice:example.org"), unavailable)
+    }
+
     private func shellRequest(
-        command: String = "ls -la", cwd: String = "/Users/test", agent: String = "assistant"
+        command: String = "ls -la", cwd: String = "/Users/test", agent: String = "assistant", controllerKey: String = ""
     ) -> DesktopShellRequest {
         DesktopShellRequest(
-            approvalID: "approval:1", requestID: "shell-1", requesterID: "@person:example.org", agentName: agent,
+            approvalID: "approval:1", requestID: "shell-1", controllerKey: controllerKey,
+            requesterID: "@person:example.org", agentName: agent,
             command: command, cwd: cwd, expiresAtMilliseconds: 1_900_000_000_000
         )
     }
@@ -409,15 +445,16 @@ final class DesktopControlPresentationTests: XCTestCase {
         bridge: String, helper: String, config: String = "missing", apps: [String] = [],
         session: DesktopSessionState = .ready, permissionsGranted: Bool = true, enabled: Bool = true,
         fileRoots: [String] = [], shellEnabled: Bool = false, shell: DesktopShellStatus = DesktopShellStatus(),
-        browserConfigured: Bool = false, requesterIDs: [String]? = nil, agentNames: [String]? = nil
+        browserConfigured: Bool = false, requesterIDs: [String]? = nil, agentNames: [String]? = nil,
+        controllers: [DesktopControllerConfigStatus] = []
     ) -> DesktopStatus {
         let base = DesktopStatus.stopped
         return DesktopStatus(
             config: DesktopConfigStatus(
                 state: config, revision: 1, enabled: enabled,
-                controllerUserID: nil, controllerDeviceID: nil,
+                controllerUserID: controllers.first?.userID, controllerDeviceID: controllers.first?.deviceID,
                 allowedRequesterIDs: requesterIDs, allowedAgentNames: agentNames, allowedAppIDs: apps,
-                fileRoots: fileRoots, shellEnabled: shellEnabled
+                fileRoots: fileRoots, shellEnabled: shellEnabled, controllers: controllers
             ),
             pairing: DesktopPairingStatus(
                 state: "unpaired", sessionState: session, homeserver: "https://example.org",

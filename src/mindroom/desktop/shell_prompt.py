@@ -168,7 +168,7 @@ def _pending_request(control: _ShellApprovalControl) -> dict[str, object] | None
 
 def _approval_id(pending: Mapping[str, object]) -> str | None:
     approval_id = pending.get("approval_id")
-    return approval_id if isinstance(approval_id, str) and approval_id else None
+    return approval_id if isinstance(approval_id, str) and approval_id.strip() else None
 
 
 def _pending_approval_id(control: _ShellApprovalControl) -> str | None:

@@ -37,6 +37,24 @@ struct DesktopPermissionStatus: Codable, Equatable {
     }
 }
 
+struct DesktopControllerConfigStatus: Codable, Equatable {
+    let controllerKey: String
+    let userID: String
+    let deviceID: String
+    let ed25519: String
+    let allowedRequesterIDs: [String]
+    let allowedAgentNames: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case ed25519
+        case controllerKey = "controller_key"
+        case userID = "user_id"
+        case deviceID = "device_id"
+        case allowedRequesterIDs = "allowed_requester_ids"
+        case allowedAgentNames = "allowed_agent_names"
+    }
+}
+
 struct DesktopConfigStatus: Codable, Equatable {
     let state: String
     let revision: Int
@@ -48,9 +66,10 @@ struct DesktopConfigStatus: Codable, Equatable {
     let allowedAppIDs: [String]?
     var fileRoots: [String] = []
     var shellEnabled = false
+    var controllers: [DesktopControllerConfigStatus] = []
 
     enum CodingKeys: String, CodingKey {
-        case state, revision, enabled
+        case state, revision, enabled, controllers
         case controllerUserID = "controller_user_id"
         case controllerDeviceID = "controller_device_id"
         case allowedRequesterIDs = "allowed_requester_ids"
@@ -75,6 +94,7 @@ extension DesktopConfigStatus {
         // Absent folder and shell fields mean those capabilities are off.
         fileRoots = try container.decodeIfPresent([String].self, forKey: .fileRoots) ?? []
         shellEnabled = try container.decodeIfPresent(Bool.self, forKey: .shellEnabled) ?? false
+        controllers = try container.decodeIfPresent([DesktopControllerConfigStatus].self, forKey: .controllers) ?? []
     }
 }
 
@@ -206,8 +226,12 @@ struct DesktopShellRequest: Codable, Equatable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let approvalID = try container.decode(String.self, forKey: .approvalID)
+        guard !approvalID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .approvalID, in: container, debugDescription: "Expected a non-blank approval ID.")
+        }
         self.init(
-            approvalID: try container.decode(String.self, forKey: .approvalID),
+            approvalID: approvalID,
             requestID: try container.decode(String.self, forKey: .requestID),
             controllerKey: try container.decodeIfPresent(String.self, forKey: .controllerKey) ?? "",
             requesterID: try container.decode(String.self, forKey: .requesterID),

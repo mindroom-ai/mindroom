@@ -39,7 +39,7 @@ struct DesktopShellApprovalView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { confirmation in
-            Text(store.status.shellAutoApprovalScope(confirmation.approval))
+            Text(store.status.shellAutoApprovalScope(confirmation.approval, for: confirmation.request))
         }
     }
 
@@ -69,6 +69,9 @@ struct DesktopShellApprovalView: View {
             }
             detail("Agent", request.displayAgentName)
             detail("Requester", request.displayRequesterID)
+            if let controller = store.status.controllerLabel(for: request) {
+                detail("Controller", controller)
+            }
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 let remaining = max(0, Int(request.expiresAtMilliseconds / 1000 - context.date.timeIntervalSince1970))
                 Text("Expires in \(desktopDurationLabel(remaining)). It runs with your macOS account's access, not only inside the working folder.")

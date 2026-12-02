@@ -644,6 +644,18 @@ class DesktopShell:
         self._caller_handle(requester_id, agent_name, handle, controller_key=controller_key)
         return self._signal(handle, force=force)
 
+    def _cancel_current_request(self) -> None:
+        self._cancel_event.set()
+        if self._decision is not None and not self._decision.done():
+            self._decision.set_result("cancelled")
+        self._pending = None
+
+    def cancel_disallowed_pending(self, allowed: Callable[[DesktopShellRequest], bool]) -> None:
+        """Withdraw any now-disallowed approval, including one held behind agent input."""
+        admitted = self._admitted_request
+        if self._awaiting_decision and admitted is not None and not allowed(admitted):
+            self._cancel_current_request()
+
     def cancel_request(
         self,
         requester_id: str,
@@ -661,24 +673,13 @@ class DesktopShell:
                 and (controller_key is None or req_controller == controller_key)
             )
 
-        pending = self._pending.request if self._pending is not None else None
-        decision = self._decision
-        if (
-            pending is not None
-            and decision is not None
-            and not decision.done()
-            and _matches(pending.request_id, pending.requester_id, pending.agent_name, pending.controller_key)
-        ):
-            decision.set_result("cancelled")
-            self._pending = None
-            return "cancelled"
         admitted = self._admitted_request
         if (
             self._awaiting_decision
             and admitted is not None
             and _matches(admitted.request_id, admitted.requester_id, admitted.agent_name, admitted.controller_key)
         ):
-            self._cancel_event.set()
+            self._cancel_current_request()
             return "cancelled"
         if (
             self._active_request_id is not None
@@ -778,10 +779,7 @@ class DesktopShell:
         """
         if controller_key is None:
             self._leases.clear()
-            self._cancel_event.set()
-            if self._decision is not None and not self._decision.done():
-                self._decision.set_result("cancelled")
-                self._pending = None
+            self._cancel_current_request()
             self._registry.kill_all()
             for entry in self._handles.values():
                 entry.output.close()
@@ -792,10 +790,7 @@ class DesktopShell:
             raise DesktopShellError(message)
         self._leases.pop(controller_key, None)
         if self._busy and self._active_controller_key == controller_key:
-            self._cancel_event.set()
-            if self._decision is not None and not self._decision.done():
-                self._decision.set_result("cancelled")
-                self._pending = None
+            self._cancel_current_request()
         for handle in [h for h, entry in self._handles.items() if entry.controller_key == controller_key]:
             self._discard(handle)
 

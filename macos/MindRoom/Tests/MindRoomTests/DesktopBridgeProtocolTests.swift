@@ -36,6 +36,7 @@ final class DesktopBridgeProtocolTests: XCTestCase {
 
         XCTAssertEqual(status.config.fileRoots, [])
         XCTAssertFalse(status.config.shellEnabled)
+        XCTAssertEqual(status.config.controllers, [])
         XCTAssertEqual(status.shell, DesktopShellStatus())
     }
 
@@ -44,6 +45,10 @@ final class DesktopBridgeProtocolTests: XCTestCase {
         var config = try XCTUnwrap(object["config"] as? [String: Any])
         config["file_roots"] = ["/Users/test/Projects"]
         config["shell_enabled"] = true
+        config["controllers"] = [[
+            "controller_key": "controller-1", "user_id": "@controller:example.org", "device_id": "CLOUD",
+            "ed25519": "key", "allowed_requester_ids": ["@me:example.org"], "allowed_agent_names": ["assistant"],
+        ]]
         object["config"] = config
         object["shell"] = [
             "enabled": true,
@@ -65,6 +70,10 @@ final class DesktopBridgeProtocolTests: XCTestCase {
 
         XCTAssertEqual(status.config.fileRoots, ["/Users/test/Projects"])
         XCTAssertTrue(status.config.shellEnabled)
+        XCTAssertEqual(status.config.controllers, [DesktopControllerConfigStatus(
+            controllerKey: "controller-1", userID: "@controller:example.org", deviceID: "CLOUD", ed25519: "key",
+            allowedRequesterIDs: ["@me:example.org"], allowedAgentNames: ["assistant"]
+        )])
         XCTAssertEqual(status.shell.pending, DesktopShellRequest(
             approvalID: "approval:7", requestID: "shell-7", controllerKey: "controller-1",
             requesterID: "@me:example.org", agentName: "assistant",
@@ -82,7 +91,7 @@ final class DesktopBridgeProtocolTests: XCTestCase {
         XCTAssertEqual(reencoded, status)
     }
 
-    func testShellRequestRequiresApprovalIDButNotControllerKey() throws {
+    func testShellRequestRequiresNonblankApprovalIDButNotControllerKey() throws {
         var payload: [String: Any] = [
             "approval_id": "approval:1", "request_id": "shell-1", "requester_id": "@me:example.org",
             "agent_name": "assistant", "command": "ls", "cwd": "/Users/test", "expires_at_ms": 1_900_000_000_000,
@@ -91,6 +100,8 @@ final class DesktopBridgeProtocolTests: XCTestCase {
         let request = try decoder.decode(DesktopShellRequest.self, from: JSONSerialization.data(withJSONObject: payload))
         XCTAssertEqual(request.controllerKey, "")
         payload.removeValue(forKey: "approval_id")
+        XCTAssertThrowsError(try decoder.decode(DesktopShellRequest.self, from: JSONSerialization.data(withJSONObject: payload)))
+        payload["approval_id"] = " \t\n"
         XCTAssertThrowsError(try decoder.decode(DesktopShellRequest.self, from: JSONSerialization.data(withJSONObject: payload)))
     }
 
