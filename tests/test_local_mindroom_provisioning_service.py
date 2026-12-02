@@ -804,10 +804,10 @@ def test_check_agents_exempt_user_respects_retained_claims(tmp_path: Path, monke
     alice_usernames = [
         "mindroom_general",
         "mindroom_mindroom_dev",
-        "mindroom_web_research",
         _managed_agent_username("general", namespaced["namespace"]),
     ]
-    requested = [*alice_usernames, bob_username, "mindroom_router"]
+    # Even an unclaimed suffix such as "research" is ambiguous if it looks like a namespace.
+    requested = [*alice_usernames, bob_username, "mindroom_router", "mindroom_web_research"]
     alice_owned = {"owned_usernames": alice_usernames}
     bob_claim = {"namespace": bob["namespace"], "user_id": "@bob:mindroom.chat"}
 
@@ -854,14 +854,47 @@ def test_check_agents_exempt_user_respects_retained_claims(tmp_path: Path, monke
         assert _check_agents(restarted, requested).json() == {"owned_usernames": alice_usernames[-1:]}
 
 
+def test_check_agents_exempt_blocks_pre_upgrade_evictions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unrecorded namespaces in either historical format must not count as plain names."""
+    _patch_openid_auth(monkeypatch)
+    state_path = tmp_path / "state.sqlite3"
+    app = provisioning.create_app(_service_config(state_path))
+    own_namespace = "abgh2345"
+    with TestClient(app) as client:
+        exempt = _pair_local_client(client)
+        active = _pair_local_client(client)
+    _set_connection_namespace(state_path, exempt["client_id"], "")
+    _set_connection_namespace(state_path, active["client_id"], own_namespace)
+    with closing(sqlite3.connect(state_path)) as db, db:
+        db.execute("DROP TABLE claimed_namespaces")  # No ledger before the upgrade.
+
+    expected = [
+        "mindroom_general",
+        "mindroom_mindroom_dev",
+        "mindroom_home_assistant",
+        _managed_agent_username("general", own_namespace),
+    ]
+    requested = [*expected, "mindroom_general_gjkz2345", "mindroom_general_01deadbf"]
+
+    with TestClient(app) as client:
+        # The two historical namespaces have no connection rows or claims to load.
+        assert _stored_rows(state_path, "claimed_namespaces") == [
+            {"namespace": own_namespace, "user_id": "@alice:mindroom.chat"},
+        ]
+        checked = _check_agents(client, requested)
+        assert checked.status_code == 200
+        assert checked.json() == {"owned_usernames": expected}
+
+
 def test_check_agents_limits_batch_size_and_requests_per_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A request may check up to 64 usernames, and verified users have separate rate budgets."""
+    """Bound batch size and username length, and give verified users separate rate budgets."""
     _patch_openid_auth(monkeypatch)
     app = provisioning.create_app(_service_config(tmp_path / "state.sqlite3"))
 
     with TestClient(app) as client:
         assert _check_agents(client, ["mindroom_general"] * 65).status_code == 422
-        assert _check_agents(client, ["mindroom_general"] * 64).status_code == 200
+        assert _check_agents(client, ["x" * 256]).status_code == 422
+        assert _check_agents(client, ["x" * 255] * 64).status_code == 200
         for _ in range(59):
             assert _check_agents(client, []).status_code == 200
         assert _check_agents(client, []).status_code == 429

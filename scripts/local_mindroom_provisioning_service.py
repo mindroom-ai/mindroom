@@ -147,6 +147,7 @@ RATE_LIMIT_CLEANUP_INTERVAL_SECONDS = 300
 RATE_LIMIT_STALE_SECONDS = 3600
 NAMESPACE_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 NAMESPACE_LENGTH = 8
+_PROVISIONED_NAMESPACE_RE = re.compile(r"^(?:[abcdefghjkmnpqrstuvwxyz23456789]{8}|[0-9a-f]{8})$")
 MANAGED_AGENT_USERNAME_PREFIX = "mindroom_"
 MATRIX_LOCALPART_RE = re.compile(r"\A[-a-z0-9._=/+]+\Z")
 # The local MindRoom client (src/mindroom/matrix/provisioning.py) classifies
@@ -272,7 +273,7 @@ class ProvisioningState:
     pair_session_by_hash: dict[str, str]
     pair_session_by_device_secret_hash: dict[str, str]
     connections: dict[str, LocalConnection]
-    claimed_namespaces: dict[str, str]
+    claimed_namespaces: set[str]
     rate_limit_buckets: dict[str, list[float]]
     last_rate_limit_cleanup: float
 
@@ -298,7 +299,7 @@ class ConnectionsResponse(BaseModel):
 class CheckAgentsRequest(BaseModel):
     """Localparts to check against the authenticated user's paired installs."""
 
-    usernames: list[str] = Field(..., max_length=64)
+    usernames: list[Annotated[str, Field(max_length=255)]] = Field(..., max_length=64)
 
 
 class CheckAgentsResponse(BaseModel):
@@ -409,7 +410,7 @@ def _new_runtime_state(db: sqlite3.Connection) -> ProvisioningState:
         pair_session_by_hash={},
         pair_session_by_device_secret_hash={},
         connections={},
-        claimed_namespaces={},
+        claimed_namespaces=set(),
         rate_limit_buckets={},
         last_rate_limit_cleanup=0.0,
     )
@@ -429,11 +430,10 @@ def _derive_namespace(seed: str) -> str:
 
 
 def _generate_connection_namespace(state: ProvisioningState) -> str:
-    """Generate a namespace that has never been claimed."""
-    existing = {connection.namespace for connection in state.connections.values()}
+    """Generate a namespace not in the claim ledger."""
     while True:
         candidate = "".join(secrets.choice(NAMESPACE_ALPHABET) for _ in range(NAMESPACE_LENGTH))
-        if candidate not in existing and candidate not in state.claimed_namespaces:
+        if candidate not in state.claimed_namespaces:
             return candidate
 
 
@@ -804,7 +804,7 @@ def _load_state_unlocked(state: ProvisioningState, state_path: Path) -> None:
             if connection.namespace
         ),
     )
-    state.claimed_namespaces = dict(db.execute("SELECT namespace, user_id FROM claimed_namespaces"))
+    state.claimed_namespaces = {row["namespace"] for row in db.execute("SELECT namespace FROM claimed_namespaces")}
 
     connections_by_user: dict[str, list[LocalConnection]] = {}
     for connection in state.connections.values():
@@ -1158,7 +1158,7 @@ def _create_connection_unlocked(
         "INSERT INTO claimed_namespaces (namespace, user_id) VALUES (?, ?)",
         (connection.namespace, user_id),
     )
-    state.claimed_namespaces[connection.namespace] = user_id
+    state.claimed_namespaces.add(connection.namespace)
     return connection, client_secret
 
 
@@ -1344,14 +1344,17 @@ async def check_agents(
     user_id: Annotated[str, Depends(_verify_openid_user)],
     state: Annotated[ProvisioningState, Depends(_runtime_state_from_request)],
 ) -> CheckAgentsResponse:
-    """Report which requested agent localparts the authenticated Matrix user owns."""
+    """Report which requested agent localparts the authenticated Matrix user owns.
+
+    This assumes the deployment reserves registration of ``mindroom_*`` accounts to this provisioning service.
+    """
     owned_usernames: list[str] = []
     async with state.lock:
         _enforce_rate_limit_unlocked(state, key=f"agents:check:{user_id}", limit=60, window_seconds=60)
         active = [c for c in state.connections.values() if c.user_id == user_id and c.revoked_at is None]
         namespaces = {c.namespace for c in active if c.namespace}
         exempt = any(c.namespace == "" for c in active)
-        for lower in dict.fromkeys(username.lower() for username in payload.usernames if isinstance(username, str)):
+        for lower in dict.fromkeys(username.lower() for username in payload.usernames):
             if not MATRIX_LOCALPART_RE.match(lower) or not lower.startswith(MANAGED_AGENT_USERNAME_PREFIX):
                 continue
             rest = lower[len(MANAGED_AGENT_USERNAME_PREFIX) :]
@@ -1361,8 +1364,12 @@ async def check_agents(
                 owned_usernames.append(lower)
             elif exempt:
                 _, separator, tail = rest.rpartition("_")
-                if not separator or tail not in state.claimed_namespaces:
-                    owned_usernames.append(lower)
+                # Connections evicted before the ledger was added left no claims to backfill.
+                if separator and (
+                    tail in state.claimed_namespaces or _PROVISIONED_NAMESPACE_RE.fullmatch(tail) is not None
+                ):
+                    continue
+                owned_usernames.append(lower)
 
     response.headers["Cache-Control"] = "private, no-store"
     return CheckAgentsResponse(owned_usernames=owned_usernames)
