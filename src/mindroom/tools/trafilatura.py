@@ -100,7 +100,7 @@ def _new_url_store() -> UrlStore:
 
 @dataclass
 class _Call:
-    """One batch extract or crawl: when it started, whether its crawl has fetched its start page, and its crawl state."""
+    """One batch extract or crawl: when it started, whether it has attempted a page fetch, and its crawl state."""
 
     started: float
     crawl_started: bool = False
@@ -183,9 +183,14 @@ def _crawl_fetch_response(url: str, *, decode: bool = False, config: ConfigParse
 
 
 def _crawl_page(params: CrawlParameters, initial: bool = False) -> CrawlParameters:
-    """Visit the crawl's next page, or end the crawl, leaving its unvisited pages, once its share of time is spent."""
+    """Visit the next page within the crawl budget, or stop once it is spent."""
     left = _seconds_left(_CRAWL_SHARE)
     if left is not None and left <= 0:
+        call = _call.get()
+        if call is not None and not call.crawl_started:
+            # Extraction would fetch the still-queued homepage, bypassing the delay after robots.txt.
+            msg = "Crawl time limit reached before fetching the homepage"
+            raise TimeoutError(msg)
         params.is_on = False
         return params
     if _visit_page is None:
@@ -490,11 +495,12 @@ class _TrafilaturaTools(Toolkit):
                             extracted_content[url] = f"Error extracting content: {exc}"
                     crawl_results["extracted_content"] = extracted_content
 
-                trafilatura.reset_caches()
                 return json.dumps(crawl_results, indent=2, default=str)
             except Exception as exc:
                 logger.warning("trafilatura_crawl_website_failed", homepage_url=homepage_url, error=str(exc))
                 return f"Error crawling website {homepage_url}: {exc}"
+            finally:
+                trafilatura.reset_caches()
 
 
 @register_tool_with_metadata(

@@ -9,6 +9,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -423,6 +424,46 @@ def test_trafilatura_crawl_stops_visiting_pages_at_half_its_time_limit_and_extra
     assert set(crawl["to_visit"]) <= {"https://example.com/docs", "https://example.com/guide"}
     for unvisited in crawl["to_visit"]:
         assert "Configure a bridge" in crawl["extracted_content"][unvisited]
+
+
+def test_trafilatura_crawl_times_out_before_fetching_homepage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """If the delay after robots.txt spends the crawl budget, content extraction must not fetch the seed."""
+    elapsed = [0.0]
+
+    def pause(seconds: float) -> None:
+        elapsed[0] += seconds
+
+    monkeypatch.setattr(trafilatura_module, "time", SimpleNamespace(monotonic=lambda: elapsed[0], sleep=pause))
+    reset_caches = Mock()
+    monkeypatch.setattr("trafilatura.meta.reset_caches", reset_caches)
+    homepage = "https://example.com/"
+    robots_url = f"{homepage}robots.txt"
+    requests = serve_routes(
+        monkeypatch,
+        {
+            robots_url: httpx.Response(200, text="User-agent: *\nCrawl-delay: 3600\n"),
+            homepage: httpx.Response(200, text=_HOMEPAGE_HTML),
+        },
+    )
+
+    result = trafilatura_tools()().trafilatura_crawl_website(homepage, extract_content=True)
+
+    assert elapsed[0] == trafilatura_module.CALL_SECONDS / 2
+    assert [str(request.url) for request in requests] == [robots_url]
+    assert result == f"Error crawling website {homepage}: Crawl time limit reached before fetching the homepage"
+    reset_caches.assert_called_once_with()
+
+
+def test_trafilatura_crawl_disallowed_homepage_is_not_a_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A robots.txt disallow can leave no fetches without spending the crawl budget."""
+    homepage = "https://example.com/"
+    robots_url = f"{homepage}robots.txt"
+    requests = serve_routes(monkeypatch, {robots_url: httpx.Response(200, text="User-agent: *\nDisallow: /\n")})
+
+    result = trafilatura_tools()().trafilatura_crawl_website(homepage)
+
+    assert json.loads(result)["to_visit"] == []
+    assert [str(request.url) for request in requests] == [robots_url]
 
 
 def test_trafilatura_factory_installs_guarded_fetchers() -> None:
