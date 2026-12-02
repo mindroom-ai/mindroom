@@ -50,6 +50,7 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.mcp.errors import MCPToolCallError
 from mindroom.message_target import MessageTarget
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption, resolve_owner_run
 from mindroom.redaction import REDACTED
 from mindroom.server_fetch_url import ServerFetchUrlError
 from mindroom.session_storage.types import ConversationSession
@@ -778,6 +779,25 @@ assert batch([('data', 'typo', {{}})]) == [{{'ok': False, 'error': expected}}]
     )
     assert "Result: hint checked" in result
     assert "unavailable failed x2" in result.splitlines()[-1]
+
+
+@pytest.mark.asyncio
+async def test_code_mode_cannot_call_the_builtin_goal_tool(authority: DetachedRequesterContext) -> None:
+    """Monty cannot discover or run the owning reply's native completion tool."""
+    [offer] = resolve_owner_run(OwnerRun(OwnerRunOption.GOAL, "$goal")).owner_tool_offers
+    [function] = offer.toolkit.functions
+    name = f"{function.registered_toolkit or 'agent'}.complete_goal"
+    result = await _script_result(
+        f"""{_REFUSAL}
+assert [entry['toolkit'] for entry in list_tools()] == ['data', 'data']
+assert 'not available to Code Mode' in refusal(lambda: tool({name!r}), 'the direct completion tool ran')
+'goal tool hidden'
+""",
+        authority,
+        offer.project(),
+        _data(),
+    )
+    assert "Result: goal tool hidden" in result
 
 
 @pytest.mark.asyncio

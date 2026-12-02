@@ -1266,7 +1266,11 @@ class TestRouterSkipsSingleAgent:
             "restrictions": UNRESTRICTED,
             "extra_content": None,
             "media_events": None,
-            "handled_turn": None,
+            "handled_turn": TurnRecord.create(
+                [event.event_id],
+                source_event_prompts={event.event_id: event.body},
+                requester_id=event.sender,
+            ),
             "prompt_is_structured": False,
             "mid_turn_mode": MidTurnMode.AUTO,
         }

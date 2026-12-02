@@ -72,6 +72,11 @@ def is_queued_notice_message(message: Message) -> bool:
     return marker is True or marker == "persisted"
 
 
+def is_continuation_notice(message: Message) -> bool:
+    """Return whether the runtime sent this context to continue an accepted prose turn."""
+    return message.meta.runtime_event == "continuation"
+
+
 def is_consumable_runtime_event(message: Message) -> bool:
     """Return whether the runtime sent a one-shot event, rather than standing context or live queue state."""
     return message.meta.runtime_event is not None or is_parent_steering_message(message)
@@ -91,7 +96,7 @@ def included_in_summary_input(message: Message) -> bool:
     """Return whether portable compaction should read this message."""
     event = message.meta.runtime_event
     return event in ("handoff", "wake") or (
-        not message.is_turn_context and event != "notice" and not is_queued_notice_message(message)
+        not message.is_turn_context and event is None and not is_queued_notice_message(message)
     )
 
 
@@ -421,6 +426,7 @@ __all__ = [
     "Unset",
     "included_in_summary_input",
     "is_consumable_runtime_event",
+    "is_continuation_notice",
     "is_media_follow_up",
     "is_own_model_message",
     "is_parent_steering_message",

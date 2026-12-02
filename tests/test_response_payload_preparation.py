@@ -221,10 +221,11 @@ async def test_a_lone_routed_message_is_answered_as_its_sender_last_edited_it(
     target = _target(thread_id="$thread")
     build = AsyncMock(return_value=DispatchPayload(prompt="built"))
 
+    request = _request(target, _preparation(target), thread_history=held, prompt_source_event_ids=routed)
     with patch.object(bot._inbound_turn_normalizer, "build_dispatch_payload_with_attachments", new=build):
-        await bot._request_payload_preparer.prepare(
-            _request(target, _preparation(target), thread_history=held, prompt_source_event_ids=routed),
-        )
+        preparer = bot._request_payload_preparer
+        refreshed = await preparer.refresh_route(request) if routed else request
+        await preparer.prepare(refreshed)
 
     assert build.await_args.args[0].prompt == answered
 
@@ -257,15 +258,15 @@ async def test_a_lone_routed_message_is_answered_as_edited_only_past_the_edit_it
     build = AsyncMock(return_value=DispatchPayload(prompt="built"))
     held = [_held("$first", "the thread's text", revision=held_revision[1], edited_at=held_revision[0])]
 
+    request = _request(
+        target,
+        _preparation(target, routed_revision=selected),
+        thread_history=held,
+        prompt_source_event_ids=("$first",),
+    )
     with patch.object(bot._inbound_turn_normalizer, "build_dispatch_payload_with_attachments", new=build):
-        await bot._request_payload_preparer.prepare(
-            _request(
-                target,
-                _preparation(target, routed_revision=selected),
-                thread_history=held,
-                prompt_source_event_ids=("$first",),
-            ),
-        )
+        preparer = bot._request_payload_preparer
+        await preparer.prepare(await preparer.refresh_route(request))
 
     assert build.await_args.args[0].prompt == answered
 

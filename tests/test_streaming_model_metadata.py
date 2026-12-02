@@ -68,6 +68,7 @@ from mindroom.streaming import send_streaming_response
 from mindroom.tool_system.events import FailedReply
 from mindroom.turn_model import resolve_turn_model
 from mindroom.turn_policy import ResponseAction
+from mindroom.turn_record import FixedReply
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.budget_helpers import budget_monitor_with_spend
@@ -1528,11 +1529,9 @@ async def test_rejected_team_regeneration_seals_terminal_ai_run_without_stale_mo
     )
     writes_before = len(turn.homeserver.writes)
     assert (
-        await turn.runner.deliver_team_rejection(
+        await turn.runner.deliver_fixed_reply(
             regen_request,
-            member_names=["writer", "checker"],
-            team_mode="collaborate",
-            rejection_message="Team cannot run for this regeneration.",
+            FixedReply("Team cannot run for this regeneration."),
         )
         == Owned()
     )

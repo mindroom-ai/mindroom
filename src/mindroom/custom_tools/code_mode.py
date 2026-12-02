@@ -23,11 +23,10 @@ from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.approval.tool_owners import authorize_prepared_tool_call
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
-from mindroom.custom_tools.job import is_job_function
-from mindroom.delegation.state import is_delegate_toolkit_function
 from mindroom.desktop.client import DesktopRequestError
 from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPToolCallError
+from mindroom.nested_callability import inline_nested_callable
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallMedia,
@@ -97,13 +96,8 @@ _REJECTED_ARGUMENTS = {"background_after", OUTPUT_PATH_ARGUMENT}
 def code_mode_callable(function: ToolFunction, *, tools: ToolRegistry) -> bool:
     """Return whether the function can be offered to the Monty guest catalog."""
     toolkit = function.registered_toolkit
-    return not (
-        function.gate is not None
-        or is_job_function(function)
-        or function.controls_run
-        or function.requires_native_run
-        or is_delegate_toolkit_function(function)
-        or function.name in {"call_tool", SHELL_FUNCTION}
+    return inline_nested_callable(function) and not (
+        function.name in {"call_tool", SHELL_FUNCTION}
         or toolkit in _BLOCKED_TOOLKITS
         or (toolkit, function.name) in _BLOCKED_FUNCTIONS
         or (toolkit is not None and (metadata := tools.get(toolkit)) is not None and metadata.executes_code)

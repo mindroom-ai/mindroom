@@ -141,6 +141,7 @@ from mindroom.streaming import (
     UnfinishedStreamedReply,
 )
 from mindroom.teams.envelope import TeamTurnSpec, team_response_stream
+from mindroom.teams.formation import select_ad_hoc_team_mode
 from mindroom.teams.members import allow_direct_private_team_agents
 from mindroom.teams.spec import TeamMode
 from mindroom.thread_models import set_thread_model_override
@@ -167,7 +168,7 @@ from mindroom.turn_model import (
 )
 from mindroom.turn_origin import SenderKind, TurnIntent
 from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
-from mindroom.turn_record import RevisionSnapshotChangedError
+from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError
 from mindroom.turn_restrictions import TurnRestrictions
 
 from .delivery_gateway import (
@@ -367,11 +368,11 @@ async def _normalize_late_stopped_reply(
             ),
         )
     if request.participation is not None:
-        deferred_voice = request.on_participation_approved
+        on_approved = participation.on_approved if participation is not None else None
         request = replace(request, participation=None, on_participation_approved=None)
         participation = None
-        if deferred_voice is not None:
-            await deferred_voice()
+        if on_approved is not None:
+            await on_approved()
     return request, participation
 
 
@@ -414,8 +415,6 @@ class _TeamResponseRequest:
 
     member_names: tuple[str, ...]
     team_mode: str
-    # Why a configured team cannot answer: the turn delivers it as its final instead of running the team.
-    rejection_message: str | None = None
 
 
 @dataclass(frozen=True)
@@ -606,18 +605,8 @@ class ResponseRunner:
         """Return the events of one room's replies whose span runs in this bot instance."""
         return set(await self.deps.replies.live_event_ids(room_id))
 
-    async def _run_locked_response_lifecycle(
-        self,
-        request: ResponseRequest,
-        *,
-        response_kind: str,
-        locked_operation: Callable[[], Awaitable[SourceFate]],
-        signal_queued_message: bool = True,
-        member_names: Sequence[str] = (),
-    ) -> SourceFate:
-        """Admit one response, then run it under its conversation's lock; return what it did with its sources."""
-        gate = self.deps.runtime.response_admission_gate
-        log_context = {"response_kind": response_kind, **request.response_envelope.target.log_context}
+    def _mid_turn_gate(self, request: ResponseRequest) -> MidTurnGate | None:
+        """Bind this reply's judge and acknowledgement to the request it actually answers."""
 
         async def acknowledge_deferred(key: str, event_id: str) -> None:
             await self.deps.delivery_gateway.send_judgment_reaction(
@@ -627,6 +616,28 @@ class ResponseRunner:
                 key=key,
                 kind="mid_turn_defer",
             )
+
+        return _mid_turn_for_request(
+            request,
+            self.deps.runtime.config,
+            self.deps.runtime_paths,
+            # A contact turn shows only its 👀, never a deferral's reaction on the other side's message.
+            on_defer=None if request.contact is not None else acknowledge_deferred,
+        )
+
+    async def _run_locked_response_lifecycle(
+        self,
+        request: ResponseRequest,
+        *,
+        response_kind: str,
+        locked_operation: Callable[[], Awaitable[SourceFate]],
+        signal_queued_message: bool = True,
+        install_mid_turn_judge: bool = True,
+        member_names: Sequence[str] = (),
+    ) -> SourceFate:
+        """Admit one response, then run it under its conversation's lock; return what it did with its sources."""
+        gate = self.deps.runtime.response_admission_gate
+        log_context = {"response_kind": response_kind, **request.response_envelope.target.log_context}
 
         async with admitted_response_decision(
             gate,
@@ -662,12 +673,12 @@ class ResponseRunner:
                             target=request.response_envelope.target,
                             response_envelope=request.response_envelope,
                             pipeline_timing=request.pipeline_timing,
-                            mid_turn_gate=_mid_turn_for_request(
-                                request,
-                                self.deps.runtime.config,
-                                self.deps.runtime_paths,
-                                # A contact turn shows only its 👀, never a deferral's reaction on the other side's message.
-                                on_defer=None if request.contact is not None else acknowledge_deferred,
+                            mid_turn_gate=(
+                                self._mid_turn_gate(request)
+                                if install_mid_turn_judge
+                                and not request.can_refresh_route
+                                and (request.disposition is None or request.disposition.fixed_reply is None)
+                                else None
                             ),
                             locked_operation=lambda: self._run_locked_ending_span(request, locked_operation),
                             signal_queued_message=signal_queued_message and not request.quiet,
@@ -851,6 +862,15 @@ class ResponseRunner:
             # replays them, or the resolution of the reply's earlier writes retries them.
             return Owned()
         slot.handle = handle
+        if handle.span.kind in {rl.SpanKind.REPLAY, rl.SpanKind.REGENERATION}:
+            # The retained answer can include inputs no longer present in the replayed source revision.
+            envelope = request.response_envelope
+            restrictions = TurnRestrictions.combine((envelope.origin.restrictions, handle.base.turn_restrictions))
+            if restrictions != envelope.origin.restrictions:
+                request = replace(
+                    request,
+                    response_envelope=replace(envelope, origin=replace(envelope.origin, restrictions=restrictions)),
+                )
         return request
 
     async def handoff_approval_source(self, source_event_id: str) -> bool | None:
@@ -1187,15 +1207,14 @@ class ResponseRunner:
         request: ResponseRequest,
         *,
         exclude_history_event_id: str | None = None,
+        route_refreshed: bool = False,
     ) -> ResponseRequest:
         """Refresh thread history and rebuild any history-derived payload once locked."""
         try:
             if request.pipeline_timing is not None:
                 request.pipeline_timing.mark("thread_refresh_start")
-            request = await self.locked.refresh_model_history(
-                request,
-                exclude_event_id=exclude_history_event_id,
-            )
+            if not route_refreshed:
+                request = await self.locked.refresh_model_history(request, exclude_event_id=exclude_history_event_id)
             self.locked.bind_mid_turn_context(request)
             if request.pipeline_timing is not None:
                 request.pipeline_timing.mark("thread_refresh_ready")
@@ -1257,6 +1276,7 @@ class ResponseRunner:
             thread_id=target.resolved_thread_id,
             requester_id=requester_id,
             matrix_run_metadata=_turn_run_metadata(request),
+            owner_run=request.owner_run,
             current_sender_id=request.response_envelope.origin.speaker_id,
             history_boundary_event_id=request.history_boundary_event_id,
             prompt_source_event_ids=request.prompt_source_event_ids,
@@ -1445,7 +1465,10 @@ class ResponseRunner:
                 session_id=session_id,
                 event_ids={*request.sources.pending_event_ids, *request.sources.logical_source_event_ids},
                 natively=restarts <= _NATIVE_RECOVERY_LIMIT,
+                owner_run=request.owner_run,
             )
+            if turn.owner_run_fulfilled:
+                request = replace(request, owner_run_fulfilled=True)
             if turn.prompt_folded and request.response_envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP:
                 prompt = (
                     "[SYSTEM NOTICE - INTERRUPTED TURN RESUMED] Continue from the compacted history "
@@ -1596,6 +1619,7 @@ class ResponseRunner:
         placeholder_event_id: str | None,
         history_scope: HistoryScope | None = None,
         execution_identity: ToolExecutionIdentity | None = None,
+        route_refreshed: bool = False,
     ) -> ResponseRequest | SourceFate | _TerminalClaimedSource:
         """Refresh a claimed turn's history and payload, gate its sources again, and tell it what an earlier attempt did.
 
@@ -1604,7 +1628,11 @@ class ResponseRunner:
         """
         # The turn answers in the target that owns its lock, whatever envelope its payload preparation returns.
         target = request.response_envelope.target
-        request = await self._prepare_request_after_lock(request, exclude_history_event_id=placeholder_event_id)
+        request = await self._prepare_request_after_lock(
+            request,
+            exclude_history_event_id=placeholder_event_id,
+            route_refreshed=route_refreshed,
+        )
         if request.response_envelope.target != target:
             request = replace(request, response_envelope=replace(request.response_envelope, target=target))
         prepared = await self._prepare_locked_source(request)
@@ -1745,33 +1773,23 @@ class ResponseRunner:
             _TeamResponseRequest(member_names=tuple(member_names), team_mode=team_mode),
         )
 
-    async def deliver_team_rejection(
-        self,
-        request: ResponseRequest,
-        *,
-        member_names: Sequence[str],
-        team_mode: str,
-        rejection_message: str,
-    ) -> SourceFate:
-        """Deliver why a configured team cannot answer as the final of the reply this request claims.
-
-        A regeneration's request names its existing reply, so the rejection
-        edits that reply in place and its records settle the turn.
-        """
-        return await self._run_team_turn(
+    async def deliver_fixed_reply(self, request: ResponseRequest, reply: FixedReply) -> SourceFate:
+        """Answer through the owning span, editing its existing reply if this is a regeneration."""
+        request = self.locked.with_contact(request)
+        response_kind = "team" if self.deps.agent_name in self.deps.runtime.config.teams else "ai"
+        return await self._run_locked_response_lifecycle(
             request,
-            _TeamResponseRequest(
-                member_names=tuple(member_names),
-                team_mode=team_mode,
-                rejection_message=rejection_message,
-            ),
+            response_kind=response_kind,
+            locked_operation=lambda: self._run_locked_turn(request, team=None, fixed_reply=reply),
+            signal_queued_message=False,
+            install_mid_turn_judge=False,
         )
 
     async def _run_team_turn(self, request: ResponseRequest, team_request: _TeamResponseRequest) -> SourceFate:
         return await self._run_locked_response_lifecycle(
             request,
             response_kind="team",
-            locked_operation=lambda: self._run_locked_turn(request, team=team_request, participation=None),
+            locked_operation=lambda: self._run_locked_turn(request, team=team_request),
             member_names=team_request.member_names,
         )
 
@@ -1830,7 +1848,8 @@ class ResponseRunner:
         request: ResponseRequest,
         *,
         team: _TeamResponseRequest | None,
-        participation: ParticipationGate | None,
+        participation: ParticipationGate | None = None,
+        fixed_reply: FixedReply | None = None,
     ) -> SourceFate:
         """Admit, prepare, generate, and settle one agent or team turn while the conversation's lock is held.
 
@@ -1845,6 +1864,7 @@ class ResponseRunner:
                     team=team,
                     participation=participation,
                     activate_run=activate_run,
+                    fixed_reply=fixed_reply,
                 )
             except (ReplyMembershipPendingError, RevisionSnapshotChangedError, ResponseAdmissionRefusedError):
                 raise
@@ -1896,13 +1916,14 @@ class ResponseRunner:
         except Exception:
             self.deps.logger.warning("contact_turn_receipt_failed", room_id=request.room_id, exc_info=True)
 
-    async def _prepare_locked_turn(
+    async def _prepare_locked_turn(  # noqa: C901 - ordered gates shared by fixed, agent, and team turns
         self,
         request: ResponseRequest,
         *,
         team: _TeamResponseRequest | None,
         participation: ParticipationGate | None,
         activate_run: Callable[[ParticipationGate | None], None] = _noop_activate_run,
+        fixed_reply: FixedReply | None = None,
     ) -> _LockedTurn | SourceFate:
         """Admit and prepare one turn: what its generation and settlement read, or what became of its sources.
 
@@ -1911,7 +1932,7 @@ class ResponseRunner:
         """
         target = request.response_envelope.target
         execution_identity = self.deps.tool_runtime.build_execution_identity(target=target, user_id=request.user_id)
-        response_kind = "ai" if team is None else "team"
+        response_kind = "team" if team is not None or self.deps.state_writer.history_scope().kind == "team" else "ai"
         member_names = () if team is None else team.member_names
         request = replace(request, participating_agent_names=member_names or (self.deps.agent_name,))
         history_scope = (
@@ -1937,7 +1958,26 @@ class ResponseRunner:
         )
         if not isinstance(admitted, ResponseRequest):
             return admitted
-        request, participation = await _normalize_late_stopped_reply(admitted, participation)
+        request = admitted
+        route_refreshed = request.can_refresh_route
+        if route_refreshed:
+            refreshed = await self._run_cancellable_preparation(
+                request,
+                response_kind=response_kind,
+                coroutine=self._refresh_claimed_route(request),
+            )
+            if not isinstance(refreshed, ResponseRequest):
+                return refreshed
+            request = refreshed
+        reply = fixed_reply or (request.disposition.fixed_reply if request.disposition is not None else None)
+        if reply is not None:
+            activate_run(None)
+            await self._settle_fixed_reply(request, reply, response_kind=response_kind)
+            return Owned()
+        if route_refreshed:
+            self.lifecycle_coordinator.install_mid_turn_gate(target, self._mid_turn_gate(request))
+        team = await self._select_model_path(request, team)
+        request, participation = await _normalize_late_stopped_reply(request, participation)
         runtime_model: TurnModel | None = None
         team_models: TeamTurnModelSelection | None = None
         if team is None:
@@ -1960,29 +2000,27 @@ class ResponseRunner:
                 explicit=runtime_model.model_name,
             )
         else:
-            team_models = (
-                None
-                if team.rejection_message is not None
-                else resolve_team_turn_models(
-                    self.deps.runtime.config,
-                    self.deps.runtime_paths,
-                    ModelScope(
-                        entity=self.deps.agent_name,
-                        room_id=request.room_id,
-                        thread_id=target.resolved_thread_id,
-                        explicit=request.scheduled_model,
-                    ),
-                    list(team.member_names),
-                    self._turn_budget(request),
-                )
+            team_models = resolve_team_turn_models(
+                self.deps.runtime.config,
+                self.deps.runtime_paths,
+                ModelScope(
+                    entity=self.deps.agent_name,
+                    room_id=request.room_id,
+                    thread_id=target.resolved_thread_id,
+                    explicit=request.scheduled_model,
+                ),
+                list(team.member_names),
+                self._turn_budget(request),
             )
-            placeholder_model_name = team_models.team_model_name if team_models is not None else None
+            placeholder_model_name = team_models.team_model_name
         # A planner (or resumed workflow) may answer without a model.
         handle = current_span()
         replay = handle is not None and handle.span.kind is rl.SpanKind.REPLAY
         has_planner = has_turn_planners(self.deps.tool_runtime)
         self._set_span_reply_model(
-            placeholder_model_name if team is not None or not (has_planner or replay) else None,
+            placeholder_model_name
+            if team is not None or request.requires_model_loop or not (has_planner or replay)
+            else None,
         )
         activate_run(participation)
         placeholder_event_id = await self._send_placeholder(
@@ -1999,13 +2037,14 @@ class ResponseRunner:
         )
         self.locked.start_stop_button(request, placeholder_event_id or existing_event_id(request))
 
-        async def prepare_turn() -> _LockedTurn | ResponseRequest | SourceFate | _TerminalClaimedSource:
+        async def prepare_turn() -> _LockedTurn | SourceFate | _TerminalClaimedSource:
             try:
                 prepared = await self._prepare_claimed_request(
                     request,
                     placeholder_event_id=placeholder_event_id,
                     history_scope=history_scope,
                     execution_identity=execution_identity,
+                    route_refreshed=route_refreshed,
                 )
                 if not isinstance(prepared, ResponseRequest):
                     return prepared
@@ -2022,55 +2061,75 @@ class ResponseRunner:
                         execution_identity=execution_identity,
                         participation=participation,
                     )
-                if team.rejection_message is None:
-                    assert team_models is not None
-                    return await self._prepare_team_turn(
-                        prepared,
-                        team=team,
-                        team_models=team_models,
-                        history_scope=history_scope,
-                    )
+                assert team_models is not None
+                return await self._prepare_team_turn(
+                    prepared,
+                    team=team,
+                    team_models=team_models,
+                    history_scope=history_scope,
+                )
             except Exception as error:
                 _reraise_post_placeholder_error(error, has_placeholder=placeholder_event_id is not None)
-            return prepared
 
-        prepared_turn = await self._run_cancellable_preparation(
+        return await self._run_cancellable_preparation(
             request,
             response_kind=response_kind,
             coroutine=prepare_turn(),
         )
-        if isinstance(prepared_turn, ResponseRequest):
-            assert team is not None
-            assert team.rejection_message is not None
-            # A rejection is the turn's settlement, not its preparation: its failure is no dispatch failure.
-            await self._settle_team_rejection(prepared_turn, team.rejection_message)
-            return Owned()
-        return prepared_turn
 
-    async def _settle_team_rejection(self, request: ResponseRequest, reason: str) -> None:
-        """Answer a team turn with why it cannot run, as one final delivery."""
+    async def _refresh_claimed_route(
+        self,
+        request: ResponseRequest,
+    ) -> ResponseRequest | SourceFate | _TerminalClaimedSource:
+        request = await self.locked.refresh_model_history(request)
+        request = await self.deps.request_preparer.refresh_route(request)
+        return await self._prepare_locked_source(request)
+
+    async def _select_model_path(
+        self,
+        request: ResponseRequest,
+        team: _TeamResponseRequest | None,
+    ) -> _TeamResponseRequest | None:
+        preparation = request.payload_preparation
+        if preparation is not None and preparation.on_model_response_selected is not None:
+            await preparation.on_model_response_selected()
+        if team is not None and preparation is not None and preparation.select_team_mode and request.prompt:
+            mode = await select_ad_hoc_team_mode(
+                request.prompt,
+                team.member_names,
+                self.deps.runtime.config,
+                self.deps.runtime_paths,
+                fallback_mode=TeamMode.COLLABORATE if preparation.dispatch.routed_team else TeamMode(team.team_mode),
+            )
+            return replace(team, team_mode=mode.value)
+        return team
+
+    async def _settle_fixed_reply(self, request: ResponseRequest, reply: FixedReply, *, response_kind: str) -> None:
+        """Settle a claimed turn with one final delivery and no model preparation."""
         target = request.response_envelope.target
-        lifecycle = self.locked.build_lifecycle(request, response_kind="team")
+        lifecycle = self.locked.build_lifecycle(request, response_kind=response_kind)
         progress = TurnProgress()
 
-        async def deliver_rejection(message_id: str | None) -> FinalDeliveryOutcome:
-            return await self.deps.delivery_gateway.deliver_final(
+        async def deliver_fixed(message_id: str | None) -> FinalDeliveryOutcome:
+            delivery = await self.deps.delivery_gateway.deliver_final(
                 FinalDeliveryRequest(
                     target=target,
                     existing_event_id=message_id,
-                    response_text=reason,
+                    response_text=reply.text,
                     identity=lifecycle.identity,
                     tool_trace=None,
                     extra_content=None,
                 ),
             )
+            self._note_final_delivery_timing(request, delivery)
+            return delivery
 
         await self.locked.run_and_settle_locked_response(
             request,
             target=target,
             lifecycle=lifecycle,
             progress=progress,
-            response_function=deliver_rejection,
+            response_function=deliver_fixed,
             build_post_response_outcome=lambda _final_outcome: ResponseOutcome(),
             post_response_deps=lambda: self.locked.post_response_deps(request),
         )
@@ -2669,7 +2728,11 @@ class ResponseRunner:
             locked_operation=lambda: self._run_locked_turn(
                 request,
                 team=None,
-                participation=_participation_for_request(request, self.deps.runtime.config, self.deps.runtime_paths),
+                participation=(
+                    None
+                    if request.disposition and request.disposition.fixed_reply
+                    else _participation_for_request(request, self.deps.runtime.config, self.deps.runtime_paths)
+                ),
             ),
         )
 
@@ -2789,11 +2852,13 @@ class ResponseRunner:
         assert handle is not None
         origin = f"turn:{handle.reply_id}:{handle.span.delivery_id}"
         replay = handle.span.kind is rl.SpanKind.REPLAY
-        store = self.deps.runtime.orchestrator.workflow_engine.store if replay else None
+        store = (
+            self.deps.runtime.orchestrator.workflow_engine.store if replay and not request.requires_model_loop else None
+        )
         saved = await asyncio.to_thread(store.run_at_origin, origin) if store is not None else None
         resolve = partial(resolve_turn_plan, participation=participation, replay=replay)
         plan = None if saved else await resolve(self.deps.tool_runtime, request, runtime_model, execution_identity)
-        selection = saved or (plan.workflow if plan else None)
+        selection = None if request.requires_model_loop else saved or (plan.workflow if plan else None)
         active_model_name = (
             None
             if selection or (plan and plan.model_name)

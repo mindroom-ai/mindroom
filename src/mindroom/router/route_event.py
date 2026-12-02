@@ -13,6 +13,7 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
+    ROUTE_DISPOSITION_KEY,
     ROUTE_EVENT_TYPE,
     ROUTE_HAS_MEDIA_KEY,
     ROUTE_PROMPT_STRUCTURED_KEY,
@@ -30,6 +31,7 @@ from mindroom.constants import (
     VOICE_TRANSCRIPT_KEY,
 )
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
+from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import turn_restrictions_extra_content, turn_restrictions_from_trusted_content
 
 if TYPE_CHECKING:
@@ -55,12 +57,14 @@ _ROUTE_CONTEXT_KEYS = (
     TURN_RESTRICTIONS_KEY,
 )
 ROUTE_SOURCE_MARKS = (ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY, ROUTE_HAS_MEDIA_KEY)
-ROUTE_CONTENT_FORBIDDEN_KEYS = (ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY)
+ROUTE_CONTENT_FORBIDDEN_KEYS = (ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY, ROUTE_DISPOSITION_KEY)
 
 
 def route_context_extra_content(content: Mapping[str, Any]) -> dict[str, Any]:
     """Retain context from a trusted steward's route, without forwarding a hook invocation."""
     extra = {key: content[key] for key in _ROUTE_CONTEXT_KEYS if key in content}
+    if (disposition := SourceDisposition.from_value(content.get(ROUTE_DISPOSITION_KEY))) is not None:
+        extra[ROUTE_DISPOSITION_KEY] = disposition.value
     if TURN_RESTRICTIONS_KEY not in extra:
         # LEGACY_COMPAT: Hidden watch routes with no structured policy.
         # Legacy format: HOOK_SOURCE_KEY on a trusted hidden route with no TURN_RESTRICTIONS_KEY.
@@ -97,7 +101,7 @@ def build_route_content(
     voice_transcripts: dict[str, str],
     max_bytes: int,
 ) -> dict[str, Any]:
-    """Build the wire content, retaining a lone source's edit and bounding the prompt and transcript sizes."""
+    """Build the wire content, retaining any supplied revision and bounding the prompt and transcript sizes."""
     route = {"entity": entity, "event_ids": event_ids, "has_media": has_media}
     if thread_id is not None:
         route["thread_id"] = thread_id

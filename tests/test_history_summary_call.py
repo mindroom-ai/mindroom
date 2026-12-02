@@ -20,6 +20,7 @@ from mindroom.constants import (
     AI_RUN_METADATA_KEY,
     DEFAULT_COMPACTION_TIMEOUT_SECONDS,
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
+    OWNER_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
 from mindroom.history.conversation_text import own_thread_message
@@ -501,6 +502,7 @@ def test_build_summary_input_oversized_run_preserves_messages_before_omitted_met
 
     assert [included_run.run_id for included_run in included_runs] == ["run-big-metadata"]
     assert root_request in summary_input
+    assert OWNER_RUN_METADATA_KEY not in summary_input
     assert MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY not in summary_input
 
 
@@ -580,6 +582,7 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
         "matrix_event_id": "$request",
         "started_at": "2026-07-17T20:00:00Z",
         "durable_outcome": {"state": "delivered"},
+        OWNER_RUN_METADATA_KEY: {"option": "goal", "invocation": "$request", "fulfilled": True},
         "mindroom_received_delegations": ["not-for-summary"],
         "mindroom_direct_child_runs": {"child": {"execution_identity": {}, "storage_bindings": {}}},
         "model_params": {"temperature": 0.2},

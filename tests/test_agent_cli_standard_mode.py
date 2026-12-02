@@ -28,8 +28,10 @@ from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.lifecycle import prepare_child_turn
+from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.llm.events import ToolCompleted, ToolProgress
-from mindroom.llm.messages import system_text
+from mindroom.llm.messages import is_continuation_notice, system_text
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.redaction import REDACTED
 from mindroom.response_turn import CollectedStreamPresentation, collect_streamed_response_content
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
@@ -86,7 +88,12 @@ def _helper_runtime(
     return runtime
 
 
-async def _respond(runtime: ToolRuntimeContext, *, agent_mode: Literal["standard", "minimal"] = "standard") -> str:
+async def _respond(
+    runtime: ToolRuntimeContext,
+    *,
+    agent_mode: Literal["standard", "minimal"] = "standard",
+    owner_run: OwnerRun | None = None,
+) -> str:
     turn = replace(
         _turn_context(),
         agent_mode=agent_mode,
@@ -94,6 +101,7 @@ async def _respond(runtime: ToolRuntimeContext, *, agent_mode: Literal["standard
         prompt="Add two and three",
         execution_identity=runtime.execution_identity,
         supports_native_tool_approval=True,
+        owner_run=owner_run,
     )
     with tool_runtime_context(runtime):
         return (await ai.ai_response(turn, runtime.runtime_paths, runtime.config)).text
@@ -574,6 +582,36 @@ async def test_code_mode_stays_native_only_in_standard_mode(
     assert '"toolkit":"code_mode"' not in listing, listing
 
 
+@pytest.mark.asyncio
+async def test_the_builtin_completion_tool_is_native_only_not_callable_via_the_shell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """A failed nested call does not satisfy the goal; the run can still complete it natively."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime.config.agents["helper"].max_tool_calls_per_turn = 6
+    provider = ScriptedProvider(
+        steps=[
+            [("run_shell_command", {"args": "mindroom-agent tools list"})],
+            [("run_shell_command", {"args": "mindroom-agent tools call agent complete_goal '{}'"})],
+            "Checking.",
+            [("complete_goal", {})],
+            "Done.",
+        ],
+    )
+    provider.install(monkeypatch)
+
+    assert "Done." in await _respond(runtime, owner_run=OwnerRun(OwnerRunOption.GOAL, "$goal"))
+    assert len(provider.requests) == 5
+    assert "complete_goal" in offered_tools(provider.requests[0])
+    listing, refused = _tool_outputs(provider, request=2)
+    assert '"function":"calculate"' in listing.replace(" ", ""), listing
+    assert "complete_goal" not in listing
+    assert "No toolkit 'agent'" in refused or "Toolkit 'agent' has no function 'complete_goal'" in refused
+    assert is_continuation_notice(provider.requests[3].messages[-1])
+
+
 def test_the_model_switch_is_not_offered_to_the_cli() -> None:
     """A switch for the current response stops the run, which a call a shell command makes cannot do."""
     assert not cli_callable(toolkit_offers(ThreadModelTools(), "thread_model"))
@@ -904,9 +942,10 @@ async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_o
     monkeypatch: pytest.MonkeyPatch,
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
 ) -> None:
-    """The minimal child delegates directly, not through native approval, and the grandchild still gets a grant."""
+    """The goal stays with the root; its minimal child delegates directly to a grandchild with a fresh grant."""
     runtime = _helper_runtime(tmp_path, running_api)
     runtime.config.agents["helper"].tools = ["shell"]
+    runtime.config.agents["helper"].max_tool_calls_per_turn = 6
     runtime.config.agents["helper"].delegate_to = ["middle"]
     runtime.config.agents["middle"] = AgentConfig(display_name="Middle", tools=["shell"], delegate_to=["code"])
     runtime.config.agents["code"] = AgentConfig(display_name="Code", tools=["shell", "calculator"])
@@ -914,7 +953,7 @@ async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_o
         with_responder_access(runtime.config, name, users=[runtime.requester_id])
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     start_middle = {"agent_name": "middle", "title": "Delegate through Bash", "task": "work", "minimal": True}
-    root = ScriptedProvider(steps=[[("run_subagent", start_middle)], "root done"])
+    root = ScriptedProvider(steps=[[("run_subagent", start_middle)], [("complete_goal", {})], "root done"])
     delegate = _call_and_wait(
         "00000000-0000-4000-8000-000000000030",
         "delegate",
@@ -932,7 +971,14 @@ async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_o
     ScriptedAgents({"helper": root, "middle": middle, "code": grandchild}).install(monkeypatch)
 
     async with asyncio.timeout(20):
-        assert "root done" in await _respond(runtime)
+        assert "root done" in await _respond(runtime, owner_run=OwnerRun(OwnerRunOption.GOAL, "$goal"))
+    first, completing, _final = root.requests
+    assert "complete_goal" in offered_tools(first)
+    assert "complete_goal" in offered_tools(completing)
+    assert GOAL_INSTRUCTIONS in system_text(first.messages)
+    for provider in (middle, grandchild):
+        assert "complete_goal" not in offered_tools(provider.requests[0])
+        assert GOAL_INSTRUCTIONS not in system_text(provider.requests[0].messages)
     assert "middle done" in _tool_output(root)
     assert "grandchild done" in _tool_output(middle)
     output = _tool_output(grandchild)

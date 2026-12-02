@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import nio
 import pytest
@@ -198,18 +198,18 @@ class TestAgentBot(AgentBotTestBase):
             requester_user_id="@user:localhost",
             extra_content={"com.mindroom.original_sender": "@user:localhost"},
             media_events=[event],
-            handled_turn=None,
+            handled_turn=ANY,
             prompt_is_structured=False,
             mid_turn_mode=MidTurnMode.AUTO,
             restrictions=TurnRestrictions(),
         )
 
     @pytest.mark.asyncio
-    async def test_a_turn_whose_one_source_is_its_routed_media_hands_the_relay_no_record(
+    async def test_a_turn_whose_one_source_is_its_routed_media_passes_its_record(
         self,
         tmp_path: Path,
     ) -> None:
-        """A one-source turn routed as its media event needs no tracked record, even when its text event differs."""
+        """A one-source turn routed as its media event still carries its prepared source record."""
         config = self._config_for_storage(tmp_path)
         bot = make_test_agent_bot(make_mock_agent_user(), config=config, runtime_paths=runtime_paths_for(config))
         room = nio.MatrixRoom(room_id="!test:localhost", own_user_id=bot.agent_user.user_id)
@@ -245,7 +245,7 @@ class TestAgentBot(AgentBotTestBase):
             await bot._turn_dispatcher._execute_route_plan(prepared, None)
 
         assert relay.await_args.args[2] is image
-        assert relay.await_args.kwargs["handled_turn"] is None
+        assert relay.await_args.kwargs["handled_turn"] == turn.handled_turn
 
     @pytest.mark.asyncio
     async def test_a_turn_that_is_no_route_needs_no_content_to_pass_the_route_reader(self, tmp_path: Path) -> None:

@@ -32,7 +32,7 @@ from mindroom.router.route_event import ParsedRoute, build_route_content, parse_
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.tool_system.tool_function import check_turn_restrictions
 from mindroom.turn_policy import PreparedDispatch
-from mindroom.turn_record import PreparedVoiceSource
+from mindroom.turn_record import PreparedVoiceSource, SourceDisposition
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
     SLACK_WRITE_CAPABILITY,
@@ -65,7 +65,10 @@ def test_route_wire_round_trip_matches_the_existing_json() -> None:
         body="Réponds à ceci",
         prompt_is_structured=True,
         extra_content={constants.MID_TURN_MODE_KEY: "steer"},
-        source_content={constants.ROUTE_REVISION_KEY: [42, "$edit"]},
+        source_content={
+            constants.ROUTE_REVISION_KEY: [42, "$edit"],
+            constants.ROUTE_DISPOSITION_KEY: SourceDisposition.GOAL_USAGE.value,
+        },
         voice_transcripts={"$voice": "Bonjour"},
         max_bytes=MXC_TEXT_MAX_BYTES,
     )

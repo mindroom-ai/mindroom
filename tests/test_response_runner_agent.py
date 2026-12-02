@@ -318,6 +318,7 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             ),
             ingress_hook_runner=bot._ingress_hook_runner,
+            ingress=bot._ingress_validator,
             agent_name=bot.agent_name,
             logger=bot.logger,
         )

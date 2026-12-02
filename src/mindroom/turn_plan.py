@@ -108,7 +108,9 @@ async def resolve_turn_plan(
         or not has_turn_planners(runtime)
     ):
         return None
-    allow_workflows = not replay and (participation is None or participation.approved)
+    allow_workflows = (
+        not request.requires_model_loop and not replay and (participation is None or participation.approved)
+    )
     try:
         context = await asyncio.to_thread(_context, runtime, request, model, identity, allow_workflows)
     except Exception:

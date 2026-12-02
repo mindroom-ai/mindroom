@@ -92,11 +92,16 @@ def is_transient_context(text: object) -> bool:
     )
 
 
-def runtime_enrichment_message(key: str, text: str, *, event: Literal["notice", "handoff"]) -> Message:
+def runtime_enrichment_message(key: str, text: str, *, event: Literal["notice", "handoff", "continuation"]) -> Message:
     """Wrap one volatile enrichment item as a one-shot runtime context message."""
     item = EnrichmentItem(key=key, text=text, cache_policy="volatile", persist=False)
     content = render_transient_context((render_enrichment_block([item]),))
     return Message(role="user", content=content, is_turn_context=True, meta=MessageMeta(runtime_event=event))
+
+
+def continuation_notice_message(text: str) -> Message:
+    """Wrap the runtime notice that follows an accepted prose turn and requests another."""
+    return runtime_enrichment_message("continuation", text, event="continuation")
 
 
 def render_system_enrichment_block(items: Sequence[EnrichmentItem]) -> str:
