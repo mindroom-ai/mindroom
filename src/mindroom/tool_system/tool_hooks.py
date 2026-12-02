@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from mindroom.ai_policy import (
     agent_ai_policy_scope,
+    refresh_active_ai_policy_scope,
     require_tags_allowed,
     restricted_ai_policy_scope,
     with_ai_policy_scope,
@@ -703,11 +704,18 @@ def _require_live_ai_tool_policy(
     )
 
 
+@contextmanager
+def _tool_ai_policy_scope(config: Config, agent_name: str | None) -> Iterator[None]:
+    with (
+        refresh_active_ai_policy_scope(config),
+        agent_ai_policy_scope(config, agent_name) if agent_name else nullcontext(),
+    ):
+        yield
+
+
 def _live_tool_ai_policy_scope(config: Config) -> AbstractContextManager[object]:
     identity = current_execution_identity()
-    if identity is None or not identity.agent_name:
-        return nullcontext()
-    return agent_ai_policy_scope(live_runtime_config() or config, identity.agent_name)
+    return _tool_ai_policy_scope(live_runtime_config() or config, identity.agent_name if identity else None)
 
 
 @with_ai_policy_scope(lambda *, config, **_: _live_tool_ai_policy_scope(config))
@@ -846,7 +854,7 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     async def tool(**kwargs: Any) -> _ToolHookResult:  # noqa: ANN401 - the tool's own arguments
         live, agent_name = resolved_context.current_config, resolved_context.agent_name
         with (
-            agent_ai_policy_scope(live, agent_name) if agent_name is not None else nullcontext(),
+            _tool_ai_policy_scope(live, agent_name),
             collected_tool_environment(environment),
             collected_primary_shell_broker_environment(broker_env),
         ):

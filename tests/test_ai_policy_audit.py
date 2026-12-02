@@ -940,14 +940,20 @@ def test_audit_counts_possible_plugin_and_avatar_tags(has_plugin: bool) -> None:
     ]
 
 
-def _triage_record(judgment: str, room: str = "!test:example.org") -> ReactiveTriggerRecord:
+def _triage_record(
+    judgment: str | None,
+    room: str = "!test:example.org",
+    *,
+    trigger_id: str = "watch",
+    agent: str = "mind",
+) -> ReactiveTriggerRecord:
     return ReactiveTriggerRecord(
-        trigger_id="watch",
+        trigger_id=trigger_id,
         owner_user_id="@test:example.org",
         created_at=1,
         updated_at=1,
         source=RoomMessageSourceSpec(room_id=room),
-        target=TriggerTargetSpec(agent="mind", room_id=room, prompt="Check the watch"),
+        target=TriggerTargetSpec(agent=agent, room_id=room, prompt="Check the watch"),
         triage=TriageSpec(instructions="Check the condition", judgment=judgment),
     )
 
@@ -1444,6 +1450,8 @@ def test_strict_audits_agent_team_and_personal_zones(tmp_path: Path, global_poli
     assert report["active"]
     assert {row["site"] for row in report["entries"] if row["verdict"] == "BLOCK"} == {
         "teams.pair",
+        "teams.pair.agents.local",
+        "teams.pair.agents.remote",
         "personal_agents.pet.agent",
     }
     assert ["warning", "ai_policy tags matching no configured destination: typo"] in report["findings"]
@@ -1452,3 +1460,133 @@ def test_strict_audits_agent_team_and_personal_zones(tmp_path: Path, global_poli
     assert result.exit_code == 0, result.output
     assert "teams.pair: models.default is blocked" in result.output
     assert "typo" in result.output
+
+
+@pytest.mark.parametrize("global_policy", [None, {"default": ["local", "remote"]}])
+def test_strict_audits_configured_team_member_chat_under_team_meet(
+    tmp_path: Path,
+    global_policy: dict[str, object] | None,
+) -> None:
+    """An allowed coordinator model must not hide a team member whose own chat model violates the team meet."""
+    source: dict[str, Any] = {
+        "ai_policy": global_policy,
+        "models": {
+            "default": {"provider": "ollama", "id": "local", "tags": ["local"]},
+            "remote": {"provider": "openai", "id": "remote", "tags": ["remote"]},
+        },
+        "agents": {
+            "local": {"display_name": "Local", "model": "default", "allow_ai_tags": ["local"]},
+            "open": {"display_name": "Open", "model": "remote"},
+        },
+        "teams": {"pair": {"display_name": "Pair", "role": "Help", "model": "default", "agents": ["local", "open"]}},
+        "memory": "none",
+    }
+    report = _strict_report(_write_config(tmp_path, source), exit_code=1)
+    primary = _primary_by_site(report)
+    assert {site for site, row in primary.items() if row["verdict"] == "BLOCK"} == {"teams.pair.agents.open"}
+    blocked = primary["teams.pair.agents.open"]
+    assert (blocked["purpose"], blocked["destination"]) == ("chat", "models.remote")
+    for site in ("agents.local", "agents.open", "teams.pair", "teams.pair.agents.local"):
+        assert primary[site]["verdict"] == "ALLOW"
+
+    source["agents"]["open"]["model"] = "default"
+    clean = _strict_report(_write_config(tmp_path, source), exit_code=0)
+    assert clean["blocked_primary_count"] == 0
+
+
+@pytest.mark.parametrize("global_policy", [None, {"default": ["local", "remote"]}])
+def test_strict_audits_scoped_mem0_destinations_including_implicit_llm(
+    tmp_path: Path,
+    global_policy: dict[str, object] | None,
+) -> None:
+    """Scoped Mem0 consumers audit embedder and LLM destinations, including the implicit untagged Mem0 LLM."""
+    source: dict[str, Any] = {
+        "ai_policy": global_policy,
+        "models": {"default": {"provider": "ollama", "id": "local", "tags": ["local"]}},
+        "agents": {
+            "local": {"display_name": "Local", "allow_ai_tags": ["local"]},
+            "open": {"display_name": "Open"},
+        },
+        "memory": {
+            "backend": "mem0",
+            "embedder": {"provider": "ollama", "tags": ["local"]},
+        },
+    }
+    expected_global = {"memory.llm"} if global_policy is not None else set()
+    report = _strict_report(_write_config(tmp_path, source), exit_code=1)
+    primary = _primary_by_site(report)
+    assert {site for site, row in primary.items() if row["verdict"] == "BLOCK"} == expected_global | {
+        "agents.local.memory.llm",
+    }
+    assert (primary["agents.local.memory.llm"]["purpose"], primary["agents.local.memory.llm"]["destination"]) == (
+        "memory",
+        "ollama/default",
+    )
+    assert primary["agents.local.memory.embedder"]["verdict"] == "ALLOW"
+    assert "agents.open.memory.llm" not in primary
+    assert "agents.open.memory.embedder" not in primary
+
+    source["memory"]["embedder"]["tags"] = ["remote"]
+    source["memory"]["llm"] = {"provider": "openai", "tags": ["remote"], "config": {"model": "extract"}}
+    both_blocked = _primary_by_site(_strict_report(_write_config(tmp_path, source), exit_code=1))
+    assert {site for site, row in both_blocked.items() if row["verdict"] == "BLOCK"} == {
+        "agents.local.memory.embedder",
+        "agents.local.memory.llm",
+    }
+
+    source["memory"]["embedder"]["tags"] = ["local"]
+    source["memory"]["llm"]["tags"] = ["local"]
+    assert _strict_report(_write_config(tmp_path, source), exit_code=0)["blocked_primary_count"] == 0
+
+    # Mixed member memory backends fall back to Mem0 for the configured team, audited under the team meet.
+    source["agents"]["local"]["memory_backend"] = "file"
+    source["agents"]["open"]["memory_backend"] = "none"
+    source["teams"] = {"pair": {"display_name": "Pair", "role": "Help", "agents": ["local", "open"]}}
+    source["memory"].pop("llm")
+    team_primary = _primary_by_site(_strict_report(_write_config(tmp_path, source), exit_code=1))
+    assert {site for site, row in team_primary.items() if row["verdict"] == "BLOCK"} == expected_global | {
+        "teams.pair.memory.llm",
+    }
+    assert team_primary["teams.pair.memory.embedder"]["verdict"] == "ALLOW"
+    assert "agents.local.memory.llm" not in team_primary
+
+
+@pytest.mark.parametrize("global_policy", [None, {"default": ["local", "external"]}])
+def test_strict_audits_reactive_trigger_triage_under_target_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    global_policy: dict[str, object] | None,
+) -> None:
+    """Persisted reactive trigger triage inherits its target agent or team trust zone."""
+    paths = test_runtime_paths(tmp_path)
+    assert paths.control_state_root is not None
+    monkeypatch.setenv("MINDROOM_CONTROL_STATE_PATH", str(paths.control_state_root))
+    store = ReactiveTriggerStore(paths)
+    store.create_trigger(_triage_record("external", trigger_id="watch_local", agent="local"))
+    store.create_trigger(_triage_record("external", trigger_id="watch_open", agent="open"))
+    store.create_trigger(_triage_record("external", trigger_id="watch_team", agent="pair"))
+    store.create_trigger(_triage_record("local_judge", trigger_id="watch_local_ok", agent="local"))
+    path = _write_config(
+        tmp_path,
+        {
+            "ai_policy": global_policy,
+            "models": {"default": {"provider": "ollama", "id": "local", "tags": ["local"]}},
+            "agents": {
+                "local": {"display_name": "Local", "allow_ai_tags": ["local"]},
+                "open": {"display_name": "Open"},
+            },
+            "teams": {"pair": {"display_name": "Pair", "role": "Help", "agents": ["local", "open"]}},
+            "judgments": {
+                "external": {"provider": "typesafe", "tags": ["external"]},
+                "local_judge": {"provider": "typesafe", "tags": ["local"]},
+            },
+            "memory": "none",
+        },
+    )
+    primary = _primary_by_site(_strict_report(path, exit_code=1))
+    assert {site for site, row in primary.items() if row["verdict"] == "BLOCK"} == {
+        "reactive_triggers.watch_local.triage",
+        "reactive_triggers.watch_team.triage",
+    }
+    assert primary["reactive_triggers.watch_open.triage"]["verdict"] == "ALLOW"
+    assert primary["reactive_triggers.watch_local_ok.triage"]["verdict"] == "ALLOW"

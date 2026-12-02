@@ -1450,20 +1450,27 @@ def reactive_trigger_db_path(control_state_root: Path) -> Path:
     return control_state_root / _DB_FILENAME
 
 
-def active_triage_judgments(control_state_root: Path) -> dict[str, str | None] | None:
-    """Read active triage aliases without creating or migrating a database; None means unreadable."""
+def active_triage_judgments(control_state_root: Path) -> dict[str, tuple[str | None, str | None]] | None:
+    """Read active triage aliases and target agents without creating or migrating a database; None means unreadable."""
     path = reactive_trigger_db_path(control_state_root)
     try:
         if not path.is_file():
             return {}
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0)) as conn:
             rows = conn.execute(
-                "SELECT trigger_id, json_extract(spec_json, '$.triage.judgment') FROM reactive_triggers "
+                "SELECT trigger_id, json_extract(spec_json, '$.triage.judgment'), "
+                "json_extract(spec_json, '$.target.agent') FROM reactive_triggers "
                 "WHERE enabled = 1 AND (expires_at IS NULL OR expires_at > ?) "
                 "AND json_type(spec_json, '$.triage') = 'object' ORDER BY trigger_id",
                 (time.time(),),
             )
-            return dict(rows)
+            return {
+                str(trigger_id): (
+                    alias if isinstance(alias, str) else None,
+                    target if isinstance(target, str) and target else None,
+                )
+                for trigger_id, alias, target in rows
+            }
     except (sqlite3.Error, OSError):
         return None
 

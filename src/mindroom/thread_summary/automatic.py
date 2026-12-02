@@ -556,10 +556,14 @@ def _summary_ai_policy_scope(
     retitle: bool = False,
     **_: object,
 ) -> AbstractContextManager[object]:
-    # Call transcripts use global policy. Normal titles inherit the turn's exact member set, not its bot account.
-    if retitle or current_ai_policy_scope() is not None:
+    # Call transcripts use global policy. Use the exact participants of a running team, not its transport bot.
+    if retitle:
         return nullcontext()
-    return entity_ai_policy_scope(config, entity_name)
+    scope = current_ai_policy_scope()
+    members = scope.principals if scope else ()
+    if len(members) == 1 and entity_name not in config.teams:
+        members = ()
+    return entity_ai_policy_scope(config, entity_name, member_names=members)
 
 
 @with_ai_policy_scope(_summary_ai_policy_scope)

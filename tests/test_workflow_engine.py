@@ -18,6 +18,7 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 
+from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope
 from mindroom.approval.tool_approval import ToolApprovalDecision
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import DefaultsConfig
@@ -65,7 +66,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.workflow_runs.models import WorkflowRun
 
 _APPEND = tool_args("counter", "append", line="a")
@@ -414,6 +415,61 @@ async def test_tool_the_owner_no_longer_has_is_refused_at_the_call(stack: Workfl
 
     assert refused.value.kind == "failed"
     assert "no longer available" in str(refused.value)
+    assert stack.counting_tool.lines == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_broker_path_uses_live_broker_scope_without_duplicate_authorize_and_keeps_revoked_receipt(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The broker binds the live agent zone and publishes revoked-grant receipts without re-calling engine.authorize."""
+    live_config = stack.context.config.model_copy(deep=True)
+    live_config.agents["watcher"].allow_ai_tags = ["local"]
+    stack.resolver.context = replace(stack.context, config_provider=lambda: live_config)
+
+    authorize = stack.engine.authorize
+    authorize_calls = 0
+
+    def count_authorize(run: WorkflowRun, grant: ScriptToolGrant | None = None) -> ToolExecutionContext | str | None:
+        nonlocal authorize_calls
+        authorize_calls += 1
+        return authorize(run, grant)
+
+    monkeypatch.setattr(stack.engine, "authorize", count_authorize)
+
+    seen_scopes: list[AIPolicyScope | None] = []
+    stack.counting_tool.before_effect = lambda: seen_scopes.append(current_ai_policy_scope())
+    assert await stack.result("@0", "tool", _APPEND) == "appended"
+    assert seen_scopes == [AIPolicyScope(frozenset({"local"}), "agents.watcher", ("watcher",))]
+    assert authorize_calls == 1
+
+    authorized = True
+    monkeypatch.setattr(stack.resolver, "is_authorized", lambda *_args, **_kwargs: authorized)
+    save_dispatched = stack.store.save_dispatched
+
+    def revoke_after_dispatch(node: WorkflowNode, epoch: int, *, dirty_after: bool = True) -> WorkflowNode | None:
+        nonlocal authorized
+        saved = save_dispatched(node, epoch, dirty_after=dirty_after)
+        stack.access = "revoked"
+        authorized = False
+        return saved
+
+    monkeypatch.setattr(stack.store, "save_dispatched", revoke_after_dispatch)
+    with pytest.raises(NodeFailed) as refused:
+        await stack.result("@1", "tool", tool_args("counter", "append", line="b"))
+
+    assert authorize_calls == 2
+    assert refused.value.kind == "failed"
+    assert "no longer available" in str(refused.value)
+    node = stack.store.get_node(stack.run_id, "@1")
+    assert node is not None
+    assert node.handle is not None
+    script_run_id, _, call_id = node.handle.ref.partition(":")
+    broker_receipt = stack.script_store.get_call(script_run_id, call_id)
+    assert broker_receipt.state is ScriptCallState.FAILED
+    assert broker_receipt.error is not None
+    assert broker_receipt.error["kind"] == "capability_revoked"
     assert stack.counting_tool.lines == ["a"]
 
 

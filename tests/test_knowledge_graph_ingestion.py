@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
+from mindroom.ai_policy import current_ai_policy_scope, require_embedder_allowed
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterator
     from pathlib import Path
 
+    from mindroom.ai_policy import AIPolicyScope
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_runs import RedactedEventIds
     from mindroom.knowledge_graph.episodes import RenderedEpisode
@@ -1505,6 +1507,7 @@ async def test_a_graph_no_longer_maintained_stops_keeping_health_failing(tmp_pat
     store.failing.clear()
     changed = config.model_copy(deep=True)
     changed.memory.embedder.config.dimensions = 256
+    worker.config_provider = lambda: changed
     await _pass(worker, changed, now=T0 + 20)
 
     assert store.sessions() == ["!room:x:$t1"]
@@ -1564,3 +1567,70 @@ async def test_episodes_are_rendered_off_the_event_loop(tmp_path: Path) -> None:
 
     assert rendered_on
     assert all(thread is not threading.main_thread() for thread in rendered_on)
+
+
+@pytest.mark.asyncio
+async def test_tightening_allow_ai_tags_between_episodes_aborts_superseded_pass(tmp_path: Path) -> None:
+    """Tightening allow_ai_tags to [] after episode 1 aborts the superseded pass and leaves episode 2 pending."""
+    config = _config(max_episode_chars=1000, max_tool_result_chars=400)
+    config.models["luna"].tags = ["remote"]
+    config.memory.embedder.tags = ["remote"]
+    paths = _paths(tmp_path)
+
+    def long_answers(runs: list[RunRecord]) -> None:
+        for run in runs:
+            run.messages[1].content = f"answer {run.run_id} " + "a" * 600
+
+    _seed(config, paths, "!room:x:$t1", ["r1", "r2"], edit=long_answers)
+    tightened = config.model_copy(deep=True)
+    tightened.agents["mind"].allow_ai_tags = []
+    current = config
+    attempts: list[tuple[str, str, AIPolicyScope | None]] = []
+
+    @dataclass
+    class _PolicyCheckingStore(_FakeStore):
+        async def add_episode(self, scope: GraphScope, episode: EpisodeInput, usage: UsageTarget) -> None:
+            """Check live embedder policy under the active scope, then tighten allow_ai_tags after episode 1."""
+            nonlocal current
+            attempts.append((episode.kind, episode.body, current_ai_policy_scope()))
+            require_embedder_allowed(current)
+            await super().add_episode(scope, episode, usage)
+            if len(self.episodes) == 1:
+                current = tightened
+
+    store = _PolicyCheckingStore()
+    worker = KnowledgeGraphIngestionWorker(
+        runtime_paths=paths,
+        config_provider=lambda: current,
+        store=store,
+        redacted_event_ids=_no_redactions,
+    )
+
+    assert await _pass(worker, config, now=T0 + 10) is True
+
+    assert len(store.episodes) == 1
+    assert "answer r1" in store.episodes[0][1].body
+    assert len(attempts) == 1
+    session_state = _state(config, paths)["sessions"]["!room:x:$t1"]
+    assert session_state["updated_at"] == 0
+    assert session_state["failures"] == 0
+    assert session_state["markers"]["conversation"] == [1, RUN_DONE]
+
+    # The next pass under the tightened config does not replay episode 1 and enforces allow_ai_tags=[] on episode 2.
+    assert await _pass(worker, tightened, now=T0 + 20) is False
+    assert len(store.episodes) == 1
+    assert len(attempts) == 2
+    assert attempts[1][0] == "conversation"
+    assert "answer r2" in attempts[1][1]
+    assert attempts[1][2] is not None
+    assert attempts[1][2].allowed == frozenset()
+    assert "AIPolicyError" in (knowledge_graph_failure() or "")
+
+    # Relaxing the zone again lets episode 2 (and remaining episodes) complete without duplicating episode 1.
+    restored = config.model_copy(deep=True)
+    current = restored
+    assert await _pass(worker, restored, now=T0 + 200) is True
+    conversation_bodies = [episode.body for _, episode, _ in store.episodes if episode.kind == "conversation"]
+    assert len(conversation_bodies) == 2
+    assert "answer r1" in conversation_bodies[0]
+    assert "answer r2" in conversation_bodies[1]

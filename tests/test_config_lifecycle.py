@@ -13,6 +13,7 @@ import pytest
 from fastapi import FastAPI
 
 import mindroom.orchestration.config_lifecycle as lifecycle_module
+from mindroom.ai_policy import current_ai_policy_scope, narrow_ai_policy_scope
 from mindroom.api import config_lifecycle as api_config_lifecycle
 from mindroom.api.main import initialize_api_app
 from mindroom.config.agent import AgentConfig
@@ -220,6 +221,29 @@ async def test_rapid_requests_coalesce_into_one_reload(
     assert lifecycle._reload_task is task
     await asyncio.wait_for(task, timeout=1)
     lifecycle._update_config.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_requested_reload_does_not_inherit_the_callers_ai_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bots and services launched by config reload are not continuations of the caller's turn."""
+    monkeypatch.setattr(lifecycle_module, "_CONFIG_RELOAD_DEBOUNCE_SECONDS", 0)
+    lifecycle = make_config_reload_lifecycle(test_runtime_paths(tmp_path))
+
+    async def update() -> bool:
+        assert current_ai_policy_scope() is None
+        return True
+
+    mock_update = AsyncMock(side_effect=update)
+    lifecycle._update_config = mock_update
+    with narrow_ai_policy_scope(["local"], label="agents.caller"):
+        lifecycle.request_reload()
+        task = lifecycle._reload_task
+        assert task is not None
+        await task
+    mock_update.assert_awaited_once()
 
 
 @pytest.mark.asyncio

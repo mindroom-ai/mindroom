@@ -14,7 +14,6 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from uuid import NAMESPACE_OID, uuid5
 
-from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.delegation.state import RUN_SUBAGENT, SubagentPersona
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptToolGrant, utc_timestamp
@@ -907,7 +906,7 @@ async def _ask_gate(
     if not await engine.check_budget(run):
 
         async def gate() -> Outcome:
-            outcome, _ = await _broker_outcome(engine, run, attempt, node, tool_call, gate_only=True)
+            outcome, _ = await _broker_outcome(engine, attempt, node, run.epoch, tool_call, gate_only=True)
             return outcome
 
         engine.spawn(run.run_id, start_gated(engine, run, node, gate))
@@ -1000,9 +999,9 @@ async def _dispatch_tool(
     call = partial(
         _broker_outcome,
         engine,
-        run,
         attempt,
         node,
+        run.epoch,
         tool_call,
         shell_plan=shell_plan,
         run_resources=run_resources,
@@ -1030,9 +1029,9 @@ def _broker_result(node: WorkflowNode, call: ScriptCallRecord) -> _BrokerOutcome
 
 async def _broker_outcome(
     engine: WorkflowEngine,
-    run: WorkflowRun,
     attempt: ScriptRunRecord,
     node: WorkflowNode,
+    epoch: int,
     tool_call: tuple[ScriptToolGrant, dict[str, object]],
     *,
     gate_only: bool = False,
@@ -1040,7 +1039,7 @@ async def _broker_outcome(
     run_resources: ExecutionResources | None = None,
 ) -> _BrokerOutcome:
     """Run one broker call for *node* within the rate limit and return its node outcome."""
-    waits = partial(node_waits, engine, node, run.epoch, gate_only=gate_only)
+    waits = partial(node_waits, engine, node, epoch, gate_only=gate_only)
     broker_arguments = shell_plan.arguments if shell_plan is not None else tool_call[1]
     call = partial(
         engine.broker.execute_for_workflow,
@@ -1054,19 +1053,12 @@ async def _broker_outcome(
 
     async def _run() -> _BrokerOutcome:
         while True:
-            access = engine.authorize(run, tool_call[0])
-            if access is None or isinstance(access, str):
-                reason = OWNER_NOT_READY if access is None else access
-                break
             try:
-                with entity_ai_policy_scope(access.current_config, run.agent_name):
-                    return _broker_result(node, await call())
+                return _broker_result(node, await call())
             except ScriptCallRateLimitError:
                 await asyncio.sleep(_RATE_WAIT_SECONDS)
             except (ScriptRunStoreError, ScriptRuntimeUnavailableError) as exc:
-                reason = str(exc)
-                break
-        return (WorkflowNodeState.FAILED, None, {"kind": "failed", "message": reason}), None
+                return (WorkflowNodeState.FAILED, None, {"kind": "failed", "message": str(exc)}), None
 
     if shell_plan is None or shell_plan.owner_id is None:
         return await _run()

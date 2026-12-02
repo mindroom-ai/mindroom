@@ -10,6 +10,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.resolution import memory_search
 from mindroom.embeddings.batching import RefreshEmbedder
+from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.file_indexer import FileIndexer
 from mindroom.knowledge.file_listing import list_knowledge_files
 from mindroom.knowledge.file_memory_knowledge import (
@@ -22,14 +23,20 @@ from mindroom.knowledge.indexing_config import (
     published_index_settings_compatible,
 )
 from mindroom.knowledge.memory_entries import MEMORY_ENTRIES_STRATEGY_ID
+from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
+from mindroom.knowledge.utils import resolve_agent_knowledge_access, resolve_agent_knowledge_access_async
 from mindroom.knowledge.vector_store import KnowledgeCollection
+from mindroom.memory._file_backend import FileMemoryBackend
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests.conftest import bind_runtime_paths, test_runtime_paths
 from tests.knowledge_test_support import _FakeEmbedder
 
 if TYPE_CHECKING:
+    from collections.abc import Hashable
     from pathlib import Path
+
+    from mindroom.constants import RuntimePaths
 
 
 def _identity(agent_name: str, requester_id: str) -> ToolExecutionIdentity:
@@ -376,3 +383,115 @@ def test_rerank_flag_keeps_index_signature(tmp_path: Path) -> None:
         base_id,
         root,
     )
+
+
+class _RecordingRefreshScheduler(KnowledgeRefreshScheduler):
+    """Capture scheduled base IDs without spawning background refresh subprocesses."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scheduled: list[str] = []
+
+    def schedule_refresh_after_cooldown(
+        self,
+        base_id: str,
+        *,
+        config: Config,
+        runtime_paths: RuntimePaths,
+        execution_identity: ToolExecutionIdentity | None,
+        cooldown_key: Hashable,
+        cooldown_seconds: float,
+    ) -> bool:
+        """Record a scheduled refresh without starting a background task."""
+        del config, runtime_paths, execution_identity, cooldown_key, cooldown_seconds
+        self.scheduled.append(base_id)
+        return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("embedder_tags", [["remote"], ["local"]], ids=["blocked-embedder", "allowed-embedder"])
+async def test_reply_preparation_gates_owned_overlay_refresh_without_gating_shared_bases(
+    tmp_path: Path,
+    use_async: bool,
+    embedder_tags: list[str],
+) -> None:
+    """A [local] agent skips cold refresh of its own file-memory overlay on a [remote] embedder, not shared bases."""
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "guide.md").write_text("# Guide\nShared notes.\n", encoding="utf-8")
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config.model_validate(
+            {
+                "agents": {
+                    "alpha": {
+                        "display_name": "Alpha",
+                        "allow_ai_tags": ["local"],
+                        "knowledge_bases": ["docs"],
+                    },
+                },
+                "knowledge_bases": {
+                    "docs": {"path": str(docs_dir), "watch": False},
+                },
+                "memory": {
+                    "backend": "file",
+                    "search": {"mode": "semantic"},
+                    "embedder": {"tags": embedder_tags},
+                },
+            },
+        ),
+        runtime_paths,
+    )
+    memory_file = agent_workspace_root_path(runtime_paths.storage_root, "alpha") / "memory" / "notes.md"
+    memory_file.parent.mkdir(parents=True, exist_ok=True)
+    memory_file.write_text("- [id=m_20260101000000_aaaa1111] Private note.\n", encoding="utf-8")
+
+    overlay = resolve_agent_file_memory_knowledge("alpha", config, runtime_paths, execution_identity=None)
+    assert overlay is not None
+    scheduler = _RecordingRefreshScheduler()
+
+    resolution = (
+        await resolve_agent_knowledge_access_async("alpha", config, runtime_paths, refresh_scheduler=scheduler)
+        if use_async
+        else resolve_agent_knowledge_access("alpha", config, runtime_paths, refresh_scheduler=scheduler)
+    )
+
+    assert resolution.knowledge is None
+    assert resolution.unavailable["docs"].availability is KnowledgeAvailability.INITIALIZING
+    assert resolution.unavailable[overlay.base_id].availability is KnowledgeAvailability.INITIALIZING
+    expected_scheduled = ["docs"] if embedder_tags == ["remote"] else ["docs", overlay.base_id]
+    assert scheduler.scheduled == expected_scheduled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("embedder_tags", [["remote"], ["local"]], ids=["blocked-embedder", "allowed-embedder"])
+async def test_file_memory_write_reuses_trust_zone_refresh_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    embedder_tags: list[str],
+) -> None:
+    """Writing file memory for a [local] agent skips scheduling refresh when the embedder is tagged [remote]."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config.model_validate(
+            {
+                "agents": {"alpha": {"display_name": "Alpha", "allow_ai_tags": ["local"]}},
+                "memory": {
+                    "backend": "file",
+                    "search": {"mode": "semantic"},
+                    "embedder": {"tags": embedder_tags},
+                },
+            },
+        ),
+        runtime_paths,
+    )
+    refreshed: list[str] = []
+    monkeypatch.setattr(
+        "mindroom.memory._file_backend.schedule_semantic_file_memory_refresh",
+        lambda **kwargs: refreshed.append(str(kwargs["scope_user_id"])) or True,
+    )
+
+    await FileMemoryBackend(runtime_paths=runtime_paths).add("Private note", "alpha", config)
+
+    assert refreshed == ([] if embedder_tags == ["remote"] else [agent_scope_user_id("alpha")])

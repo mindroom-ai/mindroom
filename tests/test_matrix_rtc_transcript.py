@@ -13,9 +13,11 @@ from unittest.mock import AsyncMock
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope, reset_reported_blocks
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
+from mindroom.config.memory import MemoryConfig
 from mindroom.matrix_rtc import transcript as transcript_module
 from mindroom.matrix_rtc.call_writeback import format_call_writeback
 from mindroom.matrix_rtc.transcript import CallTranscript
@@ -378,6 +380,63 @@ async def test_finalize_reports_mem0_policy_denials_without_extracting(
     assert [(log["destination"], log["purpose"]) for log in logs if log["event"] == "ai_policy_blocked"] == [
         expected_denial,
     ]
+
+
+@pytest.mark.asyncio
+async def test_finalize_binds_incoming_agent_zone_for_mem0_eligibility_and_extraction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reload tightening an agent's zone to [] blocks Mem0 without a global policy; allowed zones bind extraction."""
+    config = _config()
+    config.memory = MemoryConfig.model_validate({"embedder": {"tags": ["local"]}, "llm": {"tags": ["local"]}})
+    assert config.ai_policy is None
+
+    denied_incoming = config.model_copy(deep=True)
+    denied_incoming.agents[AGENT].allow_ai_tags = []
+    assert denied_incoming.ai_policy is None
+
+    add_memory = AsyncMock()
+    monkeypatch.setattr(transcript_module, "add_agent_memory", add_memory)
+    reset_reported_blocks()
+    try:
+        with capture_logs() as logs:
+            transcript = _transcript(tmp_path, config)
+            transcript.record("user", "Ping", time.time())
+            await transcript.finalize(
+                config=config,
+                runtime_paths=test_runtime_paths(tmp_path),
+                policy_config_provider=lambda: denied_incoming,
+            )
+            assert transcript.path.read_text(encoding="utf-8").endswith("**user**: Ping\n")
+    finally:
+        reset_reported_blocks()
+
+    add_memory.assert_not_awaited()
+    blocked = [log for log in logs if log["event"] == "ai_policy_blocked"]
+    assert [(log["destination"], log["purpose"], log["scope"], log["allowed_tags"]) for log in blocked] == [
+        ("memory.embedder", "embedding", f"agents.{AGENT}", ()),
+    ]
+
+    allowed_incoming = config.model_copy(deep=True)
+    allowed_incoming.agents[AGENT].allow_ai_tags = ["local"]
+    assert allowed_incoming.ai_policy is None
+
+    seen_scopes: list[AIPolicyScope | None] = []
+
+    async def capture_scope(*_args: object, **_kwargs: object) -> None:
+        seen_scopes.append(current_ai_policy_scope())
+
+    monkeypatch.setattr(transcript_module, "add_agent_memory", capture_scope)
+    allowed_transcript = _transcript(tmp_path, config)
+    allowed_transcript.record("user", "Pong", time.time())
+    await allowed_transcript.finalize(
+        config=config,
+        runtime_paths=test_runtime_paths(tmp_path),
+        policy_config_provider=lambda: allowed_incoming,
+    )
+
+    assert seen_scopes == [AIPolicyScope(frozenset({"local"}), f"agents.{AGENT}", (AGENT,))]
 
 
 @pytest.mark.asyncio

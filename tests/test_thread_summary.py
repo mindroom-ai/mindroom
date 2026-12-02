@@ -22,7 +22,7 @@ from structlog.testing import capture_logs
 
 from mindroom import timing
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.ai_policy import AIPolicyError, require_tags_allowed, team_ai_policy_scope
+from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope, require_tags_allowed, team_ai_policy_scope
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.coalescing.batch import PreparedTurn
 from mindroom.config.agent import AgentConfig, RoomConfig
@@ -3013,6 +3013,36 @@ class TestMaybeGenerateThreadSummary:
             self._history(_make_thread_history(5))
             await self._maybe_generate(config)
         assert generate.await_count == 2
+        self.client.room_send.assert_not_awaited()
+
+    async def test_delivered_title_respects_a_tightened_live_agent_zone(self) -> None:
+        """A reply admitted before a reload cannot send its title prompt under the old ceiling."""
+        config = _mock_config()
+        config.agents["writer"] = AgentConfig(display_name="Writer", allow_ai_tags=["remote"])
+        persist_entity_accounts(config, self.rp)
+        live = config.model_copy(deep=True)
+        live.agents["writer"].allow_ai_tags = ["local"]
+
+        async def summary(**_: object) -> None:
+            require_tags_allowed(None, purpose="summary", destination="models.default", tags=["remote"])
+            pytest.fail("the post-response title reused the old zone")
+
+        generate = AsyncMock(side_effect=summary)
+        self.monkeypatch.setattr(automatic, "generate_summary", generate)
+        self._history(_make_thread_history(5))
+        with agent_ai_policy_scope(config, "writer"):
+            await maybe_generate_thread_summary(
+                self.client,
+                _ROOM,
+                _THREAD,
+                live,
+                self.rp,
+                conversation_reader=self.conversation_reader,
+                delivered_response=_DELIVERED_AND_ECHOED,
+                entity_name="writer",
+                membership_index=AgentReplyMembershipIndex(),
+            )
+        generate.assert_awaited_once()
         self.client.room_send.assert_not_awaited()
 
     async def test_failed_first_summary_does_not_skip_to_initial_enrichment(self) -> None:

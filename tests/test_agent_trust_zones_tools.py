@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope
+from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope, team_ai_policy_scope
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolApprovalDecision
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
@@ -31,16 +31,27 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.asyncio
-async def test_agent_cap_filters_ai_tool_and_revokes_a_retained_call(tmp_path: Path) -> None:
-    """A retained remote toolkit cannot send data after the agent's zone tightens during approval."""
+@pytest.mark.parametrize("reload_stage", ["before_call", "during_approval"])
+@pytest.mark.parametrize("tightened", ["agent", "caller"])
+async def test_agent_cap_filters_ai_tool_and_revokes_a_retained_call(
+    tmp_path: Path,
+    tightened: str,
+    reload_stage: str,
+) -> None:
+    """A retained remote tool cannot send after the child or delegating caller tightens its live zone."""
     runtime_paths = test_runtime_paths(tmp_path)
     config = Config.model_validate(
         {
-            "agents": {"agent": {"display_name": "Agent", "tools": ["jina", "duckduckgo"]}},
+            "agents": {
+                "agent": {"display_name": "Agent", "tools": ["jina", "duckduckgo"]},
+                "caller": {"display_name": "Caller"},
+            },
             "ai_policy": {"default": ["local", "remote"], "tool_tags": {"jina": ["remote"]}},
         },
     )
     live = config
+    reloaded = config.model_copy(deep=True)
+    reloaded.agents[tightened].allow_ai_tags = ["local"]
     tools = builtin_tool_registry()
     context = make_test_tool_runtime_context(
         agent_name="agent",
@@ -73,17 +84,19 @@ async def test_agent_cap_filters_ai_tool_and_revokes_a_retained_call(tmp_path: P
         _arguments: dict[str, object],
     ) -> ToolApprovalDecision:
         nonlocal live
-        live = config.model_copy(deep=True)
-        live.agents["agent"].allow_ai_tags = ["local"]
+        live = reloaded
         return ToolApprovalDecision(approved=True)
 
     origin = BackgroundScriptToolOrigin("run", "call", context.requester_id, "jina", "jina")
     middleware = build_tool_hook_middleware(HookBindings(), config, runtime_paths, origin, approve)
     assert "jina" in resolve_agent_tools(config, "agent", tools).tool_names
-    with tool_runtime_context(context):
+    with team_ai_policy_scope(config, ("caller", "agent")), tool_runtime_context(context):
+        if reload_stage == "before_call":
+            live = reloaded
         with pytest.raises(AIPolicyError, match=r"tools\.jina is blocked"):
             await middleware(call, entrypoint)
-        with pytest.raises(AIPolicyError, match=r"tools\.jina is blocked"):
+    if tightened == "agent":
+        with tool_runtime_context(context), pytest.raises(AIPolicyError, match=r"tools\.jina is blocked"):
             get_tool_by_name(
                 "jina",
                 runtime_paths,
@@ -92,9 +105,10 @@ async def test_agent_cap_filters_ai_tool_and_revokes_a_retained_call(tmp_path: P
                 worker_target=resolve_worker_target(None, "agent", None),
             )
     entrypoint.assert_not_awaited()
-    allowed = resolve_agent_tools(live, "agent", tools).tool_names
-    assert "jina" not in allowed
-    assert "duckduckgo" in allowed
+    if tightened == "agent":
+        allowed = resolve_agent_tools(live, "agent", tools).tool_names
+        assert "jina" not in allowed
+        assert "duckduckgo" in allowed
 
 
 @pytest.mark.parametrize("backend", ["static_runner", "docker"])

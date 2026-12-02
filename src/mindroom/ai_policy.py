@@ -37,6 +37,7 @@ __all__ = [
     "narrow_ai_policy_scope",
     "narrowed_ai_policy",
     "rebind_ai_policy_scope",
+    "refresh_active_ai_policy_scope",
     "require_embedder_allowed",
     "require_mem0_llm_allowed",
     "require_tags_allowed",
@@ -60,6 +61,8 @@ class AIPolicyScope:
 
     allowed: frozenset[str] | None
     label: str
+    # Names are kept only in process, so retained work can check the new config.
+    principals: tuple[str, ...] = ()
 
 
 type _Scope = AbstractContextManager[None]
@@ -89,9 +92,10 @@ def rebind_ai_policy_scope(scope: AIPolicyScope | None) -> Iterator[None]:
     if scope is None:
         yield
         return
-    if (outer := restricted_ai_policy_scope()) is not None:
+    if (outer := current_ai_policy_scope()) is not None:
         allowed = intersect_allowlists(outer.allowed, scope.allowed)
-        scope = outer if allowed == outer.allowed else AIPolicyScope(allowed, f"{outer.label} ∩ {scope.label}")
+        label = " ∩ ".join(dict.fromkeys((outer.label, scope.label))) if allowed != outer.allowed else outer.label
+        scope = AIPolicyScope(allowed, label, tuple(dict.fromkeys((*outer.principals, *scope.principals))))
     token = _POLICY_SCOPE.set(scope)
     try:
         yield
@@ -99,22 +103,42 @@ def rebind_ai_policy_scope(scope: AIPolicyScope | None) -> Iterator[None]:
         _POLICY_SCOPE.reset(token)
 
 
-def narrow_ai_policy_scope(tags: Collection[str] | None, *, label: str) -> _Scope:
-    """Bind an additional ceiling for the duration of an execution."""
-    return rebind_ai_policy_scope(AIPolicyScope(intersect_allowlists(tags), label))
+def narrow_ai_policy_scope(
+    tags: Collection[str] | None,
+    *,
+    label: str,
+    principals: tuple[str, ...] = (),
+) -> _Scope:
+    """Bind an additional ceiling and remember its owners for live in-process checks."""
+    return rebind_ai_policy_scope(AIPolicyScope(intersect_allowlists(tags), label, principals))
+
+
+def _principal_allowlist(config: Config, names: Sequence[str]) -> frozenset[str] | None:
+    return intersect_allowlists(*(config.agents[name].allow_ai_tags for name in names if name in config.agents))
+
+
+def refresh_active_ai_policy_scope(config: Config) -> _Scope:
+    """Narrow the active execution using its principals' live caps without widening the outer scope."""
+    if (scope := current_ai_policy_scope()) is None or not scope.principals:
+        return rebind_ai_policy_scope(None)
+    return narrow_ai_policy_scope(_principal_allowlist(config, scope.principals), label=scope.label)
 
 
 def agent_ai_policy_scope(config: Config, agent_name: str) -> _Scope:
     """Bind the agent's allowlist from the supplied live configuration."""
     if (agent := config.agents.get(agent_name)) is None:
         return rebind_ai_policy_scope(None)
-    return narrow_ai_policy_scope(agent.allow_ai_tags, label=f"agents.{agent_name}")
+    return narrow_ai_policy_scope(agent.allow_ai_tags, label=f"agents.{agent_name}", principals=(agent_name,))
 
 
 def team_ai_policy_scope(config: Config, member_names: Sequence[str], *, team_name: str | None = None) -> _Scope:
     """Bind the intersection of the participating members' live allowlists."""
-    cap = intersect_allowlists(*(config.agents[name].allow_ai_tags for name in member_names if name in config.agents))
-    return narrow_ai_policy_scope(cap, label=f"teams.{team_name}" if team_name else ", ".join(member_names))
+    label = f"teams.{team_name}" if team_name else ", ".join(member_names)
+    return narrow_ai_policy_scope(
+        _principal_allowlist(config, member_names),
+        label=label,
+        principals=tuple(member_names),
+    )
 
 
 def entity_ai_policy_scope(config: Config, entity: str | Sequence[str], member_names: Sequence[str] = ()) -> _Scope:

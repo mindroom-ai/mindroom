@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from contextlib import asynccontextmanager
+from contextvars import Context
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -193,6 +194,7 @@ class ConfigReloadLifecycle:
             self._run_reload_loop(),
             name="config_reload",
             failure_message="Queued config reload failed",
+            context=Context(),
         )
 
     def record_load_sources(self, source_files: frozenset[Path] | None, *, loaded: bool) -> None:

@@ -48,6 +48,7 @@ from mindroom.startup_errors import PermanentStartupError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
+    from contextvars import Context
     from types import TracebackType
 
     import structlog
@@ -486,10 +487,11 @@ def create_logged_task(
     *,
     name: str,
     failure_message: str,
+    context: Context | None = None,
 ) -> asyncio.Task:
     """Create a detached task that logs failures on completion."""
-    task = asyncio.create_task(coro, name=name)
-    task.add_done_callback(partial(_log_detached_task_result, message=failure_message))
+    task = asyncio.create_task(coro, name=name, context=context)
+    task.add_done_callback(partial(_log_detached_task_result, message=failure_message), context=context)
     return task
 
 

@@ -13,18 +13,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 from zoneinfo import ZoneInfo
 
-from mindroom.ai_policy import (
-    AIPolicyError,
-    check_tags_allowed,
-    require_embedder_allowed,
-    restricted_ai_policy_scope,
-    with_agent_ai_policy_scope,
-)
+from mindroom.ai_policy import AIPolicyError, require_embedder_allowed
 from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
 from mindroom.config.resolution import entity_timezone, memory_search
 from mindroom.embeddings.errors import classified_embedder_error
 from mindroom.knowledge.retrieval import Candidate, Selection, o200k_tokens, retrieve
-from mindroom.knowledge.utils import configured_reranker
+from mindroom.knowledge.utils import configured_reranker, file_memory_refresh_allowed
 from mindroom.logging_config import get_logger
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_within_root
@@ -452,7 +446,6 @@ def _visible_scopes(
     ]
 
 
-@with_agent_ai_policy_scope
 def _schedule_semantic_refresh(
     agent_name: str,
     scope: MemoryScope,
@@ -461,16 +454,7 @@ def _schedule_semantic_refresh(
     execution_identity: ToolExecutionIdentity | None,
 ) -> None:
     search_config = memory_search(config, agent_name)
-    if search_config.mode != "semantic":
-        return
-    if restricted_ai_policy_scope() is not None and check_tags_allowed(
-        config.ai_policy,
-        purpose="embedding",
-        destination="memory.embedder",
-        tags=config.memory.embedder.tags,
-        site="knowledge_refresh",
-        consequence="skipped",
-    ):
+    if search_config.mode != "semantic" or not file_memory_refresh_allowed(agent_name, config):
         return
     schedule_semantic_file_memory_refresh(
         scope_user_id=scope.user_id,
