@@ -1250,6 +1250,7 @@ class ResponseRunner:
             thread_id=target.resolved_thread_id,
             requester_id=requester_id,
             matrix_run_metadata=_turn_run_metadata(request),
+            owner_run=request.owner_run,
             current_sender_id=request.response_envelope.origin.speaker_id,
             history_boundary_event_id=request.history_boundary_event_id,
             prompt_source_event_ids=request.prompt_source_event_ids,
@@ -1438,7 +1439,10 @@ class ResponseRunner:
                 session_id=session_id,
                 event_ids={*request.sources.pending_event_ids, *request.sources.logical_source_event_ids},
                 natively=restarts <= _NATIVE_RECOVERY_LIMIT,
+                owner_run=request.owner_run,
             )
+            if turn.owner_run_fulfilled:
+                request = replace(request, owner_run_fulfilled=True)
             if turn.prompt_folded and request.response_envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP:
                 prompt = (
                     "[SYSTEM NOTICE - INTERRUPTED TURN RESUMED] Continue from the compacted history "
@@ -1981,7 +1985,9 @@ class ResponseRunner:
         replay = handle is not None and handle.span.kind is rl.SpanKind.REPLAY
         has_planner = has_turn_planners(self.deps.tool_runtime)
         self._set_span_reply_model(
-            placeholder_model_name if team is not None or not (has_planner or replay) else None,
+            placeholder_model_name
+            if team is not None or request.requires_model_loop or not (has_planner or replay)
+            else None,
         )
         activate_run(participation)
         placeholder_event_id = await self._send_placeholder(
@@ -2815,11 +2821,13 @@ class ResponseRunner:
         assert handle is not None
         origin = f"turn:{handle.reply_id}:{handle.span.delivery_id}"
         replay = handle.span.kind is rl.SpanKind.REPLAY
-        store = self.deps.runtime.orchestrator.workflow_engine.store if replay else None
+        store = (
+            self.deps.runtime.orchestrator.workflow_engine.store if replay and not request.requires_model_loop else None
+        )
         saved = await asyncio.to_thread(store.run_at_origin, origin) if store is not None else None
         resolve = partial(resolve_turn_plan, participation=participation, replay=replay)
         plan = None if saved else await resolve(self.deps.tool_runtime, request, runtime_model, execution_identity)
-        selection = saved or (plan.workflow if plan else None)
+        selection = None if request.requires_model_loop else saved or (plan.workflow if plan else None)
         active_model_name = (
             None
             if selection or (plan and plan.model_name)

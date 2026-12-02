@@ -24,6 +24,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import team_run_usage
 from mindroom.logging_config import get_logger
+from mindroom.owner_run_options import restore_owner_run
 from mindroom.session_storage.store import source_event_ids, write_with_session_state
 from mindroom.session_storage.summary_rows import folded_tool_call_ids, has_folded_wake
 from mindroom.usage.storage import carry_request_usage
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
     from mindroom.history.types import HistoryScope
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import RunMetrics
+    from mindroom.owner_run_options import OwnerRun
     from mindroom.run_storage import RunStorage
     from mindroom.session_storage.store import ConversationStore, SaveOutcome
     from mindroom.session_storage.types import ConversationSession
@@ -232,6 +234,7 @@ class InterruptedTurn(NamedTuple):
     usage: dict[str, RunMetrics]
     ran: dict[str, dict[str, Any] | None]
     prompt_folded: bool = False
+    owner_run_fulfilled: bool = False
 
 
 async def wake_was_folded(store: ConversationStore, session_id: str, scope: HistoryScope, ids: Collection[str]) -> bool:
@@ -246,6 +249,7 @@ def recover_interrupted_turn(
     event_ids: Collection[str],
     *,
     natively: bool,
+    owner_run: OwnerRun | None = None,
 ) -> InterruptedTurn:
     """Recover the runs of ``scope`` cut short while they answered ``event_ids``; return the attempts their replay continues.
 
@@ -266,13 +270,23 @@ def recover_interrupted_turn(
     attempts: list[str] = []
     usage: list[Mapping[str, RunMetrics]] = []
     ran: dict[str, dict[str, Any] | None] = {}
+    owner_run_fulfilled = False
     prompt_folded = has_folded_wake(store, session_id=session_id, scope_key=scope.key, event_ids=event_ids)
     # The loaded session leaves out the runs a summary covers, so the turn's attempts are read from every stored run.
     runs = store.list_runs(session_id)
     for run in runs:
         if run.parent_run_id is not None or not run_in_scope(run, scope):
             continue
-        if not source_event_ids(run.metadata).intersection(event_ids):
+        restored = restore_owner_run(run) if owner_run is not None else None
+        # A reaction rerun's rows retain the original sources for redaction, not its synthetic source.
+        if (
+            restored is not None
+            and owner_run is not None
+            and restored.option is owner_run.option
+            and restored.invocation == owner_run.invocation
+        ):
+            owner_run_fulfilled |= restored.fulfilled
+        elif not source_event_ids(run.metadata).intersection(event_ids):
             continue
         if natively:
             recover_interrupted_run(store, session, run)
@@ -287,7 +301,7 @@ def recover_interrupted_turn(
             usage += [prior_usage_by_run(run.metadata), {} if own is None else {run.run_id: own}]
             ran.update({record.run_id: record.metadata for record in (run, *members)})
     spent = {run_id: used for run_id, used in merge_usage(*usage).items() if run_id != LEGACY_COST_ID}
-    return InterruptedTurn(attempts, spent, ran, prompt_folded=prompt_folded)
+    return InterruptedTurn(attempts, spent, ran, prompt_folded, owner_run_fulfilled)
 
 
 def link_response_event(store: ConversationStore, session_id: str, run_id: str, response_event_id: str) -> None:

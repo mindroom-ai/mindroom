@@ -10,9 +10,8 @@ from mindroom.agent_cli.context import PYTHON_CLI_NOTE
 from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_cli.shell_access import minimal_shell_problems
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
-from mindroom.custom_tools.job import is_job_function
-from mindroom.delegation.state import is_delegate_toolkit_function
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
+from mindroom.tool_system.nested_callability import inline_nested_callable
 from mindroom.tool_system.tool_function import CONFIRMATION_GATES
 
 if TYPE_CHECKING:
@@ -35,13 +34,7 @@ def cli_callable(function: ToolFunction) -> bool:
     a job read through the CLI is never saved as the reply's own call, so it would be reported again. A subagent call
     runs its child as the reply's own call or job, never inside a shell command. Native-only tools need run dispatch.
     """
-    return not (
-        function.gate is not None
-        or function.requires_native_run
-        or is_job_function(function)
-        or function.controls_run
-        or is_delegate_toolkit_function(function)
-    )
+    return inline_nested_callable(function)
 
 
 def standard_cli_eligible(

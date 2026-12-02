@@ -29,6 +29,7 @@ from mindroom.hooks import EnrichmentItem
 from mindroom.llm.events import ToolCallOrigin, ToolCompleted, ToolStarted
 from mindroom.llm.messages import EMPTY_META, MessageMeta
 from mindroom.media_inputs import MediaInputs
+from mindroom.owner_run_options import owner_run_metadata, restore_owner_run
 from mindroom.response_turn import (
     CompletedApprovalRun,
     PausedAnswer,
@@ -148,6 +149,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         thread_id=continuation.thread_id,
         requester_id=continuation.requester_id,
         matrix_run_metadata=deepcopy(persisted.metadata),
+        owner_run=restore_owner_run(persisted) if payload.delegation_depth == 0 else None,
         agent_mode="minimal",
     )
     resources = AsyncExitStack()
@@ -330,7 +332,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         partial_text=paused_answer.text,
         completed_tools=completed_trace,
         interrupted_tools=interrupted_trace,
-        run_metadata=persisted.metadata,
+        run_metadata=owner_run_metadata(persisted.metadata, turn.owner_run),
         response_event_id=continuation.response_event_id,
         # The paused run's metadata marks the thread messages its turn read seen, so the replay run keeps its input.
         turn_input=turn_input,

@@ -92,6 +92,8 @@ class ToolExecution:
     confirmation_note: str | None = None
     external_execution_required: bool | None = None
     approval_type: str | None = None
+    # Internal proof that this native dispatch was bound to an owner-run completion tool.
+    owner_run_option: str | None = None
     # The id a delegation call's child and hooks are kept under, given by the driver the first time it advances the
     # call (``_advance_delegation_call``), or kept from its requirement for a call an earlier release paused
     # (``legacy_run_requirements``); a provider may reuse a call id within one run, so the call id cannot be it.

@@ -58,6 +58,7 @@ from mindroom.llm.messages import EMPTY_META, MessageMeta, wake_prompt_event
 from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import RunRequirement, RunStatus, ToolExecution
 from mindroom.logging_config import get_logger
+from mindroom.owner_run_options import owner_run_metadata
 from mindroom.streaming import StreamingLifecycleSuspensionError, StreamingPresentation, StreamInputChunk
 from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
@@ -86,6 +87,7 @@ if TYPE_CHECKING:
     from mindroom.llm.usage import RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.media_inputs import MediaInputs
+    from mindroom.owner_run_options import OwnerRun
     from mindroom.participation import ParticipationGate
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.skill_learning.capture import SkillReviewCapture
@@ -181,9 +183,10 @@ def build_matrix_run_metadata(
     requester_id: str | None = None,
     correlation_id: str | None = None,
     extra_metadata: dict[str, Any] | None = None,
+    owner_run: OwnerRun | None = None,
 ) -> dict[str, Any]:
     """Build metadata dict for a run, tracking consumed Matrix event ids."""
-    metadata = dict(extra_metadata or {})
+    metadata = owner_run_metadata(extra_metadata, owner_run)
     if room_id is not None:
         metadata["room_id"] = room_id
     if thread_id is not None:
@@ -281,6 +284,7 @@ class TurnContinuationRunState:
     continuation_model_prompt_tail: str
     # The model a switch for the current response moved the turn to, which its team's members run on too.
     active_model_name: str | None
+    owner_run: OwnerRun | None = None
 
     @classmethod
     def initial(
@@ -293,6 +297,7 @@ class TurnContinuationRunState:
         current_event_id: str | None,
         run_id: str | None,
         continuation_model_prompt_tail: str,
+        owner_run: OwnerRun | None = None,
     ) -> TurnContinuationRunState:
         """Build the continuation state for one turn's first attempt."""
         return cls(
@@ -305,6 +310,7 @@ class TurnContinuationRunState:
             active_run_id=run_id,
             continuation_model_prompt_tail=continuation_model_prompt_tail,
             active_model_name=None,
+            owner_run=owner_run,
         )
 
     def advance(self, *, continuation_prompt: str, active_model_name: str | None) -> TurnContinuationRunState:
@@ -432,6 +438,7 @@ class ResponseTurnContext:
     supports_native_tool_approval: bool = False
     # A caller-owned agent build reused across sequential turns, as a voice call does.
     reusable_build: AgentBuild | None = None
+    owner_run: OwnerRun | None = None
 
     @property
     def outside_matrix(self) -> bool:
@@ -597,6 +604,7 @@ class CompletedAttempt:
     usage: RunMetrics | None = None
     # The run's own calls, read from its record, and the control calls its hidden CLI calls made.
     tool_executions: tuple[ToolExecution, ...] = ()
+    owner_run: OwnerRun | None = None
     control_calls: tuple[ReportedCall, ...] = ()
     completed_tools: tuple[ToolTraceEntry, ...] = ()
     # Builds the run metadata the reply publishes when the attempt ends the turn: its usage adds the turn's spent
@@ -865,6 +873,7 @@ def _interrupted_run_metadata(ctx: ResponseTurnContext, run: TurnRunState) -> di
         requester_id=ctx.requester_id,
         correlation_id=ctx.correlation_id,
         extra_metadata=deepcopy(ctx.matrix_run_metadata),
+        owner_run=ctx.owner_run,
     )
 
 
@@ -1147,6 +1156,9 @@ def _settle_completed_attempt(
     continuation_count: int,
 ) -> _CompletionSettle:
     """Settle one completed attempt into a record/deliver plan or a continuation."""
+    if resolution.owner_run is not None:
+        continuation = replace(continuation, owner_run=resolution.owner_run)
+        run.run_metadata = owner_run_metadata(run.run_metadata, resolution.owner_run)
     if resolution.is_empty and ctx.allow_no_report_response:
         return _CompletionSettle(keep_going=False, continuation=continuation)
     if resolution.is_empty:

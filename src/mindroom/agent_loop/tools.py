@@ -472,6 +472,8 @@ async def _run_call(
     )
     execution.result = outcome.content
     execution.is_error = outcome.is_error
+    if call.function.direct_only and not outcome.is_error:
+        execution.owner_run_option = call.function.owner_run_option
     execution.counts_as_tool_failure = outcome.counts_as_tool_failure
     execution.stop_after_call = outcome.stop_after_call
     call.answer = tool_result_message(execution, media=outcome)

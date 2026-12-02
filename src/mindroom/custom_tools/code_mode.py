@@ -24,8 +24,6 @@ from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.approval.tool_owners import authorize_prepared_tool_call
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
-from mindroom.custom_tools.job import is_job_function
-from mindroom.delegation.state import is_delegate_toolkit_function
 from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPToolCallError
 from mindroom.redaction import redact_sensitive_text
@@ -41,6 +39,7 @@ from mindroom.tool_system.call_record import recording_tool_call_summaries, tool
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.invocation import client_tool_result
 from mindroom.tool_system.media_transport import MAX_MEDIA_BYTES, MAX_MEDIA_COUNT, MAX_TOTAL_MEDIA_BYTES
+from mindroom.tool_system.nested_callability import inline_nested_callable
 from mindroom.tool_system.progress import structured_tool_result, tool_progress_reporter
 from mindroom.tool_system.runtime_context import (
     current_execution_identity,
@@ -124,13 +123,8 @@ def _state_error(message: str) -> NoReturn:
 def code_mode_callable(function: ToolFunction, *, tools: ToolRegistry) -> bool:
     """Return whether the function can be offered to the Monty guest catalog."""
     toolkit = function.registered_toolkit
-    return not (
-        function.gate is not None
-        or is_job_function(function)
-        or function.controls_run
-        or function.requires_native_run
-        or is_delegate_toolkit_function(function)
-        or function.name in {"call_tool", SHELL_FUNCTION}
+    return inline_nested_callable(function) and not (
+        function.name in {"call_tool", SHELL_FUNCTION}
         or toolkit in _BLOCKED_TOOLKITS
         or (toolkit, function.name) in _BLOCKED_FUNCTIONS
         or (toolkit is not None and (metadata := tools.get(toolkit)) is not None and metadata.executes_code)

@@ -82,6 +82,7 @@ from mindroom.memory import (
     strip_user_turn_time_prefix,
 )
 from mindroom.metadata_merge import deep_merge_metadata
+from mindroom.owner_run_options import NO_OWNER_EFFECTS, resolve_owner_run, restore_owner_run
 from mindroom.pre_model_preparation import build_agent_off_loop, prepare_prompt_branches
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.names import ROUTE_PROVIDERS
@@ -156,6 +157,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.llm.usage import RunMetrics
     from mindroom.media_inputs import MediaInputs
+    from mindroom.owner_run_options import OwnerRunEffects
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.response_turn import TurnRunState
     from mindroom.tool_system.events import ToolTraceEntry
@@ -213,6 +215,7 @@ def _initial_agent_continuation(ctx: ResponseTurnContext) -> TurnContinuationRun
         current_prompt_is_structured=ctx.current_prompt_is_structured,
         current_event_id=ctx.reply_to_event_id,
         run_id=ctx.run_id,
+        owner_run=ctx.owner_run,
         continuation_model_prompt_tail=_model_prompt_tail_after_raw_prompt(
             raw_prompt=ctx.prompt,
             model_prompt=ctx.model_prompt,
@@ -351,6 +354,7 @@ class _AgentRunContext:
     # this field, not turn.session_id, wherever a str is required.
     session_id: str
     prepared_run: _PreparedAgentRun
+    owner_effects: OwnerRunEffects
     metadata: dict[str, Any] | None
     # The settings of every request of this run: the build's, with the turn's native history filled in.
     request_template: ModelRequest
@@ -609,6 +613,7 @@ def _agent_loop_hooks(
             pruned_tool_output_version=prepared.prepared_history.pruned_tool_output_version,
             on_usage_updated=on_usage_updated,
             execution_identity=ctx.execution_identity,
+            continue_after_text=run_context.owner_effects.continue_after_text,
         ),
         participation=ctx.participation,
         skill_review_capture=ctx.skill_review_capture,
@@ -939,6 +944,7 @@ async def _prepare_agent_and_prompt(
     scope_context: ScopeSessionContext | None,
     current_event_id: str | None,
     on_model_resolved: Callable[[str], None] | None = None,
+    owner_effects: OwnerRunEffects = NO_OWNER_EFFECTS,
 ) -> _PreparedAgentRun:
     """Prepare the agent build, this turn's system messages (stable, then turn), and its request input.
 
@@ -983,7 +989,8 @@ async def _prepare_agent_and_prompt(
                 persona=ctx.persona,
                 tool_names=ctx.tool_names,
                 worker_sandbox=ctx.worker_sandbox,
-                include_tool_output_lookup=owns_scoped_replay,
+                owns_run_tools=owns_scoped_replay,
+                owner_tool_offers=owner_effects.owner_tool_offers,
                 delegation_executor=DelegationExecutor(
                     run_child=run_delegated_child_response,
                     run_direct_child=run_delegated_child_response,
@@ -1055,6 +1062,7 @@ async def _prepare_agent_and_prompt(
             transient_memory=prompt_parts.transient_turn_context,
             system_enrichment=ctx.system_enrichment_items,
             transient_enrichment=ctx.transient_enrichment_items,
+            owner_enrichment=owner_effects.enrichment,
         )
         system_messages, transient_turn_context, cli_context = (
             minimal.system_messages,
@@ -1062,7 +1070,11 @@ async def _prepare_agent_and_prompt(
             minimal.context_documents,
         )
     else:
-        system_messages = _turn_system_messages(build, ctx, prompt_parts.session_preamble)
+        system_messages = _turn_system_messages(
+            build,
+            replace(ctx, system_enrichment_items=(*ctx.system_enrichment_items, *owner_effects.enrichment)),
+            prompt_parts.session_preamble,
+        )
         transient_turn_context = render_transient_context(
             (prompt_parts.transient_turn_context, render_enrichment_block(list(ctx.transient_enrichment_items))),
         )
@@ -1149,6 +1161,8 @@ async def _prepare_agent_run_context(
 ) -> _AgentRunContext:
     """Prepare one attempt of an agent response, as its ``continuation`` state asks, through metadata assembly."""
     model_name = continuation.active_model_name or ctx.active_model_name
+    owner = continuation.owner_run if ctx.delegation_depth == 0 else None
+    owner_effects = resolve_owner_run(owner)
     ctx = replace(
         ctx,
         prompt=continuation.active_prompt,
@@ -1157,7 +1171,10 @@ async def _prepare_agent_run_context(
         current_timestamp_ms=continuation.active_current_timestamp_ms,
         current_prompt_is_structured=continuation.active_current_prompt_is_structured,
         active_model_name=model_name,
-        reusable_build=ctx.reusable_build if model_name == ctx.active_model_name else None,
+        reusable_build=ctx.reusable_build
+        if not owner_effects.owner_tool_offers and model_name == ctx.active_model_name
+        else None,
+        owner_run=owner,
     )
     pipeline_timing = ctx.pipeline_timing
     if pipeline_timing is not None:
@@ -1176,6 +1193,7 @@ async def _prepare_agent_run_context(
         scope_context=scope_context,
         current_event_id=continuation.active_current_event_id,
         on_model_resolved=on_model_resolved,
+        owner_effects=owner_effects,
     )
     if pipeline_timing is not None:
         pipeline_timing.mark("history_ready", overwrite=True)
@@ -1192,6 +1210,7 @@ async def _prepare_agent_run_context(
         requester_id=ctx.requester_id,
         correlation_id=ctx.correlation_id,
         extra_metadata=deep_merge_metadata(without_run_usage(ctx.matrix_run_metadata), run_extra_content),
+        owner_run=ctx.owner_run,
     )
     if ctx.agent_mode == "minimal":
         metadata = dict(metadata or {}) | {"agent_mode": "minimal"}
@@ -1200,6 +1219,7 @@ async def _prepare_agent_run_context(
         turn=ctx,
         session_id=session_id,
         prepared_run=prepared_run,
+        owner_effects=owner_effects,
         metadata=metadata,
         request_template=request_template,
         config=config,
@@ -1754,6 +1774,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 attempt_run_id=attempt.run_id,
                 usage=record.metrics,
                 tool_executions=tuple(record.tools or ()),
+                owner_run=restore_owner_run(record),
                 # The reload's stop ends the turn, also when a model switch in the same batch asked for another attempt.
                 control_calls=() if stopped else control_calls,
                 completed_tools=tuple(state.completed_tools),

@@ -1209,6 +1209,7 @@ MATRIX_EVENT_ID_METADATA_KEY = "matrix_event_id"
 HOOK_SOURCE_RUN_METADATA_KEY = "hook_source"
 # Run metadata key holding the intent of the message that started the run, such as a background job follow-up.
 TURN_INTENT_RUN_METADATA_KEY = "turn_intent"
+OWNER_RUN_METADATA_KEY = "mindroom_owner_run"
 # Run metadata key holding the usage of the attempts the run's turn spent before it, summed, as run metrics are stored.
 PRIOR_USAGE_RUN_METADATA_KEY = "mindroom_prior_usage"
 # Run metadata key holding that usage by the run id of each attempt, so two runs' views of one turn merge by attempt.

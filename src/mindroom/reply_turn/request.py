@@ -14,7 +14,9 @@ from mindroom.constants import ATTACHMENT_IDS_KEY
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.matrix.typing import typing_indicator
 from mindroom.mid_turn import MidTurnMode
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.response_sources import ResponseSources
+from mindroom.turn_record import SourceDisposition
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
@@ -39,7 +41,6 @@ if TYPE_CHECKING:
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
-    from mindroom.turn_record import SourceDisposition
     from mindroom.turn_store import SourcePreparation
 
 
@@ -96,6 +97,7 @@ class ResponseRequest:
     sources: ResponseSources
     participation: ParticipationConfig | None = None
     disposition: SourceDisposition | None = None
+    owner_run_fulfilled: bool = False
     # Runs once ``participation`` approves this reply, before it shows anything.
     on_participation_approved: Callable[[], Awaitable[None]] | None = None
     member_display_names: Mapping[str, str] = field(default_factory=dict)
@@ -163,6 +165,18 @@ class ResponseRequest:
         if self.sources.pending_event_ids[0] != self.response_envelope.source_event_id:
             message = "ResponseRequest first pending event must equal the envelope source event"
             raise ValueError(message)
+
+    @property
+    def requires_model_loop(self) -> bool:
+        """A saved workflow cannot answer this reply, even after its obligation is fulfilled."""
+        return self.disposition is SourceDisposition.GOAL
+
+    @property
+    def owner_run(self) -> OwnerRun | None:
+        """Start a new obligation for the selected authored revision or reuse this invocation's fulfillment."""
+        if not self.requires_model_loop:
+            return None
+        return OwnerRun(OwnerRunOption.GOAL, self.sources.delivery_id, self.owner_run_fulfilled)
 
     @property
     def room_id(self) -> str:
