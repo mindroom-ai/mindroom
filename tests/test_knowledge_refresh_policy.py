@@ -368,13 +368,19 @@ async def test_call_memory_refresh_during_reload_teardown(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stale_semantic", [False, True])
 async def test_files_refresh_ignores_embedding_policy_during_reload(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    stale_semantic: bool,
 ) -> None:
-    """A Git-backed files base can sync and publish its listing without an embedder."""
+    """A files refresh skips the teardown veto, but a queued semantic refresh does not."""
     published = _config(tmp_path, git=KnowledgeGitConfig(repo_url="https://example.com/docs.git"))
     published.knowledge_bases["docs"].mode = "files"
+    saved = published
+    if stale_semantic:
+        saved = published.model_copy(deep=True)
+        saved.knowledge_bases["docs"].mode = "semantic"
     incoming = published.model_copy(update={"ai_policy": AIPolicyConfig(default="any", purposes={"embedding": []})})
     paths = test_runtime_paths(tmp_path)
     runtime = _MultiAgentOrchestrator(paths, config=published)
@@ -382,11 +388,16 @@ async def test_files_refresh_ignores_embedding_policy_during_reload(
     refresh = AsyncMock(return_value=ready)
     monkeypatch.setattr(refresh_runner_module, "refresh_knowledge_binding_in_subprocess", refresh)
 
+    scheduler = runtime.knowledge_refresh_scheduler
     with runtime._use_incoming_reload_config(incoming):
-        result = await runtime.knowledge_refresh_scheduler.refresh_now("docs", config=published, runtime_paths=paths)
-    assert result is ready
-    refresh.assert_awaited_once()
-    assert refresh.await_args.kwargs["config"] is published
+        if stale_semantic:
+            with pytest.raises(AIPolicyError, match="AI destinations or policy changed"):
+                await scheduler.refresh_now("docs", config=saved, runtime_paths=paths)
+            refresh.assert_not_awaited()
+        else:
+            assert await scheduler.refresh_now("docs", config=saved, runtime_paths=paths) is ready
+            refresh.assert_awaited_once()
+            assert refresh.await_args.kwargs["config"] is published
 
 
 @pytest.mark.asyncio
