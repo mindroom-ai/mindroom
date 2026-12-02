@@ -636,10 +636,19 @@ async def get_pending_schedule_thread_ids_for_room(
         ScheduledTaskStateReadError: When the room's state cannot be read.
 
     """
-    tasks = await get_scheduled_tasks_for_room(client, room_id, runtime_paths)
+    state = await _room_state_for_tasks(client, room_id)
+    return pending_schedule_thread_ids_from_state(room_id, state, runtime_paths)
+
+
+def pending_schedule_thread_ids_from_state(
+    room_id: str,
+    state: nio.RoomGetStateResponse,
+    runtime_paths: RuntimePaths,
+) -> frozenset[str | None]:
+    """Return existing-thread scopes suppressed by pending schedules in the given room state."""
     return frozenset(
         None if task.workflow.thread_id in {None, "main"} else task.workflow.thread_id
-        for task in tasks
+        for task in task_records(room_id, state, runtime_paths)
         if not task.workflow.new_thread
     )
 

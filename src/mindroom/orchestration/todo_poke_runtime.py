@@ -7,10 +7,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+import nio
+
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.background_tasks import SupervisedLoop, run_coroutine_until_complete
 from mindroom.constants import ORIGINAL_SENDER_KEY, TODO_POKE_CONTENT_KEY
 from mindroom.custom_tools.todo_poke import (
+    ThreadHumanActivity,
     TodoPokeDeliveryUnavailableError,
     TodoPokeDeps,
     TodoPokeRequesterKind,
@@ -24,9 +27,11 @@ from mindroom.entity_resolution import (
     mindroom_user_id,
 )
 from mindroom.logging_config import get_logger
+from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_room_admin import get_joined_rooms
 from mindroom.requester_identity import is_human_requester_id
-from mindroom.scheduling.tasks import get_pending_schedule_thread_ids_for_room
+from mindroom.scheduling.tasks import pending_schedule_thread_ids_from_state
+from mindroom.thread_workflow import suppressed_lifecycle_thread_ids
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -36,9 +41,11 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.custom_tools.todo_poke import MessageCursor
 
 
 logger = get_logger(__name__)
+_HUMAN_ACTIVITY_WINDOW_MESSAGES = 50
 
 
 @dataclass
@@ -72,7 +79,8 @@ class TodoPokeRuntimeCoordinator:
             policy=todo_poke_policy(self.runtime_paths),
             deps=TodoPokeDeps(
                 state_root=todo_state_root(self.runtime_paths),
-                schedule_query=self._schedule_query,
+                suppressed_threads_query=self._suppressed_threads_query,
+                thread_activity_query=self._thread_activity_query,
                 idle_check=self._agent_is_idle,
                 sender=self._send_poke,
                 requester_kind=self._requester_kind,
@@ -137,16 +145,70 @@ class TodoPokeRuntimeCoordinator:
                 return agent_bot
         return None
 
-    async def _schedule_query(
+    async def _suppressed_threads_query(
         self,
         room_id: str,
         agent_names: tuple[str, ...],
     ) -> frozenset[str | None] | None:
-        """Return pending schedule scopes through one assigned agent joined to the room."""
+        """Read one room state snapshot for schedule and lifecycle suppression."""
         agent_bot = await self._joined_agent_bot(room_id, agent_names)
         if agent_bot is None or agent_bot.client is None:
             return None
-        return await get_pending_schedule_thread_ids_for_room(agent_bot.client, room_id, self.runtime_paths)
+        response = await agent_bot.client.room_get_state(room_id)
+        if not isinstance(response, nio.RoomGetStateResponse):
+            msg = f"Failed to read room state for {room_id}: {response}"
+            raise RuntimeError(msg)  # noqa: TRY004 - Matrix returned a read error response.
+        return pending_schedule_thread_ids_from_state(
+            room_id,
+            response,
+            self.runtime_paths,
+        ) | suppressed_lifecycle_thread_ids(response.events, datetime.now(UTC))
+
+    async def _thread_activity_query(
+        self,
+        assigned_agent: str,
+        room_id: str,
+        thread_id: str | None,
+        last_poke_event_id: str | None,
+    ) -> ThreadHumanActivity | None:
+        """Find admitted human activity and the previous poke without hydrating Matrix history."""
+        agent_bot = self._agent_bot(assigned_agent)
+        if agent_bot is None:
+            return None
+        config = self.config_provider()
+        page = await agent_bot.conversation_reader.read(
+            room_id=room_id,
+            thread_id=thread_id,
+            limit=_HUMAN_ACTIVITY_WINDOW_MESSAGES,
+        )
+        latest_human_cursor: MessageCursor | None = None
+        poke_cursor: MessageCursor | None = None
+        for msg in reversed(page.messages):
+            cursor = (msg.created_ts, msg.logical_event_id)
+            if poke_cursor is None and msg.logical_event_id == last_poke_event_id:
+                poke_cursor = cursor
+            if (
+                latest_human_cursor is None
+                and is_human_requester_id(msg.sender, config, self.runtime_paths)
+                and not carries_agent_authored_marker(msg.content)
+                and msg.content.get("msgtype") != "m.notice"
+            ):
+                try:
+                    if is_sender_allowed_for_responder(
+                        msg.sender,
+                        assigned_agent,
+                        room_id,
+                        config,
+                        self.runtime_paths,
+                        self.agent_reply_memberships,
+                        require_resolved_membership=True,
+                    ):
+                        latest_human_cursor = cursor
+                except ReplyMembershipPendingError:
+                    return None
+            if latest_human_cursor is not None and (poke_cursor is not None or last_poke_event_id is None):
+                break
+        return ThreadHumanActivity(latest_human_cursor=latest_human_cursor, poke_cursor=poke_cursor)
 
     def _requester_kind(self, requester_id: str, agent_name: str, room_id: str) -> TodoPokeRequesterKind:
         """Classify a recorded todo requester for one assignee and room under the current config."""

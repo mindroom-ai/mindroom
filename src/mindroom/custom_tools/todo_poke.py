@@ -12,7 +12,7 @@ import math
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from functools import cache
@@ -41,6 +41,8 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 __all__ = [
+    "MessageCursor",
+    "ThreadHumanActivity",
     "TodoPokeDeliveryUnavailableError",
     "TodoPokeDeps",
     "TodoPokePolicy",
@@ -50,7 +52,8 @@ __all__ = [
     "todo_poke_policy",
 ]
 
-type _TodoScheduleQuery = Callable[[str, tuple[str, ...]], Awaitable[frozenset[str | None] | None]]
+type MessageCursor = tuple[int, str]
+type _SuppressedThreadsQuery = Callable[[str, tuple[str, ...]], Awaitable[frozenset[str | None] | None]]
 type _TodoPokeSender = Callable[
     [str, str, str, str | None, str | None, Mapping[str, Any]],
     Awaitable[str | None],
@@ -59,8 +62,6 @@ type _StateWarningKey = tuple[str, str]
 
 _POKE_STATE_FILENAME = "poke_state.json"
 _VISIBLE_ITEM_LIMIT = 5
-_RETRY_BACKSTOP_SECONDS = 60 * 60
-_MAX_UNCHANGED_REPOKES = 3
 _MARKDOWN_PROSE_ESCAPE_RE = re.compile(r"([\\`*_\[\]~<>&$])")
 _LEADING_BLOCK_MARKER_RE = re.compile(r"^([+-](?=\s|$)|#(?=#{0,5}(?:\s|$)))")
 _LEADING_ORDERED_LIST_RE = re.compile(r"^(\d+)([.)])(?=\s|$)")
@@ -89,11 +90,20 @@ class TodoPokePolicy:
 
 
 @dataclass(frozen=True, slots=True)
+class ThreadHumanActivity:
+    """Positions of the latest admitted human message and the previous poke, when visible locally."""
+
+    latest_human_cursor: MessageCursor | None
+    poke_cursor: MessageCursor | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class TodoPokeDeps:
     """Runtime collaborators injected into the todo poke scanner."""
 
     state_root: Path
-    schedule_query: _TodoScheduleQuery
+    suppressed_threads_query: _SuppressedThreadsQuery
+    thread_activity_query: Callable[[str, str, str | None, str | None], Awaitable[ThreadHumanActivity | None]]
     idle_check: Callable[[str], bool]
     sender: _TodoPokeSender
     requester_kind: Callable[[str, str, str], TodoPokeRequesterKind]
@@ -125,6 +135,7 @@ class _TodoPokeScope:
     actionable_items: tuple[TodoItemSnapshot, ...]
     latest_actionable_update: datetime
     fingerprint: str
+    snapshot: _TodoThreadSnapshot
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,7 +144,13 @@ class _PokeRecord:
 
     last_poked_at: float
     last_fingerprint: str
-    unchanged_repoke_count: int
+    last_delivered_at: float | None = None
+    last_poke_event_id: str | None = None
+    last_human_cursor: MessageCursor | None = None
+    is_legacy: bool = False
+
+
+type _PokeCandidate = tuple[_TodoPokeScope, _PokeRecord | None, ThreadHumanActivity]
 
 
 def _env_seconds(
@@ -294,11 +311,8 @@ def _read_thread_snapshots(
     return _TodoSnapshotBatch(tuple(snapshots), had_io_failure)
 
 
-def _fingerprint(
-    snapshot: _TodoThreadSnapshot,
-    actionable_items: tuple[TodoItemSnapshot, ...],
-) -> str:
-    serialized_items = [
+def _serialized_items(actionable_items: tuple[TodoItemSnapshot, ...]) -> list[dict[str, Any]]:
+    return [
         {
             "id": item.item_id,
             "title": item.title,
@@ -309,13 +323,36 @@ def _fingerprint(
         }
         for item in sorted(actionable_items, key=lambda item: item.item_id)
     ]
-    payload = {
-        "items": serialized_items,
-        "thread_total_count": len(snapshot.items),
-        "thread_terminal_count": sum(item.status in TERMINAL_STATUSES for item in snapshot.items),
-    }
+
+
+def _hash_fingerprint(payload: Mapping[str, Any]) -> str:
     canonical = json.dumps(payload, separators=(",", ":"), sort_keys=True)
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _fingerprint(actionable_items: tuple[TodoItemSnapshot, ...]) -> str:
+    return _hash_fingerprint({"items": _serialized_items(actionable_items)})
+
+
+# LEGACY_COMPAT: Todo poke records with a thread-wide fingerprint.
+# Legacy format: A delivered `last_fingerprint` includes thread item counts, and the record lacks `last_delivered_at`.
+# Last legacy release: v2026.12.78 (latest tagged at implementation); replacement: actionable-only fingerprints with a separate delivery timestamp.
+# Handling: Match the old hash only for these records to avoid waking unchanged work on upgrade; use the attempt time as the delivery baseline until a new poke is delivered.
+# Coverage: tests/test_todo_poke.py::test_legacy_poke_stays_deduplicated_until_new_human_message.
+def _legacy_fingerprint(snapshot: _TodoThreadSnapshot, actionable_items: tuple[TodoItemSnapshot, ...]) -> str:
+    return _hash_fingerprint(
+        {
+            "items": _serialized_items(actionable_items),
+            "thread_total_count": len(snapshot.items),
+            "thread_terminal_count": sum(item.status in TERMINAL_STATUSES for item in snapshot.items),
+        },
+    )
+
+
+def _fingerprint_matches(previous: _PokeRecord, scope: _TodoPokeScope) -> bool:
+    return previous.last_fingerprint == scope.fingerprint or (
+        previous.is_legacy and previous.last_fingerprint == _legacy_fingerprint(scope.snapshot, scope.actionable_items)
+    )
 
 
 def _poke_scopes(
@@ -377,7 +414,8 @@ def _poke_scopes(
                     thread_id=snapshot.thread_id,
                     actionable_items=actionable_items,
                     latest_actionable_update=max(item.updated_at for item in actionable_items),
-                    fingerprint=_fingerprint(snapshot, actionable_items),
+                    fingerprint=_fingerprint(actionable_items),
+                    snapshot=snapshot,
                 ),
             )
     return scopes
@@ -392,30 +430,52 @@ def _scope_key(scope: _TodoPokeScope) -> str:
     return json.dumps(key, separators=(",", ":"))
 
 
+def _record_timestamp(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        seconds = float(value)
+    except OverflowError:
+        return None
+    return seconds if math.isfinite(seconds * 1000) else None
+
+
 def _poke_record(state: Mapping[str, Any], scope: _TodoPokeScope) -> _PokeRecord | None:
     scopes = state.get("scopes")
-    if not isinstance(scopes, dict):
-        return None
-    raw_record = scopes.get(_scope_key(scope))
+    raw_record = scopes.get(_scope_key(scope)) if isinstance(scopes, dict) else None
     if not isinstance(raw_record, dict):
         return None
-    last_poked_at = raw_record.get("last_poked_at")
+    last_poked_at = _record_timestamp(raw_record.get("last_poked_at"))
     last_fingerprint = raw_record.get("last_fingerprint")
-    unchanged_repoke_count = raw_record.get("unchanged_repoke_count")
-    if (
-        isinstance(last_poked_at, bool)
-        or not isinstance(last_poked_at, int | float)
-        or not math.isfinite(last_poked_at)
-        or not isinstance(last_fingerprint, str)
-        or isinstance(unchanged_repoke_count, bool)
-        or not isinstance(unchanged_repoke_count, int)
-        or not 0 <= unchanged_repoke_count <= _MAX_UNCHANGED_REPOKES
-    ):
+    if last_poked_at is None or not isinstance(last_fingerprint, str):
         return None
+    is_legacy = "last_delivered_at" not in raw_record and bool(last_fingerprint)
+    raw_delivered_at = raw_record.get("last_delivered_at")
+    last_delivered_at = last_poked_at if is_legacy else _record_timestamp(raw_delivered_at)
+    if raw_delivered_at is not None and last_delivered_at is None:
+        return None
+    event_id = raw_record.get("last_poke_event_id")
+    if event_id is not None and (not isinstance(event_id, str) or not event_id):
+        return None
+    raw_cursor = raw_record.get("last_human_cursor")
+    cursor = None
+    if raw_cursor is not None:
+        if not (
+            isinstance(raw_cursor, list)
+            and len(raw_cursor) == 2
+            and type(raw_cursor[0]) is int
+            and isinstance(raw_cursor[1], str)
+            and raw_cursor[1]
+        ):
+            return None
+        cursor = (raw_cursor[0], raw_cursor[1])
     return _PokeRecord(
-        last_poked_at=float(last_poked_at),
+        last_poked_at=last_poked_at,
         last_fingerprint=last_fingerprint,
-        unchanged_repoke_count=unchanged_repoke_count,
+        last_delivered_at=last_delivered_at,
+        last_poke_event_id=event_id,
+        last_human_cursor=cursor,
+        is_legacy=is_legacy,
     )
 
 
@@ -463,7 +523,9 @@ def _persist_poke(todo_root: Path, scope: _TodoPokeScope, record: _PokeRecord) -
         scopes[_scope_key(scope)] = {
             "last_poked_at": record.last_poked_at,
             "last_fingerprint": record.last_fingerprint,
-            "unchanged_repoke_count": record.unchanged_repoke_count,
+            "last_delivered_at": record.last_delivered_at,
+            "last_poke_event_id": record.last_poke_event_id,
+            "last_human_cursor": list(record.last_human_cursor) if record.last_human_cursor is not None else None,
         }
 
     locked_update_json(path, update, recover_invalid=True)
@@ -554,89 +616,90 @@ def _period_elapsed(now_timestamp: float, previous_timestamp: float, period_seco
     return elapsed_seconds >= period_seconds or elapsed_seconds <= -period_seconds
 
 
-async def _pending_schedules_by_room(
+def _has_new_human_message(previous: _PokeRecord, activity: ThreadHumanActivity) -> bool:
+    latest = activity.latest_human_cursor
+    if latest is None:
+        return False
+    baselines = [cursor for cursor in (previous.last_human_cursor, activity.poke_cursor) if cursor is not None]
+    if baselines:
+        return latest > max(baselines)
+    return previous.last_delivered_at is not None and latest[0] > int(previous.last_delivered_at * 1000)
+
+
+async def _eligible_pokes(
     scopes: list[_TodoPokeScope],
-    schedule_query: _TodoScheduleQuery,
-) -> dict[str, frozenset[str | None]]:
-    pending_by_room: dict[str, frozenset[str | None]] = {}
-    for room_id, agent_names in sorted(_agent_names_by_room(scopes).items()):
-        try:
-            pending_threads = await schedule_query(room_id, agent_names)
-        except Exception as exc:
-            logger.warning(
-                "todo_poke_schedule_query_failed",
-                room_id=room_id,
-                error=str(exc),
-                exc_info=True,
-            )
-            pending_threads = frozenset()
-        if pending_threads is None:
-            logger.debug("todo_poke_scan_skipped_runtime_unavailable", room_id=room_id)
-            continue
-        pending_by_room[room_id] = pending_threads
-    return pending_by_room
-
-
-def _agent_names_by_room(scopes: list[_TodoPokeScope]) -> dict[str, tuple[str, ...]]:
-    names_by_room: dict[str, set[str]] = {}
-    for scope in scopes:
-        names_by_room.setdefault(scope.room_id, set()).add(scope.assigned_agent)
-    return {room_id: tuple(sorted(agent_names)) for room_id, agent_names in names_by_room.items()}
-
-
-def _dedup_allows_poke(
-    scope: _TodoPokeScope,
     poke_state: Mapping[str, Any],
     session_poke_records: Mapping[str, _PokeRecord],
     policy: TodoPokePolicy,
-    now_timestamp: float,
-) -> bool:
-    previous = session_poke_records.get(_scope_key(scope)) or _poke_record(poke_state, scope)
-    if previous is None:
-        return True
-    if previous.last_fingerprint != scope.fingerprint:
-        return _period_elapsed(
-            now_timestamp,
-            previous.last_poked_at,
-            policy.cooldown_seconds,
-        )
-    return previous.unchanged_repoke_count < _MAX_UNCHANGED_REPOKES and _period_elapsed(
-        now_timestamp,
-        previous.last_poked_at,
-        _RETRY_BACKSTOP_SECONDS,
-    )
+    deps: TodoPokeDeps,
+    now: float,
+) -> list[_PokeCandidate]:
+    candidates: list[_PokeCandidate] = []
+    activities: dict[tuple[str, str, str | None, str | None], ThreadHumanActivity | None] = {}
+    for scope in scopes:
+        if not _period_elapsed(now, scope.latest_actionable_update.timestamp(), policy.quiet_seconds):
+            continue
+        if not deps.idle_check(scope.assigned_agent):
+            continue
+        previous = session_poke_records.get(_scope_key(scope)) or _poke_record(poke_state, scope)
+        if previous is not None and not _period_elapsed(now, previous.last_poked_at, policy.cooldown_seconds):
+            continue
+
+        event_id = previous.last_poke_event_id if previous is not None else None
+        activity_key = (scope.assigned_agent, scope.room_id, scope.thread_id, event_id)
+        if activity_key not in activities:
+            try:
+                activities[activity_key] = await deps.thread_activity_query(*activity_key)
+            except Exception:
+                logger.warning(
+                    "todo_poke_activity_query_failed",
+                    assigned_agent=scope.assigned_agent,
+                    room_id=scope.room_id,
+                    thread_id=scope.thread_id,
+                    exc_info=True,
+                )
+                activities[activity_key] = None
+        activity = activities[activity_key]
+        if activity is None:
+            continue
+        latest = activity.latest_human_cursor
+        if latest is not None and not _period_elapsed(now, latest[0] / 1000, policy.quiet_seconds):
+            continue
+        if (
+            previous is not None
+            and _fingerprint_matches(previous, scope)
+            and not _has_new_human_message(previous, activity)
+        ):
+            continue
+        candidates.append((scope, previous, activity))
+    return candidates
 
 
-def _record_after_attempt(
-    scope: _TodoPokeScope,
-    previous: _PokeRecord | None,
-    now_timestamp: float,
-    *,
-    delivered: bool,
-) -> _PokeRecord:
-    if not delivered:
-        # Keep the last delivered fingerprint so the retry is throttled by the cooldown, not the backstop.
-        return _PokeRecord(
-            last_poked_at=now_timestamp,
-            last_fingerprint=previous.last_fingerprint if previous is not None else "",
-            unchanged_repoke_count=previous.unchanged_repoke_count if previous is not None else 0,
-        )
-    return _PokeRecord(
-        last_poked_at=now_timestamp,
-        last_fingerprint=scope.fingerprint,
-        unchanged_repoke_count=(
-            previous.unchanged_repoke_count + 1
-            if previous is not None and previous.last_fingerprint == scope.fingerprint
-            else 0
-        ),
-    )
+async def _suppressed_threads_by_room(
+    candidates: list[_PokeCandidate],
+    suppressed_threads_query: _SuppressedThreadsQuery,
+) -> dict[str, frozenset[str | None]]:
+    names_by_room: dict[str, set[str]] = {}
+    for scope, _, _ in candidates:
+        names_by_room.setdefault(scope.room_id, set()).add(scope.assigned_agent)
+
+    suppressed_by_room: dict[str, frozenset[str | None]] = {}
+    for room_id, agent_names in sorted(names_by_room.items()):
+        try:
+            suppressed = await suppressed_threads_query(room_id, tuple(sorted(agent_names)))
+        except Exception:
+            logger.warning("todo_poke_room_state_query_failed", room_id=room_id, exc_info=True)
+            continue
+        if suppressed is None:
+            logger.debug("todo_poke_scan_skipped_runtime_unavailable", room_id=room_id)
+            continue
+        suppressed_by_room[room_id] = suppressed
+    return suppressed_by_room
 
 
 async def _deliver_pokes(
-    scopes: list[_TodoPokeScope],
-    pending_by_room: Mapping[str, frozenset[str | None]],
-    poke_state: Mapping[str, Any],
-    todo_root: Path,
+    candidates: list[_PokeCandidate],
+    suppressed_by_room: Mapping[str, frozenset[str | None]],
     policy: TodoPokePolicy,
     deps: TodoPokeDeps,
     session_poke_records: dict[str, _PokeRecord],
@@ -644,17 +707,15 @@ async def _deliver_pokes(
     delivered = 0
     attempts = 0
     poked_agents: set[str] = set()
-    for scope in scopes:
+    for scope, previous, activity in candidates:
         if attempts >= policy.max_pokes_per_scan:
             break
-        if scope.assigned_agent in poked_agents:
+        suppressed = suppressed_by_room.get(scope.room_id)
+        if suppressed is None or scope.thread_id in suppressed:
             continue
-        pending_threads = pending_by_room.get(scope.room_id)
-        if pending_threads is None or scope.thread_id in pending_threads:
+        if scope.assigned_agent in poked_agents or not deps.idle_check(scope.assigned_agent):
             continue
 
-        scope_key = _scope_key(scope)
-        previous = session_poke_records.get(scope_key) or _poke_record(poke_state, scope)
         try:
             event_id = await deps.sender(
                 scope.assigned_agent,
@@ -673,12 +734,21 @@ async def _deliver_pokes(
             continue
         attempts += 1
         outcome_timestamp = deps.clock().astimezone(UTC).timestamp()
-        record = _record_after_attempt(scope, previous, outcome_timestamp, delivered=event_id is not None)
-        session_poke_records[scope_key] = record
-        await _try_persist_poke(todo_root, scope, record)
-        if event_id is not None:
+        if event_id is None:
+            # Failure advances the cooldown without consuming the change that allowed this attempt.
+            record = replace(previous or _PokeRecord(outcome_timestamp, ""), last_poked_at=outcome_timestamp)
+        else:
+            record = _PokeRecord(
+                last_poked_at=outcome_timestamp,
+                last_fingerprint=scope.fingerprint,
+                last_delivered_at=outcome_timestamp,
+                last_poke_event_id=event_id,
+                last_human_cursor=activity.latest_human_cursor,
+            )
             poked_agents.add(scope.assigned_agent)
             delivered += 1
+        session_poke_records[_scope_key(scope)] = record
+        await _try_persist_poke(deps.state_root, scope, record)
     return delivered
 
 
@@ -715,27 +785,9 @@ async def scan_todo_pokes(
         return 0
 
     now_timestamp = deps.clock().astimezone(UTC).timestamp()
-    scopes = [
-        scope
-        for scope in all_scopes
-        if _period_elapsed(now_timestamp, scope.latest_actionable_update.timestamp(), policy.quiet_seconds)
-        and deps.idle_check(scope.assigned_agent)
-        and _dedup_allows_poke(scope, poke_state, remembered_pokes, policy, now_timestamp)
-    ]
-    if not scopes:
-        return 0
-
-    pending_by_room = await _pending_schedules_by_room(scopes, deps.schedule_query)
-
-    return await _deliver_pokes(
-        scopes,
-        pending_by_room,
-        poke_state,
-        todo_root,
-        policy,
-        deps,
-        remembered_pokes,
-    )
+    candidates = await _eligible_pokes(all_scopes, poke_state, remembered_pokes, policy, deps, now_timestamp)
+    suppressed_by_room = await _suppressed_threads_by_room(candidates, deps.suppressed_threads_query)
+    return await _deliver_pokes(candidates, suppressed_by_room, policy, deps, remembered_pokes)
 
 
 @dataclass
