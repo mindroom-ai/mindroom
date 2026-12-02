@@ -1423,3 +1423,32 @@ def test_audit_warns_about_gemini_files_on_a_different_host(
         for prefix in ("gen", "files")
         for part in ("user", "secret", "path", "query", "fragment")
     )
+
+
+@pytest.mark.parametrize("global_policy", [None, {"default": ["local", "remote"]}])
+def test_strict_audits_agent_team_and_personal_zones(tmp_path: Path, global_policy: dict[str, object] | None) -> None:
+    """A shared destination carrying both members' separate tags does not satisfy the team's empty intersection."""
+    source = {
+        "ai_policy": global_policy,
+        "models": {"default": {"provider": "openai", "id": "test", "tags": ["local", "remote"]}},
+        "agents": {
+            "local": {"display_name": "Local", "allow_ai_tags": ["local"]},
+            "remote": {"display_name": "Remote", "allow_ai_tags": ["remote"]},
+        },
+        "teams": {"pair": {"display_name": "Pair", "role": "Help", "agents": ["local", "remote"]}},
+        "personal_agents": {"pet": {"agent": {"display_name": "Pet", "allow_ai_tags": ["typo"]}}},
+        "memory": "none",
+    }
+    path = _write_config(tmp_path, source)
+    report = _strict_report(path, exit_code=1)
+    assert report["active"]
+    assert {row["site"] for row in report["entries"] if row["verdict"] == "BLOCK"} == {
+        "teams.pair",
+        "personal_agents.pet.agent",
+    }
+    assert ["warning", "ai_policy tags matching no configured destination: typo"] in report["findings"]
+    assert not any("Destination tags not referenced" in text for _, text in report["findings"])
+    result = CliRunner().invoke(app, ["config", "validate", "--path", str(path)])
+    assert result.exit_code == 0, result.output
+    assert "teams.pair: models.default is blocked" in result.output
+    assert "typo" in result.output

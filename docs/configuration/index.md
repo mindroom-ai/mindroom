@@ -128,14 +128,29 @@ ai_policy:
     ai_tool: []
 ```
 
-Omit `ai_policy` to leave it off and unrestricted.
-When present, `default` is required: `"any"` is unrestricted (use it with at least one `purposes` entry), `[]` denies all, and `[tag, ...]` allows destinations with at least one matching tag.
+Omit `ai_policy` to leave the instance-wide policy unrestricted.
+When present, `default` is required: `"any"` is unrestricted (specify at least one `purposes` or `tool_tags` entry), `[]` denies all, and `[tag, ...]` allows destinations with at least one matching tag.
 **`purposes.<purpose>` replaces `default` rather than extending it.**
 For an emergency stop, set `default: []` and remove any purpose overrides.
 
 The purposes are `chat` (including history compaction), `routing`, `judgment`, `summary`, `memory`, `embedding`, `rerank`, `speech`, and `ai_tool`.
 Use `ai_policy.tool_tags` to assign tags by toolkit name for external AI-service tools, such as `tool_tags: {gemini: [approved-cloud]}`.
 Run [`mindroom config ai-policy --strict`](../cli.md#config-ai-policy) to check the configured destinations offline before applying the policy.
+
+### Agent trust zones (`allow_ai_tags`)
+
+Set `agents.<name>.allow_ai_tags: [local]` to limit MindRoom-governed AI requests made on that agent's behalf to destinations tagged `local`, even if the instance policy is unrestricted.
+Omit it, set it to `null`, or use `"any"` to inherit; `[]` denies all AI destinations for that agent.
+A destination must have a tag in the intersection of the global allowlist for its purpose, the executing agent's allowlist, and any active outer restriction.
+Teams use the intersection of all participating members' zones, including for the coordinator, team-mode selection, and summaries; delegated children use both caller and child zones.
+Changes apply from live config at execution, including for resumed or detached work; past restrictions aren't stored with its results.
+Set the zone on an agent or its operator-authored personal agent template, not through self-config, per-user overrides, or generated-agent edits.
+Use `ai_policy: {default: any, tool_tags: {gemini: [approved-cloud]}}` to tag AI-service tools without limiting them instance-wide.
+
+This is an execution policy, not a data isolation boundary: another authorized agent reading Matrix history or a completed job or workflow report uses its own live zone.
+Zones don't label, redact, or filter saved data and don't track the ancestry of persisted jobs or histories; for strict data isolation use a separate room or instance.
+Call speech transport, router judgments, voice-message STT and voice intelligence, call-transcript notes, room topics, and shared background knowledge-base refreshes use global `ai_policy` only.
+Agent turns and tools inside a call still use the agent's zone.
 
 ## Splitting the Configuration Into Multiple Files
 

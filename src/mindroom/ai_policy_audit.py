@@ -6,7 +6,7 @@ from itertools import combinations, product
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlparse
 
-from mindroom.ai_policy import allowed_tags, check_tags_allowed, is_model_allowed
+from mindroom.ai_policy import allowed_tags, check_tags_allowed, entity_ai_policy_scope, is_model_allowed
 from mindroom.config import judgment_resolution as judgments
 from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AI_PURPOSES
@@ -278,11 +278,14 @@ def _room_sites(config: Config) -> Iterator[_Site]:
         yield _judgment("router.judgment", judge) if judge else _Site("router.judgment", "judgment", inherited_model)
 
 
-def _active_sites(config: Config, triage: dict[str, str | None]) -> Iterator[_Site | _Warning | tuple[str, str]]:
-    # Ad hoc teams need two real agents, not two projections of a personal-agent template.
-    if len(config.agents) >= 2 and (defaults := config.defaults.compaction) is not None:
+def _active_sites(
+    config: Config,
+    triage: dict[str, str | None],
+    *,
+    ad_hoc_teams: bool,
+) -> Iterator[_Site | _Warning | tuple[str, str]]:
+    if ad_hoc_teams and (defaults := config.defaults.compaction) is not None:
         yield _compaction("defaults", defaults, "default")
-    config = _with_templates(config)
     yield from _agent_sites(config)
     for name, team in config.teams.items():
         yield _Site(f"teams.{name}", "chat", team.model)
@@ -418,6 +421,21 @@ def _tag_findings(configured: set[str], referenced: set[str], *, active: bool) -
         yield "warning", f"Destination tags not referenced by ai_policy: {', '.join(sorted(unused))}"
 
 
+def has_ai_policy(config: Config) -> bool:
+    """Return whether this config opts into instance or agent AI policy."""
+    agents = (*config.agents.values(), *(template.agent for template in config.personal_agents.values()))
+    return config.ai_policy is not None or any(agent.allow_ai_tags not in (None, "any") for agent in agents)
+
+
+def _site_entity(config: Config, site: str) -> str:
+    kind, _, path = site.partition(".")
+    if kind in {"agents", "teams"}:
+        return path.partition(".")[0]
+    if kind == "personal_agents":
+        return next((name for name in config.agents if site == name or site.startswith(f"{name}.")), "")
+    return ""
+
+
 def audit_ai_policy(
     config: Config,
     *,
@@ -425,10 +443,17 @@ def audit_ai_policy(
     blocked_only: bool = False,
 ) -> AIPolicyAuditReport:
     """Inventory active AI destinations, without provider or plugin initialization."""
+    active = has_ai_policy(config)
+    # Ad hoc teams need two real agents, not two projections of a personal-agent template.
+    ad_hoc_teams = len(config.agents) >= 2
+    config = _with_templates(config)
     policy = config.ai_policy
     accepted = {p: "any" if (tags := allowed_tags(policy, p)) is None else sorted(tags) for p in AI_PURPOSES}
     allowlists = (policy.default, *policy.purposes.values()) if policy else ()
     referenced = {tag for tags in allowlists if tags != "any" for tag in tags}
+    referenced.update(
+        tag for agent in config.agents.values() if isinstance(tags := agent.allow_ai_tags, list) for tag in tags
+    )
     configured = _configured_tags(config)
     by_tag = {
         tag: [p for p in accepted if accepted[p] == "any" or tag in accepted[p]]
@@ -440,8 +465,8 @@ def audit_ai_policy(
     entries, egress, findings = [], {}, []
     if triage is None:
         findings.append(("warning", "Could not read reactive trigger state; triage judgments were not audited."))
-    findings.extend(_tag_findings(configured, referenced, active=policy is not None))
-    for use in _active_sites(config, triage or {}):
+    findings.extend(_tag_findings(configured, referenced, active=active))
+    for use in _active_sites(config, triage or {}, ad_hoc_teams=ad_hoc_teams):
         if isinstance(use, _Warning):
             findings.append(("warning", use.message))
             continue
@@ -449,7 +474,9 @@ def audit_ai_policy(
             site, kind = use
             egress[site] = kind
             continue
-        for row in _rows(config, use):
+        with entity_ai_policy_scope(config, _site_entity(config, use.name)):
+            rows = list(_rows(config, use))
+        for row in rows:
             if isinstance(row, _Warning):
                 findings.append(("warning", row.message))
                 continue
@@ -461,7 +488,7 @@ def audit_ai_policy(
             if not blocked_only or verdict in {"BLOCK", "EXCLUDED"}:
                 entries.append(row)
     return {
-        "active": policy is not None,
+        "active": active,
         "by_purpose": accepted,
         "by_tag": by_tag,
         "entries": entries,
