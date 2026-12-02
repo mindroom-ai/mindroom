@@ -937,7 +937,9 @@ async def test_terminal_pr_health_recovery_survives_metadata_edit_and_redundant_
     assert edited is not None
     assert edited.description == "Edited by owner"
     assert store.list_due_health_notices() == [notice]
-    assert store.set_enabled(tid, False) is not None
+    disabled = store.set_enabled(tid, False)
+    assert disabled is not None
+    assert disabled.disabled_reason == "pr_closed"
     assert store.list_due_health_notices() == [notice]
     assert await service.drain_due_health_notices_once() == 1
     assert send.await_args.args[2]["body"] == f"✅ Trigger `{tid}` recovered."

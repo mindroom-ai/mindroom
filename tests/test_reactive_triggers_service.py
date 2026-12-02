@@ -1408,6 +1408,44 @@ async def test_backed_off_recovery_blocks_next_failure_for_same_trigger(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_explicit_disable_cancels_once_consumed_retry_and_recovery_notice(tmp_path: Path) -> None:
+    """Manually disabling a consumed watch stops its claimed retry and discards its pending notice."""
+    service, _, rule = _seed_script_health_notice(tmp_path)
+    store = service.store
+    assert store is not None
+    _record_script_health_recovery(store, rule)
+    now = time.time()
+    event = TriggerEvent(
+        source_type="script_check",
+        source_id=rule.trigger_id,
+        kind="script_check.match",
+        event_id="tick-recovered",
+        timestamp=now,
+    )
+    assert store.enqueue_firing(rule.trigger_id, event.event_id, event)
+    (firing,) = store.list_due_firings()
+    assert store.claim_firing(firing.id, now=now) == "claimed"
+    assert store.mark_delivery_retry(firing.id, "transient", now=now - 60) == "retrying"
+    consumed = store.get_trigger(rule.trigger_id)
+    assert consumed is not None
+    assert consumed.disabled_reason == "once_consumed"
+    (notice,) = store.list_due_health_notices()
+    assert notice.recovered_at is not None
+
+    disabled = store.set_enabled(rule.trigger_id, False)
+    assert disabled is not None
+    assert disabled.disabled_reason == "manual"
+    assert store.list_due_health_notices() == []
+
+    with patch("mindroom.reactive_triggers.service.dispatch_reactive_trigger", new_callable=AsyncMock) as dispatch:
+        await service.drain_due_firings_once()
+    dispatch.assert_not_awaited()
+    skipped = store.get_firing(firing.id)
+    assert skipped is not None
+    assert (skipped.status, skipped.error_message) == ("skipped", "disabled_or_expired")
+
+
+@pytest.mark.asyncio
 async def test_drain_skips_disabled_and_expired_rules_without_triage(tmp_path: Path) -> None:
     """Pending firings for disabled or expired rules are marked skipped without calling triage."""
     config, runtime_paths = _make_config(tmp_path)

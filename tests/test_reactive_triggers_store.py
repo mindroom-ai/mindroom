@@ -1010,7 +1010,6 @@ def test_disabled_reason_distinguishes_manual_from_once_consumed(tmp_path: Path)
     assert consumed is not None
     assert consumed.enabled is False
     assert consumed.disabled_reason == "once_consumed"
-    assert store.set_enabled("once_r", False) == consumed
 
     reenabled = store.set_enabled("once_r", True)
     assert reenabled is not None

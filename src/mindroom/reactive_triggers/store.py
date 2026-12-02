@@ -482,10 +482,8 @@ class ReactiveTriggerStore:
             live = _try_record_from_row(ex)
             if live is None:
                 return None
-            if not enabled and not live.enabled:
-                return live
             owner = str(ex["owner_user_id"])
-            reason = None if enabled else "manual"
+            reason = None if enabled else ("pr_closed" if ex["disabled_reason"] == "pr_closed" else "manual")
             if enabled and ex["disabled_reason"] == "pr_closed":
                 _check_owner_quota(conn, owner, max_per_owner, trigger_id)
             unexp = ex["expires_at"] is None or float(ex["expires_at"]) > now
@@ -500,7 +498,7 @@ class ReactiveTriggerStore:
                 return None
             if reenabling and str(ex["source_type"]) == "script_check":
                 _reset_script_check_checkpoint_on_reenable(conn, trigger_id=trigger_id, now=now)
-            elif live.enabled != enabled:
+            elif live.enabled != enabled or (not enabled and reason == "manual"):
                 _clear_trigger_health(conn, trigger_id, reset_github_pr=reenabling and ex["source_type"] == "github_pr")
             row = conn.execute(
                 "SELECT * FROM reactive_triggers WHERE trigger_id = ?",
