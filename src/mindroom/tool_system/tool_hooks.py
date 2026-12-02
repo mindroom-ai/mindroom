@@ -1022,6 +1022,23 @@ def _mask_tool_result(result: object, mask: Callable[[str], str], *, structured:
     return result
 
 
+def _mask_tool_error_chain(error: BaseException, mask: Callable[[str], str]) -> None:
+    """Traceback rendering follows the cause and context, even if the outer message is clean."""
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        error = pending.pop()
+        if id(error) in seen:
+            continue
+        seen.add(id(error))
+        pending.extend(chained for chained in (error.__cause__, error.__context__) if chained is not None)
+        error.args = tuple(mask(arg) if isinstance(arg, str) else arg for arg in error.args)
+        attributes = vars(error)
+        for name, value in attributes.items():
+            if isinstance(value, str):
+                attributes[name] = mask(value)
+
+
 def _without_given_secrets(
     func: Callable[..., Awaitable[_ToolHookResult]],
     given: Mapping[str, str],
@@ -1041,17 +1058,11 @@ def _without_given_secrets(
         except OAuthConnectionRequired:
             raise
         except Exception as error:
+            redacted = masked_text(str(error))
+            _mask_tool_error_chain(error, masked_text)
             text = str(error)
-            redacted = masked_text(text)
-            if redacted != text:
-                error.args = tuple(masked_text(arg) if isinstance(arg, str) else arg for arg in error.args)
-                attributes = vars(error)
-                for name, value in attributes.items():
-                    if isinstance(value, str):
-                        attributes[name] = masked_text(value)
-                text = str(error)
-                if masked_text(text) != text:
-                    raise RuntimeError(redacted) from None
+            if masked_text(text) != text:
+                raise RuntimeError(redacted) from None
             raise
         return _mask_tool_result(result, masked_text)
 

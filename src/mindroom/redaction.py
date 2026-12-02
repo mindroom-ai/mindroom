@@ -124,7 +124,6 @@ _TOKEN_LIKE_PATTERN = re.compile(
     r"|github_pat_[A-Za-z0-9_]+"
     r"|AIza[0-9A-Za-z_-]+"
     rf"|{_BROKER_TOKEN_PATTERN}"
-    rf"|{_CLI_TOKEN_PATTERN}"
     r"))(?![A-Za-z0-9])",
 )
 _TOKEN_LIKE_MARKERS = (
@@ -149,15 +148,13 @@ _TOKEN_LIKE_MARKERS = (
     "github_pat_",
     "AIza",
     "mrb1.",
-    "mrcli_",
-    "mrwin_",
 )
 # Reviewer-facing copies hide only credentials in known token formats with realistic lengths, so hosts,
 # paths, and short names such as `sk-deploy.sh` stay visible; a token may end a sentence but not a file
 # name or host. Every hidden span is letters, digits, and `._-`; possessive quantifiers and the lookbehind
 # keep matching linear on long runs of token characters.
 _REVIEW_TOKEN_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9_-])(?P<token>"
+    r"(?P<token>(?<![A-Za-z0-9_-])(?:"
     r"(?:sk|pk)-[A-Za-z0-9_-]{16,}+"
     r"|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}+"
     r"|xox[baprs]-[A-Za-z0-9-]{10,}+"
@@ -166,8 +163,7 @@ _REVIEW_TOKEN_PATTERN = re.compile(
     r"|AIza[0-9A-Za-z_-]{30,}+"
     r"|eyJ[A-Za-z0-9_-]{8,}+\.eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]*+"
     rf"|{_BROKER_TOKEN_PATTERN}"
-    rf"|{_CLI_TOKEN_PATTERN}"
-    r")(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])",
+    rf")(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])|{_CLI_TOKEN_PATTERN})",
 )
 # Only the `sk-` and `pk-` prefixes also start ordinary kebab-case names such as pod, image, or branch
 # names; a generated key has a long run mixing character classes, so those names stay visible.
@@ -771,6 +767,7 @@ def _redact_sensitive_text(value: str, *, max_length: int | None, prose: bool = 
         redacted = _API_KEY_MESSAGE_PATTERN.sub(redact_phrase_token, redacted)
     if has_token:
         redacted = _TOKEN_LIKE_PATTERN.sub(redact_token, redacted)
+    redacted = redact_agent_cli_tokens(redacted)
     if has_assignment:
         redacted = _redact_secret_assignments(redacted)
     if has_password_option:

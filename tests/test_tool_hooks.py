@@ -17,6 +17,7 @@ import nio
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.agent_cli.shell_contract import agent_cli_secret_supplier
 from mindroom.agents import create_agent
 from mindroom.ai import ai_response
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolApprovalDecision
@@ -1616,6 +1617,44 @@ async def test_a_later_reply_masks_cli_credentials_read_from_a_file(tmp_path: Pa
     assert result.structured_content == {"rows": [clean, {REDACTED: REDACTED}]}
     assert isinstance(result.structured_content, dict)
     assert result.structured_content["rows"][0] is clean
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_cause", [True, False], ids=["cause", "context"])
+async def test_chained_tool_errors_are_masked_in_the_durable_traceback(tmp_path: Path, *, explicit_cause: bool) -> None:
+    """An unprefixed active secret in an inner error is not visible in a call's result or durable record."""
+    credential = "fixture-active-capability"
+
+    def connect() -> None:
+        message = f"invalid working directory: {credential}"
+        raise ValueError(message)
+
+    async def launch() -> str:
+        try:
+            connect()
+        except ValueError as cause:
+            message = "worker launch failed"
+            if explicit_cause:
+                raise RuntimeError(message) from cause
+            raise RuntimeError(message)  # noqa: B904 - exercise implicit context
+        return "started"
+
+    runtime = _tool_runtime_context(tmp_path)
+    with tool_runtime_context(runtime), agent_cli_secret_supplier(lambda: (credential,)):
+        outcome = await execute_tool_call(
+            adapt_callable(launch),
+            {},
+            ToolCallContext(run_id="run-1", session_id=_SESSION_ID, call_id="call-1", user_id=None),
+            middleware=(detached_policy(HookRegistry.empty(), runtime_paths=runtime.runtime_paths),),
+        )
+
+    assert outcome.is_error
+    assert outcome.content == "worker launch failed"
+    path = runtime.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
+    record = json.loads(path.read_text())
+    assert record["error_type"] == "RuntimeError"
+    assert f"ValueError: invalid working directory: {REDACTED}" in record["traceback"]
+    assert credential not in record["traceback"]
 
 
 @pytest.mark.asyncio

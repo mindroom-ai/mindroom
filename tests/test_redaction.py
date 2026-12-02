@@ -47,6 +47,8 @@ def test_agent_cli_secrets_are_redacted_without_a_bound_turn(name: str, prefix: 
     assert redact_sensitive_text(f"{name}=legacy-value") == f"{name}={REDACTED}"
     assert redact_sensitive_data({name: "legacy-value"}) == {name: REDACTED}
     assert redact_log_event(None, "info", {"event": "Tool ran", "output": capability})["output"] == REDACTED
+    assert redact_sensitive_text(f"T{capability}") == f"T{REDACTED}"
+    assert redact_sensitive_data(f"W{capability}.txt", token_placeholders={}) == "W⟦secret-1⟧.txt"
 
 
 def test_redact_sensitive_data_redacts_nested_dicts_lists_and_header_variants() -> None:
