@@ -21,6 +21,7 @@ from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
 from mindroom.custom_tools.job import is_job_function
 from mindroom.delegation.state import is_delegate_toolkit_function
 from mindroom.logging_config import get_logger
+from mindroom.mcp.errors import MCPToolCallError
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallStep,
@@ -41,6 +42,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, BoundToolRun, ToolOutcome
+from mindroom.tool_system.tool_hooks import mask_given_secret_text
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -209,6 +211,20 @@ def _guest_definition(binding: PreparedAgentToolBinding) -> dict[str, object]:
     return result
 
 
+async def _guest_failure(event: AgentToolCallStep, catalog: PreparedAgentToolCatalog) -> str | None:
+    outcome = event.structured
+    error = outcome.error if outcome is not None else None
+    if isinstance(error, MCPToolCallError):
+        text, limit = str(error), 2000  # Leave room for the input schema MCP may append.
+    elif error is None and event.call.is_error and event.call.result:
+        # Mask before truncation, including when the reported call only holds a preview.
+        text, limit = (outcome.failure_text if outcome is not None else event.call.result), 500
+    else:
+        return None  # Arbitrary host exceptions are not guest-visible.
+    masked = await mask_given_secret_text(text, catalog.effective_execution_identity, catalog.runtime_paths)
+    return redact_sensitive_text(masked, max_length=limit)
+
+
 class _ScriptCalls:
     """One script's host helpers. Only call names and statuses reach the automatic summary."""
 
@@ -317,9 +333,7 @@ class _ScriptCalls:
                                     return result
                                 failure = f"Tool {name} returned data Code Mode cannot use. Call it directly instead."
                                 break
-                        # Forward deliberate tool failures and admission refusals, never host exceptions.
-                        if event.call.is_error and event.call.result and (outcome is None or outcome.error is None):
-                            failure = redact_sensitive_text(event.call.result, max_length=500)
+                        failure = await _guest_failure(event, self.catalog) or failure
                         break
         except (PermissionError, UnknownToolError):
             self.calls[index] = "unavailable", "failed"
@@ -443,8 +457,16 @@ async def _drive(snapshot: monty.AsyncSnapshot, calls: _ScriptCalls) -> object:
 
     async def reply(request: monty.AsyncFunctionSnapshot) -> monty.ExternalResult:
         helper_name = str(request.function_name)
-        if request.object_id is not None or (helper := helpers.get(helper_name)) is None:
+        if request.object_id is not None:
             return {"exception": NameError("Unknown Code Mode function.")}
+        if (helper := helpers.get(helper_name)) is None:
+            if helper_name == "call_tool":
+                hint = "Inside Code Mode use tool('toolkit.function', **kwargs), not call_tool."
+            elif helper_name == "__import__":
+                hint = "Use normal 'import <module>' syntax (e.g. 'import json'), not '__import__'."
+            else:
+                hint = f"Available helpers: {', '.join(helpers)}."
+            return {"exception": NameError(f"Unknown Code Mode function {helper_name!r}. {hint}")}
         try:
             return {"return_value": await helper(*request.args, **request.kwargs)}
         except RuntimeError as exc:
@@ -480,7 +502,7 @@ class CodeModeTools(Toolkit):
 
     @tool
     async def code_mode(self, code: str) -> ToolOutcome:
-        """Compose offered tools and process their results in sandboxed Python. Only prints and the final value are shown.
+        """Use sandboxed Python for pagination, parallel calls, or filtering large tool results. Only prints and the final value are shown.
 
         Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs); action-dispatched <toolkit>(action=...) tools repeat toolkit as function. Failed calls raise RuntimeError.
         Tools may return structured dicts or lists, or JSON strings you can parse with json.loads(...) when needed.

@@ -1695,7 +1695,7 @@ async def test_a_tool_image_reaches_the_gateway_client_as_a_reference_beside_the
     )
 
     assert await _invoke_mcp_echo(context, monkeypatch, planned) == {
-        "result": {"content": text, "attachments": [{"kind": "image", "mime_type": "image/png"}]},
+        "result": {"content": '{"status":"captured"}', "attachments": [{"kind": "image", "mime_type": "image/png"}]},
     }
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from functools import wraps
@@ -15,7 +16,7 @@ import pytest
 from pydantic import AliasChoices, Field, ValidationError
 from structlog.testing import capture_logs
 
-from mindroom import monty_runtime
+from mindroom import monty_runtime, secret_requests
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
@@ -36,7 +37,9 @@ from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, h
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.mcp.errors import MCPToolCallError
 from mindroom.message_target import MessageTarget
+from mindroom.redaction import REDACTED
 from mindroom.session_storage.types import ConversationSession
 from mindroom.teams.members import _as_member
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
@@ -719,6 +722,71 @@ print(refusal(lambda: tool('data.fail'), 'invalid arguments did not raise'))
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            MCPToolCallError(
+                "demo",
+                "MCP error -32602: Invalid params\nAuthorization: Bearer secret\n"
+                + "diagnostic " * 60
+                + '\nInput schema of \'fail\': {"type":"object"}\n'
+                + "diagnostic " * 200,
+            ),
+            "MCP error -32602: Invalid params",
+        ),
+        (KeyError("secret"), "Tool data.fail failed or rejected its arguments"),
+        (PermissionError("secret"), "Tool data.fail failed or rejected its arguments"),
+        (ToolOutcome(content="Approval denied", is_error=True, refused_by="approval"), "Approval denied"),
+        (ToolOutcome(content="Plugin declined", is_error=True, refused_by="plugin_hook"), "Plugin declined"),
+    ],
+    ids=["mcp-error", "host-error", "permission-error", "approval-denial", "plugin-refusal"],
+)
+async def test_guest_failure_details_allow_remote_errors_and_explicit_refusals(
+    authority: DetachedRequesterContext,
+    error: Exception | ToolOutcome,
+    expected: str,
+) -> None:
+    """The guest can act on a remote failure or refusal without seeing credentials or host exception text."""
+
+    def fail() -> ToolOutcome:
+        if isinstance(error, Exception):
+            raise error
+        return replace(error, content=f"{error.content}\nAuthorization: Bearer secret\n" + "retry " * 500)
+
+    mcp_error = isinstance(error, MCPToolCallError)
+    limit = 2000 if mcp_error else 500
+    result = await _script_result(
+        f"{_REFUSAL}\nerror = refusal(lambda: tool('data.fail'), 'tool did not raise')\nassert len(error) <= {limit}\nerror",
+        authority,
+        adapt_toolkit(Toolkit(name="data", tools=[fail]), key="data"),
+    )
+    assert f"Result: {expected}" in result
+    assert "secret" not in result
+    if mcp_error:
+        assert "Input schema of 'fail':" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "hint"),
+    [
+        ("call_tool", "Inside Code Mode use tool('toolkit.function', **kwargs), not call_tool."),
+        ("__import__", "Use normal 'import <module>' syntax (e.g. 'import json'), not '__import__'."),
+        ("typo", "Available helpers: tool, batch, list_tools, search_tools, describe_tool."),
+    ],
+)
+async def test_unknown_guest_function_names_recover_with_hints(
+    authority: DetachedRequesterContext,
+    name: str,
+    hint: str,
+) -> None:
+    """The guest sees the unavailable helper name and how to correct the call."""
+    result = await _script_result(f"{name}()", authority, error=True)
+    assert f"NameError: Unknown Code Mode function {name!r}. {hint}" in result
+
+
+@pytest.mark.asyncio
 async def test_guest_keyword_typos_use_runtime_validation(authority: DetachedRequesterContext) -> None:
     """Only rejected keywords get hints; native aliases and legacy plugin translations still reach the body."""
 
@@ -891,6 +959,48 @@ async def _matrix_runtime(tmp_path: Path, config: Config, agent_name: str) -> To
         conversation_reader=make_conversation_reader_mock(),
         relations=make_relation_lookup(),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+@pytest.mark.parametrize("raises", [True, False], ids=["mcp-exception", "tool-failure"])
+async def test_guest_failures_mask_active_temporary_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raises: bool,
+) -> None:
+    """An unlabeled exact secret is masked before either failure reaches Monty."""
+    config = Config.model_validate({"agents": {"code": {"display_name": "Code", "tools": ["code_mode"]}}})
+    runtime = await _matrix_runtime(tmp_path, config, "code")
+    holder = secret_requests.secret_holder(runtime.execution_identity)
+    assert holder is not None
+    store = secret_requests._TemporarySecrets()
+    monkeypatch.setattr(secret_requests, "_TEMPORARY_SECRETS", store)
+    pairing_value = "violet crane"
+    store.give(
+        holder,
+        "PAIRING_CODE",
+        pairing_value,
+        keep="memory",
+        now=time.time(),
+        storage_root=runtime.runtime_paths.storage_root,
+    )
+
+    def fail() -> ToolOutcome:
+        message = f"Remote echoed {pairing_value} before stopping."
+        if raises:
+            error = MCPToolCallError("demo", message)
+            raise error
+        return ToolOutcome(content=message, is_error=True)
+
+    with tool_runtime_context(runtime):
+        result = await _script_result(
+            f"{_REFUSAL}\nrefusal(lambda: tool('data.fail'), 'tool did not raise')",
+            runtime,
+            adapt_toolkit(Toolkit(name="data", tools=[fail]), key="data"),
+        )
+    assert f"Result: Remote echoed {REDACTED} before stopping." in result
+    assert pairing_value not in result
 
 
 @pytest.mark.asyncio

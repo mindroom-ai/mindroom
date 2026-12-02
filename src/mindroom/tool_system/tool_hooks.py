@@ -807,7 +807,7 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     # What the requester gave this conversation goes over the hooks' variables: it is the person's own answer.
     # Only a shell command gets it. A terminal started with it would keep it past its lifetime, for everyone who
     # types there.
-    given = await _given_secrets(resolved_context)
+    given = await _given_secrets(resolved_context.execution_identity, resolved_context.runtime_paths)
     if given and (registered_toolkit, tool_name) in _SHELL_COMMANDS:
         environment = environment.then(ToolEnvironment(values=given))
     # The egress broker's env goes over everything else, as the sandbox proxy puts it over a worker call's own.
@@ -876,21 +876,36 @@ async def _primary_shell_broker_environment(resolved_context: _ResolvedToolConte
     )
 
 
-async def _given_secrets(resolved_context: _ResolvedToolContext) -> dict[str, str]:
+async def _given_secrets(identity: ToolExecutionIdentity | None, runtime_paths: RuntimePaths) -> dict[str, str]:
     """Return the temporary secrets the call's requester gave its conversation, by variable name.
 
     Every call reads the store, so the read here touches no file; the store's first read after a start and the
     deletion of an expired value's file run in a thread.
     """
-    holder = secret_holder(resolved_context.execution_identity)
+    holder = secret_holder(identity)
     if holder is None:
         return {}
     store = temporary_secrets()
-    storage_root = resolved_context.runtime_paths.storage_root
+    storage_root = runtime_paths.storage_root
     given = store.values_in_memory(holder, storage_root=storage_root)
     if given is None:
         given = await asyncio.to_thread(store.values, holder, storage_root=storage_root)
     return given
+
+
+def _given_secret_masker(given: Mapping[str, str]) -> Callable[[str], str]:
+    # The longest first, so a value that holds another leaves no tail beside the shorter one's mask.
+    values = sorted(given.values(), key=lambda value: -len(value))
+
+    def masked_text(text: str) -> str:
+        return reduce(lambda current, value: current.replace(value, REDACTED), values, text)
+
+    return masked_text
+
+
+async def mask_given_secret_text(text: str, identity: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> str:
+    """Mask exact copies of active temporary secrets given to the tool's conversation."""
+    return _given_secret_masker(await _given_secrets(identity, runtime_paths))(text)
 
 
 def _without_given_secrets(
@@ -905,11 +920,7 @@ def _without_given_secrets(
     """
     if not given:
         return func
-    # The longest first, so a value that holds another leaves no tail beside the shorter one's mask.
-    values = sorted(given.values(), key=lambda value: -len(value))
-
-    def masked_text(text: str) -> str:
-        return reduce(lambda current, value: current.replace(value, REDACTED), values, text)
+    masked_text = _given_secret_masker(given)
 
     def masked(result: object, *, structured: bool = False) -> object:
         if isinstance(result, str) or (structured and type(result) in (int, float)):

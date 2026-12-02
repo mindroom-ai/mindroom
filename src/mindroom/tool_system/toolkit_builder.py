@@ -52,6 +52,7 @@ def build_agent_toolkit(  # noqa: C901, PLR0912 - flat match dispatch over per-a
     refresh_scheduler: KnowledgeRefreshScheduler | None = None,
     persona: SubagentPersona | None = None,
     deferred_toolkits: Callable[[], Sequence[DeferredToolkit]] | None = None,
+    code_mode_offered: Callable[[], bool] | None = None,
     calls_as_jobs: bool = False,
     worker_sandbox: WorkerSandboxConfig | None = None,
     delegation_executor: DelegationExecutor | None = None,
@@ -141,7 +142,7 @@ def build_agent_toolkit(  # noqa: C901, PLR0912 - flat match dispatch over per-a
                 return None
             from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit  # noqa: PLC0415
 
-            toolkit = DynamicToolsToolkit(deferred_toolkits=deferred_toolkits)
+            toolkit = DynamicToolsToolkit(deferred_toolkits=deferred_toolkits, code_mode_offered=code_mode_offered)
         case _:
             sandboxed = worker_sandbox is not None
             worker_scope = agent_runtime.execution.execution_scope
