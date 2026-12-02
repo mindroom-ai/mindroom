@@ -21,6 +21,7 @@ from mindroom.agent_loop import run as agent_loop_run
 from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.custom_tools import delegate as delegate_tools
 from mindroom.custom_tools.triggers import _require_script_check_authoring
 from mindroom.delegation import execution as delegation_execution
 from mindroom.delegation import lifecycle as delegation_lifecycle
@@ -77,13 +78,14 @@ from tests.tool_job_helpers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Mapping
     from pathlib import Path
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild
+    from mindroom.delegation.targets import DelegationTarget
     from mindroom.reply_scope import SpanHandle
     from mindroom.tool_jobs.runtime import BackgroundJob
     from tests.tool_job_helpers import ProcessRuntime
@@ -1921,12 +1923,26 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Of two follow-ups to one subagent in one step, the one whose job finds the other's turn running fails as busy."""
-    both_reserving, release = asyncio.Barrier(2), asyncio.Event()
+    both_resolved, release = asyncio.Barrier(2), asyncio.Event()
+    resolve = delegate_tools.resolve_follow_up_target
     reserve = delegation_execution.reserve_child_turn
 
+    async def resolve_together(
+        arguments: Mapping[str, object],
+        *,
+        owner: ToolExecutionIdentity,
+        config: Config,
+        runtime_paths: RuntimePaths,
+        depth: int,
+    ) -> DelegationTarget | str:
+        target = await resolve(arguments, owner=owner, config=config, runtime_paths=runtime_paths, depth=depth)
+        if not isinstance(target, str):
+            # A job registered before the other lookup would make that lookup return busy before reservation.
+            async with asyncio.timeout(5):
+                await both_resolved.wait()
+        return target
+
     async def reserve_new(child: DelegationChild, *, owner: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> None:
-        # Both jobs must resolve the previous turn before either claims the next one.
-        await both_reserving.wait()
         try:
             await reserve(child, owner=owner, runtime_paths=runtime_paths)
         except SubagentSessionError:
@@ -1938,6 +1954,7 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
     try:
         first = str(answer_of(await conversation.reply(_delegate("first"), answer("Done")), "first").content)
         subagent_id = first.rsplit("Subagent ID: ", 1)[1].strip()
+        monkeypatch.setattr(delegate_tools, "resolve_follow_up_target", resolve_together)
         monkeypatch.setattr(delegation_execution, "reserve_child_turn", reserve_new)
         record = await conversation.reply(
             calls(
