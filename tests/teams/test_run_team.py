@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -1114,7 +1115,7 @@ async def test_run_prepared_team_binds_and_closes_shell_background_scope(
         seen_scopes.clear()
         inner_closed.clear()
         return team_envelope.run_prepared_team(
-            SimpleNamespace(),  # type: ignore[arg-type]
+            SimpleNamespace(ai_policy_scope=lambda _config: nullcontext()),  # type: ignore[arg-type]
             prepared,  # type: ignore[arg-type]
             config=SimpleNamespace(),  # type: ignore[arg-type]
             runtime_paths=SimpleNamespace(),  # type: ignore[arg-type]
