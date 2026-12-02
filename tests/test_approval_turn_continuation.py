@@ -41,7 +41,7 @@ from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.sleep import SleepTools
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost
 from mindroom.event_journal import ApprovalCall, ApprovalDecision, approval_arguments_digest
-from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
+from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.run_checkpoint import STOPPED_BY_USER_NOTE, is_recovered_run
@@ -1438,7 +1438,7 @@ async def test_cold_approval_rebuild_restores_the_goal_tool_and_loop(
             _add("approved", 10, 1),
             answer("Checked the result."),
             answer("Verified the calculation."),
-            _call(COMPLETE_GOAL_TOOL_NAME, "goal-receipt"),
+            _call("complete_goal", "goal-receipt"),
             answer("Done."),
         ],
     )
@@ -1454,7 +1454,7 @@ async def test_cold_approval_rebuild_restores_the_goal_tool_and_loop(
     assert isinstance(result, CompletedApprovalRun)
     assert result.response_text == "Checked the result.\n\nVerified the calculation.\n\nDone."
     assert len(model.requests) == 5
-    assert all(COMPLETE_GOAL_TOOL_NAME in {tool.name for tool in request.tools} for request in model.requests[1:])
+    assert all("complete_goal" in {tool.name for tool in request.tools} for request in model.requests[1:])
     assert GOAL_INSTRUCTIONS in system_text(model.requests[1].messages)
     for request in model.requests[2:4]:
         notice = request.messages[-1]

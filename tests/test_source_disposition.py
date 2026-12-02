@@ -22,7 +22,6 @@ from mindroom.dispatch_source import (
     VOICE_SOURCE_KIND,
 )
 from mindroom.event_journal import EventClass, EventKind
-from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME
 from mindroom.hooks import EVENT_REACTION_RECEIVED, hook
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.owner_run_options import restore_owner_run
@@ -145,7 +144,7 @@ async def test_recovery_does_not_apply_a_goal_receipt_to_a_newer_routed_revision
         tmp_path,
         monkeypatch,
         streaming=False,
-        scripts={"default": [calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish")), [_blocks(reached)]]},
+        scripts={"default": [calls(tool_call("complete_goal", "finish")), [_blocks(reached)]]},
     )
     target = _target()
     store = turn.bot._turn_store
@@ -270,7 +269,7 @@ async def test_a_route_edited_from_bare_goal_installs_its_mid_turn_judge(
         show_tool_calls=False,
         scripts={
             "default": [
-                [Await(observe_active_reply), *calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish"))],
+                [Await(observe_active_reply), *calls(tool_call("complete_goal", "finish"))],
                 answer("Report checked."),
             ],
         },

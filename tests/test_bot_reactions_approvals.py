@@ -1963,7 +1963,6 @@ class TestAgentBot(AgentBotTestBase):
         bot._conversation_resolver.fetch_thread_history = AsyncMock(
             return_value=thread_history_result([], is_full_history=True),
         )
-        bot._visible_responses.recovered_response_event_id = AsyncMock(return_value=None)
         bot._visible_responses.deliver_selection_acknowledgement = AsyncMock(return_value=("$ack", None))
         try:
             with (
@@ -2019,7 +2018,6 @@ class TestAgentBot(AgentBotTestBase):
         bot._conversation_resolver.fetch_thread_history = AsyncMock(
             return_value=thread_history_result([], is_full_history=True),
         )
-        bot._visible_responses.recovered_response_event_id = AsyncMock(return_value=None)
         bot._visible_responses.deliver_selection_acknowledgement = AsyncMock(return_value=("$ack", None))
         try:
             with (

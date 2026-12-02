@@ -1559,20 +1559,29 @@ async def test_recovery_prefers_untracked_terminal_fallback_over_persisted_place
 ) -> None:
     """A hard crash after fallback send must adopt that terminal event, not its failed placeholder."""
     harness = _build_harness(config, tmp_path)
-    pending_turn = await harness.turn_store.record_pending_turn(
-        _in_room(TurnRecord.create([_EVENT_ID], response_event_id="$placeholder:localhost", completed=False)),
+    visible_responses = harness.dispatcher.deps.visible_responses
+    record = TurnRecord.create([_EVENT_ID], completed=False)
+    target = MessageTarget.resolve(_ROOM_ID, None, _EVENT_ID)
+    pending_turn, existing = await visible_responses.prepare_visible_delivery_turn(
+        record,
+        requester_id=_SENDER,
+        target=target,
     )
     assert pending_turn is not None
+    assert existing is None
+    await harness.turn_store.record_placeholder(pending_turn, "$placeholder:localhost")
 
     with patch(
         "mindroom.visible_response_reconciliation.find_response_event_ids_via_room_messages",
         return_value=frozenset({"$fallback:localhost"}),
     ) as find_response_event_ids:
-        recovered = await harness.dispatcher.deps.visible_responses.recovered_response_event_id(
-            pending_turn.record,
-            room_id=_ROOM_ID,
+        prepared, recovered = await visible_responses.prepare_visible_delivery_turn(
+            record,
+            requester_id=_SENDER,
+            target=target,
         )
 
+    assert prepared is not None
     assert recovered == "$fallback:localhost"
     response_filter = find_response_event_ids.await_args.kwargs["response_source_filter"]
     assert response_filter({"content": {constants.STREAM_STATUS_KEY: constants.STREAM_STATUS_COMPLETED}})
@@ -10388,11 +10397,13 @@ async def test_a_route_names_every_message_of_the_batch_it_routes(
     """A steward that routes a batch of a person's messages names them all, the one the answer replies to last."""
     harness = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME)
     room = _room_with_members(config, ROUTER_AGENT_NAME, "general")
+    event = _text_event("and this too", event_id=anchor)
+    event.source["content"][constants.ROUTE_REVISION_KEY] = [1_000_001, "$edit"]
 
     await execute_router_relay(
         harness.dispatcher.deps,
         room,
-        _text_event("and this too", event_id=anchor),
+        event,
         (),
         requester_user_id=_SENDER,
         handled_turn=TurnRecord.create(["$first:localhost", "$second:localhost"], completed=False),
@@ -10400,6 +10411,7 @@ async def test_a_route_names_every_message_of_the_batch_it_routes(
 
     [route] = harness.gateway.routes
     assert route[constants.ROUTE_EVENT_TYPE]["event_ids"] == named
+    assert constants.ROUTE_REVISION_KEY not in route
 
 
 @pytest.mark.asyncio

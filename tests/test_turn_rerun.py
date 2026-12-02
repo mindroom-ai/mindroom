@@ -16,7 +16,6 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import CONTINUED_RUNS_METADATA_KEY
 from mindroom.event_journal import ApprovalDecisionMetadata, EventClass, EventKind
-from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME
 from mindroom.hooks import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, TurnPlan, hook
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.users import AgentMatrixUser
@@ -225,9 +224,9 @@ async def test_reaction_rerun_has_its_own_goal_completion(
         streaming=False,
         scripts={
             "default": [
-                calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish-original")),
+                calls(tool_call("complete_goal", "finish-original")),
                 answer("Original."),
-                calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish-rerun")),
+                calls(tool_call("complete_goal", "finish-rerun")),
                 *([[_blocks(writing_final)]] if restart else []),
                 answer("Rerun."),
             ],
@@ -269,11 +268,11 @@ async def test_reaction_rerun_has_its_own_goal_completion(
     assert len(rerun_runs) == (2 if restart else 1)
     assert all(restore_owner_run(run) == owner for run in rerun_runs)
     requests = turn.models["default"].requests
-    assert COMPLETE_GOAL_TOOL_NAME in {tool.name for tool in requests[2].tools}
+    assert "complete_goal" in {tool.name for tool in requests[2].tools}
     assert task in requests[2].messages[-1].get_content_string()
     if restart:
         assert (rerun_runs[-1].metadata or {})[CONTINUED_RUNS_METADATA_KEY] == [rerun_runs[0].run_id]
-        assert COMPLETE_GOAL_TOOL_NAME not in {tool.name for tool in requests[-1].tools}
+        assert "complete_goal" not in {tool.name for tool in requests[-1].tools}
     assert any("Rerun." in body for body in turn.homeserver.bodies)
 
 

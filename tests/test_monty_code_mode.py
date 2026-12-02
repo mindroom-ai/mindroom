@@ -41,7 +41,6 @@ from mindroom.delegation.lifecycle import child_run_context, child_tool_runtime_
 from mindroom.delegation.state import DelegationChild, SubagentPersona
 from mindroom.desktop.client import DesktopRequestError
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
-from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME
 from mindroom.history.request_messages import build_resume_request
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, hook
 from mindroom.llm.events import ToolProgress
@@ -787,7 +786,7 @@ async def test_code_mode_cannot_call_the_builtin_goal_tool(authority: DetachedRe
     """Monty cannot discover or run the owning reply's native completion tool."""
     [offer] = resolve_owner_run(OwnerRun(OwnerRunOption.GOAL, "$goal")).owner_tool_offers
     [function] = offer.toolkit.functions
-    name = f"{function.registered_toolkit or 'agent'}.{COMPLETE_GOAL_TOOL_NAME}"
+    name = f"{function.registered_toolkit or 'agent'}.complete_goal"
     result = await _script_result(
         f"""{_REFUSAL}
 assert [entry['toolkit'] for entry in list_tools()] == ['data', 'data']

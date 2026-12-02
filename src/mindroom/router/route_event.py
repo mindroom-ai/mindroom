@@ -95,7 +95,7 @@ def build_route_content(
     voice_transcripts: dict[str, str],
     max_bytes: int,
 ) -> dict[str, Any]:
-    """Build the wire content, retaining a lone source's edit and bounding the prompt and transcript sizes."""
+    """Build the wire content, retaining any supplied revision and bounding the prompt and transcript sizes."""
     route = {"entity": entity, "event_ids": event_ids, "has_media": has_media}
     if thread_id is not None:
         route["thread_id"] = thread_id
@@ -105,7 +105,7 @@ def build_route_content(
     if voice_transcripts and len(json.dumps(voice_transcripts)) <= ROUTE_VOICE_TRANSCRIPTS_LIMIT:
         content[ROUTE_VOICE_TRANSCRIPTS_KEY] = voice_transcripts
     content |= {"body": body, ROUTE_PROMPT_STRUCTURED_KEY: prompt_is_structured}
-    if len(event_ids) == 1 and ROUTE_REVISION_KEY in source_content:
+    if ROUTE_REVISION_KEY in source_content:
         content[ROUTE_REVISION_KEY] = source_content[ROUTE_REVISION_KEY]
     if len(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode()) > max_bytes:
         content |= {"body": ROUTE_TOO_LARGE_NOTICE, ROUTE_TOO_LARGE_KEY: True}

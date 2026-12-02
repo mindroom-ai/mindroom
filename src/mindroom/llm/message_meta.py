@@ -66,7 +66,7 @@ def _decode_model_stamp(raw: object) -> ModelProvenance | InvalidStamp:
     return InvalidStamp(raw)
 
 
-type RuntimeEvent = Literal["notice", "handoff", "wake", "continuation"]
+type _RuntimeEvent = Literal["notice", "handoff", "wake", "continuation"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -82,7 +82,7 @@ class MessageMeta:
     queued_message_notice: bool | Literal["persisted"] = False
     queued_notice_turn_id: str | None = None
     parent_steering: bool = False
-    runtime_event: RuntimeEvent | None = None
+    runtime_event: _RuntimeEvent | None = None
     prompt_update: bool = False
     native_compaction: dict[str, Any] | InvalidStamp | None | Unset = UNSET
     encrypted_replay_reset: str | None = None
@@ -115,7 +115,7 @@ class MessageMeta:
         runtime_event = None
         if raw_event in ("notice", "handoff", "wake", "continuation"):
             del pd["mindroom_runtime_event"]
-            runtime_event = cast("RuntimeEvent", raw_event)
+            runtime_event = cast("_RuntimeEvent", raw_event)
         native: dict[str, Any] | InvalidStamp | None | Unset = UNSET
         if "mindroom_native_compaction" in pd:
             raw_native = pd.pop("mindroom_native_compaction")

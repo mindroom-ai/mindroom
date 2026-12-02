@@ -9293,7 +9293,7 @@ depends_on = ["mindroom.custom_tools.read_tool_output", "mindroom.tool_system.to
 visibility = ["mindroom.agents", "mindroom.goal_mode", "mindroom.teams"]
 
 [[modules]]
-path = "mindroom.tool_system.nested_callability"
+path = "mindroom.nested_callability"
 depends_on = ["mindroom.custom_tools.job", "mindroom.delegation.state"]
 visibility = ["mindroom.agent_cli.cli_shell_window", "mindroom.custom_tools.code_mode"]
 
@@ -14426,7 +14426,7 @@ visibility = ["mindroom.ai"]
 [[modules]]
 path = "mindroom.agent_cli.cli_shell_window"
 depends_on = [
-    "mindroom.tool_system.nested_callability",
+    "mindroom.nested_callability",
     "mindroom.agent_cli.context",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.shell_access",
@@ -14513,7 +14513,7 @@ depends_on = [
 ]
 
 visibility = [
-    "mindroom.tool_system.nested_callability",
+    "mindroom.nested_callability",
     "mindroom.agents",
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.tool_jobs.execution",
@@ -18111,7 +18111,7 @@ depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config"]
 [[modules]]
 path = "mindroom.custom_tools.code_mode"
 depends_on = [
-    "mindroom.tool_system.nested_callability",
+    "mindroom.nested_callability",
     "mindroom.agent_cli.shell_contract",
     "mindroom.agent_loop",
     "mindroom.approval.tool_owners",

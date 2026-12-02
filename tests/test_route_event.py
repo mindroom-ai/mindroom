@@ -18,7 +18,7 @@ from mindroom.mid_turn import MidTurnMode
 from mindroom.router.relay import execute_router_relay
 from mindroom.router.route_event import ParsedRoute, build_route_content, parse_route_payload
 from mindroom.routing_judgment import ResponderSelection
-from mindroom.turn_record import PreparedVoiceSource
+from mindroom.turn_record import PreparedVoiceSource, SourceDisposition
 from tests.conftest import parsed_route
 from tests.test_routing_regression import _router_readiness_event, _selective_router_recovery_runtime
 from tests.test_turns_focused import _thread_upload_event
@@ -42,7 +42,10 @@ def test_route_wire_round_trip_matches_the_existing_json() -> None:
         body="Réponds à ceci",
         prompt_is_structured=True,
         extra_content={constants.MID_TURN_MODE_KEY: "steer"},
-        source_content={constants.ROUTE_REVISION_KEY: [42, "$edit"]},
+        source_content={
+            constants.ROUTE_REVISION_KEY: [42, "$edit"],
+            constants.ROUTE_DISPOSITION_KEY: SourceDisposition.GOAL_USAGE.value,
+        },
         voice_transcripts={"$voice": "Bonjour"},
         max_bytes=MXC_TEXT_MAX_BYTES,
     )

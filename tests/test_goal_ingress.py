@@ -21,7 +21,6 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME
 from mindroom.turn_record import SourceDisposition
 from mindroom.turns.facts import IngressFacts, source_disposition_for
 from tests.conftest import drain_coalescing
@@ -106,12 +105,12 @@ async def test_model_sees_authored_goal_verbatim(tmp_path: Path, monkeypatch: py
         monkeypatch,
         streaming=False,
         seed_source=False,
-        scripts={"default": [calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish")), answer("Done.")]},
+        scripts={"default": [calls(tool_call("complete_goal", "finish")), answer("Done.")]},
     )
     await _dispatch_room_message(turn, _SOURCE, 2, {"msgtype": "m.text", "body": task})
     await drain_coalescing(turn.bot)
 
     first, _ = turn.models["default"].requests
     assert f"<![CDATA[{task}]]>" in first.messages[-1].get_content_string()
-    assert COMPLETE_GOAL_TOOL_NAME in {tool.name for tool in first.tools}
+    assert "complete_goal" in {tool.name for tool in first.tools}
     assert "Done." in turn.homeserver.bodies[-1]

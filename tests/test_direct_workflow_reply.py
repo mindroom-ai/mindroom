@@ -14,7 +14,6 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import ModelConfig, ModelPricing, ToolConfigEntry
 from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
-from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.run_visibility import replays_in_scope
@@ -312,14 +311,14 @@ async def test_a_workflow_planner_cannot_replace_the_goal_turn(
     turn, stack = direct
     plans, _ = _planner(turn)
     model = turn.models["default"]
-    model.turns.extend([calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish")), answer("Goal done.")])
+    model.turns.extend([calls(tool_call("complete_goal", "finish")), answer("Goal done.")])
     request = replace(_plain_request(_target()), prompt="/goal Check the report", disposition=SourceDisposition.GOAL)
 
     await turn.runner.generate_response(request)
 
     assert [plan.available_workflows for plan in plans] == [()]
     assert stack.store.list_runs() == []
-    assert COMPLETE_GOAL_TOOL_NAME in {tool.name for tool in model.requests[0].tools}
+    assert "complete_goal" in {tool.name for tool in model.requests[0].tools}
     [run] = turn.agent_runs()
     assert restore_owner_run(run) == OwnerRun(OwnerRunOption.GOAL, request.sources.delivery_id, fulfilled=True)
     assert any("Goal done." in body for body in turn.homeserver.bodies)

@@ -47,7 +47,7 @@ from mindroom.constants import (
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import DeliveryStage, EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Owed, Suppressed, Suppression
-from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, GOAL_INSTRUCTIONS
+from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run, persist_interrupted_replay_snapshot
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, STOPPED_BY_USER_NOTE, is_recovered_run
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
@@ -1638,7 +1638,7 @@ async def test_editing_the_original_bare_goal_regenerates_its_usage_reply(
         monkeypatch,
         streaming=False,
         seed_source=False,
-        scripts={"default": [calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish")), answer("Report summarized.")]},
+        scripts={"default": [calls(tool_call("complete_goal", "finish")), answer("Report summarized.")]},
     )
     other = None
     thread: dict[str, object] = {}
@@ -1710,7 +1710,7 @@ async def test_editing_the_original_bare_goal_regenerates_its_usage_reply(
     assert edited.state is rl.ReplyState.COMPLETED
     assert "Report summarized." in turn.homeserver.bodies[-1]
     assert turn.homeserver.writes[-1]["m.relates_to"]["event_id"] == original.event_id
-    assert COMPLETE_GOAL_TOOL_NAME in {tool.name for tool in turn.models["default"].requests[0].tools}
+    assert "complete_goal" in {tool.name for tool in turn.models["default"].requests[0].tools}
     revision = await turn.bot._turn_store.get_turn_record(_SOURCE)
     assert revision is not None
     assert revision.disposition_for() is SourceDisposition.GOAL
@@ -1729,7 +1729,7 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
 ) -> None:
     """Restart restores the authored goal, but its stored native receipt prevents reopening it."""
     reached = asyncio.Event()
-    script = [calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish")), answer("Done.")]
+    script = [calls(tool_call("complete_goal", "finish")), answer("Done.")]
     if completed:
         script.insert(1, [_blocks(reached)])
     turn = await _turn(tmp_path, monkeypatch, streaming=True, seed_source=False, scripts={"default": script})
@@ -1771,7 +1771,7 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
     resumed = model.requests[2 if completed else 0 :]
     assert len(resumed) == (1 if completed else 2)
     first = resumed[0]
-    assert (COMPLETE_GOAL_TOOL_NAME in {tool.name for tool in first.tools}) is not completed
+    assert ("complete_goal" in {tool.name for tool in first.tools}) is not completed
     assert (GOAL_INSTRUCTIONS in system_text(first.messages)) is not completed
     assert any(task in message.get_content_string() for message in first.messages if message.role == "user")
     *earlier, replay = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)

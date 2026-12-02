@@ -194,7 +194,7 @@ def command_for(facts: IngressFacts, command_text: str, source_count: int = 1) -
     return command_parser.parse(command_text, facts.mention_names)
 
 
-def recognize_source_disposition(text: str) -> SourceDisposition | None:
+def _recognize_source_disposition(text: str) -> SourceDisposition | None:
     """Recognize a normalized modifier candidate without rewriting the source prompt."""
     has_task = goal_has_task(text)
     if has_task is None:
@@ -213,4 +213,4 @@ def source_disposition_for(facts: IngressFacts, text: str) -> SourceDisposition 
         or facts.origin.intent is not TurnIntent.USER_MESSAGE
     ):
         return None
-    return recognize_source_disposition(command_input(text, facts.mention_names))
+    return _recognize_source_disposition(command_input(text, facts.mention_names))

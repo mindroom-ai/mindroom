@@ -474,7 +474,8 @@ async def execute_router_relay(  # noqa: PLR0911
         body=message or event.body,
         prompt_is_structured=prompt_is_structured,
         extra_content=routed_extra_content,
-        source_content=event.source.get("content", {}),
+        # A batch prompt is not the revision of any one of its sources.
+        source_content=event.source.get("content", {}) if len(event_ids) == 1 else {},
         voice_transcripts=transcripts,
         max_bytes=MXC_TEXT_MAX_BYTES,
     )

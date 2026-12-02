@@ -580,7 +580,8 @@ class TurnDispatcher:
             or not policy.is_room_steward(room_id)
             or turn.command is not None
             or (
-                (disposition := turn.handled_turn.disposition_for()) is not None and disposition.fixed_reply is not None
+                (disposition := prepared.handled_turn.disposition_for()) is not None
+                and disposition.fixed_reply is not None
             )
             or turn.facts.sender_is_managed
             or turn.facts.routed_event_ids

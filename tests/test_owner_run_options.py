@@ -11,7 +11,7 @@ from mindroom.agent_cli.cli_shell_window import cli_callable
 from mindroom.config.models import ModelConfig
 from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, OWNER_RUN_METADATA_KEY
 from mindroom.custom_tools.code_mode import code_mode_callable
-from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, GOAL_INSTRUCTIONS
+from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.run_checkpoint import recover_interrupted_turn
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import system_text
@@ -63,12 +63,12 @@ def test_only_the_goal_owner_displaces_an_equally_named_native_plugin_function(t
     with registered_toolkit("plugin_goal", PluginGoal):
         tools = {"tools": ["plugin_goal"]}
         standard = _build(tmp_path, tools, owner_tool_offers=offers)
-        assert standard.spec.functions[COMPLETE_GOAL_TOOL_NAME].entrypoint is native.entrypoint
+        assert standard.spec.functions["complete_goal"].entrypoint is native.entrypoint
         assert standard.spec.functions["plugin_goal_status"].registered_toolkit == "plugin_goal"
         for scope in ({"owner_tool_offers": ()}, {"owns_run_tools": False}, {"delegation_depth": 1}):
             build = _build(tmp_path, tools, **({"owner_tool_offers": offers} | scope))
-            assert build.spec.functions[COMPLETE_GOAL_TOOL_NAME].registered_toolkit == "plugin_goal"
-            assert build.spec.functions[COMPLETE_GOAL_TOOL_NAME].entrypoint() == "ordinary plugin result"
+            assert build.spec.functions["complete_goal"].registered_toolkit == "plugin_goal"
+            assert build.spec.functions["complete_goal"].entrypoint() == "ordinary plugin result"
 
 
 def test_native_only_tools_are_excluded_from_both_nested_surfaces() -> None:
@@ -77,7 +77,7 @@ def test_native_only_tools_are_excluded_from_both_nested_surfaces() -> None:
     effects = resolve_owner_run(_OWNER)
     [completion] = effects.owner_tool_offers
     [direct] = completion.project().functions
-    assert direct.name == COMPLETE_GOAL_TOOL_NAME
+    assert direct.name == "complete_goal"
     assert direct.registered_toolkit is None
     assert direct.direct_only
     assert direct.owner_run_option == OwnerRunOption.GOAL
@@ -89,7 +89,7 @@ def test_native_only_tools_are_excluded_from_both_nested_surfaces() -> None:
     assert direct.parameters == {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
     [instruction] = effects.enrichment
     assert instruction.text == GOAL_INSTRUCTIONS
-    assert COMPLETE_GOAL_TOOL_NAME in instruction.text
+    assert "complete_goal" in instruction.text
     assert instruction.minimal_required
     assert instruction.cache_policy == "volatile"
     assert not instruction.persist
@@ -106,7 +106,7 @@ def test_native_only_tools_are_excluded_from_both_nested_surfaces() -> None:
 def test_only_a_successful_native_owner_call_discharges_the_obligation() -> None:
     """Prose, a same-named configured call, a failed or unfinished call, and a member receipt cannot count."""
     metadata = owner_run_metadata({"other": 1}, _OWNER)
-    plain = ToolExecution(tool_call_id="same-name", tool_name=COMPLETE_GOAL_TOOL_NAME, is_error=False)
+    plain = ToolExecution(tool_call_id="same-name", tool_name="complete_goal", is_error=False)
     failed = replace(plain, tool_call_id="failed", owner_run_option="goal", is_error=True)
     pending = replace(failed, tool_call_id="pending", is_error=None)
     receipt = replace(plain, tool_call_id="native", owner_run_option="goal")
@@ -146,7 +146,7 @@ def test_restart_recovers_fulfillment_only_for_the_same_invocation(store: Conver
             tools=[
                 ToolExecution(
                     tool_call_id="native",
-                    tool_name=COMPLETE_GOAL_TOOL_NAME,
+                    tool_name="complete_goal",
                     is_error=False,
                     owner_run_option="goal",
                 ),
@@ -180,7 +180,7 @@ async def test_model_switch_carries_fulfillment_to_a_fresh_attempt(
     original = _reply(
         tmp_path,
         monkeypatch,
-        [calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "native"), switch)],
+        [calls(tool_call("complete_goal", "native"), switch)],
         tools=("thread_model",),
     )
     with_current_room_member_access(original.config)
@@ -191,8 +191,8 @@ async def test_model_switch_carries_fulfillment_to_a_fresh_attempt(
 
     [first] = original.model.requests
     [second] = next_model.requests
-    assert COMPLETE_GOAL_TOOL_NAME in {tool.name for tool in first.tools}
-    assert COMPLETE_GOAL_TOOL_NAME not in {tool.name for tool in second.tools}
+    assert "complete_goal" in {tool.name for tool in first.tools}
+    assert "complete_goal" not in {tool.name for tool in second.tools}
     assert GOAL_INSTRUCTIONS in system_text(first.messages)
     assert GOAL_INSTRUCTIONS not in system_text(second.messages)
     records = original.storage.list_runs(SESSION_ID)

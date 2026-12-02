@@ -16,7 +16,7 @@ from mindroom.config.models import ModelConfig
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome, StreamTransportOutcome
-from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, GOAL_INSTRUCTIONS
+from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.hooks import (
     BUILTIN_EVENT_NAMES,
     EVENT_SYSTEM_ENRICH,
@@ -414,13 +414,13 @@ async def test_a_team_turn_renders_system_enrichment_for_the_leader_and_every_me
     leader_prompt = system_text(spec.leader.system_messages)
     assert rendered.strip() in leader_prompt
     assert (GOAL_INSTRUCTIONS in leader_prompt) is (owner is not None)
-    assert (COMPLETE_GOAL_TOOL_NAME in spec.leader.functions) is (owner is not None)
+    assert ("complete_goal" in spec.leader.functions) is (owner is not None)
     for member in spec.members:
         member_spec = member.build().spec
         member_prompt = system_text(member_spec.system_messages)
         assert rendered.strip() in member_prompt
         assert GOAL_INSTRUCTIONS not in member_prompt
-        assert COMPLETE_GOAL_TOOL_NAME not in member_spec.functions
+        assert "complete_goal" not in member_spec.functions
     prepared = await prepare_materialized_team_execution(
         replace(
             make_turn_context(

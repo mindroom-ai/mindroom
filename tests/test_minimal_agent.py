@@ -37,7 +37,6 @@ from mindroom.constants import primary_records_dir, resolve_runtime_paths
 from mindroom.dispatch_source import HOOK_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, describe_reply_error
-from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME
 from mindroom.hooks import EnrichmentItem
 from mindroom.hooks.enrichment import is_transient_context
 from mindroom.llm.events import RunFinished
@@ -448,7 +447,7 @@ async def test_live_preparation_keeps_hidden_catalog_and_budget_pure(tmp_path: P
         plugins=config_plugins(context.config, context.runtime_paths),
         owner_tool_offers=resolve_owner_run(owner).owner_tool_offers,
     )
-    direct = ["bash"] if owner is None else ["bash", COMPLETE_GOAL_TOOL_NAME]
+    direct = ["bash"] if owner is None else ["bash", "complete_goal"]
     with tool_runtime_context(context):
         async with response_cli_lifetime() as lifetime:
             spec, _hooks, _run = await _attempt(build, context, _session(context))
@@ -463,7 +462,7 @@ async def test_live_preparation_keeps_hidden_catalog_and_budget_pure(tmp_path: P
             assert lifetime.grant_expires_at_ns is not None
             assert 0 < lifetime.grant_expires_at_ns - time.time_ns() <= MAX_CLI_GRANT_LIFETIME_NS
             assert any(item.get("function") == "run_shell_command" for item in cli_owner.catalog.metadata())
-            assert all(item.get("function") != COMPLETE_GOAL_TOOL_NAME for item in cli_owner.catalog.metadata())
+            assert all(item.get("function") != "complete_goal" for item in cli_owner.catalog.metadata())
             catalog = cli_owner.catalog
             # Sizing presents the same tools without touching the bound catalog or grant.
             assert _function_names(presented_build(build)) == direct
@@ -516,15 +515,15 @@ async def test_minimal_catalog_reserves_the_completion_name_only_for_the_goal_ow
         with tool_runtime_context(runtime):
             async with response_cli_lifetime() as lifetime:
                 spec, _, _ = await _attempt(build, runtime, _session(runtime))
-                assert (COMPLETE_GOAL_TOOL_NAME in spec.functions) is (owner is not None)
+                assert ("complete_goal" in spec.functions) is (owner is not None)
                 assert lifetime.owner is not None
                 catalog = lifetime.owner.catalog
-                key = ToolKey("plugin_goal", COMPLETE_GOAL_TOOL_NAME)
+                key = ToolKey("plugin_goal", "complete_goal")
                 if owner is None:
                     plugin = await catalog.bind(key)
                     assert plugin.function.entrypoint() == "ordinary plugin result"
                 else:
-                    with pytest.raises(UnknownToolError, match=f"has no function '{COMPLETE_GOAL_TOOL_NAME}'"):
+                    with pytest.raises(UnknownToolError, match="has no function 'complete_goal'"):
                         await catalog.bind(key)
                 status = await catalog.bind(ToolKey("plugin_goal", "plugin_goal_status"))
                 assert status.function.entrypoint() == "ordinary plugin status"

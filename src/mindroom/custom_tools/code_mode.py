@@ -26,6 +26,7 @@ from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
 from mindroom.desktop.client import DesktopRequestError
 from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPToolCallError
+from mindroom.nested_callability import inline_nested_callable
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallMedia,
@@ -39,7 +40,6 @@ from mindroom.tool_system.call_record import recording_tool_call_summaries, tool
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.invocation import client_tool_result
 from mindroom.tool_system.media_transport import MAX_MEDIA_BYTES, MAX_MEDIA_COUNT, MAX_TOTAL_MEDIA_BYTES
-from mindroom.tool_system.nested_callability import inline_nested_callable
 from mindroom.tool_system.progress import structured_tool_result, tool_progress_reporter
 from mindroom.tool_system.runtime_context import (
     current_execution_identity,

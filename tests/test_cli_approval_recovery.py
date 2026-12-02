@@ -41,7 +41,7 @@ from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost
 from mindroom.event_journal import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
-from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
+from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import EnrichmentItem
@@ -1364,7 +1364,7 @@ async def _checkpointed_batch(
         [function] = offer.project().functions
         completion = PlannedCall(function=function, execution=function.planned_execution("goal-receipt", {}))
         assert assistant.tool_calls is not None
-        assistant.tool_calls.append(tool_call(COMPLETE_GOAL_TOOL_NAME, "goal-receipt"))
+        assistant.tool_calls.append(tool_call("complete_goal", "goal-receipt"))
         planned.append(completion)
     state = checkpoint_loop_state([assistant], catalog.run, record)
     await checkpoint.capture(state, planned)
@@ -1622,7 +1622,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     if nested == "approval":
         steps.append([("bash", {"command": "later model shell"})])
     if goal == "active":
-        steps.extend(["Checked the result.", [(COMPLETE_GOAL_TOOL_NAME, {})]])
+        steps.extend(["Checked the result.", [("complete_goal", {})]])
     provider = ScriptedProvider(steps=[*steps, "finished"])
     provider.install(monkeypatch)
     build = _with_toolkit(
@@ -1753,7 +1753,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     assert (first.messages[-1].role, first.messages[-1].content) == ("user", RECEIPT_TEXT)
     assert all(request.messages[: len(first.messages)] == first.messages for request in provider.requests[1:])
     assert [len(receipts(request)) for request in provider.requests] == [1] * len(provider.requests)
-    assert offered_tools(first) == ["bash", *([COMPLETE_GOAL_TOOL_NAME] if goal == "active" else [])]
+    assert offered_tools(first) == ["bash", *(["complete_goal"] if goal == "active" else [])]
     assert (GOAL_INSTRUCTIONS in system_text(first.messages)) is (goal == "active")
     if goal == "active":
         notice = provider.requests[1].messages[-1]

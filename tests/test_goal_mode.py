@@ -13,7 +13,7 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.ai_runtime import queued_message_signal_context, reply_ended_for_follow_up
 from mindroom.cancellation import request_task_cancel
 from mindroom.constants import OWNER_RUN_METADATA_KEY
-from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, GOAL_CONTINUATION_NOTICE_TEXT
+from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT
 from mindroom.history.conversation_text import utterances
 from mindroom.history.mid_turn_compaction import _layout
 from mindroom.history.request_messages import build_resume_request
@@ -83,9 +83,9 @@ async def test_goal_continues_across_prose_and_tools_until_complete() -> None:
                 TextDelta("Checking."),
                 TurnCompleted(message=Message(role="assistant", content="\r\nChecking.")),
             ],
-            calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "invalid", unexpected=True)),
+            calls(tool_call("complete_goal", "invalid", unexpected=True)),
             answer("Still checking.", chunk=100),
-            calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish"), tool_call("boom", "probe", reason="Unreachable")),
+            calls(tool_call("complete_goal", "finish"), tool_call("boom", "probe", reason="Unreachable")),
             answer("Healthy.", chunk=100),
         ],
     )
@@ -177,7 +177,7 @@ async def test_goal_has_no_iteration_cap_of_its_own() -> None:
     model = ScriptedModel(
         [
             *(answer(f"Checked section {index}.") for index in range(progress_count)),
-            calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish")),
+            calls(tool_call("complete_goal", "finish")),
             answer("All sections verified."),
         ],
     )
@@ -238,7 +238,7 @@ async def test_newer_messages_constrain_prose_continuation(
     queue.add_waiting_human_message("$new", text="A newer message.", requester_id=REQUESTER_ID, mode=mode)
     turns = [answer("Checking.")]
     if decision == "continue":
-        turns.extend([calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish")), answer("Healthy.")])
+        turns.extend([calls(tool_call("complete_goal", "finish")), answer("Healthy.")])
     if decision == "pause":
         turns.append(answer("Pausing for your message."))
     reply = _reply(tmp_path, monkeypatch, turns, tools=())
@@ -290,7 +290,7 @@ async def test_stop_interrupts_a_goal_during_its_next_request(tmp_path: Path, mo
 async def test_a_goal_notice_replays_to_the_model_but_not_as_conversation_text() -> None:
     """A real goal notice survives persisted replay, and the next accepted answer consumes it for compaction."""
     model = ScriptedModel(
-        [answer("Checking."), calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish")), answer("Healthy.")],
+        [answer("Checking."), calls(tool_call("complete_goal", "finish")), answer("Healthy.")],
     )
     _, record = await _run_goal(model)
     stored = RunRecord.from_dict(record.to_dict())

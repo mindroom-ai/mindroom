@@ -28,7 +28,7 @@ from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.lifecycle import prepare_child_turn
-from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, GOAL_INSTRUCTIONS
+from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.llm.events import ToolCompleted, ToolProgress
 from mindroom.llm.messages import is_continuation_notice, system_text
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
@@ -594,9 +594,9 @@ async def test_the_builtin_completion_tool_is_native_only_not_callable_via_the_s
     provider = ScriptedProvider(
         steps=[
             [("run_shell_command", {"args": "mindroom-agent tools list"})],
-            [("run_shell_command", {"args": f"mindroom-agent tools call agent {COMPLETE_GOAL_TOOL_NAME} '{{}}'"})],
+            [("run_shell_command", {"args": "mindroom-agent tools call agent complete_goal '{}'"})],
             "Checking.",
-            [(COMPLETE_GOAL_TOOL_NAME, {})],
+            [("complete_goal", {})],
             "Done.",
         ],
     )
@@ -604,11 +604,11 @@ async def test_the_builtin_completion_tool_is_native_only_not_callable_via_the_s
 
     assert "Done." in await _respond(runtime, owner_run=OwnerRun(OwnerRunOption.GOAL, "$goal"))
     assert len(provider.requests) == 5
-    assert COMPLETE_GOAL_TOOL_NAME in offered_tools(provider.requests[0])
+    assert "complete_goal" in offered_tools(provider.requests[0])
     listing, refused = _tool_outputs(provider, request=2)
     assert '"function":"calculate"' in listing.replace(" ", ""), listing
-    assert COMPLETE_GOAL_TOOL_NAME not in listing
-    assert "No toolkit 'agent'" in refused or f"Toolkit 'agent' has no function '{COMPLETE_GOAL_TOOL_NAME}'" in refused
+    assert "complete_goal" not in listing
+    assert "No toolkit 'agent'" in refused or "Toolkit 'agent' has no function 'complete_goal'" in refused
     assert is_continuation_notice(provider.requests[3].messages[-1])
 
 
@@ -953,7 +953,7 @@ async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_o
         with_responder_access(runtime.config, name, users=[runtime.requester_id])
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     start_middle = {"agent_name": "middle", "title": "Delegate through Bash", "task": "work", "minimal": True}
-    root = ScriptedProvider(steps=[[("run_subagent", start_middle)], [(COMPLETE_GOAL_TOOL_NAME, {})], "root done"])
+    root = ScriptedProvider(steps=[[("run_subagent", start_middle)], [("complete_goal", {})], "root done"])
     delegate = _call_and_wait(
         "00000000-0000-4000-8000-000000000030",
         "delegate",
@@ -973,11 +973,11 @@ async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_o
     async with asyncio.timeout(20):
         assert "root done" in await _respond(runtime, owner_run=OwnerRun(OwnerRunOption.GOAL, "$goal"))
     first, completing, _final = root.requests
-    assert COMPLETE_GOAL_TOOL_NAME in offered_tools(first)
-    assert COMPLETE_GOAL_TOOL_NAME in offered_tools(completing)
+    assert "complete_goal" in offered_tools(first)
+    assert "complete_goal" in offered_tools(completing)
     assert GOAL_INSTRUCTIONS in system_text(first.messages)
     for provider in (middle, grandchild):
-        assert COMPLETE_GOAL_TOOL_NAME not in offered_tools(provider.requests[0])
+        assert "complete_goal" not in offered_tools(provider.requests[0])
         assert GOAL_INSTRUCTIONS not in system_text(provider.requests[0].messages)
     assert "middle done" in _tool_output(root)
     assert "grandchild done" in _tool_output(middle)
