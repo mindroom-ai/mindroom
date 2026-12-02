@@ -12,10 +12,10 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom import agents, ai
-from mindroom.agent_cli.cli_shell_agent import _cli_callable
-from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE
+from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE, cli_callable
 from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.config.agent import AgentConfig, TeamConfig, ToolConfigEntry
@@ -133,9 +133,15 @@ async def test_standard_shell_python_discovers_and_calls_code_mode_only_tools(
     runtime = _helper_runtime(tmp_path, running_api)
     runtime.config.agents["helper"].tools = ["shell", {"calculator": {"defer": "code_mode"}}]
     if monty_enabled:
-        runtime.config.agents["helper"].tools.append(ToolConfigEntry(name="code_mode"))
+        runtime.config.agents["helper"].tools.extend(
+            [ToolConfigEntry(name="code_mode"), ToolConfigEntry(name="filesystem", defer="code_mode")],
+        )
+    filesystem_probe = (
+        'assert describe_tool("filesystem.read_file")["function"] == "read_file"; ' if monty_enabled else ""
+    )
     command = (
         "mindroom-agent python -c 'import json; "
+        f"{filesystem_probe}"
         'assert describe_tool("calculator.calculate")["function"] == "calculate"; '
         'json.loads(tool("calculator.calculate", action="add", a=20, b=22))["result"]'
         "'"
@@ -143,16 +149,23 @@ async def test_standard_shell_python_discovers_and_calls_code_mode_only_tools(
     provider = ScriptedProvider(steps=[[("run_shell_command", {"args": command})], "done"])
     provider.install(monkeypatch)
 
-    assert "done" in await _respond(runtime)
+    with capture_logs() as logs:
+        assert "done" in await _respond(runtime)
 
     first = provider.requests[0]
-    assert "calculate" not in offered_tools(first)
-    assert "tool_search" not in offered_tools(first)
+    assert {"calculate", "tool_search", "read_file"}.isdisjoint(offered_tools(first))
     hints = [line for line in system_text(first.messages).splitlines() if "Discover and call these toolkits" in line]
     (hint,) = hints
-    assert hint.endswith(": calculator.")
-    assert ("`code_mode`" in hint) is monty_enabled
-    assert ("`mindroom-agent python`" if monty_enabled else "`mindroom-agent`") in hint
+    if monty_enabled:
+        assert (
+            "`code_mode` (use `search_tools()` and `describe_tool()`) or `mindroom-agent python` in the shell: calculator"
+            in hint
+        )
+        assert "`mindroom-agent` in the shell: filesystem" in hint
+    else:
+        assert "`code_mode`" not in hint
+        assert hint.endswith("`mindroom-agent` in the shell: calculator.")
+    assert not any(log["event"] == "code_mode_deferred_tools_unreachable" for log in logs)
     assert _tool_output(provider) == "42.0"
 
 
@@ -368,12 +381,12 @@ async def test_code_mode_stays_native_only_in_standard_mode(
 
 def test_the_model_switch_is_not_offered_to_the_cli() -> None:
     """A switch for the current response stops the run, which a call a shell command makes cannot do."""
-    assert not _cli_callable(toolkit_offers(ThreadModelTools(), "thread_model"))
+    assert not cli_callable(toolkit_offers(ThreadModelTools(), "thread_model"))
 
 
 def test_the_job_controls_are_not_offered_to_the_cli(tmp_path: Path) -> None:
     """A job read through the CLI is never saved as the reply's own call, so the reply reads its jobs directly."""
-    assert not _cli_callable(toolkit_offers(JobTools(test_runtime_paths(tmp_path)), "job"))
+    assert not cli_callable(toolkit_offers(JobTools(test_runtime_paths(tmp_path)), "job"))
 
 
 def test_a_subagent_call_is_not_offered_to_the_cli() -> None:
@@ -384,8 +397,8 @@ def test_a_subagent_call_is_not_offered_to_the_cli() -> None:
 
     function = replace(adapt_callable(run_subagent), registered_toolkit="delegate")
 
-    assert not _cli_callable(function)
-    assert _cli_callable(replace(function, registered_toolkit="research"))
+    assert not cli_callable(function)
+    assert cli_callable(replace(function, registered_toolkit="research"))
 
 
 @pytest.mark.parametrize("gate", list(ToolGate))
@@ -397,8 +410,8 @@ def test_a_function_whose_calls_wait_is_not_offered_to_the_cli(gate: ToolGate) -
 
     function = adapt_callable(lookup)
 
-    assert _cli_callable(function)
-    assert not _cli_callable(replace(function, gate=gate))
+    assert cli_callable(function)
+    assert not cli_callable(replace(function, gate=gate))
 
 
 @pytest.mark.parametrize("jobs", [False, True], ids=["paused-run", "job-approval"])

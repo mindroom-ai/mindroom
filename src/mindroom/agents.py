@@ -13,7 +13,12 @@ from typing import TYPE_CHECKING, Any
 
 import mindroom.tools  # noqa: F401
 from mindroom import constants
-from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE, standard_cli_eligible, wrap_native_shell_window
+from mindroom.agent_cli.cli_shell_window import (
+    STANDARD_CLI_NOTE,
+    cli_callable,
+    standard_cli_eligible,
+    wrap_native_shell_window,
+)
 from mindroom.agent_descriptions import describe_agent
 from mindroom.agent_loop.build import AgentBuild, AgentSurface
 from mindroom.agent_loop.prompt import (
@@ -35,6 +40,7 @@ from mindroom.config.judgment_resolution import participation
 from mindroom.config.models import EffectiveToolConfig
 from mindroom.config.resolution import memory_backend
 from mindroom.custom_tools.attachments import AttachmentTools
+from mindroom.custom_tools.code_mode import code_mode_callable
 from mindroom.custom_tools.computer_announcement import computer_announcement_middleware
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME, ReadToolOutputTools
@@ -268,17 +274,15 @@ class _AgentToolAssembly:
             function_name for deferred in self.deferred_toolkits for function_name in deferred.wire_function_names
         )
 
-    @property
-    def code_mode_only_toolkit_names(self) -> tuple[str, ...]:
-        """Return toolkits that offer functions only to nested execution, in offer order."""
-        return tuple(
-            dict.fromkeys(
-                function.registered_toolkit or entry.adapted.name
-                for entry in self.entries
-                if not entry.adapted.model_visible
-                for function in entry.adapted.functions
-            ),
-        )
+    @cached_property
+    def code_mode_only_functions(self) -> dict[str, list[ToolFunction]]:
+        """Group nested-only functions by their discovery namespace, in offer order."""
+        grouped: dict[str, list[ToolFunction]] = {}
+        for entry in self.entries:
+            if not entry.adapted.model_visible:
+                for function in entry.adapted.functions:
+                    grouped.setdefault(function.registered_toolkit or "agent", []).append(function)
+        return grouped
 
 
 @dataclass(frozen=True)
@@ -2178,7 +2182,7 @@ def _create_sandbox_agent(
             ),
         ),
         history_settings=agent.history_settings,
-        tool_policy=bind_live_tools(spec.model_functions, tool_assembly.tool_middleware),
+        tool_policy=bind_live_tools(spec.model_functions, tool_assembly.tool_middleware, readers=spec.functions),
         tool_jobs=tool_jobs,
         surface=surface,
     )
@@ -2187,26 +2191,37 @@ def _create_sandbox_agent(
 def _append_tool_access_instructions(
     instructions: list[str],
     spec: AgentSpec,
-    code_mode_only_tools: tuple[str, ...],
+    code_mode_only_functions: Mapping[str, Sequence[ToolFunction]],
     *,
+    tools: ToolRegistry,
     cli_shell: bool,
 ) -> None:
-    """Tell the model which nested tool routes it can use in this build."""
+    """Tell the model which nested tools each available route can discover and call."""
     if cli_shell:
         instructions.append(STANDARD_CLI_NOTE)
-    if not code_mode_only_tools:
-        return
-    paths = []
-    if "code_mode" in spec.model_functions:
-        paths.append("`code_mode` (use `search_tools()` and `describe_tool()`)")
-    if cli_shell:
-        paths.append("`mindroom-agent python` in the shell" if paths else "`mindroom-agent` in the shell")
-    if paths:
-        instructions.append(
-            f"Discover and call these toolkits only through {' or '.join(paths)}: {', '.join(code_mode_only_tools)}.",
-        )
-    else:
-        logger.warning("code_mode_deferred_tools_unreachable", agent=spec.id, toolkits=list(code_mode_only_tools))
+    code_mode = spec.model_functions.get("code_mode")
+    has_code_mode = code_mode is not None and code_mode.registered_toolkit == "code_mode"
+    monty_route = "`code_mode` (use `search_tools()` and `describe_tool()`)"
+    by_route: dict[str, list[str]] = {}
+    unreachable = []
+    for toolkit, functions in code_mode_only_functions.items():
+        monty_reachable = has_code_mode and any(code_mode_callable(function, tools=tools) for function in functions)
+        cli_reachable = cli_shell and any(cli_callable(function) for function in functions)
+        if monty_reachable and cli_reachable:
+            route = f"{monty_route} or `mindroom-agent python` in the shell"
+        elif monty_reachable:
+            route = monty_route
+        elif cli_reachable:
+            route = "`mindroom-agent` in the shell"
+        else:
+            unreachable.append(toolkit)
+            continue
+        by_route.setdefault(route, []).append(toolkit)
+    if by_route:
+        groups = "; ".join(f"{route}: {', '.join(toolkits)}" for route, toolkits in by_route.items())
+        instructions.append(f"Discover and call these toolkits only through {groups}.")
+    if unreachable:
+        logger.warning("code_mode_deferred_tools_unreachable", agent=spec.id, toolkits=unreachable)
 
 
 @timed("system_prompt_assembly.agent_create")
@@ -2447,7 +2462,7 @@ def create_agent(
         model_id=provider.identity.id,
         deferred_tool_search=("portable" if deferred_tools.portable else "native") if deferred_names else None,
         deferred_tools=sorted(deferred_names),
-        code_mode_only_tools=list(tool_assembly.code_mode_only_toolkit_names),
+        code_mode_only_tools=list(tool_assembly.code_mode_only_functions),
     )
 
     instructions = _build_agent_instructions(
@@ -2500,7 +2515,8 @@ def create_agent(
     _append_tool_access_instructions(
         instructions,
         spec,
-        tool_assembly.code_mode_only_toolkit_names,
+        tool_assembly.code_mode_only_functions,
+        tools=plugins.tools,
         cli_shell=windowed_toolkits is not None,
     )
     prompt = PromptSpec(
@@ -2595,7 +2611,7 @@ def create_agent(
             ),
         ),
         history_settings=agent.history_settings,
-        tool_policy=bind_live_tools(spec.model_functions, tool_assembly.tool_middleware),
+        tool_policy=bind_live_tools(spec.model_functions, tool_assembly.tool_middleware, readers=spec.functions),
         tool_jobs=tool_jobs,
         surface=surface,
     )

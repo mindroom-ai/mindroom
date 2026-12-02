@@ -102,15 +102,18 @@ _LIVE_TOOLS: ContextVar[_LiveTools | None] = ContextVar("mindroom_scheduled_call
 def bind_live_tools(
     functions: Mapping[str, ToolFunction],
     middleware: Sequence[ToolMiddleware],
+    *,
+    readers: Mapping[str, ToolFunction] | None = None,
 ) -> tuple[ToolMiddleware, ...]:
     """Return ``middleware`` behind a first step that shows each call the run's functions, for scheduled calls.
 
-    ``functions`` are the ones the run offers, by name; a generated function names no toolkit, so no stored call can
-    name it. A stored call runs under ``middleware`` alone: it runs inside ``run_scheduled_call``'s own call, which
-    this step already bound. A run that offers no scheduler function reading them gets ``middleware`` as it is.
+    ``functions`` are the permitted scheduling targets, by name; generated functions with no toolkit are not
+    schedulable. ``readers`` can also include nested-only scheduler functions without making nested-only targets
+    schedulable. A run with no scheduler reader gets ``middleware`` as it is. Stored calls run under that middleware
+    alone because the enclosing ``run_scheduled_call`` already bound the functions.
     """
     rest = tuple(middleware)
-    if _LIVE_FUNCTION_READERS.isdisjoint(functions):
+    if _LIVE_FUNCTION_READERS.isdisjoint(functions if readers is None else readers):
         return rest
     # The step binds the policy without itself: holding the policy that holds it would be a reference cycle, which
     # keeps all of the run's functions until the cyclic garbage collector runs.

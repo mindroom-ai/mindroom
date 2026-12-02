@@ -135,9 +135,15 @@ export function ToolConfigPanel({
     target.kind === "agent"
       ? getAgentToolOverrides(target.agentId, toolName)
       : getDefaultToolOverrides(toolName);
-  const deferEnabled = currentOverrides?.defer === true;
+  const deferMode =
+    currentOverrides?.defer === "code_mode"
+      ? "code_mode"
+      : currentOverrides?.defer === true
+        ? "defer"
+        : "eager";
   const lazyId = useId();
-  const initialEnabled = currentOverrides?.initial === true;
+  const initialEnabled =
+    deferMode === "defer" && currentOverrides?.initial === true;
 
   // What the user typed into each field, such as a blank entry or a cleared
   // input, which the stored value drops. Drafts belong to one tool entry.
@@ -170,7 +176,7 @@ export function ToolConfigPanel({
   };
 
   const isCustomized =
-    deferEnabled || fields.some((field) => fieldValue(field) !== null);
+    deferMode !== "eager" || fields.some((field) => fieldValue(field) !== null);
 
   // Send a merge patch: null removes a key, and keys the patch does not name
   // stay as authored.
@@ -182,12 +188,11 @@ export function ToolConfigPanel({
     }
   };
 
-  // Tool entries keep lazy-loading flags beside the override values; a null
-  // flag removes it.
-  const setLazyLoading = (defer: boolean, initial: boolean) =>
+  const setDeferMode = (mode: string) =>
     commitOverrides({
-      defer: defer ? true : null,
-      initial: defer && initial ? true : null,
+      defer:
+        mode === "code_mode" ? "code_mode" : mode === "defer" ? true : null,
+      initial: mode === "defer" && initialEnabled ? true : null,
     });
 
   const setFieldDraft = (
@@ -404,37 +409,34 @@ export function ToolConfigPanel({
 
       {lazyLoading && (
         <div className="mb-4 space-y-2 border-b pb-4">
-          <div className="flex items-center gap-2">
-            <Checkbox
-              id={`${lazyId}-defer`}
-              checked={deferEnabled}
-              onCheckedChange={(checked) =>
-                setLazyLoading(checked === true, initialEnabled)
-              }
-            />
-            <Label
-              htmlFor={`${lazyId}-defer`}
-              className="cursor-pointer text-sm"
-            >
-              Defer until searched
-            </Label>
+          <div className="space-y-1.5">
+            <Label htmlFor={`${lazyId}-mode`}>Loading mode</Label>
+            <Select value={deferMode} onValueChange={setDeferMode}>
+              <SelectTrigger id={`${lazyId}-mode`}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="eager">Load immediately</SelectItem>
+                <SelectItem value="defer">Defer until searched</SelectItem>
+                {toolName !== "code_mode" && (
+                  <SelectItem value="code_mode">Code Mode only</SelectItem>
+                )}
+              </SelectContent>
+            </Select>
           </div>
-          <p className="pl-6 text-xs text-muted-foreground">
-            Hide this tool's definitions until the agent searches for them.
-          </p>
-          <div className="flex items-center gap-2 pl-6">
+          <div className="flex items-center gap-2">
             <Checkbox
               id={`${lazyId}-initial`}
               checked={initialEnabled}
-              disabled={!deferEnabled}
+              disabled={deferMode !== "defer"}
               onCheckedChange={(checked) =>
-                setLazyLoading(deferEnabled, checked === true)
+                commitOverrides({ initial: checked === true ? true : null })
               }
             />
             <Label
               htmlFor={`${lazyId}-initial`}
               className={`cursor-pointer text-sm ${
-                deferEnabled ? "" : "text-muted-foreground"
+                deferMode === "defer" ? "" : "text-muted-foreground"
               }`}
             >
               Send on every request

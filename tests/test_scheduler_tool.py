@@ -709,6 +709,60 @@ async def test_hidden_gated_tool_cannot_be_scheduled(
     assert "`calculate` is not one of this agent's tools" in (result.failure_text or "")
 
 
+@pytest.mark.asyncio
+async def test_hidden_scheduler_resolves_only_model_visible_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A nested-only scheduler can schedule visible tools but does not gain access to hidden targets."""
+    config = _bind_runtime_paths(
+        Config(
+            agents={
+                "general": AgentConfig(
+                    display_name="General Agent",
+                    tools=[{"scheduler": {"defer": "code_mode"}}, "calculator", {"sleep": {"defer": "code_mode"}}],
+                    include_default_tools=False,
+                ),
+            },
+            models={"default": ModelConfig(provider="openai", id="test-model")},
+            tool_approval=ToolApprovalConfig(
+                rules=[ApprovalRuleConfig(match=name, action="require_approval") for name in ("calculate", "sleep")],
+            ),
+        ),
+    )
+    config.background_tool_jobs.enabled = False
+    build = _build_agent(config, monkeypatch)
+    assert build.spec.model_functions["calculate"].gate is ToolGate.POLICY
+    assert build.spec.functions["sleep"].gate is ToolGate.POLICY
+    assert {"schedule_tool_call", "sleep"}.isdisjoint(build.spec.model_functions)
+    schedule = build.spec.functions["schedule_tool_call"]
+    call_context = ToolCallContext(run_id="run", session_id="session", call_id="call-1", user_id=None)
+    request = {"execute_at": "2030-01-02T09:00:00+00:00", "description": "Schedule an action"}
+
+    with (
+        tool_runtime_context(_make_context(config)),
+        patch(
+            "mindroom.custom_tools.scheduler.schedule_approved_tool_call",
+            new=AsyncMock(return_value="Scheduled"),
+        ) as backend,
+    ):
+        visible = await run_tool_call(
+            schedule,
+            {**request, "tool_name": "calculate", "arguments_json": '{"action": "add", "a": 2, "b": 3}'},
+            call_context,
+            middleware=build.tool_policy,
+        )
+        hidden = await run_tool_call(
+            schedule,
+            {**request, "tool_name": "sleep", "arguments_json": '{"seconds": 10}'},
+            replace(call_context, call_id="call-2"),
+            middleware=build.tool_policy,
+        )
+
+    assert visible.status == "ok", visible.failure_text
+    assert hidden.status == "failed"
+    assert "`sleep` is not one of this agent's tools" in (hidden.failure_text or "")
+    backend.assert_awaited_once()
+    assert backend.call_args.kwargs["call"].function is build.spec.model_functions["calculate"]
+
+
 def test_scheduled_call_helpers_included_when_agent_has_policy_gated_tool(monkeypatch: pytest.MonkeyPatch) -> None:
     """An agent with a schedulable policy-gated tool automatically gets schedule_tool_call and run_scheduled_call."""
     config = _bind_runtime_paths(

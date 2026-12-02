@@ -1105,6 +1105,7 @@ depends_on = [
     "mindroom.agent_descriptions",
     "mindroom.constants",
     "mindroom.custom_tools.attachments",
+    "mindroom.custom_tools.code_mode",
     "mindroom.custom_tools.computer_announcement",
     "mindroom.custom_tools.job",
     "mindroom.custom_tools.workflow_peers",
@@ -14325,10 +14326,9 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.cli_shell_agent"
 depends_on = [
+    "mindroom.agent_cli.cli_shell_window",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.response_owner",
-    "mindroom.custom_tools.job",
-    "mindroom.delegation.state",
     "mindroom.tool_system.runtime_context",
     "mindroom.logging_config",
 ]
@@ -14341,10 +14341,12 @@ depends_on = [
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.shell_access",
     "mindroom.agent_cli.shell_contract",
+    "mindroom.custom_tools.job",
+    "mindroom.delegation.state",
     "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.tool_function",
 ]
-visibility = ["mindroom.agents"]
+visibility = ["mindroom.agent_cli.cli_shell_agent", "mindroom.agents"]
 
 [[modules]]
 path = "mindroom.agent_cli.minimal_agent"
@@ -14425,7 +14427,7 @@ depends_on = [
 
 visibility = [
     "mindroom.custom_tools.code_mode",
-    "mindroom.agent_cli.cli_shell_agent",
+    "mindroom.agent_cli.cli_shell_window",
     "mindroom.agents",
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.tool_jobs.execution",

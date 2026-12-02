@@ -25,7 +25,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agents import create_agent
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.config.ai_policy import AIPolicyConfig
-from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ToolConfigEntry
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, resolve_runtime_paths
@@ -315,6 +315,79 @@ tool('calculator.calculate', action='add', a=40, b=2)
     assert "'calculator.calculate' was not called" in _result(record, 2)
     assert '"result": 42.0' in _result(record, 3)
     assert record.nested_tool_calls == 1
+
+
+@pytest.mark.parametrize(("toolkit_name", "function_name"), [("filesystem", "read_file"), ("calculator", "calculate")])
+def test_monty_does_not_advertise_unreachable_deferred_tools(
+    authority: DetachedRequesterContext,
+    toolkit_name: str,
+    function_name: str,
+) -> None:
+    """Monty cannot reach the filesystem or a toolkit whose only function is gated."""
+    config, paths = authority.config, authority.runtime_paths
+    config.agents["code"].tools = ["code_mode", {toolkit_name: {"defer": "code_mode"}}]
+    config.tool_approval = ToolApprovalConfig(rules=[ApprovalRuleConfig(match="calculate", action="require_approval")])
+    config.background_tool_jobs.enabled = False
+    with capture_logs() as logs:
+        build = create_agent(
+            "code",
+            config,
+            paths,
+            current_execution_identity(),
+            supports_native_tool_approval=True,
+            outside_matrix=True,
+            knowledge=None,
+            model=turn_model(config, paths, "code"),
+            provider=ScriptedModel([]),
+            plugins=config_plugins(config, paths),
+        )
+
+    assert "code_mode" in build.spec.model_functions
+    assert function_name in build.spec.functions
+    assert function_name not in build.spec.model_functions
+    if toolkit_name == "calculator":
+        assert build.spec.functions[function_name].gate is ToolGate.POLICY
+    assert "Discover and call these toolkits" not in system_text(prompt_for_turn(build))
+    assert [log for log in logs if log["event"] == "code_mode_deferred_tools_unreachable"] == [
+        {
+            "event": "code_mode_deferred_tools_unreachable",
+            "log_level": "warning",
+            "agent": "code",
+            "toolkits": [toolkit_name],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_visible", [False, True], ids=["hidden", "visible"])
+async def test_describe_tool_includes_hidden_guidance_without_repetition(
+    authority: DetachedRequesterContext,
+    *,
+    model_visible: bool,
+) -> None:
+    """Guidance missing from the prompt appears once per description, under the registered toolkit name."""
+    guidance = "Summarize the scores."
+    data = replace(
+        _data(),
+        name="authored-data",
+        model_visible=model_visible,
+        instructions=guidance if model_visible else None,
+        guidance=guidance,
+    )
+    expected = [] if model_visible else [guidance]
+    result = await _script_result(
+        f"""\
+rows = describe_tool('data')
+assert [row['name'] for row in rows] == ['read', 'total']
+assert rows[0].get('instructions', []) == {expected!r}
+assert 'instructions' not in rows[1]
+assert describe_tool('data.total').get('instructions', []) == {expected!r}
+len(rows)
+""",
+        authority,
+        data,
+    )
+    assert "Result: 2" in result
 
 
 @pytest.mark.asyncio
