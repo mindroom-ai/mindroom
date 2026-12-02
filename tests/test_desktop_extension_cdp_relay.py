@@ -788,7 +788,7 @@ vm.runInNewContext(src + "\n;globalThis.__handleRpc = handleRpc;", sandbox);
         await runner.cleanup()
 
 
-_BG_TAB_GROUPS_HARNESS = r"""
+_BG_CREATE_ENV_JS = r"""
 const fs = require("fs"), vm = require("vm");
 
 function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}, groupFailModes = [] } = {}) {
@@ -869,13 +869,17 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
   };
   const src = fs.readFileSync(process.argv[1], "utf8");
   vm.runInNewContext(
-    src + "\n;globalThis.__api = { handleRpc, handleIncomingMessage, agentCreatedTabs, userKeptTabs, windowGroupIds };",
+    src + "\n;globalThis.__api = { handleRpc, handleIncomingMessage, agentCreatedTabs, userKeptTabs, agentTabGroupIds, windowGroupIds };",
     sandbox,
   );
   const popupMsg = (msg) => new Promise((resolve) => listeners.msg[0](msg, {}, resolve));
   return { api: sandbox.__api, tabs, groups, listeners, calls, popupMsg };
 }
+"""
 
+_BG_TAB_GROUPS_HARNESS = (
+    _BG_CREATE_ENV_JS
+    + r"""
 (async () => {
   const e1 = createEnv({
     windowTypes: { 1: "normal", 2: "popup" },
@@ -1011,24 +1015,110 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
   }));
 })();
 """
+)
+
+_BG_CROSS_WINDOW_AND_DETACH_HARNESS = (
+    _BG_CREATE_ENV_JS
+    + r"""
+(async () => {
+  const e = createEnv({ windowTypes: { 1: "normal", 2: "normal" } });
+  const tDragUngrouped = await e.api.handleRpc("tabs.create", { url: "https://drag-ungrouped.example" });
+  const tDragOtherGroup = await e.api.handleRpc("tabs.create", { url: "https://drag-other-group.example" });
+  const tPopupDetach = await e.api.handleRpc("tabs.create", { url: "https://popup-detach.example" });
+  const tRpcDetach = await e.api.handleRpc("tabs.create", { url: "https://rpc-detach.example" });
+  const tRemainAgent = await e.api.handleRpc("tabs.create", { url: "https://remain-agent.example" });
+  const initialGroupIds = [
+    tDragUngrouped.tabId, tDragOtherGroup.tabId, tPopupDetach.tabId, tRpcDetach.tabId, tRemainAgent.tabId,
+  ].map((id) => e.api.agentTabGroupIds.get(id));
+
+  const ungroupedTab = e.tabs.get(tDragUngrouped.tabId);
+  ungroupedTab.windowId = 2;
+  ungroupedTab.groupId = -1;
+  e.listeners.updated.forEach((fn) => fn(tDragUngrouped.tabId, { groupId: -1 }, ungroupedTab));
+  const dragUngroupedPromoted =
+    !e.api.agentCreatedTabs.has(tDragUngrouped.tabId) &&
+    e.api.userKeptTabs.has(tDragUngrouped.tabId) &&
+    !e.api.agentTabGroupIds.has(tDragUngrouped.tabId);
+
+  const otherGroupTab = e.tabs.get(tDragOtherGroup.tabId);
+  otherGroupTab.windowId = 2;
+  otherGroupTab.groupId = 99;
+  e.listeners.updated.forEach((fn) => fn(tDragOtherGroup.tabId, { groupId: 99 }, otherGroupTab));
+  const dragOtherGroupPromoted =
+    !e.api.agentCreatedTabs.has(tDragOtherGroup.tabId) &&
+    e.api.userKeptTabs.has(tDragOtherGroup.tabId) &&
+    !e.api.agentTabGroupIds.has(tDragOtherGroup.tabId);
+
+  await e.api.handleRpc("tabs.attach", { tabId: 1 });
+  await e.popupMsg({ action: "detachTab", tabId: 1 });
+  const userTabUntouched = !e.api.userKeptTabs.has(1);
+  const popupDetachStatus = await e.popupMsg({ action: "detachTab", tabId: tPopupDetach.tabId });
+  const popupDetachPromoted =
+    !e.api.agentCreatedTabs.has(tPopupDetach.tabId) &&
+    e.api.userKeptTabs.has(tPopupDetach.tabId) &&
+    !e.api.agentTabGroupIds.has(tPopupDetach.tabId);
+  await e.api.handleRpc("tabs.detach", { tabId: tRpcDetach.tabId });
+  const rpcDetachStillAgent =
+    e.api.agentCreatedTabs.has(tRpcDetach.tabId) &&
+    !e.api.userKeptTabs.has(tRpcDetach.tabId) &&
+    e.api.agentTabGroupIds.get(tRpcDetach.tabId) === 100;
+
+  await e.api.handleRpc("tabs.detachAll", { closeAgentTabs: true });
+  const survivingAfterClose = Array.from(e.tabs.keys()).sort((a, b) => a - b);
+  const agentTabGroupIdsEmptyAfterClose = e.api.agentTabGroupIds.size === 0;
+
+  const tGroupRemoved = await e.api.handleRpc("tabs.create", { url: "https://group-removed.example" });
+  const groupRemovedId = e.api.agentTabGroupIds.get(tGroupRemoved.tabId);
+  e.groups.delete(groupRemovedId);
+  e.listeners.groupRemoved.forEach((fn) => fn({ id: groupRemovedId, windowId: 1 }));
+  const clearedOnGroupRemoved = !e.api.agentTabGroupIds.has(tGroupRemoved.tabId) && !e.api.windowGroupIds.has(1);
+
+  const tRemoved = await e.api.handleRpc("tabs.create", { url: "https://removed.example" });
+  const trackedBeforeRemove = typeof e.api.agentTabGroupIds.get(tRemoved.tabId) === "number";
+  await e.api.handleRpc("tabs.remove", { tabId: tRemoved.tabId });
+  const clearedOnTabRemove = trackedBeforeRemove && !e.api.agentTabGroupIds.has(tRemoved.tabId);
+
+  console.log(JSON.stringify({
+    initialGroupIds,
+    dragUngroupedPromoted,
+    dragOtherGroupPromoted,
+    userTabUntouched,
+    popupDetachPromoted,
+    popupDetachAgentCount: popupDetachStatus.status.agentCreatedCount,
+    popupDetachAttachedIds: popupDetachStatus.status.attachedTabs.map((t) => t.tabId).sort((a, b) => a - b),
+    rpcDetachStillAgent,
+    survivingAfterClose,
+    expectedSurvivors: [1, tDragUngrouped.tabId, tDragOtherGroup.tabId, tPopupDetach.tabId].sort((a, b) => a - b),
+    agentTabGroupIdsEmptyAfterClose,
+    clearedOnGroupRemoved,
+    clearedOnTabRemove,
+  }));
+})();
+"""
+)
 
 
-@pytest.mark.asyncio
-async def test_extension_background_and_popup_tab_groups_ownership_and_cleanup() -> None:
-    """Real background.js & popup.js handle MindRoom tab groups, retry, Arc/Vivaldi fallback, drag-out keep, and teardown cleanup."""
+async def _run_extension_js_harness(script: str) -> dict[str, Any]:
     node_bin = shutil.which("node")
     if node_bin is None:
         pytest.skip("node binary required to execute extension JS harness")
     ext_dir = Path(__file__).resolve().parents[1] / "src/mindroom/desktop/browser_extension"
     proc = await asyncio.to_thread(
         subprocess.run,
-        [node_bin, "-e", _BG_TAB_GROUPS_HARNESS, str(ext_dir / "background.js"), str(ext_dir / "popup.js")],
+        [node_bin, "-e", script, str(ext_dir / "background.js"), str(ext_dir / "popup.js")],
         capture_output=True,
         text=True,
         check=True,
         timeout=30,
     )
-    out = json.loads(proc.stdout)
+    result: dict[str, Any] = json.loads(proc.stdout)
+    return result
+
+
+@pytest.mark.asyncio
+async def test_extension_background_and_popup_tab_groups_ownership_and_cleanup() -> None:
+    """Real background.js & popup.js handle MindRoom tab groups, retry, Arc/Vivaldi fallback, drag-out keep, and teardown cleanup."""
+    out = await _run_extension_js_harness(_BG_TAB_GROUPS_HARNESS)
 
     assert out["userAttachedGroupCalls"] == 0
     assert out["groupUpdates"] == [
@@ -1066,6 +1156,25 @@ async def test_extension_background_and_popup_tab_groups_ownership_and_cleanup()
         {"action": "keepTab", "tabId": 2},
         {"action": "closeAgentTabs"},
     ]
+
+
+@pytest.mark.asyncio
+async def test_extension_cross_window_drag_and_popup_detach_promote_agent_tabs() -> None:
+    """Cross-window drag-out (ungrouped or other group) and popup single-tab detach promote agent tabs to userKeptTabs."""
+    out = await _run_extension_js_harness(_BG_CROSS_WINDOW_AND_DETACH_HARNESS)
+
+    assert out["initialGroupIds"] == [100, 100, 100, 100, 100]
+    assert out["dragUngroupedPromoted"] is True
+    assert out["dragOtherGroupPromoted"] is True
+    assert out["userTabUntouched"] is True
+    assert out["popupDetachPromoted"] is True
+    assert out["popupDetachAgentCount"] == 2
+    assert 12 not in out["popupDetachAttachedIds"]
+    assert out["rpcDetachStillAgent"] is True
+    assert out["survivingAfterClose"] == out["expectedSurvivors"]
+    assert out["agentTabGroupIdsEmptyAfterClose"] is True
+    assert out["clearedOnGroupRemoved"] is True
+    assert out["clearedOnTabRemove"] is True
 
 
 @pytest.mark.asyncio

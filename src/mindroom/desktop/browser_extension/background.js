@@ -23,6 +23,7 @@ const attachedTabs = new Set();
 const agentCreatedTabs = new Set();
 const userKeptTabs = new Set();
 const groupingTabs = new Set();
+const agentTabGroupIds = new Map();
 const windowGroupIds = new Map();
 const windowGroupLocks = new Map();
 const chunkStreams = new Map();
@@ -140,7 +141,10 @@ async function groupAgentTabImpl(tabId, windowId) {
     if (typeof existingGroupId === "number") {
       try {
         const gid = await withTabEditRetry(() => chrome.tabs.group({ groupId: existingGroupId, tabIds: [tabId] }));
-        if (typeof gid === "number") windowGroupIds.set(windowId, gid);
+        if (typeof gid === "number") {
+          windowGroupIds.set(windowId, gid);
+          if (agentCreatedTabs.has(tabId) && !userKeptTabs.has(tabId)) agentTabGroupIds.set(tabId, gid);
+        }
         return;
       } catch (err) {
         if (isTabsNotEditableError(err)) return;
@@ -150,6 +154,7 @@ async function groupAgentTabImpl(tabId, windowId) {
     const createdGroupId = await withTabEditRetry(() => chrome.tabs.group({ tabIds: [tabId] }));
     if (typeof createdGroupId === "number") {
       windowGroupIds.set(windowId, createdGroupId);
+      if (agentCreatedTabs.has(tabId) && !userKeptTabs.has(tabId)) agentTabGroupIds.set(tabId, createdGroupId);
       await withTabEditRetry(() =>
         chrome.tabGroups.update(createdGroupId, { title: MINDROOM_GROUP_TITLE, color: MINDROOM_GROUP_COLOR }),
       ).catch(() => {});
@@ -176,9 +181,17 @@ function groupAgentTab(tabId, windowId) {
   return next;
 }
 
+function promoteAgentTab(tabId) {
+  if (!agentCreatedTabs.delete(tabId)) return false;
+  agentTabGroupIds.delete(tabId);
+  userKeptTabs.add(tabId);
+  return true;
+}
+
 async function keepTab(tabId) {
   if (typeof tabId !== "number") return;
   const wasAgentTab = agentCreatedTabs.delete(tabId);
+  agentTabGroupIds.delete(tabId);
   userKeptTabs.add(tabId);
   if (wasAgentTab && typeof chrome.tabs?.ungroup === "function") {
     try {
@@ -193,6 +206,7 @@ async function closeAgentTabs(notifyHub = false) {
   const detachedIds = [];
   for (const tabId of tabIds) {
     agentCreatedTabs.delete(tabId);
+    agentTabGroupIds.delete(tabId);
     groupingTabs.delete(tabId);
     if (attachedTabs.delete(tabId)) detachedIds.push(tabId);
   }
@@ -380,6 +394,7 @@ async function handleRpc(method, params = {}) {
       const tab = await chrome.tabs.create({ url, active: params.active === true });
       if (typeof tab.id !== "number") throw new Error("Failed to create browser tab.");
       agentCreatedTabs.add(tab.id);
+      agentTabGroupIds.delete(tab.id);
       userKeptTabs.delete(tab.id);
       await groupAgentTab(tab.id, tab.windowId);
       return { tabId: tab.id, windowId: tab.windowId, targetInfo: await attachTabDebugger(tab.id) };
@@ -402,6 +417,7 @@ async function handleRpc(method, params = {}) {
       return {};
     case "tabs.remove":
       agentCreatedTabs.delete(params.tabId);
+      agentTabGroupIds.delete(params.tabId);
       userKeptTabs.delete(params.tabId);
       groupingTabs.delete(params.tabId);
       if (attachedTabs.delete(params.tabId)) { updateBadge(); emitStateChanged(); }
@@ -511,6 +527,7 @@ chrome.tabs.onCreated.addListener((tab) => {
   const fromAgentTab = canAttachPopup && agentCreatedTabs.has(tab.openerTabId);
   if (fromAgentTab) {
     agentCreatedTabs.add(tab.id);
+    agentTabGroupIds.delete(tab.id);
     userKeptTabs.delete(tab.id);
   }
   sendMessage({ t: "event", method: "chrome.tabs.onCreated", params: [tabSummary(tab)] });
@@ -528,19 +545,18 @@ chrome.tabs.onCreated.addListener((tab) => {
     })
     .catch(() => {});
 });
-chrome.tabs.onUpdated?.addListener((tabId, changeInfo, tab) => {
+chrome.tabs.onUpdated?.addListener((tabId, changeInfo) => {
   if (typeof changeInfo?.groupId !== "number") return;
   if (!agentCreatedTabs.has(tabId) || groupingTabs.has(tabId)) return;
-  const windowId = tab?.windowId;
-  const knownGroupId = typeof windowId === "number" ? windowGroupIds.get(windowId) : undefined;
+  const knownGroupId = agentTabGroupIds.get(tabId);
   if (typeof knownGroupId !== "number" || knownGroupId === TAB_GROUP_ID_NONE) return;
   if (changeInfo.groupId !== knownGroupId) {
-    agentCreatedTabs.delete(tabId);
-    userKeptTabs.add(tabId);
+    promoteAgentTab(tabId);
   }
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
   agentCreatedTabs.delete(tabId);
+  agentTabGroupIds.delete(tabId);
   userKeptTabs.delete(tabId);
   groupingTabs.delete(tabId);
   if (attachedTabs.delete(tabId)) { updateBadge(); emitStateChanged(); }
@@ -551,6 +567,9 @@ chrome.tabGroups?.onRemoved?.addListener((group) => {
   if (typeof removedId !== "number") return;
   for (const [winId, gid] of windowGroupIds.entries()) {
     if (gid === removedId) windowGroupIds.delete(winId);
+  }
+  for (const [tabId, gid] of agentTabGroupIds.entries()) {
+    if (gid === removedId) agentTabGroupIds.delete(tabId);
   }
 });
 
@@ -591,7 +610,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return await buildPopupStatus();
       }
       case "detachTab":
-        if (typeof message.tabId === "number") await detachTabDebugger(message.tabId, true);
+        if (typeof message.tabId === "number") {
+          promoteAgentTab(message.tabId);
+          await detachTabDebugger(message.tabId, true);
+        }
         return await buildPopupStatus();
       case "keepTab":
         await keepTab(message.tabId);
