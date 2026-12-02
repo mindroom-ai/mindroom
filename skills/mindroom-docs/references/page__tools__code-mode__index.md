@@ -191,4 +191,5 @@ For example, `tools: [code_mode, {calculator: {defer: "code_mode"}}]` lets the a
 With an eligible standard-mode shell or in CLI-enabled minimal mode, `mindroom-agent` can also discover and call these toolkits.
 Both routes apply their own eligibility and approval rules; if neither route can reach the toolkit, the agent cannot use it in that turn.
 Voice calls, sandboxed subagents, and turns with an explicit tool list do not expose these toolkits directly.
+[Contact turns](https://docs.mindroom.chat/agent-contacts/) require direct `matrix_message` access, so set `defer: false` or `defer: true` on that agent's `matrix_message` entry instead of `defer: "code_mode"`.
 Use this setting to reduce request size, not to restrict access.

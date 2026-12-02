@@ -25,6 +25,7 @@ from mindroom.cancellation import SYNC_RESTART_CANCEL_MSG
 from mindroom.config.agent import AgentConfig
 from mindroom.config.judgment import LLMJudgmentConfig, TypeSafeJudgmentConfig
 from mindroom.config.main import Config
+from mindroom.config.models import ToolConfigEntry
 from mindroom.config.participation import ParticipationConfig
 from mindroom.config.room_activity import AgentRoomActivityConfig
 from mindroom.constants import (
@@ -165,6 +166,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.config.models import ToolDeferMode
     from mindroom.history.types import PendingIdleCompaction
     from mindroom.judgment.client import JudgmentClient
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -983,19 +985,21 @@ class TestAgentBot(AgentBotTestBase):
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("defer", [False, "code_mode"], ids=["eager", "code-mode"])
     async def test_agent_reply_uses_safe_thread_root_for_prompt_metadata(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        defer: ToolDeferMode,
     ) -> None:
-        """Prompt metadata should prefer the stable thread root over plain reply event IDs."""
+        """Even code-only matrix_message needs the room and stable thread root, not the plain reply event ID."""
         config = _runtime_bound_config(
             Config(
                 agents={
                     "calculator": AgentConfig(
                         display_name="CalculatorAgent",
                         rooms=["!test:localhost"],
-                        tools=["matrix_message"],
+                        tools=["code_mode", ToolConfigEntry(name="matrix_message", defer=defer)],
                         include_default_tools=False,
                     ),
                 },
@@ -1041,6 +1045,7 @@ class TestAgentBot(AgentBotTestBase):
             )
 
         target_text = _matrix_target_item(mock_ai).text
+        assert "!test:localhost" in target_text
         assert "$thread_root:localhost" in target_text
         assert "$reply_plain:localhost" not in target_text
 

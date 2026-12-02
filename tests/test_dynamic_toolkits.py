@@ -849,13 +849,13 @@ def test_scope_incompatible_deferred_tools_reject_at_config_and_runtime(tmp_path
 
 @pytest.mark.parametrize("defer", [False, True, "code_mode"])
 def test_matrix_metadata_injection_follows_configured_matrix_message(tmp_path: Path, defer: ToolDeferMode) -> None:
-    """Matrix prompt metadata needs a model-visible matrix_message toolkit."""
+    """Matrix targeting context also matters for code-only matrix_message calls."""
     raw = _base_config_data()
     assert not room_turn_offers(_validated_config(tmp_path, raw), "code", "matrix_message")
 
     raw["agents"]["code"]["tools"] = [{"matrix_message": {"defer": defer}}]  # type: ignore[index]
 
-    assert room_turn_offers(_validated_config(tmp_path, raw), "code", "matrix_message") is (defer != "code_mode")
+    assert room_turn_offers(_validated_config(tmp_path, raw), "code", "matrix_message")
 
 
 def test_openclaw_compat_implies_matrix_messaging_tool(tmp_path: Path) -> None:

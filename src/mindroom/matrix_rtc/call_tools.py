@@ -1182,11 +1182,8 @@ def _refuse_text_chat_functions(
 
 def matrix_message_available_during_call(config: Config, agent_name: str) -> bool:
     """Return whether the call agent can send Matrix messages; tools that may need approval are unavailable in calls."""
-    return room_turn_offers(config, agent_name, "matrix_message") and not tool_may_require_approval(
-        config,
-        "matrix_message",
-        agent_name=agent_name,
-    )
+    available = room_turn_offers(config, agent_name, "matrix_message", include_code_mode_only=False)
+    return available and not tool_may_require_approval(config, "matrix_message", agent_name=agent_name)
 
 
 def _function_available_during_call(

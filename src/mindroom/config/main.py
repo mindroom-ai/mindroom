@@ -864,6 +864,21 @@ class Config(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def validate_contact_matrix_message(self) -> Config:
+        """Keep matrix_message available outside Code Mode, including for expanded personal agents."""
+        for agent_name, agent in self.agents.items():
+            if agent.contacts is not None and any(
+                entry.name == "matrix_message" and entry.defer == "code_mode"
+                for entry in authored_tool_entries(self, agent_name)
+            ):
+                msg = (
+                    f"agents.{agent_name}.tools: contact turns require direct matrix_message access; "
+                    "override matrix_message to defer: false or defer: true on that agent."
+                )
+                raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
     def validate_shared_only_integration_assignments(self) -> Config:
         """Reject shared-only integrations on isolating scopes for static and dynamic tool assignments."""
         invalid_assignments: list[str] = []

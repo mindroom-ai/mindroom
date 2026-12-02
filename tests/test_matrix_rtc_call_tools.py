@@ -30,7 +30,7 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
-from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig, ModelPricing
+from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig, ModelPricing, ToolConfigEntry
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner, record_helper_usage
 from mindroom.history.turn_recorder import TurnRecorder
@@ -2536,8 +2536,10 @@ async def test_build_call_tools_requires_runtime_context(tmp_path: Path) -> None
 
 
 def test_matrix_message_available_during_call_needs_the_tool_without_approval() -> None:
-    """Calls hide tools that may need approval, so only an unapproved matrix_message counts."""
+    """Calls need a direct matrix_message that does not require approval."""
     config = _config()
+    assert not matrix_message_available_during_call(config, AGENT)
+    config.agents[AGENT].tools = [ToolConfigEntry(name="matrix_message", defer="code_mode")]
     assert not matrix_message_available_during_call(config, AGENT)
     config.agents[AGENT].tools = ["matrix_message"]
     assert matrix_message_available_during_call(config, AGENT)
