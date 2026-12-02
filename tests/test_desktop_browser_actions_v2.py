@@ -258,8 +258,8 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
         failed_step = failed_first.payload["failedStep"]
         assert isinstance(failed_step, dict)
         assert (failed_step["index"], failed_step["kind"]) == (0, "fill")
-        assert "read-only" in failed_step["error"]
         assert await provider.registry.tabs[target_id].page.locator("#name").input_value() == "Grace Hopper"
+        assert await provider.registry.tabs[target_id].page.locator("#locked").input_value() == ""
 
 
 @pytest.mark.asyncio
