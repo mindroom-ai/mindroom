@@ -17591,6 +17591,7 @@ Enabling background jobs reserves the function name `job`; custom and plugin too
 | `collect` | Return and acknowledge every ended job of the conversation that the caller may see. |
 
 Omit `wait_timeout` to wait until completion instead of polling: MindRoom automatically wakes the caller on a newer user message or blocker.
+`job(action="wait")` and the default job handle withhold output and mark `"access": "pending"` while MindRoom is still verifying access.
 
 Each summary contains at most 500 characters; `summary_truncated` reports whether text was clipped, while `wait` retrieves the complete stored result.
 A running job's `progress` is the last 2,000 characters a tool reported, such as the last lines of a shell command's output or what a subagent is saying and which tools it calls, each as a line such as `Calling run_shell_command (started 14:03:27 UTC)`, so you can tell how long a call has been running.
@@ -27479,7 +27480,9 @@ MINDROOM_TRUSTED_UPSTREAM_JWT_MATRIX_USER_ID_CLAIM=matrix_user_id
 | `MINDROOM_TRUSTED_UPSTREAM_EMAIL_TO_MATRIX_USER_ID_TEMPLATE` | Optional; derives the Matrix ID from the email localpart and must contain exactly one `{localpart}` placeholder |
 | `MINDROOM_TRUSTED_UPSTREAM_EMAIL_DOMAIN` | The single email domain allowed for template derivation; required with the template |
 
-MindRoom verifies the signature, expiry, issuer, audience, and every configured claim, and picks up gateway key rotation without a restart.
+MindRoom verifies the signature, expiry, issuer, audience, and every configured claim.
+It caches JWKS signing keys for 60 seconds and picks up gateway key rotation without a restart.
+A token with a new key ID (`kid`) can trigger a refresh once the 30-second cooldown after the last fetch attempt has elapsed.
 
 ## Matrix Identity
 

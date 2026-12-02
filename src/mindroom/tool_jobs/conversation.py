@@ -1,35 +1,43 @@
-"""The conversation a reply's background jobs belong to: the key a reply finds them by, and how long it waits for them."""
+"""How a reply finds its jobs, waits for approvals, and carries its turn into a continuation."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.reply_lifecycle import SOURCES_PENDING_OUTCOMES, ReplyState
 from mindroom.reply_scope import current_span
 from mindroom.tool_jobs.control import job_owns_execution
-from mindroom.tool_jobs.runtime import get_background_runtime
+from mindroom.tool_jobs.conversation_key import ConversationKey
+from mindroom.tool_jobs.legacy_source_turn import legacy_source_turn
+from mindroom.tool_jobs.runtime import SOURCE_TURN_FIELDS, SOURCE_TURN_KEY, get_background_runtime, validate_source_turn
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 
 if TYPE_CHECKING:
     from mindroom.event_journal.replies import ReplyStore
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
-@dataclass(frozen=True)
-class ConversationKey:
-    """The background work of one requester in one conversation, owned by the entity that answers there.
+def current_source_turn() -> dict[str, Any] | None:
+    """Snapshot the bound turn's provenance for a job that might continue after restart."""
+    context = get_tool_runtime_context()
+    return None if context is None else {name: getattr(context, name) for name in SOURCE_TURN_FIELDS}
 
-    That entity is an agent, or a team, which owns the work its members started.
-    """
 
-    recipient: str
-    room_id: str
-    thread_id: str | None
-    requester_id: str
-    # Work a silent schedule started is reported silently, so visible replies never hear of it, and the reverse.
-    silent: bool
+def restored_job_context(context: ToolRuntimeContext, job: BackgroundJob) -> ToolRuntimeContext:
+    """Rebind a rebuilt conversation to the source turn the job continues under."""
+    if not isinstance(job.adapter, Mapping):
+        msg = "Saved source turn adapter must be an object"
+        raise ValueError(msg)  # noqa: TRY004 - malformed saved fields share one error contract.
+    fields = (
+        validate_source_turn(job.adapter[SOURCE_TURN_KEY])
+        if SOURCE_TURN_KEY in job.adapter
+        else validate_source_turn(legacy_source_turn(job), allow_missing=True)
+    )
+    return replace(context, membership_turn_id=job.source_event_id, source_kind=job.source_kind, **fields)
 
 
 def current_approval_wait_timeout() -> float | None:

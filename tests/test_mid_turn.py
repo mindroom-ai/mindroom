@@ -53,7 +53,7 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, ResponseLifecycleCoordinator, _Conversation
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_jobs.consumption import set_consumption_storage
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.follow_ups import follow_up_envelope, follow_up_jobs
 from mindroom.tool_jobs.instances import pin_background_tool_jobs

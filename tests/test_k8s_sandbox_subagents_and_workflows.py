@@ -687,7 +687,6 @@ async def test_child_placement_reserve_scope_and_continuation_fail_closed_on_san
     await start_child_turn(
         child,
         parent_run_id="parent-run",
-        parent_delegation_id=None,
         config=cfg,
         runtime_paths=paths,
         caller_execution_identity=owner,
@@ -738,7 +737,6 @@ async def test_child_placement_reserve_scope_and_continuation_fail_closed_on_san
     await start_child_turn(
         done_child,
         parent_run_id="parent-run",
-        parent_delegation_id=None,
         config=cfg,
         runtime_paths=paths,
         caller_execution_identity=ctx_owner,

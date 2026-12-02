@@ -397,7 +397,7 @@ final class DesktopControlStore: ObservableObject {
             recovery = "Review the current request, if any, before answering it."
             return
         }
-        perform("decide_shell", parameters: decision.parameters(commandID: request.requestID), urgent: true)
+        perform("decide_shell", parameters: decision.parameters(approvalID: request.approvalID), urgent: true)
     }
 
     func grantShell(_ approval: DesktopShellAutoApproval) {

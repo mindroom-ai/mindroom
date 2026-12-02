@@ -42,7 +42,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.tool_jobs.approvals import end_tool_call_approval, prune_job_approvals
 from mindroom.tool_jobs.authorization import locally_allowed, toolkit_offered
-from mindroom.tool_jobs.conversation import ConversationKey, unheld_jobs
+from mindroom.tool_jobs.conversation import current_source_turn, restored_job_context, unheld_jobs
 from mindroom.tool_jobs.follow_ups import (
     follow_up_jobs,
     held_jobs,
@@ -55,11 +55,8 @@ from mindroom.tool_jobs.provenance import function_provenance
 from mindroom.tool_jobs.publication import JobStatePublisher
 from mindroom.tool_jobs.runtime import (
     BackgroundJob,
-    BackgroundOutcome,
-    FollowUpKey,
     JobAccessError,
     JobGrant,
-    JobSpec,
     ToolJobRuntime,
     is_workflow_node_job,
     parent_channel,
@@ -79,8 +76,10 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import EventJournalStore
+    from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_jobs.execution_authority import JobTool
     from mindroom.tool_jobs.instances import ToolJobInstance
+    from mindroom.tool_jobs.runtime import BackgroundOutcome
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -272,9 +271,9 @@ class ToolJobRuntimeCoordinator:
     _admitted_follow_ups: set[str] = field(default_factory=set, init=False)
     # Held-jobs notices this process posted, by the jobs each names; kept until one of those jobs is reported or gone.
     _sent_notices: dict[str, frozenset[str]] = field(default_factory=dict, init=False)
-    _sent_notice_revisions: dict[str, tuple[FollowUpKey, int]] = field(default_factory=dict, init=False)
+    _sent_notice_revisions: dict[str, tuple[ConversationKey, int]] = field(default_factory=dict, init=False)
     # Pure follow-up/held-notice IDs cached per candidate bucket revision so unchanged buckets skip hashing.
-    _follow_up_known: dict[FollowUpKey, tuple[int, frozenset[str]]] = field(default_factory=dict, init=False)
+    _follow_up_known: dict[ConversationKey, tuple[int, frozenset[str]]] = field(default_factory=dict, init=False)
     _follow_up_known_runtime: ToolJobRuntime | None = field(default=None, init=False)
 
     async def initialize(self) -> None:
@@ -296,6 +295,7 @@ class ToolJobRuntimeCoordinator:
                 authorize_execution=self._authorize_execution,
                 cancel=self._interrupt,
                 continues=_continues,
+                source_turn=current_source_turn,
                 reply_stopped=self._reply_stopped,
             )
         self._initialized = True
@@ -589,7 +589,7 @@ class ToolJobRuntimeCoordinator:
         await self._admit_follow_ups(self.runtime)
 
     async def _continue_stopped_jobs(self, runtime: ToolJobRuntime) -> None:
-        """Continue each subagent job a restart stopped, or end it interrupted when it cannot go on.
+        """Continue each subagent or workflow job a restart stopped, or end it when it cannot go on.
 
         One job that fails here is retried on the next pass and does not hold up the others.
         """
@@ -608,29 +608,29 @@ class ToolJobRuntimeCoordinator:
         bot = self._ready_bot(job)
         if bot is None:
             return
-        spec: JobSpec | BackgroundOutcome | str
         if isinstance(bot, str):
-            spec = bot
-        else:
-            context = self._conversation_context(bot, job)
-            if context is None:
+            logger.info("Subagent job ends instead of continuing after a restart", job_id=job.job_id, reason=bot)
+            await runtime.continue_stopped(job.job_id, None)
+            return
+        context = self._conversation_context(bot, job)
+        if context is None:
+            return
+        # The task starts in this context, so its child runs in its conversation as a reply's job does.
+        with tool_runtime_context(context):
+            try:
+                spec = await (
+                    continued_workflow_job(job) if job.kind == "workflow" else continued_subagent_job(job, runtime)
+                )
+            except DelegationPendingError:
+                # The bot of a run's agent is still starting: a later pass decides.
                 return
-            # The job's task starts in this context, so its child runs in its conversation as a reply's job does.
-            with tool_runtime_context(context):
-                try:
-                    of_run = job.kind == "workflow"
-                    spec = await (continued_workflow_job(job) if of_run else continued_subagent_job(job, runtime))
-                except DelegationPendingError:
-                    # The bot of a run's agent is still starting: a later pass decides.
-                    return
-                except Exception:
-                    logger.exception("Subagent job could not continue after a restart", job_id=job.job_id)
-                    spec = "its continuation could not be prepared"
-                if not isinstance(spec, str):
-                    await runtime.continue_stopped(job.job_id, spec)
-                    return
-        logger.info("Subagent job ends instead of continuing after a restart", job_id=job.job_id, reason=spec)
-        await runtime.continue_stopped(job.job_id, None)
+            except Exception:
+                logger.exception("Subagent job could not continue after a restart", job_id=job.job_id)
+                spec = "its continuation could not be prepared"
+            if isinstance(spec, str):
+                logger.info("Subagent job ends instead of continuing after a restart", job_id=job.job_id, reason=spec)
+                spec = None
+            await runtime.continue_stopped(job.job_id, spec)
 
     def _ready_bot(self, job: BackgroundJob) -> AgentBot | str | None:
         """Return the bot a stopped job continues under, why the job ends instead, or None while the job waits.
@@ -658,7 +658,7 @@ class ToolJobRuntimeCoordinator:
         return None
 
     def _conversation_context(self, bot: AgentBot, job: BackgroundJob) -> ToolRuntimeContext | None:
-        """Rebuild the tool context of the conversation a job belongs to, or None while its bot has no Matrix client."""
+        """Rebuild a job's turn once its bot can provide a context."""
         owner = job.owner
         if owner.room_id is None or owner.session_id is None:
             return None
@@ -676,26 +676,24 @@ class ToolJobRuntimeCoordinator:
         )
         if context is None:
             return None
-        # The job keeps the turn that started it, so a silent schedule's subagent stays silent.
-        return replace(context, membership_turn_id=job.source_event_id, source_kind=job.source_kind)
+        return restored_job_context(context, job)
 
     def _known_follow_up_ids(
         self,
         runtime: ToolJobRuntime,
-        raw_key: FollowUpKey,
         key: ConversationKey,
         revision: int,
     ) -> frozenset[str]:
-        cached = self._follow_up_known.get(raw_key)
+        cached = self._follow_up_known.get(key)
         if cached is not None and cached[0] == revision:
             return cached[1]
-        group = runtime.follow_up_candidate_jobs(raw_key)
+        group = runtime.follow_up_candidate_jobs(key)
         candidates, held = follow_up_jobs(group), held_jobs(group)
         known_ids = {next_follow_up_id(key, candidates)} if candidates else set()
         if held and not key.silent:
             known_ids.add(held_notice(key, held)[0])
         known = frozenset(known_ids)
-        self._follow_up_known[raw_key] = (revision, known)
+        self._follow_up_known[key] = (revision, known)
         return known
 
     async def _admit_follow_ups(self, runtime: ToolJobRuntime) -> None:
@@ -710,17 +708,17 @@ class ToolJobRuntimeCoordinator:
             self._follow_up_known_runtime = runtime
         due: set[str] = set()
         blocker_keys = runtime.blocker_follow_up_candidate_keys()
-        ended_follow_ups: dict[FollowUpKey, str] = {}
+        ended_follow_ups: dict[ConversationKey, str] = {}
         holds: dict[str, dict[str, bool]] = {}
         revisions = runtime.follow_up_candidate_revisions()
-        for raw_key in sorted(revisions, key=lambda raw: _key_order(ConversationKey(*raw))):
-            key, revision = ConversationKey(*raw_key), revisions[raw_key]
+        for key in sorted(revisions, key=_key_order):
+            revision = revisions[key]
             # Jobs an admitted follow-up or a sent notice already reports need no access check again.
-            known = self._known_follow_up_ids(runtime, raw_key, key, revision)
+            known = self._known_follow_up_ids(runtime, key, revision)
             if not known or all(item in self._admitted_follow_ups or item in self._sent_notices for item in known):
                 due |= known
                 if admitted := known & self._admitted_follow_ups:
-                    ended_follow_ups[raw_key] = next(iter(admitted))
+                    ended_follow_ups[key] = next(iter(admitted))
                 continue
             # The jobs the requester may still access decide between a follow-up and a notice of jobs the limit holds.
             ended = await runtime.ended_jobs(key, include_cancelled=False)
@@ -732,9 +730,9 @@ class ToolJobRuntimeCoordinator:
                 if follow_up_id not in self._admitted_follow_ups:
                     await bot.admit_job_follow_up(key, follow_up_id)
                     self._admitted_follow_ups.add(follow_up_id)
-                    blocker_keys.discard(raw_key)
+                    blocker_keys.discard(key)
                 due.add(follow_up_id)
-                ended_follow_ups[raw_key] = follow_up_id
+                ended_follow_ups[key] = follow_up_id
             elif not key.silent and (held := held_jobs(ended)) and bot.client is not None:
                 notice_id, text = held_notice(key, held)
                 if notice_id in self._sent_notices or await _post_held_notice(
@@ -750,7 +748,7 @@ class ToolJobRuntimeCoordinator:
                     ),
                 ):
                     self._sent_notices[notice_id] = frozenset(job.job_id for job in held)
-                    self._sent_notice_revisions[notice_id] = (raw_key, revision)
+                    self._sent_notice_revisions[notice_id] = (key, revision)
         await self._admit_blocker_follow_ups(runtime, blocker_keys, ended_follow_ups)
         # Forget follow-ups whose jobs were reported since, so a long-running process does not keep them all.
         self._admitted_follow_ups &= due
@@ -761,18 +759,17 @@ class ToolJobRuntimeCoordinator:
     async def _admit_blocker_follow_ups(
         self,
         runtime: ToolJobRuntime,
-        keys: set[FollowUpKey],
-        ended_follow_ups: dict[FollowUpKey, str],
+        keys: set[ConversationKey],
+        ended_follow_ups: dict[ConversationKey, str],
     ) -> None:
-        for raw_key in keys:
-            key = ConversationKey(*raw_key)
+        for key in keys:
             bot = self.bot_provider(key.recipient)
             if bot is None or bot.has_active_response_for_target(
                 MessageTarget.resolve(key.room_id, key.thread_id, None),
             ):
                 continue
             principal = bot.journal_principal()
-            if (ended_id := ended_follow_ups.get(raw_key)) is not None and await principal.is_pending(ended_id):
+            if (ended_id := ended_follow_ups.get(key)) is not None and await principal.is_pending(ended_id):
                 continue
             active = await runtime.wakeable_blocker_jobs(key)
             jobs = follow_up_jobs(await unheld_jobs(active, principal.replies))
@@ -781,7 +778,7 @@ class ToolJobRuntimeCoordinator:
                 for job in jobs:
                     await runtime.mark_blocker_woke(job.job_id, latest_blocker_seq(parent_channel(job)))
 
-    def _prune_sent_notices(self, runtime: ToolJobRuntime, remaining: dict[FollowUpKey, int]) -> None:
+    def _prune_sent_notices(self, runtime: ToolJobRuntime, remaining: dict[ConversationKey, int]) -> None:
         stale: list[str] = []
         for notice_id, ids in self._sent_notices.items():
             meta = self._sent_notice_revisions.get(notice_id)
