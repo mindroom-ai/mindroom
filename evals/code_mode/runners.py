@@ -8,7 +8,6 @@ import asyncio
 import json
 import os
 import re
-import shutil
 import signal
 import socket
 import sys
@@ -46,6 +45,7 @@ if TYPE_CHECKING:
     from .ops_mcp_server import AuditEntry, JSONObject
 
 ROOT = Path(__file__).resolve().parents[2]
+_CHECKOUT_IMPORT_PATH = (str(ROOT), str(ROOT / "src"))
 OPS = Path(__file__).with_name("ops_mcp_server.py").resolve()
 SCRATCH_PREFIX = "mindroom-code-mode-eval-"
 MINDROOM_ARMS = ("mindroom_monty", "mindroom_monty_only", "mindroom_minimal", "mindroom_cli", "mindroom_direct")
@@ -190,7 +190,7 @@ def _isolated_process_options(directory: Path, cwd: Path | None = None) -> dict[
         TMPDIR=str(directory),
         MINDROOM_NO_AUTO_INSTALL_TOOLS="1",
         PYTHONDONTWRITEBYTECODE="1",
-        PYTHONPATH=os.pathsep.join((str(ROOT), str(ROOT / "src"))),
+        PYTHONPATH=os.pathsep.join(_CHECKOUT_IMPORT_PATH),
     )
     return {
         "cwd": cwd or directory,
@@ -298,22 +298,31 @@ async def _cli_server(enabled: bool) -> AsyncIterator[TurnToolRegistry | None]:
             await serving
 
 
-def _install_cli_recorder(directory: Path, path: str) -> Path:
-    real_cli = shutil.which("mindroom-agent", path=path)
-    if real_cli is None:
-        msg = "mindroom-agent executable not found on PATH"
-        raise FileNotFoundError(msg)
+def _install_cli_recorder(directory: Path) -> Path:
     cli_log = directory / "cli_calls.jsonl"
     shim = directory / "bin" / "mindroom-agent"
     shim.parent.mkdir(mode=0o700)
     shim.write_text(
         f"#!{sys.executable}\n"
-        "import json, os, sys\n"
-        f"real_cli = {str(Path(real_cli).absolute())!r}\n"
+        "import json, os, sys, traceback\n"
+        f"sys.path[:0] = {_CHECKOUT_IMPORT_PATH!r}\n"
+        f"os.environ['PYTHONPATH'] = {os.pathsep.join(_CHECKOUT_IMPORT_PATH)!r}\n"
+        "sys.argv[0] = 'mindroom-agent'\n"
         f"entry = dict(argv=sys.argv[1:], call_id=os.environ.get({_CLI_SHELL_CALL_ID!r}))\n"
-        f"with open({str(cli_log.absolute())!r}, 'ab', buffering=0) as log:\n"
-        "    log.write((json.dumps(entry) + '\\n').encode())\n"
-        "os.execv(real_cli, [real_cli, *sys.argv[1:]])\n",
+        "rc = 1\n"
+        "try:\n"
+        "    from mindroom.agent_cli.main import main\n"
+        "    rc = main()\n"
+        "except SystemExit as exc:\n"
+        "    rc = int(exc.code or 0) if exc.code is None or isinstance(exc.code, int) else 1\n"
+        "    raise\n"
+        "except BaseException:\n"
+        "    traceback.print_exc()\n"
+        "finally:\n"
+        "    entry['returncode'] = rc\n"
+        f"    with open({str(cli_log.absolute())!r}, 'ab', buffering=0) as log:\n"
+        "        log.write((json.dumps(entry) + '\\n').encode())\n"
+        "sys.exit(rc)\n",
         encoding="utf-8",
     )
     shim.chmod(0o700)
@@ -366,6 +375,7 @@ def _cli_metrics(result: RunResult, cli_log: Path | None) -> set[str]:
             result.help_calls += 1
         else:
             result.code_mode_calls += 1
+            result.script_errors += entry["returncode"] != 0
             if entry["call_id"] is not None:
                 script_calls.add(entry["call_id"])
     return script_calls
@@ -434,13 +444,13 @@ def _mindroom_tool_metrics(result: RunResult, tools: list[ToolExecution], cli_sc
         nested_errors: Counter[str] = Counter()
         if tool.tool_name == "code_mode":
             result.code_mode_calls += 1
+            result.script_errors += bool(tool.is_error)
             # Include guest-side schema/lookup failures which never reached the MCP server. The generated
             # summary is the last paragraph; an abridged large summary is supplemented by the server audit.
             summary = (tool.result or "").rsplit("\n\n", 1)[-1]
             if summary.startswith("Tool calls: "):
                 for name, count in re.findall(r"(?:\(|, )([\w.:-]+) failed x(\d+)(?=[,)])", summary):
                     nested_errors[name] += int(count)
-        result.script_errors += bool(script and tool.is_error)
         preview = (tool.result or "")[:600] if (tool.is_error or script) else ""
         result.call_trace.append(
             {
@@ -528,7 +538,7 @@ def _mindroom_paths(directory: Path, *, cli: bool) -> tuple[RuntimePaths, Path |
     cli_log = None
     if cli:
         path = runtime_vars.get("PATH", os.defpath)
-        cli_log = _install_cli_recorder(directory, path)
+        cli_log = _install_cli_recorder(directory)
         runtime_vars["PATH"] = os.pathsep.join((str(directory / "bin"), path))
     runtime_vars.update(
         MATRIX_HOMESERVER="https://example.test",

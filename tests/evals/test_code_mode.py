@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import hashlib
 import json
 import os
 import re
+import shlex
+import shutil
 import signal
 import sys
 from contextlib import asynccontextmanager, suppress
@@ -550,6 +553,24 @@ def test_cli_requires_models_for_live_run(monkeypatch: pytest.MonkeyPatch, capsy
     assert "--models is required" in err
 
 
+def test_binary_resolves_dot_slash_relative_to_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit paths must never fall back to PATH or follow a venv's Python symlink."""
+    tmp_path = tmp_path.resolve()
+    path_bin = tmp_path / "bin"
+    path_bin.mkdir()
+    path_python = path_bin / "python"
+    path_python.touch(mode=0o700)
+    local_python = tmp_path / "python"
+    local_python.symlink_to(path_python)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(path_bin))
+    parser = argparse.ArgumentParser()
+    assert run._binary("./python", parser) == str(local_python)
+    local_python.unlink()
+    with pytest.raises(SystemExit, match="2"):
+        run._binary("./python", parser)
+
+
 def test_cli_defaults_seeds_and_reports(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -767,7 +788,8 @@ def test_correct_answer_cannot_pass_without_mcp_state(tmp_path: Path) -> None:
 
 
 _MONTY_CODE = 'print(tool("mcp_ops.ops_list_nodes")["items"][0]["node_id"])'
-_CLI_COMMAND = f"mindroom-agent python -c '{_MONTY_CODE}'"
+_CLI_CODE = f'from mindroom.agent_cli import main; print(main.__file__, end=" "); {_MONTY_CODE}'
+_CLI_COMMAND = f"mindroom-agent python -c {shlex.quote(_CLI_CODE)}"
 
 
 @dataclass
@@ -825,11 +847,10 @@ class _WireProvider(PlainRequestSizing):
 
 @pytest.fixture
 def offline_cli_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Use the installed CLI and no live credentials; keep shell output in test scratch."""
+    """Use no live credentials and keep shell output in test scratch."""
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("TMPDIR", str(tmp_path))
-    monkeypatch.setenv("PATH", str(Path(sys.executable).parent), prepend=os.pathsep)
 
 
 @pytest.mark.asyncio
@@ -846,7 +867,7 @@ def offline_cli_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         pytest.param(
             "mindroom_cli",
             "run_shell_command",
-            {"args": ["mindroom-agent", "python", "-c", _MONTY_CODE, "--help"]},
+            {"args": ["mindroom-agent", "python", "-c", _CLI_CODE, "--help"]},
             0,
             id="cli-argv",
         ),
@@ -856,7 +877,7 @@ def offline_cli_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
             {
                 "args": 'printf "%s\\n" "mindroom-agent python -c not-executed"; '
                 "mindroom-agent python --help; mindroom-agent python --max-output=500 -h; "
-                f"cli=mindroom-agent; \"$cli\" python -c '{_MONTY_CODE}'",
+                f'cli=mindroom-agent; "$cli" python -c {shlex.quote(_CLI_CODE)}',
             },
             2,
             id="cli-actual-launches",
@@ -876,6 +897,15 @@ async def test_mindroom_wire(
     if arm.startswith("mindroom_monty"):
         pytest.importorskip("pydantic_monty")
     provider = _WireProvider(arm, tool, arguments)
+    if arm in runners.CLI_ARMS:
+        path = os.pathsep.join(
+            part
+            for part in os.environ.get("PATH", os.defpath).split(os.pathsep)
+            if part and Path(part) != Path(sys.executable).parent and not shutil.which("mindroom-agent", path=part)
+        )
+        monkeypatch.setenv("PATH", path)
+        assert shutil.which("mindroom-agent") is None
+        provider.tool_response_fragment = f"{ROOT / 'src/mindroom/agent_cli/main.py'} node-01"
     monkeypatch.setattr(ai.provider_registry, "build_model_provider", lambda *_args, **_kwargs: provider)
     result = await run_single_mindroom(RunSpec("catalog_discovery", arm, "offline", timeout_s=15), tmp_path)
     assert result.passed, result.error or result.answer_notes
@@ -888,6 +918,32 @@ async def test_mindroom_wire(
     assert agent_call["is_script"] == (arm != "mindroom_direct")
     assert result.unexpected_tool_errors == 0
     assert [e["tool"] for e in result.call_trace if e["source"] == "mcp_server"] == ["list_nodes"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arm", "tool", "arg"),
+    [("mindroom_cli", "run_shell_command", "args"), ("mindroom_minimal", "bash", "command")],
+)
+@pytest.mark.usefixtures("offline_cli_environment")
+async def test_mindroom_counts_each_cli_script_exit(
+    arm: str,
+    tool: str,
+    arg: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A successful final command must not hide an earlier script failure in the same shell call."""
+    failure = shlex.quote('raise ValueError("failed")')
+    command = f'mindroom-agent python -c {failure}; [ "$?" -eq 1 ] && {_CLI_COMMAND}'
+    provider = _WireProvider(arm, tool, {arg: command})
+    monkeypatch.setattr(ai.provider_registry, "build_model_provider", lambda *_args, **_kwargs: provider)
+    result = await run_single_mindroom(RunSpec("catalog_discovery", arm, "offline", timeout_s=15), tmp_path)
+    assert result.passed, result.error or result.answer_notes
+    assert result.code_mode_calls == 2
+    assert result.script_errors == 1
+    entries = [json.loads(line) for line in (tmp_path / "cli_calls.jsonl").read_text().splitlines()]
+    assert [entry["returncode"] for entry in entries] == [1, 0]
 
 
 @pytest.mark.asyncio
@@ -1004,14 +1060,18 @@ def test_mindroom_metrics_replaces_prior_snapshot(tmp_path: Path, tool_args: obj
     cli_log = tmp_path / "cli_calls.jsonl"
     cli_log.write_text(
         "".join(
-            json.dumps({"argv": argv, "call_id": "sample"}) + "\n"
-            for argv in (["tools", "list"], ["python", "--max-output", "500", "--help"], ["python", "-c", _MONTY_CODE])
+            json.dumps({"argv": argv, "call_id": "sample", "returncode": rc}) + "\n"
+            for argv, rc in (
+                (["tools", "list"], 0),
+                (["python", "--max-output", "500", "--help"], 0),
+                (["python", "-c", _MONTY_CODE], 0),
+            )
         ),
     )
     runners._mindroom_metrics(result, None, [record], metadata, cli_log)
     saved = asdict(result)
     assert (result.code_mode_calls, result.help_calls) == (1, 1)
-    assert (result.top_level_tool_calls, result.script_errors) == (1, 1)
+    assert (result.top_level_tool_calls, result.script_errors) == (1, 0)
     assert result.call_trace[0]["arguments"] == tool_args
     assert result.call_trace[0]["is_error"]
     runners._mindroom_metrics(result, None, [record], metadata, cli_log)

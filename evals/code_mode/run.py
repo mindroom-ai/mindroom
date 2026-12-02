@@ -33,10 +33,11 @@ def _selection(raw: str, name: str, parser: argparse.ArgumentParser, choices: Co
     return values
 
 
-def _binary(path: str, parser: argparse.ArgumentParser) -> str:
-    found = shutil.which(str(Path(path).expanduser()))
+def _binary(raw: str, parser: argparse.ArgumentParser) -> str:
+    explicit = os.sep in raw or (os.altsep and os.altsep in raw)
+    found = shutil.which(str(Path(raw).expanduser().absolute()) if explicit else raw)
     if found is None:
-        parser.error(f"executable not found: {path}")
+        parser.error(f"executable not found: {raw}")
     # Keep the venv's Python symlink; resolving it would run the base interpreter instead.
     return str(Path(found).absolute())
 
