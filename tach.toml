@@ -19205,7 +19205,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.router.route_event"
-depends_on = ["mindroom.constants", "mindroom.matrix.identity"]
+depends_on = ["mindroom.constants", "mindroom.event_sources", "mindroom.matrix.identity"]
 visibility = ["mindroom.router.relay", "mindroom.journal_dispatch", "mindroom.matrix.journal_ingress"]
 
 [[modules]]
