@@ -1631,3 +1631,150 @@ async def test_profile_mode_stale_playwright_cache_falls_back_to_cached_or_syste
     await explicit_provider.execute("start", {})
     assert explicit_manager.launch_calls[0]["executable_path"] == str(explicit_binary.resolve())
     await explicit_provider.close()
+
+
+@pytest.mark.asyncio
+async def test_local_browser_loopback_blocked_guidance_and_profile_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Fail-closed default gives actionable guidance on loopback URLs; allow_loopback opens loopback without LAN."""
+    _patch_fake_dns(
+        monkeypatch,
+        {"localhost": "127.0.0.1", "app.localhost": "127.0.0.1", "rebind.example.test": "127.0.0.1"},
+    )
+
+    strict_ctx = _FakeContext([_FakePage(url="about:blank")])
+    monkeypatch.setattr(
+        "mindroom.desktop.local_browser._async_playwright",
+        lambda: _FakePlaywrightManager(profile_context=strict_ctx),
+    )
+    strict = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path / "strict-loopback", headless=True)
+    assert browser_provider_capabilities(strict)["allow_loopback"] is False
+    for loopback_url in (
+        "http://localhost:3000/app",
+        "http://app.localhost:5173/",
+        "http://127.0.0.1:8080/admin",
+        "http://[::1]:3000/",
+    ):
+        with pytest.raises(PlaywrightBrowserError) as loopback_err:
+            await strict.execute("open", {"targetUrl": loopback_url})
+        assert "Allow localhost & loopback" in str(loopback_err.value)
+        assert "Settings -> This Mac -> Browser Control" in str(loopback_err.value)
+        assert "browser.allow_loopback: true" in str(loopback_err.value)
+        assert "restart the desktop bridge" in str(loopback_err.value)
+    for non_loopback_blocked in (
+        "file:///etc/passwd",
+        "http://10.0.0.1/internal",
+        "http://169.254.169.254/latest/meta-data",
+        "http://rebind.example.test/steal",
+    ):
+        with pytest.raises(PlaywrightBrowserError) as non_loopback_err:
+            await strict.execute("open", {"targetUrl": non_loopback_blocked})
+        assert "browser.allow_loopback" not in str(non_loopback_err.value)
+    await strict.close()
+
+    loopback_ctx = _FakeContext([_FakePage(url="about:blank")])
+    monkeypatch.setattr(
+        "mindroom.desktop.local_browser._async_playwright",
+        lambda: _FakePlaywrightManager(profile_context=loopback_ctx),
+    )
+    loopback_profile = build_desktop_browser_provider(
+        NativeBrowserConfig(enabled=True, mode="profile", allow_loopback=True),
+        output_dir=tmp_path / "loopback-profile",
+    )
+    assert isinstance(loopback_profile, LocalPlaywrightDesktopBrowser)
+    assert browser_provider_capabilities(loopback_profile)["allow_loopback"] is True
+    assert (await loopback_profile.execute("open", {"targetUrl": "http://127.0.0.1:3000/dev"})).payload[
+        "url"
+    ] == "http://127.0.0.1:3000/dev"
+    assert (await loopback_profile.execute("open", {"targetUrl": "http://app.localhost:5173/"})).payload[
+        "url"
+    ] == "http://app.localhost:5173/"
+    assert loopback_profile._destination_proxy is not None
+    assert (
+        loopback_profile._destination_proxy._allow_loopback,
+        loopback_profile._destination_proxy._allow_private_networks,
+    ) == (True, False)
+    for still_blocked in (
+        "http://10.0.0.1/lan",
+        "http://169.254.169.254/latest/meta-data",
+        "http://rebind.example.test/steal",
+        "file:///etc/passwd",
+    ):
+        with pytest.raises(PlaywrightBrowserError):
+            await loopback_profile.execute("navigate", {"targetUrl": still_blocked})
+
+    route_handler = loopback_ctx.routes[0][1]
+    allowed_route = SimpleNamespace(
+        request=SimpleNamespace(url="http://localhost:5173/bundle.js"),
+        abort=AsyncMock(),
+        continue_=AsyncMock(),
+    )
+    await route_handler(allowed_route)
+    allowed_route.continue_.assert_awaited_once()
+    blocked_route = SimpleNamespace(
+        request=SimpleNamespace(url="http://10.0.0.1/secret.js"),
+        abort=AsyncMock(),
+        continue_=AsyncMock(),
+    )
+    await route_handler(blocked_route)
+    blocked_route.abort.assert_awaited_once_with("blockedbyclient")
+    await loopback_profile.close()
+
+
+@pytest.mark.asyncio
+async def test_local_browser_cdp_allow_loopback_guards_http_and_websocket(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """CDP mode with allow_loopback=True permits loopback HTTP/WS while blocking DNS rebinding, LAN, and metadata."""
+    _patch_fake_dns(
+        monkeypatch,
+        {"localhost": "127.0.0.1", "rebind.example.test": "127.0.0.1", "lan.example.test": "10.0.0.5"},
+    )
+    _patch_cdp_version_response(
+        monkeypatch,
+        httpx.Response(200, json={"webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/loopback"}),
+    )
+    cdp_context = _FakeContext()
+    monkeypatch.setattr(
+        "mindroom.desktop.local_browser._async_playwright",
+        lambda: _FakePlaywrightManager(cdp_browser=_FakeBrowser([cdp_context])),
+    )
+    cdp_loopback = build_desktop_browser_provider(
+        NativeBrowserConfig(enabled=True, mode="cdp", cdp_url="http://127.0.0.1:9222", allow_loopback=True),
+        output_dir=tmp_path / "loopback-cdp",
+    )
+    assert isinstance(cdp_loopback, LocalPlaywrightDesktopBrowser)
+    await cdp_loopback.execute("open", {"targetUrl": "http://localhost:3000/app"})
+    http_guard, ws_guard = cdp_context.pages[-1].routes[0][1], cdp_context.pages[-1].ws_routes[0][1]
+
+    for url, expect_allowed in (
+        ("http://127.0.0.1:3000/api", True),
+        ("http://rebind.example.test/steal", False),
+        ("http://lan.example.test/api", False),
+        ("http://169.254.169.254/latest/meta-data", False),
+    ):
+        route = SimpleNamespace(request=SimpleNamespace(url=url), abort=AsyncMock(), continue_=AsyncMock())
+        await http_guard(route)
+        (
+            route.continue_.assert_awaited_once()
+            if expect_allowed
+            else route.abort.assert_awaited_once_with("blockedbyclient")
+        )
+
+    for ws_url, expect_allowed in (
+        ("ws://127.0.0.1:3000/hmr", True),
+        ("ws://rebind.example.test/steal", False),
+        ("ws://lan.example.test/stream", False),
+        ("ws://169.254.169.254/latest", False),
+    ):
+        ws_route = SimpleNamespace(url=ws_url, close=AsyncMock(), connect_to_server=Mock())
+        await ws_guard(ws_route)
+        (
+            ws_route.connect_to_server.assert_called_once_with()
+            if expect_allowed
+            else ws_route.close.assert_awaited_once_with(code=1008, reason="Destination blocked")
+        )
+    await cdp_loopback.close()

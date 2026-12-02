@@ -58,7 +58,7 @@ from mindroom.path_confinement import (
     resolve_path_within_root,
 )
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
-from mindroom.server_fetch_url import validate_server_fetch_url
+from mindroom.server_fetch_url import is_loopback_url_target, validate_server_fetch_url
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.media_attachments import finalize_tool_media
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
@@ -366,6 +366,22 @@ async def _host_call_within_time_limit[T](action: str, call: Awaitable[T]) -> T:
         raise HostCallTimeLimitError(msg) from None
 
 
+def _validate_desktop_browser_url(
+    url: str,
+    *,
+    allow_private_networks: bool,
+    stable_targeting: bool | None,
+) -> str:
+    """Validate a desktop browser URL on the server, deferring loopback policy only to stable-targeted bridges."""
+    allow_loopback = stable_targeting is True
+    return validate_server_fetch_url(
+        url,
+        allow_private_networks=allow_private_networks,
+        allow_loopback=allow_loopback,
+        resolve_hostnames=not (allow_loopback and is_loopback_url_target(url)),
+    )
+
+
 def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
     action: str,
     *,
@@ -441,14 +457,24 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
         if normalized_url is None:
             msg = "targetUrl required for action=open"
             raise ValueError(msg)
-        return {"targetUrl": validate_server_fetch_url(normalized_url, allow_private_networks=allow_private_networks)}
+        return {
+            "targetUrl": _validate_desktop_browser_url(
+                normalized_url,
+                allow_private_networks=allow_private_networks,
+                stable_targeting=stable_targeting,
+            ),
+        }
     if action == "navigate":
         normalized_url = _clean_str(target_url)
         if normalized_url is None:
             msg = "targetUrl required for action=navigate"
             raise ValueError(msg)
         parameters: dict[str, object] = {
-            "targetUrl": validate_server_fetch_url(normalized_url, allow_private_networks=allow_private_networks),
+            "targetUrl": _validate_desktop_browser_url(
+                normalized_url,
+                allow_private_networks=allow_private_networks,
+                stable_targeting=stable_targeting,
+            ),
         }
         if normalized_target_id is not None:
             parameters["targetId"] = normalized_target_id
@@ -1349,6 +1375,7 @@ class BrowserTools(Toolkit):
         device_key = (target.user_id, target.device_id, target.ed25519)
         cached_entry = self._desktop_stable_targeting.get(device_key)
         known_stable: bool | None = cached_entry[0] if cached_entry is not None else None
+        normalized_target_url = _clean_str(target_url) if action in {"open", "navigate"} else None
         needs_stable = (
             action not in SUPPORTED_BROWSER_ACTIONS
             or _clean_str(target_id) is not None
@@ -1357,7 +1384,8 @@ class BrowserTools(Toolkit):
                 for value in (compact, diff, input_ref, interactive, limit, mode, refs, snapshot_format, timeout_ms)
             )
         )
-        probe_stable = needs_stable or (action == "snapshot" and interactive is False)
+        needs_loopback_probe = normalized_target_url is not None and is_loopback_url_target(normalized_target_url)
+        probe_stable = needs_stable or needs_loopback_probe or (action == "snapshot" and interactive is False)
         # Validate arguments and URLs before any Matrix round trip (including capability probes).
         precheck_stable = True if probe_stable else known_stable
         parameters = await run_browser_tool_url_check(
@@ -1401,7 +1429,8 @@ class BrowserTools(Toolkit):
                 agent_name=agent_name,
             )
             if known_stable is False:
-                parameters = _desktop_browser_parameters(
+                parameters = await run_browser_tool_url_check(
+                    _desktop_browser_parameters,
                     action,
                     stable_targeting=False,
                     target_url=target_url,

@@ -1678,6 +1678,65 @@ def test_per_app_guidance_hint_returns_concise_hints_for_supported_apps() -> Non
     assert per_app_guidance_hint("com.apple.TextEdit") is None
 
 
+def test_per_app_guidance_hint_covers_expanded_macos_app_families() -> None:
+    """Expanded per-app hints cover common macOS app families with concise single-line shared guidance."""
+    shared_families: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+        "messaging": (
+            ("com.apple.MobileSMS", "com.hnc.Discord", "ru.keepcoder.Telegram", "net.whatsapp.WhatsApp"),
+            ("Return/Enter", "confirm"),
+        ),
+        "mail": (
+            ("com.apple.mail", "com.microsoft.Outlook"),
+            ("Send", "Cmd+Shift+D"),
+        ),
+        "terminal": (
+            ("com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable"),
+            ("shell tool", "destructive"),
+        ),
+        "editor": (
+            ("com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92"),
+            ("file/shell", "Cmd+Shift+P"),
+        ),
+        "document_deck": (
+            ("com.apple.iWork.Pages", "com.apple.iWork.Keynote"),
+            ("canvas", "screenshot"),
+        ),
+        "browser": (
+            ("com.apple.Safari", "org.mozilla.firefox"),
+            ("non-Chromium", "desktop browser target", "Cmd+L"),
+        ),
+        "workspace": (
+            ("md.obsidian", "com.linear"),
+            ("AX", "Cmd+K"),
+        ),
+    }
+    for app_ids, expected_terms in shared_families.values():
+        hints = [per_app_guidance_hint(app_id) for app_id in app_ids]
+        assert all(hint is not None and "\n" not in hint for hint in hints)
+        assert len(set(hints)) == 1
+        shared_hint = hints[0]
+        assert shared_hint is not None
+        for term in expected_terms:
+            assert term in shared_hint
+
+    individual_apps = {
+        "com.microsoft.Excel": ("cell", "Return or Tab"),
+        "com.apple.Notes": ("note body", "Return"),
+        "com.apple.iCal": ("date", "confirm"),
+        "com.apple.Preview": ("file tools", "screenshot"),
+        "com.figma.Desktop": ("screenshot", "AX"),
+        "com.apple.systempreferences": ("search", "confirm"),
+    }
+    for app_id, expected_terms in individual_apps.items():
+        hint = per_app_guidance_hint(app_id)
+        assert hint is not None
+        assert "\n" not in hint
+        for term in expected_terms:
+            assert term in hint
+
+    assert per_app_guidance_hint("com.apple.TextEdit") is None
+
+
 @pytest.mark.asyncio
 async def test_bridge_injects_per_app_hint_once_on_first_get_app_state_per_session(
     monkeypatch: pytest.MonkeyPatch,
