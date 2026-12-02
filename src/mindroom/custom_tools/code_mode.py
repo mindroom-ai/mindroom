@@ -320,10 +320,7 @@ def _compact_schema(schema: object) -> object:
         return schema
     compact = {}
     for key, value in schema.items():
-        # Explicit additionalProperties can mark keys as evaluated even though it accepts every value.
-        if key == "title" or (
-            key == "additionalProperties" and value is True and "unevaluatedProperties" not in schema
-        ):
+        if key == "title":
             continue
         if key in _NAMED_SUBSCHEMAS and isinstance(value, dict):
             compact[key] = {name: _compact_schema(subschema) for name, subschema in value.items()}
@@ -357,7 +354,7 @@ def _guest_definition(binding: PreparedAgentToolBinding, *, include_instructions
         result["instructions"] = list(binding.instructions)
     if function.output_schema is not None:
         output_schema = _compact_schema(function.output_schema)
-        if output_schema not in ({"type": "object"}, {}):
+        if output_schema not in ({"type": "object", "additionalProperties": True}, {"type": "object"}, {}):
             result["output_schema"] = output_schema
     if function.returns is not None:
         result["returns"] = function.returns
@@ -821,7 +818,7 @@ async def _run_cell(
         else:
             error = await calls.script_error(exc)
             if not worker_failed:
-                notice = "Note: This cell errored, so its variables and imports were not saved"
+                notice = "Note: Variables and imports from this call were not saved"
                 notice += "; the previous namespace was retained." if had_snapshot else "."
     return calls.outcome(
         value,

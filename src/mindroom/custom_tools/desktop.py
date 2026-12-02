@@ -673,7 +673,7 @@ class DesktopTools(Toolkit):
                     "desktop",
                     "error",
                     action=action,
-                    message=str(exc),
+                    message=exc.guest_message,
                     request_id=exc.request_id,
                     action_outcome=exc.action_outcome,
                     recovery_action="request_status" if exc.request_id is not None else None,

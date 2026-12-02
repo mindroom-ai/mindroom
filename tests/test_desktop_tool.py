@@ -33,6 +33,7 @@ from mindroom.desktop.credentials import (
 from mindroom.desktop.media import DesktopMediaError
 from mindroom.desktop.protocol import DesktopResponse, EncryptedDesktopMedia
 from mindroom.event_journal import ApprovalCall
+from mindroom.matrix.olm_to_device import OlmToDeviceError
 from mindroom.tool_jobs.authorization import locally_allowed
 from mindroom.tool_system import agent_tools as agent_tools_module
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -828,6 +829,26 @@ def _route_desktop_requests(monkeypatch: pytest.MonkeyPatch, *responses: Desktop
     monkeypatch.setattr("mindroom.custom_tools.desktop.desktop_response_router", lambda _client: router)
     monkeypatch.setattr("mindroom.custom_tools.desktop_shell.desktop_response_router", lambda _client: router)
     return request
+
+
+@pytest.mark.asyncio
+async def test_desktop_read_uses_guest_safe_delivery_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tool exposes recovery details but not the Matrix transport diagnostic."""
+    transport_detail = "private Matrix transport diagnostic"
+    guest_message = "Desktop delivery failed. The action outcome is unknown; do not repeat automatically."
+    error = DesktopRequestError(transport_detail, request_id="original-request", guest_message=guest_message)
+    error.__cause__ = OlmToDeviceError(transport_detail)
+    _route_desktop_requests(monkeypatch).side_effect = error
+
+    result = await _configured_tool(monkeypatch).desktop_read(action="status")
+
+    payload = json.loads(result.content)
+    assert payload["status"] == "error"
+    assert payload["message"] == guest_message
+    assert payload["request_id"] == "original-request"
+    assert payload["action_outcome"] == "unknown"
+    assert payload["recovery_action"] == "request_status"
+    assert transport_detail not in result.content
 
 
 def _shell_result(**fields: object) -> dict[str, object]:

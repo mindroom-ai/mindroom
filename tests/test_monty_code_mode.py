@@ -34,7 +34,6 @@ from mindroom.config.main import Config
 from mindroom.config.models import ToolConfigEntry
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, resolve_runtime_paths
 from mindroom.custom_tools import code_mode
-from mindroom.custom_tools.browser import BrowserTools
 from mindroom.custom_tools.code_mode import _SESSION, CodeModeTools
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
@@ -908,7 +907,11 @@ async def test_describe_tool_compact_schemas_are_display_only(authority: Detache
         key: {"title": number} for key in ("$defs", "definitions", "patternProperties", "dependentSchemas")
     }
     literal = {"title": "literal data", "additionalProperties": True}
-    evaluated = {"type": "object", "additionalProperties": True, "unevaluatedProperties": False}
+    evaluated = {
+        "type": "object",
+        "allOf": [{"additionalProperties": True}],
+        "unevaluatedProperties": False,
+    }
     parameters = {
         "type": "object",
         "title": "Arguments",
@@ -945,6 +948,7 @@ async def test_describe_tool_compact_schemas_are_display_only(authority: Detache
     assert total_desc["output_schema"] == {"type": "object", "properties": {"title": {"type": "integer"}}}
     assert total_desc["parameters"] == {
         "type": "object",
+        "additionalProperties": True,
         "properties": {
             "title": {"type": ["string", "null"], "minLength": 1, "default": None},
             "mixed": {"type": ["integer", "boolean", "null"]},
@@ -1171,6 +1175,9 @@ async def test_guest_browser_keeps_file_access_errors_opaque(
     tmp_path: Path,
 ) -> None:
     """Browser argument help is guest-visible, but a missing file's resolved host path is not."""
+    pytest.importorskip("playwright")
+    from mindroom.custom_tools.browser import BrowserTools  # noqa: PLC0415 - optional browser extra
+
     browser = BrowserTools(authority.runtime_paths, tool_output_workspace_root=tmp_path)
     with pytest.raises(ValueError, match="must be an existing file inside the agent workspace") as caught:
         await browser.browser_control(action="open", paths=["missing.html"])
@@ -2008,7 +2015,9 @@ async def test_saturated_sandbox_slots_report_busy_without_tool_failure(
     monkeypatch.setattr(monty_runtime, "_MAX_PARALLEL_RUNS", 1)
     async with monty_runtime._sandbox_slots(), asyncio.timeout(5):
         _, record = await _run(_script("1"), authority)
-    assert _result(record, error=True).splitlines()[0] == "Code Mode is busy; try again shortly."
+    result = _result(record, error=True)
+    assert result.splitlines()[0] == "Code Mode is busy; try again shortly."
+    assert "Note: Variables and imports from this call were not saved." in result
     assert record.failing_tools == {}
 
 
@@ -2356,7 +2365,7 @@ async def test_large_partial_output_keeps_one_line_memory_error(authority: Detac
     assert error.startswith("MemoryError:")
     assert stdout.startswith("log")
     assert stdout.endswith("... (truncated)")
-    assert notice == "Note: This cell errored, so its variables and imports were not saved."
+    assert notice == "Note: Variables and imports from this call were not saved."
     assert summary.startswith("Tool calls: 0 attempted")
     assert len(result.encode("utf-8")) <= DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
     assert "Result: clean namespace" in _result(record, 1)
@@ -2644,10 +2653,7 @@ async def test_failed_cells_preserve_prior_namespace(
         _, record = await _run(model, authority)
     result = _result(record, 1, error=True)
     assert error_name in result
-    assert (
-        "Note: This cell errored, so its variables and imports were not saved; the previous namespace was retained."
-        in result
-    )
+    assert "Note: Variables and imports from this call were not saved; the previous namespace was retained." in result
     assert "Result: 1" in _result(record, 2)
     assert record.failing_tools == {}
     assert record.tools is not None
@@ -2778,7 +2784,7 @@ async def test_failed_snapshot_load_does_not_run_against_an_empty_namespace(
     assert "could not restore its namespace. The cell did not run" in result
     assert "unreachable" not in result
     assert "invalid snapshot" not in result
-    assert "variables and imports were not saved" not in result
+    assert "Note: Variables and imports from this call were not saved" not in result
     assert record.tools is not None
     assert record.tools[1].counts_as_tool_failure
     assert "Result: 42" in _result(record, 2)
