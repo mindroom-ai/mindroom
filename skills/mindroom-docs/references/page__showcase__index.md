@@ -1,7 +1,8 @@
 # Showcase
 
 Every video on this page is a recording of MindRoom Chat talking to a MindRoom backend.
-The model responses and external services are scripted so each recording is repeatable; the rooms, threads, approvals, streaming, and tool traces are MindRoom's own.
+The launch film and the dark-only clips use live model answers from a fictional lab; the older light and dark recordings use scripted model responses and external services so each one is repeatable.
+In every recording, the rooms, threads, approvals, streaming, and tool traces are MindRoom's own.
 Most videos come in a light and a dark recording to match your color scheme; the rest are dark only and look the same in both.
 
 ## Films
