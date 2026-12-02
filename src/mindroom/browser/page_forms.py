@@ -154,7 +154,7 @@ _INSPECT_POINTER_TARGET_JS = (
       el.getAttribute("aria-hidden") === "true" && 'aria-hidden="true"',
       el.getAttribute("tabindex") === "-1" && 'tabindex="-1"',
     ].filter(Boolean);
-    if (opts?.requireEnabled && flags.length) {
+    if (hiddenToggle === null && opts?.requireEnabled && flags.length) {
       const probe = probePointerTarget();
       if (probe.status === "obscured") return { documentHidden: false, ...probe, flags: flags.join(", ") };
     }

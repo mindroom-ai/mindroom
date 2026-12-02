@@ -383,14 +383,24 @@ async def _execute_batch(
             else await best_effort_snapshot(tab, max_chars=snapshot_max_chars)
         )
         err_detail = fail_exc.reason if isinstance(fail_exc, BrowserRefError) else str(fail_exc)
+        refusal = fail_exc.__cause__ if isinstance(fail_exc, BrowserRefError) else fail_exc
+        if completed:
+            outcome = "partial"
+        elif fail_kind == "wait" or refusal is None or isinstance(refusal, BrowserActionNotSentError):
+            outcome = "not_sent"
+        else:
+            outcome = "unknown"
         extra: dict[str, Any] = {
             "status": "error",
+            "action_outcome": outcome,
             "steps": completed,
             "completedSteps": len(completed),
             "totalSteps": len(steps),
             "failedStep": {"index": fail_idx, "kind": fail_kind, "error": err_detail},
             "error": f"batch step {fail_idx} ({fail_kind}) failed: {err_detail}",
         }
+        if outcome != "not_sent":
+            extra["warning"] = "Do not retry the batch automatically. Inspect its effects first."
         if fresh_obs is not None:
             extra.update(fresh_obs)
         return False, extra

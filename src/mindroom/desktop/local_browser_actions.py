@@ -599,9 +599,6 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
             raise PlaywrightBrowserError(detail) from (cause or exc)
         raise
 
-    if kind == "batch" and extra.get("failedStep") and extra.get("completedSteps"):
-        detail = f"After {extra['completedSteps']} of {extra['totalSteps']} steps completed, {extra['error']}"
-        raise PlaywrightActionOutcomeUnknownError(truncate_result_text(detail, max_chars=MAX_RESULT_CHARS))
     return BrowserProviderResult(_build_act_payload(host, kind=kind, target_id=resolved_id, extra=extra))
 
 

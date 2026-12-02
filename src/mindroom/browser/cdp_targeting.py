@@ -957,6 +957,8 @@ async def _cdp_click(
                 is_plain_left=is_plain_left,
                 warm_cdp=warm_cdp,
             )
+        except TimeoutError:
+            raise  # Let the warm session invalidate itself before surfacing the timeout.
         except Exception as exc:
             # This probe (including the main-frame hit test) runs before both mouse and JS clicks.
             raise BrowserActionNotSentError(str(exc)) from exc

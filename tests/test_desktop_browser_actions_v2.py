@@ -115,6 +115,7 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
     html = """<!doctype html><html><head><title>Batch Form</title></head><body>
     <form id="f">
       <input id="name" aria-label="Full Name" type="text" />
+      <input id="locked" type="text" readonly />
       <button id="submit" type="button">Submit Order</button>
     </form>
     <div id="result"></div>
@@ -212,29 +213,53 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
         )
         assert still_there.payload["result"] is True
 
-        # Step 0 removes #vanish, so the failed second click must not look like a clean, retryable failure.
+        # A partial batch must send the recovery snapshot it used to update the diff baseline.
         refreshed = await provider.execute("snapshot", {"targetId": target_id})
         vanish_ref = _ref_for_name(str(refreshed.payload["snapshot"]), "Vanish Soon")
-        with pytest.raises(
-            PlaywrightActionOutcomeUnknownError,
-            match=r"1 of 3 steps completed, batch step 1 \(click\)",
-        ):
-            await provider.execute(
-                "act",
-                {
-                    "targetId": target_id,
-                    "request": {
-                        "kind": "batch",
-                        "steps": [
-                            {"kind": "click", "ref": vanish_ref},
-                            {"kind": "click", "ref": vanish_ref},
-                            {"kind": "press", "key": "Escape"},
-                        ],
-                    },
+        partial = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {
+                    "kind": "batch",
+                    "steps": [
+                        {"kind": "click", "ref": vanish_ref},
+                        {"kind": "click", "ref": vanish_ref},
+                        {"kind": "press", "key": "Escape"},
+                    ],
                 },
-            )
-        recovered = await provider.execute("snapshot", {"targetId": target_id})
-        assert "Replacement Action" in str(recovered.payload["snapshot"])
+            },
+        )
+        assert (partial.payload["status"], partial.payload["action_outcome"]) == ("error", "partial")
+        assert partial.payload["steps"] == [{"index": 0, "kind": "click"}]
+        assert (partial.payload["completedSteps"], partial.payload["totalSteps"]) == (1, 3)
+        failed_step = partial.payload["failedStep"]
+        assert isinstance(failed_step, dict)
+        assert (failed_step["index"], failed_step["kind"]) == (1, "click")
+        assert "Replacement Action" in str(partial.payload["snapshot"])
+        delta = await provider.execute("snapshot", {"targetId": target_id, "diff": True})
+        assert delta.payload["diff"] is True
+        assert "no changes" in str(delta.payload["snapshot"])
+
+        # A single fill step can change its first field before failing on its second.
+        fields = [
+            {"selector": "#name", "value": "Grace Hopper"},
+            {"selector": "#locked", "value": "cannot fill"},
+        ]
+        failed_first = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {"kind": "batch", "steps": [{"kind": "fill", "fields": fields}]},
+            },
+        )
+        assert failed_first.payload["completedSteps"] == 0
+        assert failed_first.payload["action_outcome"] == "unknown"
+        failed_step = failed_first.payload["failedStep"]
+        assert isinstance(failed_step, dict)
+        assert (failed_step["index"], failed_step["kind"]) == (0, "fill")
+        assert "read-only" in failed_step["error"]
+        assert await provider.registry.tabs[target_id].page.locator("#name").input_value() == "Grace Hopper"
 
 
 @pytest.mark.asyncio
@@ -997,7 +1022,7 @@ async def test_hidden_checkbox_behind_modal_overlay_cannot_be_toggled_but_unobst
       .opacity-zero { opacity: 0; }
       #modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5); z-index: 9999; display: block; }
     </style></head><body>
-      <input id="sr-cb" type="checkbox" class="sr-only" />
+      <input id="sr-cb" type="checkbox" class="sr-only" tabindex="-1" />
       <label for="sr-cb" style="display:inline-block;padding:12px;">SR Only Toggle</label>
 
       <input id="disp-cb" type="checkbox" class="disp-none" />
@@ -1010,9 +1035,10 @@ async def test_hidden_checkbox_behind_modal_overlay_cannot_be_toggled_but_unobst
     </body></html>"""
 
     async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
-        opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
+        opened = await provider.execute("open", {"targetUrl": f"{base_url}/", "focus": True})
         target_id = str(opened.payload["targetId"])
         _set_tab_timeout(provider, target_id, 1_000)
+        assert await provider.registry.tabs[target_id].page.evaluate("document.hidden") is False
 
         # While the modal overlay is covering the viewport, NONE of the hidden checkboxes may toggle.
         for selector in ("#sr-cb", "#disp-cb", "#op-cb"):
@@ -1028,7 +1054,7 @@ async def test_hidden_checkbox_behind_modal_overlay_cannot_be_toggled_but_unobst
             )
             assert checked.payload["result"] is False
 
-        # Once the overlay is dismissed, all three unobstructed hidden checkboxes toggle cleanly.
+        # Once uncovered, the clipped input's tabindex must not bypass its label fallback.
         await provider.execute(
             "act",
             {
@@ -1669,6 +1695,24 @@ async def test_hidden_tab_drag_missing_end_ref_triggers_stale_ref_recovery_and_t
                 settle_ms=0,
             )
         assert stale_exc.value.snapshot_obs is not None
+
+
+@pytest.mark.asyncio
+async def test_cdp_click_probe_timeout_invalidates_warm_session() -> None:
+    """A timeout before mouse dispatch still detaches the hung session and permits a fresh one."""
+    stalled = SimpleNamespace(send=AsyncMock(side_effect=[{}, TimeoutError("probe stalled")]), detach=AsyncMock())
+    fresh = SimpleNamespace(detach=AsyncMock())
+    context = SimpleNamespace(new_cdp_session=AsyncMock(side_effect=[stalled, fresh]))
+    page = SimpleNamespace(context=context)
+    tab = pc.BrowserTabState(target_id="tab", page=page)
+    target = pc.ResolvedRef(ref="e1", selector="#target", backend_dom_node_id=1)
+
+    with pytest.raises(TimeoutError, match="probe stalled"):
+        await dispatch_click(page, target, {}, warm_cdp=tab.cdp_session)
+    stalled.send.assert_awaited_with("DOM.resolveNode", {"backendNodeId": 1})
+    stalled.detach.assert_awaited_once()
+    assert await tab.cdp_session.acquire(timeout_s=1) == (fresh, False)
+    await tab.cdp_session.close()
 
 
 @pytest.mark.asyncio
