@@ -15,7 +15,6 @@ from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowe
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.logging_config import get_logger
 from mindroom.matrix.room_reconciliation import read_room_state
-from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers.models import ReactiveTriggerRecord, ScriptCheckCheckpoint, ScriptCheckSourceSpec
 from mindroom.reactive_triggers.monty_check import (
     MontyScriptCheckError,
@@ -38,11 +37,13 @@ from mindroom.script_runs.reasons import (
     RUNTIME_SHUTDOWN,
 )
 from mindroom.script_runs.store import ScriptRunNotFoundError, ScriptRunStoreError, mint_script_capability
+from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     parse_tool_execution_identity_payload,
     serialize_tool_execution_identity,
 )
+from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS
 
 if TYPE_CHECKING:
     from typing import Literal
@@ -279,26 +280,15 @@ class _ScriptCheckRunner:
         agent_bot: AgentBot,
         run_id: str,
     ) -> ToolRuntimeContext | ScriptCheckTickOutcome:
-        assert identity.room_id is not None
-        assert identity.session_id is not None
-        target = MessageTarget(
-            room_id=identity.room_id,
-            source_thread_id=identity.thread_id,
-            resolved_thread_id=identity.resolved_thread_id,
-            reply_to_event_id=None,
-            session_id=identity.session_id,
-        )
-        context = agent_bot.tool_runtime_support.build_context(
-            target,
-            user_id=identity.requester_id,
-            agent_name=identity.agent_name,
+        context = agent_bot.tool_runtime_support.context_for_identity(
+            identity,
             correlation_id=f"script-check:{rule.trigger_id}:{run_id}",
         )
         if context is None:
             return ScriptCheckTickOutcome(status="deferred", error_code="runtime_unavailable")
         if context.execution_identity.resolved_thread_id != identity.resolved_thread_id:
             return ScriptCheckTickOutcome(status="unauthorized", error_code="identity_mismatch")
-        return context
+        return with_derived_turn_restrictions(context, UNATTENDED_TURN_RESTRICTIONS)
 
     async def _check_room_access(
         self,
@@ -414,6 +404,7 @@ class _ScriptCheckRunner:
         *,
         timeout_seconds: int,
     ) -> ScriptCheckTickOutcome | None:
+        # The process manager persists the rebuilt context's derived restrictions.
         launch_task: asyncio.Task[ScriptRunRecord] = asyncio.create_task(
             manager.run(
                 context,
@@ -506,6 +497,7 @@ class _ScriptCheckRunner:
                         script_check_rule_uid=rule.rule_uid,
                         max_runtime_seconds=timeout_seconds,
                         runtime="monty",
+                        turn_restrictions=context.turn_restrictions,
                     ),
                     slot,
                 )

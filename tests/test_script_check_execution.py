@@ -66,6 +66,7 @@ from mindroom.shell.supervisor import _ShellSupervisorManager
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
+from mindroom.turn_restrictions import SCRIPT_CHECK_WRITE_CAPABILITY, TurnRestrictions
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     bind_runtime_paths,
@@ -244,12 +245,11 @@ class _FakeBot:
         )
         self.client = client
         self.tool_runtime_support = SimpleNamespace(
-            build_context=lambda target, **kw: replace(
+            context_for_identity=lambda identity, *, correlation_id: replace(
                 ctx,
-                target=target,
-                requester_id=kw.get("user_id") or ctx.requester_id,
-                agent_name=kw.get("agent_name") or ctx.agent_name,
-                correlation_id=kw.get("correlation_id"),
+                requester_id=identity.requester_id,
+                agent_name=identity.agent_name,
+                correlation_id=correlation_id,
                 client=self.client,
             ),
         )
@@ -403,6 +403,30 @@ def _create_live_rule(
         updated_at=1000.0,
     )
     return h.trig_store.create_trigger(rule, initial_script_check_checkpoint=cp)
+
+
+def test_script_check_rejects_a_saved_identity_owned_by_someone_else(tmp_path: Path) -> None:
+    """The script check must authorize its rule's bound owner before rebuilding live context."""
+    context = _script_ctx(tmp_path, tools=["triggers", "script"])
+    source = ScriptCheckSourceSpec(agent="coder", room_id=_ROOM, source_digest="1" * 64)
+    rule = ReactiveTriggerRecord(
+        trigger_id="check",
+        owner_user_id=context.requester_id,
+        source=source,
+        target=TriggerTargetSpec(agent="coder", room_id=_ROOM, prompt="Check"),
+        created_at=1,
+        updated_at=1,
+    )
+    checkpoint = ScriptCheckCheckpoint(
+        source_utf8="def check(): return None",
+        identity_json=serialize_tool_execution_identity(context.execution_identity),
+        updated_at=1,
+    )
+    parse = sc_mod._ScriptCheckRunner._parse_identity
+    assert parse(rule, source, checkpoint) == context.execution_identity
+    assert parse(rule.model_copy(update={"owner_user_id": "@other:example.org"}), source, checkpoint).error_code == (
+        "identity_mismatch"
+    )
 
 
 def test_legacy_script_run_rows_default_to_process_runtime(tmp_path: Path) -> None:
@@ -1201,6 +1225,25 @@ def check():
             assert "private-source-literal" not in message
             assert "placeholder-test-key" not in message
             assert len(message) == _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS
+
+
+@pytest.mark.parametrize("runtime", ["monty", pytest.param("worker", marks=_LINUX_ONLY)])
+@pytest.mark.asyncio
+async def test_tick_persists_script_check_write_denial(tmp_path: Path, runtime: ScriptCheckRuntime) -> None:
+    """The broker can rehydrate the unattended policy from either tick's run, including for Matrix relays."""
+    source = 'def check(): state.set("polled", True)'
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
+        rule = _create_live_rule(h, "sc_denials", source, runtime=runtime)
+        with patch.object(h.script_store, "create_run", wraps=h.script_store.create_run) as create:
+            assert await h.service.poll_script_checks_once() == 0
+        checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert (checkpoint.last_error_code, checkpoint.state) == (None, {"polled": True})
+        create.assert_called_once()
+        (record,) = create.call_args.args
+        expected = TurnRestrictions(frozenset({SCRIPT_CHECK_WRITE_CAPABILITY}))
+        assert record.turn_restrictions == expected
+        resolver = _LiveScriptRuntimeResolver(h.ctx.runtime_paths, lambda _name: h.bot, lambda _run: None)
+        assert resolver.resolve(record, correlation_id="test").turn_restrictions == expected
 
 
 @pytest.mark.asyncio

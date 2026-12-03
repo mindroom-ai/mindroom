@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from mindroom.script_runs.models import ScriptCallRecord, ScriptRunRecord
     from mindroom.tool_jobs.runtime import BackgroundJob
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workflow_runs.limits import WorkflowLimits
     from mindroom.workflow_runs.models import WorkflowRun
 
@@ -1287,7 +1288,7 @@ def _script_runtime(
         client=SimpleNamespace(rooms=dict.fromkeys((stack.context.room_id,) if rooms is None else rooms)),
         config=config,
         orchestrator=SimpleNamespace(agent_reply_memberships=object()),
-        tool_runtime_support=SimpleNamespace(build_context=lambda _target, **_owner: stack.context),
+        tool_runtime_support=SimpleNamespace(context_for_identity=lambda _identity, **_owner: stack.context),
     )
     paths = stack.context.runtime_paths
     resolver = _LiveScriptRuntimeResolver(
@@ -1392,7 +1393,7 @@ async def test_run_that_a_teams_member_started_is_answered_for_by_the_team(stack
             client=SimpleNamespace(rooms=dict.fromkeys(rooms)),
             config=config,
             orchestrator=SimpleNamespace(agent_reply_memberships=AgentReplyMembershipIndex()),
-            tool_runtime_support=SimpleNamespace(build_context=lambda _target, **_owner: context),
+            tool_runtime_support=SimpleNamespace(context_for_identity=lambda _identity, **_owner: context),
         )
 
     bots = {context.agent_name: bot(), "crew": bot(context.room_id)}
@@ -1433,15 +1434,16 @@ async def test_run_that_a_named_child_started_is_served_by_the_bot_its_turn_ran_
         built: list[str] = []
 
         def bot(name: str) -> SimpleNamespace:
-            def build(target: object, *, user_id: str, agent_name: str, correlation_id: str) -> ToolRuntimeContext:
+            def build(identity: ToolExecutionIdentity, *, correlation_id: str) -> ToolRuntimeContext:
                 built.append(name)
-                moved = {"target": target, "requester_id": user_id, "agent_name": agent_name}
-                return replace(caller, transport_agent_name=name, correlation_id=correlation_id, **moved)
+                assert identity.agent_name == caller.agent_name
+                assert identity.requester_id == caller.requester_id
+                return replace(caller, transport_agent_name=name, correlation_id=correlation_id)
 
             return SimpleNamespace(
                 running=True,
                 config=caller.config,
-                tool_runtime_support=SimpleNamespace(build_context=build),
+                tool_runtime_support=SimpleNamespace(context_for_identity=build),
             )
 
         bots = {name: bot(name) for name in ("watcher", "helper")}
@@ -1488,7 +1490,7 @@ async def test_run_of_a_named_child_answers_to_the_childs_access_and_to_the_room
             client=SimpleNamespace(rooms=rooms),
             config=config,
             orchestrator=SimpleNamespace(agent_reply_memberships=AgentReplyMembershipIndex()),
-            tool_runtime_support=SimpleNamespace(build_context=lambda _target, **_owner: stack.context),
+            tool_runtime_support=SimpleNamespace(context_for_identity=lambda _identity, **_owner: stack.context),
         )
         resolver = _LiveScriptRuntimeResolver(context.runtime_paths, lambda _name: bot, lambda _run: None)  # type: ignore[arg-type]
         script_runtime = SimpleNamespace(resolver=resolver, config_provider=lambda: config)

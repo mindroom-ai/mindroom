@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from mindroom.llm.media import Audio, Image, Video
     from mindroom.llm.provider import MediaKind
     from mindroom.llm.runs import ToolExecution
+    from mindroom.tool_system.authoring import CapabilityRequirement
     from mindroom.tool_system.invocation import ToolMiddleware
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_restrictions import TurnRestrictions
@@ -120,7 +121,7 @@ class ToolFunction:
     allow_output_files: bool = True
     # Only tools explicitly proven not to mutate may be replayed after an uncertain outcome.
     read_only: bool = False
-    required_capability: str | Callable[[Mapping[str, Any]], str | None] | None = None
+    required_capability: CapabilityRequirement = None
     capability_verifier: Callable[[ToolRuntimeContext, Mapping[str, Any], TurnRestrictions], str | None] | None = None
     capability_error_formatter: Callable[[str], str] | None = None
     entrypoint: Callable[..., Any]
@@ -261,12 +262,19 @@ def check_turn_restrictions(
     arguments: Mapping[str, Any],
     runtime_context: ToolRuntimeContext | None,
 ) -> str | None:
-    """Refuse a denied capability unless its verifier admits a bound exception."""
+    """Require all named capabilities; a verifier can only admit an exception to the primary one."""
     required = function.required_capability
-    capability = required if isinstance(required, str) or required is None else required(arguments)
+    capability = required(arguments) if callable(required) else required
+    if isinstance(capability, tuple):
+        if not capability:
+            return None
+        capability, *additional = capability
+        for name in additional:
+            if restrictions.denies(name):
+                return default_capability_denial_message(name)
     if not isinstance(capability, str) or not restrictions.denies(capability):
         return None
-    if function.capability_verifier is not None and runtime_context is not None:
+    if not restrictions.denies_all and function.capability_verifier is not None and runtime_context is not None:
         return function.capability_verifier(runtime_context, arguments, restrictions)
     return default_capability_denial_message(capability)
 

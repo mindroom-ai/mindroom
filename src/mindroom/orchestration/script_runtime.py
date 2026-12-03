@@ -23,7 +23,6 @@ from mindroom.authorization import accessed_entities, is_sender_allowed_for_agen
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.delegation.lifecycle import bot_in_room
 from mindroom.logging_config import get_logger
-from mindroom.message_target import MessageTarget
 from mindroom.origins import configured_public_url
 from mindroom.reactive_triggers.script_check import agent_supports_script_check
 from mindroom.response_activity import ActiveScriptRunInfo
@@ -269,17 +268,8 @@ class _LiveScriptRuntimeResolver:
         if bot is None:
             msg = f"Agent runtime '{run.agent_name}' is restarting."
             raise _ScriptRuntimeUnavailableError(msg)
-        target = MessageTarget(
-            room_id=identity.room_id,
-            source_thread_id=identity.thread_id,
-            resolved_thread_id=identity.resolved_thread_id,
-            reply_to_event_id=None,
-            session_id=identity.session_id,
-        )
-        context = bot.tool_runtime_support.build_context(
-            target,
-            user_id=identity.requester_id,
-            agent_name=identity.agent_name,
+        context = bot.tool_runtime_support.context_for_identity(
+            identity,
             correlation_id=correlation_id,
         )
         if context is None:

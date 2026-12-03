@@ -29,7 +29,7 @@ from mindroom.script_runs.store import (
     ScriptRunStore,
     ScriptRunStoreError,
 )
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, MALFORMED_TURN_RESTRICTIONS, TurnRestrictions
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -122,9 +122,7 @@ def test_run_store_migrates_turn_restrictions(runtime_paths: RuntimePaths, legac
             "SELECT turn_restrictions_json FROM script_runs WHERE run_id = 'run-1'",
         ).fetchone() == (None,)
         connection.execute("UPDATE script_runs SET turn_restrictions_json = 'null' WHERE run_id = 'run-1'")
-    assert migrated.get_run("run-1").turn_restrictions == TurnRestrictions(
-        frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
-    )
+    assert migrated.get_run("run-1").turn_restrictions == MALFORMED_TURN_RESTRICTIONS
 
 
 def test_run_store_migrates_existing_table_for_resource_snapshots(runtime_paths: RuntimePaths) -> None:
