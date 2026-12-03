@@ -42,6 +42,7 @@ from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
     SLACK_WRITE_CAPABILITY,
+    UNRESTRICTED,
     GitHubPRScope,
     TurnRestrictions,
 )
@@ -56,10 +57,6 @@ _ROOM = "!room:example.org"
 _CARD_TYPE = "io.mindroom.tool_approval"
 _CODE = "code@@mindroom_code:example.org"
 _BOOKS = "router@@mindroom_router:example.org"
-_WATCH_RESTRICTIONS = TurnRestrictions(
-    frozenset({AUTOMATION_WRITE_CAPABILITY}),
-    GitHubPRScope("watch", OWNER, "mind_alice", _ROOM, "$thread", "a" * 64),
-)
 
 
 def _bot(name: str, *, device: str | None = None) -> MagicMock:
@@ -174,7 +171,6 @@ async def test_team_turn_card_is_sent_by_team_account(tmp_path: Path) -> None:
     prepared_for: list[str] = []
 
     async def prepare(_room_id: str, _thread_id: str | None, content: dict, sender_entity: str) -> dict:
-        assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
         prepared_for.append(sender_entity)
         return content
 
@@ -199,7 +195,6 @@ async def test_team_turn_card_is_sent_by_team_account(tmp_path: Path) -> None:
         agent_name="member",
         thread_id=None,
         grant_operation=None,
-        turn_restrictions=_WATCH_RESTRICTIONS,
     )
 
     assert card is not None
@@ -636,7 +631,6 @@ async def test_contacts_request_card_preserves_only_a_resolved_display_label(
         entity_name=agent,
         room_id=_ROOM,
         requester_id=OWNER,
-        origin=replace(message_origin(sender_id=OWNER), restrictions=_WATCH_RESTRICTIONS),
         calls=plan.calls,
         state="waiting",
         runtime_generation="gen-test",
@@ -671,12 +665,9 @@ async def test_contacts_request_card_preserves_only_a_resolved_display_label(
         assert settled is not None
         assert settled.calls[0].decision is ApprovalDecision.APPROVED
         assert settled.calls[0].binds_arguments(args)
-        edit = bot.client.room_send.await_args.kwargs["content"]
-        resolved = edit["m.new_content"]
+        resolved = bot.client.room_send.await_args.kwargs["content"]["m.new_content"]
         assert resolved["status"] == "approved"
-        assert edit[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
         for content in (pending.payload, initial, resolved):
-            assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
             assert content["arguments"] == {**args, "reason": "Say hi \u27e6secret-1\u27e7"}
             if named_target:
                 assert content["argument_labels"] == {"target": "Bob's Mind"}
@@ -686,7 +677,12 @@ async def test_contacts_request_card_preserves_only_a_resolved_display_label(
         await manager.shutdown()
 
 
-async def _pause_with_card(owner: PrincipalStore, manager: ApprovalManager) -> None:
+async def _pause_with_card(
+    owner: PrincipalStore,
+    manager: ApprovalManager,
+    *,
+    restrictions: TurnRestrictions = UNRESTRICTED,
+) -> None:
     """Pause code's reply on one gated call and publish the call's card."""
     await owner.admit(
         InboundEvent(
@@ -706,10 +702,10 @@ async def _pause_with_card(owner: PrincipalStore, manager: ApprovalManager) -> N
         entity_name="code",
         room_id=_ROOM,
         thread_id=None,
-        origin=replace(message_origin(), restrictions=_WATCH_RESTRICTIONS),
         calls=(call,),
         state="waiting",
         runtime_generation="runtime-a",
+        origin=replace(message_origin(sender_id="@alice:example.org"), restrictions=restrictions),
     )
     await paused_for_approval(owner, paused)
     card = replace(
@@ -807,7 +803,9 @@ async def test_a_configured_owner_that_cannot_start_ends_its_paused_turn_with_a_
     )
     recovery.bind(manager)
     try:
-        await _pause_with_card(owner, manager)
+        scope = GitHubPRScope("source", "@alice:example.org", "code", _ROOM, None, "a" * 64)
+        restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+        await _pause_with_card(owner, manager, restrictions=restrictions)
         # The agent's bot fails to start after a restart.
         del bots["code"]
 
@@ -817,7 +815,7 @@ async def test_a_configured_owner_that_cannot_start_ends_its_paused_turn_with_a_
         assert [(client, content["body"]) for client, content in sent[1:]] == [
             (bots["other"].client, "Requesting agent 'code' could not start and is unavailable."),
         ]
-        assert sent[1][1][TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+        assert sent[1][1][TURN_RESTRICTIONS_KEY] == restrictions.derived().to_dict()
     finally:
         await recovery.close()
         await manager.shutdown()

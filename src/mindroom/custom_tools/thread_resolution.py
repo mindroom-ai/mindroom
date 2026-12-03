@@ -70,8 +70,6 @@ class ThreadResolutionTools(Toolkit):
                 thread_id,
                 SNOOZED_THREAD_TAG,
                 requester_user_id=context.requester_id,
-                tag_removal_tracker=context.tag_removal_tracker,
-                turn_restrictions=context.turn_restrictions,
             )
         except ThreadTagsError as exc:
             logger.warning(
@@ -111,7 +109,6 @@ class ThreadResolutionTools(Toolkit):
                     thread_id,
                     RESOLVED_THREAD_TAG,
                     set_by=context.requester_id,
-                    turn_restrictions=context.turn_restrictions,
                 )
             except ThreadTagsError as exc:
                 return self._payload("error", action="resolve", thread_id=thread_id, message=str(exc))
@@ -132,8 +129,6 @@ class ThreadResolutionTools(Toolkit):
                 thread_id,
                 RESOLVED_THREAD_TAG,
                 requester_user_id=context.requester_id,
-                tag_removal_tracker=context.tag_removal_tracker,
-                turn_restrictions=context.turn_restrictions,
             )
         except ThreadTagsError as exc:
             return self._payload("error", action="reopen", thread_id=thread_id, message=str(exc))

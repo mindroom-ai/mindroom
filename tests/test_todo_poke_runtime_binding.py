@@ -28,6 +28,7 @@ from mindroom.constants import (
     TODO_POKE_CONTENT_KEY,
     TURN_RESTRICTIONS_KEY,
 )
+from mindroom.custom_tools.todo import TodoTools
 from mindroom.custom_tools.todo_poke import (
     ThreadHumanActivity,
     TodoPokeDeliveryUnavailableError,
@@ -46,24 +47,27 @@ from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.large_messages import prepare_large_message
-from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix.provenance import stamped
+from mindroom.message_target import MessageTarget
 from mindroom.orchestration.todo_poke_runtime import TodoPokeRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.scheduling.tasks import ScheduledWorkflow
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, SNOOZED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_policy import TurnPolicy
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
-    UNATTENDED_TURN_RESTRICTIONS,
+    MALFORMED_TURN_RESTRICTIONS,
+    SLACK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
 )
-from tests.authorization_helpers import make_test_turn_policy_deps
+from tests.authorization_helpers import make_test_tool_runtime_context, make_test_turn_policy_deps
 from tests.conftest import (
     bind_runtime_paths,
     make_conversation_reader_mock,
-    make_matrix_client_mock,
+    make_relation_lookup,
     runtime_paths_for,
     test_runtime_paths,
 )
@@ -216,7 +220,7 @@ async def test_assigned_agent_query_and_send_wiring(tmp_path: Path) -> None:
         "todo_poke",
         {ORIGINAL_SENDER_KEY: "@mindroom_user:localhost"},
         trigger_dispatch=True,
-        provenance=UNRESTRICTED_OUTPUT,
+        provenance=None,
     )
     router_bot.hook_context.send_message.assert_not_awaited()
 
@@ -248,7 +252,7 @@ async def test_assigned_agent_query_and_send_wiring(tmp_path: Path) -> None:
         "todo_poke",
         {ORIGINAL_SENDER_KEY: "@alice:localhost", TODO_POKE_CONTENT_KEY: metadata},
         trigger_dispatch=True,
-        provenance=UNRESTRICTED_OUTPUT,
+        provenance=None,
     )
 
     agent_bot.hook_context.send_message.reset_mock()
@@ -269,7 +273,7 @@ async def test_assigned_agent_query_and_send_wiring(tmp_path: Path) -> None:
         "todo_poke",
         {TODO_POKE_CONTENT_KEY: metadata},
         trigger_dispatch=True,
-        provenance=UNRESTRICTED_OUTPUT,
+        provenance=None,
     )
 
 
@@ -462,18 +466,97 @@ async def test_scan_waits_for_pending_membership_without_pruning_human_record(tm
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("mode", ["restricted", "unrestricted", "null", "malformed"])
+async def test_todo_poke_relays_file_denials(tmp_path: Path, mode: str) -> None:
+    """A later scanner sends the file's monotonic denials, independently of the todo item's last editor."""
+    config = _config(tmp_path)
+    paths = runtime_paths_for(config)
+    room, thread, requester = "!room:localhost", "$thread", "@alice:localhost"
+    config.agents["code"].access = ResponderAccessConfig(users=[requester])
+    bot = _bot()
+    reader = make_conversation_reader_mock()
+    reader.latest_thread_event_id = AsyncMock(return_value=thread)
+    bot.hook_context.send_message = partial(send_hook_message, bot.client, config, paths, conversation_reader=reader)
+    coordinator = _coordinator(paths, config, {"code": bot})
+    ctx = make_test_tool_runtime_context(
+        agent_name="code",
+        target=MessageTarget.resolve(room, thread, None),
+        requester_id=requester,
+        client=bot.client,
+        config=config,
+        runtime_paths=paths,
+        relations=make_relation_lookup(),
+        conversation_reader=reader,
+    )
+    scope = GitHubPRScope("source", requester, "code", room, thread, "1" * 64)
+    initial = (
+        TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+        if mode == "restricted"
+        else TurnRestrictions()
+    )
+    with tool_runtime_context(replace(ctx, turn_restrictions=initial)):
+        assert "Created:" in TodoTools().todo(action="add", title="First draft")
+    root = todo_state_root(paths)
+    path = todos_path(root, room, thread)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    [item] = data["items"]
+    assert "turn_restrictions" not in item
+    assert data.get("turn_restrictions") == initial.derived().to_dict()
+
+    update = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})) if mode == "restricted" else TurnRestrictions()
+    with tool_runtime_context(replace(ctx, turn_restrictions=update)):
+        assert "Updated" in TodoTools().todo(action="update", todo_id=item["id"], title="Final draft")
+    with tool_runtime_context(ctx):
+        assert "Updated" in TodoTools().todo(action="update", todo_id=item["id"], priority="high")
+    expected = TurnRestrictions.combine((initial.derived(), update)).to_dict()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data.get("turn_restrictions") == expected
+    assert ("turn_restrictions" in data) is (mode == "restricted")
+    if mode in {"null", "malformed"}:
+        data["turn_restrictions"] = None if mode == "null" else {"denied": "invalid"}
+        path.write_text(json.dumps(data), encoding="utf-8")
+        expected = MALFORMED_TURN_RESTRICTIONS.to_dict()
+
+    send = AsyncMock(return_value=DeliveredMatrixEvent("$poke", {}))
+    deps = TodoPokeDeps(
+        state_root=root,
+        suppressed_threads_query=AsyncMock(return_value=frozenset()),
+        thread_activity_query=AsyncMock(return_value=ThreadHumanActivity(None)),
+        idle_check=coordinator._agent_is_idle,
+        sender=coordinator._send_poke,
+        requester_kind=lambda *_: TodoPokeRequesterKind.HUMAN,
+        clock=lambda: datetime.now(UTC) + timedelta(minutes=10),
+    )
+    with patch("mindroom.hooks.sender.send_matrix_message", send):
+        assert await scan_todo_pokes(TodoPokePolicy(), deps) == 1
+    wire = stamped(send.await_args.args[2], send.await_args.kwargs["provenance"])
+    assert wire.get(TURN_RESTRICTIONS_KEY) == expected
+    assert "Final draft" in wire["body"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
 async def test_poke_applies_assignee_access_policy_to_human_requester(tmp_path: Path) -> None:
     """The assignee's ingress resolves a human poke to that human, while an internal poke stays the assignee's turn."""
     config = _restricted_config(tmp_path)
     runtime_paths = runtime_paths_for(config)
     ids = entity_ids(config, runtime_paths)
     secret_id = ids["secret"].full_id
-    client = make_matrix_client_mock()
-    client.room_send.return_value = nio.RoomSendResponse("$poke", "!room:localhost")
+    sent_contents: list[dict[str, Any]] = []
+
+    async def send_message_result(
+        _client: object,
+        _room_id: str,
+        content: dict[str, Any],
+        **_kwargs: object,
+    ) -> DeliveredMatrixEvent:
+        sent_contents.append(content)
+        return DeliveredMatrixEvent(event_id=f"$poke-{len(sent_contents)}", content_sent=content)
+
     agent_bot = _bot()
     agent_bot.hook_context.send_message = partial(
         send_hook_message,
-        client,
+        MagicMock(),
         config,
         runtime_paths,
         conversation_reader=make_conversation_reader_mock(),
@@ -485,21 +568,16 @@ async def test_poke_applies_assignee_access_policy_to_human_requester(tmp_path: 
         "items": [{"id": "t1", "title": "Review audit", "priority": "medium"}],
         "total_count": 1,
     }
-    turn_restrictions = TurnRestrictions(
-        frozenset({AUTOMATION_WRITE_CAPABILITY}),
-        GitHubPRScope("watch", "@alice:localhost", "secret", "!room:localhost", None, "0" * 64),
-    )
-    for requester_id in ("@alice:localhost", "@mallory:localhost", None):
-        await coordinator._send_poke(
-            "secret",
-            "!room:localhost",
-            "@secret **1 todo ready** — continue with this actionable item:\n- Review audit — Medium · `t1`",
-            None,
-            requester_id,
-            poke_metadata,
-            turn_restrictions,
-        )
-    sent_contents = [entry.kwargs["content"] for entry in client.room_send.await_args_list]
+    with patch("mindroom.matrix.client_delivery.send_message_result", new=send_message_result):
+        for requester_id in ("@alice:localhost", "@mallory:localhost", None):
+            await coordinator._send_poke(
+                "secret",
+                "!room:localhost",
+                "@secret **1 todo ready** — continue with this actionable item:\n- Review audit — Medium · `t1`",
+                None,
+                requester_id,
+                poke_metadata,
+            )
 
     config.defaults.enable_streaming = False
     runtime = BotRuntimeState(orchestrator=ready_runtime(config, runtime_paths))
@@ -545,11 +623,8 @@ async def test_poke_applies_assignee_access_policy_to_human_requester(tmp_path: 
         mindroom_user_id(config, runtime_paths),
     ]
     assert [content[TODO_POKE_CONTENT_KEY] for content in sent_contents] == [poke_metadata] * 3
-    assert all(content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]} for content in sent_contents)
-    ingress_restrictions = TurnRestrictions.combine((turn_restrictions.derived(), UNATTENDED_TURN_RESTRICTIONS))
     authorized_facts = validator.classify(authorized_event, room_id=room.room_id)
     assert authorized_facts.lane_requester_id == "@alice:localhost"
-    assert authorized_facts.restrictions == ingress_restrictions
     assert await validator.precheck_event(room, authorized_event, authorized_facts)
     # A human who may not address the assignee gets no turn from the poke.
     assert not await validator.precheck_event(
@@ -559,7 +634,6 @@ async def test_poke_applies_assignee_access_policy_to_human_requester(tmp_path: 
     )
     internal_facts = validator.classify(internal_event, room_id=room.room_id)
     assert internal_facts.lane_requester_id == secret_id
-    assert internal_facts.restrictions == ingress_restrictions
     assert await validator.precheck_event(room, internal_event, internal_facts)
     turn_store.record_turn.assert_awaited_once_with(
         TurnRecord.create([unauthorized_event.event_id]),

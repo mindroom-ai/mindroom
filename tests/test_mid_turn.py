@@ -7,7 +7,6 @@ import json
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, cast
-from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
@@ -63,7 +62,6 @@ from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.turn_origin import SenderKind, TurnIntent
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, UNRESTRICTED, GitHubPRScope, TurnRestrictions
 from tests.agent_loop.helpers import collect, context, external, gated, spec, toolkit
 from tests.conftest import install_model_providers, make_visible_message, request_envelope, test_runtime_paths
 from tests.cpu_budget_helpers import cpu_budget
@@ -334,7 +332,7 @@ async def test_defer_reaction_requires_accepted_current_decision(outcome: str) -
     state.add_waiting_human_message("$first", text="Thanks")
     acknowledgements: list[str] = []
 
-    async def acknowledge(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
+    async def acknowledge(event_id: str) -> None:
         acknowledgements.append(event_id)
         if outcome == "reaction_error":
             msg = "Matrix unavailable"
@@ -370,33 +368,6 @@ async def test_defer_reaction_requires_accepted_current_decision(outcome: str) -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cached", [False, True], ids=["fresh", "cached"])
-async def test_joint_wait_reactions_carry_judged_denials_but_queue_acknowledgments_do_not(*, cached: bool) -> None:
-    """The same batch verdict explains both reactions; explicit Queue acknowledges only its own message."""
-    scope = GitHubPRScope("watch", _REQUESTER, "code", "!room:localhost", "$thread", "0" * 64)
-    restricted = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
-    a = QueuedMessage("$auto-a", "Thanks", requester_id=_REQUESTER)
-    b = QueuedMessage("$auto-b", "No rush", requester_id=_REQUESTER, turn_restrictions=restricted)
-    evaluate = AsyncMock(return_value=True)
-    on_defer = AsyncMock()
-    gate = MidTurnGate(active_text="Do the task", evaluate=evaluate, requester_id=_REQUESTER, on_defer=on_defer)
-    if cached:
-        assert await gate.decide((a, b), current=lambda: False) is MidTurnOutcome.PAUSE
-        on_defer.assert_not_awaited()
-
-    assert await gate.decide((a, b), current=lambda: True) is MidTurnOutcome.WAIT
-    evaluate.assert_awaited_once()
-    assert [call.args for call in on_defer.await_args_list] == [
-        (a.event_id, restricted.derived()),
-        (b.event_id, restricted.derived()),
-    ]
-
-    await gate.acknowledge_queued(replace(a, event_id="$queue-a", mode=MidTurnMode.QUEUE))
-    on_defer.assert_awaited_with("$queue-a", UNRESTRICTED)
-    evaluate.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("queued", [("Thanks",), ("Thanks", "No rush")])
 @pytest.mark.parametrize("change", ["correction", "handoff"])
 async def test_queue_change_during_reaction_still_requests_wrap_up(
@@ -409,7 +380,7 @@ async def test_queue_change_during_reaction_still_requests_wrap_up(
         state.add_waiting_human_message(f"$queued{index}", text=text)
     acknowledgements: list[str] = []
 
-    async def acknowledge(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
+    async def acknowledge(event_id: str) -> None:
         acknowledgements.append(event_id)
         if change == "correction":
             state.add_waiting_human_message("$correction", text="Stop")
@@ -440,7 +411,7 @@ async def test_a_wait_judges_again_a_queue_that_changed_during_its_defer_reactio
         judged.append(tuple(message.text for message in state.pending_message_snapshot()))
         return "Stop" not in judged[-1]
 
-    async def acknowledge(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
+    async def acknowledge(event_id: str) -> None:
         if event_id == "$thanks":
             state.add_waiting_human_message("$norush", text="No rush")
 
@@ -974,7 +945,7 @@ async def test_a_failing_judge_or_defer_reaction_costs_no_reply(*, failure: str,
             raise RuntimeError(msg)
         return True
 
-    async def react(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
+    async def react(event_id: str) -> None:
         reactions.append(event_id)
         msg = "Matrix unavailable"
         raise RuntimeError(msg)
@@ -1594,7 +1565,7 @@ async def test_acknowledging_a_queued_message_is_one_best_effort_attempt_per_eve
     """A failed reaction costs no reply and is not retried, and each event is acknowledged at most once."""
     attempts: list[str] = []
 
-    async def acknowledge(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
+    async def acknowledge(event_id: str) -> None:
         attempts.append(event_id)
         msg = "Matrix unavailable"
         raise RuntimeError(msg)
@@ -2076,7 +2047,7 @@ async def test_only_another_persons_untagged_waiting_message_gets_no_defer_react
     """Whether the agent answers another person's untagged message is decided after the reply, so it shows no deferral."""
     acknowledgements: list[str] = []
 
-    async def acknowledge(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
+    async def acknowledge(event_id: str) -> None:
         acknowledgements.append(event_id)
 
     async def evaluate(_request: JudgmentRequest) -> bool | None:
@@ -2551,11 +2522,11 @@ async def test_without_mid_turn_any_newer_message_releases_a_job_wait(tmp_path: 
 
 def _acknowledgements(
     *event_ids: str,
-) -> tuple[dict[str, asyncio.Event], Callable[[str, TurnRestrictions], Awaitable[None]]]:
+) -> tuple[dict[str, asyncio.Event], Callable[[str], Awaitable[None]]]:
     """Return one event per message, set once its defer reaction is attempted, and the reaction that sets them."""
     attempted = {event_id: asyncio.Event() for event_id in event_ids}
 
-    async def acknowledge(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
+    async def acknowledge(event_id: str) -> None:
         attempted[event_id].set()
 
     return attempted, acknowledge
@@ -2618,7 +2589,7 @@ async def test_queue_defer_reaction_is_attempted_once(*, fails: bool) -> None:
     second_attempted = asyncio.Event()
     judged: list[JudgmentRequest] = []
 
-    async def react(reaction: str, event_id: str, _turn_restrictions: TurnRestrictions) -> None:
+    async def react(reaction: str, event_id: str) -> None:
         reactions.append((reaction, event_id))
         if event_id == "$second":
             second_attempted.set()

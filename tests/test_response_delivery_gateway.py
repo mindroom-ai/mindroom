@@ -93,7 +93,7 @@ from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.streaming import ProgressPermission
 from mindroom.tool_system.events import ToolTraceEntry, tool_markers_out_of_text
 from mindroom.turn_record import TurnRecord
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, UNRESTRICTED, GitHubPRScope, TurnRestrictions
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     FakeOutbox,
@@ -276,9 +276,8 @@ async def _turn_row(principal: PrincipalStore, stage: DeliveryStage, turn_id: st
 
 @pytest.mark.parametrize("kind", ["participation_decline", "mid_turn_defer", "approval_wait", "contact_turn"])
 async def test_judgment_reaction_reuses_transaction_across_gateway_restarts(tmp_path: Path, kind: str) -> None:
-    """A replay changes neither the transaction nor the denials, even if the configured emoji changes."""
+    """Replaying an acknowledgement must use the same transaction, even if its configured emoji changes."""
     sent: list[dict[str, object]] = []
-    envelope = _restrict_reply(_identity()).response_envelope
 
     async def send(**kwargs: object) -> nio.RoomSendResponse:
         sent.append(kwargs)
@@ -289,22 +288,16 @@ async def test_judgment_reaction_reuses_transaction_across_gateway_restarts(tmp_
         gateway.deps.runtime.client.room_send = send
         await gateway.send_judgment_reaction(
             kind=kind,
-            turn_id=envelope.source_event_id,
+            turn_id=_identity().response_envelope.source_event_id,
             room_id=_ROOM_ID,
             event_id="$latest",
             key=emoji,
-            turn_restrictions=envelope.origin.restrictions,
         )
     assert len(sent) == 2
     assert sent[0]["tx_id"] == sent[1]["tx_id"]
     assert sent[0]["message_type"] == "m.reaction"
     assert sent[0]["content"] == {
         "m.relates_to": {"rel_type": "m.annotation", "event_id": "$latest", "key": "👍"},
-        TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY]},
-    }
-    assert sent[1]["content"] == {
-        "m.relates_to": {"rel_type": "m.annotation", "event_id": "$latest", "key": "👀"},
-        TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY]},
     }
     await gateway.send_judgment_reaction(
         kind=kind,
@@ -312,7 +305,6 @@ async def test_judgment_reaction_reuses_transaction_across_gateway_restarts(tmp_
         room_id=_ROOM_ID,
         event_id="$another",
         key="👍",
-        turn_restrictions=UNRESTRICTED,
     )
     assert sent[2]["tx_id"] != sent[0]["tx_id"]
     await gateway.send_judgment_reaction(
@@ -321,7 +313,6 @@ async def test_judgment_reaction_reuses_transaction_across_gateway_restarts(tmp_
         room_id=_ROOM_ID,
         event_id="$latest",
         key="👍",
-        turn_restrictions=UNRESTRICTED,
     )
     assert sent[3]["tx_id"] != sent[0]["tx_id"]
 
@@ -338,7 +329,6 @@ async def test_judgment_reaction_respects_retired_membership(tmp_path: Path, kin
         room_id=_ROOM_ID,
         event_id="$cause",
         key="👍",
-        turn_restrictions=UNRESTRICTED,
     )
     gateway.deps.runtime.client.room_send.assert_not_awaited()
 
@@ -356,7 +346,6 @@ async def test_judgment_reaction_delivery_failure_is_best_effort(tmp_path: Path,
         room_id=_ROOM_ID,
         event_id="$cause",
         key="👍",
-        turn_restrictions=UNRESTRICTED,
     )
     gateway.deps.logger.warning.assert_called_once()
 
@@ -373,34 +362,9 @@ async def test_judgment_reaction_preserves_cancellation(tmp_path: Path, kind: st
             room_id=_ROOM_ID,
             event_id="$cause",
             key="👍",
-            turn_restrictions=UNRESTRICTED,
         )
 
 
-async def test_reply_stop_button_carries_the_reply_spans_denials(tmp_path: Path, alice: PrincipalStore) -> None:
-    """A Stop button publishes the reply span's policy but no requester or PR exception."""
-    gateway = _gateway(tmp_path, alice)
-    client = gateway.deps.runtime.client
-    client.room_send.return_value = nio.RoomSendResponse.from_dict({"event_id": "$stop"}, _ROOM_ID)
-    restrictions = _restrict_reply(_identity()).response_envelope.origin.restrictions
-
-    async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID, placeholder_event_id="$reply") as handle:
-        handle.base = handle.base.with_turn_restrictions(restrictions)
-        await gateway.add_reply_stop_button(handle, "$reply")
-        assert handle.reply.stop_button_event_id == "$stop"
-
-    client.room_send.assert_awaited_once_with(
-        room_id=_ROOM_ID,
-        message_type="m.reaction",
-        content={
-            "m.relates_to": {"rel_type": "m.annotation", "event_id": "$reply", "key": "🛑"},
-            TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY]},
-        },
-        ignore_unverified_devices=True,
-    )
-
-
-@pytest.mark.asyncio
 async def test_direct_text_publishes_its_explicit_provenance(tmp_path: Path) -> None:
     """Non-outbox sends also replace spoofed content with the turn's authority."""
     gateway = _gateway(tmp_path)

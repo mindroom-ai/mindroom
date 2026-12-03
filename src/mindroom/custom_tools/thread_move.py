@@ -77,7 +77,7 @@ def _plan_thread_copy(
     messages: Sequence[ResolvedVisibleMessage],
     *,
     entity_name_for_sender: Callable[[str], str | None],
-    sender_is_historically_managed: Callable[[str], bool],
+    is_historical_sender: Callable[[str], bool],
     mover_id: str,
     display_names: Mapping[str, str],
     mentioned_user_ids: Callable[[dict[str, Any]], list[str]],
@@ -89,10 +89,11 @@ def _plan_thread_copy(
     The moving agent, ``mover_id``, re-posts its own messages as they appeared,
     so it still sees its earlier replies as its own turns. It re-posts
     everyone else's with their name visible.
-
-    Only a current entity may speak for another sender; a historical one can
-    still supply denials on its original message.
     """
+
+    def authenticates_denials(sender: str) -> bool:
+        return entity_name_for_sender(sender) is not None or is_historical_sender(sender)
+
     plan: list[tuple[dict[str, Any], TurnOutput]] = []
     for message in messages:
         if message.content.get("msgtype") == "m.notice" or message.stream_status in UNFINISHED_REPLY_STATUSES:
@@ -110,11 +111,12 @@ def _plan_thread_copy(
         if isinstance(trace, dict) and trace.get("version") == 3:
             # No read put this trace's calls back in the text, so nothing vouches for where it puts them.
             del content[TOOL_TRACE_CONTENT_KEY]
-        original = authenticated_content_denials(message.sender, message.content, sender_is_historically_managed)
+        trusted_sender = entity_name_for_sender(message.sender) is not None
+        original = authenticated_content_denials(message.sender, message.content, authenticates_denials)
         restrictions = TurnRestrictions.combine((turn_restrictions, original))
         named = message.sender == mover_id
         speaks_for = message.content.get(ORIGINAL_SENDER_KEY)
-        if isinstance(speaks_for, str) and speaks_for and entity_name_for_sender(message.sender) is not None:
+        if trusted_sender and isinstance(speaks_for, str) and speaks_for:
             # MindRoom's own posts on someone's behalf (voice transcripts,
             # handoffs, earlier move copies) keep who they speak for, because
             # prompts label them with that person. A human's own field is never copied,
@@ -262,14 +264,24 @@ async def _prepare_move(  # noqa: PLR0911
     carry_inline_media = await _check_move_encryption(context.client, context.room_id, target_room_id)
     if isinstance(carry_inline_media, str):
         return carry_inline_media
-    config, runtime_paths = context.current_config, context.runtime_paths
     plan = _plan_thread_copy(
         history,
-        entity_name_for_sender=entity_identity_registry(config, runtime_paths).current_entity_name_for_user_id,
-        sender_is_historically_managed=lambda sender: is_historical_managed_entity_id(sender, config, runtime_paths),
+        entity_name_for_sender=entity_identity_registry(
+            context.current_config,
+            context.runtime_paths,
+        ).current_entity_name_for_user_id,
+        is_historical_sender=lambda sender: is_historical_managed_entity_id(
+            sender,
+            context.current_config,
+            context.runtime_paths,
+        ),
         mover_id=context.client.user_id,
         display_names=room_member_display_names(context.room) if context.room is not None else {},
-        mentioned_user_ids=lambda content: history_mentioned_user_ids(content, config, runtime_paths),
+        mentioned_user_ids=lambda content: history_mentioned_user_ids(
+            content,
+            context.current_config,
+            context.runtime_paths,
+        ),
         turn_restrictions=context.turn_restrictions,
         carry_inline_media=carry_inline_media,
     )
@@ -309,13 +321,7 @@ async def _copy_tags(
         return []
     records = state.tags if state is not None else {}
     copied: list[str] = []
-    for tag, record in sorted(records.items()):
-        source = record.state_event or {}
-        inherited = authenticated_content_denials(
-            source.get("sender"),
-            source.get("content"),
-            lambda sender: is_historical_managed_entity_id(sender, context.current_config, context.runtime_paths),
-        )
+    for tag in sorted(records):
         try:
             await set_thread_tag(
                 context.client,
@@ -323,9 +329,8 @@ async def _copy_tags(
                 new_root_id,
                 tag,
                 set_by=context.requester_id,
-                note=record.note,
-                data=record.data,
-                turn_restrictions=TurnRestrictions.combine((context.turn_restrictions, inherited)).derived(),
+                note=records[tag].note,
+                data=records[tag].data,
             )
         except ThreadTagsError as exc:
             warnings.append(f"Could not copy tag {tag}: {exc}")
@@ -366,7 +371,6 @@ async def _mark_source_moved(
             prepared.root_id,
             RESOLVED_THREAD_TAG,
             set_by=context.requester_id,
-            turn_restrictions=context.turn_restrictions,
         )
     except ThreadTagsError as exc:
         warnings.append(f"Could not mark the original thread resolved: {exc}")

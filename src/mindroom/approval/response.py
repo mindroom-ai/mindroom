@@ -151,8 +151,7 @@ async def plan_approval_calls(
             tool.requires_confirmation is True and tool.approval_type != POLICY_CONFIRMATION_APPROVAL_TYPE
         )
         requires_approval = requires_approval or tool_authored_confirmation
-        decision: ApprovalDecision | None = ApprovalDecision.APPROVED
-        reason: str | None = None
+        decision, reason = ApprovalDecision.APPROVED, None
         if requires_approval:
             # Read after the awaited policy, so a window that ended meanwhile approves nothing.
             gate = human_gate(
@@ -259,7 +258,6 @@ async def _publish_cards(
             thread_id=target.resolved_thread_id,
             grant_operation=timed_grant_operation(config, tool, call, tools=tools),
             explicit_confirmation=tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
-            turn_restrictions=continuation.origin.restrictions,
         )
         if card is None:
             raise RuntimeError(failure_reason)

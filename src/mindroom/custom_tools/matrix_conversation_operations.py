@@ -307,7 +307,6 @@ class MatrixMessageOperations:
         intent = send_claim.intent if send_claim is not None else None
         if intent is not None and intent.title_event_id is not None:
             return {"title": title, "title_event_id": intent.title_event_id}
-        # A keyed title is part of the original send, even after the root payload has been cleared.
         restrictions = TurnRestrictions.combine(
             (context.turn_restrictions, None if intent is None else intent.title_denials),
         )

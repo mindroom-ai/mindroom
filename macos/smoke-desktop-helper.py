@@ -15,6 +15,7 @@ from typing import Any
 from uuid import uuid4
 
 EXPECTED_EXTENSION_ID = "jihdpbhkelcipolllkdcioljjlipmjfo"
+EXPECTED_CHROME_WEB_STORE_EXTENSION_ID = "fhemaejefdfpeohidegklmbpbnbbinij"
 
 
 def _compute_extension_id(public_key_b64: str) -> str:
@@ -69,14 +70,10 @@ def _check_bundled_extension(helper_app: Path) -> None:
 
 def _check_native_messaging_cli(executable: Path) -> None:
     """Verify Native Messaging origin enforcement and immediate EOF clean exit."""
-    ok = subprocess.run(
-        [str(executable), f"chrome-extension://{EXPECTED_EXTENSION_ID}/"],
-        input=b"",
-        capture_output=True,
-        timeout=30,
-        check=False,
-    )
-    assert ok.returncode == 0, f"Expected clean EOF exit 0, got {ok.returncode}: {ok.stderr!r}"
+    for extension_id in (EXPECTED_CHROME_WEB_STORE_EXTENSION_ID, EXPECTED_EXTENSION_ID):
+        argv = [str(executable), f"chrome-extension://{extension_id}/"]
+        ok = subprocess.run(argv, input=b"", capture_output=True, timeout=30, check=False)
+        assert ok.returncode == 0, f"Expected clean EOF exit 0 for {extension_id}, got {ok.returncode}: {ok.stderr!r}"
 
     bad = subprocess.run(
         [str(executable), "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"],

@@ -39,7 +39,7 @@ from mindroom.matrix.client_delivery import (
 )
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.mentions import format_message_with_mentions
-from mindroom.matrix.provenance import OutboundProvenance, stamped
+from mindroom.matrix.provenance import stamped
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import thread_history_result
@@ -105,7 +105,7 @@ def _plan(
     plan = _plan_thread_copy(
         messages,
         entity_name_for_sender=ENTITY_IDS.get,
-        sender_is_historically_managed=lambda sender: sender in ENTITY_IDS,
+        is_historical_sender=lambda _sender: False,
         mover_id=CODE_ID,
         display_names=display_names if display_names is not None else {HUMAN_ID: "Dominic"},
         mentioned_user_ids=lambda _content: list(mentioned_user_ids or []),
@@ -395,15 +395,8 @@ def _thread(move: _Move) -> list[ResolvedVisibleMessage]:
 def _delivered_sends() -> AsyncMock:
     event_ids = iter(f"$copy{index}:localhost" for index in range(100))
 
-    async def send(
-        _client: object,
-        _room_id: str,
-        content: dict[str, Any],
-        *,
-        provenance: OutboundProvenance,
-        **_kwargs: object,
-    ) -> DeliveredMatrixEvent:
-        return DeliveredMatrixEvent(event_id=next(event_ids), content_sent=stamped(content, provenance))
+    async def send(_client: object, _room_id: str, content: dict[str, Any], **_kwargs: object) -> DeliveredMatrixEvent:
+        return DeliveredMatrixEvent(event_id=next(event_ids), content_sent=content)
 
     return AsyncMock(side_effect=send)
 
@@ -699,24 +692,12 @@ async def test_moved_message_mentions_whom_its_original_did(tmp_path: Path, case
 async def test_move_thread_copies_tags_posts_notice_and_resolves_source(tmp_path: Path) -> None:
     """The copy keeps the thread's tags and the original points to it and is resolved."""
     move = _move(tmp_path)
-    mover_policy = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
-    move.context = replace(move.context, turn_restrictions=mover_policy)
-    runtime_paths = move.context.runtime_paths
-    state = MatrixState.load(runtime_paths=runtime_paths)
-    state.add_account("agent_retired", "retired_general", "pw", domain="localhost")
-    save_matrix_state(state, runtime_paths)
     record = ThreadTagRecord(
         set_by="@mindroom_general:localhost",
         set_at="2026-10-09T12:00:00Z",
         data={"level": "high"},
     )
-    record._state_event = {
-        "sender": "@retired_general:localhost",
-        "content": {TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY]}},
-    }
-    forged = record.model_copy(deep=True)
-    forged._state_event = {**record._state_event, "sender": HUMAN_ID}
-    tags = ThreadTagsState(room_id=SOURCE_ROOM_ID, thread_root_id=ROOT_ID, tags={"priority": record, "ideas": forged})
+    tags = ThreadTagsState(room_id=SOURCE_ROOM_ID, thread_root_id=ROOT_ID, tags={"priority": record, "ideas": record})
     with _matrix(move, _thread(move), tags=tags) as mocks:
         payload = await _run()
 
@@ -728,11 +709,6 @@ async def test_move_thread_copies_tags_posts_notice_and_resolves_source(tmp_path
     ]
     assert {call.kwargs["set_by"] for call in mocks.set_tag.await_args_list} == {REQUESTER_ID}
     assert mocks.set_tag.await_args_list[0].kwargs["data"] == {"level": "high"}
-    assert [call.kwargs["turn_restrictions"].denied for call in mocks.set_tag.await_args_list] == [
-        mover_policy.denied,
-        frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
-        mover_policy.denied,
-    ]
     notice_call = mocks.send.await_args_list[-1]
     assert notice_call.args[:2] == (general, SOURCE_ROOM_ID)
     notice = notice_call.args[2]
@@ -764,10 +740,13 @@ async def test_move_thread_combines_only_trusted_original_restrictions(
 ) -> None:
     """Each actual copy keeps the caller's and trusted original's denials, but never their exceptions."""
     move = _move(tmp_path)
-    retired_id = move.ids["research"]
-    del move.context.config.agents["research"]
     calling = TurnRestrictions(denied_by_caller)
     move.context = replace(move.context, turn_restrictions=calling)
+    paths = move.context.runtime_paths
+    state = MatrixState.load(paths)
+    state.add_account("agent_retired", "renamed_retired", None, domain="localhost")
+    save_matrix_state(state, paths)
+    retired_id = "@renamed_retired:localhost"
     scope = GitHubPRScope("github", REQUESTER_ID, "code", SOURCE_ROOM_ID, ROOT_ID, "1" * 64)
     original = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
     history = [
@@ -794,9 +773,8 @@ async def test_move_thread_combines_only_trusted_original_restrictions(
                 "msgtype": "m.text",
                 TURN_RESTRICTIONS_KEY: original.to_dict(),
                 ORIGINAL_SENDER_KEY: REQUESTER_ID,
-                SKIP_MENTIONS_KEY: True,
             },
-            "$research:localhost",
+            "$retired:localhost",
         ),
     ]
     room_send, send = _real_sends(move)
@@ -805,20 +783,14 @@ async def test_move_thread_combines_only_trusted_original_restrictions(
 
     assert result["status"] == "ok"
     human, managed, retired, notice = (call.kwargs["content"] for call in room_send.await_args_list)
+    assert retired[ORIGINAL_SENDER_KEY] == retired_id
+    assert retired[TURN_RESTRICTIONS_KEY] == managed[TURN_RESTRICTIONS_KEY]
     assert human[ORIGINAL_SENDER_KEY] == REQUESTER_ID
     assert HOOK_SOURCE_KEY not in human
-    assert retired[ORIGINAL_SENDER_KEY] == retired_id
-    assert retired["body"] == f"{retired_id}: Retired"
     for fresh in (human, notice):
         assert fresh.get(TURN_RESTRICTIONS_KEY) == calling.to_dict()
         assert (TURN_RESTRICTIONS_KEY in fresh) == calling.is_restricted
-    assert (
-        managed[TURN_RESTRICTIONS_KEY]
-        == retired[TURN_RESTRICTIONS_KEY]
-        == {
-            "denied": sorted(denied_by_caller | {AUTOMATION_WRITE_CAPABILITY}),
-        }
-    )
+    assert managed[TURN_RESTRICTIONS_KEY] == {"denied": sorted(denied_by_caller | {AUTOMATION_WRITE_CAPABILITY})}
 
 
 @pytest.mark.asyncio

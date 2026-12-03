@@ -111,7 +111,6 @@ class ThreadSnoozeTools(Toolkit):
                 thread_id,
                 SNOOZED_THREAD_TAG,
                 set_by=context.requester_id,
-                turn_restrictions=context.turn_restrictions,
                 note=note,
                 data={"until": wake_at.isoformat()},
             )
@@ -124,7 +123,6 @@ class ThreadSnoozeTools(Toolkit):
                 until=wake_at,
                 note=note,
                 set_by=context.requester_id,
-                turn_restrictions=context.turn_restrictions,
             )
         return self._payload(
             "ok",
@@ -145,8 +143,6 @@ class ThreadSnoozeTools(Toolkit):
                 thread_id,
                 SNOOZED_THREAD_TAG,
                 requester_user_id=context.requester_id,
-                tag_removal_tracker=context.tag_removal_tracker,
-                turn_restrictions=context.turn_restrictions,
             )
         except ThreadTagsError as exc:
             return self._payload("error", action="unsnooze", thread_id=thread_id, message=str(exc))

@@ -16,7 +16,6 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import (
-    ACTING_REQUESTER_KEY,
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
     MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY,
     ORIGINAL_SENDER_KEY,
@@ -37,7 +36,6 @@ from mindroom.hooks import (
     AgentLifecycleContext,
     BeforeResponseContext,
     EnrichmentItem,
-    HookBindings,
     HookContext,
     HookMessageSender,
     HookRegistry,
@@ -54,28 +52,20 @@ from mindroom.hooks.sender import HookMessageSender as SenderAlias
 from mindroom.hooks.sender import build_hook_message_sender, send_hook_message
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.logging_config import get_logger
-from mindroom.matrix.provenance import TurnOutput
-from mindroom.matrix.source_provenance import TurnSource
+from mindroom.matrix.provenance import stamped
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.response_payload_preparation import DispatchPayloadInputs
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, ResponseAction
 from mindroom.turn_record import TurnRecord
-from mindroom.turn_restrictions import (
-    AUTOMATION_WRITE_CAPABILITY,
-    MALFORMED_TURN_RESTRICTIONS,
-    SLACK_WRITE_CAPABILITY,
-    GitHubPRScope,
-    TurnRestrictions,
-)
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from mindroom.turns.dispatch import TurnDispatcher
 from tests.access_schema_support import (
     refresh_memberships,
     with_current_room_member_access,
     with_responder_access,
 )
-from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import _hook_plugin as _plugin
 from tests.bot_helpers import make_test_agent_bot
 from tests.conftest import (
@@ -85,7 +75,6 @@ from tests.conftest import (
     install_runtime_journal_support,
     make_conversation_reader_mock,
     make_matrix_client_mock,
-    make_relation_lookup,
     message_origin,
     prepare_payload_via_seam,
     replace_turn_deps,
@@ -154,97 +143,6 @@ async def test_hook_send_formats_only_joined_agent_aliases(tmp_path: Path) -> No
 def test_hooks_package_reexports_hook_message_sender() -> None:
     """The public hooks package should keep exporting HookMessageSender."""
     assert HookMessageSender is SenderAlias
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("policy", ["scoped", "null", "malformed"])
-async def test_unrestricted_hook_sender_normalizes_edit_denials(tmp_path: Path, policy: str) -> None:
-    """A direct sender call stamps both views of an edit and never forwards the caller's PR scope."""
-    config = _config(tmp_path)
-    paths = runtime_paths_for(config)
-    entity_ids(config, paths)
-    client = make_matrix_client_mock()
-    reader = make_conversation_reader_mock()
-    reader.latest_thread_event_id.return_value = "$source"
-    sender = build_hook_message_sender(client, config, paths, conversation_reader=reader)
-    room_id = "!room:localhost"
-    requester = "@user:localhost"
-    tool_context = make_test_tool_runtime_context(
-        agent_name="code",
-        target=MessageTarget.resolve(room_id, "$thread", "$source"),
-        requester_id=requester,
-        client=client,
-        config=config,
-        runtime_paths=paths,
-        conversation_reader=reader,
-        relations=make_relation_lookup(),
-        hooks=HookBindings(message_sender=sender),
-    )
-    assert tool_context.hooks.message_sender is sender
-
-    scope = GitHubPRScope("source", requester, "code", room_id, "$thread", "1" * 64)
-    scoped = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
-    raw = {"scoped": scoped.to_dict(), "null": None, "malformed": {}}[policy]
-    inner = {"body": "changed", "msgtype": "m.text"}
-    extra = {
-        "m.new_content": inner,
-        "m.relates_to": {"rel_type": "m.replace", "event_id": "$source"},
-        TURN_RESTRICTIONS_KEY: raw,
-    }
-    client.room_send.return_value = nio.RoomSendResponse("$edit", room_id)
-    assert await sender(room_id, "* changed", "$thread", "test", extra) == "$edit"
-
-    content = client.room_send.await_args.kwargs["content"]
-    expected = (scoped.derived() if policy == "scoped" else MALFORMED_TURN_RESTRICTIONS).to_dict()
-    assert content[TURN_RESTRICTIONS_KEY] == expected
-    assert content["m.new_content"] == {**inner, TURN_RESTRICTIONS_KEY: expected}
-    assert TURN_RESTRICTIONS_KEY not in inner
-    assert extra[TURN_RESTRICTIONS_KEY] is raw
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["output", "source-with-denials", "source-without-denials"])
-async def test_hook_send_merges_edit_denials_with_explicit_provenance(tmp_path: Path, source: str) -> None:
-    """Additional denials suppress any source grant without dropping a TurnOutput's requester."""
-    config = _config(tmp_path)
-    paths = runtime_paths_for(config)
-    entity_ids(config, paths)
-    room_id = "!room:localhost"
-    requester = "@user:localhost"
-    scope = GitHubPRScope("source", requester, "code", room_id, "$thread", "1" * 64)
-    policy = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
-    provenance = TurnOutput(policy, requester) if source == "output" else TurnSource(policy)
-    inner = {"body": "changed", "msgtype": "m.text"}
-    expected = policy.to_dict()
-    if source != "source-without-denials":
-        inner[TURN_RESTRICTIONS_KEY] = {"denied": [SLACK_WRITE_CAPABILITY]}
-        expected = {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]}
-    extra = {"m.new_content": inner, "m.relates_to": {"rel_type": "m.replace", "event_id": "$source"}}
-    client = make_matrix_client_mock()
-    client.room_send.return_value = nio.RoomSendResponse("$edit", room_id)
-
-    reader = make_conversation_reader_mock()
-    reader.latest_thread_event_id.return_value = "$source"
-    assert (
-        await send_hook_message(
-            client,
-            config,
-            paths,
-            room_id,
-            "* changed",
-            "$thread",
-            "test",
-            extra,
-            conversation_reader=reader,
-            provenance=provenance,
-        )
-        == "$edit"
-    )
-
-    content = client.room_send.await_args.kwargs["content"]
-    for layer in (content, content["m.new_content"]):
-        assert layer[TURN_RESTRICTIONS_KEY] == expected
-        assert layer.get(ACTING_REQUESTER_KEY) == (requester if source == "output" else None)
 
 
 def _message_received_context(
@@ -451,61 +349,6 @@ async def test_hook_context_send_message_supports_multiple_hook_sends(tmp_path: 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("caller", ["absent", "null", "scoped"])
-async def test_hook_send_combines_restrictions_and_drops_caller_or_envelope_scope(tmp_path: Path, caller: str) -> None:
-    """Even ordinary hook sends keep all denials without mutating caller metadata or relaying authority."""
-    sender = AsyncMock(return_value="$sent")
-    context = _message_received_context(tmp_path, message_sender=sender)
-    envelope = context.envelope
-    scope = GitHubPRScope("source", envelope.requester_id, "code", envelope.room_id, "$thread", "1" * 64)
-    trusted = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
-    context = replace(
-        context,
-        envelope=replace(envelope, origin=replace(envelope.origin, restrictions=trusted)),
-        _turn_restrictions=TurnRestrictions(frozenset({"example:write"})),
-    )
-    extra: dict[str, object] = {"custom": True}
-    expected = {AUTOMATION_WRITE_CAPABILITY, "example:write"}
-    if caller == "null":
-        expected.update(MALFORMED_TURN_RESTRICTIONS.denied)
-        extra[TURN_RESTRICTIONS_KEY] = None
-    elif caller == "scoped":
-        expected.add(SLACK_WRITE_CAPABILITY)
-        extra[TURN_RESTRICTIONS_KEY] = TurnRestrictions(frozenset(expected), scope).to_dict()
-    original = extra.copy()
-
-    assert await context.send_message(envelope.room_id, "follow-up", extra_content=extra) == "$sent"
-
-    sent = sender.await_args.args[4]
-    assert sent[TURN_RESTRICTIONS_KEY] == {"denied": sorted(expected)}
-    assert sent["custom"] is True
-    assert extra == original
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("inner_raw", [None, {"denied": ["other:write"]}])
-async def test_hook_edit_stamps_outer_and_inner_denials(tmp_path: Path, inner_raw: object) -> None:
-    """A managed edit cannot descope restrictions once Matrix projects its replacement content."""
-    sender = AsyncMock(return_value="$edit")
-    context = replace(
-        _message_received_context(tmp_path, message_sender=sender),
-        _turn_restrictions=TurnRestrictions(frozenset({"plugin:write"})),
-    )
-    inner = {"body": "changed", TURN_RESTRICTIONS_KEY: inner_raw}
-    extra = {"m.new_content": inner, "m.relates_to": {"rel_type": "m.replace", "event_id": "$source"}}
-    assert await context.send_message(context.envelope.room_id, "* changed", extra_content=extra) == "$edit"
-
-    sent = sender.await_args.args[4]
-    expected = (
-        MALFORMED_TURN_RESTRICTIONS.denied | {"plugin:write"} if inner_raw is None else {"other:write", "plugin:write"}
-    )
-    assert sent[TURN_RESTRICTIONS_KEY] == {"denied": sorted(expected)}
-    assert sent["m.new_content"] == {"body": "changed", TURN_RESTRICTIONS_KEY: sent[TURN_RESTRICTIONS_KEY]}
-    assert inner[TURN_RESTRICTIONS_KEY] is inner_raw
-    assert TURN_RESTRICTIONS_KEY not in extra
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("context_kind", ["enrich", "before", "after"])
 @pytest.mark.parametrize(
     ("envelope_kind", "expected_depth"),
@@ -588,6 +431,28 @@ async def test_downstream_hook_dispatch_sends_one_hop_past_the_envelopes_message
             HOOK_MESSAGE_RECEIVED_DEPTH_KEY: expected_depth,
         },
     ]
+
+
+@pytest.mark.asyncio
+async def test_envelope_hook_sends_derived_denials_without_extending_sender_signature(tmp_path: Path) -> None:
+    """A real bound sender turns the envelope's denials into outbound provenance without forwarding PR scope."""
+    context = _message_received_context(tmp_path)
+    envelope = context.envelope
+    scope = GitHubPRScope("source", envelope.requester_id, "code", envelope.room_id, None, "1" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    context.envelope = replace(envelope, origin=replace(envelope.origin, restrictions=restrictions))
+    context.message_sender = build_hook_message_sender(
+        make_matrix_client_mock(),
+        context.config,
+        context.runtime_paths,
+        conversation_reader=make_conversation_reader_mock(),
+    )
+    send = AsyncMock(return_value=delivered_matrix_event("$hook"))
+    with patch("mindroom.hooks.sender.send_matrix_message", send):
+        assert await context.send_message(envelope.room_id, "continue", trigger_dispatch=True) == "$hook"
+    wire = stamped(send.await_args.args[2], send.await_args.kwargs["provenance"])
+    assert wire[TURN_RESTRICTIONS_KEY] == restrictions.derived().to_dict()
+    assert wire[ORIGINAL_SENDER_KEY] == envelope.requester_id
 
 
 @pytest.mark.asyncio

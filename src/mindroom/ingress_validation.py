@@ -18,7 +18,6 @@ from mindroom.constants import (
     ROUTER_AGENT_NAME,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
-    TURN_RESTRICTIONS_KEY,
 )
 from mindroom.contacts.turns import contact_admission, contact_room
 from mindroom.dispatch_source import (
@@ -49,6 +48,7 @@ from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import (
     UNATTENDED_TURN_RESTRICTIONS,
     TurnRestrictions,
+    authenticated_content_denials,
     turn_restrictions_from_trusted_content,
 )
 from mindroom.turns.facts import IngressFacts
@@ -143,7 +143,7 @@ class IngressValidator:
         raw_content = source_dict.get("content")
         content: Mapping[str, Any] = cast("Mapping[str, Any]", raw_content) if isinstance(raw_content, dict) else {}
         sender_entity_name = self.managed_entity_name_for_sender(sender)
-        # Only a current managed sender may claim provenance or requester authority.
+        # The one trust rule: only a sender the entity registry manages may claim where its content came from.
         trusted_content: Mapping[str, Any] = content if sender_entity_name is not None else {}
         content_source_kind = source_kind_from_content(trusted_content)
         resolved_source_kind = source_kind or content_source_kind or MESSAGE_SOURCE_KIND
@@ -174,7 +174,6 @@ class IngressValidator:
             room_id=room_id,
             agent_name=self.deps.agent_name,
             sender_ids=filter(None, (sender, lane_requester_id, acting_requester_id)),
-            sender=sender,
             # Preserve the party's own echo without skipping the non-party room check.
             self_echo=(
                 sender == lane_requester_id == self.deps.matrix_id.full_id
@@ -208,18 +207,17 @@ class IngressValidator:
             if is_automation_source_kind(resolved_source_kind)
             else automation_origin_from_content(trusted_content)
         )
-        if (
-            sender_entity_name is None
-            and (TURN_RESTRICTIONS_KEY in content or HOOK_SOURCE_KEY in content)
-            and (
-                (contact is not None and contact.remote_agent_id == sender)
-                or is_historical_managed_entity_id(sender, self.deps.runtime.config, self.deps.runtime_paths)
-            )
-        ):
-            # Retired bots and admitted remote contacts can authenticate denials, but not a PR exception.
-            restrictions = _trusted_turn_restrictions(content, source_dict, event_id=event_id).derived()
-        else:
+        if sender_entity_name is not None:
             restrictions = _trusted_turn_restrictions(trusted_content, source_dict, event_id=event_id)
+        else:
+            restrictions = authenticated_content_denials(
+                sender,
+                content,
+                lambda user_id: (
+                    (contact is not None and contact.remote_agent_id == user_id)
+                    or is_historical_managed_entity_id(user_id, self.deps.runtime.config, self.deps.runtime_paths)
+                ),
+            )
         if automation_origin is not None:
             restrictions = TurnRestrictions.combine((restrictions, UNATTENDED_TURN_RESTRICTIONS))
         return IngressFacts(

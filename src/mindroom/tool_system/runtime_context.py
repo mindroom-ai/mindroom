@@ -64,7 +64,6 @@ if TYPE_CHECKING:
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
     from mindroom.response_turn import PausedAttempt
     from mindroom.runtime_protocols import OrchestratorRuntime
-    from mindroom.thread_tags import TagRemovalTracker
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
@@ -142,12 +141,6 @@ class ToolRuntimeContext:
     # while remaining an init field so ``replace(...)`` views (e.g. ``tool_runtime_model_context``) share the same set.
     _resolved_thread_ids: set[str] = field(default_factory=set, kw_only=True, repr=False, compare=False)
 
-    def __post_init__(self) -> None:
-        """Bind Matrix hook capabilities on new contexts and when a turn tightens policy via replace()."""
-        hooks = self.hooks.with_turn_restrictions(self.turn_restrictions)
-        if hooks is not self.hooks:
-            object.__setattr__(self, "hooks", hooks)
-
     @property
     def current_config(self) -> Config:
         """Return the managed runtime's current config or this detached snapshot."""
@@ -162,11 +155,6 @@ class ToolRuntimeContext:
         """Add restrictions without relaxing any retained limits."""
         combined = TurnRestrictions.combine((self.turn_restrictions, restrictions))
         return self if combined == self.turn_restrictions else replace(self, turn_restrictions=combined)
-
-    @property
-    def tag_removal_tracker(self) -> TagRemovalTracker | None:
-        """Return the runtime's tracker for empty thread-tag tombstones, if attached."""
-        return None if self.orchestrator is None else self.orchestrator.reactive_triggers
 
     def judgment_observation(
         self,
@@ -187,7 +175,6 @@ class ToolRuntimeContext:
             thread_id=thread_id,
             turn_id=self.turn_id,
             parent_turn_id=self.parent_turn_id,
-            turn_restrictions=self.turn_restrictions,
         )
 
     @property
@@ -774,7 +761,6 @@ def scope_hook_context_kwargs(
         ),
         "turn_id": context.turn_id,
         "parent_turn_id": context.parent_turn_id,
-        "_turn_restrictions": context.turn_restrictions,
         "agent_name": scope.scope_id if scope.kind == "team" else context.agent_name,
         "scope": scope,
         "session_id": session_id,
@@ -911,7 +897,6 @@ async def emit_custom_event(
         ),
         turn_id=context.turn_id,
         parent_turn_id=context.parent_turn_id,
-        _turn_restrictions=context.turn_restrictions,
         payload=payload,
         source_plugin=plugin_name,
         room_id=context.room_id,

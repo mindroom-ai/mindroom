@@ -51,6 +51,7 @@ from mindroom.reactive_triggers.script_check import (
 )
 from mindroom.reactive_triggers.store import ReactiveTriggerStore, ReactiveTriggerStoreError
 from mindroom.requester_identity import (
+    is_historical_managed_entity_id,
     is_human_requester_id,
     is_persisted_managed_entity_id,
     managed_entity_user_ids,
@@ -58,8 +59,8 @@ from mindroom.requester_identity import (
 )
 from mindroom.thread_tags import reopen_thread_if_resolved
 from mindroom.turn_restrictions import (
+    ALL_CAPABILITIES,
     AUTOMATION_WRITE_CAPABILITY,
-    UNRESTRICTED,
     GitHubPRScope,
     TurnRestrictions,
     github_allowed_repos_digest,
@@ -81,7 +82,6 @@ if TYPE_CHECKING:
         TriggerEvent,
         TriggerHealthNoticeRecord,
     )
-    from mindroom.thread_tags import TagRemovalTracker
 
 logger = get_logger(__name__)
 
@@ -441,7 +441,11 @@ def _check_room_source_sender(
     if source.include_bots:
         if is_persisted_managed_entity_id(actor, config, runtime_paths):
             return None
-    elif not is_human_requester_id(actor, config, runtime_paths):
+    elif not is_human_requester_id(actor, config, runtime_paths) or is_historical_managed_entity_id(
+        actor,
+        config,
+        runtime_paths,
+    ):
         return DispatchResult(status="skipped", reason="source_sender_not_human")
 
     source_agent_name = getattr(source_bot, "agent_name", None) or rule.target.agent
@@ -475,7 +479,6 @@ async def dispatch_reactive_trigger(
     memberships: AgentReplyMembershipIndex,
     event_sources: EventSourceRegistry | None = None,
     config_provider: Callable[[], Config] | None = None,
-    tag_removal_tracker: TagRemovalTracker | None = None,
 ) -> DispatchResult:
     """Verify owner-scoped policy/auth/membership/source access and post one Matrix wake-agent message."""
     rejection = await _check_dispatch_preconditions(
@@ -508,14 +511,11 @@ async def dispatch_reactive_trigger(
 
     if rule.target.reopen_on_fire and thread_event_id is not None:
         try:
-            restrictions = firing_turn_denials(rule, firing, event_sources)
             await reopen_thread_if_resolved(
                 target_bot.client,
                 rule.target.room_id,
                 thread_event_id,
                 requester_user_id=rule.owner_user_id,
-                tag_removal_tracker=tag_removal_tracker,
-                turn_restrictions=restrictions,
             )
         except Exception:
             logger.warning(
@@ -763,25 +763,6 @@ def _check_owner_reply_authorization(
     return None if allowed else DispatchResult(status="skipped", reason="owner_not_authorized")
 
 
-def firing_turn_denials(
-    rule: ReactiveTriggerRecord,
-    firing: FiringRecord,
-    event_sources: EventSourceRegistry | None,
-) -> TurnRestrictions:
-    """Return denials shared by the firing and all work derived from it, without a PR exception."""
-    if isinstance(rule.source, ExternalEventSourceSpec):
-        registered = event_sources.get(rule.source.source_id) if event_sources is not None else None
-        denied = {AUTOMATION_WRITE_CAPABILITY, *firing.event.denied_capabilities}
-        if registered is not None:
-            denied.update(registered.denied_capabilities)
-        return TurnRestrictions(frozenset(denied))
-    if isinstance(rule.source, GitHubPRSourceSpec):
-        return _POLL_OUTPUT_RESTRICTIONS
-    if isinstance(rule.source, (RoomMessageSourceSpec, ThreadTagSourceSpec)):
-        return TurnRestrictions(frozenset(firing.event.denied_capabilities))
-    return UNRESTRICTED
-
-
 def _build_dispatch_content(
     *,
     rule: ReactiveTriggerRecord,
@@ -818,14 +799,18 @@ def _build_dispatch_content(
         REACTIVE_TRIGGER_ID_KEY: rule.trigger_id,
         REACTIVE_TRIGGER_DEDUPE_KEY: firing.dedupe_key,
     }
-    restrictions = firing_turn_denials(rule, firing, event_sources)
+    restrictions = TurnRestrictions()
     if isinstance(rule.source, ExternalEventSourceSpec):
         source_id = rule.source.source_id
         extra_content[HOOK_SOURCE_KEY] = event_source_hook_source(source_id)
         registered = event_sources.get(source_id) if event_sources is not None else None
+        denied = {AUTOMATION_WRITE_CAPABILITY, *firing.event.denied_capabilities}
+        if registered is not None:
+            denied.update(registered.denied_capabilities)
+        scope = None
         source = config.triggers.event_sources.get(source_id)
         if (
-            not restrictions.denies_all
+            ALL_CAPABILITIES not in denied
             and rule.source.source_origin == "yaml"
             and firing.event.verified_source_kind == "github"
             and registered is None
@@ -840,9 +825,12 @@ def _build_dispatch_content(
                 thread_id=thread_event_id,
                 allowed_repos_digest=github_allowed_repos_digest(source.allowed_repos),
             )
-            restrictions = TurnRestrictions(denied=restrictions.denied, github_pr_scope=scope)
+        restrictions = TurnRestrictions(denied=frozenset(denied), github_pr_scope=scope)
     elif isinstance(rule.source, GitHubPRSourceSpec):
         extra_content[HOOK_SOURCE_KEY] = github_pr_hook_source(rule.source.webhook_source_id)
+        restrictions = _POLL_OUTPUT_RESTRICTIONS
+    elif isinstance(rule.source, (RoomMessageSourceSpec, ThreadTagSourceSpec)):
+        restrictions = TurnRestrictions(denied=frozenset(firing.event.denied_capabilities))
     if per_fire_root:
         extra_content[PER_FIRE_THREAD_ROOT_KEY] = True
 

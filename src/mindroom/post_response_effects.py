@@ -16,7 +16,6 @@ from mindroom.thread_summary.automatic import maybe_generate_thread_summary
 from mindroom.thread_summary.schedule import should_queue_thread_summary as should_queue_thread_summary_check
 from mindroom.timing import timed
 from mindroom.tool_system.events import strip_visible_tool_markers
-from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -27,7 +26,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.final_delivery import FinalDeliveryOutcome
-    from mindroom.interactive import InteractiveMetadata
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.message_target import MessageTarget
 
@@ -45,7 +43,6 @@ class ResponseOutcome:
     response_target: MessageTarget | None = None
     thread_summary_message_count_hint: int | None = None
     thread_summary_entity_name: str | None = None
-    turn_restrictions: TurnRestrictions = UNRESTRICTED
 
     @property
     def session_id(self) -> str | None:
@@ -58,7 +55,7 @@ class PostResponseEffectsDeps:
     """Narrow side-effect surface needed to finalize one response."""
 
     logger: structlog.stdlib.BoundLogger
-    add_interactive_buttons: Callable[[str, InteractiveMetadata, TurnRestrictions], Awaitable[None]] | None = None
+    add_interactive_buttons: Callable[[str, interactive.InteractiveMetadata], Awaitable[None]] | None = None
     queue_memory_persistence: Callable[[], None] | None = None
     queue_skill_review: Callable[[str], Awaitable[None]] | None = None
     # Receives the reply's cost: zero when it used no priced model, None when the cost is unknown.
@@ -167,8 +164,7 @@ class PostResponseEffectsSupport:
 
         async def add_interactive_buttons(
             event_id: str,
-            interactive_metadata: InteractiveMetadata,
-            turn_restrictions: TurnRestrictions,
+            interactive_metadata: interactive.InteractiveMetadata,
         ) -> None:
             expected = InteractivePrompt(
                 creator_agent=self.agent_name,
@@ -188,7 +184,6 @@ class PostResponseEffectsSupport:
                 room_id,
                 event_id,
                 interactive_metadata.options_as_list(),
-                turn_restrictions=turn_restrictions,
             )
 
         return PostResponseEffectsDeps(
@@ -264,7 +259,6 @@ async def apply_post_response_effects(
         await deps.add_interactive_buttons(
             response_event_id,
             final_delivery_outcome.interactive_metadata,
-            outcome.turn_restrictions,
         )
     elif response_event_id is not None and (
         "React with an emoji or type the number to respond." in (final_delivery_outcome.final_visible_body or "")
@@ -334,6 +328,5 @@ async def apply_post_response_effects(
             DeliveredResponse(
                 event_id=response_event_id,
                 body=_delivered_body(final_delivery_outcome),
-                turn_restrictions=outcome.turn_restrictions.derived(),
             ),
         )

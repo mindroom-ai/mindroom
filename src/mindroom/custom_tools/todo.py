@@ -26,10 +26,9 @@ from mindroom.custom_tools.todo_state import (
     locked_update_json,
     no_write,
     read_json,
-    read_todo_turn_restrictions,
     state_root,
     todo_item,
-    todo_turn_restrictions_fields,
+    todo_turn_restrictions,
     todos_path,
 )
 from mindroom.custom_tools.todo_template_render import render_trusted_template, render_workspace_template
@@ -241,6 +240,15 @@ def _ensure_thread_state(data: dict[str, Any], room_id: str, thread_id: str) -> 
         data["items"] = []
 
 
+def _record_mutation(data: dict[str, Any], now: str) -> None:
+    data["updated_at"] = now
+    restrictions = _runtime_context().turn_restrictions
+    if restrictions.is_restricted:
+        data["turn_restrictions"] = TurnRestrictions.combine(
+            (todo_turn_restrictions(data), restrictions.derived()),
+        ).to_dict()
+
+
 def _dependency_ids(depends_on: str) -> list[str]:
     return [dep.strip() for dep in depends_on.split(",") if dep.strip()]
 
@@ -261,24 +269,17 @@ def _would_create_cycle(items_by_id: dict[str, dict[str, Any]], item_id: str, ne
     return False
 
 
-def _terminal_transition_message(
-    items: list[dict[str, Any]],
-    completed_id: str,
-    restrictions: TurnRestrictions,
-) -> str:
-    """Propagate denials to direct dependents and report the ones now actionable."""
+def _newly_unblocked(items: list[dict[str, Any]], changed_id: str) -> list[dict[str, Any]]:
     items_by_id = {item["id"]: item for item in items}
-    unblocked: list[str] = []
+    unblocked: list[dict[str, Any]] = []
     for item in items:
-        if completed_id not in item.get("depends_on", []):
+        if item["status"] != "open":
             continue
-        # Inherit denials even if still blocked, without changing who requested the dependent.
-        if restrictions.is_restricted:
-            combined = TurnRestrictions.combine((read_todo_turn_restrictions(item), restrictions))
-            item.update(todo_turn_restrictions_fields(combined))
+        if changed_id not in item.get("depends_on", []):
+            continue
         if is_actionable(item, items_by_id):
-            unblocked.append(f"`{item['id']}` {item['title']}")
-    return "\nNow unblocked: " + ", ".join(unblocked) if unblocked else ""
+            unblocked.append(item)
+    return unblocked
 
 
 def _templates_dir() -> Path:
@@ -646,11 +647,6 @@ def _current_scope() -> tuple[Path, str, str, str]:
     return todos_path(state_root(ctx.runtime_paths), ctx.room_id, thread_id), ctx.room_id, thread_id, ctx.agent_name
 
 
-def _requester_and_denials() -> tuple[str, TurnRestrictions]:
-    ctx = _runtime_context()
-    return ctx.requester_id, ctx.turn_restrictions.derived()
-
-
 def _configured_agent_names() -> set[str]:
     return set(_runtime_context().current_config.agents)
 
@@ -886,7 +882,7 @@ class TodoTools(Toolkit):
         assignee_error = _assignee_error(assigned_agent, _configured_agent_names())
         if assignee_error is not None:
             return assignee_error
-        requester_id, turn_restrictions = _requester_and_denials()
+        requester_id = _runtime_context().requester_id
 
         def create_plan(data: dict[str, Any]) -> list[dict[str, Any]]:
             _ensure_thread_state(data, room_id, thread_id)
@@ -902,11 +898,10 @@ class TodoTools(Toolkit):
                     assigned_agent=assigned_agent,
                     requester_id=requester_id,
                     now=now,
-                    turn_restrictions=turn_restrictions,
                 )
                 data["items"].append(item)
                 created.append(item)
-            data["updated_at"] = now
+            _record_mutation(data, now)
             return created
 
         created = locked_update_json(path, create_plan)
@@ -952,7 +947,7 @@ class TodoTools(Toolkit):
         assignee_error = _assignee_error(resolved_agent, _configured_agent_names())
         if assignee_error is not None:
             return assignee_error
-        requester_id, turn_restrictions = _requester_and_denials()
+        requester_id = _runtime_context().requester_id
 
         def create_item(data: dict[str, Any]) -> dict[str, Any] | NoWriteResult:
             _ensure_thread_state(data, room_id, thread_id)
@@ -971,10 +966,9 @@ class TodoTools(Toolkit):
                 requester_id=requester_id,
                 now=now,
                 status=status,
-                turn_restrictions=turn_restrictions,
             )
             data["items"].append(item)
-            data["updated_at"] = now
+            _record_mutation(data, now)
             return item
 
         if dep_ids and not path.exists():
@@ -1074,7 +1068,7 @@ class TodoTools(Toolkit):
             return "Title cannot be empty."
         if not path.exists():
             return f"Todo `{todo_id}` not found."
-        requester_id, turn_restrictions = _requester_and_denials()
+        requester_id = _runtime_context().requester_id
 
         def do_update(data: dict[str, Any]) -> str | NoWriteResult:  # noqa: C901, PLR0911, PLR0912
             _ensure_thread_state(data, room_id, thread_id)
@@ -1111,12 +1105,8 @@ class TodoTools(Toolkit):
                 fields["assigned_agent"] = new_agent
             if not fields:
                 return no_write("No fields to update.")
-            existing_restrictions = read_todo_turn_restrictions(item)
-            next_restrictions = TurnRestrictions.combine((existing_restrictions, turn_restrictions))
-            if (
-                item.get("requester_id") == requester_id
-                and existing_restrictions == next_restrictions
-                and all(item.get(key) == value for key, value in fields.items())
+            if item.get("requester_id") == requester_id and all(
+                item.get(key) == value for key, value in fields.items()
             ):
                 return no_write("No changes.")
 
@@ -1124,15 +1114,17 @@ class TodoTools(Toolkit):
             now = _now_iso()
             status_changed = bool(status) and item["status"] != status
             item.update(fields, requester_id=requester_id, updated_at=now)
-            item.update(todo_turn_restrictions_fields(next_restrictions))
             if status_changed:
                 item["completed_at"] = now if status == "done" else None
-            data["updated_at"] = now
-            unblocked_message = (
-                _terminal_transition_message(data["items"], todo_id, next_restrictions)
-                if status_changed and status in TERMINAL_STATUSES
-                else ""
-            )
+            _record_mutation(data, now)
+            unblocked_message = ""
+            if status_changed and status in TERMINAL_STATUSES:
+                unblocked = _newly_unblocked(data["items"], todo_id)
+                if unblocked:
+                    names = ", ".join(
+                        f"`{unblocked_item['id']}` {unblocked_item['title']}" for unblocked_item in unblocked
+                    )
+                    unblocked_message = f"\nNow unblocked: {names}"
             changes = ", ".join(
                 f"title='{value}'" if key == "title" else f"{'assigned' if key == 'assigned_agent' else key}={value}"
                 for key, value in fields.items()
@@ -1180,7 +1172,7 @@ class TodoTools(Toolkit):
             assignee_error = _assignee_error(assignee, configured_agents)
             if assignee_error is not None:
                 return assignee_error
-        requester_id, turn_restrictions = _requester_and_denials()
+        requester_id = _runtime_context().requester_id
 
         def apply_template(data: dict[str, Any]) -> list[dict[str, Any]]:
             _ensure_thread_state(data, room_id, thread_id)
@@ -1196,12 +1188,11 @@ class TodoTools(Toolkit):
                     assigned_agent=assignee,
                     requester_id=requester_id,
                     now=now,
-                    turn_restrictions=turn_restrictions,
                 )
                 for new_id, template_todo, assignee in zip(new_ids, rendered_template["todos"], assignees, strict=True)
             ]
             data["items"].extend(created)
-            data["updated_at"] = now
+            _record_mutation(data, now)
             return created
 
         created_items = locked_update_json(path, apply_template)

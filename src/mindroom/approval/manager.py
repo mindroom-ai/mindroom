@@ -38,7 +38,6 @@ from mindroom.event_journal import (
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
 from mindroom.logging_config import get_logger
-from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 from mindroom.redaction import nests_beyond_redaction_depth, redact_sensitive_data, truncate_review_text
 from mindroom.tool_approval_grants import (
@@ -51,7 +50,6 @@ from mindroom.tool_approval_grants import (
     valid_auto_approve_seconds,
 )
 from mindroom.tool_system.tool_calls import sanitize_failure_text, sanitize_failure_value
-from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
@@ -69,7 +67,6 @@ if TYPE_CHECKING:
         ScheduledApprovalArmState,
     )
     from mindroom.event_journal.approval_signals import DecidedCard
-    from mindroom.turn_restrictions import TurnRestrictions
 
 _ResolutionStatus = Literal["approved", "denied"]
 
@@ -297,7 +294,6 @@ class ApprovalManager:
         grant_operation: ApprovalOperation | None,
         explicit_confirmation: bool = False,
         toolkit_name: str | None = None,
-        turn_restrictions: TurnRestrictions = UNRESTRICTED,
     ) -> ApprovalCardReservation | None:
         """Prepare the frozen card payload of one paused-reply call without creating delivery debt."""
         return await self._prepare_approval_card(
@@ -314,7 +310,6 @@ class ApprovalManager:
             approver_user_id=approver_user_id,
             expires_at_ns=expires_at_ns,
             grant_operation=None if explicit_confirmation else grant_operation,
-            turn_restrictions=turn_restrictions,
             target_fields={
                 **({"explicit_confirmation": True} if explicit_confirmation else {}),
                 "continuation_id": continuation_id,
@@ -346,7 +341,6 @@ class ApprovalManager:
         grant_operation: ApprovalOperation | None = None,
         response_event_id: str | None = None,
         explicit_confirmation: bool = False,
-        turn_restrictions: TurnRestrictions = UNRESTRICTED,
     ) -> BackgroundApprovalDecision:
         """Publish and await one durable exact-call background approval.
 
@@ -387,7 +381,6 @@ class ApprovalManager:
             approver_user_id=approver_user_id,
             expires_at_ns=expires_at_ns,
             grant_operation=grant_operation,
-            turn_restrictions=turn_restrictions,
             target_fields={
                 "approval_target": "background_script",
                 **({"explicit_confirmation": True} if explicit_confirmation else {}),
@@ -476,7 +469,6 @@ class ApprovalManager:
         approver_user_id: str,
         scheduled_for_text: str,
         any_arguments_offered: bool,
-        turn_restrictions: TurnRestrictions = UNRESTRICTED,
     ) -> bool:
         """Publish one card approving the call a scheduled task stores for later."""
         cards = self.cards
@@ -496,7 +488,6 @@ class ApprovalManager:
             requester_id=binding.requester_id,
             approver_user_id=approver_user_id,
             expires_at_ns=binding.execute_at_ns,
-            turn_restrictions=turn_restrictions,
             target_fields={
                 **_scheduled_call_target(binding.task_id, binding.execute_at_ns),
                 "scheduled_window_seconds": SCHEDULED_APPROVAL_WINDOW_NS // 1_000_000_000,
@@ -525,7 +516,6 @@ class ApprovalManager:
         *,
         arguments_json: str,
         approver_user_id: str,
-        turn_restrictions: TurnRestrictions = UNRESTRICTED,
     ) -> ScheduledCallClaim | ScheduledCallRefusal | None:
         """Spend a scheduled approval for the arguments about to run and publish its receipt.
 
@@ -548,7 +538,6 @@ class ApprovalManager:
             requester_id=call.requester_id,
             approver_user_id=approver_user_id,
             expires_at_ns=call.execute_at_ns + SCHEDULED_APPROVAL_WINDOW_NS,
-            turn_restrictions=turn_restrictions,
             target_fields=_scheduled_call_target(call.task_id, call.execute_at_ns),
         )
         if receipt is None:
@@ -604,7 +593,6 @@ class ApprovalManager:
         expires_at_ns: int,
         target_fields: dict[str, object],
         grant_operation: ApprovalOperation | None = None,
-        turn_restrictions: TurnRestrictions = UNRESTRICTED,
     ) -> ApprovalCardReservation | None:
         """Prepare one shared pending-card payload for a typed exact-call target."""
         event_arguments = await asyncio.to_thread(_build_event_arguments, raw_arguments)
@@ -639,7 +627,6 @@ class ApprovalManager:
             labels = _contact_argument_labels(self.config_getter(), self.runtime_paths, raw_arguments, preview)
             if labels is not None:
                 content["argument_labels"] = labels
-        content = stamped(content, TurnOutput(turn_restrictions), event_type=_EVENT_TYPE)
         prepared = await self.transport.prepare_approval_event(room_id, thread_id, content, sender_entity)
         # A reload can remove the sender's bot while the card is prepared; a card without a sender is a legacy router's.
         sender_principal_id = self.transport.responder_principal_id(sender_entity)

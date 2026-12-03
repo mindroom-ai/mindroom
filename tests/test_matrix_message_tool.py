@@ -1333,20 +1333,14 @@ async def test_matrix_message_accepts_register_attachment_ids_across_task_bounda
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("restricted", [False, True])
 @pytest.mark.parametrize(
     ("message", "reaction"),
     [("🔥", "🔥"), ("  🔥  ", "🔥"), (None, "👍"), ("   ", "👍")],
 )
-async def test_matrix_message_react_happy_path(message: str | None, reaction: str, *, restricted: bool) -> None:
-    """React sends a normalized annotation with the turn's denials but not its exception."""
+async def test_matrix_message_react_happy_path(message: str | None, reaction: str) -> None:
+    """React action should send a stripped Matrix annotation, defaulting to a thumbs-up."""
     tool = MatrixMessageTools()
     ctx = _make_context()
-    expected_policy = {}
-    if restricted:
-        scope = GitHubPRScope("github", ctx.requester_id, ctx.agent_name, ctx.room_id, "$root", "1" * 64)
-        ctx = replace(ctx, turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope))
-        expected_policy = {TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY]}}
     response = MagicMock(spec=nio.RoomSendResponse)
     response.event_id = "$react"
     ctx.client.room_send.return_value = response
@@ -1367,7 +1361,6 @@ async def test_matrix_message_react_happy_path(message: str | None, reaction: st
                 "event_id": "$target",
                 "key": reaction,
             },
-            **expected_policy,
         },
         ignore_unverified_devices=True,
     )
@@ -2700,7 +2693,6 @@ async def test_matrix_message_send_new_thread_with_title_pins_summary(
     assert notice_content["msgtype"] == "m.notice"
     assert notice_content["body"] == "🚀 Deploy fix"
     assert notice_content[SUPPRESS_PUSH_KEY] is True
-    assert notice_content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
     assert notice_content["m.relates_to"] == {
         "rel_type": "m.thread",
         "event_id": "$root_evt",

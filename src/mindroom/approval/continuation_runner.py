@@ -1251,7 +1251,6 @@ class ApprovalContinuationRunner:
             response_target=target,
             thread_summary_message_count_hint=continuation.thread_summary_message_count_hint,
             thread_summary_entity_name=continuation.entity_name,
-            turn_restrictions=continuation.origin.restrictions,
         )
 
     def _approval_post_response_deps(self, continuation: ApprovalContinuation) -> PostResponseEffectsDeps:

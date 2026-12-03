@@ -2,35 +2,27 @@
 
 from __future__ import annotations
 
-import json
 import os
-from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
 import nio
 import pytest
 
-from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import SCHEDULED_TASK_EVENT_TYPE, THREAD_TAGS_EVENT_TYPE, TURN_RESTRICTIONS_KEY
 from mindroom.hooks import (
     EVENT_AGENT_STARTED,
     AgentLifecycleContext,
     HookContext,
     HookRoomStatePutter,
     HookRoomStateQuerier,
-    build_hook_matrix_admin,
     build_hook_room_state_putter,
     build_hook_room_state_querier,
 )
-from mindroom.hooks.state import _put_hook_room_state, _query_hook_room_state, chain_hook_room_state_putters
+from mindroom.hooks.state import _put_hook_room_state, _query_hook_room_state
 from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
 from mindroom.logging_config import get_logger
-from mindroom.reactive_triggers.service import ReactiveTriggerService
-from mindroom.reactive_triggers.store import ReactiveTriggerStore
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, MALFORMED_TURN_RESTRICTIONS, TurnRestrictions
 from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
@@ -324,7 +316,12 @@ async def test_put_hook_room_state_helper_returns_false_on_matrix_error() -> Non
     result = await _put_hook_room_state(client, "!room:localhost", "com.mindroom.thread.tags", "$thread1", {})
 
     assert result is False
-    client.room_put_state.assert_awaited_once_with("!room:localhost", THREAD_TAGS_EVENT_TYPE, {}, state_key="$thread1")
+    client.room_put_state.assert_awaited_once_with(
+        "!room:localhost",
+        "com.mindroom.thread.tags",
+        {},
+        state_key="$thread1",
+    )
 
 
 @pytest.mark.asyncio
@@ -395,58 +392,3 @@ async def test_hook_context_put_room_state_delegates_to_putter(tmp_path: object)
 
     assert result is True
     putter.assert_awaited_once_with("!room:localhost", "com.mindroom.thread.tags", "$t1", {"tags": {"wip": True}})
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("surface", ["method", "putter", "admin"])
-async def test_restricted_hook_tag_and_schedule_writes(tmp_path: Path, surface: str) -> None:
-    """Direct hook capabilities and the method enforce the same policy, including on fallback."""
-    config = _config(tmp_path)
-    config.triggers.reactive_enabled = True
-    paths = runtime_paths_for(config)
-    store = ReactiveTriggerStore(paths)
-    service = ReactiveTriggerService(
-        runtime_paths=paths,
-        config_provider=lambda: config,
-        bots=dict,
-        memberships=AgentReplyMembershipIndex(),
-        store=store,
-    )
-    room_id, thread_id = "!room:localhost", "$thread"
-    state_key = json.dumps([thread_id, "resolved"])
-    client = AsyncMock(spec=nio.AsyncClient)
-    client.room_put_state.return_value = nio.RoomPutStateResponse("$removed", room_id)
-    fallback = build_hook_room_state_putter(client, tag_removal_tracker=service)
-    primary_client = AsyncMock(spec=nio.AsyncClient)
-    primary_client.room_put_state.return_value = nio.RoomPutStateError(message="not joined")
-    primary = build_hook_room_state_putter(primary_client, tag_removal_tracker=service)
-    ctx = replace(
-        _hook_context(tmp_path, room_state_putter=chain_hook_room_state_putters(primary, fallback)),
-        matrix_admin=build_hook_matrix_admin(client, paths, config=config, tag_removal_tracker=service),
-        _turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, "plugin:write"})),
-    )
-    if surface == "admin":
-        assert ctx.matrix_admin is not None
-        put = ctx.matrix_admin.put_room_state
-    elif surface == "putter":
-        assert ctx.room_state_putter is not None
-        put = ctx.room_state_putter
-    else:
-        put = ctx.put_room_state
-    assert not await put(room_id, SCHEDULED_TASK_EVENT_TYPE, "task", {"enabled": True})
-    client.room_put_state.assert_not_awaited()
-    primary_client.room_put_state.assert_not_awaited()
-
-    content = {"set_by": "@person:localhost", TURN_RESTRICTIONS_KEY: None}
-    assert await put(room_id, THREAD_TAGS_EVENT_TYPE, state_key, content)
-    sent = client.room_put_state.await_args
-    stamped = sent.kwargs["content"] if surface == "admin" else sent.args[2]
-    assert stamped[TURN_RESTRICTIONS_KEY] == {
-        "denied": sorted(MALFORMED_TURN_RESTRICTIONS.denied | {"plugin:write"}),
-    }
-    assert content[TURN_RESTRICTIONS_KEY] is None
-
-    assert await put(room_id, THREAD_TAGS_EVENT_TYPE, state_key, {})
-    sent = client.room_put_state.await_args
-    assert (sent.kwargs["content"] if surface == "admin" else sent.args[2]) == {}
-    assert store.get_tag_removal_denials("$removed") == (AUTOMATION_WRITE_CAPABILITY, "plugin:write")

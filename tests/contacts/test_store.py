@@ -17,7 +17,7 @@ from mindroom.contacts.store import (
     read_contacts,
     update_contacts,
 )
-from mindroom.turn_restrictions import UNRESTRICTED
+from mindroom.turn_restrictions import MALFORMED_TURN_RESTRICTIONS
 from tests.conftest import test_runtime_paths
 
 if TYPE_CHECKING:
@@ -138,10 +138,15 @@ def test_a_record_written_before_dates_reads_them_unset() -> None:
     assert (record.requested_at, record.decided_at) == (None, None)
 
 
-def test_a_record_written_before_restrictions_has_no_recorded_denials() -> None:
-    """A contact stored before requests carried restrictions still reads without any recorded denials."""
-    record = ContactRecord.model_validate_json(_record().model_dump_json(exclude={"turn_restrictions"}))
-    assert record.resolved_turn_restrictions() == UNRESTRICTED
+@pytest.mark.parametrize("invalid", [None, "malformed"])
+def test_a_present_invalid_contact_policy_fails_closed(invalid: object) -> None:
+    """Missing legacy policy stays unrestricted, but an explicit invalid field never drops denials."""
+    record = _record()
+    data = record.model_dump(mode="json")
+    assert "turn_restrictions" not in data
+    assert ContactRecord.model_validate({**data, "turn_restrictions": invalid}).turn_restrictions == (
+        MALFORMED_TURN_RESTRICTIONS
+    )
 
 
 def test_only_an_agent_of_another_deployment_has_no_owner() -> None:

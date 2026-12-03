@@ -539,7 +539,7 @@ async def test_moved_mentions_do_not_form_a_team_on_follow_up(config: Config) ->
     copies = _plan_thread_copy(
         [make_visible_message(sender=_SENDER, content=tagged), make_visible_message(sender=general_id, body="agreed")],
         entity_name_for_sender={general_id: "general"}.get,
-        sender_is_historically_managed=lambda sender: sender == general_id,
+        is_historical_sender=lambda _sender: False,
         mover_id=general_id,
         display_names={},
         mentioned_user_ids=lambda content: history_mentioned_user_ids(content, config, runtime_paths_for(config)),

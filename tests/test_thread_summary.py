@@ -7,7 +7,7 @@ import contextlib
 import importlib.util
 import json
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -31,9 +31,7 @@ from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.constants import (
     COMPACTION_NOTICE_CONTENT_KEY,
     FORK_CONTENT_KEY,
-    PER_FIRE_THREAD_ROOT_KEY,
     SKILL_REVIEW_NOTICE_CONTENT_KEY,
-    SOURCE_KIND_KEY,
     SUPPRESS_PUSH_KEY,
     THREAD_SUMMARY_CONTENT_KEY,
     TURN_RESTRICTIONS_KEY,
@@ -43,7 +41,7 @@ from mindroom.constants import (
 )
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_handoff import DispatchPayloadMetadata, PreparedIngress
-from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND
+from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.hooks import MessageEnvelope
@@ -54,7 +52,6 @@ from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAG
 from mindroom.matrix.conversation_reads import DeliveredResponse, complete_thread_history
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
-from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
@@ -98,16 +95,8 @@ from mindroom.thread_summary.state import THREAD_SUMMARY_MAX_LENGTH, SummaryStat
 from mindroom.thread_tag_vocabulary import claim_vocabulary_check, load_tag_vocabulary_snapshot
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
-from mindroom.turn_policy import DispatchPlan, PreparedDispatch, ResponseAction
+from mindroom.turn_policy import DispatchPlan, PreparedDispatch
 from mindroom.turn_record import SourceDisposition, TurnRecord
-from mindroom.turn_restrictions import (
-    AUTOMATION_WRITE_CAPABILITY,
-    SLACK_WRITE_CAPABILITY,
-    UNRESTRICTED,
-    GitHubPRScope,
-    TurnRestrictions,
-    github_allowed_repos_digest,
-)
 from mindroom.turns.dispatch import TurnDispatchDeps, TurnDispatcher, _PreparedTextDispatch
 from mindroom.turns.facts import IngressFacts
 from tests.conftest import (
@@ -129,7 +118,6 @@ from tests.test_thread_export_projected_history import ROUTER as _PROJECTION_BOT
 from tests.test_thread_export_projected_history import FakeHomeserver as ProjectionHomeserver
 from tests.test_thread_export_projected_history import admit_live, prompt_reader_for, serve_thread
 from tests.test_thread_export_projected_history import raw as _projection_raw
-from tests.turn_dispatch_helpers import make_test_turn
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -222,7 +210,6 @@ def _make_summary_notice_message(
     pinned: bool | None = None,
     generated_at: str = "2026-01-01T00:00:00+00:00",
     summary: str = "🧵 Existing thread summary",
-    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> ResolvedVisibleMessage:
     """Build a synthetic thread summary notice for history-counting regressions."""
     summary_metadata: dict[str, object] = {
@@ -236,7 +223,7 @@ def _make_summary_notice_message(
         summary_metadata["initial_enrichment_complete"] = initial_enrichment_complete
     if pinned is not None:
         summary_metadata["pinned"] = pinned
-    notice = ResolvedVisibleMessage.synthetic(
+    return ResolvedVisibleMessage.synthetic(
         sender=sender,
         body=summary,
         event_id=event_id,
@@ -253,9 +240,6 @@ def _make_summary_notice_message(
         },
         thread_id=thread_id,
     )
-    if (policy := turn_restrictions.to_dict()) is not None:
-        notice.content[TURN_RESTRICTIONS_KEY] = policy
-    return notice
 
 
 def _make_due_second_summary_history(*, prior_model: str = "default") -> list[ResolvedVisibleMessage]:
@@ -1248,74 +1232,6 @@ class TestMaybeGenerateThreadSummary:
             membership_index=AgentReplyMembershipIndex(),
         )
 
-    async def test_provisional_title_for_restricted_per_fire_turn_keeps_denials_without_pr_scope(self) -> None:
-        """A title derived from a restricted firing keeps the denials, not its in-turn PR exception."""
-        config = _mock_config(first_threshold=1)
-        config.agents["helper"] = AgentConfig(display_name="Helper", role="Check pull requests")
-        persist_entity_accounts(config, self.rp)
-        sender = entity_identity_registry(config, self.rp).current_id("helper").full_id
-        owner = "@alice:example.org"
-        restrictions = TurnRestrictions(
-            frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
-            GitHubPRScope(
-                source_id="pr-watch",
-                requester_id=owner,
-                agent_name="helper",
-                room_id=_ROOM,
-                thread_id=_THREAD,
-                allowed_repos_digest=github_allowed_repos_digest(("org/repo",)),
-            ),
-        )
-        prompt = "Review the updated pull request"
-        content = {
-            "msgtype": "m.text",
-            "body": prompt,
-            SOURCE_KIND_KEY: REACTIVE_TRIGGER_SOURCE_KIND,
-            PER_FIRE_THREAD_ROOT_KEY: True,
-            TURN_RESTRICTIONS_KEY: restrictions.to_dict(),
-        }
-        event = PreparedIngress(sender=sender, event_id=_THREAD, body=prompt, source={"content": content})
-        turn = make_test_turn(
-            nio.MatrixRoom(_ROOM, sender),
-            event,
-            facts=IngressFacts(
-                physical_sender=sender,
-                source_kind=REACTIVE_TRIGGER_SOURCE_KIND,
-                lane_requester_id=owner,
-                sender_entity_name="helper",
-                restrictions=restrictions,
-            ),
-        )
-        target = MessageTarget.resolve(_ROOM, None, _THREAD, thread_start_root_event_id=_THREAD)
-        prepared = _PreparedTextDispatch(
-            turn=turn,
-            handled_turn=turn.handled_turn,
-            dispatch=MagicMock(spec=PreparedDispatch, target=target),
-            dispatch_started_at=0,
-        )
-        deps = MagicMock(
-            spec=TurnDispatchDeps,
-            runtime_paths=self.rp,
-            agent_name="helper",
-            runtime=MagicMock(
-                config=config,
-                client=self.client,
-                agent_reply_memberships=AgentReplyMembershipIndex(),
-            ),
-            resolver=MagicMock(deps=MagicMock(conversation_reader=self.conversation_reader)),
-        )
-        prompt_message = ResolvedVisibleMessage.synthetic(sender=sender, body=prompt, event_id=_THREAD, content=content)
-        self._history([prompt_message])
-        self._summarizer(_title("Updated pull request"))
-
-        TurnDispatcher(deps)._queue_prompt_summary(prepared, ResponseAction(kind="individual"))
-
-        assert await wait_for_background_tasks(owner=deps.runtime)
-        self.client.room_send.assert_awaited_once()
-        notice = self.client.room_send.await_args.kwargs["content"]
-        assert notice[THREAD_SUMMARY_CONTENT_KEY]["message_count"] == 0
-        assert notice[TURN_RESTRICTIONS_KEY] == {"denied": sorted(restrictions.denied)}
-
     async def test_provisional_title_without_a_prompt_text_titles_the_message_the_thread_shows(self) -> None:
         """A routed responder's hidden route carries no text, so the person's message is read from the thread."""
         model = self._summarizer(_title("Trip plan"))
@@ -1379,26 +1295,9 @@ class TestMaybeGenerateThreadSummary:
         model = self._summarizer(_title("Prompt title"))
         parent = _make_thread_history(2)
         if parent_title is not None:
-            parent.extend(
-                [
-                    _make_summary_notice_message(
-                        _THREAD,
-                        message_count=2,
-                        event_id="$earlier-title",
-                        summary="Earlier title",
-                        turn_restrictions=TurnRestrictions(frozenset({"superseded:write"})),
-                    ),
-                    _make_summary_notice_message(
-                        _THREAD,
-                        message_count=2,
-                        summary=parent_title,
-                        turn_restrictions=TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})),
-                    ),
-                ],
-            )
+            parent.append(_make_summary_notice_message(_THREAD, message_count=2, summary=parent_title))
         self._fork_of_thread(parent, [self._fork_root()])
 
-        fork_restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
         await automatic.maybe_generate_prompt_summary(
             self.client,
             _ROOM,
@@ -1410,19 +1309,13 @@ class TestMaybeGenerateThreadSummary:
             conversation_reader=self.conversation_reader,
             entity_name="router",
             membership_index=AgentReplyMembershipIndex(),
-            turn_restrictions=fork_restrictions,
         )
 
         (sent,) = _sent_summaries(self.client)
         assert sent["summary"] == fork_title
         assert sent["message_count"] == 0
         # An untitled parent's fork, and one whose parent title is over the limits, title their prompt.
-        copied_parent = parent_title is not None and len(parent_title) <= _GENERATED_TITLE_MAX_LENGTH
-        assert len(model.requests) == (not copied_parent)
-        expected_denials = [AUTOMATION_WRITE_CAPABILITY]
-        if copied_parent:
-            expected_denials.append(SLACK_WRITE_CAPABILITY)
-        assert self.client.room_send.await_args.kwargs["content"][TURN_RESTRICTIONS_KEY] == {"denied": expected_denials}
+        assert len(model.requests) == (parent_title is None or len(parent_title) > _GENERATED_TITLE_MAX_LENGTH)
         # Only a title a model writes reads the room's title settings, both at once.
         state_reads = [call.args[1] for call in self.client.room_get_state_event.await_args_list]
         assert state_reads.count(ROOM_SETTINGS_EVENT_TYPE) == 2 * len(model.requests)
@@ -1636,6 +1529,11 @@ class TestMaybeGenerateThreadSummary:
 
         assert len(model.requests) == 2
         assert _sent_summaries(self.client)[1]["message_count"] == 2
+        # Both the provisional and after-reply title notices are unattended output.
+        for call in self.client.room_send.await_args_list:
+            wire = call.kwargs["content"]
+            if THREAD_SUMMARY_CONTENT_KEY in wire:
+                assert wire[TURN_RESTRICTIONS_KEY] == {"denied": ["*"]}
         assert not self.room_state.tags(_THREAD)
 
     async def test_room_title_rules_reach_every_automatic_pass(self) -> None:
@@ -2278,54 +2176,6 @@ class TestMaybeGenerateThreadSummary:
         assert sent["message_count"] == 5
         assert "initial_enrichment_complete" not in sent
 
-    @pytest.mark.usefixtures("enforce_turn_authorization")
-    async def test_retired_sender_carries_denials_but_cannot_pin_or_grant_a_pr_exception(self) -> None:
-        """A removed managed sender's notice is ordinary model input, but its denials still propagate."""
-        config = _mock_config(first_threshold=1)
-        config.agents["helper"] = AgentConfig(display_name="Helper")
-        persist_entity_accounts(config, self.rp, usernames={"helper": "retired_helper"})
-        retired = entity_identity_registry(config, self.rp).current_id("helper").full_id
-        del config.agents["helper"]
-        config.administrators = [retired]  # Conversation access alone must not give a former bot human pin authority.
-        restrictions = TurnRestrictions(
-            frozenset({AUTOMATION_WRITE_CAPABILITY}),
-            GitHubPRScope(
-                source_id="pr-watch",
-                requester_id="@alice:example.org",
-                agent_name="helper",
-                room_id=_ROOM,
-                thread_id=_THREAD,
-                allowed_repos_digest=github_allowed_repos_digest(("org/repo",)),
-            ),
-        )
-        retired_notice = _make_summary_notice_message(
-            _THREAD,
-            message_count=999,
-            sender=retired,
-            pinned=True,
-            summary="Retired title",
-            turn_restrictions=restrictions,
-        )
-        spoof = ResolvedVisibleMessage.synthetic(
-            sender="@mindroom_helper:mindroom.chat",
-            body="Spoofed denials",
-            event_id="$spoof",
-            content={"body": "Spoofed denials", TURN_RESTRICTIONS_KEY: {"denied": [SLACK_WRITE_CAPABILITY]}},
-        )
-        self._history([*_make_thread_history(2), retired_notice, spoof])
-        model = self._summarizer(_title("Fresh summary"))
-
-        await self._maybe_generate(config)
-
-        (request,) = model.requests
-        assert request.output_schema is _ThreadSummary
-        assert f"{retired}: Retired title" in _prompt(request)
-        (sent,) = _sent_summaries(self.client)
-        assert (sent["summary"], sent["message_count"]) == ("Fresh summary", 4)
-        assert self.client.room_send.await_args.kwargs["content"][TURN_RESTRICTIONS_KEY] == {
-            "denied": [AUTOMATION_WRITE_CAPABILITY],
-        }
-
     @pytest.mark.parametrize("prior", ["existing-tags", "prior-manual-mutation"])
     async def test_existing_manual_tags_win_after_initial_inference(self, prior: str) -> None:
         """Existing tags or a concurrent manual mutation should suppress generated tags."""
@@ -2652,41 +2502,19 @@ class TestMaybeGenerateThreadSummary:
         (sent,) = _sent_summaries(self.client)
         assert sent["summary"] == ("🧵 PR #548 session persistence" if long_title else title)
 
-    @pytest.mark.parametrize("keep_current", [True, False], ids=["keep-title", "replace-title"])
-    async def test_tagging_refresh_inherits_the_winning_title_denials(self, *, keep_current: bool) -> None:
-        """Offering the winning title to the model binds its denials to tags and notes even if the title changes."""
-        model = self._summarizer(_ThreadEnrichment(title="🔧 Other", tags=["bug"], keep_current=keep_current))
-        history = _make_due_second_summary_history()
-        history.insert(
-            -1,
-            _make_summary_notice_message(
-                _THREAD,
-                message_count=2,
-                event_id="$earlier-title",
-                initial_enrichment_complete=None,
-                summary="Earlier title",
-                turn_restrictions=TurnRestrictions(frozenset({"superseded:write"})),
-            ),
-        )
-        history[-1].content[TURN_RESTRICTIONS_KEY] = {"denied": [AUTOMATION_WRITE_CAPABILITY]}
-        self._history(history)
+    async def test_kept_title_with_tags_posts_the_current_title_once(self) -> None:
+        """A keep on the tagging refresh posts the current title verbatim, which records the tags as done."""
+        model = self._summarizer(_ThreadEnrichment(title="🔧 Other", tags=["bug"], keep_current=True))
+        self._history(_make_due_second_summary_history())
 
-        restrictions = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
-        await self._maybe_generate(
-            _mock_config(first_threshold=1),
-            delivered_response=replace(_DELIVERED_AND_ECHOED, turn_restrictions=restrictions),
-        )
+        await self._maybe_generate(_mock_config(first_threshold=1))
 
         assert model.requests[0].output_schema is _ThreadEnrichment
         (sent,) = _sent_summaries(self.client)
-        assert sent["summary"] == ("🧵 Existing thread summary" if keep_current else "🔧 Other")
+        assert sent["summary"] == "🧵 Existing thread summary"
         assert sent["message_count"] == 12
         assert sent["initial_enrichment_complete"] is True
         assert self.room_state.tags(_THREAD) == ["bug"]
-        (tag_content,) = self.room_state.events.values()
-        expected = {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]}
-        assert tag_content[TURN_RESTRICTIONS_KEY] == expected
-        assert self.client.room_send.await_args.kwargs["content"][TURN_RESTRICTIONS_KEY] == expected
 
     async def test_kept_provisional_title_is_posted_again_so_the_next_refresh_tags(self) -> None:
         """The first reply keeping its prompt title posts it unchanged, so its count schedules the tagging refresh."""
@@ -3703,13 +3531,13 @@ class TestSetManualThreadSummary:
         self.client.room_send.return_value = nio.RoomSendResponse(event_id="$summary1", room_id=_ROOM)
         self.conversation_reader = make_conversation_reader_mock()
 
-    async def _set(self, summary: str, *, turn_restrictions: TurnRestrictions = UNRESTRICTED) -> object:
+    async def _set(self, summary: str) -> object:
         return await set_manual_thread_summary(
             self.client,
             _ROOM,
             "$root1",
             summary,
-            provenance=TurnOutput(turn_restrictions),
+            provenance=SYSTEM_OUTPUT,
             config=_mock_config(),
             runtime_paths=self.rp,
             conversation_reader=self.conversation_reader,
@@ -3726,10 +3554,7 @@ class TestSetManualThreadSummary:
         ]
         serve_conversation_reader(self.conversation_reader, seeded_history)
 
-        result = await self._set(
-            "  # **Fix** [ISSUE-116](http://example.com)  ",
-            turn_restrictions=TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})),
-        )
+        result = await self._set("  # **Fix** [ISSUE-116](http://example.com)  ")
 
         assert result.event_id == "$summary1"
         assert result.summary == "Fix ISSUE-116"
@@ -3737,7 +3562,6 @@ class TestSetManualThreadSummary:
         assert result.message_count == 4
         content = self.client.room_send.call_args.kwargs["content"]
         assert content["body"] == "Fix ISSUE-116"
-        assert content[TURN_RESTRICTIONS_KEY] == {"denied": [SLACK_WRITE_CAPABILITY]}
         assert content[THREAD_SUMMARY_CONTENT_KEY]["message_count"] == 4
         assert content[THREAD_SUMMARY_CONTENT_KEY]["model"] == "manual"
         assert content[THREAD_SUMMARY_CONTENT_KEY]["pinned"] is True
@@ -4583,21 +4407,6 @@ class TestSummaryNoticeClassification:
 
         assert notice not in state.ordinary_messages
         assert state.message_count == 2
-
-    def test_current_managed_summary_preserves_denials_without_historical_lookup(self) -> None:
-        """Current managed senders vouch for restrictions without a historical lookup."""
-        restrictions = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
-        notice = _make_summary_notice_message(_THREAD, message_count=2, turn_restrictions=restrictions)
-
-        state = SummaryState.from_history(
-            [notice],
-            thread_id=_THREAD,
-            trusted_sender_ids=_TRUSTED_SUMMARY_SENDERS,
-            authorize_human=_no_human_pins,
-            is_historical_managed=None,
-        )
-
-        assert state.turn_restrictions == restrictions
 
     def test_regular_message_is_ordinary(self) -> None:
         """Regular messages are not taken for summary notices."""

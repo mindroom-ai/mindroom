@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime  # noqa: TC003 - pydantic resolves the field type at runtime
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, model_validator
 
 from mindroom.constants import tracking_dir
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
-from mindroom.turn_restrictions import parse_turn_restrictions
+from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, parse_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -18,7 +18,6 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.turn_restrictions import TurnRestrictions
 
 type PartyKind = Literal["agent", "person", "remote_agent"]
 type ContactStatus = Literal["pending", "active", "declined", "removed"]
@@ -92,12 +91,13 @@ class ContactRecord(BaseModel):
     # Coverage: tests/contacts/test_store.py::test_a_record_written_before_dates_reads_them_unset
     requested_at: datetime | None = None
     decided_at: datetime | None = None
-    # LEGACY_COMPAT: contact records without turn restrictions
-    # Legacy format: a record in tracking/contacts.json with no turn_restrictions field.
-    # Last legacy release: v2026.12.98; the unreleased replacement records the request's derived denials.
-    # Handling: missing reads as None (no recorded denials), just like an unrestricted request; nothing is migrated.
-    # Coverage: tests/contacts/test_store.py::test_a_record_written_before_restrictions_has_no_recorded_denials
-    turn_restrictions: dict[str, Any] | None = None
+    turn_restrictions: Annotated[
+        TurnRestrictions,
+        BeforeValidator(
+            lambda raw: (raw if isinstance(raw, TurnRestrictions) else parse_turn_restrictions(raw)).derived(),
+        ),
+        PlainSerializer(TurnRestrictions.to_dict),
+    ] = Field(default=UNRESTRICTED, exclude_if=lambda policy: not policy.is_restricted)
 
     @model_validator(mode="after")
     def asked_here_unless_remote(self) -> ContactRecord:
@@ -106,10 +106,6 @@ class ContactRecord(BaseModel):
             msg = "Only a request from another deployment's agent has no origin room, and it never has one"
             raise ValueError(msg)
         return self
-
-    def resolved_turn_restrictions(self) -> TurnRestrictions:
-        """Read the recorded denials without carrying a turn-bound exception."""
-        return parse_turn_restrictions(self.turn_restrictions, allow_none=True).derived()
 
     def party(self, side: SideName) -> ContactParty:
         """Return the party on one side."""

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock, patch
@@ -17,7 +16,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from structlog.testing import capture_logs
 
-from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE, TURN_RESTRICTIONS_KEY
+from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.room_history_reads import (
     RoomThreadsPageError,
@@ -29,7 +28,6 @@ from mindroom.thread_tags import (
     COERCED_TAG_MAX_LENGTH,
     THREAD_TAGS_EVENT_TYPE,
     SetThreadTagsIfEmptyResult,
-    TagRemovalTracker,
     ThreadTagRecord,
     ThreadTagsError,
     ThreadTagsListing,
@@ -45,12 +43,9 @@ from mindroom.thread_tags import (
     set_thread_tags_if_empty,
     snooze_until,
 )
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable
-
-    from mindroom.thread_tags import TagRemovalCallback
+    from collections.abc import Awaitable
 
 
 _ROOT_IDS_PAGE = "mindroom.matrix.room_thread_reads.thread_root_ids_page"
@@ -285,10 +280,8 @@ async def test_set_thread_tag_writes_state_and_returns_state() -> None:
     )
 
     current_events: dict[str, dict[str, object]] = {}
-    tracking = False
 
     async def room_get_state_event(**kwargs: object) -> object:
-        assert not tracking
         assert kwargs["event_type"] == "m.room.power_levels"
         return _power_levels_response(
             users={
@@ -298,12 +291,10 @@ async def test_set_thread_tag_writes_state_and_returns_state() -> None:
         )
 
     async def room_get_state(room_id: str) -> object:
-        assert not tracking
         assert room_id == "!room:localhost"
         return _thread_tags_room_state_from_current(current_events)
 
     async def room_put_state(**kwargs: object) -> object:
-        assert tracking == (kwargs["content"] == {})
         current_events[kwargs["state_key"]] = kwargs["content"]
         return nio.RoomPutStateResponse.from_dict(
             {"event_id": "$state"},
@@ -321,17 +312,6 @@ async def test_set_thread_tag_writes_state_and_returns_state() -> None:
         "resolved",
         set_by="@alice:localhost",
         note="Fixed in abc123",
-        turn_restrictions=TurnRestrictions(
-            frozenset({AUTOMATION_WRITE_CAPABILITY}),
-            GitHubPRScope(
-                "source",
-                "@alice:localhost",
-                "general",
-                "!room:localhost",
-                "$thread-root:localhost",
-                "0" * 64,
-            ),
-        ),
     )
 
     client.room_put_state.assert_awaited_once()
@@ -340,81 +320,12 @@ async def test_set_thread_tag_writes_state_and_returns_state() -> None:
     assert kwargs["event_type"] == THREAD_TAGS_EVENT_TYPE
     assert kwargs["state_key"] == _thread_tag_state_key("$thread-root:localhost", "resolved")
     assert kwargs["content"]["set_by"] == "@alice:localhost"
+    assert kwargs["content"]["note"] == "Fixed in abc123"
     assert kwargs["content"]["data"] == {}
-    assert kwargs["content"][TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+    assert state.thread_root_id == "$thread-root:localhost"
     assert list(state.tags) == ["resolved"]
     assert state.tags["resolved"].set_by == "@alice:localhost"
     assert state.tags["resolved"].note == "Fixed in abc123"
-    assert TURN_RESTRICTIONS_KEY not in state.tags["resolved"].model_dump()
-
-    receipts: list[tuple[str, str, str]] = []
-
-    async def receipt(event_id: str, thread_root_id: str, tag: str) -> None:
-        assert tracking
-        receipts.append((event_id, thread_root_id, tag))
-
-    @asynccontextmanager
-    async def track(room_id: str, restrictions: TurnRestrictions) -> AsyncIterator[TagRemovalCallback]:
-        nonlocal tracking
-        assert room_id == state.room_id
-        assert restrictions == TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
-        tracking = True
-        try:
-            yield receipt
-        finally:
-            tracking = False
-
-    tracker = Mock(spec=TagRemovalTracker)
-    tracker.track_tag_removal.side_effect = track
-    await remove_thread_tag(
-        client,
-        state.room_id,
-        state.thread_root_id,
-        "Resolved",
-        tag_removal_tracker=tracker,
-        turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})),
-    )
-    assert client.room_put_state.await_args.kwargs["content"] == {}
-    assert receipts == [("$state", state.thread_root_id, "resolved")]
-
-
-@pytest.mark.asyncio
-async def test_cancelled_tag_removal_persists_receipt_before_unlocking_observation() -> None:
-    """A Matrix-accepted tombstone cannot be observed before its receipt, even on cancellation."""
-    room_id, thread_id, tag = "!room:localhost", "$thread-root:localhost", "resolved"
-    state_key = _thread_tag_state_key(thread_id, tag)
-    current_events = {state_key: _tag_record_content()}
-    client = _tag_writer_client("@alice:localhost", current_events)
-    observation_lock = asyncio.Lock()
-    receipt_started = asyncio.Event()
-    finish_receipt = asyncio.Event()
-    receipts: list[tuple[str, str, str]] = []
-
-    async def persist(event_id: str, thread_root_id: str, removed_tag: str) -> None:
-        receipt_started.set()
-        await finish_receipt.wait()
-        assert observation_lock.locked()
-        receipts.append((event_id, thread_root_id, removed_tag))
-
-    @asynccontextmanager
-    async def track(_room_id: str, _restrictions: TurnRestrictions) -> AsyncIterator[TagRemovalCallback]:
-        async with observation_lock:
-            yield persist
-
-    tracker = Mock(spec=TagRemovalTracker)
-    tracker.track_tag_removal.side_effect = track
-    task = asyncio.create_task(remove_thread_tag(client, room_id, thread_id, tag, tag_removal_tracker=tracker))
-    try:
-        await asyncio.wait_for(receipt_started.wait(), 1)
-        assert current_events[state_key] == {}
-    finally:
-        task.cancel()
-        finish_receipt.set()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    assert receipts == [("$state", thread_id, tag)]
-    assert not observation_lock.locked()
 
 
 @pytest.mark.asyncio
@@ -926,39 +837,6 @@ async def test_set_thread_tag_raises_on_write_error() -> None:
             "resolved",
             set_by="@alice:localhost",
         )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("replacement", [None, {"denied": ["other:write"]}], ids=["missing", "different"])
-async def test_set_thread_tag_rejects_a_write_whose_restriction_stamp_was_replaced(replacement: object) -> None:
-    """A concurrent writer cannot satisfy verification by copying just the public tag fields."""
-    client = AsyncMock()
-    client.user_id = "@mindroom_general:localhost"
-    requester = "@alice:localhost"
-    client.joined_members.return_value = _joined_members_response(client.user_id, requester)
-    client.room_get_state_event.return_value = _power_levels_response(users={client.user_id: 50, requester: 50})
-    client.room_put_state.return_value = nio.RoomPutStateResponse("$accepted", "!room:localhost")
-    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
-
-    async def readback(_room_id: str) -> nio.RoomGetStateResponse:
-        written = client.room_put_state.await_args.kwargs
-        content = dict(written["content"])
-        assert content.pop(TURN_RESTRICTIONS_KEY) == restrictions.to_dict()
-        if replacement is not None:
-            content[TURN_RESTRICTIONS_KEY] = replacement
-        return _thread_tags_room_state_from_current({written["state_key"]: content})
-
-    client.room_get_state.side_effect = readback
-    with pytest.raises(ThreadTagsError, match=r"Failed to preserve thread tag.*after 3 concurrent-write attempts"):
-        await set_thread_tag(
-            client,
-            "!room:localhost",
-            "$thread-root:localhost",
-            "resolved",
-            set_by=requester,
-            turn_restrictions=restrictions,
-        )
-    assert client.room_put_state.await_count == 3
 
 
 @pytest.mark.asyncio

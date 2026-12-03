@@ -89,7 +89,6 @@ def contact_admission(
     room_id: str,
     agent_name: str,
     sender_ids: Iterable[str],
-    sender: str | None = None,
     self_echo: bool = False,
 ) -> _ContactAdmission | None:
     """Return who can run a contact turn, refusing non-parties in any recorded contact room.
@@ -97,7 +96,6 @@ def contact_admission(
     Every such turn runs as the agent's owner, but only the counterparty and the owner may start one.
     ``sender_ids`` are every identity the event speaks for: its sender, a relayed original sender, and an acting
     requester; any one of them that is the counterparty or the owner admits it.
-    Only ``sender``, the physical Matrix sender, can match a remote agent for denial provenance.
     A removed contact's room admits nobody, so a message there starts no turn even when the agent's leave failed.
     """
     try:
@@ -122,8 +120,10 @@ def contact_admission(
     allowed = party_matrix_ids(other, runtime_paths) | {owner}
     resolved = {resolve_human_requester_alias(sender_id, config, runtime_paths) for sender_id in sender_ids}
     admitted = not allowed.isdisjoint(resolved)
-    remote_agent_id = other.id if admitted and other.kind == "remote_agent" and sender == other.id else None
-    return _ContactAdmission(owner if admitted else None, remote_agent_id)
+    return _ContactAdmission(
+        owner if admitted else None,
+        other.id if admitted and other.kind == "remote_agent" else None,
+    )
 
 
 def contact_session_check(config: Config, runtime_paths: RuntimePaths, agent_name: str) -> Callable[[str], bool]:

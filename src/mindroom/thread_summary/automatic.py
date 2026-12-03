@@ -28,7 +28,7 @@ from mindroom.matrix.thread_forks import (
     fork_root_message,
     thread_fork_reference,
 )
-from mindroom.requester_identity import is_historical_managed_entity_id, is_managed_entity_id
+from mindroom.requester_identity import is_managed_entity_id
 from mindroom.thread_summary import schedule
 from mindroom.thread_summary.generation import (
     GeneratedSummary,
@@ -64,7 +64,7 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     set_thread_tags_if_empty,
 )
-from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, authenticated_content_denials
+from mindroom.turn_restrictions import ALL_CAPABILITIES, TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Sequence
@@ -77,10 +77,11 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.conversation_reads import ConversationReader, DeliveredResponse
-    from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.matrix.thread_history_result import ThreadHistoryResult
 
 logger = get_logger(__name__)
+# Automatic notices may summarize any turn; add a wildcard to the system source's denials.
+_AUTOMATIC_TITLE_OUTPUT = TurnOutput(TurnRestrictions(SYSTEM_OUTPUT.restrictions.denied | {ALL_CAPABILITIES}))
 
 # Rooms already warned that their power levels refuse the agent's automatic tags.
 _rooms_refusing_automatic_tags: set[str] = set()
@@ -199,17 +200,16 @@ async def _provisional_title(
     runtime_paths: RuntimePaths,
     model_name: str,
     room_settings: Callable[[], Awaitable[tuple[str | None, str | None]]],
-) -> tuple[str, str, TurnRestrictions] | None:
-    """Return a new thread's first title, its model, and any denials inherited from the title.
+) -> tuple[str, str] | None:
+    """Return a new thread's first title and its model: a fork's parent's short title, else its prompt's, if any.
 
     A parent's title is copied without a model or a read of ``room_settings``, the room's title model and rules; a
     prompt's is written by the room's model, else ``model_name``.
     """
     parent_state = await parent_summary()
     # A parent title over the short-title limits, such as a long pin, is not copied: the fork titles its prompt.
-    if parent_state is not None and (title := _keepable_title(parent_state.summary, retitle=False)) is not None:
-        inherited = parent_state.turn_restrictions
-    else:
+    title = None if parent_state is None else _keepable_title(parent_state.summary, retitle=False)
+    if title is None:
         if prompt_message is None:
             return None
         room_model, room_instructions = await room_settings()
@@ -228,9 +228,8 @@ async def _provisional_title(
         if generated is None:
             return None
         title = generated.summary
-        inherited = UNRESTRICTED
     title = _publishable_title(title, history, thread_id)
-    return (title, model_name, inherited) if title else None
+    return (title, model_name) if title else None
 
 
 async def _thread_is_resolved(
@@ -338,7 +337,6 @@ async def _apply_initial_tags(
     room_id: str,
     thread_id: str,
     tags: Sequence[str],
-    turn_restrictions: TurnRestrictions,
 ) -> None:
     """Best-effort apply generated tags only when no manual or concurrent tags exist."""
     set_by = client.user_id
@@ -351,7 +349,6 @@ async def _apply_initial_tags(
             thread_id,
             tags,
             set_by=set_by,
-            turn_restrictions=turn_restrictions,
         )
     except ThreadTagsPermissionError as exc:
         # A room setting, not a fault: warn once per room; automatic tags are best-effort on Pass 2.
@@ -412,11 +409,6 @@ async def _refresh_tag_vocabulary(
     return format_tag_vocabulary_with_counts(snapshot)
 
 
-def _summary_provenance(restrictions: TurnRestrictions) -> OutboundProvenance:
-    """Use system provenance only when nothing in the summary carries denials."""
-    return TurnOutput(restrictions) if restrictions.is_restricted else SYSTEM_OUTPUT
-
-
 async def _deliver_generated_summary(
     client: nio.AsyncClient,
     room_id: str,
@@ -430,7 +422,6 @@ async def _deliver_generated_summary(
     authorize_human: Callable[[str], bool],
     projected_state: SummaryState,
     is_enrichment_pass: bool,
-    turn_restrictions: TurnRestrictions,
 ) -> bool:
     """Apply initial tags, then independently deliver the generated summary.
 
@@ -460,7 +451,7 @@ async def _deliver_generated_summary(
         return False
 
     if is_enrichment_pass and generated.tags:
-        await _apply_initial_tags(client, room_id, thread_id, generated.tags, turn_restrictions)
+        await _apply_initial_tags(client, room_id, thread_id, generated.tags)
     # Pass 2 always finalizes title stability regardless of best-effort tag-write outcome.
     initial_enrichment_complete: bool | None = True if is_enrichment_pass else None
 
@@ -473,7 +464,7 @@ async def _deliver_generated_summary(
             projected_state.message_count,
             model_name,
             conversation_reader,
-            provenance=_summary_provenance(turn_restrictions),
+            provenance=_AUTOMATIC_TITLE_OUTPUT,
             initial_enrichment_complete=initial_enrichment_complete,
             generated_at=generated_at,
         )
@@ -596,7 +587,6 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
     entity_name: str,
     membership_index: AgentReplyMembershipIndex,
     requester_id: str | None = None,
-    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> None:
     """Title a new thread from its first turn's messages without advancing the post-reply schedule.
 
@@ -676,7 +666,7 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
             )
             if titled is None:
                 return
-            title, model_name, inherited = titled
+            title, model_name = titled
             # A different runtime can title or pin the thread while the model
             # runs. Keep that title even though this runtime holds its lock.
             history = await refetched_thread_history(
@@ -703,7 +693,7 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
                 0,
                 model_name,
                 conversation_reader,
-                provenance=_summary_provenance(TurnRestrictions.combine((turn_restrictions, inherited))),
+                provenance=_AUTOMATIC_TITLE_OUTPUT,
             )
     except Exception:
         logger.exception("Prompt thread summary failed", room_id=room_id, thread_id=thread_id)
@@ -731,7 +721,6 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
     entity_name: str,
     membership_index: AgentReplyMembershipIndex,
     retitle: bool = False,
-    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> None:
     """Generate an early summary, then one final title check with one-shot initial tags, then stop.
 
@@ -757,7 +746,6 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
             else projected
         )
         trusted_sender_ids = current_internal_sender_ids(config, runtime_paths)
-        is_historical_managed = partial(is_historical_managed_entity_id, config=config, runtime_paths=runtime_paths)
         authorize_human = human_summary_authorizer(
             client,
             room_id,
@@ -771,7 +759,6 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
             thread_id=thread_id,
             trusted_sender_ids=trusted_sender_ids,
             authorize_human=authorize_human,
-            is_historical_managed=is_historical_managed,
         )
         if state is None:
             # Unknown authority defers without advancing the baseline, so a
@@ -849,10 +836,6 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
             return
 
         # Both passes post, even when keeping the title, to record the new count or finalize initial enrichment.
-        message_restrictions = TurnRestrictions.combine(
-            authenticated_content_denials(message.sender, message.content, is_historical_managed)
-            for message in state.ordinary_messages
-        )
         finalized = await _deliver_generated_summary(
             client,
             room_id,
@@ -865,14 +848,6 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
             authorize_human=authorize_human,
             projected_state=state,
             is_enrichment_pass=is_enrichment_pass,
-            turn_restrictions=TurnRestrictions.combine(
-                (
-                    turn_restrictions,
-                    message_restrictions,
-                    state.turn_restrictions if current_title is not None else None,
-                    delivered_response.turn_restrictions if delivered_response else None,
-                ),
-            ).derived(),
         )
         if finalized:
             baselines.mark_finalized(room_id, thread_id)

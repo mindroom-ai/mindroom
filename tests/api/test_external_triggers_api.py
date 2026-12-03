@@ -792,14 +792,12 @@ def test_delivery_uses_single_snapshot_for_auth_readiness_and_execute(
     trigger_api: TriggerApiContext,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Signed delivery executes with the accepted snapshot and the runtime's removal tracker."""
+    """The same delivery snapshot is used for readiness and execution."""
     execute_snapshots: list[TriggerDeliverySnapshot] = []
-    tracker = config_lifecycle.app_state(api_main.app).runtime.reactive_triggers
 
     async def execute_external_trigger(**kwargs: object) -> str:
         snapshot = kwargs["snapshot"]
         assert isinstance(snapshot, TriggerDeliverySnapshot)
-        assert kwargs["tag_removal_tracker"] is tracker
         execute_snapshots.append(snapshot)
         return "$matrix-event"
 

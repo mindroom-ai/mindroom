@@ -22,7 +22,6 @@ from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
     MALFORMED_TURN_RESTRICTIONS,
     SLACK_WRITE_CAPABILITY,
-    UNRESTRICTED,
     GitHubPRScope,
     TurnRestrictions,
 )
@@ -663,24 +662,22 @@ async def test_keyed_new_thread_with_title_replays_identically_without_duplicate
     assert notice[THREAD_SUMMARY_CONTENT_KEY]["pinned"] is True
 
 
-@pytest.mark.parametrize(
-    "stored_policy",
-    ["original", "restricted-retry", "legacy", "legacy-unrestricted", "null", "malformed"],
-)
-async def test_keyed_new_thread_with_title_recovers_after_lost_root_response(
+@pytest.mark.parametrize("mode", ["legacy-unrestricted", "legacy-restricted", "explicit-null", "malformed", "current"])
+async def test_keyed_title_retains_original_and_retry_denials(
+    mode: str,
     context: ToolRuntimeContext,
     transport: MatrixTransport,
     thread_summary_baselines: _ThreadSummaryBaselines,
-    stored_policy: str,
 ) -> None:
-    """A retry pins the original title once, carrying both stored and current denials."""
-    restrictions = TurnRestrictions(
-        frozenset({AUTOMATION_WRITE_CAPABILITY}),
-        GitHubPRScope("watch", context.requester_id, context.agent_name, context.room_id, None, "1" * 64),
-    )
-    initial_policy = UNRESTRICTED if stored_policy == "legacy-unrestricted" else restrictions
+    """A pending title keeps both turns' denials, including across root receipt compaction."""
+    initial_context = context
+    restricted = mode in {"legacy-restricted", "current"}
+    if restricted:
+        scope = GitHubPRScope("source", context.requester_id, context.agent_name, context.room_id, "$thread", "a" * 64)
+        policy = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+        initial_context = replace(context, turn_restrictions=policy)
     transport.lose_response = True
-    with tool_runtime_context(replace(context, turn_restrictions=initial_policy)):
+    with tool_runtime_context(initial_context):
         first = json.loads(
             await MatrixMessageTools().matrix_message(
                 action="send",
@@ -693,24 +690,15 @@ async def test_keyed_new_thread_with_title_recovers_after_lost_root_response(
     assert first["status"] == "error"
     assert len(transport.events) == 1
     path = _receipt_store_path(context)
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    row = next(iter(raw["sends"].values()))
-    if stored_policy in {"legacy", "legacy-unrestricted"}:
-        row.pop("title_turn_restrictions", None)
-    if stored_policy == "legacy-unrestricted":
-        assert TURN_RESTRICTIONS_KEY not in row["payload"]
-        assert "title_turn_restrictions" not in row
-    elif stored_policy in {"null", "malformed"}:
-        row["title_turn_restrictions"] = None if stored_policy == "null" else "invalid policy"
-    if stored_policy not in {"original", "restricted-retry"}:
-        path.write_text(json.dumps(raw), encoding="utf-8")
-
-    retry_policy = (
-        TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
-        if stored_policy == "restricted-retry"
-        else context.turn_restrictions
-    )
-    with tool_runtime_context(replace(context, turn_restrictions=retry_policy)):
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    [pending] = saved["sends"].values()
+    if mode.startswith("legacy-"):
+        pending.pop("title_turn_restrictions", None)
+    elif mode in {"explicit-null", "malformed"}:
+        pending["title_turn_restrictions"] = None if mode == "explicit-null" else "invalid"
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    retry = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})) if restricted else TurnRestrictions()
+    with tool_runtime_context(replace(context, turn_restrictions=retry)):
         second = json.loads(
             await MatrixMessageTools().matrix_message(
                 action="send",
@@ -731,32 +719,25 @@ async def test_keyed_new_thread_with_title_recovers_after_lost_root_response(
     assert third == second
     assert len(transport.events) == 2
     assert len(transport.attempts) == 3
-    assert transport.attempts[0]["content"].get(TURN_RESTRICTIONS_KEY) == initial_policy.derived().to_dict()
-    assert transport.attempts[1]["content"] == transport.attempts[0]["content"]
     assert thread_summary_baselines.count(context.room_id, second["thread_id"]) == 1
-    notice = transport.events[second["title_event_id"].removeprefix("$")]["content"]
-    assert notice[THREAD_SUMMARY_CONTENT_KEY]["summary"] == "🚀 Ship"
-    expected = {
-        "original": restrictions.derived().to_dict(),
-        "restricted-retry": {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]},
-        "legacy": restrictions.derived().to_dict(),
-        "legacy-unrestricted": None,
-        "null": MALFORMED_TURN_RESTRICTIONS.to_dict(),
-        "malformed": MALFORMED_TURN_RESTRICTIONS.to_dict(),
-    }[stored_policy]
-    assert notice.get(TURN_RESTRICTIONS_KEY) == expected
-    completed = next(iter(json.loads(path.read_text(encoding="utf-8"))["sends"].values()))
-    assert completed["payload"] is None
-    if stored_policy in {"original", "restricted-retry"}:
-        frozen_policy = initial_policy.derived().to_dict()
-        assert row["title_turn_restrictions"] == completed["title_turn_restrictions"] == frozen_policy
-    elif stored_policy == "legacy":
-        assert completed["title_turn_restrictions"] == expected
-    elif stored_policy == "legacy-unrestricted":
-        assert TURN_RESTRICTIONS_KEY not in notice
-        assert "title_turn_restrictions" not in completed
+    title_content = transport.attempts[2]["content"]
+    assert title_content[THREAD_SUMMARY_CONTENT_KEY]["summary"] == "🚀 Ship"
+    assert transport.attempts[0]["content"].get(TURN_RESTRICTIONS_KEY) == (
+        {"denied": [AUTOMATION_WRITE_CAPABILITY]} if restricted else None
+    )
+    assert transport.attempts[1]["content"] == transport.attempts[0]["content"]
+    [row] = json.loads(path.read_text(encoding="utf-8"))["sends"].values()
+    assert row["payload"] is None
+    if restricted:
+        assert row["title_turn_restrictions"] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+        expected = {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]}
+    elif mode in {"explicit-null", "malformed"}:
+        assert "title_turn_restrictions" in row
+        expected = MALFORMED_TURN_RESTRICTIONS.to_dict()
     else:
-        assert completed["title_turn_restrictions"] == row["title_turn_restrictions"]
+        assert "title_turn_restrictions" not in row
+        expected = None
+    assert title_content.get(TURN_RESTRICTIONS_KEY) == expected
 
 
 def _receipt_store_path(context: ToolRuntimeContext) -> Path:
@@ -950,6 +931,7 @@ async def test_untitled_receipts_omit_title_fields_for_v1_rollback_compatibility
         pending_row = next(iter(json.loads(state_path.read_text(encoding="utf-8"))["sends"].values()))
         assert "title" not in pending_row
         assert "title_event_id" not in pending_row
+        assert "title_turn_restrictions" not in pending_row
 
         completed = json.loads(
             await MatrixMessageTools().matrix_message(action="send", message="plain", idempotency_key="untitled"),
@@ -958,6 +940,7 @@ async def test_untitled_receipts_omit_title_fields_for_v1_rollback_compatibility
         completed_row = next(iter(json.loads(state_path.read_text(encoding="utf-8"))["sends"].values()))
         assert "title" not in completed_row
         assert "title_event_id" not in completed_row
+        assert "title_turn_restrictions" not in completed_row
 
 
 async def test_subagent_cannot_replay_keyed_send_to_inherited_thread(

@@ -18,12 +18,19 @@ import nio
 import pytest
 
 from mindroom.bot_room_lifecycle import BotRoomLifecycle
-from mindroom.constants import SKIP_MENTIONS_KEY
+from mindroom.constants import ACTING_REQUESTER_KEY, SKIP_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.contacts import flow
 from mindroom.contacts.store import contact_room_ids
 from mindroom.hooks.sender import send_hook_message
-from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource
 from mindroom.message_target import MessageTarget
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
 from tests.contacts.test_accept import NOT_PENDING, _accept, _account, _portal, _room_lifecycle
@@ -329,6 +336,45 @@ async def test_an_accepted_retry_kicks_off_in_the_thread_that_retried(tmp_path: 
     # Only a mentioned agent answers a message in a room with other responders.
     assert kickoff.content["m.mentions"] == {"user_ids": [_account(world.paths, "mind_alice")]}
     _assert_world_invariants(world)
+
+
+async def test_contact_request_policy_survives_until_acceptance(tmp_path: Path) -> None:
+    """The request, acceptance kickoff, and personal-room notice carry durable derived denials."""
+    world = _world(tmp_path)
+    alice = _context(world.config, world.paths, "mind_alice", OWNER, world.runtime)
+    scope = GitHubPRScope("github", OWNER, "mind_alice", _ORIGIN.room_id, _ORIGIN.resolved_thread_id, "a" * 64)
+    asked = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    _, record, _ = await flow.request_contact(
+        alice,
+        "mind_alice",
+        provenance=TurnSource(asked),
+        target="mind_bob",
+        reason="Find a date",
+        rules=None,
+        tools=None,
+        party="agent",
+    )
+    [pending] = _stored(world.paths)
+    assert pending.turn_restrictions == asked.derived()
+    [notice] = world.server.rooms[BOB_ROOM].timeline
+    assert notice.content[TURN_RESTRICTIONS_KEY] == asked.derived().to_dict()
+
+    settled = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    accepted = await flow.accept_contact(
+        _portal(world.config, world.paths, world.runtime),
+        record.id,
+        provenance=TurnOutput(settled, acting_requester=CO_OWNER),
+        rules=None,
+        tools=None,
+    )
+    assert accepted.status == "active"
+    [kickoff] = world.server.rooms[_ORIGIN.room_id].timeline
+    [_, reply] = world.server.rooms[BOB_ROOM].timeline
+    for outgoing in (kickoff, reply):
+        assert outgoing.content[TURN_RESTRICTIONS_KEY] == {
+            "denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY],
+        }
+        assert outgoing.content[ACTING_REQUESTER_KEY] == CO_OWNER
 
 
 async def test_a_seating_that_fails_after_the_invitations_strands_no_owner(tmp_path: Path) -> None:

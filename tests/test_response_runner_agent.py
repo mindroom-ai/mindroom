@@ -41,7 +41,6 @@ from mindroom.constants import (
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
     TOOL_TRACE_CONTENT_KEY,
-    TURN_RESTRICTIONS_KEY,
     RuntimePaths,
 )
 from mindroom.conversation_resolver import MessageContext
@@ -113,7 +112,6 @@ from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system import sandbox_proxy
 from mindroom.tool_system.events import FailedReply
 from mindroom.turn_policy import PreparedDispatch
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.turn_store import SourcePreparation
 from mindroom.workers.models import WorkerHandle, WorkerReadyProgress, WorkerSpec
 from mindroom.workers.progress import WorkerWarmupProgress
@@ -3903,9 +3901,6 @@ class TestAdaptiveResponse(AgentBotTestBase):
             install_model_providers(monkeypatch, {"judge": judge})
         monkeypatch.setattr("mindroom.response_runner.should_use_streaming", AsyncMock(return_value=streaming))
         request = self._participation_request(bot, reaction=reaction, backend=backend)
-        envelope = request.response_envelope
-        origin = replace(envelope.origin, restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})))
-        request = replace(request, response_envelope=replace(envelope, origin=origin))
         try:
             result = await bot._response_runner.generate_response(request)
         except asyncio.CancelledError:
@@ -3937,7 +3932,6 @@ class TestAdaptiveResponse(AgentBotTestBase):
             assert reactions[0]["room_id"] == "!test:localhost"
             assert reactions[0]["content"] == {
                 "m.relates_to": {"rel_type": "m.annotation", "event_id": "$event", "key": reaction},
-                TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY]},
             }
             assert reactions[0]["tx_id"]
         else:

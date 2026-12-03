@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,13 +11,12 @@ import pytest
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import AI_RUN_METADATA_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.conversation_resolver import ConversationResolver, ConversationResolverDeps
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.event_journal import EventClass, EventKind, SemanticConsumer
+from mindroom.event_journal import EventClass, EventKind
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.hooks import EVENT_REACTION_RECEIVED, HookContextSupport, HookRegistry, HookRegistryState, hook
-from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader
@@ -26,10 +24,9 @@ from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.relation_lookup import RelationLookup
 from mindroom.reaction_dispatch import ReactionDispatcher, ReactionDispatcherDeps
-from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY
+from mindroom.turns.facts import IngressFacts
 from tests.bot_helpers import _hook_plugin
 from tests.conftest import bind_runtime_paths, test_runtime_paths
-from tests.identity_helpers import entity_ids
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -117,30 +114,18 @@ async def test_run_id_is_local_to_the_principal_and_current_revision(journal_sto
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("managed", [False, True], ids=["untrusted", "managed"])
 async def test_reaction_hook_resolves_run_id_without_matrix_reads(
     journal_store: EventJournalStore,
     tmp_path: Path,
-    *,
-    managed: bool,
 ) -> None:
-    """Run linkage comes from the local projection; policy comes only from a managed reaction sender."""
+    """The dispatcher uses the local projection, even for another sender's message."""
     principal = journal_store.principal(journal_principal_id("test", _OWNER))
     await _admit(principal, _event(_TARGET, _PEER, _CONTENT))
     paths = test_runtime_paths(tmp_path)
-    config = bind_runtime_paths(
-        Config(agents={"test": AgentConfig(display_name="Test"), "peer": AgentConfig(display_name="Peer")}),
-        paths,
-    )
+    config = bind_runtime_paths(Config(agents={"test": AgentConfig(display_name="Test")}), paths)
     client = AsyncMock(spec=nio.AsyncClient, user_id=_OWNER)
-    orchestrator = SimpleNamespace(agent_bots={}, room_steward=None, reactive_triggers=None)
-    runtime = SimpleNamespace(
-        client=client,
-        config=config,
-        orchestrator=orchestrator,
-        runtime_started_at=0,
-        admission_fence=nullcontext,
-    )
+    orchestrator = SimpleNamespace(agent_bots={}, room_steward=None)
+    runtime = SimpleNamespace(client=client, config=config, orchestrator=orchestrator, runtime_started_at=0)
     logger = get_logger(__name__)
     reader = ConversationReader(store=principal, hydrator=ConversationHydrator(principal, runtime, _OWNER))
     relations = RelationLookup(principal, runtime)
@@ -152,29 +137,17 @@ async def test_reaction_hook_resolves_run_id_without_matrix_reads(
     @hook(EVENT_REACTION_RECEIVED)
     async def record(context: ReactionReceivedContext) -> None:
         seen.append((context.thread_id, context.target_run_id))
-        await context.send_message(_ROOM, "Noted the reaction")
 
     registry = HookRegistryState(HookRegistry.from_plugins([_hook_plugin("reactions", [record])]))
-    ingress = IngressValidator(
-        IngressValidatorDeps(
-            runtime=runtime,
-            runtime_paths=paths,
-            agent_name="test",
-            matrix_id=MatrixID.parse(_OWNER),
-            turn_store=MagicMock(),
-            turn_policy=MagicMock(can_reply_to_sender_in_room=MagicMock(return_value=True)),
-            settle_ignored_sources=AsyncMock(),
-        ),
-    )
     dispatcher = ReactionDispatcher(
         ReactionDispatcherDeps(
             runtime=runtime,
             logger=logger,
             runtime_paths=paths,
             agent_name="test",
-            journal_dispatcher=MagicMock(semantic_consumer=MagicMock(return_value=SemanticConsumer.REACTION_HOOKS)),
+            journal_dispatcher=MagicMock(),
             user_stop_reconciler=MagicMock(),
-            ingress=ingress,
+            ingress=MagicMock(),
             reserve_prompt_ingress_order=MagicMock(),
             enqueue_interactive_selection=AsyncMock(),
             hook_context=HookContextSupport(runtime, paths, "test", registry, reader, logger),
@@ -184,28 +157,21 @@ async def test_reaction_hook_resolves_run_id_without_matrix_reads(
     )
     reaction = _event(
         "$reaction",
-        entity_ids(config, paths)["peer"].full_id if managed else "@user:localhost",
-        {
-            "m.relates_to": {"rel_type": "m.annotation", "event_id": _TARGET, "key": "👍"},
-            TURN_RESTRICTIONS_KEY: {"denied": [SLACK_WRITE_CAPABILITY]},
-        },
+        "@user:localhost",
+        {"m.relates_to": {"rel_type": "m.annotation", "event_id": _TARGET, "key": "👍"}},
         type="m.reaction",
     )
     assert isinstance(reaction, nio.ReactionEvent)
     # The independent, pre-existing thread lookup can contact Matrix; only the run-ID lookup must not.
-    sender = AsyncMock(return_value="$hook")
-    with (
-        patch.object(resolver, "resolve_related_event_thread_id_dispatch_snapshot_best_effort", return_value=_THREAD),
-        patch.object(dispatcher.deps.hook_context, "send_message", sender),
+    with patch.object(
+        resolver,
+        "resolve_related_event_thread_id_dispatch_snapshot_best_effort",
+        return_value=_THREAD,
     ):
-        assert (
-            await dispatcher.dispatch(nio.MatrixRoom(_ROOM, _OWNER), reaction)
-            is TurnDispatchOutcome.INTENTIONALLY_IGNORED
+        await dispatcher._emit_reaction_hooks(
+            nio.MatrixRoom(_ROOM, _OWNER),
+            reaction,
+            IngressFacts(reaction.sender, "message", reaction.sender),
         )
     assert seen == [(_THREAD, "initial-run")]
-    sent_content = sender.await_args.args[4]
-    if managed:
-        assert sent_content[TURN_RESTRICTIONS_KEY] == {"denied": [SLACK_WRITE_CAPABILITY]}
-    else:
-        assert TURN_RESTRICTIONS_KEY not in sent_content
     assert not client.mock_calls

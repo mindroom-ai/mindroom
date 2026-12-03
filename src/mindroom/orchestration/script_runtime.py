@@ -75,7 +75,6 @@ if TYPE_CHECKING:
     from mindroom.orchestration.config_updates import ConfigUpdatePlan
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-    from mindroom.turn_restrictions import TurnRestrictions
     from mindroom.workers.backend import WorkerBackend
     from mindroom.workflow_runs.models import WorkflowRun
 
@@ -111,7 +110,6 @@ class _BackgroundApprovalManager(Protocol):
         tool_name: str,
         arguments: dict[str, object],
         timeout_seconds: float,
-        turn_restrictions: TurnRestrictions,
     ) -> BackgroundApprovalDecision: ...
 
     async def settle_background_approval(
@@ -345,7 +343,6 @@ class _LiveScriptRuntimeResolver:
             tool_name=grant.function_name,
             arguments=arguments,
             timeout_seconds=timeout_seconds,
-            turn_restrictions=context.turn_restrictions,
         )
         return ToolApprovalDecision(
             approved=decision.status == "approved",

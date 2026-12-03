@@ -84,7 +84,7 @@ from mindroom.tool_system.worker_proxy_client import to_json_compatible
 from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
     from concurrent.futures import Executor
     from contextlib import AbstractContextManager
 
@@ -277,7 +277,6 @@ class _ResolvedToolContext:
             ),
             "turn_id": self.turn_id,
             "parent_turn_id": self.parent_turn_id,
-            "_turn_restrictions": self.turn_restrictions,
             "arguments": arguments,
             "agent_name": self.agent_name or "",
             "room_id": self.room_id,
@@ -703,7 +702,7 @@ def _require_live_ai_tool_policy(
     tools = current_plugins(resolved_context.config, resolved_context.runtime_paths).tools
     if not is_ai_service_tool(registered_toolkit, tools.get(registered_toolkit)):
         return
-    tags: Sequence[str] = policy.tool_tags.get(registered_toolkit, ()) if policy is not None else ()
+    tags = policy.tool_tags.get(registered_toolkit, ()) if policy is not None else ()
     if live is not construction_config:
         old_policy = construction_config.ai_policy
         old_tags = old_policy.tool_tags.get(registered_toolkit, ()) if old_policy is not None else ()

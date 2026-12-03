@@ -389,7 +389,7 @@ def test_target_and_record_origin_validations() -> None:
 
 
 def test_store_requires_control_state_and_initializes_delete_schema(tmp_path: Path) -> None:
-    """The store requires control state and initializes a DELETE-mode database at schema version 7."""
+    """The store requires control state and initializes a DELETE-mode database at schema version 6."""
     paths = _runtime_paths(tmp_path)
     no_control = replace(paths, control_state_root=None)
     with pytest.raises(ReactiveTriggerStoreError):
@@ -406,7 +406,7 @@ def test_store_requires_control_state_and_initializes_delete_schema(tmp_path: Pa
         journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
         assert journal_mode == "delete"
         version = conn.execute("SELECT version FROM schema_version").fetchone()[0]
-        assert version == 7
+        assert version == 6
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {"github_pr_checkpoints", "script_check_checkpoints", "applied_migrations"} <= tables
 
@@ -420,7 +420,7 @@ def test_store_migrates_uncheckpointed_wal(tmp_path: Path, monkeypatch: pytest.M
         assert legacy.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
         legacy.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
         legacy.execute("BEGIN")
-        assert legacy.execute("SELECT version FROM schema_version").fetchone() == (7,)
+        assert legacy.execute("SELECT version FROM schema_version").fetchone() == (6,)
         database_before_write = store.db_path.read_bytes()
         record = store.create_trigger(_make_record(trigger_id="uncheckpointed"))
         assert store.db_path.read_bytes() == database_before_write
@@ -442,33 +442,6 @@ def test_store_migrates_uncheckpointed_wal(tmp_path: Path, monkeypatch: pytest.M
     assert not list(store.db_path.parent.glob("reactive_triggers.db-*"))
     with closing(sqlite3.connect(store.db_path)) as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone() == ("delete",)
-
-
-def test_store_migrates_v6_receipts_without_rewriting_triggers(tmp_path: Path) -> None:
-    """A v6 database upgrades in place and saves both restricted and unrestricted receipts."""
-    paths = _runtime_paths(tmp_path)
-    store = ReactiveTriggerStore(paths)
-    rule = store.create_trigger(_make_record(trigger_id="retained"))
-    with closing(sqlite3.connect(store.db_path)) as conn:
-        conn.execute("DROP TABLE tag_removal_receipts")
-        conn.execute("UPDATE schema_version SET version = 6")
-        conn.commit()
-
-    upgraded = ReactiveTriggerStore(paths)
-    assert upgraded.get_trigger(rule.trigger_id) == rule
-    upgraded.record_tag_removal("$unrestricted", _ROOM_A, "$root", "resolved", ())
-    upgraded.record_tag_removal("$restricted", _ROOM_A, "$root", "resolved", ("slack:write",))
-    with closing(sqlite3.connect(upgraded.db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone() == (7,)
-        assert "idx_tag_removal_receipts_created" in {
-            row[1]
-            for row in conn.execute(
-                "PRAGMA index_list(tag_removal_receipts)",
-            )
-        }
-    restarted = ReactiveTriggerStore(paths)
-    assert restarted.get_tag_removal_denials("$unrestricted") == ()
-    assert restarted.get_tag_removal_denials("$restricted") == ("slack:write",)
 
 
 def test_store_reopens_current_schema_without_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -844,8 +817,6 @@ def test_prune_old_firings_only_deletes_old_finished_rows(tmp_path: Path) -> Non
         )
         conn.commit()
 
-    store.record_tag_removal("$old_removal", _ROOM_A, "$root", "resolved", ("automation:write",), now=100.0)
-    store.record_tag_removal("$recent_removal", _ROOM_A, "$root", "resolved", (), now=9900.0)
     pruned = store.prune_old_firings(retention_seconds=1000.0, now=10000.0)
     assert pruned == 4
 
@@ -853,47 +824,6 @@ def test_prune_old_firings_only_deletes_old_finished_rows(tmp_path: Path) -> Non
         remaining = {row[0] for row in conn.execute("SELECT dedupe_key FROM trigger_firings").fetchall()}
 
     assert remaining == {"$old_pending", "$old_claimed", "$recent_delivered"}
-    assert store.get_tag_removal_denials("$old_removal") is None
-    assert store.get_tag_removal_denials("$recent_removal") == ()
-
-
-def test_prune_preserves_tag_removal_receipts_until_checkpoint_reconciles(tmp_path: Path) -> None:
-    """An active watcher retains its old receipt, but unrelated, disabled and expired watchers do not."""
-    paths = _runtime_paths(tmp_path)
-    store = ReactiveTriggerStore(paths)
-    watcher = _make_record(
-        trigger_id="active_watcher",
-        source=ThreadTagSourceSpec(room_id=_ROOM_A, thread_id="$root", tag="Resolved", transition="removed"),
-    )
-    store.create_trigger(
-        watcher,
-        initial_checkpoint=ThreadCheckpoint(tag_present=True, state_event_id="$resolved", updated_at=50.0),
-    )
-    denials = ("automation:write",)
-    store.record_tag_removal("$removed", _ROOM_A, "$root", "resolved", denials, now=100.0)
-    store.record_tag_removal("$other_tag", _ROOM_A, "$root", "snoozed", (), now=100.0)
-    for tag, enabled, expires_at in (("disabled", False, None), ("expired", True, 9999.0)):
-        store.create_trigger(
-            _make_record(
-                trigger_id=tag,
-                source=ThreadTagSourceSpec(room_id=_ROOM_A, thread_id="$root", tag=tag),
-                enabled=enabled,
-                expires_at=expires_at,
-            ),
-            initial_checkpoint=ThreadCheckpoint(tag_present=True, state_event_id="$old", updated_at=50.0),
-        )
-        store.record_tag_removal(f"${tag}", _ROOM_A, "$root", tag, (), now=100.0)
-
-    restarted = ReactiveTriggerStore(paths)
-    restarted.prune_old_firings(retention_seconds=1000.0, now=10000.0)
-    assert restarted.get_tag_removal_denials("$removed") == denials
-    assert all(
-        restarted.get_tag_removal_denials(event_id) is None for event_id in ("$other_tag", "$disabled", "$expired")
-    )
-
-    restarted.update_thread_checkpoint_and_enqueue(watcher.trigger_id, tag_present=False, state_event_id="$removed")
-    restarted.prune_old_firings(retention_seconds=1000.0, now=10000.0)
-    assert restarted.get_tag_removal_denials("$removed") is None
 
 
 def test_firing_state_transition_guards(tmp_path: Path) -> None:
@@ -1320,7 +1250,7 @@ def test_schema_v1_migrates_to_v2_preserving_rows_and_rejects_unknown_version(tm
 
     store = ReactiveTriggerStore(paths)
     with closing(sqlite3.connect(db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 7
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 6
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {"github_pr_checkpoints", "script_check_checkpoints", "applied_migrations"} <= tables
 

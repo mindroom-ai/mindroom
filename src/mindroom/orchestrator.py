@@ -383,24 +383,22 @@ class _MultiAgentOrchestrator:
             bots=lambda: self.agent_bots,
             hooks=self.hook_registry_state.lifetime(),
         )
+        self.thread_snooze = ThreadSnoozeRuntimeCoordinator(
+            runtime_paths=self.runtime_paths,
+            config_provider=lambda: self.config,
+            bots=lambda: self.agent_bots,
+        )
+        self.thread_auto_reopen = ThreadAutoReopenCoordinator(
+            runtime_paths=self.runtime_paths,
+            config_provider=lambda: self.config,
+            bots=lambda: self.agent_bots,
+        )
         self.reactive_triggers = ReactiveTriggerService(
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
             bots=lambda: self.agent_bots,
             memberships=self.agent_reply_memberships,
             hook_bindings=self.service_hook_bindings,
-        )
-        self.thread_snooze = ThreadSnoozeRuntimeCoordinator(
-            runtime_paths=self.runtime_paths,
-            config_provider=lambda: self.config,
-            bots=lambda: self.agent_bots,
-            reactive_triggers=self.reactive_triggers,
-        )
-        self.thread_auto_reopen = ThreadAutoReopenCoordinator(
-            runtime_paths=self.runtime_paths,
-            config_provider=lambda: self.config,
-            bots=lambda: self.agent_bots,
-            reactive_triggers=self.reactive_triggers,
         )
         self._knowledge_refresh_scheduler = runtime_refresh_scheduler(self.runtime_paths)
         self._knowledge_refresh_scheduler.config_provider = lambda: self.config
@@ -1796,8 +1794,6 @@ async def _run_api_server(  # noqa: PLR0915
         ws="websockets-sansio",
     )
 
-    holder_watcher: asyncio.Task[None] | None = None
-
     async def on_started(bound_host: str, bound_port: int) -> None:
         nonlocal holder_watcher
         gateway_url = await optional_script_gateway_url(runtime_paths, host=bound_host, port=bound_port)
@@ -1812,6 +1808,7 @@ async def _run_api_server(  # noqa: PLR0915
     server = _SignalAwareUvicornServer(config, shutdown_requested, on_started=on_started)
     logger.info("embedded_api_server_starting", **api_server.log_context())
     borrowed = None
+    holder_watcher = None
     stack = ExitStack()
     try:
         if api_socket_holder is not None:

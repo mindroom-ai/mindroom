@@ -37,7 +37,6 @@ from mindroom.dispatch_source import (
     IMAGE_SOURCE_KIND,
     INTERACTIVE_SELECTION_SOURCE_KIND,
     MEDIA_SOURCE_KIND,
-    MESSAGE_SOURCE_KIND,
     REACTIVE_TRIGGER_SOURCE_KIND,
     SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
@@ -47,13 +46,12 @@ from mindroom.dispatch_source import (
 from mindroom.entity_resolution import mindroom_user_id
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.journal_dispatch import _route_as_message
-from mindroom.matrix.message_builder import build_matrix_edit_content
+from mindroom.matrix.state import MatrixState
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
     MALFORMED_TURN_RESTRICTIONS,
     SCRIPT_CHECK_WRITE_CAPABILITY,
-    SLACK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
 )
@@ -61,6 +59,7 @@ from mindroom.turns.facts import command_for, is_voice_echo
 from tests.access_schema_support import with_current_room_member_access
 from tests.conftest import bind_runtime_paths, parsed_route, runtime_paths_for, test_runtime_paths
 from tests.identity_helpers import entity_ids
+from tests.matrix_state_helpers import save_matrix_state
 from tests.runtime_fakes import ready_runtime
 
 if TYPE_CHECKING:
@@ -231,6 +230,35 @@ def _validator(tmp_path: Path) -> tuple[IngressValidator, dict[str, MatrixID]]:
     return validator, ids
 
 
+def test_retired_sender_authenticates_denials_but_not_identity(tmp_path: Path) -> None:
+    """Persisted bots are not trusted relays once removed, but their old policy stamps still apply."""
+    validator, _ = _validator(tmp_path)
+    paths = validator.deps.runtime_paths
+    state = MatrixState.load(paths)
+    state.add_account("agent_retired", "renamed_retired", None, domain="localhost")
+    save_matrix_state(state, paths)
+    room_id = "!room:localhost"
+    sender = "@renamed_retired:localhost"
+    scope = GitHubPRScope("github", "@user:localhost", "general", room_id, "$thread", "1" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    facts = validator.classify_source(
+        sender,
+        {
+            "content": {
+                TURN_RESTRICTIONS_KEY: restrictions.to_dict(),
+                SOURCE_KIND_KEY: HOOK_DISPATCH_SOURCE_KIND,
+                ORIGINAL_SENDER_KEY: scope.requester_id,
+                ACTING_REQUESTER_KEY: scope.requester_id,
+            },
+        },
+        room_id=room_id,
+    )
+    assert facts.origin.restrictions == restrictions.derived()
+    assert facts.run_requester_id == sender
+    assert (facts.sender_entity_name, facts.original_sender, facts.acting_requester_id) == (None, None, None)
+    assert facts.source_kind == "message"
+
+
 def test_only_trusted_ingress_reads_policy_and_binds_a_per_fire_scope_once(tmp_path: Path) -> None:
     """A managed trigger can bind its scope at the native root; raw user content cannot."""
     validator, ids = _validator(tmp_path)
@@ -261,78 +289,6 @@ def test_only_trusted_ingress_reads_policy_and_binds_a_per_fire_scope_once(tmp_p
     assert validator.classify_source(sender, source, room_id=room_id).restrictions == TurnRestrictions(
         MALFORMED_TURN_RESTRICTIONS.denied | {SCRIPT_CHECK_WRITE_CAPABILITY},
     )
-
-
-@pytest.mark.parametrize("source_kind", [MESSAGE_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND])
-def test_retired_bot_ingress_keeps_denials_but_not_requester_authority(tmp_path: Path, source_kind: str) -> None:
-    """A sender that leaves config can attest to its denials but not act for anyone or carry a PR exception."""
-    validator, ids = _validator(tmp_path)
-    room_id = "!room:localhost"
-    sender, requester = ids["research"].full_id, "@user:localhost"
-    scope = GitHubPRScope("github", requester, "general", room_id, "$thread", "1" * 64)
-    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
-    content = {
-        ORIGINAL_SENDER_KEY: requester,
-        ACTING_REQUESTER_KEY: requester,
-        SOURCE_KIND_KEY: source_kind,
-        HOOK_SOURCE_KEY: "github_pr:github",
-        TURN_RESTRICTIONS_KEY: restrictions.to_dict(),
-    }
-    event = _text(sender, "restricted", **content)
-    current = validator.classify(event, room_id=room_id)
-    assert current.run_requester_id == requester
-    if source_kind == REACTIVE_TRIGGER_SOURCE_KIND:
-        assert current.automation_origin == source_kind
-        assert current.restrictions == replace(
-            restrictions,
-            denied=restrictions.denied | {SCRIPT_CHECK_WRITE_CAPABILITY},
-        )
-    else:
-        assert current.restrictions == restrictions
-
-    del validator.deps.runtime.config.agents["research"]
-    retired = validator.classify(event, room_id=room_id)
-    assert retired.restrictions == retired.origin.restrictions == restrictions.derived()
-    assert not retired.sender_is_managed
-    assert retired.source_kind == MESSAGE_SOURCE_KIND
-    assert retired.lane_requester_id == retired.run_requester_id == sender
-    assert retired.original_sender is retired.acting_requester_id is None
-    assert retired.hook_source is retired.automation_origin is None
-
-
-def test_retired_bot_edit_keeps_denials_but_is_not_a_managed_final_reply(tmp_path: Path) -> None:
-    """A native completed edit carries policy on both ingress paths but only a current bot can finalize a reply."""
-    validator, ids = _validator(tmp_path)
-    room_id = "!room:localhost"
-    restrictions = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
-    edit = nio.RoomMessageText.from_dict(
-        {
-            "event_id": "$finished",
-            "sender": ids["research"].full_id,
-            "origin_server_ts": 1,
-            "content": build_matrix_edit_content(
-                "$placeholder",
-                {
-                    "msgtype": "m.text",
-                    "body": "Finished",
-                    STREAM_STATUS_KEY: STREAM_STATUS_COMPLETED,
-                    TURN_RESTRICTIONS_KEY: restrictions.to_dict(),
-                },
-            ),
-        },
-    )
-    reply = validator.entity_final_reply(edit)
-    assert reply is not None
-    current = validator.classify(reply, room_id=room_id)
-    assert current.discovery_event_id == "$placeholder"
-    assert current.restrictions == restrictions
-
-    del validator.deps.runtime.config.agents["research"]
-    assert validator.entity_final_reply(edit) is None
-    retired = validator.classify(edit, source_kind=EDIT_SOURCE_KIND, room_id=room_id)
-    assert retired.discovery_event_id is None
-    assert retired.source_kind == EDIT_SOURCE_KIND
-    assert retired.restrictions == restrictions
 
 
 @pytest.mark.asyncio

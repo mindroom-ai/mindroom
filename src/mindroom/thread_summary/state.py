@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.authorization import (
@@ -15,8 +14,7 @@ from mindroom.authorization import (
 from mindroom.constants import NON_TURN_META_NOTICE_CONTENT_KEYS, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_reads import complete_thread_history
-from mindroom.requester_identity import is_historical_managed_entity_id, is_human_requester_id
-from mindroom.turn_restrictions import UNRESTRICTED, authenticated_content_denials
+from mindroom.requester_identity import is_human_requester_id
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
@@ -29,7 +27,6 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.thread_history_result import ThreadHistoryResult
-    from mindroom.turn_restrictions import TurnRestrictions
 
 logger = get_logger(__name__)
 THREAD_SUMMARY_MAX_LENGTH = 300
@@ -52,7 +49,6 @@ class SummaryState:
     Only ordinary messages count toward the thread's size and reach the summarizer.
     Scheduling fields come from trusted notices alone, so a person's pin never moves a baseline.
     ``summary_event_ids`` names every message carrying summary metadata, accepted or not, because any of them can be edited into a pin.
-    ``turn_restrictions`` carries only the winning title's authenticated denials, not a GitHub exception.
     """
 
     ordinary_messages: tuple[ResolvedVisibleMessage, ...]
@@ -62,7 +58,6 @@ class SummaryState:
     pinned: bool
     newest_generated_at: datetime | None
     summary_event_ids: tuple[str, ...]
-    turn_restrictions: TurnRestrictions = UNRESTRICTED
 
     @property
     def message_count(self) -> int:
@@ -77,7 +72,6 @@ class SummaryState:
         thread_id: str,
         trusted_sender_ids: Collection[str],
         authorize_human: Callable[[str], bool],
-        is_historical_managed: Callable[[str], bool] | None = None,
     ) -> SummaryState:
         """Classify every message of one thread history in a single walk.
 
@@ -95,7 +89,6 @@ class SummaryState:
         order. It remains the separate display clock new summaries are ordered
         after.
 
-        ``is_historical_managed`` authenticates restrictions, never the title itself.
         Raises ``ReplyMembershipPendingError`` when the room membership that
         authorizes a person's pin is not known yet.
         """
@@ -104,7 +97,6 @@ class SummaryState:
         initial_enrichment_complete = False
         newest_summary: tuple[int, datetime, int] | None = None
         summary: str | None = None
-        winning_notice: ResolvedVisibleMessage | None = None
         newest_decision: tuple[int, datetime, int] | None = None
         pinned = False
         newest_generated_at: datetime | None = None
@@ -131,23 +123,12 @@ class SummaryState:
             order = (event_timestamp, generated_at, position)
             if newest_summary is None or order > newest_summary:
                 newest_summary = order
-                winning_notice = message
                 text = metadata.get("summary")
                 summary = text if isinstance(text, str) and text else message.body
             recorded = metadata.get("pinned")
             if isinstance(recorded, bool) and (newest_decision is None or order > newest_decision):
                 newest_decision = order
                 pinned = recorded
-        turn_restrictions = UNRESTRICTED
-        if winning_notice is not None:
-            turn_restrictions = authenticated_content_denials(
-                winning_notice.sender,
-                winning_notice.content,
-                lambda sender: (
-                    sender in trusted_sender_ids
-                    or (is_historical_managed is not None and is_historical_managed(sender))
-                ),
-            )
         return cls(
             ordinary_messages=tuple(ordinary),
             last_summary_count=last_summary_count,
@@ -158,7 +139,6 @@ class SummaryState:
             summary_event_ids=tuple(
                 message.event_id for message in history if THREAD_SUMMARY_CONTENT_KEY in message.content
             ),
-            turn_restrictions=turn_restrictions,
         )
 
 
@@ -168,7 +148,6 @@ def summary_state(
     thread_id: str,
     trusted_sender_ids: Collection[str],
     authorize_human: Callable[[str], bool],
-    is_historical_managed: Callable[[str], bool] | None = None,
 ) -> SummaryState | None:
     """Classify one thread history, or return ``None`` while pin-authorizing membership is pending."""
     try:
@@ -177,7 +156,6 @@ def summary_state(
             thread_id=thread_id,
             trusted_sender_ids=trusted_sender_ids,
             authorize_human=authorize_human,
-            is_historical_managed=is_historical_managed,
         )
     except ReplyMembershipPendingError:
         return None
@@ -266,12 +244,7 @@ def human_summary_authorizer(
     """Reuse tool requester authority across responders sharing a room title."""
 
     def allowed(sender: str) -> bool:
-        # A retired bot may still carry denial metadata, but cannot use the human pin path.
-        if not is_human_requester_id(sender, config, runtime_paths) or is_historical_managed_entity_id(
-            sender,
-            config,
-            runtime_paths,
-        ):
+        if not is_human_requester_id(sender, config, runtime_paths):
             return False
         pending = False
         try:
@@ -392,7 +365,6 @@ def current_thread_summary_from_history(
         thread_history,
         thread_id=thread_id,
         trusted_sender_ids=trusted_sender_ids,
-        is_historical_managed=partial(is_historical_managed_entity_id, config=config, runtime_paths=runtime_paths),
         authorize_human=human_summary_authorizer(
             client,
             room_id,

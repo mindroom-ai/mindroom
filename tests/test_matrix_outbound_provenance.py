@@ -24,8 +24,6 @@ def test_only_a_turn_source_can_preserve_the_pr_exception() -> None:
     assert TurnOutput(_POLICY).restrictions == _POLICY.derived()
     assert TurnSource(_POLICY).restrictions is _POLICY
     assert stamped({}, TurnSource(_POLICY))[TURN_RESTRICTIONS_KEY] == _POLICY.to_dict()
-    reaction = stamped({}, TurnSource(_POLICY), event_type="m.reaction")
-    assert reaction[TURN_RESTRICTIONS_KEY] == _POLICY.derived().to_dict()
     assert SYSTEM_OUTPUT.restrictions == UNRESTRICTED
 
 
@@ -54,18 +52,15 @@ def test_stamp_replaces_spoofed_metadata_without_mutating_input(provenance: Turn
     }
 
 
-@pytest.mark.parametrize("event_type", ["m.reaction", "org.example.custom"])
-def test_non_message_events_carry_denials_but_not_requester_identity(event_type: str) -> None:
-    """Even unencrypted reactions carry derived denials, not requester identity or a PR exception."""
-    relation = {"rel_type": "m.annotation", "event_id": "$root", "key": "👍"}
-    spoof = {TURN_RESTRICTIONS_KEY: _POLICY.to_dict(), ACTING_REQUESTER_KEY: "@spoof:example.org"}
-    replacement = {"body": "nested", **spoof}
-    inbound = {"m.relates_to": relation, "m.new_content": replacement, **spoof}
-    result = stamped(inbound, TurnOutput(_POLICY, "@asker:example.org"), event_type=event_type)
-    expected = {TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY]}}
-    assert result == {"m.relates_to": relation, "m.new_content": {"body": "nested", **expected}, **expected}
-    assert inbound["m.new_content"] is replacement
-    assert replacement[TURN_RESTRICTIONS_KEY] == _POLICY.to_dict()
+def test_reaction_is_not_stamped() -> None:
+    """Unencrypted reactions do not carry the provenance of the sender's turn."""
+    content = {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$root", "key": "👍"}}
+    spoof = {TURN_RESTRICTIONS_KEY: {"denied": []}, ACTING_REQUESTER_KEY: "@spoof:example.org"}
+    content["m.new_content"] = {"body": "nested"}
+    inbound = {**content, **spoof, "m.new_content": {**content["m.new_content"], **spoof}}
+    result = stamped(inbound, TurnOutput(_POLICY, "@asker:example.org"), event_type="m.reaction")
+    assert result == content
+    assert TURN_RESTRICTIONS_KEY in inbound["m.new_content"]
 
 
 @pytest.mark.asyncio

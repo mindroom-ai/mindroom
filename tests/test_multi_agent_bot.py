@@ -17,7 +17,6 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import (
     ROUTER_AGENT_NAME,
-    TURN_RESTRICTIONS_KEY,
 )
 from mindroom.event_journal import (
     DepartureSource,
@@ -26,7 +25,6 @@ from mindroom.event_journal import (
     IngestionRecordDisposition,
     RoomMembershipPosition,
 )
-from mindroom.hooks import HookBindings
 from mindroom.knowledge.utils import _KnowledgeResolution
 from mindroom.matrix.client_session import PermanentMatrixStartupError
 from mindroom.matrix.state import MatrixState
@@ -38,7 +36,6 @@ from mindroom.message_target import MessageTarget
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.turn_record import TurnRecord
-from mindroom.turn_restrictions import MALFORMED_TURN_RESTRICTIONS, TurnRestrictions
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import (
     AgentBotTestBase,
@@ -1003,38 +1000,6 @@ class TestAgentBot(AgentBotTestBase):
         assert context.room is local_room
         assert context.thread_id == "$thread"
         assert context.requester_id == "@user:localhost"
-
-    @pytest.mark.asyncio
-    async def test_plugin_tool_direct_hook_bindings_enforce_turn_policy(
-        self,
-        mock_agent_user: AgentMatrixUser,
-        tmp_path: Path,
-    ) -> None:
-        """A plugin tool can call the hook sender directly, but cannot drop turn or edit denials."""
-        config = _runtime_bound_config(Config(agents={"calculator": AgentConfig(display_name="Calculator")}), tmp_path)
-        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
-        bot.client = MagicMock(rooms={})
-        sender = AsyncMock(return_value="$edit")
-        sender_bindings = HookBindings(message_sender=sender)
-        target = MessageTarget.resolve(room_id="!test:localhost", thread_id="$thread", reply_to_event_id="$source")
-        restrictions = TurnRestrictions(frozenset({"plugin:write"}))
-        with patch.object(bot.hook_context, "bindings", return_value=sender_bindings):
-            context = bot._tool_runtime_support.build_turn_context(
-                target,
-                user_id="@user:localhost",
-                turn_id="turn",
-                turn_restrictions=restrictions,
-            )
-        send = context.hooks.message_sender
-        assert send is not None
-        inner = {"body": "edit", TURN_RESTRICTIONS_KEY: None}
-        assert await send(target.room_id, "* edit", "$thread", "plugin:event", {"m.new_content": inner}) == "$edit"
-        sent = sender.await_args.args[4]
-        assert sent[TURN_RESTRICTIONS_KEY] == {
-            "denied": sorted(MALFORMED_TURN_RESTRICTIONS.denied | {"plugin:write"}),
-        }
-        assert sent["m.new_content"][TURN_RESTRICTIONS_KEY] == sent[TURN_RESTRICTIONS_KEY]
-        assert inner[TURN_RESTRICTIONS_KEY] is None
 
     def test_build_tool_runtime_context_room_none_when_not_cached(
         self,

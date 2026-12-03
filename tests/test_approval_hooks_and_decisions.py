@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from types import SimpleNamespace
@@ -23,9 +22,8 @@ from mindroom.approval import plugin_decisions
 from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
 from mindroom.config.main import Config
-from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.event_journal import ApprovalDecision, approval_calls
-from mindroom.event_journal.approval_signals import ApprovalSignals, DecidedCard, ShownCard
+from mindroom.event_journal.approval_signals import ApprovalSignals, ShownCard
 from mindroom.hooks import HookRegistry, HookRegistryState
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.plugin_api import (
@@ -48,7 +46,6 @@ from mindroom.tool_approval_grants import approval_binding
 from mindroom.tool_system.context_scope import bind_current_tool_call
 from mindroom.tool_system.invocation import ToolCall
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from tests.access_schema_support import joined_members_response
 from tests.bot_helpers import _hook_plugin
 from tests.conftest import (
@@ -660,45 +657,6 @@ def _shown_card(name: str) -> ShownCard:
         "!room:test",
         {"tool_name": "shell", "approver_user_id": _REQUESTER, "expires_at": "2099-01-01T00:00:00+00:00"},
     )
-
-
-async def test_approval_hook_sends_inherit_the_committed_card_denials(approval_runtime: SimpleNamespace) -> None:
-    """Both approval signals capture the card's policy without carrying its scoped exception."""
-    heard = _Heard()
-    sender = AsyncMock(return_value="$audit")
-    bindings = HookBindings(registry=heard.registry(), message_sender=sender)
-    approval_runtime.service_hook_bindings = lambda: bindings
-    events = ApprovalHookEvents(cast("OrchestratorRuntime", approval_runtime))
-    signals = Mock(spec=ApprovalSignals)
-    card = _shown_card("restricted")
-    scope = GitHubPRScope("src", _REQUESTER, "code", card.room_id, "$thread", "1" * 64)
-    policy = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
-    card = replace(card, payload={**card.payload, TURN_RESTRICTIONS_KEY: policy.to_dict()})
-
-    events.follow(signals)
-    try:
-        signals.follow_shown_cards.call_args.args[0](card)
-        signals.follow_decided_cards.call_args.args[0](
-            DecidedCard(
-                delivery_id=card.delivery_id,
-                card_event_id=card.card_event_id,
-                room_id=card.room_id,
-                status="approved",
-                reason=None,
-                resolved_by=_REQUESTER,
-                created_grant=False,
-                payload=card.payload,
-            ),
-        )
-        await heard.wait_for(2)
-        assert isinstance(heard.contexts[0], ApprovalRequestedContext)
-        assert isinstance(heard.contexts[1], ApprovalDecidedContext)
-        for context in heard.contexts:
-            assert await context.send_message(card.room_id, "Audit") == "$audit"
-        sent_policies = [call.args[4][TURN_RESTRICTIONS_KEY] for call in sender.await_args_list]
-        assert sent_policies == [policy.derived().to_dict()] * 2
-    finally:
-        await events.close()
 
 
 async def test_approval_hooks_close_when_a_hook_swallows_cancellation(approval_runtime: SimpleNamespace) -> None:

@@ -23,7 +23,6 @@ from mindroom.matrix.room_reconciliation import read_room_state
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.thread_tags import reopen_thread_if_resolved
-from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     import nio
@@ -33,7 +32,6 @@ if TYPE_CHECKING:
     from mindroom.external_triggers.models import ExternalTriggerPayload
     from mindroom.external_triggers.store import TriggerDeliverySnapshot
     from mindroom.matrix.conversation_reads import ConversationReader
-    from mindroom.thread_tags import TagRemovalTracker
 
 logger = get_logger(__name__)
 
@@ -67,7 +65,6 @@ async def execute_external_trigger(
     config: Config,
     runtime_paths: RuntimePaths,
     conversation_reader: ConversationReader,
-    tag_removal_tracker: TagRemovalTracker | None = None,
     continue_thread_event_id: str | None = None,
 ) -> str | None:
     """Post one authenticated external trigger payload to its configured Matrix target.
@@ -109,14 +106,11 @@ async def execute_external_trigger(
     )
     if snapshot.target.reopen_on_fire and thread_event_id is not None:
         try:
-            # The authorized direct delivery is unrestricted, but sync sees a managed account's tombstone.
             await reopen_thread_if_resolved(
                 client,
                 room_id,
                 thread_event_id,
                 requester_user_id=snapshot.owner_user_id,
-                tag_removal_tracker=tag_removal_tracker,
-                turn_restrictions=UNRESTRICTED,
             )
         except Exception:
             logger.warning(

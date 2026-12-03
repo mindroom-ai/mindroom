@@ -11,7 +11,6 @@ from mindroom.constants import (
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
 )
 from mindroom.event_journal import replacement_target, thread_root
-from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.thread_snooze import THREAD_SNOOZE_CONTENT_KEY
 
 if TYPE_CHECKING:
@@ -84,8 +83,6 @@ def extract_auto_reopen_reply(
             managed = sender_is_managed(sender)
         return managed
 
-    if carries_agent_authored_marker(content) and not is_managed():
-        return None
     if (
         THREAD_SNOOZE_CONTENT_KEY in content
         or content.get(RESOLVED_IN_TURN_KEY) is True

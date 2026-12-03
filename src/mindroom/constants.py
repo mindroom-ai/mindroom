@@ -1181,7 +1181,6 @@ ROUTE_VOICE_TRANSCRIPTS_KEY = "io.mindroom.voice_transcripts"
 ROUTE_VOICE_TRANSCRIPTS_LIMIT = 16 * 1024
 # Room state holding one scheduled task, keyed by its task ID.
 SCHEDULED_TASK_EVENT_TYPE = "com.mindroom.scheduled.task"
-THREAD_TAGS_EVENT_TYPE = "com.mindroom.thread.tags"
 SILENT_SCHEDULE_NO_REPLY_TOKEN = "NO_REPLY"  # noqa: S105 - Public no-report marker, not a credential.
 HOOK_SOURCE_KEY = "com.mindroom.hook_source"
 TURN_RESTRICTIONS_KEY = "com.mindroom.turn_restrictions"
@@ -1332,7 +1331,7 @@ PROVIDER_ENV_KEYS: dict[str, str] = {
 }
 # Dedicated workers start with no mirrored/shared credentials by default.
 # Any service exposure into an isolated worker runtime must be explicitly authored.
-DEFAULT_WORKER_GRANTABLE_CREDENTIALS: frozenset[str] = frozenset()
+DEFAULT_WORKER_GRANTABLE_CREDENTIALS = frozenset()
 
 
 def env_key_for_provider(provider: str) -> str | None:

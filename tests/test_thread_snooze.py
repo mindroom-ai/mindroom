@@ -64,7 +64,7 @@ def test_state_event_from_its_own_sender_mentions_that_person() -> None:
     """A person who snoozes a thread is mentioned when it wakes."""
     assert _parse(_source()) == (
         ROOT,
-        Snooze(room_id=ROOM, thread_root_id=ROOT, until=UNTIL, note="check CI", mention=PERSON, sender=PERSON),
+        Snooze(room_id=ROOM, thread_root_id=ROOT, until=UNTIL, note="check CI", mention=PERSON),
     )
 
 
@@ -175,25 +175,24 @@ class FakeDelivery:
     sent: list[Snooze] = field(default_factory=list)
     sent_event: asyncio.Event = field(default_factory=asyncio.Event)
 
-    async def current_snooze(self, room_id: str, thread_root_id: str) -> Snooze | None:
+    async def current_until(self, room_id: str, thread_root_id: str) -> datetime | None:
         """Return the indexed wake time unless told to fail the read."""
-        self.calls.append("current_snooze")
+        self.calls.append("current_until")
         if self.read_errors:
             self.read_errors -= 1
             msg = "read failed"
             raise SnoozeUnavailableError(msg)
-        until = self.until.get((room_id, thread_root_id), UNTIL)
-        return None if until is None else _snooze(until, thread_root_id)
+        return self.until.get((room_id, thread_root_id), UNTIL)
 
     async def is_resolved(self, room_id: str, thread_root_id: str) -> bool:  # noqa: ARG002
         """Return the configured resolved flag."""
         self.calls.append("is_resolved")
         return self.resolved
 
-    async def clear(self, snooze: Snooze) -> SnoozeClear:
+    async def clear(self, room_id: str, thread_root_id: str, until: datetime) -> SnoozeClear:  # noqa: ARG002
         """Return or raise the next queued clear result."""
         self.calls.append("clear")
-        self.cleared_untils.append(snooze.until)
+        self.cleared_untils.append(until)
         result = self.clear_results.pop(0) if self.clear_results else "cleared"
         if isinstance(result, Exception):
             raise result
@@ -228,7 +227,7 @@ async def test_due_snooze_is_cleared_then_announced() -> None:
 
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "is_resolved", "clear", "send_ended"]
+    assert delivery.calls == ["current_until", "is_resolved", "clear", "send_ended"]
     assert delivery.cleared_untils == [UNTIL]
     assert delivery.sent == [_snooze()]
     assert runtime._next_due() is None
@@ -243,7 +242,7 @@ async def test_snooze_replaced_before_the_clear_is_kept_and_rechecked() -> None:
 
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "is_resolved", "clear"]
+    assert delivery.calls == ["current_until", "is_resolved", "clear"]
     assert delivery.sent == []
     assert runtime._next_due() == clock() + SNOOZE_RETRY_DELAY
 
@@ -252,7 +251,7 @@ async def test_snooze_replaced_before_the_clear_is_kept_and_rechecked() -> None:
     clock.now += SNOOZE_RETRY_DELAY
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "is_resolved", "clear", "current_snooze"]
+    assert delivery.calls == ["current_until", "is_resolved", "clear", "current_until"]
     assert delivery.sent == []
     assert runtime._next_due() == later
 
@@ -266,7 +265,7 @@ async def test_stale_snooze_replaced_before_the_clear_is_kept() -> None:
 
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "clear"]
+    assert delivery.calls == ["current_until", "clear"]
     assert runtime._next_due() == clock() + SNOOZE_RETRY_DELAY
 
 
@@ -292,7 +291,7 @@ async def test_moved_snooze_is_reindexed_not_woken() -> None:
 
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze"]
+    assert delivery.calls == ["current_until"]
     assert runtime._next_due() == later
 
 
@@ -305,7 +304,7 @@ async def test_removed_snooze_is_dropped() -> None:
 
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze"]
+    assert delivery.calls == ["current_until"]
     assert runtime._next_due() is None
 
 
@@ -331,7 +330,7 @@ async def test_resolved_thread_is_cleared_without_a_message() -> None:
 
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "is_resolved", "clear"]
+    assert delivery.calls == ["current_until", "is_resolved", "clear"]
     assert runtime._next_due() is None
 
 
@@ -343,7 +342,7 @@ async def test_snooze_23_hours_late_still_announces() -> None:
 
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "is_resolved", "clear", "send_ended"]
+    assert delivery.calls == ["current_until", "is_resolved", "clear", "send_ended"]
     assert runtime._next_due() is None
 
 
@@ -355,7 +354,7 @@ async def test_snooze_25_hours_late_is_cleared_without_a_message() -> None:
 
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "clear"]
+    assert delivery.calls == ["current_until", "clear"]
     assert delivery.sent == []
     assert runtime._next_due() is None
 
@@ -369,7 +368,7 @@ async def test_snooze_25_hours_late_but_already_gone_is_dropped_without_a_clear(
 
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze"]
+    assert delivery.calls == ["current_until"]
     assert runtime._next_due() is None
 
 
@@ -383,7 +382,7 @@ async def test_snooze_25_hours_late_but_moved_is_reindexed() -> None:
 
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze"]
+    assert delivery.calls == ["current_until"]
     assert runtime._next_due() == later
 
 
@@ -397,7 +396,7 @@ async def test_stale_snooze_that_no_bot_may_clear_is_dropped_without_a_message()
     with patch("mindroom.thread_snooze.logger") as logger:
         await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "clear"]
+    assert delivery.calls == ["current_until", "clear"]
     assert delivery.sent == []
     assert runtime._next_due() is None
     assert "thread_snooze_stale_cleared" not in [call.args[0] for call in logger.info.call_args_list]
@@ -413,7 +412,7 @@ async def test_no_bot_may_write_drops_without_a_message() -> None:
 
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "is_resolved", "clear"]
+    assert delivery.calls == ["current_until", "is_resolved", "clear"]
     assert runtime._next_due() is None
 
 
@@ -426,16 +425,16 @@ async def test_failed_read_retries_after_30_seconds() -> None:
 
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze"]
+    assert delivery.calls == ["current_until"]
     assert runtime._next_due() == clock() + SNOOZE_RETRY_DELAY
 
     await runtime._wake_due()
-    assert delivery.calls == ["current_snooze"]
+    assert delivery.calls == ["current_until"]
 
     clock.now += SNOOZE_RETRY_DELAY
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "current_snooze", "is_resolved", "clear", "send_ended"]
+    assert delivery.calls == ["current_until", "current_until", "is_resolved", "clear", "send_ended"]
     assert runtime._next_due() is None
 
 
@@ -451,7 +450,7 @@ async def test_observing_the_same_snooze_again_keeps_its_retry_delay() -> None:
 
     assert runtime._next_due() == clock() + SNOOZE_RETRY_DELAY
     await runtime._wake_due()
-    assert delivery.calls == ["current_snooze"]
+    assert delivery.calls == ["current_until"]
 
 
 @pytest.mark.asyncio
@@ -463,7 +462,7 @@ async def test_failed_clear_retries_the_whole_wake() -> None:
 
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "is_resolved", "clear"]
+    assert delivery.calls == ["current_until", "is_resolved", "clear"]
     assert runtime._next_due() == clock() + SNOOZE_RETRY_DELAY
 
 
@@ -476,7 +475,7 @@ async def test_failed_send_retries_the_send_only() -> None:
 
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "is_resolved", "clear", "send_ended"]
+    assert delivery.calls == ["current_until", "is_resolved", "clear", "send_ended"]
     assert runtime._next_due() == clock() + SNOOZE_RETRY_DELAY
 
     # The sync echo of our own removal forgets the snooze but must not lose the pending message.
@@ -484,7 +483,7 @@ async def test_failed_send_retries_the_send_only() -> None:
     clock.now += SNOOZE_RETRY_DELAY
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "is_resolved", "clear", "send_ended", "is_resolved", "send_ended"]
+    assert delivery.calls == ["current_until", "is_resolved", "clear", "send_ended", "is_resolved", "send_ended"]
     assert delivery.sent == [_snooze()]
     assert runtime._next_due() is None
 
@@ -501,7 +500,7 @@ async def test_pending_send_is_dropped_when_the_thread_is_resolved_meanwhile() -
     clock.now += SNOOZE_RETRY_DELAY
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "is_resolved", "clear", "send_ended", "is_resolved"]
+    assert delivery.calls == ["current_until", "is_resolved", "clear", "send_ended", "is_resolved"]
     assert delivery.sent == []
     assert runtime._next_due() is None
 
@@ -523,7 +522,7 @@ async def test_pending_send_waits_when_the_resolved_check_fails() -> None:
     clock.now += SNOOZE_RETRY_DELAY
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "is_resolved", "clear", "send_ended", "is_resolved"]
+    assert delivery.calls == ["current_until", "is_resolved", "clear", "send_ended", "is_resolved"]
     assert delivery.sent == []
     assert runtime._next_due() == clock() + SNOOZE_RETRY_DELAY
 
@@ -542,7 +541,7 @@ async def test_a_new_snooze_drops_the_pending_wake_message() -> None:
     clock.now += SNOOZE_RETRY_DELAY
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "is_resolved", "clear", "send_ended"]
+    assert delivery.calls == ["current_until", "is_resolved", "clear", "send_ended"]
     assert delivery.sent == []
     assert runtime._pending_sends == {}
     assert runtime._next_due() == later
@@ -561,7 +560,7 @@ async def test_unreadable_snooze_past_the_stale_cutoff_is_dropped() -> None:
     clock.now = UNTIL + timedelta(hours=24, seconds=1)
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "current_snooze"]
+    assert delivery.calls == ["current_until", "current_until"]
     assert runtime._next_due() is None
 
 
@@ -578,7 +577,7 @@ async def test_a_late_copy_of_the_woken_snooze_keeps_its_pending_wake_message() 
     clock.now += SNOOZE_RETRY_DELAY
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "is_resolved", "clear", "send_ended", "is_resolved", "send_ended"]
+    assert delivery.calls == ["current_until", "is_resolved", "clear", "send_ended", "is_resolved", "send_ended"]
     assert delivery.sent == [_snooze()]
     assert runtime._next_due() is None
 
@@ -618,7 +617,7 @@ async def test_pending_send_older_than_24_hours_is_dropped() -> None:
     clock.now = UNTIL + timedelta(hours=25)
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze", "is_resolved", "clear", "send_ended"]
+    assert delivery.calls == ["current_until", "is_resolved", "clear", "send_ended"]
     assert runtime._next_due() is None
 
 
@@ -627,19 +626,19 @@ async def test_snooze_retracked_during_its_wake_is_kept() -> None:
     """A snooze moved while its wake reads room state is neither cleared nor announced by that wake."""
     runtime, delivery, _ = _runtime(UNTIL)
     later = UNTIL + timedelta(hours=1)
-    original_current_snooze = delivery.current_snooze
+    original_current_until = delivery.current_until
 
-    async def current_snooze_moved_meanwhile(room_id: str, thread_root_id: str) -> Snooze | None:
+    async def current_until_moved_meanwhile(room_id: str, thread_root_id: str) -> datetime | None:
         # The read answers with the old time while the live event of the move arrives.
         runtime.track(_snooze(later))
-        return await original_current_snooze(room_id, thread_root_id)
+        return await original_current_until(room_id, thread_root_id)
 
-    delivery.current_snooze = current_snooze_moved_meanwhile  # type: ignore[method-assign]
+    delivery.current_until = current_until_moved_meanwhile  # type: ignore[method-assign]
     runtime.track(_snooze())
 
     await runtime._wake_due()
 
-    assert delivery.calls == ["current_snooze"]
+    assert delivery.calls == ["current_until"]
     assert runtime._next_due() == later
 
 

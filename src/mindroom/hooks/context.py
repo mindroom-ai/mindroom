@@ -4,16 +4,12 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime  # noqa: TC003 - public approval payload annotations are resolved at runtime
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Literal
 
-from mindroom.constants import (
-    HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
-    ORIGINAL_SENDER_KEY,
-    ROUTER_AGENT_NAME,
-)
+from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME
 from mindroom.entity_resolution import mindroom_user_id
 from mindroom.logging_config import get_logger
 from mindroom.response_admission import ResponseAdmissionRefusedError
@@ -21,13 +17,11 @@ from mindroom.runtime_protocols import SupportsClientConfigOrchestrator  # noqa:
 from mindroom.tool_system.events import tool_args_chat_preview
 from mindroom.tool_system.plugin_identity import plugin_state_root
 from mindroom.tool_system.tool_environment import ToolEnvironment
-from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions
+from mindroom.turn_restrictions import restamp_derived_turn_restrictions
 
 from .registry import HookRegistry
-from .sender import bind_hook_message_sender, send_hook_message
+from .sender import send_hook_message
 from .state import (
-    BoundHookRoomStatePutter,
-    bind_hook_room_state_putter,
     build_hook_room_state_putter,
     build_hook_room_state_querier,
     chain_hook_room_state_putters,
@@ -117,19 +111,6 @@ class HookBindings:
     room_state_putter: HookRoomStatePutter | None = None
     agent_message_snapshot_reader: HookAgentMessageSnapshotReader | None = None
     runtime_started_at: float | None = None
-
-    def with_turn_restrictions(self, restrictions: TurnRestrictions) -> HookBindings:
-        """Bind the turn's derived denials onto direct use of its Matrix capabilities."""
-        restrictions = restrictions.derived()
-        if not restrictions.is_restricted:
-            return self
-        sender, putter, admin = _bind_hook_capabilities(
-            self.message_sender,
-            self.room_state_putter,
-            self.matrix_admin,
-            restrictions,
-        )
-        return replace(self, message_sender=sender, room_state_putter=putter, matrix_admin=admin)
 
     def context_kwargs(
         self,
@@ -244,12 +225,9 @@ class HookContextSupport:
     def room_state_putter(self) -> HookRoomStatePutter:
         """Return the room-state putter bound into hook contexts: this bot's own client, else the room's steward."""
         client = self.runtime.client
-        orchestrator = self.runtime.orchestrator
         return chain_hook_room_state_putters(
-            None
-            if client is None
-            else build_hook_room_state_putter(client, tag_removal_tracker=orchestrator.reactive_triggers),
-            _steward_state_putter(orchestrator),
+            None if client is None else build_hook_room_state_putter(client),
+            _steward_state_putter(self.runtime.orchestrator),
         )
 
     def matrix_admin(self) -> HookMatrixAdmin | None:
@@ -262,12 +240,7 @@ class HookContextSupport:
         # of the nio matrix-client import (#1436).
         from .matrix_admin import build_hook_matrix_admin  # noqa: PLC0415
 
-        return build_hook_matrix_admin(
-            self.runtime.client,
-            self.runtime_paths,
-            config=self.runtime.config,
-            tag_removal_tracker=self.runtime.orchestrator.reactive_triggers,
-        )
+        return build_hook_matrix_admin(self.runtime.client, self.runtime_paths, config=self.runtime.config)
 
     def bindings(self) -> HookBindings:
         """Return the bot's hook bindings as they are now."""
@@ -329,17 +302,7 @@ def _steward_state_querier(orchestrator: OrchestratorRuntime) -> HookRoomStateQu
 
 
 def _steward_state_putter(orchestrator: OrchestratorRuntime) -> HookRoomStatePutter:
-    writer = _as_room_bot(
-        orchestrator.room_steward,
-        lambda _bot, client: (
-            build_hook_room_state_putter(
-                client,
-                tag_removal_tracker=orchestrator.reactive_triggers,
-            ).transport
-        ),
-        False,
-    )
-    return BoundHookRoomStatePutter(writer)
+    return _as_room_bot(orchestrator.room_steward, lambda _bot, client: build_hook_room_state_putter(client), False)
 
 
 def _owner_matrix_admin(orchestrator: OrchestratorRuntime) -> HookMatrixAdmin | None:
@@ -442,7 +405,6 @@ class HookContext:
 
     _hook_registry_state: HookRegistrySource | None = field(default=None, kw_only=True, repr=False, compare=False)
     _hook_registry_snapshot: HookRegistry | None = field(default=None, kw_only=True, repr=False, compare=False)
-    _turn_restrictions: TurnRestrictions = field(default=UNRESTRICTED, kw_only=True, repr=False, compare=False)
     event_name: str
     config: Config
     runtime_paths: RuntimePaths
@@ -463,19 +425,6 @@ class HookContext:
     # The agent turn this hook runs in, and in a delegated child's turn the turn that delegated it; None outside a turn.
     turn_id: str | None = field(default=None, kw_only=True)
     parent_turn_id: str | None = field(default=None, kw_only=True)
-
-    def __post_init__(self) -> None:
-        """Bind authorization to the exposed callables as well as the convenience methods."""
-        if self.message_sender is None and self.room_state_putter is None and self.matrix_admin is None:
-            return
-        restrictions = _turn_restrictions_for_hook_send(self)
-        if restrictions.is_restricted:
-            self.message_sender, self.room_state_putter, self.matrix_admin = _bind_hook_capabilities(
-                self.message_sender,
-                self.room_state_putter,
-                self.matrix_admin,
-                restrictions,
-            )
 
     def is_active(self) -> bool:
         """Return whether this hook still belongs to the live registry snapshot."""
@@ -522,12 +471,14 @@ class HookContext:
             self.logger.warning("send_message called but no sender registered")
             return None
         resolved_extra_content = dict(extra_content or {})
+        envelope = message_envelope_for_hook_context(self)
+        if envelope is not None and envelope.origin.restrictions.is_restricted:
+            restamp_derived_turn_restrictions(resolved_extra_content, envelope.origin.restrictions)
         requester_id = _requester_id_for_hook_send(self, trigger_dispatch=trigger_dispatch)
         if requester_id:
             resolved_extra_content.setdefault(ORIGINAL_SENDER_KEY, requester_id)
         resolved_extra_content[HOOK_MESSAGE_RECEIVED_DEPTH_KEY] = _message_received_depth_for_hook_send(self)
-        sender = bind_hook_message_sender(self.message_sender, _turn_restrictions_for_hook_send(self))
-        return await sender(
+        return await self.message_sender(
             room_id,
             text,
             thread_id,
@@ -578,8 +529,7 @@ class HookContext:
         if self.room_state_putter is None:
             self.logger.warning("No room state putter available")
             return False
-        putter = bind_hook_room_state_putter(self.room_state_putter, _turn_restrictions_for_hook_send(self))
-        return await putter(room_id, event_type, state_key, content)
+        return await self.room_state_putter(room_id, event_type, state_key, content)
 
 
 @dataclass(slots=True)
@@ -1148,7 +1098,6 @@ def _check_env_name(name: str) -> None:
 def _requester_id_for_hook_send(context: HookContext, *, trigger_dispatch: bool) -> str | None:
     """Return the requester identity to preserve on hook-originated sends."""
     envelope = message_envelope_for_hook_context(context)
-    requester_id: str | None
     if envelope is not None:
         requester_id = envelope.requester_id
     elif isinstance(context, ScheduleFiredContext):
@@ -1174,30 +1123,6 @@ def _message_received_depth_for_hook_send(context: HookContext) -> int:
     if isinstance(context, CustomEventContext | CallHookContext):
         return context.message_received_depth + 1
     return 1
-
-
-def _bind_hook_capabilities(
-    sender: HookMessageSender | None,
-    putter: HookRoomStatePutter | None,
-    admin: HookMatrixAdmin | None,
-    restrictions: TurnRestrictions,
-) -> tuple[HookMessageSender | None, HookRoomStatePutter | None, HookMatrixAdmin | None]:
-    if admin is not None:
-        from .matrix_admin import bind_hook_matrix_admin  # noqa: PLC0415 - keep the plugin import path slim
-
-        admin = bind_hook_matrix_admin(admin, restrictions)
-    return (
-        None if sender is None else bind_hook_message_sender(sender, restrictions),
-        None if putter is None else bind_hook_room_state_putter(putter, restrictions),
-        admin,
-    )
-
-
-def _turn_restrictions_for_hook_send(context: HookContext) -> TurnRestrictions:
-    """Preserve denials from the hook's inputs without carrying any exception into a new turn."""
-    envelope = message_envelope_for_hook_context(context)
-    inherited = envelope.origin.restrictions if envelope is not None else None
-    return TurnRestrictions.combine((context._turn_restrictions, inherited)).derived()
 
 
 def message_envelope_for_hook_context(context: HookContext) -> MessageEnvelope | None:

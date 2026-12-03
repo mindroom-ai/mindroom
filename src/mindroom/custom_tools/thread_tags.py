@@ -236,7 +236,6 @@ class ThreadTagsTools(Toolkit):
                 normalized_thread_id,
                 normalized_tag,
                 set_by=context.requester_id,
-                turn_restrictions=context.turn_restrictions,
                 note=note,
                 data=data,
             )
@@ -312,8 +311,6 @@ class ThreadTagsTools(Toolkit):
                 target_thread_id,
                 normalized_tag,
                 requester_user_id=context.requester_id,
-                tag_removal_tracker=context.tag_removal_tracker,
-                turn_restrictions=context.turn_restrictions,
             )
         except ThreadTagsError as exc:
             return self._payload(

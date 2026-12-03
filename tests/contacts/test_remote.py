@@ -29,15 +29,9 @@ from mindroom.contacts.turns import contact_admission
 from mindroom.custom_tools.contacts import ContactsTools
 from mindroom.entity_resolution import current_entity_id
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
-from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
-from mindroom.turn_restrictions import (
-    AUTOMATION_WRITE_CAPABILITY,
-    SCRIPT_CHECK_WRITE_CAPABILITY,
-    SLACK_WRITE_CAPABILITY,
-    TurnRestrictions,
-)
+from mindroom.turn_restrictions import ALL_CAPABILITIES, TurnRestrictions
 from tests.conftest import test_runtime_paths
 from tests.contacts.test_accept import _account, _portal, _room_lifecycle
 from tests.contacts.test_tools import (
@@ -160,9 +154,8 @@ async def test_a_request_to_another_deployment_is_an_invite_to_its_room(tmp_path
     """
     config, paths = _remote_setup(tmp_path)
     runtime = _runtime()
-    policy = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
     with _matrix() as matrix:
-        record = await _request(config, paths, runtime, target=REMOTE, reason="Find a slot", turn_restrictions=policy)
+        record = await _request(config, paths, runtime, target=REMOTE, reason="Find a slot")
 
     client = runtime.clients["mind_alice"]
     matrix["create"].assert_awaited_once_with(
@@ -175,7 +168,6 @@ async def test_a_request_to_another_deployment_is_an_invite_to_its_room(tmp_path
     assert record.target == remote_party(REMOTE)
     assert record.room_id == REMOTE_ROOM
     assert _stored(paths) == [record]
-    assert record.turn_restrictions == {"denied": [SLACK_WRITE_CAPABILITY]}
 
 
 @pytest.mark.asyncio
@@ -384,18 +376,11 @@ def test_only_a_matching_sender_from_elsewhere_invites_with_a_request(tmp_path: 
     assert not federation.is_contact_invite(plain_config, plain_paths, "mind_bob", REMOTE)
 
 
-@pytest.mark.parametrize("legacy_unposted", [False, True])
 @pytest.mark.asyncio
-async def test_an_invite_from_another_deployment_asks_the_owner_in_their_personal_room(
-    tmp_path: Path,
-    *,
-    legacy_unposted: bool,
-) -> None:
+async def test_an_invite_from_another_deployment_asks_the_owner_in_their_personal_room(tmp_path: Path) -> None:
     """The request is stored pending with its room, and Bob's personal-room agent posts it for him to answer."""
     config, paths = _remote_setup(tmp_path)
     runtime = _runtime()
-    if legacy_unposted:
-        _store(paths, _incoming())
     with _delivered() as send:
         await _invited(config, paths, runtime)
 
@@ -405,13 +390,10 @@ async def test_an_invite_from_another_deployment_asks_the_owner_in_their_persona
     assert record.target == ContactParty(kind="agent", id="mind_bob", owner=CO_OWNER)
     assert (record.room_id, record.origin_room_id, record.notice_event_id) == (REMOTE_ROOM, None, "$notice")
     assert record.reason == "Find a slot"
-    assert record.turn_restrictions == {
-        "denied": [AUTOMATION_WRITE_CAPABILITY, SCRIPT_CHECK_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY],
-    }
+    assert record.turn_restrictions == TurnRestrictions(frozenset({ALL_CAPABILITIES}))
+    assert send.await_args.kwargs["provenance"].restrictions == record.turn_restrictions
     assert send.await_args.args[1] == BOB_ROOM
-    content = send.await_args.args[2]
-    assert send.await_args.kwargs["provenance"] == TurnOutput(record.resolved_turn_restrictions())
-    body = content["body"]
+    body = send.await_args.args[2]["body"]
     assert body.startswith(f"{REMOTE}, an agent of another MindRoom deployment asks to contact your agent")
     assert "Reason: Find a slot" in body
     assert not _rejected(runtime)

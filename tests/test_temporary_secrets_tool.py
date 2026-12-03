@@ -17,7 +17,7 @@ from structlog.testing import capture_logs
 from mindroom import secret_request_cards
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import TURN_RESTRICTIONS_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.temporary_secrets import TemporarySecretsTools
 from mindroom.message_target import MessageTarget
 from mindroom.reply_scope import SpanHandle, SpanSlot, _current_slot
@@ -36,12 +36,6 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
-from mindroom.turn_restrictions import (
-    AUTOMATION_WRITE_CAPABILITY,
-    SLACK_WRITE_CAPABILITY,
-    GitHubPRScope,
-    TurnRestrictions,
-)
 from tests.conftest import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
 
 if TYPE_CHECKING:
@@ -118,7 +112,7 @@ def _sent(context: ToolRuntimeContext) -> list[dict[str, object]]:
     return [call.kwargs["content"] for call in context.client.room_send.await_args_list]
 
 
-async def _posted_card(context: ToolRuntimeContext, task: asyncio.Task[object]) -> dict[str, object]:
+async def _posted_card(context: ToolRuntimeContext, task: asyncio.Task[str]) -> dict[str, object]:
     """Return the card once the tool posted it and waits for the answer (it logs `secret_request_posted` then)."""
     with capture_logs() as logs:
         while not task.done() and not any(entry["event"] == "secret_request_posted" for entry in logs):  # noqa: ASYNC110 - the tool logs from its own task
@@ -132,30 +126,6 @@ def _request_id(card: dict[str, object]) -> str:
     request = card[SECRET_REQUEST_CONTENT_KEY]
     assert isinstance(request, dict)
     return request["request_id"]
-
-
-@pytest.mark.asyncio
-async def test_secret_card_and_its_edit_keep_denials_without_inheriting_the_pr_exception(tmp_path: Path) -> None:
-    """Both frames of the settled edit keep the same denials as the pending card."""
-    _, context = _asking(tmp_path)
-    scope = GitHubPRScope("watch", _ALICE, "code", _ROOM, "$thread", "a" * 64)
-    policy = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}), scope)
-    context = replace(context, turn_restrictions=policy)
-    card = secret_request_cards.SecretRequestCard(
-        requester_id=_ALICE,
-        agent_display_name="Code",
-        reason=_REASON,
-        target=TemporaryTarget(name="SUDO_PASSWORD", holder=secret_holder(context.execution_identity)),
-    )
-
-    task = asyncio.create_task(secret_request_cards.ask_with_card(context, card, agent_name="code"))
-    pending = await _posted_card(context, task)
-    secret_request_registry().resolve(_request_id(pending), "declined")
-    await task
-
-    _, edit = _sent(context)
-    for content in (pending, edit, edit["m.new_content"]):
-        assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]}
 
 
 @pytest.mark.asyncio

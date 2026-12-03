@@ -25,6 +25,7 @@ _IDENTITY_MEMO_LIMIT = 8
 type IdentityMemo[T] = dict[tuple[object, ...], tuple[MatrixState, T]]
 _MANAGED_ENTITY_IDS: IdentityMemo[frozenset[str]] = {}
 _PERSISTED_MANAGED_ENTITY_IDS: IdentityMemo[frozenset[str]] = {}
+_HISTORICAL_MANAGED_ENTITY_IDS: IdentityMemo[frozenset[str]] = {}
 
 
 def runtime_matrix_domain(runtime_paths: RuntimePaths) -> str:
@@ -68,28 +69,17 @@ def is_persisted_managed_entity_id(
     return user_id in _persisted_managed_entity_ids(config, runtime_paths)
 
 
-def persisted_bot_user_ids(runtime_paths: RuntimePaths) -> frozenset[str]:
-    """Return every persisted managed bot account's Matrix ID, including entities no longer configured.
-
-    The internal user account is excluded because a human may sign in to it.
-    """
-    domain = runtime_matrix_domain(runtime_paths)
-    internal_user_account_key = managed_account_key(INTERNAL_USER_ENTITY_NAME)
-    return frozenset(
-        matrix_account_user_id(account, domain)
-        for account_key, account in matrix_state_for_runtime(runtime_paths).accounts.items()
-        if account_key.startswith("agent_") and account_key != internal_user_account_key
-    )
-
-
 def is_historical_managed_entity_id(user_id: str, config: Config, runtime_paths: RuntimePaths) -> bool:
-    """Authenticate denial provenance only, including bots whose accounts remain after config changes.
+    """Recognize persisted bot accounts for denials only, including ones no longer configured."""
 
-    Never use this for positive authorization, sender exemptions, or any other trust grant.
-    """
-    return is_persisted_managed_entity_id(user_id, config, runtime_paths) or user_id in persisted_bot_user_ids(
-        runtime_paths,
-    )
+    def derive(domain: str, state: MatrixState) -> frozenset[str]:
+        return frozenset(
+            matrix_account_user_id(account, domain)
+            for key, account in state.accounts.items()
+            if key.startswith("agent_") and key != managed_account_key(INTERNAL_USER_ENTITY_NAME)
+        )
+
+    return user_id in memoized_entity_identities(_HISTORICAL_MANAGED_ENTITY_IDS, config, runtime_paths, derive)
 
 
 def _persisted_managed_entity_ids(config: Config, runtime_paths: RuntimePaths) -> frozenset[str]:

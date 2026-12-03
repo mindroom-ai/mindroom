@@ -9,8 +9,7 @@ import sqlite3
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
-from functools import partial
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal
 from weakref import WeakValueDictionary
 
 import nio
@@ -33,7 +32,6 @@ from mindroom.reactive_triggers.dispatch import (
     check_room_source_owner_authorization,
     dispatch_reactive_trigger,
     dispatch_reactive_trigger_health_notice,
-    firing_turn_denials,
 )
 from mindroom.reactive_triggers.github_pr import GitHubPRPoller
 from mindroom.reactive_triggers.matching import (
@@ -66,11 +64,9 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     parse_thread_tag_state_key,
 )
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY
+from mindroom.turn_restrictions import ALL_CAPABILITIES, AUTOMATION_WRITE_CAPABILITY
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
-
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
@@ -78,8 +74,6 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import HookBindings
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.reactive_triggers.models import TriggerHealthNoticeRecord
-    from mindroom.thread_tags import TagRemovalCallback
-    from mindroom.turn_restrictions import TurnRestrictions
 
 logger = get_logger(__name__)
 
@@ -151,55 +145,37 @@ def _owner_joined_in_members(
     return any(user_id in joined_members for user_id in equivalent_requester_ids(owner_user_id, config, runtime_paths))
 
 
-class _ThreadTagObservation(NamedTuple):
-    thread_root_id: str
-    tag: str
-    present: bool
-    event_id: str | None
-    actor: str | None
-    denied_capabilities: tuple[str, ...]
-
-
 def _extract_thread_tag_observation(
     source: Mapping[str, object],
-    config: Config,
-    runtime_paths: RuntimePaths,
-) -> _ThreadTagObservation | None:
-    """Parse a raw tag event and inherit additions' denials only from an authenticated managed sender."""
+) -> tuple[str, str, bool, str | None, str | None] | None:
+    """Parse a raw Matrix thread tag state event into (thread_root_id, tag, tag_present, event_id, actor)."""
     if source.get("type") != THREAD_TAGS_EVENT_TYPE:
         return None
     parsed = parse_thread_tag_state_key(source.get("state_key"))
     if parsed is None:
         return None
     thread_root_id, tag = parsed
-    content = source.get("content")
-    present = parse_thread_tag_record(tag, content) is not None
+    tag_present = parse_thread_tag_record(tag, source.get("content")) is not None
     raw_event_id = source.get("event_id")
     state_event_id = raw_event_id if isinstance(raw_event_id, str) and raw_event_id else None
     raw_sender = source.get("sender")
     actor = raw_sender if isinstance(raw_sender, str) and raw_sender else None
-    denials = (
-        observed_room_message_denials(actor, content, config=config, runtime_paths=runtime_paths)
-        if present and actor is not None and isinstance(content, Mapping)
-        else ()
-    )
-    return _ThreadTagObservation(thread_root_id, tag, present, state_event_id, actor, denials)
+    return thread_root_id, tag, tag_present, state_event_id, actor
 
 
 def _snapshot_thread_tags(
     events: Sequence[object],
-    config: Config,
-    runtime_paths: RuntimePaths,
-) -> dict[tuple[str, str], _ThreadTagObservation]:
-    """Index raw room state tag observations by (thread_root_id, tag)."""
-    snapshot_tags: dict[tuple[str, str], _ThreadTagObservation] = {}
+) -> dict[tuple[str, str], tuple[bool, str | None, str | None]]:
+    """Index raw room state events by (thread_root_id, tag) -> (present, state_event_id, actor)."""
+    snapshot_tags: dict[tuple[str, str], tuple[bool, str | None, str | None]] = {}
     for raw_event in events:
         if not isinstance(raw_event, Mapping):
             continue
-        observed = _extract_thread_tag_observation(raw_event, config, runtime_paths)
+        observed = _extract_thread_tag_observation(raw_event)
         if observed is None:
             continue
-        snapshot_tags[(observed.thread_root_id, observed.tag)] = observed
+        t_root, t_tag, present, ev_id, sender = observed
+        snapshot_tags[(t_root, t_tag)] = (present, ev_id, sender)
     return snapshot_tags
 
 
@@ -605,16 +581,15 @@ class ReactiveTriggerService:
         config = self.config_provider()
         if not config.triggers.is_reactive_active:
             return
-        observed = _extract_thread_tag_observation(source, config, self.runtime_paths)
+        observed = _extract_thread_tag_observation(source)
         if observed is None:
             return
-        key = (observed.thread_root_id, observed.tag)
-        state_event_id = observed.event_id
-        dedupe_key = (room_id, state_event_id, *key, observed.present) if state_event_id is not None else None
+        thread_root_id, tag, tag_present, state_event_id, _ = observed
+        dedupe_key = (room_id, state_event_id, thread_root_id, tag, tag_present) if state_event_id is not None else None
         if self._seen_state_event(dedupe_key):
             return
         if (live_keys := self._live_during_restore.get(room_id)) is not None:
-            live_keys.add(key)
+            live_keys.add((thread_root_id, tag))
 
         async with self._tag_observe_lock(room_id):
             if self._seen_state_event(dedupe_key):
@@ -633,69 +608,6 @@ class ReactiveTriggerService:
             self._tag_observe_locks[room_id] = lock = asyncio.Lock()
         return lock
 
-    async def _record_tag_removal(
-        self,
-        state_event_id: str,
-        thread_root_id: str,
-        tag: str,
-        *,
-        room_id: str,
-        restrictions: TurnRestrictions,
-        only_if_present_checkpoint: bool = False,
-    ) -> None:
-        assert self._store is not None
-        denials = tuple(sorted(restrictions.denied))
-        try:
-            await run_blocking_until_complete(
-                partial(self._store.record_tag_removal, only_if_present_checkpoint=only_if_present_checkpoint),
-                state_event_id,
-                room_id,
-                thread_root_id,
-                tag,
-                denials,
-            )
-        except _STORE_PERSIST_ERRORS:
-            # Matrix accepted the removal. A missing receipt will fail closed, not undo the write.
-            logger.warning("reactive_trigger_tag_receipt_failed", event_id=state_event_id, exc_info=True)
-
-    @contextlib.asynccontextmanager
-    async def track_tag_removal(
-        self,
-        room_id: str,
-        restrictions: TurnRestrictions,
-    ) -> AsyncIterator[TagRemovalCallback | None]:
-        """Keep sync and restore from processing a tombstone before its receipt is persisted."""
-        if self._store is None:
-            yield None
-            return
-        async with self._tag_observe_lock(room_id):
-            yield partial(
-                self._record_tag_removal,
-                room_id=room_id,
-                restrictions=restrictions,
-                only_if_present_checkpoint=not self.config_provider().triggers.is_reactive_active,
-            )
-
-    def _tag_observation_denials(
-        self,
-        observed: _ThreadTagObservation,
-        config: Config,
-    ) -> tuple[str, ...] | None:
-        """Return the observation's denials, or None when it may only reconcile state."""
-        if observed.present:
-            return observed.denied_capabilities
-        event_id, actor = observed.event_id, observed.actor
-        # A snapshot can omit the tombstone, leaving no sender to authenticate.
-        if actor is None:
-            return None
-        if not is_historical_managed_entity_id(actor, config, self.runtime_paths):
-            return ()
-        assert self._store is not None
-        recorded = None if event_id is None else self._store.get_tag_removal_denials(event_id)
-        if recorded is None:
-            logger.warning("reactive_trigger_unreceipted_managed_tag_removal", event_id=event_id, actor=actor)
-        return recorded
-
     def _seen_state_event(self, dedupe_key: tuple[str, str, str, str, bool] | None) -> bool:
         if dedupe_key is None or dedupe_key not in self._observed_state_events:
             return False
@@ -705,24 +617,28 @@ class ReactiveTriggerService:
     def _handle_thread_tag_observation(
         self,
         room_id: str,
-        observed: _ThreadTagObservation,
+        observed: tuple[str, str, bool, str | None, str | None],
         config: Config,
     ) -> bool:
         """Reconcile a tag observation, returning whether any enabled rule enqueued a firing."""
-        denials = self._tag_observation_denials(observed, config)
+        thread_root_id, tag, tag_present, state_event_id, actor = observed
         now = time.time()
         enqueued = False
         for rule in self._enabled_thread_tag_rules_for_room_sync(room_id, now=now):
             assert isinstance(rule.source, ThreadTagSourceSpec)
-            if rule.source.thread_id != observed.thread_root_id or rule.source.tag.lower() != observed.tag:
+            if rule.source.thread_id != thread_root_id or rule.source.tag.lower() != tag:
                 continue
             enqueued |= self._handle_thread_tag_observation_for_rule(
                 rule=rule,
                 room_id=room_id,
-                observed=observed,
-                denied_capabilities=denials,
-                now=now,
+                thread_root_id=thread_root_id,
+                tag=tag,
+                tag_present=tag_present,
+                state_event_id=state_event_id,
+                actor=actor,
                 config=config,
+                now=now,
+                allow_enqueue=is_human_requester_id(rule.owner_user_id, config, self.runtime_paths),
             )
         return enqueued
 
@@ -731,17 +647,19 @@ class ReactiveTriggerService:
         *,
         rule: ReactiveTriggerRecord,
         room_id: str,
-        observed: _ThreadTagObservation,
-        denied_capabilities: tuple[str, ...] | None,
-        now: float,
+        thread_root_id: str,
+        tag: str,
+        tag_present: bool,
+        state_event_id: str | None,
+        actor: str | None,
         config: Config,
-        joined_members: frozenset[str] | None = None,
+        now: float,
+        allow_enqueue: bool = True,
     ) -> bool:
         """Apply transition logic for one rule, returning whether its checkpoint update enqueued a firing."""
         assert self._store is not None
         assert isinstance(rule.source, ThreadTagSourceSpec)
 
-        tag_present, state_event_id = observed.present, observed.event_id
         checkpoint = self._store.get_thread_checkpoint(rule.trigger_id)
         if (
             checkpoint is not None
@@ -750,22 +668,17 @@ class ReactiveTriggerService:
         ):
             return False
 
-        event: TriggerEvent | None = None
-        if (
-            denied_capabilities is not None
-            and is_human_requester_id(rule.owner_user_id, config, self.runtime_paths)
-            and (
-                joined_members is None
-                or _owner_joined_in_members(joined_members, rule.owner_user_id, config, self.runtime_paths)
-            )
+        matches_transition = (
+            allow_enqueue
             and checkpoint is not None
             and checkpoint.tag_present != tag_present
             and (
                 (rule.source.transition == "added" and tag_present)
                 or (rule.source.transition == "removed" and not tag_present)
             )
-        ):
-            thread_root_id, tag = observed.thread_root_id, observed.tag
+        )
+        event: TriggerEvent | None = None
+        if matches_transition and actor is not None:
             event = TriggerEvent(
                 source_type="thread_tag",
                 source_id=room_id,
@@ -775,8 +688,10 @@ class ReactiveTriggerService:
                 timestamp=now,
                 room_id=room_id,
                 thread_id=thread_root_id,
-                actor=observed.actor,
-                denied_capabilities=denied_capabilities,
+                actor=actor,
+                denied_capabilities=(ALL_CAPABILITIES,)
+                if is_historical_managed_entity_id(actor, config, self.runtime_paths)
+                else (),
                 data={
                     "room_id": room_id,
                     "thread_id": thread_root_id,
@@ -862,7 +777,7 @@ class ReactiveTriggerService:
         config: Config,
     ) -> bool:
         """Reconcile rules not superseded by live events, returning whether any enqueued a firing."""
-        snapshot_tags = _snapshot_thread_tags(events, config, self.runtime_paths)
+        snapshot_tags = _snapshot_thread_tags(events)
         reconcile_now = time.time()
         enqueued = False
         for rule in rules:
@@ -871,15 +786,28 @@ class ReactiveTriggerService:
             key = (rule.source.thread_id, rule.source.tag.lower())
             if key in live_keys:
                 continue
-            observed = snapshot_tags.get(key, _ThreadTagObservation(*key, False, None, None, ()))
+            tag_present, state_event_id, actor = snapshot_tags.get(key, (False, None, None))
+            allow_enqueue = is_human_requester_id(
+                rule.owner_user_id,
+                config,
+                self.runtime_paths,
+            ) and _owner_joined_in_members(
+                joined_members,
+                rule.owner_user_id,
+                config,
+                self.runtime_paths,
+            )
             enqueued |= self._handle_thread_tag_observation_for_rule(
                 rule=rule,
                 room_id=room_id,
-                observed=observed,
-                denied_capabilities=self._tag_observation_denials(observed, config),
-                now=reconcile_now,
+                thread_root_id=rule.source.thread_id,
+                tag=key[1],
+                tag_present=tag_present,
+                state_event_id=state_event_id,
+                actor=actor,
                 config=config,
-                joined_members=joined_members,
+                now=reconcile_now,
+                allow_enqueue=allow_enqueue,
             )
         return enqueued
 
@@ -1227,7 +1155,9 @@ class ReactiveTriggerService:
                 msg.content,
                 config=config,
                 runtime_paths=self.runtime_paths,
-            ),
+            )
+            if rule.source.include_bots
+            else (),
             data={
                 "room_id": source_room_id,
                 "event_id": msg.event_id,
@@ -1270,7 +1200,11 @@ class ReactiveTriggerService:
         assert isinstance(rule.source, RoomMessageSourceSpec)
         assert bot.client is not None
 
-        sender_is_human = is_human_requester_id(msg.sender, config, self.runtime_paths)
+        sender_is_human = is_human_requester_id(
+            msg.sender,
+            config,
+            self.runtime_paths,
+        ) and not is_historical_managed_entity_id(msg.sender, config, self.runtime_paths)
         if (
             is_reactive_trigger_event_content(msg.content)
             or not is_human_requester_id(rule.owner_user_id, config, self.runtime_paths)
@@ -1481,7 +1415,6 @@ class ReactiveTriggerService:
                 runtime_paths=self.runtime_paths,
                 memberships=self.memberships,
                 event_sources=self.event_sources,
-                tag_removal_tracker=self,
             )
             await self._record_dispatch_result(firing.id, result)
         except asyncio.CancelledError:
@@ -1623,7 +1556,6 @@ class ReactiveTriggerService:
                 agent_name=rule.target.agent,
                 room_id=rule.target.room_id,
                 thread_id=rule.target.thread_id,
-                turn_restrictions=firing_turn_denials(rule, firing, self.event_sources),
             ):
                 outcome = await evaluate_triage(
                     rule,

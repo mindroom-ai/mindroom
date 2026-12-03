@@ -20,6 +20,7 @@ from mindroom.custom_tools.todo_poke import (
     TodoPokeWorker,
     todo_poke_policy,
 )
+from mindroom.custom_tools.todo_state import read_json, todo_turn_restrictions, todos_path
 from mindroom.custom_tools.todo_state import state_root as todo_state_root
 from mindroom.entity_resolution import (
     MissingManagedEntityAccountError,
@@ -34,7 +35,6 @@ from mindroom.matrix.provenance import TurnOutput
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.scheduling.tasks import pending_schedule_thread_ids_from_state
 from mindroom.thread_workflow import suppressed_lifecycle_thread_ids
-from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -46,7 +46,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.custom_tools.todo_poke import MessageCursor
     from mindroom.event_journal import ConversationCursor
-    from mindroom.turn_restrictions import TurnRestrictions
 
 
 logger = get_logger(__name__)
@@ -274,7 +273,6 @@ class TodoPokeRuntimeCoordinator:
         thread_id: str | None,
         requester_id: str | None,
         todo_poke_metadata: Mapping[str, Any] | None = None,
-        turn_restrictions: TurnRestrictions = UNRESTRICTED,
     ) -> str | None:
         """Send one assigned-agent todo poke that enters normal dispatch as its human requester or internally."""
         config = self.config_provider()
@@ -284,17 +282,25 @@ class TodoPokeRuntimeCoordinator:
 
         # A human original sender makes the assignee apply its access policy and tool authorization to that human.
         original_sender = requester_id if requester_id is not None else mindroom_user_id(config, self.runtime_paths)
-        extra_content: dict[str, object] = {}
+        extra_content: dict[str, Any] = {}
         if original_sender is not None:
             extra_content[ORIGINAL_SENDER_KEY] = original_sender
         if todo_poke_metadata is not None:
             extra_content[TODO_POKE_CONTENT_KEY] = dict(todo_poke_metadata)
+        path = todos_path(todo_state_root(self.runtime_paths), room_id, thread_id)
+        try:
+            data = await asyncio.to_thread(read_json, path)
+        except (OSError, ValueError) as exc:
+            raise TodoPokeDeliveryUnavailableError from exc
+        if not isinstance(data, dict):
+            raise TodoPokeDeliveryUnavailableError
+        denials = todo_turn_restrictions(data)
         return await agent_bot.hook_context.send_message(
             room_id,
             body,
             thread_id,
             "todo_poke",
             extra_content or None,
-            provenance=TurnOutput(turn_restrictions),
             trigger_dispatch=True,
+            provenance=TurnOutput(denials) if denials.is_restricted else None,
         )

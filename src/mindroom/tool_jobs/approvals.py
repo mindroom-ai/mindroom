@@ -20,7 +20,7 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.event_journal import tool_job_run_id
 from mindroom.llm.runs import ToolExecution
 from mindroom.tool_jobs.control import job_checkpoint, job_stopped_by_shutdown
-from mindroom.tool_jobs.runtime import PRE_EXECUTION_APPROVAL_KEY, BackgroundOutcome, job_turn_restrictions
+from mindroom.tool_jobs.runtime import PRE_EXECUTION_APPROVAL_KEY, BackgroundOutcome
 from mindroom.tool_system.tool_function import (
     EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
     POLICY_CONFIRMATION_APPROVAL_TYPE,
@@ -35,7 +35,6 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.execution_authority import JobCall
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-    from mindroom.turn_restrictions import TurnRestrictions
 
 _INTERRUPTED_APPROVAL_REASON = "The runtime stopped while this call waited for its approval, so it did not run."
 
@@ -59,15 +58,6 @@ async def ask_job_approvals(
     Returns each call's decision and denial reason, in order. Any exit before then, a cancellation or a failure,
     stops the card requests still open; the saves of the job's cancel request and end deny the cards already posted.
     """
-    job = runtime.retained_job(job_id)
-    if job is None:
-        return tuple(
-            (call.approved, call.reason)
-            if call.decision is not None
-            else (False, "The background job is no longer available.")
-            for call in calls
-        )
-    turn_restrictions = job_turn_restrictions(job)
     gated = any(call.decision is None for call in calls)
     if gated:
         await runtime.set_awaiting_approval(
@@ -85,7 +75,6 @@ async def ask_job_approvals(
                 config=config,
                 runtime_paths=runtime_paths,
                 response_event_id=response_event_id,
-                turn_restrictions=turn_restrictions,
             ),
         )
         for tool, call in zip(tools, calls, strict=True)
@@ -161,7 +150,6 @@ async def _decide(
     config: Config,
     runtime_paths: RuntimePaths,
     response_event_id: str | None,
-    turn_restrictions: TurnRestrictions,
 ) -> tuple[bool, str | None]:
     """Return a policy decision as is, or post one card into the thread and wait for the requester's decision."""
     if call.decision is not None:
@@ -194,7 +182,6 @@ async def _decide(
         grant_operation=timed_grant_operation(config, tool, call, runtime_paths=runtime_paths),
         response_event_id=response_event_id,
         explicit_confirmation=tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
-        turn_restrictions=turn_restrictions,
     )
     return decision.status == "approved", decision.reason
 

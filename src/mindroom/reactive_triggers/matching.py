@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import regex
@@ -46,9 +45,13 @@ def observed_room_message_denials(
     config: Config,
     runtime_paths: RuntimePaths,
 ) -> tuple[str, ...]:
-    """Current and former managed senders can pass along denials; a wake-up never inherits their scope."""
-    is_managed = partial(is_historical_managed_entity_id, config=config, runtime_paths=runtime_paths)
-    return tuple(sorted(authenticated_content_denials(sender, content, is_managed).denied))
+    """Only persisted managed senders can pass along denials; a wake-up never inherits their scope."""
+    policy = authenticated_content_denials(
+        sender,
+        content,
+        lambda user_id: is_historical_managed_entity_id(user_id, config, runtime_paths),
+    )
+    return tuple(sorted(policy.denied))
 
 
 def matches_room_message(

@@ -338,7 +338,7 @@ async def _answer_in_flight(request: PendingSecretRequest) -> SecretRequestOutco
         released = asyncio.ensure_future(request.claim_released.wait())
         try:
             await asyncio.wait(
-                (request.outcome, released),
+                {request.outcome, released},
                 timeout=_SAVE_GRACE_SECONDS,
                 return_when=asyncio.FIRST_COMPLETED,
             )

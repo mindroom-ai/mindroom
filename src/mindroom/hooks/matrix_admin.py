@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, cast
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import nio
 
@@ -24,17 +24,11 @@ from mindroom.matrix.invited_rooms_store import (
 )
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix_identifiers import extract_server_name_from_homeserver
-from mindroom.thread_tags import track_thread_tag_removal
-from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions
-
-from .state import bind_hook_room_state_putter, prepare_hook_room_state
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.thread_tags import TagRemovalTracker
 
-    from .state import BoundHookRoomStatePutter
     from .types import HookMatrixAdmin
 
 
@@ -45,8 +39,6 @@ class _BoundHookMatrixAdmin:
     client: nio.AsyncClient
     runtime_paths: RuntimePaths
     config: Config | None = None
-    tag_removal_tracker: TagRemovalTracker | None = None
-    turn_restrictions: TurnRestrictions = UNRESTRICTED
 
     async def resolve_alias(self, alias: str) -> str | None:
         """Resolve one room alias and return the room ID when it exists."""
@@ -139,24 +131,12 @@ class _BoundHookMatrixAdmin:
         content: dict[str, Any],
     ) -> bool:
         """Write one room state event using the bound admin-capable client."""
-        prepared = prepare_hook_room_state(event_type, content, self.turn_restrictions)
-        if prepared is None:
-            return False
-        async with track_thread_tag_removal(
-            room_id,
-            event_type,
-            state_key,
-            prepared,
-            tag_removal_tracker=self.tag_removal_tracker,
-            turn_restrictions=self.turn_restrictions,
-        ) as receipt:
-            response = await self.client.room_put_state(
-                room_id=room_id,
-                event_type=event_type,
-                content=prepared,
-                state_key=state_key,
-            )
-            await receipt(response)
+        response = await self.client.room_put_state(
+            room_id=room_id,
+            event_type=event_type,
+            content=content,
+            state_key=state_key,
+        )
         return isinstance(response, nio.RoomPutStateResponse)
 
     def retain_room(self, room_id: str) -> None:
@@ -190,46 +170,11 @@ class _BoundHookMatrixAdmin:
         return None
 
 
-@dataclass(frozen=True, slots=True)
-class _RestrictedMatrixAdmin:
-    """Adapt a custom admin without changing the public protocol or its other methods."""
-
-    _admin: HookMatrixAdmin
-    _putter: BoundHookRoomStatePutter
-
-    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
-        return getattr(self._admin, name)
-
-    async def put_room_state(self, room_id: str, event_type: str, state_key: str, content: dict[str, Any]) -> bool:
-        return await self._putter(room_id, event_type, state_key, content)
-
-
-def bind_hook_matrix_admin(admin: HookMatrixAdmin, restrictions: TurnRestrictions) -> HookMatrixAdmin:
-    """Bind the state-write policy without changing the admin's other capabilities."""
-    if isinstance(admin, _BoundHookMatrixAdmin):
-        combined = TurnRestrictions.combine((admin.turn_restrictions, restrictions.derived()))
-        return admin if combined == admin.turn_restrictions else replace(admin, turn_restrictions=combined)
-    if isinstance(admin, _RestrictedMatrixAdmin):
-        putter = bind_hook_room_state_putter(admin._putter, restrictions)
-        return admin if putter is admin._putter else replace(admin, _putter=putter)
-    # Other protocol methods are forwarded unchanged by __getattr__.
-    return cast(
-        "HookMatrixAdmin",
-        _RestrictedMatrixAdmin(admin, bind_hook_room_state_putter(admin.put_room_state, restrictions)),
-    )
-
-
 def build_hook_matrix_admin(
     client: nio.AsyncClient,
     runtime_paths: RuntimePaths,
     *,
     config: Config | None = None,
-    tag_removal_tracker: TagRemovalTracker | None = None,
 ) -> HookMatrixAdmin:
     """Return a minimal hook-facing Matrix admin helper bound to one client."""
-    return _BoundHookMatrixAdmin(
-        client=client,
-        runtime_paths=runtime_paths,
-        config=config,
-        tag_removal_tracker=tag_removal_tracker,
-    )
+    return _BoundHookMatrixAdmin(client=client, runtime_paths=runtime_paths, config=config)

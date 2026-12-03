@@ -126,7 +126,6 @@ async def test_resolve_thread_sets_lifecycle_tag(tmp_path: Path) -> None:
         THREAD_ID,
         RESOLVED_THREAD_TAG,
         set_by=context.requester_id,
-        turn_restrictions=context.turn_restrictions,
     )
 
 
@@ -150,8 +149,6 @@ async def test_reopen_thread_removes_lifecycle_tag(tmp_path: Path) -> None:
         THREAD_ID,
         RESOLVED_THREAD_TAG,
         requester_user_id=context.requester_id,
-        tag_removal_tracker=context.tag_removal_tracker,
-        turn_restrictions=context.turn_restrictions,
     )
 
 
@@ -199,8 +196,6 @@ async def test_thread_resolution_targets_explicit_thread(
         "$other-root:localhost",
         RESOLVED_THREAD_TAG,
         **{requester_kwarg: context.requester_id},
-        turn_restrictions=context.turn_restrictions,
-        **({"tag_removal_tracker": context.tag_removal_tracker} if reopen else {}),
     )
     context.client.room_get_event.assert_awaited_once_with(ROOM_ID, target_id)
 
@@ -325,8 +320,6 @@ async def test_resolve_thread_removes_an_existing_snooze(tmp_path: Path, remove_
         THREAD_ID,
         SNOOZED_THREAD_TAG,
         requester_user_id=context.requester_id,
-        tag_removal_tracker=context.tag_removal_tracker,
-        turn_restrictions=context.turn_restrictions,
     )
     if remove_fails:
         orchestrator.thread_snooze.unsnoozed.assert_not_called()

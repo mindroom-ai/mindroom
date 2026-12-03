@@ -297,8 +297,7 @@ def _mid_turn_for_request(
     config: Config,
     runtime_paths: RuntimePaths,
     *,
-    on_defer: Callable[[str, str, TurnRestrictions], Awaitable[None]] | None,
-    active_turn_restrictions: Callable[[], TurnRestrictions] | None = None,
+    on_defer: Callable[[str, str], Awaitable[None]] | None,
 ) -> MidTurnGate | None:
     """Treat deferred attachment registration as incomplete judgment context too."""
     has_media = request.has_media
@@ -309,7 +308,6 @@ def _mid_turn_for_request(
         prompt=request.prompt,
         has_media=has_media,
         on_defer=on_defer,
-        active_turn_restrictions=active_turn_restrictions,
     )
     if gate is None:
         return None
@@ -610,26 +608,14 @@ class ResponseRunner:
 
     def _mid_turn_gate(self, request: ResponseRequest) -> MidTurnGate | None:
         """Bind this reply's judge and acknowledgement to the request it actually answers."""
-        slot = current_slot()
 
-        def active_restrictions() -> TurnRestrictions:
-            # The span may retain denials from earlier attempts that are not on this source envelope.
-            handle = slot.handle if slot is not None else None
-            return TurnRestrictions.combine(
-                (
-                    request.response_envelope.origin.restrictions,
-                    handle.base.turn_restrictions if handle is not None else None,
-                ),
-            )
-
-        async def acknowledge_deferred(key: str, event_id: str, queued_restrictions: TurnRestrictions) -> None:
+        async def acknowledge_deferred(key: str, event_id: str) -> None:
             await self.deps.delivery_gateway.send_judgment_reaction(
                 turn_id=request.response_envelope.source_event_id,
                 room_id=request.room_id,
                 event_id=event_id,
                 key=key,
                 kind="mid_turn_defer",
-                turn_restrictions=TurnRestrictions.combine((active_restrictions(), queued_restrictions)),
             )
 
         return _mid_turn_for_request(
@@ -638,7 +624,6 @@ class ResponseRunner:
             self.deps.runtime_paths,
             # A contact turn shows only its 👀, never a deferral's reaction on the other side's message.
             on_defer=None if request.contact is not None else acknowledge_deferred,
-            active_turn_restrictions=active_restrictions,
         )
 
     async def _run_locked_response_lifecycle(
@@ -681,12 +666,6 @@ class ResponseRunner:
                         room_id=request.room_id,
                         thread_id=request.thread_id,
                         turn_id=request.turn_id,
-                        turn_restrictions=lambda: TurnRestrictions.combine(
-                            (
-                                request.response_envelope.origin.restrictions,
-                                handle.base.turn_restrictions if (handle := current_span()) is not None else None,
-                            ),
-                        ),
                     ),
                     guarded_room(request.room_id) if request.contact is not None else nullcontext(),
                 ):
@@ -1941,7 +1920,6 @@ class ResponseRunner:
                     event_id=request.sources.logical_source_event_ids[-1],
                     key="👀",
                     kind="contact_turn",
-                    turn_restrictions=request.response_envelope.origin.restrictions,
                 )
         except Exception:
             self.deps.logger.warning("contact_turn_receipt_failed", room_id=request.room_id, exc_info=True)
@@ -1991,7 +1969,7 @@ class ResponseRunner:
         request = admitted
         route_refreshed = request.can_refresh_route
         if route_refreshed:
-            refreshed: ResponseRequest | SourceFate = await self._run_cancellable_preparation(
+            refreshed = await self._run_cancellable_preparation(
                 request,
                 response_kind=response_kind,
                 coroutine=self._refresh_claimed_route(request),
@@ -2160,9 +2138,7 @@ class ResponseRunner:
             lifecycle=lifecycle,
             progress=progress,
             response_function=deliver_fixed,
-            build_post_response_outcome=lambda _final_outcome: ResponseOutcome(
-                turn_restrictions=request.response_envelope.origin.restrictions,
-            ),
+            build_post_response_outcome=lambda _final_outcome: ResponseOutcome(),
             post_response_deps=lambda: self.locked.post_response_deps(request),
         )
 
@@ -2361,7 +2337,6 @@ class ResponseRunner:
                 response_target=turn.runtime.tool_context.target,
                 thread_summary_message_count_hint=self.locked.thread_summary_message_count_hint(request),
                 thread_summary_entity_name=self.deps.agent_name,
-                turn_restrictions=turn.runtime.tool_context.turn_restrictions,
             )
 
         async with self._turn_dispatch_scope(turn, progress=progress) as dispatched:
@@ -2387,7 +2362,6 @@ class ResponseRunner:
                         event_id=request.sources.logical_source_event_ids[-1],
                         key=request.participation.decline_reaction,
                         kind="participation_decline",
-                        turn_restrictions=dispatched.runtime.tool_context.turn_restrictions,
                     )
                 generated = True
                 return delivery

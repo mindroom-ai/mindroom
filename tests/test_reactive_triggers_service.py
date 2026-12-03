@@ -38,7 +38,6 @@ from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.event_journal import ConversationCursor, RefreshRequest, RoomPage, VisibleMessage
 from mindroom.event_journal.identity import journal_principal_id
-from mindroom.hooks.state import build_hook_room_state_putter
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
@@ -615,106 +614,46 @@ async def test_thread_tag_live_observer_transitions_edits_and_rearming(tmp_path:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["live", "restore"])
 @pytest.mark.parametrize("transition", ["added", "removed"])
-@pytest.mark.parametrize("authorship", ["human", "managed", "retired", "unknown"])
-async def test_watch_thread_relay_keeps_authenticated_denials(
+@pytest.mark.parametrize("author", ["human", "current", "retired"])
+async def test_tag_firing_uses_physical_sender_denials(
     tmp_path: Path,
     mode: str,
     transition: Literal["added", "removed"],
-    authorship: str,
+    author: str,
 ) -> None:
-    """Firing denials come from the authenticated tag or write receipt, never its set_by claim."""
-    config, runtime_paths = _make_config(tmp_path)
-    accounts = MatrixState.load(runtime_paths=runtime_paths)
-    accounts.add_account("agent_research", "renamed_research", "pw", domain="localhost")
-    accounts.add_account("agent_retired", "renamed_retired", "pw", domain="localhost")
-    save_matrix_state(accounts, runtime_paths)
+    """Both observers checkpoint the same transition and dispatch with the physical writer's restrictions."""
+    config, paths = _make_config(tmp_path)
+    current = entity_ids(config, paths)["research"].full_id
+    state = MatrixState.load(paths)
+    state.add_account("agent_retired", "renamed_retired", None, domain="localhost")
+    save_matrix_state(state, paths)
+    sender = {"human": _OWNER, "current": current, "retired": "@renamed_retired:localhost"}[author]
+    present = transition == "added"
+    source = _tag_state_source(present=present, sender=sender, event_id="$changed")
+    if present:
+        source["content"]["set_by"] = current if author == "human" else _OWNER
+    store = ReactiveTriggerStore(paths)
+    rule = store.create_trigger(
+        _thread_tag_rule(transition=transition),
+        initial_checkpoint=ThreadCheckpoint(tag_present=not present, state_event_id="$old", updated_at=time.time()),
+    )
     bot = _make_fake_bot()
-    store = ReactiveTriggerStore(runtime_paths)
     service = ReactiveTriggerService(
-        runtime_paths=runtime_paths,
+        runtime_paths=paths,
         config_provider=lambda: config,
         bots=lambda: {"research": bot},
         memberships=AgentReplyMembershipIndex(),
         store=store,
     )
-    rule = _thread_tag_rule("tr_denials", transition=transition)
-    present = transition == "added"
-    store.create_trigger(
-        rule,
-        initial_checkpoint=ThreadCheckpoint(tag_present=not present, state_event_id="$initial", updated_at=time.time()),
-    )
-    restrictions = TurnRestrictions(
-        frozenset({AUTOMATION_WRITE_CAPABILITY}),
-        GitHubPRScope(
-            "github",
-            _OWNER,
-            "research",
-            _ROOM_A,
-            _THREAD_A,
-            "0" * 64,
-        ),
-    )
-    source = _tag_state_source(
-        present=present,
-        event_id="$changed",
-        sender={"human": _OWNER, "retired": "@renamed_retired:localhost"}.get(
-            authorship,
-            "@renamed_research:localhost",
-        ),
-    )
-    if authorship == "unknown":
-        del source["sender"]
-    if present:
-        source["content"][TURN_RESTRICTIONS_KEY] = restrictions.to_dict()
-
-    if mode == "live" and not present and authorship in {"managed", "retired"}:
-        async with service.track_tag_removal(_ROOM_A, restrictions) as on_removed:
-            observing = asyncio.create_task(service.observe_state_event(_ROOM_A, source))
-            await asyncio.sleep(0)
-            assert not observing.done()
-            assert on_removed is not None
-            await on_removed("$changed", _THREAD_A, "resolved")
-        await observing
-    elif mode == "live":
+    if mode == "live":
         await service.observe_state_event(_ROOM_A, source)
     else:
-        if not present and authorship in {"managed", "retired"}:
-            async with service.track_tag_removal(
-                _ROOM_A,
-                restrictions if authorship == "retired" else TurnRestrictions(),
-            ) as on_removed:
-                assert on_removed is not None
-                await on_removed("$changed", _THREAD_A, "resolved")
-            # Even after the normal retention window, the pending checkpoint keeps the durable receipt.
-            store.prune_old_firings(now=time.time() + 31 * 86400)
-            service = ReactiveTriggerService(
-                runtime_paths=runtime_paths,
-                config_provider=lambda: config,
-                bots=lambda: {"research": bot},
-                memberships=AgentReplyMembershipIndex(),
-            )
         bot.client.room_get_state = AsyncMock(
             return_value=nio.RoomGetStateResponse([_member_state_source(), source], _ROOM_A),
         )
         await service.restore_room(bot, _ROOM_A)
-
-    if not present and authorship == "unknown":
-        checkpoint = store.get_thread_checkpoint(rule.trigger_id)
-        assert checkpoint is not None
-        assert checkpoint.tag_present is False
-        assert checkpoint.state_event_id == "$changed"
-        assert not store.list_firings(trigger_id=rule.trigger_id)
-        return
-
-    expected: tuple[str, ...] = ()
-    if (present and authorship in {"managed", "retired"}) or (mode, authorship) in {
-        ("live", "managed"),
-        ("live", "retired"),
-        ("restore", "retired"),
-    }:
-        expected = (AUTOMATION_WRITE_CAPABILITY,)
     [firing] = store.list_due_firings()
-    assert firing.event.denied_capabilities == expected
+    assert firing.event.actor == sender
     content, provenance = _build_dispatch_content(
         rule=rule,
         firing=firing,
@@ -723,160 +662,10 @@ async def test_watch_thread_relay_keeps_authenticated_denials(
         latest_thread_event_id=_THREAD_A,
         per_fire_root=False,
         config=config,
-        runtime_paths=runtime_paths,
-    )
-    assert stamped(content, provenance).get(TURN_RESTRICTIONS_KEY) == (
-        None if not expected else {"denied": list(expected)}
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["live", "restore"])
-@pytest.mark.parametrize("has_event_id", [False, True])
-async def test_unreceipted_managed_removal_reconciles_without_firing(
-    tmp_path: Path,
-    mode: str,
-    *,
-    has_event_id: bool,
-) -> None:
-    """A lost receipt cannot turn unknown plugin denials into an unrestricted or partly restricted firing."""
-    config, paths = _make_config(tmp_path)
-    accounts = MatrixState.load(runtime_paths=paths)
-    accounts.add_account("agent_retired", "retired_bot", "pw", domain="localhost")
-    save_matrix_state(accounts, paths)
-    bot = _make_fake_bot()
-    store = ReactiveTriggerStore(paths)
-    service = ReactiveTriggerService(
         runtime_paths=paths,
-        config_provider=lambda: config,
-        bots=lambda: {"research": bot},
-        memberships=AgentReplyMembershipIndex(),
-        store=store,
     )
-    rule = _thread_tag_rule(transition="removed")
-    store.create_trigger(
-        rule,
-        initial_checkpoint=ThreadCheckpoint(tag_present=True, state_event_id="$resolved", updated_at=time.time()),
-    )
-    source = _tag_state_source(present=False, sender="@retired_bot:localhost", event_id="$removed")
-    if not has_event_id:
-        del source["event_id"]
-    if mode == "live":
-        await service.observe_state_event(_ROOM_A, source)
-    else:
-        bot.client.room_get_state = AsyncMock(
-            return_value=nio.RoomGetStateResponse([_member_state_source(), source], _ROOM_A),
-        )
-        await service.restore_room(bot, _ROOM_A)
-
-    checkpoint = store.get_thread_checkpoint(rule.trigger_id)
-    assert checkpoint is not None
-    assert not checkpoint.tag_present
-    assert checkpoint.state_event_id == ("$removed" if has_event_id else None)
-    assert not store.list_firings(trigger_id=rule.trigger_id)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("enabled", "reactive_enabled"),
-    [(False, True), (True, False)],
-    ids=["triggers-disabled", "reactive-disabled"],
-)
-async def test_inactive_tag_removal_skips_receipts_without_a_matching_present_checkpoint(
-    tmp_path: Path,
-    *,
-    enabled: bool,
-    reactive_enabled: bool,
-) -> None:
-    """An inactive service writes no receipts where a watcher has no removal to catch up on."""
-    config, paths = _make_config(tmp_path, enabled=enabled, reactive_enabled=reactive_enabled)
-    store = ReactiveTriggerStore(paths)
-    service = ReactiveTriggerService(
-        runtime_paths=paths,
-        config_provider=lambda: config,
-        bots=dict,
-        memberships=AgentReplyMembershipIndex(),
-        store=store,
-    )
-
-    def record_checkpoint(trigger_id: str, *, present: bool, **source: str) -> None:
-        store.create_trigger(
-            _thread_tag_rule(trigger_id, transition="removed", **source),
-            initial_checkpoint=ThreadCheckpoint(tag_present=present, state_event_id="$old", updated_at=time.time()),
-        )
-
-    async with service.track_tag_removal(_ROOM_A, TurnRestrictions()) as on_removed:
-        assert on_removed is not None
-        await on_removed("$unwatched", _THREAD_A, "resolved")
-        record_checkpoint("tr_absent", present=False)
-        record_checkpoint("tr_other_room", present=True, room_id=_ROOM_B)
-        record_checkpoint("tr_other_thread", present=True, thread_id=_THREAD_B)
-        record_checkpoint("tr_other_tag", present=True, tag="blocked")
-        await on_removed("$no_match", _THREAD_A, "resolved")
-
-    assert store.get_tag_removal_denials("$unwatched") is None
-    assert store.get_tag_removal_denials("$no_match") is None
-
-
-@pytest.mark.asyncio
-async def test_restore_catches_managed_tag_removal_while_reactive_triggers_were_disabled(tmp_path: Path) -> None:
-    """Re-enabling an existing watcher observes one removal with the tombstone receipt's exact denials."""
-    config, paths = _make_config(tmp_path)
-    store = ReactiveTriggerStore(paths)
-    bot = _make_fake_bot()
-    sender = entity_ids(config, paths)["research"].full_id
-    service = ReactiveTriggerService(
-        runtime_paths=paths,
-        config_provider=lambda: config,
-        bots=lambda: {"research": bot},
-        memberships=AgentReplyMembershipIndex(),
-        store=store,
-    )
-    rule = _thread_tag_rule(transition="removed")
-    store.create_trigger(rule)
-    tag_state = _tag_state_source(event_id="$present")
-    bot.client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
-        [_member_state_source(), tag_state],
-        room_id,
-    )
-    await service.restore_room(bot, _ROOM_A)
-    checkpoint = store.get_thread_checkpoint(rule.trigger_id)
-    assert checkpoint is not None
-    assert checkpoint.tag_present
-
-    config.triggers.reactive_enabled = False
-    await service.sync(config)
-    restrictions = TurnRestrictions(
-        frozenset({AUTOMATION_WRITE_CAPABILITY, "plugin:write"}),
-        GitHubPRScope("github", _OWNER, "research", _ROOM_A, _THREAD_A, "0" * 64),
-    )
-    bot.client.room_put_state = AsyncMock(return_value=nio.RoomPutStateResponse("$removed", _ROOM_A))
-    put_state = build_hook_room_state_putter(
-        bot.client,
-        tag_removal_tracker=service,
-        turn_restrictions=restrictions,
-    )
-    assert await put_state(_ROOM_A, THREAD_TAGS_EVENT_TYPE, tag_state["state_key"], {})
-    bot.client.room_put_state.assert_awaited_once_with(
-        _ROOM_A,
-        THREAD_TAGS_EVENT_TYPE,
-        {},
-        state_key=tag_state["state_key"],
-    )
-    tag_state = _tag_state_source(present=False, sender=sender, event_id="$removed")
-    await service.restore_room(bot, _ROOM_A)
-    assert store.list_firings(trigger_id=rule.trigger_id) == []
-    assert store.get_thread_checkpoint(rule.trigger_id) == checkpoint
-
-    config.triggers.reactive_enabled = True
-    await service.restore_room(bot, _ROOM_A)
-    await service.restore_room(bot, _ROOM_A)
-
-    [firing] = store.list_firings(trigger_id=rule.trigger_id)
-    assert firing.event.kind == "thread_tag.removed"
-    assert firing.event.event_id == "$removed"
-    assert firing.event.actor == sender
-    assert firing.event.denied_capabilities == (AUTOMATION_WRITE_CAPABILITY, "plugin:write")
+    expected = None if author == "human" else {"denied": [ALL_CAPABILITIES]}
+    assert stamped(content, provenance).get(TURN_RESTRICTIONS_KEY) == expected
 
 
 @pytest.mark.asyncio
@@ -1986,7 +1775,7 @@ async def test_orchestrator_bot_and_external_trigger_runtime_wiring(tmp_path: Pa
 
 @pytest.mark.asyncio
 async def test_restore_room_reconciles_offline_removal_and_retries_unreadable_state(tmp_path: Path) -> None:
-    """Restore fires on a human tombstone and schedules retry when room state is unreadable."""
+    """After a failed read, a successful snapshot with no tag checkpoints absence without firing."""
     config, runtime_paths = _make_config(tmp_path)
     store = ReactiveTriggerStore(runtime_paths)
     bot = _make_fake_bot()
@@ -2011,52 +1800,15 @@ async def test_restore_room_reconciles_offline_removal_and_retries_unreadable_st
     await service.stop()
     assert service._restore_retries == {}
 
-    # Next call sees the human-authored tombstone for the offline removal.
-    tombstone = _tag_state_source(present=False, sender=_OWNER, event_id="$removed")
+    # The empty slot proves absence, not who caused a transition.
     bot.client.room_get_state = AsyncMock(
-        return_value=nio.RoomGetStateResponse([_member_state_source(_OWNER), tombstone], _ROOM_A),
+        return_value=nio.RoomGetStateResponse([_member_state_source(_OWNER)], _ROOM_A),
     )
     await service.restore_room(bot, _ROOM_A)
-    due = store.list_due_firings()
-    assert len(due) == 1
-    assert due[0].trigger_id == "tr_offline_rem"
-    assert due[0].dedupe_key == "$removed"
-    assert due[0].event.kind == "thread_tag.removed"
-    assert due[0].event.actor == _OWNER
-    assert due[0].event.denied_capabilities == ()
+    assert store.list_due_firings() == []
     cp = store.get_thread_checkpoint("tr_offline_rem")
     assert cp is not None
     assert cp.tag_present is False
-    assert cp.state_event_id == "$removed"
-
-
-@pytest.mark.asyncio
-async def test_restore_room_reconciles_absent_tag_without_firing(tmp_path: Path) -> None:
-    """A missing tag state key clears the checkpoint without attributing or firing a removal."""
-    config, paths = _make_config(tmp_path)
-    store = ReactiveTriggerStore(paths)
-    bot = _make_fake_bot()
-    service = ReactiveTriggerService(
-        runtime_paths=paths,
-        config_provider=lambda: config,
-        bots=lambda: {"research": bot},
-        memberships=AgentReplyMembershipIndex(),
-        store=store,
-    )
-    rule = _thread_tag_rule(transition="removed")
-    store.create_trigger(
-        rule,
-        initial_checkpoint=ThreadCheckpoint(tag_present=True, state_event_id="$was_present", updated_at=time.time()),
-    )
-    bot.client.room_get_state = AsyncMock(return_value=nio.RoomGetStateResponse([_member_state_source()], _ROOM_A))
-
-    await service.restore_room(bot, _ROOM_A)
-
-    checkpoint = store.get_thread_checkpoint(rule.trigger_id)
-    assert checkpoint is not None
-    assert checkpoint.tag_present is False
-    assert checkpoint.state_event_id is None
-    assert not store.list_firings(trigger_id=rule.trigger_id)
 
 
 @pytest.mark.asyncio
@@ -3381,9 +3133,10 @@ async def test_include_bots_polling_and_dispatch_allow_other_mindroom_bot_and_bl
     assert send_mock.await_count == 3
 
 
+@pytest.mark.parametrize("retired", [False, True])
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_include_bots_derives_only_trusted_managed_message_restrictions(tmp_path: Path) -> None:
+async def test_include_bots_derives_only_trusted_managed_message_restrictions(tmp_path: Path, *, retired: bool) -> None:
     """Only a managed sender carries restrictions through watch_room; a derived wake loses PR scope."""
     config = bind_runtime_paths(
         Config(
@@ -3400,6 +3153,10 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
     state = MatrixState.load(runtime_paths=runtime_paths)
     state.add_account("agent_helper", "renamed_helper", "pw", domain="localhost")
     save_matrix_state(state, runtime_paths)
+
+    if retired:
+        del config.agents["helper"]
+        config.agents["research"].access.users.append("@renamed_helper:localhost")
 
     restrictions = TurnRestrictions(
         denied=frozenset({AUTOMATION_WRITE_CAPABILITY}),
@@ -3420,6 +3177,7 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
                 "$m_persisted_helper",
                 sender="@renamed_helper:localhost",
                 body="persisted bot message",
+                thread_id=_THREAD_A,
                 created_ts=20_100,
                 content_extra={AGENT_AUTHORED_KEY: True, **wire},
             ),
@@ -3427,6 +3185,7 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
                 "$m_synthetic_spoof",
                 sender="@mindroom_helper:localhost",
                 body="unconfigured synthetic account",
+                thread_id=_THREAD_A,
                 created_ts=20_200,
                 content_extra=wire,
             ),
@@ -3434,6 +3193,7 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
                 "$m_legacy_helper",
                 sender="@renamed_helper:localhost",
                 body="managed output queued before the upgrade",
+                thread_id=_THREAD_A,
                 created_ts=20_300,
                 content_extra={HOOK_SOURCE_KEY: "slack-watch/w1"},
             ),
@@ -3441,6 +3201,7 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
                 "$m_human",
                 sender=_OWNER,
                 body="human cannot supply trusted restrictions",
+                thread_id=_THREAD_A,
                 created_ts=20_400,
                 content_extra=wire,
             ),
@@ -3460,7 +3221,7 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
         ReactiveTriggerRecord(
             trigger_id="tr_renamed_poll",
             owner_user_id=_OWNER,
-            source=RoomMessageSourceSpec(room_id=_ROOM_A, include_bots=True),
+            source=RoomMessageSourceSpec(room_id=_ROOM_A, include_bots=True, thread_id=_THREAD_A if retired else None),
             target=TriggerTargetSpec(agent="research", room_id=_ROOM_A, prompt="Follow up"),
             created_at=now,
             updated_at=now,
@@ -3503,12 +3264,9 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("retired", [False, True], ids=["current-bot", "retired-bot"])
 async def test_watch_room_inherits_denials_from_attachment_only_matrix_message(
     tmp_path: Path,
     journal_store: EventJournalStore,
-    *,
-    retired: bool,
 ) -> None:
     """Both media send paths leave denials on the real events that a bot-inclusive room watch sees."""
     config, runtime_paths = _make_config(tmp_path, agent_users=[_OWNER], event_sources={})
@@ -3588,12 +3346,6 @@ async def test_watch_room_inherits_denials_from_attachment_only_matrix_message(
         assert views[1] is not None
         await principal.admit(*views)
 
-    if retired:
-        del config.agents["helper"]
-        access = config.agents["research"].access
-        assert access is not None
-        access.users.append(helper_id)
-
     watcher = _make_fake_bot(joined_rooms=[_ROOM_A])
     watcher.conversation_reader = ConversationReader(store=principal, hydrator=hydrator)
     watcher.client = make_matrix_client_mock(user_id=research_id)
@@ -3604,7 +3356,7 @@ async def test_watch_room_inherits_denials_from_attachment_only_matrix_message(
     watcher.client.room_send.side_effect = [nio.RoomSendResponse(f"$wake{i}", _ROOM_A) for i in range(2)]
     store = ReactiveTriggerStore(runtime_paths)
     store.create_trigger(
-        _room_message_rule(target_room_id=_ROOM_A, target_thread_id=None, include_bots=not retired),
+        _room_message_rule(target_room_id=_ROOM_A, target_thread_id=None, include_bots=True),
         initial_cursor=RoomCursor(created_ts=10_000, logical_event_id="$init"),
     )
     service = ReactiveTriggerService(

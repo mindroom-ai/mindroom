@@ -34,7 +34,7 @@ from mindroom.config.main import Config
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
 from mindroom.config.participation import ParticipationConfig
-from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import (
@@ -99,13 +99,6 @@ from mindroom.session_storage.types import ConversationSession, SessionKind
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, ResponseAction, TurnPolicy
 from mindroom.turn_record import TurnRecord
-from mindroom.turn_restrictions import (
-    AUTOMATION_WRITE_CAPABILITY,
-    SLACK_WRITE_CAPABILITY,
-    UNRESTRICTED,
-    GitHubPRScope,
-    TurnRestrictions,
-)
 from mindroom.turn_store import TurnClaim
 from mindroom.turns.dispatch import TurnDispatcher
 from tests.access_schema_support import with_current_room_member_access
@@ -760,7 +753,6 @@ async def test_post_response_effects_add_buttons_for_preserved_stream_success() 
     add_interactive_buttons.assert_awaited_once_with(
         "$stream",
         interactive_metadata,
-        UNRESTRICTED,
     )
 
 
@@ -800,21 +792,15 @@ async def test_post_response_effects_skip_buttons_for_preserved_stream_error() -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("current_prompt", [False, True], ids=["retired", "current"])
-async def test_post_response_effects_only_send_buttons_for_current_prompts(
-    tmp_path: Path,
-    *,
-    current_prompt: bool,
-) -> None:
-    """Only current prompts get buttons, and their reactions carry the response's denials."""
+async def test_post_response_effects_skip_buttons_when_prompt_membership_ended(tmp_path: Path) -> None:
+    """A response prompt rejected during transport must not expose dead buttons."""
     config = _config(tmp_path)
     runtime_paths = runtime_paths_for(config)
     client = make_matrix_client_mock()
-    client.room_send.return_value = nio.RoomSendResponse("$reaction", "!room:localhost")
     config.defaults.enable_streaming = False
     runtime = BotRuntimeState(orchestrator=ready_runtime(config, runtime_paths), client=client)
     membership = make_membership_stub()
-    membership.interactive_prompt_is_current.return_value = current_prompt
+    membership.interactive_prompt_is_current.return_value = False
     support = PostResponseEffectsSupport(
         runtime=runtime,
         logger=MagicMock(),
@@ -838,12 +824,7 @@ async def test_post_response_effects_only_send_buttons_for_current_prompts(
             delivery_kind="sent",
             interactive_metadata=interactive_metadata,
         ),
-        ResponseOutcome(
-            turn_restrictions=TurnRestrictions(
-                frozenset({AUTOMATION_WRITE_CAPABILITY}),
-                GitHubPRScope("github", "@user:localhost", "agent", "!room:localhost", "$thread", "1" * 64),
-            ),
-        ),
+        ResponseOutcome(),
         support.build_deps(
             room_id="!room:localhost",
             membership_turn_id="$turn",
@@ -861,18 +842,7 @@ async def test_post_response_effects_only_send_buttons_for_current_prompts(
             source_event_id="$turn",
         ),
     )
-    if current_prompt:
-        client.room_send.assert_awaited_once_with(
-            room_id="!room:localhost",
-            message_type="m.reaction",
-            content={
-                "m.relates_to": {"rel_type": "m.annotation", "event_id": "$response", "key": "1"},
-                TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY]},
-            },
-            ignore_unverified_devices=True,
-        )
-    else:
-        client.room_send.assert_not_awaited()
+    client.room_send.assert_not_awaited()
 
 
 async def _run_queued_summary(
@@ -3219,7 +3189,7 @@ async def test_response_runner_binds_agent_mid_turn_judge(  # noqa: PLR0915
     selection: bool,
     reaction: str | None,
 ) -> None:
-    """Inherited judgment reaches the tool loop and any deferral carries both turns' denials."""
+    """Inherited mid-turn judgment reaches the real tool loop while unprepared media keeps wrap-up."""
     bot = _bot(tmp_path)
     bot.client.room_send.return_value = nio.RoomSendResponse.from_dict({"event_id": "$reaction"}, "!room:localhost")
     runner = unwrap_extracted_collaborator(bot._response_runner)
@@ -3235,9 +3205,8 @@ async def test_response_runner_binds_agent_mid_turn_judge(  # noqa: PLR0915
     preparation = _payload_preparation(envelope.target)
     if pending_media:
         preparation = replace(preparation, payload_inputs=replace(preparation.payload_inputs, raw_audio_fallback=True))
-    origin = replace(envelope.origin, restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})))
     request = _request(
-        replace(envelope, origin=origin),
+        envelope,
         prompt=prompt,
         user_id=None,
         payload_preparation=preparation if pending_media else None,
@@ -3264,16 +3233,12 @@ async def test_response_runner_binds_agent_mid_turn_judge(  # noqa: PLR0915
 
     def queue_followup() -> str:
         """Queue a follow-up while the turn works."""
-        queued = replace(envelope, source_event_id="$queued", body="Thanks")
-        restricted_origin = replace(queued.origin, restrictions=TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})))
         reservation = runner.lifecycle_coordinator.reserve_waiting_human_message(
             target=envelope.target,
-            response_envelope=replace(queued, origin=restricted_origin),
+            response_envelope=replace(envelope, source_event_id="$queued", body="Thanks"),
         )
         assert reservation is not None
         reservations.append(reservation)
-        # A revision with no policy metadata cannot erase the original queued source's denial.
-        reservation.update(queued, mentions_nobody=False)
         note_progress("Later text that the user had not seen when sending")
         return "Completed"
 
@@ -3310,12 +3275,7 @@ async def test_response_runner_binds_agent_mid_turn_judge(  # noqa: PLR0915
             if call.kwargs["message_type"] == "m.reaction"
         ]
         assert reactions == (
-            [
-                {
-                    "m.relates_to": {"rel_type": "m.annotation", "event_id": "$queued", "key": "👀"},
-                    TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]},
-                },
-            ]
+            [{"m.relates_to": {"rel_type": "m.annotation", "event_id": "$queued", "key": "👀"}}]
             if not pending_media and reaction
             else []
         )
@@ -3379,7 +3339,7 @@ async def test_explicit_steer_mark_survives_disarm_and_edit_but_auto_verdict_doe
     def edit(notice: QueuedHumanNoticeReservation, event_id: str) -> None:
         notice.update(envelope(event_id, alice, "Edited"), mentions_nobody=False)
 
-    async def acknowledge(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
+    async def acknowledge(event_id: str) -> None:
         attempted[event_id].set()
 
     def gate(*, verdict: bool, requester: str) -> MidTurnGate:

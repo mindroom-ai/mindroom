@@ -19,7 +19,6 @@ from mindroom.thread_tags import SNOOZED_THREAD_TAG, ThreadTagRecord, ThreadTags
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
-from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY, TurnRestrictions
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     bind_runtime_paths,
@@ -77,10 +76,7 @@ def test_thread_snooze_tool_registered_and_instantiates(tmp_path: Path) -> None:
 async def test_snooze_thread_writes_the_tag_and_tells_the_runtime(tmp_path: Path) -> None:
     """A snooze is a tag write followed by a runtime notification."""
     orchestrator = MagicMock()
-    context = replace(
-        _context(tmp_path, orchestrator=orchestrator),
-        turn_restrictions=TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})),
-    )
+    context = _context(tmp_path, orchestrator=orchestrator)
 
     with (
         patch(f"{_MODULE}.set_thread_tag", new=AsyncMock()) as mock_set,
@@ -105,7 +101,6 @@ async def test_snooze_thread_writes_the_tag_and_tells_the_runtime(tmp_path: Path
         THREAD_ID,
         SNOOZED_THREAD_TAG,
         set_by="@user:localhost",
-        turn_restrictions=context.turn_restrictions,
         note="check CI",
         data={"until": "2099-11-14T08:00:00+00:00"},
     )
@@ -115,7 +110,6 @@ async def test_snooze_thread_writes_the_tag_and_tells_the_runtime(tmp_path: Path
         until=datetime(2099, 11, 14, 8, tzinfo=UTC),
         note="check CI",
         set_by="@user:localhost",
-        turn_restrictions=context.turn_restrictions,
     )
 
 
@@ -229,8 +223,6 @@ async def test_unsnooze_thread_removes_the_tag_and_tells_the_runtime(tmp_path: P
         THREAD_ID,
         SNOOZED_THREAD_TAG,
         requester_user_id="@user:localhost",
-        tag_removal_tracker=context.tag_removal_tracker,
-        turn_restrictions=context.turn_restrictions,
     )
     orchestrator.thread_snooze.unsnoozed.assert_called_once_with(ROOM_ID, THREAD_ID)
 

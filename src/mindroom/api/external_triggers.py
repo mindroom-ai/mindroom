@@ -82,7 +82,6 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.reactive_triggers.models import TriggerEvent
-    from mindroom.thread_tags import TagRemovalTracker
 
 router = APIRouter(prefix="/api/triggers", tags=["external-triggers"])
 event_sources_router = APIRouter(prefix="/api/event-sources", tags=["external-triggers"])
@@ -134,12 +133,11 @@ async def post_external_trigger(trigger_id: str, request: Request) -> ExternalTr
             if _require_trigger_target(request, trigger_snapshot) is not target_bot:
                 # Only the fenced bot is held open; the target changed or its bot was replaced while this waited.
                 raise HTTPException(status_code=503, detail="External trigger target runtime is not available")
-            runtime = config_lifecycle.app_state(request.app).runtime
             _validate_snapshot_policy_and_auth(
                 trigger_snapshot,
                 config,
                 runtime_paths,
-                runtime.agent_reply_memberships,
+                config_lifecycle.app_state(request.app).runtime.agent_reply_memberships,
             )
             await _require_external_trigger_runtime_ready(target_bot, trigger_snapshot)
             await _require_owner_joined_target_room(target_bot, trigger_snapshot, config, runtime_paths)
@@ -151,7 +149,6 @@ async def post_external_trigger(trigger_id: str, request: Request) -> ExternalTr
                 config=config,
                 runtime_paths=runtime_paths,
                 target_bot=target_bot,
-                tag_removal_tracker=runtime.reactive_triggers,
             )
     except ResponseAdmissionRefusedError as exc:
         raise HTTPException(status_code=503, detail="External trigger runtime is not available") from exc
@@ -212,7 +209,6 @@ async def _claim_and_execute_trigger(
     config: Config,
     runtime_paths: RuntimePaths,
     target_bot: AgentBot,
-    tag_removal_tracker: TagRemovalTracker,
 ) -> ExternalTriggerAcceptedResponse:
     now = int(time.time())
     event_id = (
@@ -286,7 +282,6 @@ async def _claim_and_execute_trigger(
             config=config,
             runtime_paths=runtime_paths,
             conversation_reader=target_bot.conversation_reader,
-            tag_removal_tracker=tag_removal_tracker,
             continue_thread_event_id=continue_thread_event_id,
         )
     except Exception:

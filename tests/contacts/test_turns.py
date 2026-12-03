@@ -22,7 +22,6 @@ from mindroom.coalescing.gate import CoalescingGate, ReadyPendingEvent
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AIPolicyConfig
-from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.contacts.flow import ContactActor, announce_acceptance
 from mindroom.contacts.parties import remote_party
 from mindroom.contacts.store import (
@@ -46,11 +45,7 @@ from mindroom.conversation_resolver import MessageContext
 from mindroom.custom_tools import chat_ui, computer_announcement
 from mindroom.delivery_gateway import ResponseIdentity
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.dispatch_source import (
-    MESSAGE_SOURCE_KIND,
-    SILENT_SCHEDULE_SOURCE_KIND,
-    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
-)
+from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.final_delivery import Failed, FailureCause, Suppressed, Suppression
@@ -81,19 +76,13 @@ from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import ResponseRequest, response_typing_indicator
 from mindroom.response_lifecycle import answer_suppression
-from mindroom.response_sources import ResponseSources, Unclaimed, UnclaimedReason
+from mindroom.response_sources import ResponseSources
 from mindroom.skill_learning.runner import SkillReviewRunner
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy, TurnPolicyDeps
-from mindroom.turn_restrictions import (
-    AUTOMATION_WRITE_CAPABILITY,
-    SLACK_WRITE_CAPABILITY,
-    GitHubPRScope,
-    TurnRestrictions,
-)
 from mindroom.voice import handler as voice_handler
 from tests.bot_helpers import _hook_plugin, dispatch_reaction_durably, make_test_agent_bot, unique_room_send_responses
 from tests.conftest import (
@@ -1561,15 +1550,8 @@ def test_only_another_deployments_agent_itself_speaks_for_it(tmp_path: Path) -> 
     """Its turns run as Bob, while its owner, whom nobody here can vouch for, starts none."""
     config, paths = _setup(tmp_path)
     _contact(paths, _record(requester=remote_party(REMOTE)))
-    admitted = contact_admission(
-        config,
-        paths,
-        room_id=CONTACT_ROOM,
-        agent_name="mind_bob",
-        sender_ids=[REMOTE],
-        sender=REMOTE,
-    )
-    assert admitted == _ContactAdmission(CO_OWNER, REMOTE)
+    admitted = contact_admission(config, paths, room_id=CONTACT_ROOM, agent_name="mind_bob", sender_ids=[REMOTE])
+    assert admitted == _ContactAdmission(CO_OWNER, remote_agent_id=REMOTE)
     refused = contact_admission(config, paths, room_id=CONTACT_ROOM, agent_name="mind_bob", sender_ids=[REMOTE_OWNER])
     assert refused == _ContactAdmission(None)
 
@@ -1597,62 +1579,6 @@ async def test_another_deployments_agent_wakes_the_agent_only_by_mentioning_it(
     )
     assert plan == "respond"
     assert await _plan(config, paths, "mind_bob", sender=CO_OWNER, owner=CO_OWNER) == "respond"
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_remote_agent_contact_mention_carries_denials_but_not_relay_authority(tmp_path: Path) -> None:
-    """The authenticated remote counterparty can narrow its contact turn, not choose its provenance or PR scope."""
-    config, paths = _setup(tmp_path)
-    _contact(paths, _record(requester=remote_party(REMOTE)))
-    bot = _bot(config, paths)
-    room = _contact_room(paths)
-    room.add_member(REMOTE, REMOTE, None)
-    room.members_synced = True
-    bot.client.rooms[room.room_id] = room
-    restrictions = TurnRestrictions(
-        frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
-        GitHubPRScope("watch", OWNER, "mind_bob", CONTACT_ROOM, None, "1" * 64),
-    )
-    event = nio.RoomMessageText.from_dict(
-        {
-            "content": {
-                "body": "Are you free on Friday?",
-                "msgtype": "m.text",
-                "m.mentions": {"user_ids": [bot.matrix_id.full_id]},
-                ORIGINAL_SENDER_KEY: OWNER,
-                SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
-                TURN_RESTRICTIONS_KEY: restrictions.to_dict(),
-            },
-            "event_id": EVENT_ID,
-            "sender": REMOTE,
-            "origin_server_ts": 1,
-            "room_id": CONTACT_ROOM,
-            "type": "m.room.message",
-        },
-    )
-    facts = bot.ingress_validator.classify(event, room_id=CONTACT_ROOM)
-    assert facts.run_requester_id == CO_OWNER
-    assert facts.original_sender is None
-    assert facts.source_kind == MESSAGE_SOURCE_KIND
-    assert not facts.sender_is_managed
-    assert not facts.contact_refused
-    assert facts.restrictions == restrictions.derived()
-    assert not bot.ingress_validator.classify_source(
-        CO_OWNER,
-        event.source,
-        room_id=CONTACT_ROOM,
-    ).restrictions.is_restricted
-
-    respond = AsyncMock(return_value=Unclaimed(UnclaimedReason.DECLINED))
-    with patch.object(bot._response_runner, "generate_response", new=respond):
-        await dispatch_test_turn(bot._turn_dispatcher, room, event, facts=facts)
-        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
-    respond.assert_awaited_once()
-    origin = respond.await_args.args[0].response_envelope.origin
-    assert origin.transport_sender_id == REMOTE
-    assert origin.requester_id == CO_OWNER
-    assert origin.restrictions == restrictions.derived()
 
 
 def test_contact_turn_instructions_name_another_deployments_agent_by_id(tmp_path: Path) -> None:

@@ -673,7 +673,6 @@ class DeliveryGateway:
         event_id: str,
         key: str,
         kind: Literal["participation_decline", "mid_turn_defer", "approval_wait", "contact_turn"],
-        turn_restrictions: TurnRestrictions,
     ) -> None:
         """Best-effort acknowledgement of a deliberate judgment on the turn ``turn_id``, stable across replays."""
         # A reaction is direct transport, outside the outbox's durable refusal, so it checks the turn's membership itself.
@@ -689,7 +688,7 @@ class DeliveryGateway:
             room_id,
             "m.reaction",
             build_reaction_content(event_id, key),
-            provenance=TurnOutput(turn_restrictions),
+            provenance=UNRESTRICTED_OUTPUT,
             transaction_id=transaction_id,
             operation=f"{kind}_reaction",
         )
@@ -1642,12 +1641,7 @@ class DeliveryGateway:
         if not handle.reply.running:
             # The reply ended before its button was sent; one sent as it ends is queued for removal below.
             return
-        button_event_id = await send_stop_button(
-            self._ready_client(),
-            handle.reply.room_id,
-            event_id,
-            turn_restrictions=handle.base.turn_restrictions,
-        )
+        button_event_id = await send_stop_button(self._ready_client(), handle.reply.room_id, event_id)
         if button_event_id is None:
             return
         applied = await self.deps.outbox.replies.record_stop_button(

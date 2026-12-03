@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal, Protocol
 
@@ -17,10 +16,9 @@ from mindroom.thread_tags import (
     parse_thread_tag_state_key,
     snooze_until,
 )
-from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, authenticated_content_denials
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
 logger = get_logger(__name__)
 
@@ -61,8 +59,6 @@ class Snooze:
     until: datetime
     note: str | None
     mention: str | None
-    turn_restrictions: TurnRestrictions = UNRESTRICTED
-    sender: str | None = None
 
 
 def snooze_from_state_event(
@@ -71,7 +67,6 @@ def snooze_from_state_event(
     *,
     is_bot: Callable[[str], bool],
     is_mindroom_account: Callable[[str], bool],
-    is_managed_sender: Callable[[str], bool] | None = None,
 ) -> tuple[str, Snooze | None] | None:
     """Read a raw thread tag state event as a snooze, a removal, or neither.
 
@@ -85,10 +80,9 @@ def snooze_from_state_event(
         return None
     thread_root_id = parsed_state_key[0]
 
-    content = source.get("content")
-    record = parse_thread_tag_record(SNOOZED_THREAD_TAG, content)
+    record = parse_thread_tag_record(SNOOZED_THREAD_TAG, source.get("content"))
     until = snooze_until(record)
-    if record is None or until is None or not isinstance(content, Mapping):
+    if record is None or until is None:
         return thread_root_id, None
 
     # A person may only name themselves; a MindRoom account writes on behalf of the person it names.
@@ -101,8 +95,6 @@ def snooze_from_state_event(
         until=until,
         note=record.note,
         mention=mention,
-        turn_restrictions=authenticated_content_denials(sender, content, is_managed_sender or is_mindroom_account),
-        sender=sender if isinstance(sender, str) else None,
     )
 
 
@@ -117,16 +109,16 @@ def wake_message_body(note: str | None) -> str:
 class SnoozeDelivery(Protocol):
     """Matrix work the runtime needs to wake one thread."""
 
-    async def current_snooze(self, room_id: str, thread_root_id: str) -> Snooze | None:
-        """Return the full current snooze, or None when it is gone or the room is not visible."""
+    async def current_until(self, room_id: str, thread_root_id: str) -> datetime | None:
+        """Return the wake time now in room state, or None when the snooze is gone or no bot can see the room."""
         ...
 
     async def is_resolved(self, room_id: str, thread_root_id: str) -> bool:
         """Return whether the thread carries the resolved tag."""
         ...
 
-    async def clear(self, snooze: Snooze) -> SnoozeClear:
-        """Remove the snooze only while room state still holds that snooze."""
+    async def clear(self, room_id: str, thread_root_id: str, until: datetime) -> SnoozeClear:
+        """Remove the snooze only while room state still holds the one waking at ``until``."""
         ...
 
     async def send_ended(self, snooze: Snooze) -> bool:
@@ -160,7 +152,7 @@ class ThreadSnoozeRuntime:
         key = snooze.room_id, snooze.thread_root_id
         pending = self._pending_sends.get(key)
         if pending is not None:
-            if pending.snooze == snooze:
+            if pending.snooze.until == snooze.until:
                 # A late copy, such as another bot's delayed sync, of the snooze whose wake message is waiting.
                 return
             del self._pending_sends[key]
@@ -220,31 +212,31 @@ class ThreadSnoozeRuntime:
                 await asyncio.wait_for(self._changed.wait(), timeout)
 
     async def _wake(self, key: _ThreadKey, entry: _Entry) -> None:
-        snooze = await self._delivery.current_snooze(*key)
+        snooze = entry.snooze
+        current_until = await self._delivery.current_until(*key)
         if self._snoozes.get(key) is not entry:
             return
-        if snooze is None:
+        if current_until is None:
             self._drop(key, entry)
             return
-        if snooze.until != entry.snooze.until:
-            self.track(snooze)
+        if current_until != snooze.until:
+            self.track(replace(snooze, until=current_until))
             return
-        entry.snooze = snooze
 
         if self._clock() - snooze.until > SNOOZE_STALE_AFTER:
-            if await self._clear(key, entry, snooze):
+            if await self._clear(key, entry):
                 logger.info("thread_snooze_stale_cleared", room_id=key[0], thread_root_id=key[1])
             return
 
         resolved = await self._delivery.is_resolved(*key)
         if self._snoozes.get(key) is not entry:
             return
-        if await self._clear(key, entry, snooze) and not resolved:
+        if await self._clear(key, entry) and not resolved:
             await self._send(key, snooze)
 
-    async def _clear(self, key: _ThreadKey, entry: _Entry, snooze: Snooze) -> bool:
+    async def _clear(self, key: _ThreadKey, entry: _Entry) -> bool:
         """Remove the snooze from room state; True when it was removed and the wake goes on."""
-        cleared = await self._delivery.clear(snooze)
+        cleared = await self._delivery.clear(*key, entry.snooze.until)
         if cleared == "changed":
             # Room state holds another snooze now: keep the entry, and the next pass reads room state again.
             logger.info("thread_snooze_changed_before_clear", room_id=key[0], thread_root_id=key[1])
@@ -263,7 +255,7 @@ class ThreadSnoozeRuntime:
             return
         current = self._snoozes.get(key)
         if current is not None:
-            if current.snooze != snooze:
+            if current.snooze.until != snooze.until:
                 # The thread was snoozed again meanwhile, which cancels this wake message.
                 return
             # A late copy of this ended snooze arrived meanwhile; the retry below replaces it.

@@ -16,7 +16,6 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from functools import cache
-from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.constants import AGENT_NAME_PATTERN
@@ -31,10 +30,8 @@ from mindroom.custom_tools.todo_state import (
     parse_todo_item,
     read_json,
     require_string,
-    todo_turn_restrictions_fields,
 )
 from mindroom.logging_config import get_logger
-from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -62,7 +59,7 @@ type _ThreadActivityQuery = Callable[
     Awaitable[ThreadHumanActivity | None],
 ]
 type _TodoPokeSender = Callable[
-    [str, str, str, str | None, str | None, Mapping[str, Any], TurnRestrictions],
+    [str, str, str, str | None, str | None, Mapping[str, Any]],
     Awaitable[str | None],
 ]
 type _StateWarningKey = tuple[str, str]
@@ -140,7 +137,6 @@ class _TodoPokeScope:
     room_id: str
     thread_id: str | None
     actionable_items: tuple[TodoItemSnapshot, ...]
-    turn_restrictions: TurnRestrictions
     latest_actionable_update: datetime
     fingerprint: str
     snapshot: _TodoThreadSnapshot
@@ -153,7 +149,7 @@ class _TodoPokeScope:
 
 @dataclass(frozen=True, slots=True)
 class _PokeRecord:
-    """Dedup state for one scope, from its last send attempt and last successful delivery."""
+    """Dedup state for one scope: `last_poked_at` is the last send attempt, `last_fingerprint` the last delivered work."""
 
     last_poked_at: float
     last_fingerprint: str
@@ -333,7 +329,6 @@ def _serialized_items(actionable_items: tuple[TodoItemSnapshot, ...]) -> list[di
             "depends_on": sorted(item.depends_on),
             "assigned_agent": item.assigned_agent,
             "updated_at": item.updated_at.isoformat(),
-            **todo_turn_restrictions_fields(item.turn_restrictions),
         }
         for item in sorted(actionable_items, key=lambda item: item.item_id)
     ]
@@ -342,6 +337,10 @@ def _serialized_items(actionable_items: tuple[TodoItemSnapshot, ...]) -> list[di
 def _hash_fingerprint(payload: Mapping[str, Any]) -> str:
     canonical = json.dumps(payload, separators=(",", ":"), sort_keys=True)
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _fingerprint(actionable_items: tuple[TodoItemSnapshot, ...]) -> str:
+    return _hash_fingerprint({"items": _serialized_items(actionable_items)})
 
 
 # LEGACY_COMPAT: Todo poke records with thread-wide fingerprints and no separate delivery time.
@@ -364,9 +363,10 @@ def _legacy_fingerprint(snapshot: _TodoThreadSnapshot, actionable_items: tuple[T
 def _poke_scopes(
     snapshots: tuple[_TodoThreadSnapshot, ...],
     seen_warning_keys: set[_StateWarningKey],
-    classify_requester: Callable[[str, str, str], TodoPokeRequesterKind],
+    requester_kind: Callable[[str, str, str], TodoPokeRequesterKind],
 ) -> list[_TodoPokeScope]:
     scopes: list[_TodoPokeScope] = []
+    classify_requester = cache(requester_kind)
     for snapshot in snapshots:
         items_by_owner: dict[tuple[str, str | None], list[TodoItemSnapshot]] = {}
         for item in snapshot.items:
@@ -418,9 +418,8 @@ def _poke_scopes(
                     room_id=snapshot.room_id,
                     thread_id=snapshot.thread_id,
                     actionable_items=actionable_items,
-                    turn_restrictions=TurnRestrictions.combine(item.turn_restrictions for item in actionable_items),
                     latest_actionable_update=max(item.updated_at for item in actionable_items),
-                    fingerprint=_hash_fingerprint({"items": _serialized_items(actionable_items)}),
+                    fingerprint=_fingerprint(actionable_items),
                     snapshot=snapshot,
                 ),
             )
@@ -644,46 +643,6 @@ def _activity_since_ts_ms(previous: _PokeRecord | None, quiet_start_ms: int) -> 
     return since_ts_ms
 
 
-def _item_matches_scope(
-    item: TodoItemSnapshot,
-    scope: _TodoPokeScope,
-    classify_requester: Callable[[str, str, str], TodoPokeRequesterKind],
-) -> bool:
-    requester = item.requester_id
-    kind = TodoPokeRequesterKind.INTERNAL if scope.requester_id is None else TodoPokeRequesterKind.HUMAN
-    return (
-        item.assigned_agent == scope.assigned_agent
-        and requester is not None
-        and (scope.requester_id is None or requester == scope.requester_id)
-        and classify_requester(requester, item.assigned_agent, scope.room_id) is kind
-    )
-
-
-def _poke_delivery_scope(
-    scope: _TodoPokeScope,
-    previous: _PokeRecord | None,
-    classify_requester: Callable[[str, str, str], TodoPokeRequesterKind],
-    *,
-    new_human_message: bool,
-) -> _TodoPokeScope | None:
-    if previous is None or (delivered_at := previous.last_delivered_at) is None or new_human_message:
-        return scope
-    # A change can wake this scope even if the changed item is no longer actionable here.
-    changed_policies = (
-        item.turn_restrictions.derived()
-        for item in scope.snapshot.items
-        if item.updated_at.timestamp() >= delivered_at
-        and item.turn_restrictions.is_restricted
-        and _item_matches_scope(item, scope, classify_requester)
-    )
-    try:
-        restrictions = TurnRestrictions.combine(chain((scope.turn_restrictions,), changed_policies))
-    except TodoPokeDeliveryUnavailableError:
-        # Retry once requesters can be classified, rather than guessing which denials apply.
-        return None
-    return replace(scope, turn_restrictions=restrictions)
-
-
 async def _eligible_pokes(
     scopes: list[_TodoPokeScope],
     poke_state: Mapping[str, Any],
@@ -726,13 +685,13 @@ async def _eligible_pokes(
         latest = activity.latest_human_cursor
         if latest is not None and not _period_elapsed(now, latest[0] / 1000, policy.quiet_seconds):
             continue
-        new_human_message = previous is not None and _has_new_human_message(previous, activity)
-        if previous is not None and previous.last_fingerprint == scope.fingerprint and not new_human_message:
+        if (
+            previous is not None
+            and previous.last_fingerprint == scope.fingerprint
+            and not _has_new_human_message(previous, activity)
+        ):
             continue
-
-        delivery_scope = _poke_delivery_scope(scope, previous, deps.requester_kind, new_human_message=new_human_message)
-        if delivery_scope is not None:
-            candidates.append((delivery_scope, previous, activity))
+        candidates.append((scope, previous, activity))
     return candidates
 
 
@@ -785,7 +744,6 @@ async def _deliver_pokes(
                 scope.thread_id,
                 scope.requester_id,
                 _build_poke_metadata(scope),
-                scope.turn_restrictions,
             )
         except TodoPokeDeliveryUnavailableError:
             logger.debug(
@@ -826,7 +784,6 @@ async def scan_todo_pokes(
     seen_warning_keys: set[_StateWarningKey] | None = None,
 ) -> int:
     """Scan native todo state once and return the number of delivered pokes."""
-    deps = replace(deps, requester_kind=cache(deps.requester_kind))
     remembered_pokes = session_poke_records if session_poke_records is not None else {}
     remembered_warnings = seen_warning_keys if seen_warning_keys is not None else set()
     todo_root = deps.state_root

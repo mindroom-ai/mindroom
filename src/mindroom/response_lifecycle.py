@@ -58,7 +58,6 @@ from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.scheduling.scheduled_run_records import record_silent_schedule_result_if_needed
 from mindroom.streaming import strip_matching_visible_tool_markers
 from mindroom.tool_jobs.control import ReplyToolCalls, pending_human_messages_context
-from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
@@ -349,13 +348,10 @@ class _Conversation:
         mode: MidTurnMode = MidTurnMode.AUTO,
         visible_event_ids: tuple[str, ...] | None = None,
         rearm_held: bool = False,
-        turn_restrictions: TurnRestrictions = UNRESTRICTED,
     ) -> bool:
         entry = self._waiting_entries.get(source_event_id)
         if entry is not None and (entry.signaling or not rearm_held):
             return False
-        if entry is not None:
-            turn_restrictions = TurnRestrictions.combine((entry.message.turn_restrictions, turn_restrictions))
         message = QueuedMessage(
             event_id=source_event_id,
             text=text,
@@ -364,7 +360,6 @@ class _Conversation:
             mentions_nobody=mentions_nobody,
             mode=mode,
             visible_event_ids=visible_event_ids,
-            turn_restrictions=turn_restrictions.derived(),
         )
         # Re-arming keeps the admission slot and any earlier stop, but starts a fresh live judgment.
         retained_stop = entry is not None and entry.has_stopped_reply
@@ -380,17 +375,11 @@ class _Conversation:
         *,
         text: str | None,
         mentions_nobody: bool,
-        turn_restrictions: TurnRestrictions = UNRESTRICTED,
     ) -> None:
         """Give a waiting message its edited text and mentions, keeping its place and the progress it arrived to."""
         if (entry := self._waiting_entries.get(source_event_id)) is None:
             return
-        entry.message = replace(
-            entry.message,
-            text=text,
-            mentions_nobody=mentions_nobody,
-            turn_restrictions=TurnRestrictions.combine((entry.message.turn_restrictions, turn_restrictions)).derived(),
-        )
+        entry.message = replace(entry.message, text=text, mentions_nobody=mentions_nobody)
         # A verdict covered the text the judge read, not the edit; the mode chosen for the message still stands.
         entry.stopped_reply = entry.hidden = False
         if entry.signaling:
@@ -507,7 +496,6 @@ class QueuedHumanNoticeReservation:
                 self._source_event_id,
                 text=message_text_for_judgment(response_envelope),
                 mentions_nobody=mentions_nobody,
-                turn_restrictions=response_envelope.origin.restrictions,
             )
 
     def disarm(self) -> None:
@@ -796,7 +784,6 @@ class ResponseLifecycleCoordinator:
             mentions_nobody=mentions_nobody,
             mode=mode,
             visible_event_ids=visible_event_ids,
-            turn_restrictions=response_envelope.origin.restrictions,
         ):
             return None
         return QueuedHumanNoticeReservation(conversation, response_envelope.source_event_id)
@@ -822,7 +809,6 @@ class ResponseLifecycleCoordinator:
             mode=mid_turn_mode,
             visible_event_ids=visible_event_ids,
             rearm_held=True,
-            turn_restrictions=response_envelope.origin.restrictions,
         ):
             return None
         return response_envelope.source_event_id
