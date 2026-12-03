@@ -1931,6 +1931,7 @@ async def test_bridge_guards_select_text_and_paste_for_screen_lock_sleep_asserti
         ),
         clock=lambda: NOW_SECONDS,
         display_sleep_assertion=sleep_assertion,
+        escape_monitor_factory=lambda _: SimpleNamespace(start=lambda: True, stop=lambda **_: None),
     )
     try:
         # Prime an observed state first.
@@ -2009,7 +2010,8 @@ async def test_bridge_guards_select_text_and_paste_for_screen_lock_sleep_asserti
         assert "protected macOS security app" in (_response(transport).error or "")
 
         # A controller's interruption persists after the native input scope has exited.
-        bridge._interrupted_controllers.add(bridge._primary_controller_key())
+        with bridge._active_control_scope(bridge._primary_controller_key()):
+            bridge._on_physical_escape()
         transport.reset_mock()
         await _handle(
             bridge,
