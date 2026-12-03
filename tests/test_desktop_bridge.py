@@ -48,6 +48,7 @@ from mindroom.desktop.browser_contract import (
     BrowserImage,
     BrowserProviderResult,
     PlaywrightActionOutcomeUnknownError,
+    PlaywrightBrowserError,
 )
 from mindroom.desktop.command_journal import (
     DesktopCommandJournalError,
@@ -1875,6 +1876,7 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
     revoke: bool,
 ) -> None:
     """Esc stops pending input but not authorized cleanup or an idle caller's next action."""
+    monkeypatch.setattr(desktop_bridge_module, "_run_macos_application_events", AsyncMock())
     second = PinnedMatrixDevice("@second:example.org", "SECOND", "second-fingerprint")
     third = PinnedMatrixDevice("@third:example.org", "THIRD", "third-fingerprint")
     idle = PinnedMatrixDevice("@idle:example.org", "IDLE", "idle-fingerprint")
@@ -1944,6 +1946,7 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
         browser,
         clock=lambda: NOW_SECONDS,
         escape_monitor_factory=Monitor,
+        display_sleep_assertion=DisplaySleepAssertion(create_assertion=lambda _reason: None),
     )
     worker = asyncio.create_task(bridge.run())
     stop = _command(
@@ -1969,23 +1972,21 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
             await bridge.on_to_device_event(_event(batch(1, "a")))
             await bridge.on_to_device_event(_event(batch(2, "b"), second))
             await bridge.on_to_device_event(_event(_browser_command("snapshot", 3, "a"), third))
-            await bridge.on_to_device_event(
-                _event(batch(4, "a"), third),
-            )  # An observation ahead of this queued control must not restart it.
+            await bridge.on_to_device_event(_event(batch(4, "a"), third))
+            await bridge.on_to_device_event(_event(_command("launch_app", request_id="native", sequence=5), third))
             await bridge.on_to_device_event(_event(stop, idle))  # Cleanup alone is not pending input.
             await asyncio.gather(*(event.wait() for event in entered.values()))
             assert armed == ["start"]
             await asyncio.to_thread(bridge._on_physical_escape)
             await unwinding.wait()
-            interrupted_b = await replies.get()
-            assert interrupted_b.request_id == "request-2"
+            interrupted = {reply.request_id: reply for reply in [await replies.get() for _ in range(3)]}
+            interrupted_b = interrupted["request-2"]
             assert interrupted_b.result["action_outcome"] == "unknown"
             assert interrupted_b.result["interrupted_by_user"] is True
+            assert {interrupted[key].result["action_outcome"] for key in ("request-4", "native")} == {"not_sent"}
             assert armed == ["start"]  # The first operation is still unwinding.
             with pytest.raises(ValueError, match="Wait for interrupted"):
                 bridge.grant_local_control(60, controller_key=key_a)
-            with pytest.raises(ValueError, match="Wait for interrupted"):
-                bridge.grant_local_control(60, controller_key=key_c)
             assert "interrupted_by_user" not in bridge.local_status()["controllers"][key_idle]
             await bridge.on_to_device_event(_event(replace(stop, request_id="interrupted-stop"), second))
             if revoke:
@@ -1999,14 +2000,14 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
             assert (await replies.get()).result["state"] == "running"
             assert len(browser.calls) == 2  # Snapshot cannot clear the gate while interrupted work is pending.
             release.set()
-            a, early_snapshot, queued, idle_stop, interrupted_stop, snapshot = [await replies.get() for _ in range(6)]
+            a, early_snapshot, idle_stop, interrupted_stop, snapshot = [await replies.get() for _ in range(5)]
             assert (a.request_id, a.result["action_outcome"], a.result["requires_requery"]) == (
                 "request-1",
                 "unknown",
                 True,
             )
-            assert (early_snapshot.request_id, early_snapshot.result["requires_requery"]) == ("request-3", True)
-            assert (queued.request_id, queued.result["interrupted_by_user"]) == ("request-4", True)
+            assert (early_snapshot.request_id, early_snapshot.ok) == ("request-3", True)
+            # The observation executed after settlement, but cannot clear the native obligation.
             assert (idle_stop.request_id, idle_stop.ok) == ("idle-stop", True)
             assert (interrupted_stop.request_id, interrupted_stop.ok) == ("interrupted-stop", not revoke)
             assert interrupted_stop.error == (
@@ -2018,6 +2019,17 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
             assert not bridge._is_controller_interrupted(key_a)
             assert bridge._is_controller_interrupted(key_b)
             assert bridge._is_controller_interrupted(key_c)
+            await bridge.on_to_device_event(_event(batch(6, "a"), third))
+            assert (await replies.get()).result["requires_requery"] is True
+            await bridge.on_to_device_event(
+                _event(_command("launch_app", request_id="blocked-native", sequence=7), third),
+            )
+            assert (await replies.get()).result["requires_requery"] is True
+            await bridge.on_to_device_event(
+                _event(_command("get_app_state", request_id="native-read", sequence=8), third),
+            )
+            assert (await replies.get()).ok
+            assert not bridge._is_controller_interrupted(key_c)
             assert armed == ["start", "stop:False"]
             fresh = _browser_command("act", 7, "fresh", steps=[{"kind": "press", "key": "fresh"}])
             await bridge.on_to_device_event(_event(fresh, idle))
@@ -2036,9 +2048,11 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
 @pytest.mark.parametrize("no_tabs", [True, False])
 async def test_browser_esc_recovers_from_empty_tabs_but_requires_snapshot_if_a_tab_exists(
     transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
     no_tabs: bool,
 ) -> None:
     """A cancelled exclusive launch need not leave a tab available for snapshot recovery."""
+    monkeypatch.setattr(desktop_bridge_module, "_run_macos_application_events", AsyncMock())
     entered, release = asyncio.Event(), asyncio.Event()
     replies: asyncio.Queue[DesktopResponse] = asyncio.Queue()
     transport.side_effect = lambda *_, content, **_kw: replies.put_nowait(DesktopResponse.from_content(content))
@@ -2056,6 +2070,9 @@ async def test_browser_esc_recovers_from_empty_tabs_but_requires_snapshot_if_a_t
             if action == "start" and not entered.is_set():
                 entered.set()
                 await release.wait()
+            if action == "snapshot":
+                msg = "Snapshot did not complete."
+                raise PlaywrightBrowserError(msg)
             return BrowserProviderResult({"status": "ok", "tabs": [] if no_tabs else [{"targetId": "a"}]})
 
     bridge = DesktopBridge(
@@ -2065,6 +2082,7 @@ async def test_browser_esc_recovers_from_empty_tabs_but_requires_snapshot_if_a_t
         Browser(),
         clock=lambda: NOW_SECONDS,
         escape_monitor_factory=Monitor,
+        display_sleep_assertion=DisplaySleepAssertion(create_assertion=lambda _reason: None),
     )
     runner = asyncio.create_task(bridge.run())
 
@@ -2086,8 +2104,12 @@ async def test_browser_esc_recovers_from_empty_tabs_but_requires_snapshot_if_a_t
                 await asyncio.to_thread(bridge._on_physical_escape)
                 release.set()
                 assert (await started).result["action_outcome"] == "unknown"
-            assert (await send("browser_observe", "tabs", 2)).ok
-            assert (await send("browser_control", "start", 3)).ok is no_tabs
+            await bridge.on_to_device_event(_event(_command("get_app_state", request_id="native", sequence=2)))
+            assert (await replies.get()).ok
+            assert not (await send("browser_observe", "snapshot", 3)).ok
+            assert (await send("browser_control", "start", 4)).result["requires_requery"] is True
+            assert (await send("browser_observe", "tabs", 5)).ok
+            assert (await send("browser_control", "start", 6)).ok is no_tabs
     finally:
         runner.cancel()
         with suppress(asyncio.CancelledError):
@@ -3107,12 +3129,12 @@ async def test_requester_agent_replay_and_sequence_are_enforced(transport: Async
 
 
 @pytest.mark.asyncio
-async def test_started_control_is_not_repeated_after_bridge_restart(
+async def test_escape_settles_queued_input_without_replaying_started_control_after_restart(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     transport: AsyncMock,
 ) -> None:
-    """A redelivered command with an interrupted durable record returns an unknown outcome."""
+    """Graceful stop persists exact queued refusals, preserving started uncertainty and unrelated reads."""
     journal_path = tmp_path / "desktop_bridge" / "command_journal.json"
     provider = FakeProvider()
     command = _command(
@@ -3125,6 +3147,8 @@ async def test_started_control_is_not_repeated_after_bridge_restart(
         policy=_policy(allow_control=True),
         clock=lambda: NOW_SECONDS,
         journal_path=journal_path,
+        escape_monitor_factory=lambda _: SimpleNamespace(start=lambda: True, stop=lambda **_: None),
+        display_sleep_assertion=DisplaySleepAssertion(create_assertion=lambda _reason: None),
     )
     monkeypatch.setattr(first_bridge, "_execute_safely", AsyncMock(side_effect=asyncio.CancelledError))
 
@@ -3132,6 +3156,21 @@ async def test_started_control_is_not_repeated_after_bridge_restart(
         await _handle(first_bridge, _event(command))
 
     transport.assert_not_awaited()
+    queued = _command("launch_app", request_id="queued", sequence=2)
+    read = _command("get_app_state", request_id="read", sequence=3, parameters={"app": APP_ID, "observation": "tree"})
+    await first_bridge.on_to_device_event(_event(queued))
+    [stale] = first_bridge._journal.queued()
+    await first_bridge.on_to_device_event(_event(read))
+    with first_bridge._active_control_scope(controller_journal_key(CONTROLLER)):
+        await asyncio.to_thread(first_bridge._on_physical_escape)
+    await first_bridge.stop()
+    assert transport.await_count == 1
+    rejected = _response(transport)
+    assert rejected.request_id == "queued"
+    assert not rejected.ok
+    assert rejected.result == {"action_outcome": "not_sent", "requires_requery": True, "interrupted_by_user": True}
+    first_bridge.close()
+
     restarted_bridge = DesktopBridge(
         client=object(),
         provider=provider,
@@ -3139,12 +3178,18 @@ async def test_started_control_is_not_repeated_after_bridge_restart(
         clock=lambda: NOW_SECONDS,
         journal_path=journal_path,
     )
-    await _handle(restarted_bridge, _event(command))
-
-    response = _response(transport)
-    assert response.ok
-    assert response.result["action_outcome"] == "unknown"
-    assert provider.calls == []
+    try:
+        await restarted_bridge._execute_entry(stale)
+        assert provider.calls == []
+        await _handle(restarted_bridge, _event(queued))
+        replies = [DesktopResponse.from_content(call.kwargs["content"]) for call in transport.await_args_list]
+        assert replies.count(rejected) == 2
+        assert any(reply.ok and reply.request_id == "read" for reply in replies)
+        await _handle(restarted_bridge, _event(command))
+        assert _response(transport).result["action_outcome"] == "unknown"
+        assert provider.calls == [("get_app_state", APP_ID)]
+    finally:
+        restarted_bridge.close()
 
 
 @pytest.mark.asyncio

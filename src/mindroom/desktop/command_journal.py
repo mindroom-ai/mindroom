@@ -11,9 +11,8 @@ from contextlib import closing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.desktop.browser_contract import BROWSER_STOP_ACTION
 from mindroom.desktop.legacy_command_journal import parse_legacy_records
-from mindroom.desktop.protocol import DESKTOP_CONTROL_ACTIONS, DesktopCommand, DesktopResponse
+from mindroom.desktop.protocol import DesktopCommand, DesktopResponse
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -300,20 +299,6 @@ class DesktopCommandJournal:
     ) -> list[DesktopCommandJournalEntry]:
         """Read started commands with bodies available for recovery."""
         return self._commands_in_state("started", controller_key=controller_key, all_controllers=all_controllers)
-
-    def pending_input_owners(self) -> set[str]:
-        """Return controllers with unsettled, Esc-interruptible control."""
-        rows = self._database.execute(
-            "SELECT DISTINCT controller_key,json_extract(command,'$.action'),"
-            "json_extract(command,'$.parameters.browser_action') FROM commands "
-            "WHERE state IN ('queued','started') AND command IS NOT NULL",
-        )
-        return {
-            key
-            for key, action, browser_action in rows
-            if action in DESKTOP_CONTROL_ACTIONS
-            and (action != "browser_control" or browser_action != BROWSER_STOP_ACTION)
-        }
 
     def sequence_error(self, command: DesktopCommand, controller_key: str | None = None) -> str | None:
         """Reject non-increasing sequences for new work."""

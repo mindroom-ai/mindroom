@@ -22,7 +22,7 @@ const decoder = new TextDecoder();
 const instanceId = crypto.randomUUID();
 const attachedTabs = new Set();
 const pendingAttachments = new Map();
-const agentCreatedTabs = new Set();
+const agentCreatedTabs = new Map(); // In-memory ownership identities; only IDs are persisted.
 const userKeptTabs = new Set();
 const groupingTabs = new Set();
 const agentTabGroupIds = new Map();
@@ -103,7 +103,7 @@ function persistTabOwnership() {
     Promise.resolve(
       chrome.storage.session.set({
         [TAB_OWNERSHIP_STORAGE_KEY]: {
-          agentCreatedTabs: Array.from(agentCreatedTabs),
+          agentCreatedTabs: Array.from(agentCreatedTabs.keys()),
           userKeptTabs: Array.from(userKeptTabs),
           agentTabGroupIds: Array.from(agentTabGroupIds.entries()),
         },
@@ -136,7 +136,7 @@ function ensureOwnershipLoaded() {
       }
       for (const id of Array.isArray(saved.agentCreatedTabs) ? saved.agentCreatedTabs : []) {
         if (typeof id !== "number" || !liveIds.has(id)) pruned = true;
-        else if (!userKeptTabs.has(id)) agentCreatedTabs.add(id);
+        else if (!userKeptTabs.has(id)) agentCreatedTabs.set(id, Symbol());
       }
       for (const entry of Array.isArray(saved.agentTabGroupIds) ? saved.agentTabGroupIds : []) {
         const [id, gid] = Array.isArray(entry) ? entry : [];
@@ -269,29 +269,33 @@ async function keepTab(tabId) {
   }
 }
 
-async function closeAgentTabs(notifyHub = false) {
-  const tabIds = Array.from(agentCreatedTabs).filter((tabId) => !userKeptTabs.has(tabId));
-  if (tabIds.length === 0) return;
-  const detachedIds = [];
-  for (const tabId of tabIds) {
-    agentCreatedTabs.delete(tabId);
-    agentTabGroupIds.delete(tabId);
+async function removeOwnedTabs(candidates) {
+  await Promise.all(candidates.map(([tabId, owner]) => {
+    if (agentCreatedTabs.get(tabId) !== owner || !isAgentOwnedTab(tabId) ||
+        attachedTabs.has(tabId) || pendingAttachments.get(tabId)?.retired === false) return;
     groupingTabs.delete(tabId);
+    clearTabOwnership(tabId);
+    return chrome.tabs.remove(tabId).catch(() => {});
+  }));
+}
+
+async function closeAgentTabs() {
+  const candidates = Array.from(agentCreatedTabs);
+  const detachedIds = [];
+  for (const [tabId] of candidates) {
+    if (!isAgentOwnedTab(tabId)) continue;
     retireAttachment(tabId);
     if (attachedTabs.delete(tabId)) detachedIds.push(tabId);
   }
-  persistTabOwnership();
   if (detachedIds.length > 0) {
     updateBadge();
     emitStateChanged();
     await Promise.all(detachedIds.map(detachDebugger));
-    if (notifyHub) {
-      for (const tabId of detachedIds) {
-        sendMessage({ t: "event", method: "chrome.debugger.onDetach", params: [{ tabId }, "canceled_by_user"] });
-      }
+    for (const tabId of detachedIds) {
+      sendMessage({ t: "event", method: "chrome.debugger.onDetach", params: [{ tabId }, "canceled_by_user"] });
     }
   }
-  await Promise.all(tabIds.map((tabId) => chrome.tabs.remove(tabId).catch(() => {})));
+  await removeOwnedTabs(candidates);
 }
 
 function parseDebuggerError(err) {
@@ -423,6 +427,8 @@ function requireAttachmentEpoch(epoch, work) {
 
 async function attachTabDebugger(tabId, epoch = attachmentEpoch) {
   requireAttachmentEpoch(epoch);
+  // A subsequent attachment supersedes any predecessor's removal candidate, even if it detaches again.
+  if (agentCreatedTabs.has(tabId)) agentCreatedTabs.set(tabId, Symbol());
   const pending = pendingAttachments.get(tabId);
   if (pending) {
     if (!pending.retired) return pending.result;
@@ -475,6 +481,7 @@ async function detachTabDebugger(tabId, notifyHub = false) {
 }
 
 async function detachAllTabs(notifyHub = false, { closeAgentTabs: shouldCloseAgentTabs = false } = {}) {
+  const candidates = shouldCloseAgentTabs ? Array.from(agentCreatedTabs) : null;
   attachmentEpoch += 1;
   for (const pending of pendingAttachments.values()) pending.retired = true;
   const tabIds = Array.from(attachedTabs);
@@ -487,9 +494,7 @@ async function detachAllTabs(notifyHub = false, { closeAgentTabs: shouldCloseAge
       sendMessage({ t: "event", method: "chrome.debugger.onDetach", params: [{ tabId }, "canceled_by_user"] });
     }
   }
-  if (shouldCloseAgentTabs) {
-    await closeAgentTabs(false);
-  }
+  if (candidates) await removeOwnedTabs(candidates);
 }
 
 async function activateTabAndWindow(tabId) {
@@ -511,7 +516,7 @@ async function handleRpc(method, params = {}) {
       const url = typeof params.url === "string" && params.url ? params.url : "about:blank";
       const tab = await chrome.tabs.create({ url, active: params.active === true });
       if (typeof tab.id !== "number") throw new Error("Failed to create browser tab.");
-      agentCreatedTabs.add(tab.id);
+      agentCreatedTabs.set(tab.id, Symbol());
       agentTabGroupIds.delete(tab.id);
       userKeptTabs.delete(tab.id);
       persistTabOwnership();
@@ -648,7 +653,7 @@ chrome.tabs.onCreated.addListener(async (tab) => {
   const canAttachPopup = attachableOpener && (!url || isAttachableUrl(url));
   const fromAgentTab = canAttachPopup && agentCreatedTabs.has(tab.openerTabId);
   if (fromAgentTab) {
-    agentCreatedTabs.add(tab.id);
+    agentCreatedTabs.set(tab.id, Symbol());
     agentTabGroupIds.delete(tab.id);
     userKeptTabs.delete(tab.id);
     persistTabOwnership();
@@ -751,7 +756,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         await keepTab(message.tabId);
         return await buildPopupStatus();
       case "closeAgentTabs":
-        await closeAgentTabs(true);
+        await closeAgentTabs();
         return await buildPopupStatus();
       case "detachAll":
         await detachAllTabs(true);

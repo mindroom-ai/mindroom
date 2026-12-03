@@ -1047,6 +1047,29 @@ _BG_TAB_GROUPS_HARNESS = (
   const t4 = await e1.api.handleRpc("tabs.create", { url: "https://d.example" });
   const gidAfterPrune = e1.api.windowGroupIds.get(1);
   const statusAfterCloseAgent = await e1.popupMsg({ action: "closeAgentTabs" });
+  const ungroupCalls = [...e1.calls.ungroup];
+
+  const old = await e1.api.handleRpc("tabs.create", { url: "https://old.example" });
+  const kept = await e1.api.handleRpc("tabs.create", { url: "https://keep.example" });
+  const reused = await e1.api.handleRpc("tabs.create", { url: "https://reuse.example" });
+  let release, entered;
+  const draining = new Promise(resolve => { release = resolve; });
+  const detaching = new Promise(resolve => { entered = resolve; });
+  const detach = e1.debugger.detach;
+  e1.debugger.detach = async (d) => {
+    if (d.tabId === old.tabId) { entered(); await draining; }
+    await detach(d);
+  };
+  const retiring = e1.api.handleRpc("tabs.detachAll", { closeAgentTabs: true });
+  await detaching;
+  await e1.popupMsg({ action: "keepTab", tabId: kept.tabId });
+  await e1.api.handleRpc("tabs.attach", { tabId: reused.tabId });
+  await e1.api.handleRpc("tabs.detach", { tabId: reused.tabId });
+  const successor = await e1.api.handleRpc("tabs.create", { url: "https://successor.example" });
+  release();
+  await retiring;
+  const safelyRetired = !e1.tabs.has(old.tabId) && [kept, reused, successor].every(t => e1.tabs.has(t.tabId)) &&
+    !e1.calls.detach.includes(successor.tabId);
 
   const e2 = createEnv({ existingGroups: [{ id: 77, windowId: 1, title: "MindRoom", color: "blue" }] });
   await e2.api.handleRpc("tabs.create", { url: "https://reused.example" });
@@ -1113,7 +1136,7 @@ _BG_TAB_GROUPS_HARNESS = (
   console.log(JSON.stringify({
     userAttachedGroupCalls,
     groupUpdates: e1.calls.groupUpdate,
-    ungroupCalls: e1.calls.ungroup,
+    ungroupCalls,
     listBefore: listBefore.map((t) => ({ id: t.tabId, agentCreated: t.agentCreated })),
     popupNormalGroupId: popupNormal.groupId,
     popupWinGroupId: popupWin.groupId,
@@ -1125,6 +1148,7 @@ _BG_TAB_GROUPS_HARNESS = (
     gidBeforePrune,
     gidAfterPrune,
     t4ClosedByPopup: !e1.tabs.has(t4.tabId) && statusAfterCloseAgent.status.agentCreatedCount === 0,
+    safelyRetired,
     reusedGroupId: e2.api.windowGroupIds.get(1),
     reusedQuery: e2.calls.groupQuery,
     reusedUpdates: e2.calls.groupUpdate,
@@ -1338,6 +1362,7 @@ async def test_extension_background_and_popup_tab_groups_ownership_and_cleanup()
     assert out["gidBeforePrune"] == 100
     assert out["gidAfterPrune"] == 101
     assert out["t4ClosedByPopup"] is True
+    assert out["safelyRetired"] is True
     assert out["reusedGroupId"] == 77
     assert out["reusedQuery"] == [{"windowId": 1, "title": "MindRoom"}]
     assert out["reusedUpdates"] == []

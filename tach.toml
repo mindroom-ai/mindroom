@@ -7367,7 +7367,6 @@ visibility = [
 [[modules]]
 path = "mindroom.desktop.command_journal"
 depends_on = [
-    "mindroom.desktop.browser_contract",
     "mindroom.desktop.legacy_command_journal",
     "mindroom.desktop.protocol",
 ]
