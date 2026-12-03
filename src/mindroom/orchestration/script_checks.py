@@ -28,7 +28,12 @@ from mindroom.reactive_triggers.script_check import (
     sanitize_script_check_output_excerpt,
 )
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckTickOutcome, ScriptCheckTickRunner
-from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError, ScriptRuntimeNotReadyError
+from mindroom.script_runs.manager import (
+    ScriptRunManager,
+    ScriptRunManagerError,
+    ScriptRuntimeNotReadyError,
+    workflow_placement,
+)
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunRecord, ScriptRunState
 from mindroom.script_runs.reasons import (
     MAX_RUNTIME_EXCEEDED,
@@ -44,6 +49,7 @@ from mindroom.tool_system.worker_routing import (
     serialize_tool_execution_identity,
 )
 from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS
+from mindroom.workers.backend import WorkerStartTimeoutError, worker_ready_timeout_seconds
 
 if TYPE_CHECKING:
     from typing import Literal
@@ -64,6 +70,13 @@ _EXIT_GRACE_SECONDS = 2.0
 _EXIT_GRACE_POLL_SECONDS = 0.05
 _CLEANUP_TASK_TIMEOUT_SECONDS = 30.0
 _STOP_DRAIN_TIMEOUT_SECONDS = 5.0
+
+
+def _launch_timeout_seconds(manager: ScriptRunManager, context: ToolRuntimeContext) -> float:
+    ready_timeout = worker_ready_timeout_seconds(manager.worker_backend)
+    if ready_timeout is not None and workflow_placement(context.config, context.runtime_paths) == "worker":
+        return _LAUNCH_TIMEOUT_SECONDS + ready_timeout
+    return _LAUNCH_TIMEOUT_SECONDS
 
 
 def _is_clean_exit(final: ScriptRunRecord | None) -> bool:
@@ -404,6 +417,7 @@ class _ScriptCheckRunner:
         *,
         timeout_seconds: int,
     ) -> ScriptCheckTickOutcome | None:
+        launch_timeout = _launch_timeout_seconds(manager, context)
         # The process manager persists the rebuilt context's derived restrictions.
         launch_task: asyncio.Task[ScriptRunRecord] = asyncio.create_task(
             manager.run(
@@ -416,7 +430,7 @@ class _ScriptCheckRunner:
             name=f"script_check_launch_{run_id}",
         )
         try:
-            done, _ = await asyncio.wait({launch_task}, timeout=_LAUNCH_TIMEOUT_SECONDS)
+            done, _ = await asyncio.wait({launch_task}, timeout=launch_timeout)
         except asyncio.CancelledError:
             await self._revoke_and_cleanup(manager, run_id, reason=RUNTIME_SHUTDOWN, launch_task=launch_task)
             raise
@@ -429,7 +443,8 @@ class _ScriptCheckRunner:
             return ScriptCheckTickOutcome(status="deferred", run_id=run_id, error_code="runtime_unavailable")
         except ScriptRunManagerError as exc:
             await self._revoke_and_cleanup(manager, run_id, reason=OWNER_CANCELLATION)
-            return _failed_tick("launch_failed", str(exc), run_id=run_id)
+            code = "launch_timeout" if isinstance(exc.__cause__, WorkerStartTimeoutError) else "launch_failed"
+            return _failed_tick(code, str(exc), run_id=run_id)
         return None
 
     async def _wait_for_tick(

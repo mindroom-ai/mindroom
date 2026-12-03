@@ -573,6 +573,7 @@ class DockerWorkerBackend(WorkerBackendDefaults):
         self._current_launch = current_launch
         self.auth_token = auth_token
         self.idle_timeout_seconds = config.idle_timeout_seconds
+        self.ready_timeout_seconds = config.ready_timeout_seconds
         self._storage_root = storage_root.expanduser().resolve()
         self._workers_root = docker_workers_root(self._storage_root)
         self._control_root = self._workers_root / _WORKER_CONTROL_DIRNAME

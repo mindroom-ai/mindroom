@@ -5527,6 +5527,7 @@ depends_on = [
     "mindroom.script_runs.manager",
     "mindroom.tool_system.runtime_context",
     "mindroom.turn_restrictions",
+    "mindroom.workers.backend",
 ]
 visibility = ["mindroom.orchestrator"]
 

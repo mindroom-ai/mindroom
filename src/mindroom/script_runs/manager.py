@@ -428,6 +428,7 @@ class ScriptRunManager:
                 private_agent_names=worker_target.private_agent_names,
                 mirror_grantable_credentials=False,
                 state_scope_worker_key=worker_target.worker_key,
+                wait_for_setup=False,
             )
         elif managed_run or execution_mode in _LOCAL_EXECUTION_MODES:
             if resource_profile is not None:
