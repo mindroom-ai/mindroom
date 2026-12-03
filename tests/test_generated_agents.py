@@ -742,6 +742,8 @@ def test_a_tool_delta_canonicalizes_only_requested_names(tmp_path: Path) -> None
 
     settings = generated_agent_settings(config, paths, "creator_research", requester_id=OWNER)
     assert settings["edits"]["tools"] == []
+    _update(config, paths, {"role": "Scout"})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["coding"]
     _update(config, paths, {"add_tools": ["shell"]})
     assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["shell"]
     _update(config, paths, {"add_tools": ["file"]})
@@ -773,7 +775,7 @@ def test_tool_deltas_compose_without_reloading_and_null_restores_base(tmp_path: 
         ({"tools": None, "add_tools": ["shell"]}, "cannot be combined"),
         ({"add_tools": ["coding"], "remove_tools": ["file"]}, "both add and remove: filesystem"),
         ({"add_tools": ["calculator"]}, "already present: calculator"),
-        ({"remove_tools": ["browser"]}, "not present: browser"),
+        ({"remove_tools": ["browser"]}, "not present: browser; current: calculator, shell"),
         ({"add_tools": "shell"}, "add_tools must be a list of tool names"),
         ({"remove_tools": [1]}, "remove_tools must be a list of tool names"),
         ({"add_tools": []}, "no tool names given"),
@@ -830,6 +832,22 @@ def test_delta_refuses_to_remove_a_tool_that_would_be_brought_back(tmp_path: Pat
     ):
         _update(config, paths, {"add_tools": ["matrix_message"], "remove_tools": ["attachments"]})
     assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["calculator", "attachments"]
+
+
+def test_delta_explains_removal_of_a_tool_implied_by_the_base(tmp_path: Path) -> None:
+    """An implied tool outside the authored list still has a source the owner can remove."""
+    data = deepcopy(BASE)
+    data["agents"]["creator"]["tools"] = ["calculator", "matrix_message"]
+    saved = _created()
+    config = _load(tmp_path, data, created=[saved])
+    paths = test_runtime_paths(tmp_path)
+
+    with pytest.raises(
+        _GeneratedAgentError,
+        match="attachments is brought in by matrix_message; remove matrix_message instead",
+    ):
+        _update(config, paths, {"remove_tools": ["attachments"]})
+    assert read_personal_agent_roster_file(paths).created == [saved]
 
 
 def test_settings_match_loaded_tools_after_a_delta_and_reset(tmp_path: Path) -> None:

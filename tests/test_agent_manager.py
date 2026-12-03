@@ -251,7 +251,7 @@ async def test_an_empty_change_is_an_error_and_requests_no_reload(tmp_path: Path
 @pytest.mark.asyncio
 async def test_refused_and_invalid_changes_come_back_as_errors_without_a_reload(tmp_path: Path) -> None:
     """Anyone but an owner, an unknown field and a value that does not validate each return an error and store nothing."""
-    config = _load(tmp_path, created=[_created()])
+    config = _load(tmp_path, created=[_created(edits=GeneratedAgentEdits(tools=["calculator"]))])
     paths = test_runtime_paths(tmp_path)
     tool = _created_agent_tool()
     orchestrator = MagicMock()
@@ -269,6 +269,7 @@ async def test_refused_and_invalid_changes_come_back_as_errors_without_a_reload(
             await tool.agent_manager_write("update", changes={"model": "opus"}),
         ]
         results.append(await tool.agent_manager_write("update", changes={"display_name": ["not", "text"]}))
+        results.append(await tool.agent_manager_write("update", changes={"tools": ["shell"]}))
 
     assert all(result.startswith("Error: ") for result in results)
     assert results[3] == f"Error: Only {OWNER} may delete creator_research"
@@ -277,8 +278,16 @@ async def test_refused_and_invalid_changes_come_back_as_errors_without_a_reload(
         == "Error: model cannot be changed; allowed: display_name, role, instructions, tools (null only), add_tools, remove_tools, co_owners"
     )
     assert results[5] == "Error: edits → display_name: Input should be a valid string"
+    assert "use add_tools or remove_tools" in results[6]
     assert read_personal_agent_roster_file(paths) == stored
     orchestrator.config_reload.request_reload.assert_not_called()
+
+    with _as_requester(tool, config, paths, requester_id=CO_OWNER, orchestrator=orchestrator):
+        reset = await tool.agent_manager_write("update", changes={"tools": None})
+
+    assert reset == "Updated creator_research: tools."
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools is None
+    orchestrator.config_reload.request_reload.assert_called_once_with()
 
 
 @pytest.mark.asyncio

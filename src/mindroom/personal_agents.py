@@ -392,13 +392,20 @@ def _apply_tool_delta(
     for names, reason in (
         ([name for name in added if name in removed], "Cannot both add and remove"),
         ([name for name in added if name in current], "Tools already present"),
-        ([name for name in removed if name not in current], "Tools not present"),
     ):
         if names:
             msg = f"{reason}: {', '.join(names)}"
             raise _GeneratedAgentError(msg)
+    remaining = [name for name in current if name not in removed]
+    if missing := [name for name in removed if name not in current]:
+        for name in missing:
+            if source := next((tool for tool in remaining if name in config.expand_tool_names([tool])), None):
+                msg = f"{name} is brought in by {source}; remove {source} instead"
+                raise _GeneratedAgentError(msg)
+        msg = f"Tools not present: {', '.join(missing)}; current: {', '.join(current)}"
+        raise _GeneratedAgentError(msg)
     _refuse_tools(added, allowed)
-    tools = [*(name for name in current if name not in removed), *added]
+    tools = [*remaining, *added]
     for name in removed:
         if source := next((tool for tool in tools if name in config.expand_tool_names([tool])), None):
             if source in added:
