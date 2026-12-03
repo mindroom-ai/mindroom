@@ -32,6 +32,7 @@ from mindroom.external_triggers.store import (
     external_trigger_replay_store,
     heartbeat_activity_anchor,
     last_heartbeat_or_delivery_at,
+    list_active_external_triggers_readonly,
     public_key_fingerprint,
 )
 from mindroom.matrix.identity import managed_account_key
@@ -189,6 +190,25 @@ def test_expired_callbacks_are_absent_from_reads_delivery_and_owner_actions(
     assert store.get_record(trigger_id, now=expires_at - 1) == record
     assert store.prune_expired_single_use_and_list(now=expires_at) == []
     assert store.get_record(trigger_id, now=expires_at - 1) is None
+
+
+def test_readonly_active_triggers_do_not_create_lock_file(tmp_path: Path) -> None:
+    """Read an existing atomic snapshot without taking a lock or pruning expired callbacks."""
+    paths = _runtime_paths(tmp_path)
+    store = ExternalTriggerStore(paths)
+    config = _config()
+    reusable = _create(store, config)
+    callback, _ = _create_capability(store, config)
+    assert callback.expires_at is not None
+    lock_path = store.store_path.with_suffix(".json.lock")
+    lock_path.unlink()
+    original = store.store_path.read_bytes()
+
+    active = list_active_external_triggers_readonly(paths, now=callback.expires_at - 1)
+    assert {record.trigger_id for record in active} == {reusable.trigger_id, callback.trigger_id}
+    assert list_active_external_triggers_readonly(paths, now=callback.expires_at) == [reusable]
+    assert not lock_path.exists()
+    assert store.store_path.read_bytes() == original
 
 
 def test_insert_prunes_expired_callbacks_before_collision_and_quota_checks(
@@ -644,20 +664,23 @@ def test_record_store_invalid_allowed_kinds_type_fails_closed(tmp_path: Path, al
 
 
 def test_record_store_read_oserror_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Store path stat failures should map to the store-unavailable boundary."""
-    store = ExternalTriggerStore(_runtime_paths(tmp_path))
-    original_exists = type(store.store_path).exists
+    """Snapshot read failures map to the same store error with or without a lock."""
+    paths = _runtime_paths(tmp_path)
+    store = ExternalTriggerStore(paths)
+    original_read_text = type(store.store_path).read_text
 
-    def raise_for_store_path(path: Path) -> bool:
+    def raise_for_store_path(path: Path, **kwargs: str) -> str:
         if path == store.store_path:
             msg = "permission denied"
             raise OSError(msg)
-        return original_exists(path)
+        return original_read_text(path, **kwargs)
 
-    monkeypatch.setattr(type(store.store_path), "exists", raise_for_store_path)
+    monkeypatch.setattr(type(store.store_path), "read_text", raise_for_store_path)
 
     with pytest.raises(ExternalTriggerStoreError, match="invalid"):
         store.list_records()
+    with pytest.raises(ExternalTriggerStoreError, match="invalid"):
+        list_active_external_triggers_readonly(paths, now=1)
 
 
 def test_non_owner_cannot_modify_trigger_but_admin_can(tmp_path: Path) -> None:

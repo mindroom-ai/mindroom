@@ -2057,6 +2057,7 @@ visibility = [
     "mindroom.slack.event_source",
     "mindroom.slack.integration",
     "mindroom.slack.oauth",
+    "mindroom.thread_workflow",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.settings",
     "mindroom.tool_system.skills",
@@ -4537,6 +4538,7 @@ depends_on = [
     "mindroom.custom_tools.matrix_agent_discovery",
     "mindroom.custom_tools.tool_payloads",
     "mindroom.entity_resolution",
+    "mindroom.event_sources",
     "mindroom.logging_config",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.room_history_reads",
@@ -6929,6 +6931,7 @@ visibility = [
     "mindroom.reactive_triggers.dispatch",
     "mindroom.reactive_triggers.service",
     "mindroom.thread_tags",
+    "mindroom.thread_workflow",
     "mindroom.topic_generator",
 ]
 
@@ -7782,11 +7785,16 @@ depends_on = [
 path = "mindroom.thread_workflow"
 depends_on = [
     "mindroom.constants",
+    "mindroom.credentials.manager",
+    "mindroom.event_sources",
     "mindroom.external_triggers.store",
     "mindroom.logging_config",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.event_types",
+    "mindroom.matrix.room_reconciliation",
     "mindroom.matrix.state",
+    "mindroom.reactive_triggers.management",
+    "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.store",
     "mindroom.scheduling.tasks",
     "mindroom.thread_tags",

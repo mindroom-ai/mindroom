@@ -15,6 +15,7 @@ from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.custom_tools.matrix_agent_discovery import CONTACT_STATUS_UNAVAILABLE
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.entity_resolution import persisted_bot_user_ids
+from mindroom.event_sources import EventSourceRegistry
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import (
     decrypt_event_with_edit,
@@ -32,7 +33,13 @@ from mindroom.matrix.room_history_reads import (
 )
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.thread_summary.state import current_thread_summary
-from mindroom.thread_workflow import QUESTION_WAITS_MS, latest_reply_question_ts, room_thread_facts, thread_workflow
+from mindroom.thread_workflow import (
+    QUESTION_WAITS_MS,
+    active_room_thread_trigger_counts,
+    latest_reply_question_ts,
+    room_thread_facts,
+    thread_workflow,
+)
 from mindroom.tool_system.plugin_room_access import shared_room_ids
 
 if TYPE_CHECKING:
@@ -169,8 +176,30 @@ async def _workflow_snapshot(
 ) -> _RoomWorkflow:
     """Read the room's classifier inputs once, before searching for matching visible roots."""
     now, bot_ids, requester_ids = identities
-    facts = await asyncio.to_thread(room_thread_facts, room_id, state, context.runtime_paths, bot_ids, now)
-    bots = context.orchestrator.agent_bots.values() if context.orchestrator is not None else ()
+    orchestrator = context.orchestrator
+    candidate = orchestrator.reactive_triggers.event_sources if orchestrator is not None else None
+    event_sources = candidate if isinstance(candidate, EventSourceRegistry) else None
+    trigger_counts = await active_room_thread_trigger_counts(
+        room_id,
+        state,
+        context.config,
+        context.runtime_paths,
+        now,
+        requester_ids=requester_ids,
+        event_sources=event_sources,
+    )
+    facts = await asyncio.to_thread(
+        room_thread_facts,
+        room_id,
+        state,
+        context.runtime_paths,
+        bot_ids,
+        now,
+        requester_ids=requester_ids,
+        event_sources=event_sources,
+        active_trigger_counts=trigger_counts,
+    )
+    bots = orchestrator.agent_bots.values() if orchestrator is not None else ()
     replying = set[str | None]().union(*(bot.active_working_thread_ids_for_room(room_id) for bot in bots))
     manager = get_approval_store()
     approvals = {}

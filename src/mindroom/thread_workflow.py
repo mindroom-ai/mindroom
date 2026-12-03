@@ -5,17 +5,23 @@ Both repositories run `tests/fixtures/thread-workflow-cases.json` against their 
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.constants import ACTING_REQUESTER_KEY
+from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.event_sources import EventSourceContext, delivery_pause_reason
 from mindroom.external_triggers.store import ExternalTriggerStoreError, list_active_external_triggers_readonly
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import bundled_replacement_candidates
 from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
+from mindroom.matrix.room_reconciliation import room_state_snapshot_from_events
 from mindroom.matrix.state import resolve_room_id
+from mindroom.reactive_triggers.management import can_view_reactive_trigger
+from mindroom.reactive_triggers.models import ReactiveTriggerRecord
 from mindroom.reactive_triggers.store import ReactiveTriggerStoreError, list_active_reactive_triggers_readonly
 from mindroom.scheduling.tasks import task_records
 from mindroom.thread_tags import (
@@ -33,9 +39,10 @@ if TYPE_CHECKING:
 
     import nio
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.external_triggers.store import ExternalTriggerRecord
-    from mindroom.reactive_triggers.models import ReactiveTriggerRecord
+    from mindroom.event_sources import EventSourceRegistry
+    from mindroom.reactive_triggers.management import TriggerRecord
     from mindroom.thread_tags import ThreadTagRecord
 
 logger = get_logger(__name__)
@@ -127,8 +134,15 @@ def _published_jobs(events: list[dict[str, Any]], bot_ids: Collection[str]) -> l
     ]
 
 
-def _active_trigger_counts(room_id: str, runtime_paths: RuntimePaths, now: int) -> Counter[str]:
-    """Count active delivery targets, not the threads a trigger watches."""
+def _visible_active_room_triggers(
+    room_id: str,
+    runtime_paths: RuntimePaths,
+    now: int,
+    *,
+    requester_ids: Collection[str] = (),
+    event_sources: EventSourceRegistry | None = None,
+) -> list[tuple[str, TriggerRecord]]:
+    """Find visible, active delivery targets, not the threads a trigger watches."""
     # Reactive deadlines can be fractional seconds; external ones are always integers.
     try:
         reactive = list_active_reactive_triggers_readonly(runtime_paths, now=now / 1000.0)
@@ -140,26 +154,77 @@ def _active_trigger_counts(room_id: str, runtime_paths: RuntimePaths, now: int) 
     except (ExternalTriggerStoreError, OSError):
         logger.warning("thread_workflow_external_triggers_unreadable", room_id=room_id, exc_info=True)
         external = []
-    records: list[ReactiveTriggerRecord | ExternalTriggerRecord] = [*reactive, *external]
-    return Counter(
-        thread_id
+    records: list[TriggerRecord] = [
+        record for record in reactive if can_view_reactive_trigger(record, requester_ids, event_sources=event_sources)
+    ]
+    records.extend(external)
+    return [
+        (thread_id, record)
         for record in records
         if not (target := record.target).new_thread
         and isinstance(thread_id := target.thread_id, str)
         and thread_id
         and thread_id != "origin"
         and resolve_room_id(target.room_id, runtime_paths) == room_id
+    ]
+
+
+async def active_room_thread_trigger_counts(
+    room_id: str,
+    state: nio.RoomGetStateResponse,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    now: int,
+    *,
+    requester_ids: Collection[str] = (),
+    event_sources: EventSourceRegistry | None = None,
+) -> Counter[str]:
+    """Count visible triggers, checking registered sources for pauses only for their owners."""
+    triggers = await asyncio.to_thread(
+        _visible_active_room_triggers,
+        room_id,
+        runtime_paths,
+        now,
+        requester_ids=requester_ids,
+        event_sources=event_sources,
     )
+    if event_sources is None:
+        return Counter(thread_id for thread_id, _record in triggers)
+
+    counts: Counter[str] = Counter()
+    credentials_manager = None
+    target_room_state = None
+    for thread_id, record in triggers:
+        if (
+            isinstance(record, ReactiveTriggerRecord)
+            and record.owner_user_id in requester_ids
+            and (registered := event_sources.for_rule(record)) is not None
+        ):
+            if credentials_manager is None:
+                target_room_state = room_state_snapshot_from_events(room_id, state.events)
+                credentials_manager = await asyncio.to_thread(get_runtime_credentials_manager, runtime_paths)
+            ctx = EventSourceContext(
+                owner_user_id=record.owner_user_id,
+                config=config,
+                runtime_paths=runtime_paths,
+                target_room_id=room_id,
+                target_agent=record.target.agent,
+                target_room_state=target_room_state,
+                credentials_manager=credentials_manager,
+            )
+            if await delivery_pause_reason(registered, ctx, record) is not None:
+                continue
+        counts[thread_id] += 1
+    return counts
 
 
-def room_thread_facts(
+def _room_state_facts(
     room_id: str,
     state: nio.RoomGetStateResponse,
     runtime_paths: RuntimePaths,
     bot_ids: Collection[str],
     now: int,
-) -> dict[str, dict[str, Any]]:
-    """Read classifier inputs from room state and local trigger stores; bad records are skipped."""
+) -> defaultdict[str, dict[str, Any]]:
     events = [event for event in state.events if isinstance(event, dict)]
     facts: defaultdict[str, dict[str, Any]] = defaultdict(dict)
     # As the client: a pinned root is not resolved, whatever its tag says.
@@ -191,8 +256,34 @@ def room_thread_facts(
         facts[thread_id]["scheduled_task_count"] = len(times)
         if None not in times:
             facts[thread_id]["next_scheduled_ts"] = min(time for time in times if time is not None)
-    for thread_id, count in _active_trigger_counts(room_id, runtime_paths, now).items():
-        facts[thread_id]["active_trigger_count"] = count
+    return facts
+
+
+def room_thread_facts(
+    room_id: str,
+    state: nio.RoomGetStateResponse,
+    runtime_paths: RuntimePaths,
+    bot_ids: Collection[str],
+    now: int,
+    *,
+    requester_ids: Collection[str] = (),
+    event_sources: EventSourceRegistry | None = None,
+    active_trigger_counts: Mapping[str, int] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Read classifier inputs, reusing pause-aware trigger counts when supplied."""
+    facts = _room_state_facts(room_id, state, runtime_paths, bot_ids, now)
+    if active_trigger_counts is None:
+        triggers = _visible_active_room_triggers(
+            room_id,
+            runtime_paths,
+            now,
+            requester_ids=requester_ids,
+            event_sources=event_sources,
+        )
+        active_trigger_counts = Counter(thread_id for thread_id, _record in triggers)
+    for thread_id, count in active_trigger_counts.items():
+        if count > 0:
+            facts[thread_id]["active_trigger_count"] = count
     return dict(facts)
 
 

@@ -11,7 +11,12 @@ from mindroom.external_triggers.store import (
     ExternalTriggerTarget,
     public_key_fingerprint,
 )
-from mindroom.reactive_triggers.models import ReactiveTriggerRecord, RoomMessageSourceSpec, TriggerTargetSpec
+from mindroom.reactive_triggers.models import (
+    ExternalEventSourceSpec,
+    ReactiveTriggerRecord,
+    RoomMessageSourceSpec,
+    TriggerTargetSpec,
+)
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
@@ -47,6 +52,31 @@ def reactive_room_trigger(
         enabled=enabled,
         disabled_reason=disabled_reason,
         expires_at=expires_at,
+        created_at=1.0,
+        updated_at=1.0,
+    )
+
+
+def registered_room_trigger(
+    trigger_id: str,
+    source_id: str,
+    room_id: str,
+    thread_id: str,
+    *,
+    owner_user_id: str,
+    private_room_only: bool = False,
+) -> ReactiveTriggerRecord:
+    """Build a fixed-thread rule for a registered event source."""
+    return ReactiveTriggerRecord(
+        trigger_id=trigger_id,
+        owner_user_id=owner_user_id,
+        source=ExternalEventSourceSpec(
+            source_id=source_id,
+            source_origin="registered",
+            kind="message",
+            private_room_only=private_room_only,
+        ),
+        target=TriggerTargetSpec(room_id=room_id, thread_id=thread_id, agent="general", prompt="Go"),
         created_at=1.0,
         updated_at=1.0,
     )

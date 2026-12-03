@@ -30,6 +30,7 @@ from mindroom.custom_tools.matrix_room import MatrixRoomTools
 from mindroom.custom_tools.matrix_room_threads import _check_questions, _extra_page_budgets, _RoomWorkflow
 from mindroom.event_journal import approval_signals
 from mindroom.event_journal.approval_signals import PausedReply
+from mindroom.event_sources import EventSourceAccessDenial, EventSourceRegistry
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.matrix import room_thread_reads
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse, ResolvedVisibleMessage, latest_visible_sources
@@ -54,9 +55,15 @@ from tests.conftest import (
     serve_media_from_download,
     test_runtime_paths,
 )
+from tests.event_source_fakes import FakeEventSource
 from tests.response_runner_helpers import _bot
 from tests.scheduling_helpers import persist_schedule_writer
-from tests.trigger_store_helpers import external_room_trigger, reactive_room_trigger, save_external_triggers
+from tests.trigger_store_helpers import (
+    external_room_trigger,
+    reactive_room_trigger,
+    registered_room_trigger,
+    save_external_triggers,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -1923,6 +1930,40 @@ async def test_threads_workflow_uses_persisted_reactive_and_external_triggers() 
         "$disabled": ("needs_you", "your_turn"),
         "$expired": ("needs_you", "your_turn"),
     }
+
+
+@pytest.mark.asyncio
+async def test_threads_workflow_respects_registered_trigger_visibility_and_pauses() -> None:
+    """Private triggers affect only the owner, and a pause affects only viewers allowed to see it."""
+    owner, other = "@user:localhost", "@other:localhost"
+    members = [
+        {"type": "m.room.member", "state_key": user, "sender": user, "content": {"membership": "join"}}
+        for user in (owner, other)
+    ]
+    ctx = _workflow_context([_ROOM_MODE_STATE, *members])
+    registry = EventSourceRegistry(lambda: ctx.config, AsyncMock())
+    private = FakeEventSource("private", private_room_only=True)
+    paused = FakeEventSource("paused", delivery_decision=EventSourceAccessDenial(reason="account changed"))
+    store = ReactiveTriggerStore(ctx.runtime_paths)
+    for source in (private, paused):
+        registry.register(source)
+        name = source.source_id
+        store.create_trigger(registered_room_trigger(name, name, ctx.room_id, f"${name}", owner_user_id=owner))
+    assert ctx.orchestrator is not None
+    ctx.orchestrator.reactive_triggers.event_sources = registry
+    roots = [_thread_event("$private"), _thread_event("$paused")]
+    _serve_workflow_pages(ctx, {(ctx.room_id, None): (roots, None)})
+
+    async def labels(requester_id: str) -> dict[str, tuple[str, str | None]]:
+        with tool_runtime_context(replace(ctx, requester_id=requester_id)):
+            payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", workflow="all"))
+        return {row["thread_id"]: (row["workflow"], row.get("why")) for row in payload["threads"]}
+
+    assert await labels(owner) == {"$private": ("later", None), "$paused": ("needs_you", "your_turn")}
+    assert await labels(other) == {"$private": ("needs_you", "your_turn"), "$paused": ("later", None)}
+    assert [call.owner_user_id for call in private.delivery_contexts + paused.delivery_contexts] == [owner, owner]
+    assert ctx.client.room_get_state.await_count == 2
+    ctx.client.room_get_state_event.assert_not_awaited()
 
 
 @pytest.mark.asyncio

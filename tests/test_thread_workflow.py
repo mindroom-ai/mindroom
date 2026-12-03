@@ -7,11 +7,14 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import nio
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.config.main import Config
+from mindroom.event_sources import EventSourceRegistry
 from mindroom.external_triggers.store import ExternalTriggerStore
 from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
 from mindroom.matrix.state import MatrixState
@@ -20,13 +23,20 @@ from mindroom.scheduling.tasks import CronSchedule, ScheduledWorkflow
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.thread_workflow import (
     _classify_thread_workflow,
+    active_room_thread_trigger_counts,
     latest_reply_question_ts,
     room_thread_facts,
     thread_workflow,
 )
+from tests.event_source_fakes import FakeEventSource, owner_only_room_check
 from tests.matrix_state_helpers import save_matrix_state
 from tests.scheduling_helpers import SCHEDULE_WRITER_ID, schedule_runtime_paths, scheduled_task_state_event
-from tests.trigger_store_helpers import external_room_trigger, reactive_room_trigger, save_external_triggers
+from tests.trigger_store_helpers import (
+    external_room_trigger,
+    reactive_room_trigger,
+    registered_room_trigger,
+    save_external_triggers,
+)
 
 _CASES = json.loads(
     (Path(__file__).parent / "fixtures" / "thread-workflow-cases.json").read_text(encoding="utf-8"),
@@ -245,6 +255,90 @@ def test_room_thread_facts_does_not_create_missing_trigger_stores(tmp_path: Path
     (root / "external_triggers").mkdir(parents=True)
     assert room_thread_facts(room_id, state, paths, set(), _NOW) == {}
     assert list((root / "external_triggers").iterdir()) == []
+
+
+def test_room_thread_facts_hides_private_registered_triggers_from_other_members(tmp_path: Path) -> None:
+    """Persisted and current source privacy both protect the trigger's workflow effect."""
+    room_id, owner, other = "!test:server", "@user:server", "@other:server"
+    state = nio.RoomGetStateResponse(events=[_member(owner), _member(other)], room_id=room_id)
+    paths = schedule_runtime_paths(tmp_path)
+    config = Config()
+    registry = EventSourceRegistry(lambda: config, AsyncMock())
+    registry.register(FakeEventSource("public"))
+    registry.register(FakeEventSource("private", private_room_only=True))
+    store = ReactiveTriggerStore(paths)
+    for trigger_id, source_id, private in (
+        ("public", "public", False),
+        ("stored_private", "public", True),
+        ("registry_private", "private", False),
+    ):
+        store.create_trigger(
+            registered_room_trigger(
+                trigger_id,
+                source_id,
+                room_id,
+                f"${trigger_id}",
+                owner_user_id=owner,
+                private_room_only=private,
+            ),
+        )
+
+    assert room_thread_facts(room_id, state, paths, set(), _NOW) == {}
+    owner_facts = room_thread_facts(room_id, state, paths, set(), _NOW, requester_ids={owner}, event_sources=registry)
+    other_facts = room_thread_facts(room_id, state, paths, set(), _NOW, requester_ids={other}, event_sources=registry)
+    assert owner_facts == {
+        f"${tid}": {"active_trigger_count": 1} for tid in ("public", "stored_private", "registry_private")
+    }
+    assert other_facts == {"$public": {"active_trigger_count": 1}}
+    assert thread_workflow(owner_facts["$stored_private"], now=_NOW, replying=False) == {"workflow": "later"}
+    assert thread_workflow(other_facts.get("$stored_private", {}), now=_NOW, replying=False) == {
+        "workflow": "needs_you",
+        "why": "your_turn",
+    }
+
+
+@pytest.mark.asyncio
+async def test_paused_registered_trigger_is_not_counted_for_owner(tmp_path: Path) -> None:
+    """An owner-only access check uses room state, and an empty result must not fall back to the stores."""
+    room_id, owner, other = "!test:server", "@user:server", "@other:server"
+    state = nio.RoomGetStateResponse(events=[_member(owner), _member(other)], room_id=room_id)
+    paths = schedule_runtime_paths(tmp_path)
+    config = Config()
+    registry = EventSourceRegistry(lambda: config, AsyncMock())
+    source = FakeEventSource("paused", delivery_check=owner_only_room_check)
+    registry.register(source)
+    rule = registered_room_trigger("paused", "paused", room_id, "$t", owner_user_id=owner)
+    ReactiveTriggerStore(paths).create_trigger(rule)
+
+    counts = await active_room_thread_trigger_counts(
+        room_id,
+        state,
+        config,
+        paths,
+        _NOW,
+        requester_ids={owner},
+        event_sources=registry,
+    )
+    assert counts == {}
+    (ctx,) = source.delivery_contexts
+    assert ctx.target_room_id == room_id
+    assert ctx.target_agent == "general"
+    assert ctx.target_room_state is not None
+    assert ctx.target_room_state.present_user_ids() == {owner, other}
+    assert ctx.credentials_manager is not None
+    assert (
+        room_thread_facts(
+            room_id,
+            state,
+            paths,
+            set(),
+            _NOW,
+            requester_ids={owner},
+            event_sources=registry,
+            active_trigger_counts=counts,
+        )
+        == {}
+    )
 
 
 @pytest.mark.parametrize("corrupt_store", ["reactive", "external"])
