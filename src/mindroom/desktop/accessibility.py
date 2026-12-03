@@ -49,8 +49,6 @@ class _RunningApplication(Protocol):
 
     def activationPolicy(self) -> int: ...  # noqa: N802
 
-    def activateWithOptions_(self, options: int) -> bool: ...  # noqa: N802
-
 
 class _Workspace(Protocol):
     def runningApplications(self) -> list[_RunningApplication]: ...  # noqa: N802
@@ -91,10 +89,8 @@ _LAUNCH_WINDOW_BACKOFF_SECONDS = (0.05, 0.1, 0.15, 0.2)
 _LAUNCH_WINDOW_TIMEOUT_SECONDS = 3.0
 _MAX_MENU_BAR_DEPTH = 5
 _MAX_MENU_BAR_ITEMS = 400
-_MENU_ACTIVATION_TIMEOUT_SECONDS = 0.25
-_ACTIVATED_MENU_SETTLE_SECONDS = 0.05
 _FOCUS_BEFORE_SET_ROLES = frozenset({"AXComboBox", "AXSearchField", "AXTextField"})
-_TEXT_CLICK_FALLBACK_ROLES = frozenset({"AXComboBox", "AXSearchField", "AXTextArea", "AXTextField"})
+_TEXT_FIELD_ROLES = frozenset({"AXComboBox", "AXSearchField", "AXTextArea", "AXTextField"})
 _AX_SCROLL_PAGE_ACTIONS: dict[str, str] = {
     "up": "AXScrollUpByPage",
     "down": "AXScrollDownByPage",
@@ -450,6 +446,7 @@ class KeyboardTarget:
     element_reference: object | None = None
     recipient_focus_guard: Callable[[int], None] | None = None
     preflight_guard: Callable[[], None] | None = None
+    read_editor_value: Callable[[], tuple[object, str] | None] | None = None
     _progress: _KeyboardInputProgress = field(default_factory=_KeyboardInputProgress, repr=False, compare=False)
 
     @property
@@ -661,7 +658,6 @@ class AccessibilityBackend(Protocol):
         *,
         target: KeyboardTarget | None = None,
         is_xpc_panel: bool = False,
-        allow_activation: bool = True,
     ) -> bool:
         """Invoke a matching enabled macOS menu item for a Command chord, returning whether it ran."""
         ...
@@ -735,7 +731,6 @@ class MacAccessibilityBackend:
     """macOS AXUIElement backend with exact app allowlisting and stale-state checks."""
 
     all_apps = False
-    _lookup_running_application: Callable[[int], _RunningApplication | None] | None = None
 
     def __init__(self, allowed_app_ids: frozenset[str], screen_size: Callable[[], tuple[int, int]]) -> None:
         import AppKit  # noqa: PLC0415
@@ -745,11 +740,6 @@ class MacAccessibilityBackend:
         self._screen_size = screen_size
         self._services: Any = ApplicationServices
         self._workspace: _Workspace = AppKit.NSWorkspace.sharedWorkspace()  # ty: ignore[missing-attribute]
-        self._lookup_running_application = getattr(
-            getattr(AppKit, "NSRunningApplication", None),
-            "runningApplicationWithProcessIdentifier_",
-            None,
-        )
         self._states: OrderedDict[str, _StoredMacState] = OrderedDict()
         self._ax_tracker = AXEnablementTracker.create()
         self._ax_enabled_pids: dict[int, object] = self._ax_tracker.enabled_pids
@@ -1253,6 +1243,7 @@ class MacAccessibilityBackend:
             allow_xpc_panel=stored.allow_xpc_panel,
             recipient_focus_guard=partial(self._require_nonsecure_recipient_focus, progress),
             preflight_guard=check_window,
+            read_editor_value=partial(self._editor_value, app_reference, window=expected_window),
             _progress=progress,
         )
 
@@ -1372,9 +1363,7 @@ class MacAccessibilityBackend:
         if _is_secure_role(element.role, element.subrole):
             msg = "Secure text fields cannot be clicked through fallback coordinates."
             raise AccessibilityError(msg)
-        clickable = _is_clickable_fallback_element(element) or (
-            allow_text_roles and element.role in _TEXT_CLICK_FALLBACK_ROLES
-        )
+        clickable = _is_clickable_fallback_element(element) or (allow_text_roles and element.role in _TEXT_FIELD_ROLES)
         if not clickable:
             msg = f"Accessibility element {element_index} does not advertise action {press_action!r}."
             raise AccessibilityError(msg)
@@ -1683,26 +1672,35 @@ class MacAccessibilityBackend:
             input_window_id=input_window_id,
             allow_xpc_panel=current.allow_xpc_panel,
             element_reference=reference,
+            read_editor_value=None
+            if app_reference is None
+            else partial(self._editor_value, app_reference, reference=reference),
             recipient_focus_guard=partial(self._require_nonsecure_recipient_focus, progress),
             _progress=progress,
         )
 
-    def _ensure_window_main_for_focus(self, current: _StoredMacState) -> object | None:
+    def _ensure_window_main_for_focus(
+        self,
+        current: _StoredMacState,
+        *,
+        before_focus: Callable[[], None] | None = None,
+    ) -> object | None:
         if current.application is None:
             return None
         pid = int(current.application.processIdentifier())
         app_reference = self._services.AXUIElementCreateApplication(pid)
-        window_reference = current.window_reference
-        if window_reference is None:
+        window = current.window_reference
+        if window is None or current.allow_xpc_panel:
             return app_reference
-        focused_window = self._copy_attribute(app_reference, self._services.kAXFocusedWindowAttribute)
-        main_window_attr = getattr(self._services, "kAXMainWindowAttribute", "AXMainWindow")
-        main_window = self._copy_attribute(app_reference, main_window_attr)
-        if window_reference not in (focused_window, main_window):
-            main_attr = getattr(self._services, "kAXMainAttribute", "AXMain")
-            self._services.AXUIElementSetAttributeValue(window_reference, main_attr, True)
+        focused_attr = self._services.kAXFocusedWindowAttribute
+        if self._copy_attribute(app_reference, focused_attr) != window:
+            if before_focus is not None:
+                before_focus()
+            # Give the app its local responder before asking AppKit to make the pinned window main.
             if current.window_id is not None:
                 macos_skylight.activate_without_raise(pid, current.window_id)
+            main_attr = getattr(self._services, "kAXMainAttribute", "AXMain")
+            self._services.AXUIElementSetAttributeValue(window, main_attr, True)
         return app_reference
 
     def _wait_for_element_focus(self, app_reference: object | None, reference: object) -> None:
@@ -1713,6 +1711,28 @@ class MacAccessibilityBackend:
             delays=_ELEMENT_FOCUS_BACKOFF_SECONDS,
             timeout_seconds=_ELEMENT_FOCUS_CONFIRM_TIMEOUT_SECONDS,
         )
+
+    def _editor_value(
+        self,
+        app_reference: object,
+        *,
+        reference: object | None = None,
+        window: object | None = None,
+    ) -> tuple[object, str] | None:
+        if (
+            window is not None
+            and self._copy_attribute(app_reference, self._services.kAXFocusedWindowAttribute) != window
+        ):
+            return None
+        focused = self._copy_attribute(app_reference, self._services.kAXFocusedUIElementAttribute)
+        if focused is None or (reference is not None and focused != reference):
+            return None
+        role = self._copy_attribute(focused, self._services.kAXRoleAttribute)
+        subrole = self._copy_attribute(focused, self._services.kAXSubroleAttribute)
+        if role not in _TEXT_FIELD_ROLES or subrole == "AXSecureTextField":
+            return None
+        value = self._copy_attribute(focused, self._services.kAXValueAttribute)
+        return (focused, value) if isinstance(value, str) else None
 
     def paste_selected_text(
         self,
@@ -1773,49 +1793,42 @@ class MacAccessibilityBackend:
         *,
         target: KeyboardTarget | None = None,
         is_xpc_panel: bool = False,
-        allow_activation: bool = True,
     ) -> bool:
-        """Invoke an AX menu equivalent, preferring the background path."""
+        """Invoke an enabled AX menu equivalent on the pinned app-local responder."""
         shortcut = _expected_menu_shortcut(keys)
         if shortcut is None or app_id == PRIMARY_SCREEN_APP_ID:
             return False
         stored = self._stored_state(app_id, state_id)
-        application = stored.application
-        if application is None:
-            return False
-        pid = int(application.processIdentifier())
-        skip_host_menu = is_xpc_panel or stored.allow_xpc_panel or (target is not None and target.allow_xpc_panel)
-        app_reference = self._services.AXUIElementCreateApplication(pid)
-        select_all = shortcut == ("A", 0)
-        needs_raise = (
-            not skip_host_menu
-            and self._copy_attribute(app_reference, self._services.kAXFocusedWindowAttribute) != stored.window_reference
+        if is_xpc_panel or stored.allow_xpc_panel or (target is not None and target.allow_xpc_panel):
+            # Sheets do not own a menu bar. Keep the AX Select All path and never invoke the host menu.
+            if shortcut != ("A", 0) or stored.application is None:
+                return False
+            app_reference = self._services.AXUIElementCreateApplication(int(stored.application.processIdentifier()))
+            return self._select_all_focused_text_via_ax(app_reference, target=target)
+        window = stored.window_reference
+        app_reference = self._ensure_window_main_for_focus(
+            stored,
+            before_focus=None if target is None else target.preflight,
         )
-        if not skip_host_menu:
-            item, disabled_item = self._find_menu_shortcut_item(app_reference, shortcut)
-            # Don't raise a sibling just to discover there's no menu equivalent. Paste and Undo can
-            # need the active responder chain even if an inactive menu exposes no usable match.
-            raise_for_menu = needs_raise and (item is not None or disabled_item is not None)
-            needs_active_menu = shortcut[0] in {"V", "Z"} or (item is None and disabled_item is not None)
-            if (
-                allow_activation
-                and not select_all
-                and (raise_for_menu or (needs_active_menu and self._frontmost_pid() != pid))
-            ):
-                return self._press_shortcut_with_activation(stored, application, app_reference, shortcut, target=target)
-            # A host menu would act on the sibling window, not the pinned window.
-            if (
-                not needs_raise
-                and item is not None
-                and self._press_pinned_menu_item(
-                    item,
-                    app_reference,
-                    stored.window_reference,
-                    target=target,
-                )
-            ):
-                return True
-        return not needs_raise and select_all and self._select_all_focused_text_via_ax(app_reference, target=target)
+        if app_reference is None or window is None:
+            msg = "The accessibility target has no pinned menu window; no shortcut was invoked."
+            raise AccessibilityError(msg)
+        self._require_shortcut_window(app_reference, window)
+        item = self._find_menu_shortcut_item(app_reference, shortcut)
+        if target is not None:
+            target()
+        self._require_shortcut_window(app_reference, window)
+        if item is None or self._copy_attribute(item, self._services.kAXEnabledAttribute) != 1:
+            msg = "No enabled accessibility menu item matches the shortcut; no shortcut was invoked."
+            raise AccessibilityError(msg)
+        error = self._services.AXUIElementPerformAction(item, self._services.kAXPressAction)
+        if error == self._services.kAXErrorSuccess:
+            return True
+        if error in self._unsupported_ax_action_errors():
+            msg = "The matching accessibility menu item does not support AXPress; no shortcut was invoked."
+            raise AccessibilityError(msg)
+        msg = f"macOS accessibility menu shortcut returned error {error}; the outcome is unknown."
+        raise AccessibilityActionOutcomeUnknownError(msg)
 
     def _frontmost_pid(self) -> int | None:
         # Both AppKit and the app's AXFrontmost can report local activation after PID-targeted input.
@@ -1827,150 +1840,10 @@ class MacAccessibilityBackend:
         frontmost = self._workspace.frontmostApplication()
         return frontmost.processIdentifier() if frontmost is not None else None
 
-    def _shortcut_restore_target(self, target_pid: int) -> _RunningApplication | None:
-        pid = self._frontmost_pid()
-        if pid is None or pid == target_pid:
-            return None
-        if self._lookup_running_application is not None:
-            app = self._lookup_running_application(pid)
-        else:
-            app = next((app for app in self._workspace.runningApplications() if app.processIdentifier() == pid), None)
-        app_id = (app.bundleIdentifier() or "").strip() if app is not None else ""
-        return app if app_id and not is_protected_system_app(app_id) else None
-
-    def _set_frontmost(self, app_reference: object) -> bool:
-        attribute = getattr(self._services, "kAXFrontmostAttribute", "AXFrontmost")
-        return (
-            self._services.AXUIElementSetAttributeValue(app_reference, attribute, True)
-            == self._services.kAXErrorSuccess
-        )
-
-    def _restore_shortcut_foreground(self, previous: _RunningApplication, target_pid: int) -> None:
-        # Do not steal focus back from a different app the user switched to in the meantime.
-        if self._frontmost_pid() != target_pid:
-            return
-        previous.activateWithOptions_(0)
-        if self._frontmost_pid() == target_pid:
-            self._set_frontmost(self._services.AXUIElementCreateApplication(previous.processIdentifier()))
-
-    def _raise_shortcut_window(self, window: object) -> None:
-        main_attr = getattr(self._services, "kAXMainAttribute", "AXMain")
-        self._services.AXUIElementSetAttributeValue(window, main_attr, True)
-        self._services.AXUIElementPerformAction(window, "AXRaise")
-
-    def _activate_shortcut_app(
-        self,
-        application: _RunningApplication,
-        app_reference: object,
-        previous_pid: int,
-    ) -> bool:
-        application.activateWithOptions_(0)
-        if self._frontmost_pid() == previous_pid:
-            self._set_frontmost(app_reference)
-        return _poll_until(
-            lambda: self._frontmost_pid() == application.processIdentifier(),
-            delays=_ELEMENT_FOCUS_BACKOFF_SECONDS,
-            timeout_seconds=_MENU_ACTIVATION_TIMEOUT_SECONDS,
-        )
-
-    def _press_shortcut_with_activation(
-        self,
-        stored: _StoredMacState,
-        application: _RunningApplication,
-        app_reference: object,
-        shortcut: tuple[str, int],
-        *,
-        target: KeyboardTarget | None,
-    ) -> bool:
-        window = stored.window_reference
-        if window is None or os_safety.is_macos_screen_locked():
-            return False
-        pid = application.processIdentifier()
-        already_frontmost = self._frontmost_pid() == pid
-        previous = None if already_frontmost else self._shortcut_restore_target(pid)
-        if not already_frontmost and previous is None:
-            return False
-        focused_attr = self._services.kAXFocusedWindowAttribute
-        previous_window = self._copy_attribute(app_reference, focused_attr)
-        if target is not None:
-            target.preflight()
-        previous_pid = pid if previous is None else previous.processIdentifier()
-        if self._frontmost_pid() != previous_pid or os_safety.is_macos_screen_locked():
-            return False
-        try:
-            if previous is not None and not self._activate_shortcut_app(application, app_reference, previous_pid):
-                return False
-            if previous_window != window and self._copy_attribute(app_reference, focused_attr) == previous_window:
-                self._raise_shortcut_window(window)
-                _poll_until(
-                    lambda: self._copy_attribute(app_reference, focused_attr) == window,
-                    delays=_ELEMENT_FOCUS_BACKOFF_SECONDS,
-                    timeout_seconds=_MENU_ACTIVATION_TIMEOUT_SECONDS,
-                )
-            return self._press_active_shortcut(app_reference, window, pid, shortcut, target=target)
-        finally:
-            if (
-                previous_window is not None
-                and previous_window != window
-                and self._frontmost_pid() == pid
-                and self._copy_attribute(app_reference, focused_attr) == window
-            ):
-                self._raise_shortcut_window(previous_window)
-            if previous is not None:
-                self._restore_shortcut_foreground(previous, pid)
-
-    def _press_active_shortcut(
-        self,
-        app_reference: object,
-        window: object,
-        pid: int,
-        shortcut: tuple[str, int],
-        *,
-        target: KeyboardTarget | None,
-    ) -> bool:
-        item, disabled_item = self._find_menu_shortcut_item(app_reference, shortcut, require_enabled=True)
-        # AXPress lets AppKit validate the exact item even if AXEnabled is still stale after activation.
-        item = item if item is not None else disabled_item
-        if item is None:
-            return False
-        if target is not None:
-            target()
-        if os_safety.is_macos_screen_locked() or self._frontmost_pid() != pid:
-            msg = "The active accessibility target window changed before invoking the shortcut."
-            raise AccessibilityWindowChangedError(msg)
-        self._require_shortcut_window(app_reference, window)
-        try:
-            return self._press_menu_item(item)
-        finally:
-            # The menu action can be queued, so let AppKit consume it while still active.
-            time.sleep(_ACTIVATED_MENU_SETTLE_SECONDS)
-
     def _require_shortcut_window(self, app_reference: object, window: object) -> None:
         if self._copy_attribute(app_reference, self._services.kAXFocusedWindowAttribute) != window:
-            msg = "The active accessibility target window changed before invoking the shortcut."
-            raise AccessibilityWindowChangedError(msg)
-
-    def _press_pinned_menu_item(
-        self,
-        item: object,
-        app_reference: object,
-        window: object,
-        *,
-        target: KeyboardTarget | None,
-    ) -> bool:
-        if target is not None:
-            target()
-        self._require_shortcut_window(app_reference, window)
-        return self._press_menu_item(item)
-
-    def _press_menu_item(self, item: object) -> bool:
-        error = self._services.AXUIElementPerformAction(item, self._services.kAXPressAction)
-        if error == self._services.kAXErrorSuccess:
-            return True
-        if error in self._unsupported_ax_action_errors():
-            return False
-        msg = f"macOS accessibility menu shortcut returned error {error}; the outcome is unknown."
-        raise AccessibilityActionOutcomeUnknownError(msg)
+            msg = "The pinned window is not the accessibility shortcut responder; no shortcut was invoked."
+            raise AccessibilityError(msg)
 
     def _create_cf_range_ax_value(self, location: int, length: int) -> object | None:
         ax_value_create = getattr(self._services, "AXValueCreate", None)
@@ -2058,17 +1931,14 @@ class MacAccessibilityBackend:
         self,
         app_reference: object,
         shortcut: tuple[str, int],
-        *,
-        require_enabled: bool = False,
-    ) -> tuple[object | None, object | None]:
+    ) -> object | None:
         menu_bar = self._copy_attribute(app_reference, getattr(self._services, "kAXMenuBarAttribute", "AXMenuBar"))
         if menu_bar is None:
-            return None, None
+            return None
         roots = self._ordered_menu_bar_roots(menu_bar)
         seen: set[object] = {menu_bar, *roots}
         stack = [(root, 1, True) for root in reversed(roots)]
         visited = 0
-        disabled_item = None
         while stack and visited < _MAX_MENU_BAR_ITEMS:
             node, depth, path_enabled = stack.pop()
             visited += 1
@@ -2076,11 +1946,13 @@ class MacAccessibilityBackend:
             if role in {"AXMenuItem", "AXMenuBarItem"}:
                 enabled = self._copy_attribute(node, self._services.kAXEnabledAttribute)
                 path_enabled = path_enabled and (enabled is None or bool(enabled))
-                if role == "AXMenuItem" and self._menu_item_matches_shortcut(node, *shortcut):
-                    if path_enabled and (not require_enabled or (isinstance(enabled, int) and enabled == 1)):
-                        return node, disabled_item
-                    if disabled_item is None and isinstance(enabled, int) and enabled == 0:
-                        disabled_item = node
+                if (
+                    role == "AXMenuItem"
+                    and path_enabled
+                    and enabled == 1
+                    and self._menu_item_matches_shortcut(node, *shortcut)
+                ):
+                    return node
             if (
                 depth < _MAX_MENU_BAR_DEPTH
                 and isinstance(children := self._copy_attribute(node, self._services.kAXChildrenAttribute), Sequence)
@@ -2090,7 +1962,7 @@ class MacAccessibilityBackend:
                     if child not in seen:
                         seen.add(child)
                         stack.append((child, depth + 1, path_enabled))
-        return None, disabled_item
+        return None
 
     def _focusable_keyboard_target(self, stored: _StoredMacState, index: int, *, typing: bool) -> object:
         if typing:
@@ -3464,10 +3336,9 @@ class ScreenshotOnlyAccessibilityBackend:
         *,
         target: KeyboardTarget | None = None,
         is_xpc_panel: bool = False,
-        allow_activation: bool = True,
     ) -> bool:
         """Report no native menu bar shortcut on screenshot-only backends."""
-        del app_id, state_id, keys, target, is_xpc_panel, allow_activation
+        del app_id, state_id, keys, target, is_xpc_panel
         return False
 
     def set_value(

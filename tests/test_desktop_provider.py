@@ -359,10 +359,8 @@ class FakeAccessibilityBackend:
         *,
         target: KeyboardTarget | None = None,
         is_xpc_panel: bool = False,
-        allow_activation: bool = True,
     ) -> bool:
         """Record menu shortcut dispatch and optionally run the target guard."""
-        del allow_activation
         self.calls.append(("perform_menu_shortcut", (app_id, state_id, tuple(keys))))
         self.menu_shortcut_xpc_flags.append(is_xpc_panel)
         if self.menu_shortcut_result and target is not None:
@@ -1756,7 +1754,8 @@ def test_macos_xpc_panel_routes_keyboard_paste_and_pointer_input_to_service_pid(
 
     provider.type_text(app_id="com.example.Editor", state_id="state-1", text="report.pdf")
     provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["command", "a"])
-    provider.paste(app_id="com.example.Editor", state_id="state-1", text="report.pdf")
+    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="Could not verify"):
+        provider.paste(app_id="com.example.Editor", state_id="state-1", text="report.pdf")
     provider.click(app_id="com.example.Editor", state_id="state-1", x=500, y=500, button="left")
     provider.hover(app_id="com.example.Editor", state_id="state-1", x=500, y=500)
     provider.drag(app_id="com.example.Editor", state_id="state-1", start_x=100, start_y=100, end_x=500, end_y=500)
@@ -1978,7 +1977,8 @@ def test_macos_in_process_host_sheet_including_overhang_routes_to_host(
 
     provider.type_text(app_id="com.example.Editor", state_id="state-1", text="hi")
     provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["command", "a"])
-    provider.paste(app_id="com.example.Editor", state_id="state-1", text="hi")
+    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="Could not verify"):
+        provider.paste(app_id="com.example.Editor", state_id="state-1", text="hi")
     provider.type_text(app_id="com.example.Editor", state_id="state-1", text="hi", element_index=1)
     provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["return"], element_index=1)
     provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)

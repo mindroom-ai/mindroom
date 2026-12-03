@@ -36,7 +36,6 @@ from mindroom.desktop.accessibility import (
     matches_wait_condition,
     state_fingerprint,
 )
-from mindroom.desktop.os_safety import UserInterruptedError
 from mindroom.desktop.provider import PyAutoGuiDesktopProvider
 
 
@@ -90,9 +89,7 @@ class FakeRunningApplication:
         self.bundle_url = bundle_url
         self.launch_date = launch_date
         self.unhide_calls = 0
-        self.activation_hook: Callable[[], None] | None = None
         self.activation_options: list[int] = []
-        self.activate_returns = True
 
     def bundleIdentifier(self) -> str:
         return self.bundle_id
@@ -125,9 +122,7 @@ class FakeRunningApplication:
 
     def activateWithOptions_(self, options: int) -> bool:
         self.activation_options.append(options)
-        if self.activation_hook is not None:
-            self.activation_hook()
-        return self.activate_returns
+        return False
 
 
 class FakeWorkspace:
@@ -231,8 +226,6 @@ class FakeMacServices:
         self.app_attribute_calls: list[tuple[tuple[str, int], str, object]] = []
         self.app_attribute_errors: dict[str, int] = {}
         self.frontmost_calls: list[tuple[str, int]] = []
-        self.frontmost_error = 0
-        self.frontmost_hook: Callable[[], None] | None = None
 
     @staticmethod
     def AXIsProcessTrusted() -> bool:
@@ -287,9 +280,7 @@ class FakeMacServices:
             self.app_attribute_calls.append((reference, attribute, value))
             if attribute == self.kAXFrontmostAttribute:
                 self.frontmost_calls.append(reference)
-                if self.frontmost_hook is not None:
-                    self.frontmost_hook()
-                return self.frontmost_error
+                return 0
             return self.app_attribute_errors.get(attribute, 0)
         if self.apply_value_updates:
             self.attributes[reference][attribute] = value
@@ -3341,7 +3332,7 @@ def _fake_clock(monkeypatch: pytest.MonkeyPatch, start: float) -> list[float]:
 def test_prepare_focused_element_keyboard_makes_non_main_window_main_and_polls_focus(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Focusing an element in a non-main background window sets AXMain, activates without raise, and polls focus."""
+    """The local focus record must precede AXMain; a successful AXFocused write alone is not enough."""
     sleeps = _fake_clock(monkeypatch, 10.0)
 
     backend, services, _ = _fake_mac_backend()
@@ -3372,7 +3363,9 @@ def test_prepare_focused_element_keyboard_makes_non_main_window_main_and_polls_f
 
     def set_attr(reference: object, attribute: str, value: object) -> int:
         if attribute == "AXMain" and value is True:
+            assert activations == [(42, 202)]
             main_set.append(reference)
+            services.window = "window-2"
             services.attributes[("app", 42)]["AXMainWindow"] = reference
             return 0
         if attribute == services.kAXFocusedAttribute and value is True:
@@ -3419,10 +3412,10 @@ def test_prepare_focused_element_keyboard_makes_non_main_window_main_and_polls_f
     assert round(sum(sleeps), 4) == 0.1
 
 
-def test_mac_perform_menu_shortcut_matches_modifiers_skips_disabled_guards_and_falls_back(
+def test_mac_perform_menu_shortcut_matches_enabled_items_and_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AXMenuBar dispatch matches exact character/modifiers, skips disabled items, guards, and falls back."""
+    """Match the exact modifiers and refuse missing, disabled or unsupported menu items without sending keys."""
     backend, services, _ = _fake_mac_backend()
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     services.attributes[("app", 42)] = {"AXMenuBar": "menubar"}
@@ -3469,7 +3462,7 @@ def test_mac_perform_menu_shortcut_matches_modifiers_skips_disabled_guards_and_f
             },
             "find-sub": {"role": "AXMenuItem", "title": "Find", "children": UserList(["find-menu"])},
             "find-menu": {"role": "AXMenu", "children": UserList(["find-item"])},
-            "find-item": {"role": "AXMenuItem", "title": "Find...", "AXMenuItemCmdChar": "F"},
+            "find-item": {"role": "AXMenuItem", "title": "Find...", "AXMenuItemCmdChar": "F", "enabled": True},
         },
     )
     state = backend.get_app_state("com.example.Editor")
@@ -3491,10 +3484,13 @@ def test_mac_perform_menu_shortcut_matches_modifiers_skips_disabled_guards_and_f
     ]
     assert len(guarded) == 4
 
-    # Disabled item, virtual-key item, missing item, and non-command chords return False for fallback.
+    # Menu-backed chords never fall back to raw key events when the item is disabled or missing.
     services.performed_actions.clear()
-    for chord in (("command", "x"), ("command", "a"), ("command", "c"), ("enter",), ("shift", "left")):
-        assert backend.perform_menu_shortcut("com.example.Editor", state.state_id, chord, target=target) is False
+    for chord in (("command", "x"), ("command", "a"), ("command", "c")):
+        with pytest.raises(AccessibilityError, match="No enabled accessibility menu item"):
+            backend.perform_menu_shortcut(state.app_id, state.state_id, chord, target=target)
+    for chord in (("enter",), ("shift", "left")):
+        assert backend.perform_menu_shortcut(state.app_id, state.state_id, chord, target=target) is False
     assert services.performed_actions == []
 
     # Failing guard before AXPress propagates and never presses the menu item.
@@ -3513,301 +3509,30 @@ def test_mac_perform_menu_shortcut_matches_modifiers_skips_disabled_guards_and_f
     assert services.performed_actions == []
     backend._states[state.state_id].allow_xpc_panel = False
 
-    # Unsupported/not-implemented AXPress falls back (False); uncertain errors (e.g. kAXErrorCannotComplete) raise.
+    # An unsupported AXPress is a definite failure; CannotComplete is uncertain.
     monkeypatch.setattr(services, "AXUIElementPerformAction", lambda _ref, _action: -25206)
-    assert backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "z"), target=target) is False
+    with pytest.raises(AccessibilityError, match="does not support AXPress"):
+        backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "z"), target=target)
     monkeypatch.setattr(services, "AXUIElementPerformAction", lambda _ref, _action: -25204)
     with pytest.raises(AccessibilityActionOutcomeUnknownError, match="outcome is unknown"):
         backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "z"), target=target)
-    services.attributes[("app", 42)] = {}
-    assert backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "z"), target=target) is False
 
 
-@pytest.mark.parametrize(
-    ("mode", "expected_activations", "expected_press"),
-    [
-        ("enabled-after-activation", [42, 7], True),
-        ("still-disabled", [42, 7], True),
-        ("already-active", [], False),
-        ("no-matching-item", [], False),
-        ("select-all", [], False),
-        ("xpc", [], False),
-        ("activation-opt-out", [], False),
-        ("interrupted-before", [], False),
-        ("interrupted-after", [42, 7], False),
-        ("user-switched", [42], True),
-    ],
-)
-def test_mac_menu_shortcut_activates_only_for_disabled_match_and_restores_foreground(
-    monkeypatch: pytest.MonkeyPatch,
-    mode: str,
-    expected_activations: list[int],
-    expected_press: bool,
-) -> None:
-    """Model an inactive native menu whose enabled state is not validated until activation."""
-    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
-    backend, services, workspace = _fake_mac_backend()
-    application = workspace.applications[0]
-    application.active = mode == "already-active"
-    previous = FakeRunningApplication(pid=7, active=not application.active, bundle_id="com.example.Previous")
-    other = FakeRunningApplication(pid=8, active=False, bundle_id="com.example.Other")
-    workspace.applications.extend([previous, other])
-    services.attributes.update(
-        {
-            ("app", 42): {"AXMenuBar": "menubar"},
-            "menubar": {"role": "AXMenuBar", "children": ["file-bar"]},
-            "file-bar": {"role": "AXMenuBarItem", "enabled": False, "children": ["file-menu"]},
-            "file-menu": {"role": "AXMenu", "children": ["menu-item"]},
-            "menu-item": {
-                "role": "AXMenuItem",
-                "AXMenuItemCmdChar": "A" if mode == "select-all" else "S",
-                "enabled": False,
-            },
-        },
-    )
-    activations: list[int] = []
-
-    def activate(app: FakeRunningApplication) -> None:
-        activations.append(app.pid)
-        for running in workspace.applications:
-            running.active = running is app
-        if app is application and mode != "still-disabled":
-            services.attributes["file-bar"]["enabled"] = True
-            services.attributes["menu-item"]["enabled"] = True
-
-    application.activation_hook = lambda: activate(application)
-    previous.activation_hook = lambda: activate(previous)
+def test_mac_menu_rechecks_enabled_and_pinned_responder_before_press() -> None:
+    """A menu item or window can change during the final delivery guard."""
+    backend, services, _ = _fake_mac_backend()
+    services.attributes[("app", 42)] = {"AXMenuBar": "menu"}
+    services.attributes["menu"] = {"children": ["save"]}
+    services.attributes["save"] = {"role": "AXMenuItem", "AXMenuItemCmdChar": "S", "enabled": True}
     state = backend.get_app_state("com.example.Editor")
-
-    def check() -> None:
-        if mode == "interrupted-before" or (mode == "interrupted-after" and application.isActive()):
-            raise UserInterruptedError(input_sent=False)
-
-    def on_settle(_delay: float) -> None:
-        assert application.isActive()
-        assert services.performed_actions == [("menu-item", "AXPress")]
-        if mode == "user-switched":
-            other.active, application.active = True, False
-
-    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", on_settle)
-    target = KeyboardTarget(guard=check, process_id=42, window=state.window)
-    key = {"no-matching-item": "f", "select-all": "a"}.get(mode, "s")
-
-    def press() -> bool:
-        return backend.perform_menu_shortcut(
-            state.app_id,
-            state.state_id,
-            ("command", key),
-            target=target,
-            is_xpc_panel=mode == "xpc",
-            allow_activation=mode != "activation-opt-out",
-        )
-
-    if mode.startswith("interrupted-"):
-        with pytest.raises(UserInterruptedError) as error:
-            press()
-        assert not error.value.input_sent
-    else:
-        assert press() is expected_press
-    assert activations == expected_activations
-    assert bool(services.performed_actions) is expected_press
-    expected_frontmost = {"user-switched": other, "already-active": application}.get(mode, previous)
-    assert workspace.frontmostApplication() is expected_frontmost
-
-
-@pytest.fixture
-def stale_appkit_menu() -> tuple[MacAccessibilityBackend, FakeMacServices, FakeWorkspace]:
-    """Menu and AppKit apps whose cached state stays unchanged through live focus transitions."""
-    backend, services, workspace = _fake_mac_backend()
-    application = workspace.applications[0]
-    application.active = False
-    previous = FakeRunningApplication(pid=7, bundle_id="com.example.Previous")
-    protected = FakeRunningApplication(pid=8, active=False, bundle_id="com.apple.SecurityAgent")
-    other = FakeRunningApplication(pid=9, active=False, bundle_id="com.example.Other")
-    workspace.applications.extend([previous, protected, other])
-    services.attributes.update(
-        {
-            ("app", 42): {"AXMenuBar": "menubar"},
-            "menubar": {"role": "AXMenuBar", "children": ["file-bar"]},
-            "file-bar": {"role": "AXMenuBarItem", "enabled": False, "children": ["file-menu"]},
-            "file-menu": {"role": "AXMenu", "children": ["save"]},
-            "save": {"role": "AXMenuItem", "AXMenuItemCmdChar": "S", "enabled": False},
-            "save-enabled": {"role": "AXMenuItem", "AXMenuItemCmdChar": "S", "enabled": True},
-        },
-    )
-    return backend, services, workspace
-
-
-def _check_live_menu_press(
-    monkeypatch: pytest.MonkeyPatch,
-    services: FakeMacServices,
-    guarded: list[int | None],
-) -> None:
-    record_action = services.AXUIElementPerformAction
-
-    def press_item(item: object, action: str) -> int:
-        assert services.attributes[("app", 42)]["frontmost"] == 1
-        assert services.window == "window-1"
-        assert guarded == [7, 42]
-        return record_action(item, action)
-
-    monkeypatch.setattr(services, "AXUIElementPerformAction", press_item)
-
-
-@pytest.mark.parametrize(
-    ("mode", "expected_activations", "expected_item"),
-    [
-        ("lazy-save", [42, 7], "save"),
-        ("enabled-paste", [42, 7], "save"),
-        ("dynamic-undo", [42, 7], "save"),
-        ("prefer-enabled", [42, 7], "save-enabled"),
-        ("user-switched", [42], "save"),
-        ("ax-fallback", [42, 7], "save"),
-        ("already-frontmost", [], None),
-        ("target-pid", [], None),
-        ("protected", [], None),
-        ("unresolved", [], None),
-        ("missing-live-focus", [], None),
-        ("locked", [], None),
-        ("wrong-window", [42, 7], None),
-    ],
-)
-def test_mac_menu_shortcut_uses_live_focus_with_stale_appkit(  # noqa: C901, PLR0915
-    monkeypatch: pytest.MonkeyPatch,
-    stale_appkit_menu: tuple[MacAccessibilityBackend, FakeMacServices, FakeWorkspace],
-    mode: str,
-    expected_activations: list[int],
-    expected_item: str | None,
-) -> None:
-    """Activation and lazy menu validation must work without pumping the AppKit RunLoop."""
-    backend, services, workspace = stale_appkit_menu
-    application, previous, _, other = workspace.applications
-    live_pid: int | None = None
-
-    def move_focus(pid: int | None) -> None:
-        nonlocal live_pid
-        live_pid = pid
-        services.attributes["system-wide"] = {"AXFocusedApplication": ("app", pid)} if pid is not None else {}
-        services.attributes[("app", 42)]["frontmost"] = int(pid == 42 and mode != "target-pid")
-
-    initial_pid = {
-        "already-frontmost": 42,
-        "target-pid": 42,
-        "protected": 8,
-        "unresolved": 99,
-        "missing-live-focus": None,
-    }.get(mode, 7)
-    move_focus(initial_pid)
-    if mode in {"enabled-paste", "dynamic-undo"}:
-        # Simulate stale local AXFrontmost after typing into a background app.
-        services.attributes[("app", 42)]["frontmost"] = 1
-        services.attributes["file-bar"]["enabled"] = True
-        services.attributes["save"].update(
-            AXMenuItemCmdChar="V" if mode == "enabled-paste" else "Z",
-            title="Paste" if mode == "enabled-paste" else "Undo Typing",
-            enabled=mode == "enabled-paste",
-        )
-    monkeypatch.setattr(services, "AXUIElementCreateSystemWide", lambda: "system-wide", raising=False)
-    monkeypatch.setattr(services, "AXUIElementGetPid", lambda ref, _: (0, ref[1]), raising=False)
-    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: mode == "locked")
-    activations: list[int] = []
-
-    def activate(pid: int) -> None:
-        activations.append(pid)
-        if mode != "ax-fallback":
-            move_focus(pid)
-        if pid == 42 and mode == "wrong-window":
-            services.window = "window-2"
-        if pid == 42 and mode == "prefer-enabled":
-            services.attributes["file-bar"]["enabled"] = True
-            services.attributes["file-menu"]["children"] = ["save", "save-enabled"]
-
-    application.activation_hook = lambda: activate(42)
-    application.activate_returns = mode != "ax-fallback"
-    previous.activation_hook = lambda: activate(7)
-    services.frontmost_hook = lambda: move_focus(services.frontmost_calls[-1][1])
-    state = backend.get_app_state("com.example.Editor")
-    guarded: list[int | None] = []
-    target = KeyboardTarget(guard=lambda: guarded.append(live_pid), process_id=42, window=state.window)
-    _check_live_menu_press(monkeypatch, services, guarded)
-
-    def on_settle(_delay: float) -> None:
-        assert services.performed_actions == [(expected_item, "AXPress")]
-        assert live_pid == 42
-        if mode == "user-switched":
-            move_focus(other.pid)
-
-    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", on_settle)
-
-    def press() -> bool:
-        key = {"enabled-paste": "v", "dynamic-undo": "z"}.get(mode, "s")
-        return backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", key), target=target)
-
-    if mode == "wrong-window":
-        with pytest.raises(AccessibilityWindowChangedError, match="target window changed"):
-            press()
-    else:
-        assert press() is (expected_item is not None)
-    assert activations == expected_activations
-    assert services.performed_actions == ([] if expected_item is None else [(expected_item, "AXPress")])
-    assert services.frontmost_calls == ([("app", 42), ("app", 7)] if mode == "ax-fallback" else [])
-    assert live_pid == (other.pid if mode == "user-switched" else initial_pid)
-    assert not application.isActive()
-    assert workspace.frontmostApplication() is previous
-
-
-@pytest.mark.parametrize("key", ["f", "v"], ids=["find-skips-activation", "paste-allows-late-lookup"])
-def test_mac_missing_menu_shortcut_falls_back_to_pinned_sibling(
-    monkeypatch: pytest.MonkeyPatch,
-    stale_appkit_menu: tuple[MacAccessibilityBackend, FakeMacServices, FakeWorkspace],
-    key: str,
-) -> None:
-    """Without a menu match, PID-targeted input still works when AXRaise cannot focus the pinned window."""
-    backend, services, workspace = stale_appkit_menu
-    app, previous, *_ = workspace.applications
-    services.windows = ["window-1", "window-2"]
-    window_ids = {"window-1": 101, "window-2": 202}
-
-    def activate(application: FakeRunningApplication) -> None:
-        app.active = application is app
-        previous.active = application is previous
-
-    app.activation_hook = lambda: activate(app)
-    previous.activation_hook = lambda: activate(previous)
-    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
-    monkeypatch.setattr("mindroom.desktop.accessibility._MENU_ACTIVATION_TIMEOUT_SECONDS", 0)
-    monkeypatch.setattr("mindroom.desktop.accessibility.macos_skylight.ax_window_id", lambda ref: window_ids.get(ref))
-    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
-    monkeypatch.setattr(
-        "mindroom.desktop.provider._macos_window_id",
-        lambda _pid, _rect, *, expected_window_id: expected_window_id,
-    )
-    sent: list[tuple[int, int, tuple[str, ...]]] = []
-
-    def send_key(pid: int, window_id: int, keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
-        if sent:
-            services.focused_element = "password"  # The pinned window takes focus before delivery.
-        before_deliver()
-        sent.append((pid, window_id, tuple(keys)))
-
-    monkeypatch.setattr("mindroom.desktop.macos_input.keypress_background", send_key)
-    provider = object.__new__(PyAutoGuiDesktopProvider)
-    provider._accessibility = backend
-    pinned = backend.get_app_state("com.example.Editor", window_id=202)
-
-    provider.keypress(app_id=pinned.app_id, state_id=pinned.state_id, keys=["command", key])
-
-    assert sent == [(42, 202, ("command", key))]
-    assert app.activation_options == previous.activation_options == ([0] if key == "v" else [])
-    assert services.frontmost_calls == []
-    assert services.performed_actions == ([("window-2", "AXRaise")] if key == "v" else [])
-    assert services.window == "window-1"
-    assert workspace.frontmostApplication() is previous
-
-    with pytest.raises(AccessibilityError, match="no keyboard input was sent") as refused:
-        provider.keypress(app_id=pinned.app_id, state_id=pinned.state_id, keys=["command", key])
-    assert type(refused.value) is AccessibilityError
-    assert sent == [(42, 202, ("command", key))]
+    target = KeyboardTarget(guard=lambda: services.attributes["save"].update(enabled=False))
+    with pytest.raises(AccessibilityError, match="No enabled accessibility menu item"):
+        backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "s"), target=target)
+    services.attributes["save"]["enabled"] = True
+    target = KeyboardTarget(guard=lambda: setattr(services, "window", "window-2"))
+    with pytest.raises(AccessibilityError, match="not the accessibility shortcut responder"):
+        backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "s"), target=target)
+    assert services.performed_actions == []
 
 
 def test_mac_menu_shortcut_prioritizes_edit_menu_depth_first_past_large_menus(
@@ -3829,7 +3554,7 @@ def test_mac_menu_shortcut_prioritizes_edit_menu_depth_first_past_large_menus(
             "edit-menu": {"role": "AXMenu", "children": UserList(["find-sub"])},
             "find-sub": {"role": "AXMenuItem", "title": "Find", "children": UserList(["find-menu"])},
             "find-menu": {"role": "AXMenu", "children": UserList(["find-item"])},
-            "find-item": {"role": "AXMenuItem", "title": "Find...", "AXMenuItemCmdChar": "F"},
+            "find-item": {"role": "AXMenuItem", "title": "Find...", "AXMenuItemCmdChar": "F", "enabled": True},
         },
     )
     state = backend.get_app_state("com.example.Editor")
@@ -3928,92 +3653,6 @@ def test_mac_attached_sheets_discovers_axsheet_from_children_and_deduplicates(
     both_state = backend.get_app_state("com.example.Editor")
     both_capture = backend.prepare_capture(both_state.app_id, both_state.state_id)
     assert both_capture.attached_sheets == (AttachedSheetCapture(window_id=36477, rect=DesktopRect(20, 40, 500, 300)),)
-
-
-def test_mac_cmd_a_selects_all_via_ax_selected_text_range_when_background_or_xpc_panel(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Cmd+A falls back to AXSelectedTextRange(0, AXNumberOfCharacters) when menu items are disabled or on XPC panels."""
-    backend, services, _ = _fake_mac_backend()
-    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
-    services.attributes[("app", 42)] = {"AXMenuBar": "menubar"}
-    services.attributes.update(
-        {
-            "menubar": {"role": "AXMenuBar", "children": UserList(["edit-bar"])},
-            "edit-bar": {"role": "AXMenuBarItem", "title": "Edit", "children": UserList(["edit-menu"])},
-            "edit-menu": {"role": "AXMenu", "children": UserList(["select-all-disabled"])},
-            "select-all-disabled": {
-                "role": "AXMenuItem",
-                "title": "Select All",
-                "AXMenuItemCmdChar": "A",
-                "enabled": False,
-            },
-            "text-area": {
-                "role": "AXTextArea",
-                "title": "Body",
-                "AXNumberOfCharacters": 27,
-                "settable": True,
-            },
-        },
-    )
-    services.focused_element = "text-area"
-
-    settable_range = [True]
-    orig_is_settable = services.AXUIElementIsAttributeSettable
-    monkeypatch.setattr(
-        services,
-        "AXUIElementIsAttributeSettable",
-        lambda ref, attr, unused: (
-            (0, settable_range[0]) if attr == "AXSelectedTextRange" else orig_is_settable(ref, attr, unused)
-        ),
-    )
-    services.AXValueCreate = lambda kind, rng: ("ax-range", kind, rng)  # type: ignore[attr-defined]
-    services.kAXValueCFRangeType = 4  # type: ignore[attr-defined]
-    services.CFRange = lambda loc, length: (loc, length)  # type: ignore[attr-defined]
-
-    events: list[tuple[str, object]] = []
-    orig_set = services.AXUIElementSetAttributeValue
-
-    def record_set(ref: object, attr: str, value: object) -> int:
-        events.append(("set", (ref, attr, value)))
-        return orig_set(ref, attr, value)
-
-    monkeypatch.setattr(services, "AXUIElementSetAttributeValue", record_set)
-
-    state = backend.get_app_state("com.example.Editor")
-    events.clear()
-    target = KeyboardTarget(
-        guard=lambda: events.append(("guard", None)),
-        process_id=42,
-        window_id=1,
-        window=state.window,
-    )
-
-    # 1. Background AppKit app (AXMenuItem disabled) selects all via AXSelectedTextRange after running target() guard.
-    assert backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "a"), target=target) is True
-    assert events == [("guard", None), ("set", ("text-area", "AXSelectedTextRange", ("ax-range", 4, (0, 27))))]
-
-    # 2. XPC Open/Save panel (allow_xpc_panel=True) also selects all via AXSelectedTextRange without pressing host menus.
-    events.clear()
-    backend._states[state.state_id].allow_xpc_panel = True
-    assert backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "a"), target=target) is True
-    assert events == [("guard", None), ("set", ("text-area", "AXSelectedTextRange", ("ax-range", 4, (0, 27))))]
-    assert services.performed_actions == []
-
-    # 3. Guard failure stops before AXUIElementSetAttributeValue; unsettable AXSelectedTextRange returns False.
-    events.clear()
-
-    def fail_guard() -> None:
-        msg = "focus drifted"
-        raise AccessibilityActionOutcomeUnknownError(msg)
-
-    failing_target = KeyboardTarget(guard=fail_guard, process_id=42, window_id=1, window=state.window)
-    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="focus drifted"):
-        backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "a"), target=failing_target)
-    assert events == []
-
-    settable_range[0] = False
-    assert backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "a"), target=target) is False
 
 
 def test_mac_axsheet_enables_xpc_panel_and_skips_host_menubar_for_shortcuts(
@@ -4198,43 +3837,75 @@ def test_mac_xpc_sheet_propagates_input_window_id_and_allow_xpc_panel_across_tar
     )
 
 
-def _assert_menu_checks_secure_focus_after_raising_sibling(
+def _assert_pinned_save_checks_secure_focus(
     monkeypatch: pytest.MonkeyPatch,
     backend: MacAccessibilityBackend,
     services: FakeMacServices,
     workspace: FakeWorkspace,
 ) -> None:
     services.attributes["password"]["AXWindow"] = "window-1"
-    services.attributes["field-2"] = {"role": "AXTextField", "AXWindow": "window-2"}
-    next_window_focus = "field-2"
+    services.attributes["window-2"]["children"] = ["field-2"]
+    services.attributes["field-2"] = {
+        "role": "AXTextField",
+        "title": "Editor field",
+        "AXWindow": "window-2",
+        "enabled": True,
+        "settable": True,
+    }
     services.focused_element = "password"
-
-    # Non-focused sibling window-2 must not inherit window-1's input_window_id or skip host AXMenuBar shortcuts.
-    state_2 = backend.get_app_state("com.example.Editor", window_id=202)
-    kb_2 = backend.prepare_keyboard(state_2.app_id, state_2.state_id)
-    assert (kb_2.window_id, kb_2.input_window_id, kb_2.allow_xpc_panel) == (202, None, False)
+    state = backend.get_app_state("com.example.Editor", window_id=202)
+    kb = backend.prepare_keyboard(state.app_id, state.state_id)
+    assert (kb.window_id, kb.input_window_id, kb.allow_xpc_panel) == (202, None, False)
+    foreground = workspace.frontmostApplication()
+    window_focused: list[int] = []
+    set_attribute = services.AXUIElementSetAttributeValue
     perform_action = services.AXUIElementPerformAction
+    next_focus = "field-2"
 
-    def press_save_on_key_window(ref: object, action: str) -> int:
-        if action == "AXRaise":
-            assert isinstance(ref, str)
-            services.window = ref
-            services.focused_element = next_window_focus if ref == "window-2" else "password"
-        if action == "AXPress":
-            assert workspace.frontmostApplication() is workspace.applications[0]
-            assert services.window == "window-2"
+    def set_main(ref: object, attribute: str, value: object) -> int:
+        if attribute == "AXMain":
+            assert (ref, value, window_focused[-1]) == ("window-2", True, 202)
+            services.window, services.focused_element = "window-2", next_focus
+        return set_attribute(ref, attribute, value)
+
+    def save(ref: object, action: str) -> int:
+        assert (ref, action, services.window) == ("save-item", "AXPress", "window-2")
+        assert workspace.frontmostApplication() is foreground
+        services.attributes["saved-sheet"] = {"role": "AXSheet", "title": "Save"}
+        services.attributes["window-2"]["sheets"] = ["saved-sheet"]
         return perform_action(ref, action)
 
-    monkeypatch.setattr(services, "AXUIElementPerformAction", press_save_on_key_window)
-    assert backend.perform_menu_shortcut(state_2.app_id, state_2.state_id, ("command", "s"), target=kb_2) is True
-    assert services.performed_actions == [("window-2", "AXRaise"), ("save-item", "AXPress"), ("window-1", "AXRaise")]
+    monkeypatch.setattr(
+        "mindroom.desktop.accessibility.macos_skylight.activate_without_raise",
+        lambda _pid, wid: window_focused.append(wid) or True,
+    )
+    monkeypatch.setattr(services, "AXUIElementSetAttributeValue", set_main)
+    monkeypatch.setattr(services, "AXUIElementPerformAction", save)
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
+    monkeypatch.setattr(
+        "mindroom.desktop.provider._macos_window_id",
+        lambda _pid, _rect, *, expected_window_id: expected_window_id,
+    )
+    provider = object.__new__(PyAutoGuiDesktopProvider)
+    provider._accessibility = backend
+    field = next(el for el in state.elements if el.name == "Editor field")
+    provider.keypress(app_id=state.app_id, state_id=state.state_id, keys=["cmd", "s"], element_index=field.index)
+    assert services.performed_actions == [("save-item", "AXPress")]
+    assert [backend.get_app_state(state.app_id, window_id=wid).has_attached_sheet for wid in (101, 202)] == [
+        False,
+        True,
+    ]
+    assert services.frontmost_calls == []
+    assert all(not app.activation_options for app in workspace.applications)
 
-    # A previously focused sibling password field must not block the shortcut, but one in window-2 must.
-    next_window_focus = "password"
-    services.performed_actions.clear()
+    # A password field in the sibling doesn't block Save, but one in the pinned responder does.
+    services.attributes["window-2"].pop("sheets")
+    services.window, services.focused_element, next_focus = "window-1", "password", "password"
+    state = backend.get_app_state(state.app_id, window_id=202)
     with pytest.raises(AccessibilityError, match="no keyboard input was sent"):
-        backend.perform_menu_shortcut(state_2.app_id, state_2.state_id, ("command", "s"), target=kb_2)
-    assert services.performed_actions == [("window-2", "AXRaise"), ("window-1", "AXRaise")]
+        provider.keypress(app_id=state.app_id, state_id=state.state_id, keys=["cmd", "s"])
+    assert services.performed_actions == [("save-item", "AXPress")]
+    services.window = "window-1"
 
 
 @pytest.mark.parametrize("active", [True, False])
@@ -4249,8 +3920,6 @@ def test_mac_prepare_keyboard_ignores_sibling_window_focus_and_keeps_attached_sh
     app.active = active
     previous = FakeRunningApplication(pid=7, active=not active, bundle_id="com.example.Previous")
     workspace.applications.append(previous)
-    app.activation_hook = lambda: (setattr(app, "active", True), setattr(previous, "active", False))
-    previous.activation_hook = lambda: (setattr(app, "active", False), setattr(previous, "active", True))
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     window_ids = {"window-1": 101, "window-2": 202, "field-1": 101, "save-sheet": 81440, "filename": 81441}
     monkeypatch.setattr("mindroom.desktop.accessibility.macos_skylight.ax_window_id", lambda ref: window_ids.get(ref))
@@ -4273,7 +3942,7 @@ def test_mac_prepare_keyboard_ignores_sibling_window_focus_and_keeps_attached_sh
         },
     )
     with monkeypatch.context() as patch:
-        _assert_menu_checks_secure_focus_after_raising_sibling(patch, backend, services, workspace)
+        _assert_pinned_save_checks_secure_focus(patch, backend, services, workspace)
     assert workspace.frontmostApplication() is (app if active else previous)
 
     # Same-window focus keeps input_window_id.

@@ -911,7 +911,6 @@ class PyAutoGuiDesktopProvider:
         app_id: str,
         state_id: str,
         target: KeyboardTarget,
-        allow_activation: bool,
         is_interrupted: Callable[[], bool] | None,
     ) -> tuple[Callable[[], None] | None, Callable[[], None]]:
         if target.process_id is not None:
@@ -935,7 +934,6 @@ class PyAutoGuiDesktopProvider:
                     ("command", "v"),
                     target=target,
                     is_xpc_panel=target_pid != process_id,
-                    allow_activation=allow_activation,
                 ):
                     return
                 macos_input.keypress_background(target_pid, resolved_window_id, ("command", "v"), before_deliver=target)
@@ -980,31 +978,46 @@ class PyAutoGuiDesktopProvider:
                 allow_value_change=allow_value_change,
             )
         )
-        if (
+        before: tuple[object, str] | None = None
+        checked = False
+        read_value = target.read_editor_value
+
+        def record_before_paste() -> None:
+            nonlocal before, checked
+            target()
+            if not checked and read_value is not None:
+                before = read_value()
+                checked = True
+
+        observed_target = replace(target, guard=record_before_paste, preflight_guard=target.preflight)
+        if not (
             fmt == "text"
             and target.process_id is not None
             and self._accessibility.paste_selected_text(
                 app_id,
                 state_id,
                 text,
-                target=_interruptible_keyboard_target(target, is_interrupted),
+                target=_interruptible_keyboard_target(observed_target, is_interrupted),
                 is_interrupted=is_interrupted,
             )
         ):
-            return
-        base_before_paste, send_paste = self._paste_callbacks(
-            app_id=app_id,
-            state_id=state_id,
-            target=target,
-            allow_activation=fmt != "text",
-            is_interrupted=is_interrupted,
-        )
-        macos_paste.paste_with_clipboard(
-            text=text,
-            fmt=fmt,
-            before_paste=_interruptible_input_guard(base_before_paste, is_interrupted),
-            send_paste=send_paste,
-        )
+            before, checked = None, False  # Observe again at actual clipboard delivery.
+            base_before_paste, send_paste = self._paste_callbacks(
+                app_id=app_id,
+                state_id=state_id,
+                target=observed_target,
+                is_interrupted=is_interrupted,
+            )
+            macos_paste.paste_with_clipboard(
+                text=text,
+                fmt=fmt,
+                before_paste=_interruptible_input_guard(base_before_paste, is_interrupted),
+                send_paste=send_paste,
+            )
+        after = read_value() if before is not None and read_value is not None else None
+        if before is None or after is None or after[0] != before[0] or after[1] == before[1]:
+            msg = "Could not verify a change in the target editor after paste; the outcome is unknown."
+            raise AccessibilityActionOutcomeUnknownError(msg)
 
     def keypress(
         self,
