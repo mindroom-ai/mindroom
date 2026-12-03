@@ -470,6 +470,10 @@ class LocalPlaywrightDesktopBrowser:
         for task in self._guard_tasks.values():
             task.cancel()
         self._guard_tasks.clear()
+        if self._extension is not None:
+            for tab in self.registry.tabs.values():
+                tab.owns_tab = False  # The worker alone decides which tabs to close, including late arrivals.
+                tab.pending_dialog = None
         self.registry.clear(retire=self._extension is None)
         return handles
 
@@ -487,12 +491,13 @@ class LocalPlaywrightDesktopBrowser:
 
     async def _teardown_handles(self, *, close_agent_tabs: bool = False) -> None:
         if self._extension is not None:
+            for tab in self.registry.tabs.values():
+                tab.pending_dialog = None
+                pc.clear_active_dialog(tab, cancel_interrupted=True)
             if close_agent_tabs:
                 await self._extension.retire_owned_tabs()
-            # The worker alone decides which extension tabs are still owned at cleanup.
-            for tab in self.registry.tabs.values():
-                tab.owns_tab = False
-        await pc.close_tabs_for_teardown(self.registry.tabs.values())
+        else:
+            await pc.close_tabs_for_teardown(self.registry.tabs.values())
         context, browser, playwright, proxy, relay = self._clear_live_handles()
         target = context if self._mode == "profile" else browser
         try:

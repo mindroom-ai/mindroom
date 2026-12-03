@@ -2732,7 +2732,7 @@ async def test_extension_replacement_waits_only_for_same_peer_detach(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("disconnect", [False, True])
-async def test_extension_detach_does_not_answer_kept_tab_dialog(
+async def test_extension_detach_does_not_answer_kept_tab_dialog(  # noqa: PLR0915 - verify ordering and final teardown
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     *,
@@ -2783,10 +2783,28 @@ async def test_extension_detach_does_not_answer_kept_tab_dialog(
         kept_page.emit("dialog", dialog)
         await asyncio.sleep(0)
         assert kept.active_dialog is not None  # No simulated human dismissal before teardown.
+        parked = asyncio.create_task(asyncio.Event().wait())
+        kept.active_dialog.interrupted_task = parked
+        cancelled_on_inventory: list[bool] = []
+
+        async def inventory() -> list[dict[str, object]]:
+            cancelled_on_inventory.append(bool(parked.cancelling()))
+            kept_page.emit("dialog", dialog)
+            late_page = _FakePage()
+            provider.registry.register(late_page)  # Local Page binding can complete during the RPC.
+            late_page.emit("dialog", dialog)
+            return relay.list_tabs.return_value
 
         if disconnect:
             browser.emit("disconnected")
+        else:
+            relay.list_tabs.side_effect = inventory
+            pc.arm_dialog(kept, accept=True, prompt_text="fixture-answer")
         await provider.close()
+        assert cancelled_on_inventory == ([] if disconnect else [True])
+        assert parked.cancelling()
+        with pytest.raises(asyncio.CancelledError):
+            await parked
         relay.stop.assert_awaited_once_with(close_agent_tabs=not disconnect)
         assert agent_page.is_closed() is (not disconnect)
         assert not kept_page.is_closed()
