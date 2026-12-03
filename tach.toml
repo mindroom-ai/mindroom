@@ -1470,7 +1470,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.history.run_visibility"
-depends_on = ["mindroom.llm"]
+depends_on = ["mindroom.constants", "mindroom.llm"]
 visibility = [
     "mindroom.session_storage.summary_rows",
     "mindroom.session_storage.schema",
@@ -5120,7 +5120,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.session_storage.summary_rows"
 depends_on = [
-    "mindroom.llm",
     "mindroom.history.run_visibility",
     "mindroom.history.types",
     "mindroom.native_compaction",

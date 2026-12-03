@@ -124,7 +124,6 @@ if TYPE_CHECKING:
     from mindroom.providers.anthropic.messages import ClaudeProvider
     from mindroom.providers.openai.responses import ResponsesAdapter
     from mindroom.session_storage.store import ConversationStore
-    from mindroom.session_storage.types import ConversationSession
     from tests.providers.golden_support import SentRequest
 
 _SCOPE = HistoryScope(kind="agent", scope_id="test_agent")
@@ -1251,16 +1250,8 @@ def _assert_native_idle_completion(outcome: CompactionOutcome | None, logs: list
     assert event["duration_ms"] >= 0
 
 
-def _save_paused_member_without_moving_tail(db: ConversationStore, session: ConversationSession) -> None:
-    tail = latest_top_level_seq(db, session_id=session.session_id)
-    assert tail is not None
-    member = replace(_completed_run("paused"), parent_run_id=session.runs[-1].run_id, status=RunStatus.paused)
-    assert db.save_interrupted_record(session, member) == "written"
-    assert latest_top_level_seq(db, session_id=session.session_id) == tail
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("race", ["none", "same-seq-rewrite", "paused-member", "summary"])
+@pytest.mark.parametrize("race", ["none", "same-seq-rewrite", "summary"])
 async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
     tmp_path: Path,
     race: str,
@@ -1281,8 +1272,6 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
             assert run.messages[0].id == session.runs[0].messages[0].id
             run.messages[0].content = "Edited in place without moving the log sequence."
             assert db.save_interrupted_record(separate, run) == "written"
-        elif race == "paused-member":
-            _save_paused_member_without_moving_tail(db, separate)
         elif race == "summary":
             compact_runs(db, separate, ["earlier"], "A different summary.")
         appended = await append()
@@ -1325,6 +1314,32 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
     assert len(wire.requests) == 1
     assert wire.body()["messages"][-1]["role"] == "assistant"
     assert _compaction_usage_count(db) == 1
+
+
+@pytest.mark.asyncio
+async def test_native_idle_cannot_attach_after_an_earlier_run_pauses(tmp_path: Path) -> None:
+    """A new active pause blocks the commit even when it changes neither the visible answer nor the tail."""
+    wire = Wire(httpx.Response(200, json=claude_message([_SIGNED], stop_reason="compaction")))
+    db = create_agent_state_storage(_SCOPE.scope_id, tmp_path)
+    earlier = replace(_completed_run("waiting"), status=RunStatus.cancelled)
+    assert db.save_run(_session("session"), earlier, record_usage=False) == "written"
+    model, native, config, context, _ = _direct_claude_scope(tmp_path, wire)
+
+    async def guard(append: Callable[[], Awaitable[bool]]) -> bool:
+        separate = db.load_session(context.session_id)
+        assert separate is not None
+        tail = latest_top_level_seq(db, session_id=separate.session_id)
+        assert db.save_run(separate, replace(earlier, status=RunStatus.paused), record_usage=False) == "written"
+        assert latest_top_level_seq(db, session_id=separate.session_id) == tail
+        return await append()
+
+    with pytest.raises(ConversationChangedError):
+        await _idle(model, config, context, guard=guard)
+
+    assert len(wire.requests) == 1
+    stored = db.get_run("anchor")
+    assert stored is not None
+    assert not after_checkpoint_items(stored.messages[-1], native.route)
 
 
 @pytest.mark.asyncio

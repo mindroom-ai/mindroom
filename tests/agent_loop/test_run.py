@@ -25,7 +25,10 @@ from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
+from mindroom.history.idle_compaction import idle_session_blocked
 from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request, scope_history_messages
+from mindroom.history.run_checkpoint import link_response_event
+from mindroom.history.run_visibility import has_active_pause
 from mindroom.history.storage import new_scope_session
 from mindroom.history.summary_message import compaction_summary_message, mark_summary_follows
 from mindroom.history.types import HistoryScope, ScopeSummary
@@ -47,6 +50,7 @@ from tests.agent_loop.helpers import add, boom, collect, context, echo, external
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.llm.agno_dict_helpers import stored_requirement, with_requirements
 from tests.run_record_helpers import PRODUCT, approved_call, denied_call, result, resumed, settled, waiting_call
+from tests.scripted_agent_helpers import lock_completed_run_save
 from tests.session_storage.goldens import loaded_sessions
 from tests.session_storage.layout_4 import store_rows, upgrade_from_layout
 
@@ -143,6 +147,49 @@ async def test_a_run_whose_terminal_store_fails_counts_its_time_once(
         assert (record.status, record.error) == (RunStatus.completed, None)
     assert "persist_failed" not in record.to_dict()
     assert not RunRecord.from_dict(record.to_dict()).persist_failed
+
+
+@pytest.mark.asyncio
+async def test_a_delivered_resume_releases_its_unsaved_pause(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = create_agent_state_storage("code", tmp_path)
+    session = new_scope_session(session_id="session-1", scope=HistoryScope(kind="agent", scope_id="code"))
+    save = persist_to(store, session)
+    initial = _paused_record(_gated_add())
+    await save(initial)
+    paused = store.get_run(initial.run_id)
+    assert isinstance(paused, RunRecord)
+    lock_completed_run_save(monkeypatch, "code")
+
+    _, delivered = await collect(
+        resume_agent(
+            spec(ScriptedModel([answer("Three.")]), gated(add)),
+            paused,
+            build_resume_request(paused=paused.messages, summary=None, history=[]),
+            approved=[_approval("c1", "add", {"a": 1, "b": 2})],
+            denied={},
+            external_results={},
+            context=lambda run_id: context(run_id=run_id, session_id=session.session_id),
+            hooks=NO_HOOKS,
+            persist=save,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+
+    assert delivered.persist_failed
+    assert (delivered.status, delivered.content) == (RunStatus.completed, "Three.")
+    unlinked = store.load_session(session.session_id)
+    assert unlinked is not None
+    assert has_active_pause(unlinked.runs)
+    assert idle_session_blocked(unlinked)
+
+    link_response_event(store, session.session_id, delivered.run_id, "$delivered")
+
+    linked = store.load_session(session.session_id)
+    assert linked is not None
+    [stored] = linked.runs
+    assert stored.status is RunStatus.paused  # Linking, not another terminal save, settles the approval.
+    assert not has_active_pause(linked.runs)
+    assert not idle_session_blocked(linked)
 
 
 @pytest.mark.asyncio

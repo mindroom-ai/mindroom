@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 
 if TYPE_CHECKING:
@@ -17,9 +18,19 @@ NON_VISIBLE_RUN_STATUSES = frozenset({RunStatus.paused, RunStatus.cancelled, Run
 
 
 def has_active_pause(runs: Sequence[AnyRunRecord]) -> bool:
-    """Return whether ``runs`` holds a paused run not superseded by a settled parent team run."""
-    settled_parents = {run.run_id for run in runs if run.parent_run_id is None and run.status is not RunStatus.paused}
-    return any(run.status is RunStatus.paused and run.parent_run_id not in settled_parents for run in runs)
+    """Return whether ``runs`` holds a paused run not superseded by a settled parent or response."""
+    settled_parents = {
+        run.run_id
+        for run in runs
+        if run.parent_run_id is None
+        and (run.status is not RunStatus.paused or MATRIX_RESPONSE_EVENT_ID_METADATA_KEY in (run.metadata or {}))
+    }
+    return any(
+        run.status is RunStatus.paused
+        and MATRIX_RESPONSE_EVENT_ID_METADATA_KEY not in (run.metadata or {})
+        and run.parent_run_id not in settled_parents
+        for run in runs
+    )
 
 
 def is_model_history_visible_run(run: AnyRunRecord) -> bool:

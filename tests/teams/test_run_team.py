@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.history import native_checkpoint
 from mindroom.history.idle_compaction import idle_session_blocked
 from mindroom.history.request_messages import build_resume_request
@@ -30,8 +31,10 @@ from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunMetrics, RunRecord, RunStatus, TeamRunRecord
+from mindroom.native_compaction import after_checkpoint_items, after_checkpoint_state, replay_basis
 from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.store import persist_to
+from mindroom.session_storage.summary_rows import attach_native_after_checkpoint, latest_top_level_seq
 from mindroom.teams.delegate_tools import MEMBER_PAUSED_RESULT, NO_MEMBER_RESPONSE
 from mindroom.teams.prompt import TEAM_MEMBER_NOT_FOUND_TEMPLATE, render_members_roster
 from mindroom.teams.runtime import MemberEvent, leader_tool_specs, team_usage
@@ -543,6 +546,22 @@ async def test_a_settled_team_does_not_leave_its_members_approval_active(
     assert member.status is RunStatus.paused
     assert writes == [member.run_id, stored_team.run_id]
 
+    tail = (stored_team.run_id, stored_team.status.value)
+    seq = latest_top_level_seq(store, session_id=SQUAD, expected_tail=tail)
+    assert seq is not None
+    items = [{"type": "compaction", "encrypted_content": "checkpoint"}]
+    assert attach_native_after_checkpoint(
+        store,
+        session=reloaded,
+        based_on=None,
+        tail=(seq, *tail),
+        runs=[stored_team],
+        checkpoint=after_checkpoint_state("test", replay_basis(None, [stored_team]), items),
+    )
+    saved_team = store.get_run(stored_team.run_id)
+    assert saved_team is not None
+    assert after_checkpoint_items(saved_team.messages[-1], "test") == items
+
 
 @pytest.mark.parametrize(
     "pending",
@@ -564,6 +583,15 @@ async def test_active_pauses_still_block_changes_to_history(pending: AnyRunRecor
     session.runs = [anchor, pending]
 
     _assert_history_pause_guards(session, scripted("leader-model"), anchor, blocked=True)
+
+
+async def test_linking_a_team_pause_also_settles_its_members_pauses() -> None:
+    team = TeamRunRecord(run_id="team", team_id="squad", status=RunStatus.paused)
+    member = RunRecord(run_id="member", parent_run_id=team.run_id, status=RunStatus.paused)
+    assert has_active_pause([team, member])
+
+    linked = replace(team, metadata={MATRIX_RESPONSE_EVENT_ID_METADATA_KEY: "$delivered"})
+    assert not has_active_pause([linked, member])
 
 
 async def test_a_collaborate_run_stores_labeled_member_results_in_member_order() -> None:

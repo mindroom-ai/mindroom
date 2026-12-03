@@ -20,9 +20,8 @@ from dataclasses import dataclass
 from time import time
 from typing import TYPE_CHECKING, Any, Literal
 
-from mindroom.history.run_visibility import replays_in_scope
+from mindroom.history.run_visibility import has_active_pause, replays_in_scope
 from mindroom.history.types import history_scope_state_from_metadata, owner_scope, replayed_summary_text
-from mindroom.llm.runs import RunStatus
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, replay_basis
 from mindroom.session_storage.schema import NON_VISIBLE_RUN_STATUS_SQL, NON_VISIBLE_RUN_STATUS_VALUES, quote_identifier
 from mindroom.session_storage.store import (
@@ -159,14 +158,11 @@ def attach_native_after_checkpoint(
             session_id,
         ) != tail:
             return False
-        if connection.execute(
-            f"SELECT 1 FROM {quote_identifier(names.log_runs)} WHERE session_id = ? AND status = ? LIMIT 1",  # noqa: S608
-            (session_id, RunStatus.paused.value),
-        ).fetchone():
-            return False
         stored = storage.read_log(connection, session_id)
+        if stored is None or has_active_pause(stored.runs):
+            return False
         expected_state = history_scope_state_from_metadata(session.metadata)
-        if stored is None or history_scope_state_from_metadata(decoded_mapping(stored.row[1])) != expected_state:
+        if history_scope_state_from_metadata(decoded_mapping(stored.row[1])) != expected_state:
             return False
         visible = [run for run in stored.runs if replays_in_scope(run, scope)]
         summary = replayed_summary_text(latest[-1].summary) if latest else None
