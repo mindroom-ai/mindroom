@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
+from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.orchestration.tool_job_runtime import _continues
 from mindroom.tool_jobs.conversation import current_source_turn, restored_job_context
 from mindroom.tool_jobs.runtime import (
@@ -23,9 +23,11 @@ from mindroom.tool_jobs.runtime import (
 )
 from mindroom.tool_jobs.runtime import saved_jobs as readable_saved_jobs
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
     MALFORMED_TURN_RESTRICTIONS,
+    SCRIPT_CHECK_WRITE_CAPABILITY,
     SLACK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
@@ -53,8 +55,8 @@ _SOURCE = {
 }
 _DEFAULT_SOURCE = dict.fromkeys(_SOURCE) | {"message_received_depth": 0}
 _PARTIAL_SOURCE = {name: value for name, value in _SOURCE.items() if name != "automation_origin"}
-_LEGACY_WATCH_SOURCE = _SOURCE | {"hook_source": "event_source:slack"}
-_LEGACY_GITHUB_WATCH_SOURCE = _SOURCE | {"hook_source": "event_source:github:gh"}
+_LEGACY_WATCH_SOURCE = _SOURCE | {"hook_source": "event_source:slack", "automation_origin": None}
+_LEGACY_GITHUB_WATCH_SOURCE = _LEGACY_WATCH_SOURCE | {"hook_source": "event_source:github:gh"}
 _AUTOMATION = TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY}))
 _SLACK = TurnRestrictions(denied=frozenset({SLACK_WRITE_CAPABILITY}))
 _BOTH = TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
@@ -200,6 +202,35 @@ def test_job_restrictions_restore_from_each_adapter_format(
     job = BackgroundJob("stopped", job_owner(), "code", 0, "delegation", adapter=adapter)
     assert job_turn_restrictions(job) == expected
     assert restored_job_context(context, job).turn_restrictions == expected
+
+
+@pytest.mark.parametrize(
+    ("source_kind", "automation_origin"),
+    [
+        (SCHEDULED_SOURCE_KIND, None),
+        (MESSAGE_SOURCE_KIND, SCHEDULED_SOURCE_KIND),
+        (MESSAGE_SOURCE_KIND, TurnIntent.JOB_FOLLOW_UP.value),
+    ],
+)
+def test_pre_upgrade_unattended_job_restores_script_check_denial(
+    tmp_path: Path,
+    source_kind: str,
+    automation_origin: str | None,
+) -> None:
+    """An unattended job's previously unrestricted adapter does not waive the current floor."""
+    context = _delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path))
+    job = BackgroundJob(
+        "stopped",
+        job_owner(),
+        "code",
+        0,
+        "delegation",
+        source_kind=source_kind,
+        adapter={SOURCE_TURN_KEY: _SOURCE | {"automation_origin": automation_origin}, JOB_TURN_RESTRICTIONS_KEY: None},
+    )
+    assert not job_turn_restrictions(job).is_restricted
+    restored = restored_job_context(context, job)
+    assert restored.turn_restrictions == TurnRestrictions(frozenset({SCRIPT_CHECK_WRITE_CAPABILITY}))
 
 
 def test_restored_job_context_keeps_ambient_denials_without_the_scope(tmp_path: Path) -> None:

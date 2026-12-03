@@ -72,9 +72,11 @@ def test_meet_and_bound_scope() -> None:
     assert TurnRestrictions.combine([policy, replace(policy, github_pr_scope=scope)]) == TurnRestrictions(_AUTOMATION)
     assert parse_turn_restrictions(json.loads(json.dumps(policy.to_dict()))) == policy
     assert TurnRestrictions.combine([policy, MALFORMED_TURN_RESTRICTIONS]).github_pr_scope is None
-    malformed = replace(policy, denied=policy.denied | {ALL_CAPABILITIES})
-    assert TurnRestrictions.combine([malformed]).github_pr_scope is None
-    assert parse_turn_restrictions(malformed.to_dict()) == MALFORMED_TURN_RESTRICTIONS
+    for denied in (policy.denied | {ALL_CAPABILITIES}, frozenset()):
+        with pytest.raises(ValueError, match="GitHub PR exception"):
+            replace(policy, denied=denied)
+    malformed = (policy.to_dict() or {}) | {"denied": [ALL_CAPABILITIES, AUTOMATION_WRITE_CAPABILITY]}
+    assert parse_turn_restrictions(malformed) == MALFORMED_TURN_RESTRICTIONS
     assert turn_restrictions_extra_content(policy, derived=True) == {TURN_RESTRICTIONS_KEY: policy.derived().to_dict()}
 
 

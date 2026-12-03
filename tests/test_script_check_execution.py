@@ -66,6 +66,7 @@ from mindroom.shell.supervisor import _ShellSupervisorManager
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
+from mindroom.turn_restrictions import SCRIPT_CHECK_WRITE_CAPABILITY, TurnRestrictions
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     bind_runtime_paths,
@@ -1224,6 +1225,25 @@ def check():
             assert "private-source-literal" not in message
             assert "placeholder-test-key" not in message
             assert len(message) == _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS
+
+
+@pytest.mark.parametrize("runtime", ["monty", pytest.param("worker", marks=_LINUX_ONLY)])
+@pytest.mark.asyncio
+async def test_tick_persists_script_check_write_denial(tmp_path: Path, runtime: ScriptCheckRuntime) -> None:
+    """The broker can rehydrate the unattended policy from either tick's run, including for Matrix relays."""
+    source = 'def check(): state.set("polled", True)'
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
+        rule = _create_live_rule(h, "sc_denials", source, runtime=runtime)
+        with patch.object(h.script_store, "create_run", wraps=h.script_store.create_run) as create:
+            assert await h.service.poll_script_checks_once() == 0
+        checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert (checkpoint.last_error_code, checkpoint.state) == (None, {"polled": True})
+        create.assert_called_once()
+        (record,) = create.call_args.args
+        expected = TurnRestrictions(frozenset({SCRIPT_CHECK_WRITE_CAPABILITY}))
+        assert record.turn_restrictions == expected
+        resolver = _LiveScriptRuntimeResolver(h.ctx.runtime_paths, lambda _name: h.bot, lambda _run: None)
+        assert resolver.resolve(record, correlation_id="test").turn_restrictions == expected
 
 
 @pytest.mark.asyncio

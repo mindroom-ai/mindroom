@@ -45,7 +45,7 @@ from mindroom.thread_utils import explicit_mentioned_user_ids, mentions_owner_al
 from mindroom.turn_origin import requester_id_from_trusted_original_sender
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import (
-    SCRIPT_CHECK_WRITE_CAPABILITY,
+    UNATTENDED_TURN_RESTRICTIONS,
     TurnRestrictions,
     turn_restrictions_from_trusted_content,
 )
@@ -207,9 +207,7 @@ class IngressValidator:
         )
         restrictions = _trusted_turn_restrictions(trusted_content, source_dict, event_id=event_id)
         if automation_origin is not None:
-            restrictions = TurnRestrictions.combine(
-                (restrictions, TurnRestrictions(frozenset({SCRIPT_CHECK_WRITE_CAPABILITY}))),
-            )
+            restrictions = TurnRestrictions.combine((restrictions, UNATTENDED_TURN_RESTRICTIONS))
         return IngressFacts(
             physical_sender=sender,
             physical_sender_is_human=sender_entity_name is None

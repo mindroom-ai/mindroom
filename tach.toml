@@ -5500,6 +5500,8 @@ depends_on = [
     "mindroom.authorization",
     "mindroom.logging_config",
     "mindroom.script_runs.manager",
+    "mindroom.tool_system.runtime_context",
+    "mindroom.turn_restrictions",
 ]
 visibility = ["mindroom.orchestrator"]
 
@@ -14655,6 +14657,8 @@ depends_on = [
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.runtime_context",
     "mindroom.dispatch_source",
+    "mindroom.turn_origin",
+    "mindroom.turn_restrictions",
 ]
 
 visibility = [

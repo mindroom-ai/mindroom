@@ -56,7 +56,7 @@ Compare coverage semantically: any policy is covered by a wildcard, but a wildca
 Omission, JSON `null`, and SQL `NULL` are distinct:
 
 - `allow_none=True` is reserved for three nullable JSON slots: `approval_continuations.context_json.origin.restrictions`, `tool_jobs` adapter `job_turn_restrictions`, and `job_follow_up` journal source `turn_restrictions`.
-- A present `null` in one of those slots explicitly means unrestricted and prevents fallback to a legacy watch `hook_source`; absence may invoke that fallback, which recovers denials only.
+- A present `null` in one of those slots means no saved denials and prevents fallback to a legacy watch `hook_source`; absence may invoke that fallback, which recovers denials only.
 - Trusted Matrix `com.mindroom.turn_restrictions` and reply presentation `turn_restrictions` omit the field when unrestricted; a present `null` is malformed, never an instruction to clear prior denials.
 - Run stores use SQL `NULL` for no typed policy, allowing legacy fallback where applicable; JSON `null` inside a populated restriction column is malformed.
 - Matrix metadata may impose restrictions only after the sender has passed the managed-sender trust check; arbitrary client content is not a policy input.
@@ -64,7 +64,9 @@ Omission, JSON `null`, and SQL `NULL` are distinct:
 ## Unattended authoring
 
 Scheduled, hook, and trigger ingress, including trusted router relays with an automation origin, deny `script_check:write`.
-Job follow-ups start with that denial too, even when all their jobs were unrestricted.
+Job follow-ups and script-check polling ticks start with that denial too, even without inherited denials.
+Approval and job recovery restore the unattended denial from saved provenance even if a pre-upgrade policy was null.
+This does not change the lifetime of a bound PR exception: exact approval may still keep it; a derived job may not.
 Provenance can disappear on a Matrix relay or when a durable run rebinds its identity, so provenance checks alone cannot protect script-check authoring.
 Check `script_check:write` alongside `automation:write` for `watch_script` before requesting approval.
 Keep the source-kind and correlation checks as defense in depth.

@@ -20,6 +20,7 @@ __all__ = [
     "MALFORMED_TURN_RESTRICTIONS",
     "SCRIPT_CHECK_WRITE_CAPABILITY",
     "SLACK_WRITE_CAPABILITY",
+    "UNATTENDED_TURN_RESTRICTIONS",
     "UNRESTRICTED",
     "GitHubPRScope",
     "TurnRestrictions",
@@ -57,6 +58,12 @@ class TurnRestrictions:
 
     denied: frozenset[str] = frozenset()
     github_pr_scope: GitHubPRScope | None = None
+
+    def __post_init__(self) -> None:
+        """Reject a PR exception unless it can apply to a specific automation denial."""
+        if self.github_pr_scope is not None and (self.denies_all or AUTOMATION_WRITE_CAPABILITY not in self.denied):
+            msg = "A GitHub PR exception requires an automation write denial and no wildcard."
+            raise ValueError(msg)
 
     @property
     def is_restricted(self) -> bool:
@@ -113,6 +120,7 @@ class TurnRestrictions:
 
 
 UNRESTRICTED = TurnRestrictions()
+UNATTENDED_TURN_RESTRICTIONS = TurnRestrictions(frozenset({SCRIPT_CHECK_WRITE_CAPABILITY}))
 MALFORMED_TURN_RESTRICTIONS = TurnRestrictions(
     frozenset({ALL_CAPABILITIES, AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
 )
@@ -155,8 +163,6 @@ def _parse_restricted(raw: object) -> TurnRestrictions:
     if not isinstance(denied, list) or not denied or not all(isinstance(cap, str) and cap for cap in denied):
         raise ValueError
     scope = _parse_scope(raw["github_pr_scope"]) if "github_pr_scope" in raw else None
-    if scope is not None and (ALL_CAPABILITIES in denied or AUTOMATION_WRITE_CAPABILITY not in denied):
-        raise ValueError
     return TurnRestrictions(frozenset(denied), scope)
 
 

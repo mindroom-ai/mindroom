@@ -287,6 +287,7 @@ def test_script_check_rebuilds_the_saved_identity(context: ToolRuntimeContext) -
     assert isinstance(resumed, ToolRuntimeContext)
     assert resumed.execution_identity == identity
     assert resumed.correlation_id == "script-check:check:run"
+    assert resumed.turn_restrictions == _SCRIPT_CHECK
     moved = replace(resumed, target=replace(resumed.target, resolved_thread_id="$other"))
     bot.tool_runtime_support = SimpleNamespace(context_for_identity=Mock(return_value=moved))
     assert _ScriptCheckRunner._rebuild_context(rule, identity, bot, "run").error_code == "identity_mismatch"
