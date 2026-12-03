@@ -548,6 +548,11 @@ async def provision_created_agent(
             msg = f"Registering {entry.agent_name} failed: {exc}"
             raise _GeneratedAgentError(msg) from exc
         raise
-    active = entry.model_copy(update={"pending": False})
-    await run_blocking_until_complete(_settle_roster_entry, runtime_paths, entry, active)
-    return user.user_id, await _open_owner_room(homeserver, user, owner, runtime_paths)
+    # The entry stays pending until the room is kept, so no reload starts the bot before then and it leaves the room.
+    room_id = None
+    try:
+        room_id = await _open_owner_room(homeserver, user, owner, runtime_paths)
+    finally:
+        active = entry.model_copy(update={"pending": False})
+        await run_blocking_until_complete(_settle_roster_entry, runtime_paths, entry, active)
+    return user.user_id, room_id

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from aioresponses import CallbackResult
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
@@ -848,7 +849,7 @@ async def test_create_names_the_agent_after_its_creator_and_registers_it(tmp_pat
 
 
 def _matrix(path: str) -> re.Pattern[str]:
-    return re.compile(rf"^http://localhost:8008/_matrix/client/v3/{path}(\\?|$)")
+    return re.compile(rf"^http://localhost:8008/_matrix/client/v3/{path}(\?|$)")
 
 
 def _register_with_password() -> AsyncMock:
@@ -895,12 +896,21 @@ async def test_create_invites_the_owner_to_a_private_room_the_new_agent_keeps(
     config = _config(tmp_path)
     paths = test_runtime_paths(tmp_path)
     _login(aioresponse)
-    aioresponse.post(_matrix("createRoom"), payload={"room_id": "!agent:localhost"})
+    pending: list[bool] = []
+
+    def open_room(*_args: object, **_kwargs: object) -> CallbackResult:
+        pending.extend(entry.pending for entry in read_personal_agent_roster_file(paths).created)
+        return CallbackResult(payload={"room_id": "!agent:localhost"})
+
+    aioresponse.post(_matrix("createRoom"), callback=open_room)
     aioresponse.post(_matrix(r"rooms/!agent:localhost/invite"), payload={})
 
     created = await _create(config, paths, _register_with_password())
 
     assert created == ("@mindroom_creator_research:localhost", "!agent:localhost")
+    # No reload starts the bot, which would leave the room, until the room is kept for it.
+    assert pending == [True]
+    assert not read_personal_agent_roster_file(paths).created[0].pending
     (create_call,) = _requests(aioresponse, "POST", "createRoom")
     room = json.loads(create_call.kwargs["data"])
     assert room["name"] == "Research"
