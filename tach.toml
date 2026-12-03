@@ -7286,6 +7286,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.desktop.browser_extension_hub"
 depends_on = [
+    "mindroom.desktop.browser_extension_install",
     "mindroom.desktop.native_messaging_framing",
     "mindroom.logging_config",
 ]
@@ -7354,6 +7355,7 @@ depends_on = [
     "mindroom.desktop.local_browser_extension",
     "mindroom.desktop.local_browser_runtime",
     "mindroom.desktop.native_config",
+    "mindroom.logging_config",
 ]
 visibility = [
     "mindroom.desktop.bridge_session",
