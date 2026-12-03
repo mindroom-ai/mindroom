@@ -1791,10 +1791,7 @@ class BrowserTools(Toolkit):
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
         output_path = self._next_output_path("pdf")
-        try:
-            pdf_bytes = await pc.capture_pdf(tab)
-        except pc.BrowserDialogOpenError as exc:
-            return {"action": "pdf", "status": "error", "error": str(exc), "targetId": resolved_target_id}
+        pdf_bytes = await pc.capture_pdf(tab)
         await run_blocking_until_complete(self._publish_browser_artifact, output_path, pdf_bytes)
         return {
             "action": "pdf",

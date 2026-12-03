@@ -917,16 +917,6 @@ async def test_full_action_parity_act_dialog_console_snapshot_screenshot_pdf_nav
     assert fg_tab.cdp_session._session is None
     assert fg_tab.cdp_session._closed is True
 
-    active_prompt = SimpleNamespace(type="prompt", message="Continue?", default_value="")
-    page.emit("dialog", active_prompt)
-    blocked = (await provider.execute("pdf", {"targetId": target_id})).payload
-    assert blocked["status"] == "error"
-    assert "active JavaScript prompt dialog" in str(blocked["error"])
-    assert "action_outcome" not in blocked
-    assert "path" not in blocked
-    assert ("pdf",) not in page.actions
-    page.emit("dialogclosed", active_prompt)
-
     # PDF writes a 0o600 artifact inside output_dir/pdfs.
     pdf_res = await provider.execute("pdf", {"targetId": target_id})
     pdf_path = Path(str(pdf_res.payload["path"]))

@@ -26,8 +26,8 @@ if TYPE_CHECKING:
 
 _INLINE_WAIT_SAFETY_SECONDS = 10.0
 _MAX_COMMAND = 8_192
-# Letters, marks, and symbols that render as nothing or as empty space: every default-ignorable code point outside
-# the control and format categories, which approval surfaces already escape, plus two blank symbols.
+# Default-ignorable letters, marks, and symbols, plus two blank symbols. The padding check also counts
+# whitespace and Unicode format (Cf) characters directly.
 _INVISIBLE_CHARACTERS = (
     "\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U0001d159\U000e0100-\U000e01ef"
 )

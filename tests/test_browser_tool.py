@@ -1938,6 +1938,24 @@ async def test_dialog_action_resolves_open_dialog_immediately(monkeypatch: pytes
 
 
 @pytest.mark.asyncio
+async def test_host_pdf_during_prompt_fails_the_tool_call(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Host PDF must raise the known refusal instead of returning a successful tool result with no file."""
+    tool = BrowserTools(TEST_RUNTIME_PATHS, output_dir=tmp_path)
+    page = SimpleNamespace(pdf=AsyncMock())
+    tab = _BrowserTabState(target_id="tab-1", page=page)
+    pc.record_active_dialog(tab, SimpleNamespace(type="prompt", message="Continue?", default_value=""))
+    monkeypatch.setattr(tool, "_ensure_profile", AsyncMock(return_value=object()))
+    monkeypatch.setattr(tool, "_resolve_tab", AsyncMock(return_value=(tab.target_id, tab)))
+
+    with pytest.raises(ValueError, match="active JavaScript prompt dialog") as failure:
+        await tool.browser_control(action="pdf", target="host", targetId=tab.target_id)
+
+    assert "may have completed" not in str(failure.value)
+    page.pdf.assert_not_awaited()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
 async def test_resolve_tab_refuses_a_closed_target_id_and_falls_back_only_without_one() -> None:
     """A closed or unknown targetId fails; without one, a closed active tab resolves to the first open tab, else a new page.
 

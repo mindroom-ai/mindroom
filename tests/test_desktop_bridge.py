@@ -23,6 +23,7 @@ import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 
 from mindroom import __version__
+from mindroom.browser.page_snapshot import BrowserTabState, record_active_dialog
 from mindroom.desktop import bridge as desktop_bridge_module
 from mindroom.desktop.accessibility import (
     AccessibilityActionOutcomeUnknownError,
@@ -54,6 +55,7 @@ from mindroom.desktop.command_journal import (
     desktop_journal_path,
 )
 from mindroom.desktop.filesystem import DesktopFilesystem
+from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media
 from mindroom.desktop.protocol import (
     DESKTOP_COMMAND_EVENT_TYPE,
@@ -1803,6 +1805,46 @@ async def test_browser_screenshot_is_uploaded_as_encrypted_matrix_media(transpor
         filename="browser-request-1.png",
         timeout_seconds=30.0,
     )
+
+
+@pytest.mark.parametrize(("action", "route"), [("screenshot", "browser_observe"), ("pdf", "browser_control")])
+@pytest.mark.asyncio
+async def test_browser_capture_during_prompt_is_a_failed_bridge_call(
+    monkeypatch: pytest.MonkeyPatch,
+    transport: AsyncMock,
+    tmp_path: Path,
+    action: str,
+    route: str,
+) -> None:
+    """A known pre-dispatch refusal must not become ok=True or an unknown outcome on the wire."""
+    page = SimpleNamespace(screenshot=AsyncMock(), pdf=AsyncMock())
+    tab = BrowserTabState(target_id="tab-1", page=page)
+    record_active_dialog(tab, SimpleNamespace(type="prompt", message="Continue?", default_value=""))
+    browser = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    monkeypatch.setattr(browser, "require_bound_tab", AsyncMock(return_value=(tab.target_id, tab)))
+    upload = AsyncMock()
+    monkeypatch.setattr("mindroom.desktop.bridge.upload_encrypted_media", upload)
+    bridge = DesktopBridge(
+        client=object(),
+        provider=FakeProvider(),
+        policy=_policy(allow_control=True, browser_enabled=True),
+        browser_provider=browser,
+        clock=lambda: NOW_SECONDS,
+    )
+
+    parameters = {"browser_action": action, "browser_parameters": {"targetId": tab.target_id}}
+    await _handle(bridge, _event(_command(route, parameters=parameters)))
+
+    response = _response(transport)
+    assert not response.ok
+    assert "active JavaScript prompt dialog" in (response.error or "")
+    assert "action_outcome" not in response.result
+    assert "path" not in response.result
+    assert response.screenshot is None
+    assert not list(tmp_path.iterdir())
+    page.screenshot.assert_not_awaited()
+    page.pdf.assert_not_awaited()
+    upload.assert_not_awaited()
 
 
 @pytest.mark.asyncio
