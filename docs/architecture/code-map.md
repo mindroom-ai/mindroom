@@ -490,6 +490,7 @@ Matrix sync callback
 | `history/legacy_stored_tool_calls.py` | Tool-call shapes earlier releases stored, which the conversion to storage v2 stores in the current shape in every message a converted run replays |
 | `history/tool_pruning.py` | Versioned replay-only placeholders and selection rules for large stored tool results |
 | `history/tool_output_lookup.py` | Binds retrieval of visible pruned inline results to the run's stored conversation and scope |
+| `history/idle_keep_warm.py` | Keeps large, proven warm cache prefixes alive on eligible idle threads without writing conversation history |
 | `history/summary_fork.py` | Cache-warm fork compaction eligibility, prompt construction, fold-basis verification, and the bounded live-`/compact` frame memo |
 | `history/summary_message.py` | The compaction summary as a user message: its text, its scope or run-local marker, and the marker that replays the scope's summary after a mid-turn compacted prompt |
 | `history/session_runs.py` | The follower background readers share: a conversation's Matrix turns in log order, read in one snapshot with what a redaction would cut, the due scan, backoff, and where a conversation never read starts |

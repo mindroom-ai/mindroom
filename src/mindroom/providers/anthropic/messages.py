@@ -55,7 +55,7 @@ from mindroom.llm.provider import (
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.logging_config import get_logger
-from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT
+from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT, ANTHROPIC_OPENROUTER_BASE_URL
 from mindroom.native_compaction import native_compaction_route
 from mindroom.providers.anthropic.native_compaction import (
     COMPACTION_BETA,
@@ -75,7 +75,6 @@ from mindroom.providers.anthropic.prompt_cache import (
     prepare_request_body,
 )
 from mindroom.providers.anthropic.settings import (
-    ENDPOINT_VARIABLES,
     ClaudeRouteKind,
     ClaudeSettings,
     parse_claude_settings,
@@ -112,11 +111,11 @@ from mindroom.providers.errors import (
     provider_failure,
     retry_after_seconds,
 )
-from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
+from mindroom.providers.extra_kwargs import force_prewarm_kwargs, sdk_request_body, settings_params
 from mindroom.providers.google_adc import load_ambient_google_credentials, with_runtime_application_credentials
-from mindroom.providers.identity import model_identity
+from mindroom.providers.identity import model_identity, resolve_base_url
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
-from mindroom.providers.names import provider_route
+from mindroom.providers.names import ENDPOINT_VARIABLES, is_openrouter_anthropic_model, provider_route
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.runtime_env_policy import AWS_ENV_BY_KEY, VERTEXAI_CLAUDE_ENV_BY_KEY
 from mindroom.token_counting.families import counter_for_model
@@ -317,7 +316,7 @@ class ClaudeProvider:
         )
         return NativeCompactionReplay(route=route, threshold=threshold)
 
-    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:  # noqa: C901
         """Send one request and yield its events; the SDK's message stream accumulates the final message.
 
         ``message_start`` and ``message_delta`` report the usage so far, as a partial ``UsageReported``, so a stream
@@ -328,17 +327,18 @@ class ClaudeProvider:
         kwargs, routing = self._dispatch_kwargs(body.kwargs, warm_cache_only=request.overrides.warm_cache_only)
         try:
             await request.on_send(sdk_request_body(kwargs, _SDK_OPTION_KEYS))
-            if request.compact_on_demand:
-                # The SDK's streamed accumulator drops signature_delta on compaction blocks. An explicit
-                # timeout also bypasses the SDK's high-max_tokens check for non-streaming requests.
+            beta = body.beta or "betas" in kwargs
+            if request.prewarm or request.compact_on_demand:
                 assert isinstance(client, AsyncAnthropic)
-                timeout = client.timeout
-                kwargs.setdefault("timeout", 600.0 if timeout is None else timeout)
-                response = await client.beta.messages.create(**kwargs)
+                if request.compact_on_demand:
+                    # The SDK's streamed accumulator drops signature_delta on compaction blocks. An explicit
+                    # timeout bypasses the SDK's high-max_tokens check for non-streaming requests.
+                    timeout = client.timeout
+                    kwargs.setdefault("timeout", 600.0 if timeout is None else timeout)
+                response = await (client.beta.messages.create(**kwargs) if beta else client.messages.create(**kwargs))
                 for ending in self._finished_turn(response, request, body, timer, cache_routing=routing):
                     yield ending
                 return
-            beta = body.beta or "betas" in kwargs
             # Vertex and Bedrock rebind the first-party stream method onto their own resource classes.
             manager = (
                 client.beta.messages.stream(**kwargs)  # ty: ignore[invalid-argument-type]
@@ -398,7 +398,7 @@ class ClaudeProvider:
         )
         raw_stop_reason = response.stop_reason
         stop_reason = stop_reason_of(raw_stop_reason)
-        if stop_reason == "output_limit":
+        if stop_reason == "output_limit" and not request.prewarm:
             logger.warning(
                 "claude_output_limit_reached",
                 model_id=self.identity.id,
@@ -560,6 +560,7 @@ class ClaudeProvider:
             request,
             messages=(),
             compact_on_demand=False,
+            prewarm=False,
             overrides=replace(request.overrides, prompt_cache_ttl=None),
         )
         body = self._request_body(probe)
@@ -643,16 +644,16 @@ class ClaudeProvider:
         body: dict[str, Any] = {"model": self.identity.id, "messages": conversation.messages, **params}
         if tools:
             body["tools"] = tools
-        effective_ttl = settings.effective_cache_ttl()
         cache_system_prompt = settings.cache_system_prompt and overrides.prompt_cache
-        # Keep the configured ladder with authored breakpoints, so a new 5m marker cannot precede a 1h marker.
-        if (
-            cache_system_prompt
-            and overrides.prompt_cache_ttl is not None
-            and not contains_cache_marker(settings.request_params)
-            and not contains_cache_marker(conversation.messages)
+        ttl_override = overrides.prompt_cache_ttl if cache_system_prompt else None
+        if (request.prewarm or ttl_override is not None) and contains_cache_marker(
+            sdk_request_body(body, _SDK_OPTION_KEYS),
         ):
-            effective_ttl = overrides.prompt_cache_ttl
+            if request.prewarm:
+                reason = "authored_cache_markers"
+                raise WarmCacheUnavailableError(reason)
+            # Keep the configured ladder so a generated 5m marker cannot precede an authored 1h marker.
+            ttl_override = None
         body = prepare_request_body(
             body,
             system=conversation.system,
@@ -660,7 +661,7 @@ class ClaudeProvider:
             endpoint=self.identity.endpoint,
             deferred_tool_names=request.deferred_tools.names,
             tool_choice=request.tool_choice,
-            extended_cache_time=effective_ttl == "1h",
+            extended_cache_time=(ttl_override or settings.effective_cache_ttl()) == "1h",
             cache_system_prompt=cache_system_prompt,
             automatic_breakpoint=settings.effective_cache_control() is not None,
         )
@@ -668,6 +669,8 @@ class ClaudeProvider:
             body = {**body, "tool_choice": {"type": "tool", "name": STRUCTURED_OUTPUT_TOOL}}
         if request.compact_on_demand:
             body = _with_on_demand_compaction(body, warm_cache_only=overrides.warm_cache_only)
+        if request.prewarm:
+            force_prewarm_kwargs(body)
         return _RequestBody(
             kwargs=body,
             messages=projected,
@@ -681,6 +684,9 @@ class ClaudeProvider:
     def _prepare(self, request: ModelRequest) -> tuple[_AsyncClaudeClient, _RequestBody]:
         """Build the wire body and the SDK client of one request."""
         body = self._request_body(request)
+        if request.prewarm and not self.capabilities.prompt_cache_prewarm:
+            reason = "prewarm_unsupported"
+            raise WarmCacheUnavailableError(reason)
         return self._client(), body
 
     def _client(self) -> _AsyncClaudeClient:
@@ -1011,6 +1017,7 @@ def _claude_capabilities(
         endpoint=endpoint,
     )
     on_demand = protocol == ON_DEMAND_COMPACTION_BETA
+    prompt_cache = configured_prompt_cache_policy(model_config)
     return Capabilities(
         structured_output=_structured_output(route, model_id, settings),
         omitted_media=frozenset({"audio", "video"}),
@@ -1020,7 +1027,21 @@ def _claude_capabilities(
         native_compaction_client_triggered=on_demand,
         # Only a model that keeps API version 2023-06-01 sends sampling controls (``_SAMPLING_CONTROL_NAMES``).
         provider_default_sampling=not settings.keeps_legacy_api_version(route, model_id),
-        prompt_cache=configured_prompt_cache_policy(model_config),
+        prompt_cache=prompt_cache,
+        prompt_cache_prewarm=(
+            route == "anthropic"
+            and (
+                endpoint == ANTHROPIC_BASE_URL_DEFAULT
+                or (
+                    endpoint == ANTHROPIC_OPENROUTER_BASE_URL
+                    and is_openrouter_anthropic_model(settings.sent_model_id(model_id))
+                )
+            )
+            and prompt_cache is not None
+            and (settings.effective_thinking() or {}).get("type") != "enabled"
+            and not contains_cache_marker(sdk_request_body(settings.request_params or {}, _SDK_OPTION_KEYS))
+            and not settings.has_body_overrides(("messages",))
+        ),
     )
 
 
@@ -1030,10 +1051,9 @@ def _anthropic_kwargs(authored: dict[str, Any], api_key: str | None, runtime_pat
     client_params = kwargs.get("client_params") or {}
     if "base_url" in kwargs or "base_url" in client_params:
         return kwargs
-    name = ENDPOINT_VARIABLES["anthropic"]
-    base_url = get_secret_from_env(name, runtime_paths=runtime_paths)
+    base_url = resolve_base_url("anthropic", runtime_paths)
     # Given no endpoint, the SDK reads the variable itself and would take an exported blank as one.
-    if base_url is None and name in runtime_paths.process_env:
+    if base_url is None and ENDPOINT_VARIABLES["anthropic"] in runtime_paths.process_env:
         base_url = ANTHROPIC_BASE_URL_DEFAULT
     if base_url is not None:
         kwargs["client_params"] = {**client_params, "base_url": base_url}

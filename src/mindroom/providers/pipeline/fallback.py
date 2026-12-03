@@ -220,7 +220,7 @@ async def fallback_stream(
     foreign continuation or encrypted replay state.
     """
     primary = ChainModel(model_name, None, lambda: inner, cooldown_key)
-    pinned = request.overrides.warm_cache_only or request.compact_on_demand
+    pinned = request.overrides.warm_cache_only or request.compact_on_demand or request.prewarm
     members = [primary] if pinned else _in_turn(primary, chain, allow_fallback=allow_fallback)
     # A success clears only the cooldown this request saw, not one a concurrent request set since.
     seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}

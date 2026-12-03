@@ -367,3 +367,13 @@ async def test_caching_needs_no_configuration(tmp_path: Path) -> None:
     payload, _ = await _send(tmp_path, [Message(role="system", content=_SHARED), Message(role="user", content="Hi")])
 
     assert _markers(payload) == [_ONE_HOUR, _ONE_HOUR]
+
+
+@pytest.mark.asyncio
+async def test_tool_schema_cache_control_property_preserves_automatic_markers(tmp_path: Path) -> None:
+    """A tool argument named cache_control must not disable warm-only requests or their automatic ladder."""
+    schema = {"type": "object", "properties": {"cache_control": {"type": "string"}}}
+    tool = ToolSpec(name="lookup", description="Look up a record.", parameters=schema, strict=None)
+    payload, _ = await _send(tmp_path, _conversation(), tools=[tool], overrides=RequestOverrides(warm_cache_only=True))
+    assert payload["tools"][0]["function"]["parameters"] == schema
+    assert payload["tools"][0]["cache_control"] == _ONE_HOUR

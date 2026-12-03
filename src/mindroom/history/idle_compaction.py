@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -21,7 +22,7 @@ from mindroom.history.storage import read_scope_state, set_pending_idle_compacti
 from mindroom.history.summarizer import Summarizer, SummaryModel
 from mindroom.history.tool_pruning import tier1_min_headroom
 from mindroom.history.types import PendingIdleCompaction, owner_scope
-from mindroom.llm.prompt_cache import prompt_activity_window
+from mindroom.llm.prompt_cache import effective_activity_window
 from mindroom.llm.provider import answering_identity
 from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
@@ -32,7 +33,7 @@ from mindroom.providers.prompt_cache_policy import configured_prompt_cache_polic
 from mindroom.session_storage.lanes import run_session_storage_operation
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.config.models import IdleCompactionConfig, ModelConfig
@@ -81,17 +82,23 @@ def resolve_idle_prompt_cache_policy(config: Config, model_name: str) -> PromptC
     return configured_prompt_cache_policy(model_config) if model_config is not None else None
 
 
-def _latest_answer_window(visible_runs: Sequence[AnyRunRecord]) -> tuple[float, float] | None:
-    answer = next(
+def latest_idle_anchor(visible_runs: Sequence[AnyRunRecord]) -> tuple[AnyRunRecord, Message] | None:
+    """Find the newest assistant answer and its owning run, not a replayed copy."""
+    return next(
         (
-            message
+            (run, message)
             for run in reversed(visible_runs)
             for message in reversed(run.messages)
             if message.role == "assistant" and not message.from_history
         ),
         None,
     )
-    return prompt_activity_window(answer) if answer is not None else None
+
+
+def latest_answer_window(visible_runs: Sequence[AnyRunRecord]) -> tuple[float, float] | None:
+    """Return the idle anchor's cache activity, including confirmed keep-warm hits."""
+    anchor = latest_idle_anchor(visible_runs)
+    return effective_activity_window(anchor[1]) if anchor is not None else None
 
 
 def _idle_timing(
@@ -99,7 +106,7 @@ def _idle_timing(
     visible_runs: Sequence[AnyRunRecord],
     now: float,
 ) -> tuple[float | None, float | None]:
-    if (window := _latest_answer_window(visible_runs)) is None:
+    if (window := latest_answer_window(visible_runs)) is None:
         return None, None
     earliest, latest = window
     return round(max(0.0, now - max(float(updated_at), latest)), 1), round(max(0.0, now - earliest), 1)
@@ -122,7 +129,7 @@ def idle_compaction_window(
     if not idle_policy_eligible(policy, idle_seconds_override):
         return None
     assert policy is not None
-    if (window := _latest_answer_window(visible_runs)) is None:
+    if (window := latest_answer_window(visible_runs)) is None:
         return None
     earliest, latest = window
     ttl = policy.warm_ttl_seconds
@@ -297,6 +304,14 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
     if budget is None:
         return None
     before, cap, request_tokens, static_tokens, history_budget = budget
+    if before_request is not None:
+        on_send = fork.request.on_send
+
+        async def on_dispatch(body: Mapping[str, object]) -> None:
+            await on_send(body)
+            before_request()
+
+        fork = replace(fork, request=replace(fork.request, on_send=on_dispatch))
     record_usage = scope_usage_recorder(storage, session.session_id)
     last_usage: MessageMetrics | None = None
 
@@ -375,7 +390,6 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
             threshold_tokens=idle_threshold,
             warm_clock=clock,
             guard_commit=guard_commit,
-            before_request=before_request,
             on_usage=on_usage,
             complete=persist_pending_marker,
             max_after_tokens=static_tokens + cap,
@@ -404,7 +418,6 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
         session_id=session.session_id,
         scope=owner_scope(session),
         on_usage=on_usage,
-        before_request=before_request,
         clock=clock,
     )
 

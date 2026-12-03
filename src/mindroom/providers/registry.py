@@ -19,7 +19,6 @@ from mindroom.config.models import (
 from mindroom.llm.errors import AuthenticationFailed
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
-from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
 from mindroom.providers.anthropic.settings import ClaudeRouteKind
 from mindroom.providers.claude_code.settings import ClaudeCodeSettings
 from mindroom.providers.credentials import (
@@ -31,9 +30,8 @@ from mindroom.providers.extra_kwargs import reject_unsupported_extra_kwargs, set
 from mindroom.providers.gemini.settings import GeminiSettings
 from mindroom.providers.github_copilot.settings import GitHubCopilotSettings
 from mindroom.providers.identity import model_identity
-from mindroom.providers.names import provider_route
+from mindroom.providers.names import ENDPOINT_VARIABLES, provider_route
 from mindroom.providers.ollama.settings import OllamaSettings
-from mindroom.providers.openai.build import ENDPOINT_VARIABLES as OPENAI_ENDPOINT_VARIABLES
 from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, ProviderRuntime, configured_openai_local_tokenizer
 from mindroom.providers.openai.build import accepted_extra_kwargs as openai_accepted_extra_kwargs
 from mindroom.providers.openai.build import build_provider as build_openai_provider
@@ -76,8 +74,6 @@ _COUNTER_FAMILIES = dict.fromkeys(_CLAUDE_PROVIDERS | {"claude_code"}, "claude")
 _DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS = 300.0
 # Local servers can stay silent for minutes while a request queues or a model loads.
 _LOCAL_STREAM_PROVIDERS = frozenset({"ollama", "llama_cpp"})
-# The runtime env variable each route reads its endpoint from when its config sets none, as the builders declare it.
-_ENDPOINT_VARIABLES: dict[str, str] = {**OPENAI_ENDPOINT_VARIABLES, **CLAUDE_ENDPOINT_VARIABLES}
 # The ``extra_kwargs`` keys of each provider whose one settings type takes every key it declares.
 _SETTINGS_KEYS = {
     "claude_code": settings_keys(ClaudeCodeSettings),
@@ -376,7 +372,7 @@ def stream_idle_timeout_seconds(model_config: ModelConfig, runtime_paths: Runtim
     provider = provider_route(model_config.provider)
     if provider in _LOCAL_STREAM_PROVIDERS or _sets_base_url(model_config.extra_kwargs):
         return None
-    if (variable := _ENDPOINT_VARIABLES.get(provider)) and runtime_paths.first_env_value((variable,)):
+    if (variable := ENDPOINT_VARIABLES.get(provider)) and runtime_paths.first_env_value((variable,)):
         return None
     return _DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS
 

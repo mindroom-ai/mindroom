@@ -844,11 +844,11 @@ async def test_wire_idle_fork_skips_when_model_or_cache_at_dispatch_is_unproven(
     now: float = _TS + (360 if skip_reason == "authored_cache_markers" else 50)
     summarizer = replace(_summarizer(model), clock=lambda: now)
 
-    def expire_cache() -> None:
-        nonlocal now
-        now = _TS + EXTENDED_PROMPT_CACHE.warm_ttl_seconds
-
-    idle = replace(summarizer, before_request=expire_cache) if skip_reason == "cache_cold" else summarizer
+    if skip_reason == "cache_cold":
+        checks = iter((now, _TS + EXTENDED_PROMPT_CACHE.warm_ttl_seconds))
+        idle = replace(summarizer, clock=lambda: next(checks))
+    else:
+        idle = summarizer
     with capture_logs() as logs:
         assert (
             await summarize_chunk(idle, None, [run], state=ChunkState(idle.model, None, fork=fork, fork_only=True))

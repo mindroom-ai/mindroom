@@ -53,7 +53,9 @@ from mindroom.history.storage import (
 from mindroom.history.summarizer import load_summarizer
 from mindroom.history.summary_call import is_summary_timeout
 from mindroom.history.summary_fork import (
+    SummaryFork,
     build_scope_fork,
+    build_scope_replay_request,
     lookup_fork_frame,
     remember_fork_frame,
     warm_frame_key,
@@ -95,7 +97,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.history.request_size import RequestFrame, RequestSizer
     from mindroom.history.session_context import ScopeSessionContext
-    from mindroom.history.summary_fork import SummaryFork
     from mindroom.history.types import CompactionLifecycle, CompactionOutcome, NativeHistory, PendingIdleCompaction
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelIdentity, ModelProvider, ModelRequest
@@ -130,22 +131,11 @@ async def _build_scope_fork(
     plan: ResolvedHistoryExecutionPlan,
     session: ConversationSession,
     runs: Sequence[AnyRunRecord],
-    *,
-    fork_only: bool = False,
-    native_basis: str | None = None,
 ) -> SummaryFork | None:
     if not runs or plan.compaction_context_window is None:
         return None
-    if native_basis is None and (template.native_compaction is not None or latest_native_settings(runs) is not None):
-        logger.info(
-            "Compaction fork skipped",
-            session_id=session.session_id,
-            scope=owner_scope(session).key,
-            model_name=plan.active_model_name if fork_only else plan.compaction_model_name,
-            mid_turn=False,
-            compaction_strategy="skipped" if fork_only else "xml",
-            fork_skip_reason="native_compaction_active",
-        )
+    if template.native_compaction is not None or latest_native_settings(runs) is not None:
+        _log_native_fork_skip(session, plan, fork_only=False)
         return None
     return await asyncio.to_thread(
         build_scope_fork,
@@ -158,7 +148,23 @@ async def _build_scope_fork(
         summary=session.summary,
         runs=runs,
         pruned_tool_outputs=read_scope_state(session).pruned_tool_output_map(),
-        native_basis=native_basis,
+    )
+
+
+def _log_native_fork_skip(
+    session: ConversationSession,
+    plan: ResolvedHistoryExecutionPlan,
+    *,
+    fork_only: bool,
+) -> None:
+    logger.info(
+        "Compaction fork skipped",
+        session_id=session.session_id,
+        scope=owner_scope(session).key,
+        model_name=plan.active_model_name if fork_only else plan.compaction_model_name,
+        mid_turn=False,
+        compaction_strategy="skipped" if fork_only else "xml",
+        fork_skip_reason="native_compaction_active",
     )
 
 
@@ -690,40 +696,75 @@ async def scope_fork_from_warm_frame(
     runs: Sequence[AnyRunRecord],
     fork_only: bool = False,
 ) -> SummaryFork | None:
-    """Build the same stored-history fork for manual and idle compaction when a recent frame exists."""
+    """Build a sized whole-history fork for manual or idle compaction."""
+    plan = inputs.execution_plan
+    window = (
+        config.get_model_context_window(plan.active_model_name) or plan.replay_window_tokens
+        if fork_only
+        else plan.compaction_context_window
+    )
+    if window is None:
+        return None
+    replay = await _scope_replay_from_warm_frame(context, inputs, model, runs, allow_native=fork_only)
+    if replay is None:
+        return None
+    request, native_basis = replay
+    return SummaryFork(
+        request_sizer(model, config, plan.active_model_name),
+        request,
+        window,
+        plan.reserve_tokens,
+        mid_turn=False,
+        native_basis=native_basis,
+    )
+
+
+async def scope_prewarm_request(
+    context: ScopeSessionContext,
+    inputs: HistoryPreparationInputs,
+    model: ModelProvider,
+    runs: Sequence[AnyRunRecord],
+) -> ModelRequest | None:
+    """Rebuild the last request's warm replay without a compaction window or directive."""
+    replay = await _scope_replay_from_warm_frame(context, inputs, model, runs, allow_native=True)
+    return replay[0] if replay is not None else None
+
+
+async def _scope_replay_from_warm_frame(
+    context: ScopeSessionContext,
+    inputs: HistoryPreparationInputs,
+    model: ModelProvider,
+    runs: Sequence[AnyRunRecord],
+    *,
+    allow_native: bool,
+) -> tuple[ModelRequest, str | None] | None:
     session = context.session
-    if session is None:
+    if session is None or not runs:
         return None
     frame = lookup_fork_frame(warm_frame_key(context.storage.path, context.scope, session.session_id))
     if frame is None:
         return None
     template, system_messages = frame
-    plan = inputs.execution_plan
-    native_basis = None
-    if fork_only:
-        # Idle compaction never uses the separately configured XML compaction model.
-        window = config.get_model_context_window(plan.active_model_name) or plan.replay_window_tokens
-        plan = replace(plan, compaction_context_window=window)
-        if template.native_compaction is not None:
-            native_basis = await asyncio.to_thread(
-                warm_native_basis,
-                model,
-                template,
-                system_messages,
-                session,
-                runs,
-                inputs,
-            )
-    return await _build_scope_fork(
-        request_sizer(model, config, plan.active_model_name),
-        template,
-        system_messages,
-        plan,
-        session,
-        runs,
-        fork_only=fork_only,
-        native_basis=native_basis,
-    )
+
+    def build() -> tuple[ModelRequest, str | None] | None:
+        native_basis = None
+        if template.native_compaction is not None or latest_native_settings(runs) is not None:
+            if allow_native and template.native_compaction is not None:
+                native_basis = warm_native_basis(model, template, system_messages, session, runs, inputs)
+            if native_basis is None:
+                _log_native_fork_skip(session, inputs.execution_plan, fork_only=allow_native)
+                return None
+        request = build_scope_replay_request(
+            template,
+            system_messages,
+            owner_scope(session),
+            session.summary,
+            runs,
+            read_scope_state(session).pruned_tool_output_map(),
+        )
+        return request, native_basis
+
+    return await asyncio.to_thread(build)
 
 
 def _manual_summary_cap(runs: Sequence[AnyRunRecord], limit: int, identity: ModelIdentity) -> int:

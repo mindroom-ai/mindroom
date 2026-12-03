@@ -212,7 +212,6 @@ async def compact_native_scope(  # noqa: C901, PLR0915 - keep the provider call 
     threshold_tokens: int,
     warm_clock: Callable[[], float] | None = None,
     guard_commit: CompactionCommitGuard | None = None,
-    before_request: Callable[[], None] | None = None,
     on_usage: SummaryUsageRecorder | None = None,
     complete: _Complete | None = None,
     max_after_tokens: int | None = None,
@@ -239,12 +238,10 @@ async def compact_native_scope(  # noqa: C901, PLR0915 - keep the provider call 
         raise ConversationChangedError
     idle = warm_clock is not None
     request = compaction_fork_request(replace(fork.request, compact_on_demand=True), warm_only=idle)
-    sent = request if warm_clock is None else pin_warm_dispatch(fork, request, warm_clock)[0]
+    model = fork.sizer.model
+    sent = request if warm_clock is None else pin_warm_dispatch(model, answer, request, warm_clock)[0]
     if sent is None:
         return None
-    model = fork.sizer.model
-    if before_request is not None:
-        before_request()
     try:
         item, usage = await request_native_compaction(
             model=model,

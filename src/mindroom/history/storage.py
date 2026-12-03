@@ -199,6 +199,16 @@ def _remove_redacted_event_from_history(
     return True
 
 
+async def redacted_scope_history_events(
+    storage: ConversationStore,
+    session: ConversationSession,
+    redacted_history_events: Callable[[tuple[str, ...]], Awaitable[Mapping[str, str | None]]],
+) -> Mapping[str, str | None]:
+    """Find redactions in replay and summary provenance without changing the conversation."""
+    ids = await run_blocking_until_complete(_read_scope_history_event_ids, storage, session)
+    return await redacted_history_events(tuple(sorted(ids))) if ids else {}
+
+
 async def remove_history_of_redacted_events(
     storage: ConversationStore,
     session: ConversationSession,
@@ -213,10 +223,7 @@ async def remove_history_of_redacted_events(
     """
     removed_event_ids: list[str] = []
     while True:
-        event_ids = await run_blocking_until_complete(_read_scope_history_event_ids, storage, session)
-        if not event_ids:
-            return removed_event_ids
-        redacted = await redacted_history_events(tuple(sorted(event_ids)))
+        redacted = await redacted_scope_history_events(storage, session, redacted_history_events)
         newly_removed: list[str] = []
         for event_id in sorted(set(redacted).difference(removed_event_ids)):
             removal = partial(

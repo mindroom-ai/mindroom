@@ -17,6 +17,7 @@ from mindroom.providers.cache_ladder import (
     mark_message_cache_rungs,
     prompt_cache_control,
 )
+from mindroom.providers.names import is_openrouter_anthropic_model
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -27,7 +28,6 @@ __all__ = [
     "takes_automatic_markers",
 ]
 
-_ANTHROPIC_MODEL_PREFIXES = ("anthropic/", "~anthropic/")
 _SYSTEM_ROLES = frozenset({"system", "developer"})
 # Roles whose non-empty string content is sent as a text part on the automatic cache path.
 _TEXT_PART_ROLES = frozenset({"user", "assistant", "tool"})
@@ -40,7 +40,7 @@ def openrouter_prompt_cache_control(
     extended_cache_time: bool,
 ) -> dict[str, str] | None:
     """Return the breakpoint marker for an Anthropic-routed model, or None when caching does not apply."""
-    if not cache_system_prompt or not model_id.startswith(_ANTHROPIC_MODEL_PREFIXES):
+    if not cache_system_prompt or not is_openrouter_anthropic_model(model_id):
         return None
     return prompt_cache_control(extended_cache_time=extended_cache_time)
 
@@ -75,8 +75,8 @@ def takes_automatic_markers(request_kwargs: dict[str, Any]) -> bool:
     Any authored ``cache_control`` (on messages, tools, or the ``extra_body`` the SDK merges into the payload) turns
     them all off.
     """
-    return isinstance(request_kwargs.get("messages"), list) and not any(
-        contains_cache_marker(request_kwargs.get(key)) for key in ("messages", "tools", "extra_body")
+    return isinstance(request_kwargs.get("messages"), list) and not (
+        contains_cache_marker(request_kwargs) or contains_cache_marker(request_kwargs.get("extra_body"))
     )
 
 

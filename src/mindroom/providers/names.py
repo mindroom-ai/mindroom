@@ -26,6 +26,16 @@ ROUTE_PROVIDERS = {
     "zai": "ZAI",
 }
 PROVIDER_ROUTES = frozenset(ROUTE_PROVIDERS)
+
+# Endpoint overrides the wire builders read from the runtime when the config sets none.
+ENDPOINT_VARIABLES = {
+    "anthropic": "ANTHROPIC_BASE_URL",
+    "vertexai_claude": "ANTHROPIC_VERTEX_BASE_URL",
+    "openai": "OPENAI_BASE_URL",
+    "groq": "GROQ_BASE_URL",
+    "cerebras": "CEREBRAS_BASE_URL",
+}
+
 # OpenRouter model ID prefixes routed through its Gemini request translator, whose ``role: "tool"`` parser
 # extracts ``{...}`` substrings out of non-JSON text into ``functionResponse.response`` and drops surrounding text.
 _OPENROUTER_GEMINI_MODEL_PREFIXES = ("google/gemini-", "~google/gemini-")
@@ -43,6 +53,11 @@ def provider_route(provider: str) -> str:
     """
     canonical = normalized_provider_name(provider)
     return _PROVIDER_ALIASES.get(canonical, canonical)
+
+
+def is_openrouter_anthropic_model(model_id: str) -> bool:
+    """Whether OpenRouter routes the named model to an Anthropic-family upstream."""
+    return model_id.startswith(("anthropic/", "~anthropic/"))
 
 
 def is_openrouter_gemini_model(model: str) -> bool:

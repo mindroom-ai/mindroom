@@ -1228,6 +1228,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.history.idle_keep_warm",
     "mindroom.api.dictation",
     "mindroom.call_transcripts",
     "mindroom.response_turn",
@@ -1531,11 +1532,11 @@ depends_on = ["mindroom.providers.extra_kwargs", "mindroom.providers.wire_option
 
 [[modules]]
 path = "mindroom.providers.openai.openrouter_cache"
-depends_on = ["mindroom.providers.cache_ladder"]
+depends_on = ["mindroom.providers.cache_ladder", "mindroom.providers.names"]
 
 [[modules]]
 path = "mindroom.providers.identity"
-depends_on = ["mindroom.llm", "mindroom.providers.names", "mindroom.model_defaults"]
+depends_on = ["mindroom.credentials.environment", "mindroom.llm", "mindroom.providers.names", "mindroom.model_defaults"]
 
 # Provider key probes and how configured endpoints relate to them.
 [[modules]]
@@ -1954,6 +1955,7 @@ visibility = [
     "mindroom.providers.anthropic.messages",
     "mindroom.providers.credentials",
     "mindroom.providers.gemini",
+    "mindroom.providers.identity",
     "mindroom.providers.openai",
     "mindroom.reactive_triggers.external_sources",
     "mindroom.usage.provider_accounts",
@@ -4855,6 +4857,24 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.history.idle_keep_warm"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.file_locks",
+    "mindroom.helper_usage",
+    "mindroom.history.idle_compaction",
+    "mindroom.history.runtime",
+    "mindroom.history.summary_fork",
+    "mindroom.llm",
+    "mindroom.logging_config",
+    "mindroom.providers.identity",
+    "mindroom.providers.pipeline",
+    "mindroom.tool_system.context_bound_streams",
+    "mindroom.usage.storage",
+]
+visibility = ["mindroom.orchestration.idle_compaction_runtime"]
+
+[[modules]]
 path = "mindroom.history.idle_compaction"
 depends_on = [
     "mindroom.history.native_checkpoint",
@@ -4874,7 +4894,7 @@ depends_on = [
     "mindroom.providers.prompt_cache_policy",
     "mindroom.session_storage.lanes",
 ]
-visibility = ["mindroom.orchestration.idle_compaction_runtime"]
+visibility = ["mindroom.orchestration.idle_compaction_runtime", "mindroom.history.idle_keep_warm"]
 
 [[modules]]
 path = "mindroom.history.request_size"
@@ -4904,6 +4924,7 @@ depends_on = [
     "mindroom.llm",
 ]
 visibility = [
+    "mindroom.history.idle_keep_warm",
     "mindroom.history.native_checkpoint",
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.runtime",
@@ -5085,6 +5106,7 @@ visibility = ["mindroom.providers.anthropic.messages"]
 [[modules]]
 path = "mindroom.providers.anthropic.messages"
 depends_on = [
+    "mindroom.providers.cache_ladder",
     "mindroom.providers.prompt_cache_policy",
     "mindroom.constants",
     "mindroom.credentials.environment",
@@ -5433,10 +5455,13 @@ depends_on = [
 [[modules]]
 path = "mindroom.orchestration.idle_compaction_runtime"
 depends_on = [
+    "mindroom.budgets.pricing",
+    "mindroom.config.models",
     "mindroom.ai_policy",
     "mindroom.background_tasks",
     "mindroom.history.compaction",
     "mindroom.history.idle_compaction",
+    "mindroom.history.idle_keep_warm",
     "mindroom.history.policy",
     "mindroom.history.replay",
     "mindroom.history.session_context",
@@ -5828,6 +5853,7 @@ expose = ["InboxResponses"]
 path = "mindroom.response_runner"
 depends_on = [
     "mindroom.matrix.provenance",
+    "mindroom.providers.identity",
     "mindroom.teams.formation",
     "mindroom.ai_policy",
     "mindroom.bot_runtime_view",
@@ -8844,6 +8870,7 @@ visibility = [
 path = "mindroom.tool_system.context_bound_streams"
 depends_on = ["mindroom.background_tasks"]
 visibility = [
+    "mindroom.history.idle_keep_warm",
     "mindroom.custom_tools.code_mode",
     "mindroom.approval.execution",
     "mindroom.history.summary_call",
@@ -9824,6 +9851,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.turn_plan"
 depends_on = [
+    "mindroom.providers.identity",
     "mindroom.agent_cli.minimal_mode_preflight",
     "mindroom.agent_modes",
     "mindroom.hooks",
@@ -10944,6 +10972,7 @@ expose = [
     "refresh_agent_memory_search",
     "search_agent_memories",
     "stamp_entrypoint_snapshot",
+    "touch_entrypoint_snapshot",
     "store_conversation_memory",
     "strip_user_turn_time_prefix",
     "update_agent_memory",
@@ -14894,6 +14923,7 @@ depends_on = [
 path = "mindroom.usage.storage"
 depends_on = ["mindroom.history.types", "mindroom.llm"]
 visibility = [
+    "mindroom.history.idle_keep_warm",
     "mindroom.session_storage.legacy_agno3_conversion",
     "mindroom.session_storage.legacy_usage_ledger",
     "mindroom.session_storage.legacy_usage_totals",

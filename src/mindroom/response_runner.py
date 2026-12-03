@@ -82,6 +82,7 @@ from mindroom.participation import ParticipationGate
 from mindroom.participation_judgment import create_participation_decider
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.identity import session_warm_key
 from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation
 from mindroom.reply_scope import (
     ClaimRefused,
@@ -2767,6 +2768,7 @@ class ResponseRunner:
         *,
         runtime_model: TurnModel,
         thread_id: str | None,
+        execution_identity: ToolExecutionIdentity,
     ) -> str:
         """Let a judge move a thread whose prompt cache went cold to the agent's cheap model."""
         resolved_model = runtime_model.model_name
@@ -2790,6 +2792,7 @@ class ResponseRunner:
         if cold_cache_route is None:
             return resolved_model
         settings, cheap_model = cold_cache_route
+        storage = resolve_agent_storage(self.deps.agent_name, config, self.deps.runtime_paths, execution_identity)
         selected = await select_cold_cache_model(
             settings,
             config=config,
@@ -2803,6 +2806,13 @@ class ResponseRunner:
                 agent_user_id=self.deps.matrix_full_id,
                 source_event_ids=request.sources.logical_source_event_ids,
                 now=time.time(),
+                session_key=session_warm_key(
+                    storage.session_state_root,
+                    self.deps.agent_name,
+                    request.response_envelope.target.session_id,
+                    config.models[resolved_model],
+                    runtime_paths=self.deps.runtime_paths,
+                ),
             ),
             context=self.locked.judgment_context(request),
             prompt=request.prompt,
@@ -2870,7 +2880,12 @@ class ResponseRunner:
         active_model_name = (
             None
             if selection or (plan and plan.model_name)
-            else await self._cold_cache_model(request, runtime_model=runtime_model, thread_id=request.thread_id)
+            else await self._cold_cache_model(
+                request,
+                runtime_model=runtime_model,
+                thread_id=request.thread_id,
+                execution_identity=execution_identity,
+            )
         )
         if request.pipeline_timing is not None:
             request.pipeline_timing.mark("response_runtime_start")

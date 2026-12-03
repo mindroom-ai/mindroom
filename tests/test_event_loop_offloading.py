@@ -498,13 +498,17 @@ async def test_serial_agent_build_cancellation_drains_the_build(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_snapshot", [False, True])
 async def test_prepare_agent_and_prompt_file_memory_preserves_reusable_build(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    with_snapshot: bool,
 ) -> None:
     """File-memory overlap reuses the caller-owned build without rebuilding it, and renders its context per turn."""
     reusable_build = _build("caller context")
     create_agent_mock = MagicMock(side_effect=AssertionError("caller-owned build must not be rebuilt"))
+    snapshot = (tmp_path / "memory.json", 42) if with_snapshot else None
 
     async def prepare_history(*_args: object, **kwargs: object) -> _PreparedExecutionContext:
         assert kwargs["build"] is reusable_build
@@ -525,6 +529,7 @@ async def test_prepare_agent_and_prompt_file_memory_preserves_reusable_build(
             return_value=MemoryPromptParts(
                 session_preamble="session memory",
                 transient_turn_context="turn memory",
+                entrypoint_snapshot=snapshot,
             ),
         ),
     )
@@ -540,8 +545,10 @@ async def test_prepare_agent_and_prompt_file_memory_preserves_reusable_build(
     )
 
     assert prepared.build is reusable_build
+    assert prepared.entrypoint_snapshot == snapshot
     assert system_text(prepared.spec.system_messages).endswith("caller context\n\nsession memory")
-    # The build's own prompt is never changed by a turn.
+    # The reusable build never picks up turn-specific memory.
+    assert reusable_build.request_template.entrypoint_snapshot is None
     assert reusable_build.prompt.turn_context == "caller context"
     assert prepared.unseen_event_ids == ["$memory"]
     assert prepared.prepared_history.prepared_context_tokens == 42

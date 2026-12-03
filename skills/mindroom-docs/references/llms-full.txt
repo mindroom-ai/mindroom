@@ -4107,6 +4107,20 @@ An agent or team can override `compaction.idle` with `enabled`, `idle_seconds`, 
 Set `idle_seconds` to a positive whole number, such as `120` for an earlier attempt on an extended cache. An override that leaves too little time before expiry skips idle compaction.
 The default idle threshold is half the foreground trigger. Set either `threshold_tokens` or `threshold_percent` (of the replay window), not both.
 
+### Idle prompt-cache keep-warm
+
+MindRoom can pay the cache-read price to extend a large, already-warm prompt cache without generating a reply or changing conversation history.
+This applies only to unresolved Matrix threads that replay all history on a supported one-hour Claude cache (direct Anthropic or OpenRouter Messages or Chat Completions), and only when idle compaction has not sent a request for that reply.
+Keep-warm stops on a miss, new conversation activity, or when it reaches its per-reply cap, which configured cache prices can lower further.
+
+Set `defaults.prompt_cache_keep_warm` globally, or override individual fields on an agent or team:
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | bool | `true` | Set `false` to opt out without disabling compaction |
+| `min_tokens` | int, >= 1 | `50000` | Minimum cached input tokens reported by the last reply |
+| `max_pings` | int, >= 0 | `3` | Upper limit on refresh requests after one reply; `0` disables them |
+
 ### Manual compaction
 
 Add the `compact_context` tool to an agent's `tools` to let it request compaction itself.

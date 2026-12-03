@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     from mindroom.history.types import PreparedHistoryState
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_turn import PausedAttempt
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_model import ModelScope, TurnBudget, TurnModel
 
 _SOURCE = SOURCE
@@ -513,9 +514,15 @@ async def test_agent_placeholder_applies_budget_without_double_logging_and_keeps
         *,
         runtime_model: TurnModel,
         thread_id: str | None,
+        execution_identity: ToolExecutionIdentity,
     ) -> str:
         observed_cold_cache_models.append(runtime_model.model_name)
-        return await original_cold_cache(request, runtime_model=runtime_model, thread_id=thread_id)
+        return await original_cold_cache(
+            request,
+            runtime_model=runtime_model,
+            thread_id=thread_id,
+            execution_identity=execution_identity,
+        )
 
     monkeypatch.setattr(turn.runner, "_cold_cache_model", spy_cold_cache)
 

@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 COMPACTED_REQUESTS_METADATA_KEY = "mindroom_compacted_requests"
 
 type IndependentUsageKind = Literal[
+    "prompt_cache_keep_warm",
     "call_transcript",
     "claude_agent",
     "compaction_summary",

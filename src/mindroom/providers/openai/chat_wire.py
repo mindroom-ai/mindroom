@@ -42,7 +42,7 @@ from mindroom.providers.wire_options import merge_body_layers, merge_headers
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from openai.types.chat import ChatCompletionChunk
+    from openai.types.chat import ChatCompletion, ChatCompletionChunk
     from pydantic import BaseModel
 
     from mindroom.llm.messages import Message, ToolResultView
@@ -56,6 +56,7 @@ __all__ = [
     "ChatTurnParts",
     "ChatWire",
     "chat_body_parts",
+    "chat_completion_parts",
     "chat_request_kwargs",
     "chat_stop_reason",
     "chat_turn_error",
@@ -624,6 +625,30 @@ def _usage_metrics(usage: Mapping[str, Any]) -> MessageMetrics:
     return MessageMetrics(tokens=replace(counts, total_tokens=usage.get("total_tokens") or 0))
 
 
+def chat_completion_parts(reply: ChatCompletion) -> ChatTurnParts:
+    """Read non-streaming usage and all choices, so unexpected output cannot pass as a cache-only reply."""
+    choice = reply.choices[0] if reply.choices else None
+    native = _extra(choice).get("native_finish_reason")
+    return ChatTurnParts(
+        content="".join(item.message.content or item.message.refusal or "" for item in reply.choices) or None,
+        reasoning="".join(
+            value for item in reply.choices if isinstance(value := _reasoning_field(_extra(item.message)), str)
+        )
+        or None,
+        tool_calls=[call.model_dump() for item in reply.choices for call in item.message.tool_calls or ()],
+        provider_data=_reply_metadata(reply),
+        usage=_usage_metrics(reply.usage.model_dump()) if reply.usage is not None else None,
+        finish_reason=(
+            "error"
+            if _extra(reply).get("error") or _extra(choice).get("error")
+            else choice.finish_reason
+            if choice is not None
+            else None
+        ),
+        native_finish_reason=native if isinstance(native, str) else None,
+    )
+
+
 def _chunk_usage(chunk: ChatCompletionChunk, wire: ChatWire) -> Mapping[str, Any] | None:
     """Return the usage a chunk reports; Groq streams its usage in its own chunk extension."""
     if wire.route == "groq":
@@ -644,8 +669,8 @@ def _completed_tool_calls(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return calls
 
 
-def _reply_metadata(reply: ChatCompletionChunk) -> dict[str, Any]:
-    """Return the ``id`` and unknown fields a chunk carried, for stored provider data."""
+def _reply_metadata(reply: ChatCompletion | ChatCompletionChunk) -> dict[str, Any]:
+    """Return the response ID and provider extensions, including the reported upstream."""
     data: dict[str, Any] = {}
     if reply.id:
         data["id"] = reply.id

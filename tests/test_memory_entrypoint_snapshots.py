@@ -49,7 +49,7 @@ def _preamble(
         frame=list(frame),
         lines=None if capped else tuple(text.splitlines()),
         now=now,
-    )
+    )[0]
 
 
 def test_reading_a_copy_in_the_twilight_zone_does_not_restart_its_idle_time() -> None:
@@ -123,7 +123,7 @@ def test_a_changed_frame_loads_a_cut_file_whose_body_is_unchanged() -> None:
             frame=frame,
             lines=None,
             now=0.0,
-        )
+        )[0]
 
     preamble(["header", "marker for 50"], "cut at 50")
     assert preamble(["header", "marker for 60"], "cut at 60") == "header\na\ncut at 60"

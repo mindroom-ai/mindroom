@@ -1,0 +1,627 @@
+"""Keep-warm only refreshes a proven, sufficiently large cache on a pinned route."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import replace
+from functools import partial
+from typing import TYPE_CHECKING, Any
+
+import httpx
+import pytest
+from structlog.testing import capture_logs
+
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
+from mindroom.config.main import Config
+from mindroom.config.models import ModelConfig, ModelPricing, PromptCacheKeepWarmConfig, resolve_prompt_cache_keep_warm
+from mindroom.file_locks import touch_file_version
+from mindroom.history import idle_keep_warm
+from mindroom.judgment.cold_cache import idle_seconds_before_turn
+from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
+from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.prompt_cache import (
+    ELASTIC_PROMPT_CACHE,
+    EXTENDED_PROMPT_CACHE,
+    FIXED_5M_PROMPT_CACHE,
+    clear_prompt_cache_refreshes,
+    effective_activity_window,
+    record_prompt_cache_refresh,
+    session_warm_touch,
+)
+from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec, TurnCompleted
+from mindroom.llm.request_identity import v2_digest
+from mindroom.llm.runs import RunRecord
+from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT, ANTHROPIC_OPENROUTER_BASE_URL
+from mindroom.providers.identity import model_identity, session_warm_key
+from mindroom.providers.openai.build import build_provider
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
+from mindroom.providers.pipeline.wrapped import WrappedProvider
+from mindroom.runtime_resolution import resolve_agent_storage
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from tests.conftest import test_runtime_paths
+from tests.providers.anthropic_family_support import claude_message, route_provider, sse_reply
+from tests.providers.golden_support import Wire, hide_provider_environment, pipeline_provider
+from tests.providers.openai_family_support import provider_runtime
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
+
+    from mindroom.constants import RuntimePaths
+    from mindroom.llm.prompt_cache import SessionWarmKey
+    from mindroom.llm.provider import PromptCacheTtl
+
+
+@pytest.fixture(autouse=True)
+def _clean_refresh_ledger() -> Iterator[None]:
+    clear_prompt_cache_refreshes()
+    yield
+    clear_prompt_cache_refreshes()
+
+
+def test_inherited_limits_and_cost_cap() -> None:
+    """Agent and team overrides inherit unspecified fields, including disabling keep-warm globally."""
+    config = Config(
+        defaults={"prompt_cache_keep_warm": {"enabled": False, "min_tokens": 100, "max_pings": 1}},
+        agents={"agent": AgentConfig(display_name="Agent", role="Help", prompt_cache_keep_warm={"max_pings": 5})},
+        teams={
+            "team": TeamConfig(
+                display_name="Team",
+                role="Help",
+                agents=["agent"],
+                prompt_cache_keep_warm={"enabled": True},
+            ),
+        },
+    )
+    assert resolve_prompt_cache_keep_warm(config, "agent") == PromptCacheKeepWarmConfig(
+        enabled=False,
+        min_tokens=100,
+        max_pings=5,
+    )
+    team = resolve_prompt_cache_keep_warm(config, "team")
+    assert team == PromptCacheKeepWarmConfig(enabled=True, min_tokens=100, max_pings=1)
+    model = ModelConfig(
+        provider="anthropic",
+        id="claude-sonnet-5-5",
+        pricing={"input": 5, "output": 25, "cache_write": 8, "cache_read": 1},
+    )
+    assert idle_keep_warm._keep_warm_ping_cap(team, model) == 1
+    assert idle_keep_warm._keep_warm_ping_cap(resolve_prompt_cache_keep_warm(config, "agent"), model) == 3
+    assert idle_keep_warm._keep_warm_ping_cap(PromptCacheKeepWarmConfig(), None) == 3
+    assert not idle_keep_warm._keep_warm_policy_eligible(FIXED_5M_PROMPT_CACHE)
+    assert not idle_keep_warm._keep_warm_policy_eligible(ELASTIC_PROMPT_CACHE)
+
+
+@pytest.mark.parametrize("write", [1, 2])
+def test_keep_warm_with_no_write_savings_has_zero_cap(write: int) -> None:
+    """A read must save money against a write for a priced route to ping."""
+    model = ModelConfig(
+        provider="anthropic",
+        id="claude-sonnet-5-5",
+        pricing={"input": 5, "output": 25, "cache_read": 2, "cache_write": write},
+    )
+    assert idle_keep_warm._keep_warm_ping_cap(PromptCacheKeepWarmConfig(), model) == 0
+
+
+def _session_key(paths: RuntimePaths, session: str = "thread") -> SessionWarmKey:
+    model = ModelConfig(provider="anthropic", id="claude-sonnet-5-5")
+    return session_warm_key(paths.storage_root, "agent", session, model, runtime_paths=paths)
+
+
+def test_refresh_window_is_scoped_and_does_not_move_backward(tmp_path: Path) -> None:
+    """Only a v2 refresh on this exact prefix and route advances the cache deadline."""
+    paths = test_runtime_paths(tmp_path)
+    stamp, route = v2_digest("prefix"), v2_digest("route")
+    answer = Message(role="assistant", created_at=100, meta=MessageMeta(request_identity=stamp, cache_routing=route))
+    run = RunRecord(run_id="run", messages=[answer])
+    assert effective_activity_window(answer) == (100, 100)
+    record_prompt_cache_refresh(request_identity=stamp, cache_route_key=route, started_at=99, finished_at=105)
+    assert effective_activity_window(answer) == (100, 100)
+    record_prompt_cache_refresh(
+        request_identity=stamp,
+        cache_route_key=route,
+        started_at=3280,
+        finished_at=3282,
+        session_key=_session_key(paths),
+    )
+    record_prompt_cache_refresh(
+        request_identity=stamp,
+        cache_route_key=route,
+        started_at=130,
+        finished_at=131,
+        session_key=_session_key(paths),
+    )
+    assert effective_activity_window(answer) == (3280, 3282)
+    assert effective_activity_window(answer, routing=v2_digest("other-route")) == (100, 100)
+    assert effective_activity_window(replace(answer, meta=replace(answer.meta, request_identity="legacy"))) == (
+        100,
+        100,
+    )
+    assert idle_keep_warm.idle_keep_warm_window(100, [run], policy=EXTENDED_PROMPT_CACHE, now=3282) == (6460, 6580)
+    assert idle_keep_warm.idle_keep_warm_window(100, [run], policy=EXTENDED_PROMPT_CACHE, now=6580) is None
+    assert idle_keep_warm.idle_keep_warm_window(6560, [run], policy=EXTENDED_PROMPT_CACHE, now=6550) is None
+    assert session_warm_touch(_session_key(paths)) == 3282
+    assert session_warm_touch(_session_key(paths, "other")) is None
+    assert answer.created_at == 100
+
+
+def test_refresh_ledger_is_bounded_lru(tmp_path: Path) -> None:
+    """Reading an old entry keeps it around while an untouched entry is evicted."""
+    paths = test_runtime_paths(tmp_path)
+    route = v2_digest("route")
+
+    def add(i: int) -> None:
+        record_prompt_cache_refresh(
+            request_identity=v2_digest(i),
+            cache_route_key=route,
+            started_at=2,
+            finished_at=3,
+            session_key=_session_key(paths, str(i)),
+        )
+
+    def window(i: int) -> tuple[float, float] | None:
+        return effective_activity_window(
+            Message(
+                role="assistant",
+                created_at=1,
+                meta=MessageMeta(request_identity=v2_digest(i), cache_routing=route),
+            ),
+        )
+
+    for i in range(512):
+        add(i)
+    assert session_warm_touch(_session_key(paths, "0")) == 3
+    add(512)
+    assert window(0) == (2, 3)
+    assert session_warm_touch(_session_key(paths, "0")) == 3
+    assert window(1) == (1, 1)
+    assert session_warm_touch(_session_key(paths, "1")) is None
+
+
+@pytest.mark.parametrize(("touch", "idle"), [(0, 90), (10, 90), (85, 15), (101, 90)])
+def test_cold_cache_idle_uses_only_a_newer_non_future_touch(tmp_path: Path, touch: int, idle: int) -> None:
+    """Cheap-model selection and planning see keep-warm before opening the stored session."""
+    session_key = _session_key(test_runtime_paths(tmp_path))
+    record_prompt_cache_refresh(
+        request_identity=v2_digest("prefix"),
+        cache_route_key=v2_digest("route"),
+        started_at=touch,
+        finished_at=touch,
+        session_key=session_key,
+    )
+    reply = ResolvedVisibleMessage(
+        "@agent:example.org",
+        "reply",
+        5000,
+        "$x",
+        {},
+        "$thread",
+        "$edit",
+        edited_timestamp=10000,
+    )
+    assert (
+        idle_seconds_before_turn(
+            [reply],
+            agent_user_id=reply.sender,
+            source_event_ids=(),
+            now=100,
+            session_key=session_key,
+        )
+        == idle
+    )
+    assert (
+        idle_seconds_before_turn([], agent_user_id=reply.sender, source_event_ids=(), now=100, session_key=session_key)
+        is None
+    )
+
+
+def test_guarded_sidecar_touch_never_marks_replacement(tmp_path: Path) -> None:
+    """Touch an unchanged sidecar, but never one replaced while the ping was in flight."""
+    path = tmp_path / "sidecar.json"
+    path.write_text("original")
+    os.utime(path, (100, 100))
+    version = path.stat()
+    touch_file_version(path, version, now=200)
+    assert path.stat().st_mtime == 200
+    touch_file_version(path, version, now=210)  # Same inode, but a newer mtime.
+    assert path.stat().st_mtime == 200
+    successor = tmp_path / "successor"
+    successor.write_text("next")
+    os.utime(successor, (220, 220))
+    successor.replace(path)
+    touch_file_version(path, version, now=230)
+    assert path.stat().st_mtime == 220
+    assert path.read_text() == "next"
+
+
+@pytest.mark.parametrize("beta", [False, True])
+@pytest.mark.parametrize("ttl", [None, "5m"])
+@pytest.mark.asyncio
+async def test_claude_prewarm_sends_zero_nonstreaming_tokens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ttl: PromptCacheTtl | None,
+    *,
+    beta: bool,
+) -> None:
+    """The final SDK body keeps thinking, tools and cache markers, over raw limits and stream overrides."""
+    hide_provider_environment(monkeypatch)
+    counts = {
+        "input_tokens": 5,
+        "output_tokens": 0,
+        "cache_read_input_tokens": 60_000,
+        "cache_creation_input_tokens": 0,
+    }
+    wire = Wire(httpx.Response(200, json=claude_message([], stop_reason="max_tokens", usage=counts)))
+    provider = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        id="anthropic/claude-sonnet-5-5" if beta else "claude-sonnet-5-5",
+        extra_kwargs={
+            "base_url": ANTHROPIC_OPENROUTER_BASE_URL if beta else None,
+            "thinking": {"type": "adaptive"},
+            "request_params": {"max_tokens": 998, "extra_body": {"max_tokens": 999, "stream": True}},
+        },
+    )
+    assert provider.capabilities.prompt_cache_prewarm
+    request = ModelRequest(
+        messages=(Message(role="system", content="System"), Message(role="user", content="Task")),
+        tools=(
+            ToolSpec(
+                name="lookup",
+                description="Look up a test record",
+                strict=beta,
+                parameters={"type": "object", "properties": {"cache_control": {"type": "string"}}},
+            ),
+        ),
+    )
+    prewarm = replace(request, prewarm=True, overrides=replace(request.overrides, prompt_cache_ttl=ttl))
+    assert provider.context_key(prewarm) == provider.context_key(request)
+    with capture_logs() as logs:
+        events = [event async for event in provider.stream(prewarm)]
+    assert len(wire.requests) == 1
+    assert isinstance(completed := events[-1], TurnCompleted)
+    assert (completed.stop_reason, completed.message.metrics.tokens.cache_read_tokens) == ("output_limit", 60_000)
+    assert not any(log["event"] == "claude_output_limit_reached" for log in logs)
+    body = wire.body()
+    assert (body["max_tokens"], body["stream"], body["thinking"]["type"]) == (0, False, "adaptive")
+    assert body["tools"][0]["name"] == "lookup"
+    assert body["system"][0]["cache_control"] == {"type": "ephemeral", **({"ttl": "1h"} if ttl is None else {})}
+
+
+@pytest.mark.parametrize(
+    ("route", "kwargs"),
+    [
+        ("bedrock_claude", {}),
+        ("vertexai_claude", {}),
+        ("anthropic", {"cache_system_prompt": False}),
+        ("anthropic", {"thinking": {"type": "enabled", "budget_tokens": 2048}}),
+        ("anthropic", {"request_params": {"extra_body": {"cache_control": {"type": "ephemeral", "ttl": "1h"}}}}),
+        ("anthropic", {"request_params": {"messages": []}}),
+        ("anthropic", {"base_url": "https://proxy.example.org"}),
+    ],
+)
+def test_claude_prewarm_is_a_narrow_capability(tmp_path: Path, route: str, kwargs: dict[str, object]) -> None:
+    """Manual thinking, authored wires, and unverified endpoints never get a ping."""
+    assert not route_provider(route, tmp_path, Wire(), extra_kwargs=kwargs).capabilities.prompt_cache_prewarm
+
+
+@pytest.mark.parametrize("finish_reason", ["length", "error"])
+@pytest.mark.parametrize("ttl", [None, "5m"])
+@pytest.mark.asyncio
+async def test_openrouter_prewarm_parses_nonstreaming_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    finish_reason: str,
+    ttl: PromptCacheTtl | None,
+) -> None:
+    """Preserve provider prefs and reasoning; a zero-limit finish is not a warning, an error still is."""
+    hide_provider_environment(monkeypatch)
+    model = "anthropic/claude-sonnet-5.5"
+    wire = Wire(
+        httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-test",
+                "model": model,
+                "object": "chat.completion",
+                "provider": "Anthropic",
+                "created": 1,
+                "choices": [
+                    {"index": 0, "finish_reason": finish_reason, "message": {"role": "assistant", "content": None}},
+                ],
+                "usage": {
+                    "prompt_tokens": 60005,
+                    "completion_tokens": 0,
+                    "total_tokens": 60005,
+                    "prompt_tokens_details": {"cached_tokens": 60000, "cache_write_tokens": 0},
+                },
+            },
+        ),
+    )
+    extra = {
+        "max_tokens": 123,
+        "max_completion_tokens": 456,
+        "stream_options": {"include_usage": True},
+        "stream": True,
+        "provider": {"order": ["Anthropic"]},
+        "reasoning": {"effort": "medium"},
+    }
+    provider = build_provider(
+        ModelConfig(
+            provider="openrouter",
+            id=model,
+            api_key="test-key",
+            extra_kwargs={
+                "request_params": {"max_completion_tokens": 789, "extra_body": extra},
+            },
+        ),
+        provider_runtime(test_runtime_paths(tmp_path), http_client=wire.client),
+    )
+    assert provider.capabilities.prompt_cache_prewarm
+    request = ModelRequest(messages=(Message(role="system", content="System"), Message(role="user", content="Task")))
+    prewarm = replace(request, prewarm=True, overrides=replace(request.overrides, prompt_cache_ttl=ttl))
+    assert provider.context_key(prewarm) == provider.context_key(request)
+    adapter = provider
+    provider = WrappedProvider(
+        pipeline_provider(adapter) if finish_reason == "length" else adapter,
+        partial(
+            fallback_stream,
+            model_name="primary",
+            cooldown_key="primary",
+            chain=[
+                ChainModel("fallback", None, lambda: adapter, "fallback"),
+            ],
+        ),
+    )
+    with capture_logs() as logs:
+        if finish_reason == "error":
+            with pytest.raises(ProviderError, match="finish_reason=error"):
+                _ = [event async for event in provider.stream(prewarm)]
+        else:
+            events = [event async for event in provider.stream(prewarm)]
+            assert isinstance(completed := events[-1], TurnCompleted)
+            assert (completed.stop_reason, completed.message.metrics.tokens.cache_read_tokens) == (
+                "output_limit",
+                60_000,
+            )
+    assert any(log["event"] == "chat_abnormal_finish" for log in logs) == (finish_reason == "error")
+    if finish_reason == "length":
+        assert any(log["event"] == "LLM usage" and log.get("served_provider") == "Anthropic" for log in logs)
+    assert len(wire.requests) == 1
+    body = wire.body()
+    assert (body["max_tokens"], body["stream"]) == (0, False)
+    assert "stream_options" not in body
+    assert "max_completion_tokens" not in body
+    assert body["provider"] == extra["provider"]
+    assert body["reasoning"] == extra["reasoning"]
+    assert body["messages"][0]["content"][0]["cache_control"] == {
+        "type": "ephemeral",
+        **({"ttl": "1h"} if ttl is None else {}),
+    }
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"api": "responses"},
+        {"id": "openrouter/auto"},
+        {"id": "anthropic/claude-sonnet-5.5@preset/demo"},
+        {"id": "deepseek/deepseek-v4-pro"},
+        {"extra_kwargs": {"models": ["anthropic/claude-opus-5.5"]}},
+        *(
+            {"extra_kwargs": {"request_params": {"extra_body": {key: None}}}}
+            for key in ("model", "fallbacks", "route", "preset", "messages")
+        ),
+    ],
+)
+def test_openrouter_prewarm_excludes_unpinned_models_and_responses(tmp_path: Path, overrides: dict[str, Any]) -> None:
+    """A configured model name alone is not proof that OpenRouter will send to it."""
+    model = ModelConfig.model_validate(
+        {"provider": "openrouter", "id": "anthropic/claude-sonnet-5.5", "api_key": "test-key", **overrides},
+    )
+    assert not build_provider(model, provider_runtime(test_runtime_paths(tmp_path))).capabilities.prompt_cache_prewarm
+
+
+def test_session_warmth_cannot_cross_model_or_private_requester(tmp_path: Path) -> None:
+    """Pre-SQLite hints use the actual store root and provider/model, even for the same Matrix thread."""
+    models = {
+        "default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5"),
+        "opus": ModelConfig(provider="anthropic", id="claude-opus-5-5"),
+        "gateway": ModelConfig(provider="openrouter", id="claude-sonnet-5-5"),
+        "messages_gateway": ModelConfig(
+            provider="anthropic",
+            id="claude-sonnet-5-5",
+            extra_kwargs={"base_url": ANTHROPIC_OPENROUTER_BASE_URL},
+        ),
+    }
+    config = Config(
+        agents={"agent": AgentConfig(display_name="Agent", private=AgentPrivateConfig(per="user", root="data"))},
+        models=models,
+    )
+    paths = test_runtime_paths(tmp_path)
+
+    def key(requester: str, model: str) -> SessionWarmKey:
+        identity = ToolExecutionIdentity(
+            channel="matrix",
+            agent_name="agent",
+            requester_id=requester,
+            room_id="!room:example.org",
+            thread_id="$thread",
+            resolved_thread_id="$thread",
+            session_id="thread",
+        )
+        storage = resolve_agent_storage("agent", config, paths, identity)
+        return session_warm_key(storage.session_state_root, "agent", "thread", models[model], runtime_paths=paths)
+
+    alice = key("@alice:example.org", "default")
+    record_prompt_cache_refresh(
+        request_identity=v2_digest("prefix"),
+        cache_route_key=v2_digest("route"),
+        started_at=90,
+        finished_at=91,
+        session_key=alice,
+    )
+    reply = ResolvedVisibleMessage("@agent:example.org", "reply", 1000, "$x", {}, "$thread", "$x")
+
+    def idle(session: SessionWarmKey) -> float | None:
+        return idle_seconds_before_turn(
+            [reply],
+            agent_user_id=reply.sender,
+            source_event_ids=(),
+            now=100,
+            session_key=session,
+        )
+
+    assert idle(alice) == 9
+    assert idle(key("@bob:example.org", "default")) == 99
+    assert idle(key("@alice:example.org", "opus")) == 99
+    assert idle(key("@alice:example.org", "gateway")) == 99
+    assert model_identity(models["default"]) == model_identity(models["messages_gateway"])
+    assert idle(key("@alice:example.org", "messages_gateway")) == 99
+    models["default"].extra_kwargs = {"request_params": {"extra_headers": {"x-workspace": "alternate"}}}
+    assert idle(key("@alice:example.org", "default")) == 99
+
+
+def test_session_warmth_survives_nondestination_model_reload(tmp_path: Path) -> None:
+    """Display and accounting edits keep the route's hint; moving the same model to a gateway drops it."""
+    paths = test_runtime_paths(tmp_path)
+    model = ModelConfig(provider="anthropic", id="claude-sonnet-5-5")
+
+    def key(config: ModelConfig) -> SessionWarmKey:
+        return session_warm_key(paths.storage_root, "agent", "thread", config, runtime_paths=paths)
+
+    record_prompt_cache_refresh(
+        request_identity=v2_digest("prefix"),
+        cache_route_key=v2_digest("route"),
+        started_at=90,
+        finished_at=91,
+        session_key=key(model),
+    )
+    updated = model.model_copy(
+        update={
+            "display_name": "Renamed Claude",
+            "icon": "claude.png",
+            "context_window": 100_000,
+            "pricing": ModelPricing(input=5, output=25, cache_write=8, cache_read=1),
+            "fallbacks": ["cheap"],
+        },
+    )
+    assert session_warm_touch(key(updated)) == 91
+    gateway = updated.model_copy(update={"extra_kwargs": {"base_url": ANTHROPIC_OPENROUTER_BASE_URL}})
+    assert session_warm_touch(key(gateway)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body_override", [False, True])
+async def test_openrouter_messages_does_not_prewarm_non_claude_models(tmp_path: Path, *, body_override: bool) -> None:
+    """The Anthropic-compatible gateway wire alone is not a promise of Claude's zero-output contract."""
+    wire = Wire()
+    gemini = "google/gemini-3.5-flash"
+    adapter = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        id="anthropic/claude-sonnet-5-5" if body_override else gemini,
+        extra_kwargs={
+            "base_url": ANTHROPIC_OPENROUTER_BASE_URL,
+            "request_params": {"extra_body": {"model": gemini}} if body_override else None,
+        },
+    )
+    assert not adapter.capabilities.prompt_cache_prewarm
+    request = ModelRequest(messages=(Message(role="user", content="Task"),), prewarm=True)
+    with pytest.raises(WarmCacheUnavailableError, match="prewarm_unsupported"):
+        _ = [event async for event in adapter.stream(request)]
+    assert not wire.requests
+
+
+@pytest.mark.parametrize("override", [None, "base_url", "client_params"])
+def test_session_warmth_tracks_the_endpoint_file(tmp_path: Path, override: str | None) -> None:
+    """Rotating an env-backed endpoint invalidates its hint except when an authored URL wins."""
+    paths = replace(test_runtime_paths(tmp_path), process_env={"ANTHROPIC_BASE_URL_FILE": "endpoint"})
+    endpoint_file = tmp_path / "endpoint"
+    extra = {"base_url": ANTHROPIC_BASE_URL_DEFAULT}
+    if override == "client_params":
+        extra = {"client_params": extra}
+    model = ModelConfig(provider="anthropic", id="claude-sonnet-5-5", extra_kwargs=extra if override else None)
+
+    endpoint_file.write_text(ANTHROPIC_BASE_URL_DEFAULT + "\n", encoding="utf-8")
+    original = session_warm_key(paths.storage_root, "agent", "thread", model, runtime_paths=paths)
+    endpoint_file.write_text(ANTHROPIC_OPENROUTER_BASE_URL + "\n", encoding="utf-8")
+    current = session_warm_key(paths.storage_root, "agent", "thread", model, runtime_paths=paths)
+    # A ping using the previously built adapter must still record against the old endpoint.
+    built = session_warm_key(
+        paths.storage_root,
+        "agent",
+        "thread",
+        model,
+        runtime_paths=paths,
+        built_endpoint=ANTHROPIC_BASE_URL_DEFAULT,
+    )
+    record_prompt_cache_refresh(
+        request_identity=v2_digest("prefix"),
+        cache_route_key=v2_digest("route"),
+        started_at=90,
+        finished_at=91,
+        session_key=built,
+    )
+    assert built == original
+    assert (current == original) == bool(override)
+    assert session_warm_touch(original) == 91
+    assert session_warm_touch(current) == (91 if override else None)
+
+
+@pytest.mark.parametrize("field", ["cache_control", "system", "messages", "message-level", "tools"])
+@pytest.mark.parametrize("prewarm", [False, True])
+@pytest.mark.asyncio
+async def test_only_claude_prewarm_rejects_authored_cache_markers(
+    tmp_path: Path,
+    field: str,
+    *,
+    prewarm: bool,
+) -> None:
+    """Authored wire markers prevent cache-only pings, not warm idle compaction requests."""
+    marker = {"cache_control": {"type": "ephemeral"}}
+    inline = {
+        **marker,
+        "system": [{"type": "text", "text": "test", **marker}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "test", **marker}]}],
+        "message-level": [{"role": "user", "content": "test", **marker}],
+        "tools": [{"name": "lookup", "input_schema": {"type": "object"}, **marker}],
+    }
+    wire_field = "messages" if field == "message-level" else field
+    wire = Wire(sse_reply([{"type": "text", "text": "Summary"}]))
+    adapter = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        extra_kwargs={"request_params": {"extra_body": {wire_field: inline[field]}}},
+    )
+    assert not adapter.capabilities.prompt_cache_prewarm
+    request = ModelRequest(
+        messages=(Message(role="user", content="Task"),),
+        prewarm=prewarm,
+        overrides=RequestOverrides(warm_cache_only=not prewarm),
+    )
+    if prewarm:
+        with pytest.raises(WarmCacheUnavailableError, match="authored_cache_markers"):
+            _ = [event async for event in adapter.stream(request)]
+        assert not wire.requests
+    else:
+        events = [event async for event in adapter.stream(request)]
+        assert isinstance(events[-1], TurnCompleted)
+        assert wire.body()[wire_field] == inline[field]
+
+
+def test_claude_tool_schema_property_is_not_an_authored_marker(tmp_path: Path) -> None:
+    """An authored tools override can describe a parameter named cache_control without setting a marker."""
+    tool = {"name": "lookup", "input_schema": {"type": "object", "properties": {"cache_control": {"type": "string"}}}}
+    adapter = route_provider(
+        "anthropic",
+        tmp_path,
+        Wire(),
+        extra_kwargs={"request_params": {"extra_body": {"tools": [tool]}}},
+    )
+    assert adapter.capabilities.prompt_cache_prewarm

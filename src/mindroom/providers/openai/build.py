@@ -37,14 +37,16 @@ from mindroom.model_defaults import (
 from mindroom.providers.credentials import model_api_key, own_api_key, uses_alternative_auth
 from mindroom.providers.errors import CliLoginError, missing_api_key_error, provider_failure
 from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings_keys
-from mindroom.providers.identity import model_identity
+from mindroom.providers.identity import model_identity, resolve_base_url
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
+from mindroom.providers.names import ENDPOINT_VARIABLES as PROVIDER_ENDPOINT_VARIABLES
 from mindroom.providers.names import provider_route
 from mindroom.providers.openai.adapter_common import SDKClients, uses_openai_local_tokenizer
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.chat_wire import ChatWire, deepseek_request_thinks
 from mindroom.providers.openai.codex_auth import CODEX_BASE_URL, CodexAuthError, borrow_codex_key
 from mindroom.providers.openai.kimi_auth import KIMI_BASE_URL, KimiAuthError, borrow_kimi_token
+from mindroom.providers.openai.openrouter_cache import openrouter_prompt_cache_control
 from mindroom.providers.openai.responses import ResponsesAdapter, recover_sticky_replay
 from mindroom.providers.openai.responses_wire import ResponsesWire
 from mindroom.providers.openai.settings import (
@@ -107,8 +109,6 @@ class _ChatRoute:
     accepted: frozenset[str] = CHAT_FIELDS
     structured_output: StructuredOutput = "native"
     omitted_media: frozenset[MediaKind] = frozenset({"video"})
-    # The runtime env variable that sets the endpoint when the config sets none.
-    base_url_variable: str | None = None
 
 
 _CHAT_ROUTES: dict[str, _ChatRoute] = {
@@ -116,7 +116,6 @@ _CHAT_ROUTES: dict[str, _ChatRoute] = {
         accepted=CHAT_FIELDS | {"prompt_cache_retention", "prompt_cache_options"},
         base_url=OPENAI_BASE_URL_DEFAULT,
         api_key_env=PROVIDER_ENV_KEYS["openai"],
-        base_url_variable="OPENAI_BASE_URL",
     ),
     "azure": _ChatRoute(
         api_key_env=PROVIDER_ENV_KEYS["azure"],
@@ -150,20 +149,19 @@ _CHAT_ROUTES: dict[str, _ChatRoute] = {
         accepted=GROQ_FIELDS,
         structured_output="forced_tool",
         omitted_media=frozenset({"audio", "file", "video"}),
-        base_url_variable="GROQ_BASE_URL",
     ),
     "cerebras": _ChatRoute(
         api_key_env=PROVIDER_ENV_KEYS["cerebras"],
         accepted=CEREBRAS_FIELDS,
         structured_output="json_schema",
         omitted_media=frozenset({"audio", "image", "file", "video"}),
-        base_url_variable="CEREBRAS_BASE_URL",
     ),
 }
-# The endpoint variable of every route that reads one, by route.
-ENDPOINT_VARIABLES = {key: route.base_url_variable for key, route in _CHAT_ROUTES.items() if route.base_url_variable}
 # Every route this module builds, as ``provider_route`` names it.
 OPENAI_FAMILY_PROVIDERS = frozenset(_CHAT_ROUTES) | {"codex"}
+ENDPOINT_VARIABLES = {
+    route: name for route, name in PROVIDER_ENDPOINT_VARIABLES.items() if route in OPENAI_FAMILY_PROVIDERS
+}
 # The ``extra_kwargs`` keys each Responses route accepts.
 type _ResponsesRoute = Literal["openai", "openrouter", "codex"]
 _RESPONSES_ACCEPTED: dict[_ResponsesRoute, frozenset[str]] = {
@@ -205,11 +203,6 @@ def _configured_key(route_key: str, model_config: ModelConfig, runtime: Provider
 def _provider_default_sampling(model_id: str) -> bool:
     """Return whether the model rejects a temperature, so overrides must leave sampling to the provider."""
     return claude_rejects_sampling_controls(model_id) or openai_rejects_sampling_controls(model_id)
-
-
-def _authored_base_url(client_params: Mapping[str, Any] | None, base_url: str | None) -> str | None:
-    """Return the endpoint a config sets; ``client_params`` wins over ``base_url``, as over every client option."""
-    return (client_params or {}).get("base_url") or base_url
 
 
 def _client_options(settings: ChatSettings | ResponsesSettings, *, base_url: str) -> dict[str, Any]:
@@ -285,9 +278,7 @@ def _route_base_url(
 ) -> str:
     """Return a route's endpoint: the config's, else its endpoint variable's, else its default."""
     route = _CHAT_ROUTES[route_key]
-    configured = _authored_base_url(client_params, base_url) or (
-        get_secret_from_env(route.base_url_variable, runtime_paths=runtime_paths) if route.base_url_variable else None
-    )
+    configured = resolve_base_url(route_key, runtime_paths, base_url=base_url, client_params=client_params)
     # Groq and Cerebras endpoints are hosts, as configs for their SDKs give them; the route appends its API path.
     if route_key == "groq":
         return f"{(configured or GROQ_HOST_DEFAULT).rstrip('/')}/openai/v1"
@@ -470,12 +461,28 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
     if route_key == "deepseek" and deepseek_request_thinks(settings):
         # DeepSeek rejects a forced tool call in thinking mode (https://api-docs.deepseek.com/api/create-chat-completion).
         structured_output = "json_mode"
+    prompt_cache = configured_prompt_cache_policy(model_config)
     capabilities = Capabilities(
         structured_output=structured_output,
         omitted_media=route.omitted_media,
         url_media=frozenset({"image"}),
         provider_default_sampling=_provider_default_sampling(identity.id),
-        prompt_cache=configured_prompt_cache_policy(model_config),
+        prompt_cache=prompt_cache,
+        prompt_cache_prewarm=(
+            route_key == "openrouter"
+            and identity.endpoint == OPENROUTER_BASE_URL_DEFAULT
+            and prompt_cache is not None
+            and not identity.id.startswith("openrouter/")
+            and "@preset/" not in identity.id
+            and not settings.models
+            and not settings.has_body_overrides((*_MODEL_REROUTING_KEYS, "fallbacks", "messages"))
+            and openrouter_prompt_cache_control(
+                identity.id,
+                cache_system_prompt=settings.cache_system_prompt,
+                extended_cache_time=settings.extended_cache_time,
+            )
+            is not None
+        ),
     )
     adapter = ChatAdapter(
         identity=identity,
@@ -558,7 +565,15 @@ def _build_responses(
     store = settings.effective_body_field("store", settings.store)
     if route_key == "codex":
         store = False if store is None else store
-        base_url = _authored_base_url(settings.client_params, settings.base_url) or CODEX_BASE_URL
+        base_url = (
+            resolve_base_url(
+                route_key,
+                runtime.runtime_paths,
+                base_url=settings.base_url,
+                client_params=settings.client_params,
+            )
+            or CODEX_BASE_URL
+        )
     else:
         base_url = _route_base_url(route_key, settings.client_params, settings.base_url, runtime.runtime_paths)
     endpoint = base_url.rstrip("/")

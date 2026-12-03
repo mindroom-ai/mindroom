@@ -7831,6 +7831,10 @@ async def test_cold_cache_skipped_for_edit_regeneration(tmp_path: Path, edit_reg
                 overridden=False,
             ),
             thread_id="$event",
+            execution_identity=coordinator.deps.tool_runtime.build_execution_identity(
+                target=request.response_envelope.target,
+                user_id=request.user_id,
+            ),
         )
     assert (chosen, select.await_count) == (("default", 0) if edit_regeneration else ("cheap", 1))
 
