@@ -16,6 +16,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import (
+    ACTING_REQUESTER_KEY,
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
     MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY,
     ORIGINAL_SENDER_KEY,
@@ -53,6 +54,8 @@ from mindroom.hooks.sender import HookMessageSender as SenderAlias
 from mindroom.hooks.sender import build_hook_message_sender, send_hook_message
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.logging_config import get_logger
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.source_provenance import TurnSource
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.response_payload_preparation import DispatchPayloadInputs
@@ -188,16 +191,60 @@ async def test_unrestricted_hook_sender_normalizes_edit_denials(tmp_path: Path, 
         "m.relates_to": {"rel_type": "m.replace", "event_id": "$source"},
         TURN_RESTRICTIONS_KEY: raw,
     }
-    send = AsyncMock(return_value=delivered_matrix_event("$edit"))
-    with patch("mindroom.hooks.sender.send_matrix_message", send):
-        assert await sender(room_id, "* changed", "$thread", "test", extra) == "$edit"
+    client.room_send.return_value = nio.RoomSendResponse("$edit", room_id)
+    assert await sender(room_id, "* changed", "$thread", "test", extra) == "$edit"
 
-    content = send.await_args.args[2]
+    content = client.room_send.await_args.kwargs["content"]
     expected = (scoped.derived() if policy == "scoped" else MALFORMED_TURN_RESTRICTIONS).to_dict()
     assert content[TURN_RESTRICTIONS_KEY] == expected
     assert content["m.new_content"] == {**inner, TURN_RESTRICTIONS_KEY: expected}
     assert TURN_RESTRICTIONS_KEY not in inner
     assert extra[TURN_RESTRICTIONS_KEY] is raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["output", "source-with-denials", "source-without-denials"])
+async def test_hook_send_merges_edit_denials_with_explicit_provenance(tmp_path: Path, source: str) -> None:
+    """Additional denials suppress any source grant without dropping a TurnOutput's requester."""
+    config = _config(tmp_path)
+    paths = runtime_paths_for(config)
+    entity_ids(config, paths)
+    room_id = "!room:localhost"
+    requester = "@user:localhost"
+    scope = GitHubPRScope("source", requester, "code", room_id, "$thread", "1" * 64)
+    policy = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    provenance = TurnOutput(policy, requester) if source == "output" else TurnSource(policy)
+    inner = {"body": "changed", "msgtype": "m.text"}
+    expected = policy.to_dict()
+    if source != "source-without-denials":
+        inner[TURN_RESTRICTIONS_KEY] = {"denied": [SLACK_WRITE_CAPABILITY]}
+        expected = {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]}
+    extra = {"m.new_content": inner, "m.relates_to": {"rel_type": "m.replace", "event_id": "$source"}}
+    client = make_matrix_client_mock()
+    client.room_send.return_value = nio.RoomSendResponse("$edit", room_id)
+
+    reader = make_conversation_reader_mock()
+    reader.latest_thread_event_id.return_value = "$source"
+    assert (
+        await send_hook_message(
+            client,
+            config,
+            paths,
+            room_id,
+            "* changed",
+            "$thread",
+            "test",
+            extra,
+            conversation_reader=reader,
+            provenance=provenance,
+        )
+        == "$edit"
+    )
+
+    content = client.room_send.await_args.kwargs["content"]
+    for layer in (content, content["m.new_content"]):
+        assert layer[TURN_RESTRICTIONS_KEY] == expected
+        assert layer.get(ACTING_REQUESTER_KEY) == (requester if source == "output" else None)
 
 
 def _message_received_context(
@@ -1324,6 +1371,7 @@ async def test_agent_lifecycle_hooks_can_send_without_global_registration(tmp_pa
         _client: object,
         _room_id: str,
         content: dict[str, object],
+        **_kwargs: object,
     ) -> object:
         captured_content.update(content)
         return delivered_matrix_event("$hook-event", content)
@@ -1353,6 +1401,7 @@ async def test_trigger_dispatch_sets_hook_dispatch_source_kind(tmp_path: Path) -
         _client: object,
         _room_id: str,
         content: dict[str, object],
+        **_kwargs: object,
     ) -> object:
         captured_content.update(content)
         return delivered_matrix_event("$hook-event", content)

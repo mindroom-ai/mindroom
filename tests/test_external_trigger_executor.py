@@ -31,11 +31,13 @@ from mindroom.external_triggers.executor import (
 )
 from mindroom.external_triggers.models import ExternalTriggerPayload
 from mindroom.external_triggers.store import ExternalTriggerTarget, TriggerDeliverySnapshot
+from mindroom.hooks.state import build_hook_room_state_putter
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.identity import managed_account_key
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state import MatrixState
-from mindroom.thread_tags import TagRemovalTracker, ThreadTagsPermissionError, put_thread_tag_tombstone
-from mindroom.turn_restrictions import UNRESTRICTED, turn_restrictions_from_trusted_content
+from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE, TagRemovalTracker, ThreadTagsPermissionError
+from mindroom.turn_restrictions import UNRESTRICTED
 from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
 
@@ -44,6 +46,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Literal
 
+    from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.thread_tags import TagRemovalCallback
     from mindroom.turn_restrictions import TurnRestrictions
 
@@ -456,18 +459,23 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
         turn_restrictions: TurnRestrictions = UNRESTRICTED,
     ) -> bool:
         assert (reopen_client, room_id, requester_user_id) == (client, "!fixed:localhost", "@owner:localhost")
-        await put_thread_tag_tombstone(
+        put_state = build_hook_room_state_putter(
             client,
-            room_id,
-            json.dumps([thread_root_id, "resolved"]),
             tag_removal_tracker=tag_removal_tracker,
             turn_restrictions=turn_restrictions,
         )
+        assert await put_state(room_id, THREAD_TAGS_EVENT_TYPE, json.dumps([thread_root_id, "resolved"]), {})
         events_order.append(f"reopen:{thread_root_id}")
         return True
 
-    async def fake_send(_client: object, _room_id: str, content: dict[str, object]) -> DeliveredMatrixEvent:
-        assert turn_restrictions_from_trusted_content(content) == UNRESTRICTED
+    async def fake_send(
+        _client: object,
+        _room_id: str,
+        content: dict[str, object],
+        *,
+        provenance: OutboundProvenance,
+    ) -> DeliveredMatrixEvent:
+        assert provenance.restrictions == UNRESTRICTED
         events_order.append("send")
         return DeliveredMatrixEvent(event_id="$delivered", content_sent=content)
 
@@ -575,7 +583,7 @@ async def test_heartbeat_notice_does_not_reopen_thread(
     reopen.assert_not_awaited()
     assert send.await_args is not None
     assert send.await_args.args[:2] == (client, "!fixed:localhost")
-    assert send.await_args.kwargs == {"transaction_id": "heartbeat-tx"}
+    assert send.await_args.kwargs == {"transaction_id": "heartbeat-tx", "provenance": SYSTEM_OUTPUT}
     content = send.await_args.args[2]
     assert content[SOURCE_KIND_KEY] == "trigger_health"
     assert content["io.mindroom.trigger_health"] == {

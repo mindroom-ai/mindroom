@@ -16,7 +16,9 @@ from mindroom.event_journal.identity import agent_of_principal, matrix_user_of_p
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import (
+    DeliveredMatrixEvent,
     can_send_to_encrypted_room,
+    send_frozen_outcome,
     send_room_event_result,
 )
 from mindroom.matrix.large_messages import (
@@ -26,9 +28,9 @@ from mindroom.matrix.large_messages import (
     upload_json_sidecar,
 )
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content, build_thread_relation
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent, TurnOutput, stamped
 from mindroom.matrix.room_history_reads import find_outbox_delivery_event_id_via_room_messages
 from mindroom.matrix_identifiers import storable_text
-from mindroom.turn_restrictions import turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -161,24 +163,22 @@ class ApprovalMatrixTransport:
             extra_content={
                 "msgtype": "m.notice",
                 _UNAVAILABLE_NOTICE_APPROVAL_ID_KEY: continuation.approval_id,
-                **turn_restrictions_extra_content(continuation.origin.restrictions, derived=True),
             },
         )
 
         async def send(claimed: MatrixDelivery) -> str:
-            assert claimed.payload is not None
-            response = await send_room_event_result(
+            response = await send_frozen_outcome(
                 client,
                 claimed.room_id,
-                "m.room.message",
-                dict(claimed.payload),
+                FrozenContent(_approval_delivery_content(claimed)),
+                message_type=claimed.event_type,
                 transaction_id=claimed.transaction_id,
                 operation="send_approval_notice",
             )
-            if not isinstance(response, nio.RoomSendResponse):
+            if not isinstance(response, DeliveredMatrixEvent):
                 msg = f"Matrix refused unavailable-owner notice for {continuation.approval_id!r}: {response}"
                 raise ToolApprovalTransportError(msg)
-            return str(response.event_id)
+            return response.event_id
 
         delivery_id = (
             first[1]
@@ -187,7 +187,7 @@ class ApprovalMatrixTransport:
                 approval_id=continuation.approval_id,
                 room_id=continuation.room_id,
                 thread_id=continuation.thread_id,
-                payload=content,
+                payload=stamped(content, TurnOutput(continuation.origin.restrictions)),
             )
         )
         if delivery_id is None:
@@ -293,18 +293,18 @@ class ApprovalMatrixTransport:
         if client is None:
             msg = f"Approval delivery {claimed.delivery_id!r} has no pinned sender"
             raise ToolApprovalTransportError(msg)
-        response = await send_room_event_result(
+        response = await send_frozen_outcome(
             client,
             claimed.room_id,
-            claimed.event_type,
-            _approval_delivery_content(claimed),
+            FrozenContent(_approval_delivery_content(claimed)),
+            message_type=claimed.event_type,
             transaction_id=claimed.transaction_id,
             operation="send_approval_delivery",
         )
-        if not isinstance(response, nio.RoomSendResponse):
+        if not isinstance(response, DeliveredMatrixEvent):
             msg = f"Matrix refused approval delivery {claimed.delivery_id!r}: {response}"
             raise ToolApprovalTransportError(msg)
-        return str(response.event_id)
+        return response.event_id
 
     async def _resolve_approval_delivery(
         self,
@@ -400,6 +400,7 @@ class ApprovalMatrixTransport:
             room_id,
             "m.room.message",
             content,
+            provenance=UNRESTRICTED_OUTPUT,
             operation="send_approval_notice",
         )
         return isinstance(response, nio.RoomSendResponse)

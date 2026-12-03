@@ -307,9 +307,9 @@ async def test_build_hook_matrix_admin_delegates_existing_room_helpers(tmp_path:
         reason="Reset membership",
     )
     client.room_put_state.assert_awaited_once_with(
-        "!created:localhost",
-        "com.mindroom.scheduled.task",
-        {"status": "pending"},
+        room_id="!created:localhost",
+        event_type="com.mindroom.scheduled.task",
+        content={"status": "pending"},
         state_key="task123",
     )
     mock_members.assert_awaited_once_with(client, "!created:localhost")

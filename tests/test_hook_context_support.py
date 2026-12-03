@@ -174,11 +174,9 @@ async def test_sender_falls_back_to_room_poster(config: Config) -> None:
 @pytest.mark.parametrize("use_room_poster", [False, True], ids=["bot", "room-poster"])
 async def test_hook_binding_sender_normalizes_replacement_policy(config: Config, *, use_room_poster: bool) -> None:
     """Unrestricted live hook bindings stamp both edit views without forwarding a PR exception."""
-    support = (
-        _hook_support(config, "code", poster=_peer(config, "general"))
-        if use_room_poster
-        else _hook_support(config, "code", client=_client())
-    )
+    poster = _peer(config, "general") if use_room_poster else None
+    client = _client() if poster is None else poster.client
+    support = _hook_support(config, "code", client=None if use_room_poster else client, poster=poster)
     sender = support.bindings().message_sender
     assert sender is not None
     room_id = "!room:localhost"
@@ -190,11 +188,10 @@ async def test_hook_binding_sender_normalizes_replacement_policy(config: Config,
         "m.new_content": inner,
         "m.relates_to": {"rel_type": "m.replace", "event_id": "$source"},
     }
-    transport = AsyncMock(side_effect=delivered_matrix_side_effect("$edit"))
-    with patch("mindroom.hooks.sender.send_matrix_message", new=transport):
-        assert await sender(room_id, "* changed", None, "plugin:event", extra) == "$edit"
+    client.room_send.return_value = nio.RoomSendResponse("$edit", room_id)
+    assert await sender(room_id, "* changed", None, "plugin:event", extra) == "$edit"
 
-    content = transport.await_args.args[2]
+    content = client.room_send.await_args.kwargs["content"]
     assert content[TURN_RESTRICTIONS_KEY] == policy.derived().to_dict()
     assert content["m.new_content"] == {**inner, TURN_RESTRICTIONS_KEY: policy.derived().to_dict()}
     assert TURN_RESTRICTIONS_KEY not in inner

@@ -126,6 +126,7 @@ from mindroom.matrix.conversation_reads import ConversationReader  # noqa: TC001
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.large_messages import prepare_large_message
 from mindroom.matrix.media import carried_media_content
+from mindroom.matrix.provenance import OutboundProvenance, stamped
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.matrix.segmented_messages import segment_matrix_content
 from mindroom.matrix.thread_history_result import thread_history_result
@@ -457,8 +458,8 @@ class _RecordingDeliveryGateway:
         self.sent.append(request)
         return f"$sent-{len(self.sent)}:localhost"
 
-    async def send_route(self, _room_id: str, content: dict[str, Any]) -> str | None:
-        self.routes.append(content)
+    async def send_route(self, _room_id: str, content: dict[str, Any], *, provenance: OutboundProvenance) -> str | None:
+        self.routes.append(stamped(content, provenance, event_type=constants.ROUTE_EVENT_TYPE))
         return f"$route-{len(self.routes)}:localhost"
 
     async def sent_route(self, _room_id: str, _source_event_ids: object) -> str | None:
@@ -4555,7 +4556,7 @@ async def test_agent_reply_finished_through_a_sidecar_still_acts_for_its_request
     body = "@general please take this over. " + "Details. " * 4_000
     edit = _final_reply_edit(config, placeholder_id=placeholder_id, event_id="$final:localhost", body=body)
     sidecar_content = await prepare_large_message(upload_client, _ROOM_ID, edit.source["content"], room_encrypted=False)
-    assert constants.ACTING_REQUESTER_KEY not in sidecar_content
+    assert sidecar_content[constants.ACTING_REQUESTER_KEY] == _OWNER
     harness.ingress._client().download = AsyncMock(
         return_value=MagicMock(spec=nio.DownloadResponse, body=uploads[0]),
     )

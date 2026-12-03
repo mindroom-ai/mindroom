@@ -38,11 +38,14 @@ from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.event_journal import ConversationCursor, RefreshRequest, RoomPage, VisibleMessage
 from mindroom.event_journal.identity import journal_principal_id
+from mindroom.hooks.state import build_hook_room_state_putter
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
+from mindroom.matrix.provenance import stamped
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
+from mindroom.matrix.source_provenance import TurnSource
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordinator
@@ -74,7 +77,7 @@ from mindroom.reactive_triggers.service import (
     _UNFINISHED_WAIT_SECONDS,
     ReactiveTriggerService,
 )
-from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE, put_thread_tag_tombstone
+from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
 from mindroom.turn_restrictions import (
     ALL_CAPABILITIES,
@@ -83,7 +86,6 @@ from mindroom.turn_restrictions import (
     GitHubPRScope,
     TurnRestrictions,
     github_allowed_repos_digest,
-    turn_restrictions_extra_content,
     turn_restrictions_from_trusted_content,
 )
 from tests.authorization_helpers import make_test_tool_runtime_context
@@ -421,7 +423,7 @@ def test_github_firing_never_grants_a_pr_exception_with_a_wildcard(tmp_path: Pat
     )
     assert store.enqueue_firing(rule.trigger_id, event.event_id, event)
     (firing,) = store.list_due_firings()
-    content = _build_dispatch_content(
+    content, provenance = _build_dispatch_content(
         rule=rule,
         firing=firing,
         triage_reason=None,
@@ -431,7 +433,7 @@ def test_github_firing_never_grants_a_pr_exception_with_a_wildcard(tmp_path: Pat
         config=config,
         runtime_paths=runtime_paths,
     )
-    restrictions = turn_restrictions_from_trusted_content(content)
+    restrictions = turn_restrictions_from_trusted_content(stamped(content, provenance))
     assert restrictions.denies_all is wildcard
     assert (restrictions.github_pr_scope is None) is wildcard
     expected = {AUTOMATION_WRITE_CAPABILITY}
@@ -713,7 +715,7 @@ async def test_watch_thread_relay_keeps_authenticated_denials(
         expected = (AUTOMATION_WRITE_CAPABILITY,)
     [firing] = store.list_due_firings()
     assert firing.event.denied_capabilities == expected
-    sent = _build_dispatch_content(
+    content, provenance = _build_dispatch_content(
         rule=rule,
         firing=firing,
         triage_reason=None,
@@ -723,7 +725,9 @@ async def test_watch_thread_relay_keeps_authenticated_denials(
         config=config,
         runtime_paths=runtime_paths,
     )
-    assert sent.get(TURN_RESTRICTIONS_KEY) == (None if not expected else {"denied": list(expected)})
+    assert stamped(content, provenance).get(TURN_RESTRICTIONS_KEY) == (
+        None if not expected else {"denied": list(expected)}
+    )
 
 
 @pytest.mark.asyncio
@@ -847,18 +851,17 @@ async def test_restore_catches_managed_tag_removal_while_reactive_triggers_were_
         GitHubPRScope("github", _OWNER, "research", _ROOM_A, _THREAD_A, "0" * 64),
     )
     bot.client.room_put_state = AsyncMock(return_value=nio.RoomPutStateResponse("$removed", _ROOM_A))
-    await put_thread_tag_tombstone(
+    put_state = build_hook_room_state_putter(
         bot.client,
-        _ROOM_A,
-        tag_state["state_key"],
         tag_removal_tracker=service,
         turn_restrictions=restrictions,
     )
+    assert await put_state(_ROOM_A, THREAD_TAGS_EVENT_TYPE, tag_state["state_key"], {})
     bot.client.room_put_state.assert_awaited_once_with(
-        room_id=_ROOM_A,
-        event_type=THREAD_TAGS_EVENT_TYPE,
+        _ROOM_A,
+        THREAD_TAGS_EVENT_TYPE,
+        {},
         state_key=tag_state["state_key"],
-        content={},
     )
     tag_state = _tag_state_source(present=False, sender=sender, event_id="$removed")
     await service.restore_room(bot, _ROOM_A)
@@ -1651,7 +1654,7 @@ async def test_drain_script_health_notices_posts_passive_failure_before_recovery
         assert content[REACTIVE_TRIGGER_ID_KEY] == rule.trigger_id
         assert content[SOURCE_KIND_KEY] == "trigger_health"
         assert content["io.mindroom.trigger_health"] == health
-        assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+        assert call.kwargs["provenance"].restrictions.denied == {AUTOMATION_WRITE_CAPABILITY}
         assert HOOK_SOURCE_KEY not in content
         assert PER_FIRE_THREAD_ROOT_KEY not in content
         if new_thread:
@@ -3409,7 +3412,7 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
             allowed_repos_digest=github_allowed_repos_digest(["org/repo"]),
         ),
     )
-    wire = turn_restrictions_extra_content(restrictions)
+    wire = stamped({}, TurnSource(restrictions))
     store = ReactiveTriggerStore(runtime_paths)
     page = RoomPage(
         messages=(
@@ -3487,7 +3490,10 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
         patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send),
     ):
         await service.drain_due_firings_once()
-    by_key = {call.args[2][REACTIVE_TRIGGER_DEDUPE_KEY]: call.args[2] for call in send.await_args_list}
+    by_key = {
+        call.args[2][REACTIVE_TRIGGER_DEDUPE_KEY]: stamped(call.args[2], call.kwargs["provenance"])
+        for call in send.await_args_list
+    }
     assert turn_restrictions_from_trusted_content(by_key["$m_persisted_helper"]) == restrictions.derived()
     assert turn_restrictions_from_trusted_content(by_key["$m_legacy_helper"]) == TurnRestrictions(
         denied=frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),

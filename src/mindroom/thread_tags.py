@@ -7,7 +7,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -16,17 +16,22 @@ from weakref import WeakValueDictionary
 import nio
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator
 
-from mindroom.constants import THREAD_TAGS_EVENT_TYPE, TURN_RESTRICTIONS_KEY
+from mindroom.constants import THREAD_TAGS_EVENT_TYPE
 from mindroom.logging_config import get_logger
 from mindroom.matrix.joined_members import read_joined_members
 from mindroom.matrix.room_history_reads import enumerate_room_thread_root_ids, room_thread_mode_from_state_events
 from mindroom.matrix.room_power import user_power_level
 from mindroom.matrix.room_reconciliation import read_room_creators
 from mindroom.matrix.state_failures import StateFailure, state_failure
-from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, turn_restrictions_extra_content
+from mindroom.turn_restrictions import (
+    UNRESTRICTED,
+    TurnRestrictions,
+    has_derived_turn_restrictions_stamp,
+    restamp_derived_turn_restrictions,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
+    from collections.abc import AsyncIterator, Awaitable
     from contextlib import AbstractAsyncContextManager
 
 logger = get_logger(__name__)
@@ -65,12 +70,12 @@ __all__ = [
     "normalize_tag_name",
     "parse_thread_tag_record",
     "parse_thread_tag_state_key",
-    "put_thread_tag_tombstone",
     "remove_thread_tag",
     "reopen_thread_if_resolved",
     "set_thread_tag",
     "set_thread_tags_if_empty",
     "snooze_until",
+    "track_thread_tag_removal",
 ]
 
 type _ThreadTagMutationKey = tuple[str, str]
@@ -532,10 +537,8 @@ def _verified_state_contains_expected_tag(
     actual_record = verified_state.tags.get(tag) if verified_state is not None else None
     if actual_record is None or not _thread_tag_records_match(expected_record, actual_record):
         return False
-    if (stamp := turn_restrictions.derived().to_dict()) is None:
-        return True
     content = (actual_record.state_event or {}).get("content")
-    return isinstance(content, Mapping) and content.get(TURN_RESTRICTIONS_KEY) == stamp
+    return has_derived_turn_restrictions_stamp(content, turn_restrictions)
 
 
 def _verified_remove_state_matches(
@@ -573,36 +576,35 @@ def _thread_tags_match_filters(
     return exclude_tag is None or exclude_tag not in tags
 
 
-async def put_thread_tag_tombstone(
-    client: nio.AsyncClient,
+@asynccontextmanager
+async def track_thread_tag_removal(
     room_id: str,
+    event_type: str,
     state_key: str,
+    content: Mapping[str, object],
     *,
-    tag_removal_tracker: TagRemovalTracker | None = None,
-    turn_restrictions: TurnRestrictions = UNRESTRICTED,
-) -> nio.RoomPutStateResponse | nio.RoomPutStateError:
-    """Write an empty tombstone and receipt its event ID before releasing the room observation lock."""
-    tag_key = parse_thread_tag_state_key(state_key)
+    tag_removal_tracker: TagRemovalTracker | None,
+    turn_restrictions: TurnRestrictions,
+) -> AsyncIterator[Callable[[nio.RoomPutStateResponse | nio.RoomPutStateError], Awaitable[None]]]:
+    """Hold the room observation lock across a tombstone write and its removal receipt."""
+    tag_key = parse_thread_tag_state_key(state_key) if event_type == THREAD_TAGS_EVENT_TYPE and not content else None
     tracker = (
         tag_removal_tracker.track_tag_removal(room_id, turn_restrictions.derived())
         if tag_removal_tracker is not None and tag_key is not None
         else nullcontext()
     )
     async with tracker as on_removed:
-        response = await client.room_put_state(
-            room_id=room_id,
-            event_type=THREAD_TAGS_EVENT_TYPE,
-            content={},
-            state_key=state_key,
-        )
-        if (
-            on_removed is not None
-            and tag_key is not None
-            and isinstance(response, nio.RoomPutStateResponse)
-            and response.event_id
-        ):
-            await on_removed(response.event_id, *tag_key)
-        return response
+
+        async def receipt(response: nio.RoomPutStateResponse | nio.RoomPutStateError) -> None:
+            if (
+                on_removed is not None
+                and tag_key is not None
+                and isinstance(response, nio.RoomPutStateResponse)
+                and response.event_id
+            ):
+                await on_removed(response.event_id, *tag_key)
+
+        yield receipt
 
 
 async def _put_thread_tag_state(
@@ -618,23 +620,26 @@ async def _put_thread_tag_state(
 ) -> None:
     """Write one tag state event and fail on Matrix errors."""
     state_key = _thread_tag_state_key(thread_root_id, tag)
-    if record is None:
-        response = await put_thread_tag_tombstone(
-            client,
-            room_id,
-            state_key,
-            tag_removal_tracker=tag_removal_tracker,
-            turn_restrictions=turn_restrictions,
-        )
-    else:
-        content = _thread_tag_record_content(record)
-        content.update(turn_restrictions_extra_content(turn_restrictions, derived=True))
+    content = (
+        {}
+        if record is None
+        else restamp_derived_turn_restrictions(turn_restrictions, _thread_tag_record_content(record))[0]
+    )
+    async with track_thread_tag_removal(
+        room_id,
+        THREAD_TAGS_EVENT_TYPE,
+        state_key,
+        content,
+        tag_removal_tracker=tag_removal_tracker,
+        turn_restrictions=turn_restrictions,
+    ) as receipt:
         response = await client.room_put_state(
             room_id=room_id,
             event_type=THREAD_TAGS_EVENT_TYPE,
             content=content,
             state_key=state_key,
         )
+        await receipt(response)
     if isinstance(response, nio.RoomPutStateResponse):
         return
 

@@ -24,14 +24,15 @@ from mindroom.matrix.invited_rooms_store import (
 )
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix_identifiers import extract_server_name_from_homeserver
+from mindroom.thread_tags import track_thread_tag_removal
+from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions
 
-from .state import bind_hook_room_state_putter, build_hook_room_state_putter
+from .state import bind_hook_room_state_putter, prepare_hook_room_state
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.thread_tags import TagRemovalTracker
-    from mindroom.turn_restrictions import TurnRestrictions
 
     from .state import BoundHookRoomStatePutter
     from .types import HookMatrixAdmin
@@ -43,8 +44,9 @@ class _BoundHookMatrixAdmin:
 
     client: nio.AsyncClient
     runtime_paths: RuntimePaths
-    _putter: BoundHookRoomStatePutter
     config: Config | None = None
+    tag_removal_tracker: TagRemovalTracker | None = None
+    turn_restrictions: TurnRestrictions = UNRESTRICTED
 
     async def resolve_alias(self, alias: str) -> str | None:
         """Resolve one room alias and return the room ID when it exists."""
@@ -137,7 +139,25 @@ class _BoundHookMatrixAdmin:
         content: dict[str, Any],
     ) -> bool:
         """Write one room state event using the bound admin-capable client."""
-        return await self._putter(room_id, event_type, state_key, content)
+        prepared = prepare_hook_room_state(event_type, content, self.turn_restrictions)
+        if prepared is None:
+            return False
+        async with track_thread_tag_removal(
+            room_id,
+            event_type,
+            state_key,
+            prepared,
+            tag_removal_tracker=self.tag_removal_tracker,
+            turn_restrictions=self.turn_restrictions,
+        ) as receipt:
+            response = await self.client.room_put_state(
+                room_id=room_id,
+                event_type=event_type,
+                content=prepared,
+                state_key=state_key,
+            )
+            await receipt(response)
+        return isinstance(response, nio.RoomPutStateResponse)
 
     def retain_room(self, room_id: str) -> None:
         """Retain a plugin-owned room for the bound managed entity across cleanup.
@@ -186,7 +206,10 @@ class _RestrictedMatrixAdmin:
 
 def bind_hook_matrix_admin(admin: HookMatrixAdmin, restrictions: TurnRestrictions) -> HookMatrixAdmin:
     """Bind the state-write policy without changing the admin's other capabilities."""
-    if isinstance(admin, (_BoundHookMatrixAdmin, _RestrictedMatrixAdmin)):
+    if isinstance(admin, _BoundHookMatrixAdmin):
+        combined = TurnRestrictions.combine((admin.turn_restrictions, restrictions.derived()))
+        return admin if combined == admin.turn_restrictions else replace(admin, turn_restrictions=combined)
+    if isinstance(admin, _RestrictedMatrixAdmin):
         putter = bind_hook_room_state_putter(admin._putter, restrictions)
         return admin if putter is admin._putter else replace(admin, _putter=putter)
     # Other protocol methods are forwarded unchanged by __getattr__.
@@ -208,9 +231,5 @@ def build_hook_matrix_admin(
         client=client,
         runtime_paths=runtime_paths,
         config=config,
-        _putter=build_hook_room_state_putter(
-            client,
-            tag_removal_tracker=tag_removal_tracker,
-            require_success_response=True,
-        ),
+        tag_removal_tracker=tag_removal_tracker,
     )

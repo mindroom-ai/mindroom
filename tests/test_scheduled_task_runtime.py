@@ -598,7 +598,7 @@ class _SharedRoom:
                 room_id,
             )
 
-        async def put_state(*, room_id: str, event_type: str, content: dict[str, Any], state_key: str) -> object:
+        async def put_state(room_id: str, event_type: str, content: dict[str, Any], *, state_key: str) -> object:
             self._put(event_type, state_key, dict(content), user_id)
             return nio.RoomPutStateResponse(f"${state_key}", room_id)
 
@@ -1121,12 +1121,7 @@ async def test_schedule_fired_tag_removal_uses_only_the_scheduling_client(tmp_pa
     assert all(
         call.kwargs["event_type"] != THREAD_TAGS_EVENT_TYPE for call in steward.client.room_put_state.await_args_list
     )
-    writer.client.room_put_state.assert_awaited_once_with(
-        room_id=ROOM_ID,
-        event_type=THREAD_TAGS_EVENT_TYPE,
-        state_key=key,
-        content={},
-    )
+    writer.client.room_put_state.assert_awaited_once_with(ROOM_ID, THREAD_TAGS_EVENT_TYPE, {}, state_key=key)
     assert ((THREAD_TAGS_EVENT_TYPE, key) in room.events) is not refused
     assert store.get_tag_removal_denials(f"${key}") == (None if refused else ())
 

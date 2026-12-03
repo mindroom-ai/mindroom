@@ -324,12 +324,7 @@ async def test_put_hook_room_state_helper_returns_false_on_matrix_error() -> Non
     result = await _put_hook_room_state(client, "!room:localhost", "com.mindroom.thread.tags", "$thread1", {})
 
     assert result is False
-    client.room_put_state.assert_awaited_once_with(
-        room_id="!room:localhost",
-        event_type=THREAD_TAGS_EVENT_TYPE,
-        content={},
-        state_key="$thread1",
-    )
+    client.room_put_state.assert_awaited_once_with("!room:localhost", THREAD_TAGS_EVENT_TYPE, {}, state_key="$thread1")
 
 
 @pytest.mark.asyncio
@@ -444,11 +439,14 @@ async def test_restricted_hook_tag_and_schedule_writes(tmp_path: Path, surface: 
 
     content = {"set_by": "@person:localhost", TURN_RESTRICTIONS_KEY: None}
     assert await put(room_id, THREAD_TAGS_EVENT_TYPE, state_key, content)
-    assert client.room_put_state.await_args.args[2][TURN_RESTRICTIONS_KEY] == {
+    sent = client.room_put_state.await_args
+    stamped = sent.kwargs["content"] if surface == "admin" else sent.args[2]
+    assert stamped[TURN_RESTRICTIONS_KEY] == {
         "denied": sorted(MALFORMED_TURN_RESTRICTIONS.denied | {"plugin:write"}),
     }
     assert content[TURN_RESTRICTIONS_KEY] is None
 
     assert await put(room_id, THREAD_TAGS_EVENT_TYPE, state_key, {})
-    assert client.room_put_state.await_args.kwargs["content"] == {}
+    sent = client.room_put_state.await_args
+    assert (sent.kwargs["content"] if surface == "admin" else sent.args[2]) == {}
     assert store.get_tag_removal_denials("$removed") == (AUTOMATION_WRITE_CAPABILITY, "plugin:write")

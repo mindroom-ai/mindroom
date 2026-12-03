@@ -21,6 +21,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
     MALFORMED_TURN_RESTRICTIONS,
+    UNRESTRICTED,
     GitHubPRScope,
     TurnRestrictions,
 )
@@ -661,7 +662,7 @@ async def test_keyed_new_thread_with_title_replays_identically_without_duplicate
     assert notice[THREAD_SUMMARY_CONTENT_KEY]["pinned"] is True
 
 
-@pytest.mark.parametrize("stored_policy", ["original", "legacy", "null", "malformed"])
+@pytest.mark.parametrize("stored_policy", ["original", "legacy", "legacy-unrestricted", "null", "malformed"])
 async def test_keyed_new_thread_with_title_recovers_after_lost_root_response(
     context: ToolRuntimeContext,
     transport: MatrixTransport,
@@ -673,8 +674,9 @@ async def test_keyed_new_thread_with_title_recovers_after_lost_root_response(
         frozenset({AUTOMATION_WRITE_CAPABILITY}),
         GitHubPRScope("watch", context.requester_id, context.agent_name, context.room_id, None, "1" * 64),
     )
+    initial_policy = UNRESTRICTED if stored_policy == "legacy-unrestricted" else restrictions
     transport.lose_response = True
-    with tool_runtime_context(replace(context, turn_restrictions=restrictions)):
+    with tool_runtime_context(replace(context, turn_restrictions=initial_policy)):
         first = json.loads(
             await MatrixMessageTools().matrix_message(
                 action="send",
@@ -689,8 +691,11 @@ async def test_keyed_new_thread_with_title_recovers_after_lost_root_response(
     path = _receipt_store_path(context)
     raw = json.loads(path.read_text(encoding="utf-8"))
     row = next(iter(raw["sends"].values()))
-    if stored_policy == "legacy":
+    if stored_policy in {"legacy", "legacy-unrestricted"}:
         row.pop("title_turn_restrictions", None)
+    if stored_policy == "legacy-unrestricted":
+        assert TURN_RESTRICTIONS_KEY not in row["payload"]
+        assert "title_turn_restrictions" not in row
     elif stored_policy in {"null", "malformed"}:
         row["title_turn_restrictions"] = None if stored_policy == "null" else "invalid policy"
     if stored_policy != "original":
@@ -717,12 +722,15 @@ async def test_keyed_new_thread_with_title_recovers_after_lost_root_response(
     assert third == second
     assert len(transport.events) == 2
     assert len(transport.attempts) == 3
+    assert transport.attempts[0]["content"].get(TURN_RESTRICTIONS_KEY) == initial_policy.derived().to_dict()
+    assert transport.attempts[1]["content"] == transport.attempts[0]["content"]
     assert thread_summary_baselines.count(context.room_id, second["thread_id"]) == 1
     notice = transport.attempts[2]["content"]
     assert notice[THREAD_SUMMARY_CONTENT_KEY]["summary"] == "🚀 Ship"
     expected = {
         "original": restrictions.derived().to_dict(),
-        "legacy": None,
+        "legacy": restrictions.derived().to_dict(),
+        "legacy-unrestricted": None,
         "null": MALFORMED_TURN_RESTRICTIONS.to_dict(),
         "malformed": MALFORMED_TURN_RESTRICTIONS.to_dict(),
     }[stored_policy]
@@ -732,7 +740,12 @@ async def test_keyed_new_thread_with_title_recovers_after_lost_root_response(
     if stored_policy == "original":
         assert row["title_turn_restrictions"] == completed["title_turn_restrictions"] == expected
     elif stored_policy == "legacy":
+        assert completed["title_turn_restrictions"] == expected
+    elif stored_policy == "legacy-unrestricted":
+        assert TURN_RESTRICTIONS_KEY not in notice
         assert "title_turn_restrictions" not in completed
+    else:
+        assert completed["title_turn_restrictions"] == row["title_turn_restrictions"]
 
 
 def _receipt_store_path(context: ToolRuntimeContext) -> Path:

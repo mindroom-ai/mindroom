@@ -545,7 +545,7 @@ async def test_moved_mentions_do_not_form_a_team_on_follow_up(config: Config) ->
         mentioned_user_ids=lambda content: history_mentioned_user_ids(content, config, runtime_paths_for(config)),
         turn_restrictions=TurnRestrictions(),
     )
-    history = [make_visible_message(sender=general_id, content=copy) for copy in copies]
+    history = [make_visible_message(sender=general_id, content=copy) for copy, _provenance in copies]
     context = _context(thread_id="$moved:localhost", thread_history=history)
 
     general_plan = await _plan(_policy_for(config, "general"), room, _dispatch(context, agent_name="general"))

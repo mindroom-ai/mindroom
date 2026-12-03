@@ -16,7 +16,7 @@ import structlog
 import yaml
 
 from mindroom.bot_room_lifecycle import BotRoomLifecycle, BotRoomLifecycleDeps
-from mindroom.constants import ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.constants import ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY
 from mindroom.contacts import flow
 from mindroom.contacts.store import _contacts_path, contact_room_ids, update_contacts
 from mindroom.contacts.turns import _ContactAdmission, contact_admission, contact_room
@@ -25,6 +25,8 @@ from mindroom.entity_resolution import current_entity_id
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.invited_rooms_store import invited_rooms_path, remember_invited_room
 from mindroom.matrix.personal_room_store import personal_room_record_path
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -123,6 +125,7 @@ async def _accept(
     return await flow.accept_contact(
         flow.tool_actor(context, agent_name),
         contact_id,
+        provenance=SYSTEM_OUTPUT,
         rules=rules,
         tools=tools,
     )
@@ -351,10 +354,8 @@ async def test_accept_kicks_off_requesting_agent_as_its_owner(tmp_path: Path) ->
         "@mind_alice mind_bob accepted your contact request. Continue the task in the contact room: Plan the dinner",
         ORIGIN_THREAD,
         f"native:contacts:{record.id}",
-        {
-            ORIGINAL_SENDER_KEY: OWNER,
-            TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]},
-        },
+        {ORIGINAL_SENDER_KEY: OWNER},
+        provenance=TurnOutput(TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))),
         trigger_dispatch=True,
         mentions=[current_entity_id("mind_alice", paths).full_id],
     )
@@ -412,7 +413,9 @@ async def test_a_person_requester_hears_from_the_accepting_agent_only_in_a_room_
     assert content["formatted_body"] == f"<p>{body}</p>\n"
     assert content["m.relates_to"]["event_id"] == ORIGIN_THREAD
     assert (content["m.mentions"], content[SKIP_MENTIONS_KEY]) == ({}, True)
-    assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]}
+    assert call.kwargs["provenance"] == TurnOutput(
+        TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY})),
+    )
 
 
 @pytest.mark.asyncio
@@ -424,7 +427,7 @@ async def test_accept_refuses_non_pending(tmp_path: Path) -> None:
     declined = await _pending(config, paths, runtime, target=CAROL)
     removed = await _pending(config, paths, runtime, party="me", target="mind_carol")
     carol = _context(config, paths, "mind_carol", CAROL, runtime)
-    await flow.decline_contact(flow.tool_actor(carol, "mind_carol"), declined.id)
+    await flow.decline_contact(flow.tool_actor(carol, "mind_carol"), declined.id, provenance=SYSTEM_OUTPUT)
     await flow.remove_contact(
         flow.tool_actor(_context(config, paths, "mind_alice", OWNER, runtime), "mind_alice"),
         removed.id,
@@ -928,7 +931,13 @@ async def test_an_owner_accepts_on_the_portal_and_the_request_thread_says_so(tmp
     record = await _pending(config, paths, runtime)
 
     with _matrix(), _delivered("$decided") as send:
-        accepted = await flow.accept_contact(_portal(config, paths, runtime), record.id, rules=None, tools=None)
+        accepted = await flow.accept_contact(
+            _portal(config, paths, runtime),
+            record.id,
+            rules=None,
+            tools=None,
+            provenance=SYSTEM_OUTPUT,
+        )
 
     assert (accepted.status, accepted.room_id) == ("active", CONTACT_ROOM)
     assert _thread_posts(send, BOB_ROOM) == [
@@ -949,7 +958,7 @@ async def test_an_owner_declines_on_the_portal_and_both_threads_hear_it(tmp_path
     record = await _pending(config, paths, runtime)
 
     with _delivered("$decided") as send:
-        declined = await flow.decline_contact(_portal(config, paths, runtime), record.id)
+        declined = await flow.decline_contact(_portal(config, paths, runtime), record.id, provenance=SYSTEM_OUTPUT)
 
     assert declined.status == "declined"
     assert _thread_posts(send, BOB_ROOM) == [
@@ -968,7 +977,13 @@ async def test_a_portal_decision_on_a_request_never_posted_answers_no_thread(tmp
     (record,) = _stored(paths)
 
     with _matrix(), _delivered("$decided") as send:
-        accepted = await flow.accept_contact(_portal(config, paths, runtime), record.id, rules=None, tools=None)
+        accepted = await flow.accept_contact(
+            _portal(config, paths, runtime),
+            record.id,
+            rules=None,
+            tools=None,
+            provenance=SYSTEM_OUTPUT,
+        )
 
     assert accepted.status == "active"
     assert _thread_posts(send, BOB_ROOM) == []
@@ -982,8 +997,8 @@ async def test_a_decision_without_the_owners_personal_room_says_so(tmp_path: Pat
     record = await _pending(config, paths, runtime)
     personal_room_record_path(paths, "mind_bob", CO_OWNER).unlink()
     for decide in (
-        lambda actor: flow.accept_contact(actor, record.id, rules=None, tools=None),
-        lambda actor: flow.decline_contact(actor, record.id),
+        lambda actor: flow.accept_contact(actor, record.id, rules=None, tools=None, provenance=SYSTEM_OUTPUT),
+        lambda actor: flow.decline_contact(actor, record.id, provenance=SYSTEM_OUTPUT),
     ):
         with pytest.raises(ValueError, match=rf"^{CO_OWNER} has no personal room to answer this request in$"):
             await decide(_portal(config, paths, runtime))

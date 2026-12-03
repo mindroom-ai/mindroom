@@ -10,6 +10,7 @@ import nio
 
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.logging_config import get_logger
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.requester_identity import is_historical_managed_entity_id, is_human_requester_id
 from mindroom.room_settings import seed_room_settings
 from mindroom.room_steward import room_poster, room_steward
@@ -31,7 +32,7 @@ from mindroom.thread_tags import (
     get_thread_tags,
     remove_thread_tag,
 )
-from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, turn_restrictions_extra_content
+from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
@@ -289,10 +290,8 @@ class ThreadSnoozeRuntimeCoordinator:
                 wake_message_body(snooze.note),
                 snooze.thread_root_id,
                 "thread_snooze",
-                {
-                    THREAD_SNOOZE_CONTENT_KEY: {"event": "ended", "until": snooze.until.isoformat()},
-                    **turn_restrictions_extra_content(snooze.turn_restrictions, derived=True),
-                },
+                {THREAD_SNOOZE_CONTENT_KEY: {"event": "ended", "until": snooze.until.isoformat()}},
+                provenance=TurnOutput(snooze.turn_restrictions),
                 trigger_dispatch=False,
                 mentions=[snooze.mention] if snooze.mention is not None else [],
                 wake_mentioned=False,

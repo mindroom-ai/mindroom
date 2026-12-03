@@ -135,17 +135,17 @@ def _request_id(card: dict[str, object]) -> str:
 
 
 @pytest.mark.asyncio
-async def test_secret_card_and_its_edit_union_denials_without_inheriting_the_pr_exception(tmp_path: Path) -> None:
+async def test_secret_card_and_its_edit_keep_denials_without_inheriting_the_pr_exception(tmp_path: Path) -> None:
     """Both frames of the settled edit keep the same denials as the pending card."""
     _, context = _asking(tmp_path)
     scope = GitHubPRScope("watch", _ALICE, "code", _ROOM, "$thread", "a" * 64)
-    context = replace(context, turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope))
+    policy = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}), scope)
+    context = replace(context, turn_restrictions=policy)
     card = secret_request_cards.SecretRequestCard(
         requester_id=_ALICE,
         agent_display_name="Code",
         reason=_REASON,
         target=TemporaryTarget(name="SUDO_PASSWORD", holder=secret_holder(context.execution_identity)),
-        turn_restrictions=TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})),
     )
 
     task = asyncio.create_task(secret_request_cards.ask_with_card(context, card, agent_name="code"))

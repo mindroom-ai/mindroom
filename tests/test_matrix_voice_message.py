@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from mindroom.config.main import Config
 from mindroom.custom_tools.matrix_voice_message import MatrixVoiceMessageTools, _normalize_openai_base_url
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.voice_message import PreparedVoiceAudio
 from mindroom.message_target import MessageTarget
@@ -233,7 +234,7 @@ async def test_matrix_voice_message_generates_speech_and_sends_to_context_thread
         waveform=[512] * 30,
         thread_id="$thread-root",
         latest_thread_event_id="$latest",
-        extra_content={},
+        provenance=TurnOutput(context.turn_restrictions),
     )
 
     payload = _payload(result)

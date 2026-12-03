@@ -18,6 +18,7 @@ from mindroom.contacts import flow
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, read_contacts, update_contacts
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from tests.api.conftest import (
     publish_api_payload,
     trusted_upstream_env,
@@ -380,7 +381,7 @@ def test_accepting_acts_as_the_signed_in_owner_with_the_runtimes_bots(portal: di
         BOB,
         None,
         "ab",
-        {"rules": "Be brief.", "tools": ["calculator"]},
+        {"rules": "Be brief.", "tools": ["calculator"], "provenance": SYSTEM_OUTPUT},
     )
     assert actor.agent_bot("mind_bob") is portal["bots"]["mind_bob"]
 

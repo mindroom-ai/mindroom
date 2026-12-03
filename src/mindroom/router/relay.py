@@ -17,7 +17,6 @@ from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_KEY,
     ROUTE_DISPOSITION_KEY,
     SOURCE_KIND_KEY,
-    TURN_RESTRICTIONS_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
 )
 from mindroom.dispatch_handoff import PreparedIngress
@@ -33,6 +32,7 @@ from mindroom.logging_config import bound_log_context
 from mindroom.matrix.media import is_matrix_media_dispatch_event
 from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
+from mindroom.matrix.source_provenance import TurnSource
 from mindroom.mid_turn import MidTurnMode
 from mindroom.router.route_event import build_route_content
 from mindroom.routing import suggest_responder_for_message
@@ -46,7 +46,6 @@ from mindroom.thread_utils import (
 from mindroom.turn_origin import original_sender_for_router_relay
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import TurnRecord, canonicalize_turn_record
-from mindroom.turn_restrictions import turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -272,7 +271,6 @@ def _router_handoff_extra_content(
     extra_content: dict[str, Any] | None,
     requester_user_id: str,
     thread_event_id: str | None,
-    restrictions: TurnRestrictions,
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
 ) -> dict[str, Any]:
     """Return router relay metadata normalized through the handoff origin policy."""
@@ -281,8 +279,6 @@ def _router_handoff_extra_content(
     routed_extra_content.pop(PER_FIRE_THREAD_ROOT_KEY, None)
     routed_extra_content.pop(AUTOMATION_ORIGIN_KEY, None)
     routed_extra_content.pop(HOOK_SOURCE_KEY, None)
-    routed_extra_content.pop(TURN_RESTRICTIONS_KEY, None)
-    routed_extra_content.update(turn_restrictions_extra_content(restrictions))
     routed_extra_content.pop(MID_TURN_MODE_KEY, None)
     if mid_turn_mode is not MidTurnMode.AUTO:
         routed_extra_content[MID_TURN_MODE_KEY] = mid_turn_mode.value
@@ -437,7 +433,6 @@ async def execute_router_relay(  # noqa: PLR0911
         extra_content=extra_content,
         requester_user_id=requester_user_id,
         thread_event_id=thread_event_id,
-        restrictions=restrictions,
         mid_turn_mode=mid_turn_mode,
     )
     has_media = await _router_handoff_with_attachments(
@@ -468,6 +463,7 @@ async def execute_router_relay(  # noqa: PLR0911
     if (disposition := turn.disposition_for()) is not None:
         routed_extra_content[ROUTE_DISPOSITION_KEY] = disposition.value
     transcripts = await _voice_transcripts(deps, event_ids)
+    provenance = TurnSource(restrictions)
     content = build_route_content(
         entity=entity,
         event_ids=event_ids,
@@ -483,8 +479,9 @@ async def execute_router_relay(  # noqa: PLR0911
         source_content=event.source.get("content", {}) if len(event_ids) == 1 else {},
         voice_transcripts=transcripts,
         max_bytes=MXC_TEXT_MAX_BYTES,
+        provenance=provenance,
     )
-    event_id = await deps.delivery_gateway.send_route(room.room_id, content)
+    event_id = await deps.delivery_gateway.send_route(room.room_id, content, provenance=provenance)
     with bound_log_context(**resolved_target.log_context):
         if event_id is None:
             deps.logger.error("Failed to route to entity", entity=suggested_entity)

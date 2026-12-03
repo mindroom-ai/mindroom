@@ -17,7 +17,8 @@ from mindroom.interactive_models import (
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_room_event_result
 from mindroom.matrix.message_builder import build_reaction_content
-from mindroom.turn_restrictions import UNRESTRICTED, turn_restrictions_extra_content
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -575,8 +576,8 @@ async def add_reaction_buttons(
             client,
             room_id,
             "m.reaction",
-            build_reaction_content(event_id, emoji_char)
-            | turn_restrictions_extra_content(turn_restrictions, derived=True),
+            build_reaction_content(event_id, emoji_char),
+            provenance=TurnOutput(turn_restrictions),
             operation="add_interactive_reaction",
         )
         if not isinstance(reaction_response, nio.RoomSendResponse):

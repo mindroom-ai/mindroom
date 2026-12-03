@@ -6,6 +6,7 @@ import asyncio
 import itertools
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,8 +17,9 @@ from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import EXACT_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
-from mindroom.hooks.sender import build_hook_message_sender
+from mindroom.hooks.sender import send_hook_message
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, TurnOutput
 from mindroom.matrix.state import MatrixState
 from mindroom.orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
@@ -677,7 +679,7 @@ async def test_same_deadline_replacement_wakes_with_latest_authenticated_snooze(
     assert bot.client.room_put_state.await_args.kwargs["content"] == {}
     send = bot.hook_context.send_message.await_args
     assert send.args[1] == "⏰ Snooze ended: new note"
-    assert send.args[4][TURN_RESTRICTIONS_KEY] == latest.to_dict()
+    assert send.kwargs["provenance"] == TurnOutput(latest)
 
 
 @pytest.mark.asyncio
@@ -726,6 +728,7 @@ async def test_send_ended_mentions_only_the_snoozer_and_wakes_no_agent(tmp_path:
         ROOT,
         "thread_snooze",
         extra_content,
+        provenance=UNRESTRICTED_OUTPUT,
         trigger_dispatch=False,
         mentions=[PERSON],
         wake_mentioned=False,
@@ -740,6 +743,7 @@ async def test_send_ended_mentions_only_the_snoozer_and_wakes_no_agent(tmp_path:
         ROOT,
         "thread_snooze",
         extra_content,
+        provenance=UNRESTRICTED_OUTPUT,
         trigger_dispatch=False,
         mentions=[],
         wake_mentioned=False,
@@ -820,7 +824,8 @@ async def test_wake_message_is_an_ordinary_text_message(tmp_path: Path) -> None:
     conversation_reader = make_conversation_reader_mock()
     conversation_reader.latest_thread_event_id = AsyncMock(return_value="$latest")
     router = _bot(ROOM)
-    router.hook_context.send_message = build_hook_message_sender(
+    router.hook_context.send_message = partial(
+        send_hook_message,
         MagicMock(),
         config,
         runtime_paths,
@@ -859,7 +864,8 @@ async def test_wake_message_note_cannot_mention_the_room_or_an_agent(tmp_path: P
     conversation_reader = make_conversation_reader_mock()
     conversation_reader.latest_thread_event_id = AsyncMock(return_value="$latest")
     router = _bot(ROOM)
-    router.hook_context.send_message = build_hook_message_sender(
+    router.hook_context.send_message = partial(
+        send_hook_message,
         MagicMock(),
         config,
         runtime_paths,

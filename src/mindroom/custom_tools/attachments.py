@@ -33,6 +33,7 @@ from mindroom.matrix.client_delivery import (
 )
 from mindroom.matrix.inline_media import register_inline_media
 from mindroom.matrix.media import resolve_image_mime_type
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.media_delivery import MAX_SOURCE_BYTES, image_result, media_error, view_agent_image
 from mindroom.path_confinement import open_regular_file_within_root
@@ -63,7 +64,6 @@ from mindroom.tool_system.sandbox_proxy import (
     view_file_from_worker,
 )
 from mindroom.tool_system.tool_function import ToolValue
-from mindroom.turn_restrictions import turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     from mindroom.config.models import FileAccess
@@ -477,7 +477,6 @@ async def send_resolved_attachments(
     )
     extra_content = {
         SKIP_MENTIONS_KEY: True,
-        **turn_restrictions_extra_content(context.turn_restrictions, derived=True),
     }
     if suppress_push:
         extra_content[SUPPRESS_PUSH_KEY] = True
@@ -487,6 +486,7 @@ async def send_resolved_attachments(
                 context.client,
                 room_id,
                 attachment.local_path,
+                provenance=TurnOutput(context.turn_restrictions),
                 filename=attachment.filename,
                 mimetype=attachment.mime_type,
                 thread_id=thread_id,
@@ -501,6 +501,7 @@ async def send_resolved_attachments(
                 context.client,
                 room_id,
                 attachment,
+                provenance=TurnOutput(context.turn_restrictions),
                 thread_id=thread_id,
                 latest_thread_event_id=latest_thread_event_id,
                 extra_content=dict(extra_content),

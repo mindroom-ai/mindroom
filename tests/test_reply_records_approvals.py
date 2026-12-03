@@ -1149,7 +1149,7 @@ async def test_a_failure_note_that_could_not_be_sent_is_resent_not_written_again
         before = (await _reply(bot)).reply_sequence
 
         flaky = _FlakyHomeserver(failures=2)
-        with patch("mindroom.delivery_gateway.send_message_outcome", new=flaky.send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", new=flaky.send):
             assert not await runner.approvals._settle(failing, _CARD_PUBLICATION_FAILED)
             assert not await runner.approvals._settle(failing, _CARD_PUBLICATION_FAILED)
             assert await runner.approvals._settle(failing, _CARD_PUBLICATION_FAILED)
@@ -1197,7 +1197,7 @@ async def test_a_pause_whose_send_failed_once_still_waits_for_its_approval(tmp_p
                 return MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "homeserver hiccup")
             return await real_send(*args, **kwargs)
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", new=refuse_the_pause_once):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", new=refuse_the_pause_once):
             await _respond(bot)
 
         assert failed == ["pause"]

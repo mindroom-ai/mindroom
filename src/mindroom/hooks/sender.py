@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -13,9 +14,11 @@ from mindroom.constants import (
 )
 from mindroom.dispatch_source import HOOK_DISPATCH_SOURCE_KIND, HOOK_SOURCE_KIND
 from mindroom.hooks.types import HookMessageSender  # noqa: TC001
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.turn_restrictions import (
-    UNRESTRICTED,
     TurnRestrictions,
+    extract_derived_turn_restrictions,
     restamp_derived_turn_restrictions,
 )
 
@@ -26,6 +29,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_delivery import DeliveredMatrixEvent
     from mindroom.matrix.conversation_reads import ConversationReader
+    from mindroom.matrix.provenance import OutboundProvenance
 
 
 def _hook_message_content(
@@ -35,7 +39,7 @@ def _hook_message_content(
     """Stamp both views of an edit without modifying either caller-owned mapping."""
     original = extra_content or {}
     inner = original.get("m.new_content")
-    if isinstance(inner, dict):
+    if isinstance(inner, Mapping):
         content, replacement = restamp_derived_turn_restrictions(restrictions, original, inner)
         content["m.new_content"] = replacement
         return content
@@ -86,6 +90,7 @@ async def send_matrix_message(
     room_id: str,
     content: dict[str, Any],
     *,
+    provenance: OutboundProvenance,
     message_type: str = "m.room.message",
     transaction_id: str | None = None,
 ) -> DeliveredMatrixEvent | None:
@@ -97,6 +102,7 @@ async def send_matrix_message(
         client,
         room_id,
         content,
+        provenance=provenance,
         message_type=message_type,
         transaction_id=transaction_id,
     )
@@ -116,12 +122,25 @@ async def send_hook_message(
     mentions: list[str] | None = None,
     wake_mentioned: bool = True,
     conversation_reader: ConversationReader,
+    provenance: OutboundProvenance | None = None,
 ) -> str | None:
     """Send one hook-originated Matrix message."""
     # why-lazy: mentions imports config during hooks facade startup.
     from mindroom.matrix.mentions import room_message_formatter  # noqa: PLC0415
 
-    content_extra = _hook_message_content(extra_content, UNRESTRICTED) or {}
+    content_extra = dict(extra_content or {})
+    replacement = content_extra.get("m.new_content")
+    extra_denials = extract_derived_turn_restrictions(
+        content_extra,
+        replacement if isinstance(replacement, Mapping) else {},
+    )
+    if provenance is None:
+        provenance = TurnOutput(extra_denials) if extra_denials.is_restricted else SYSTEM_OUTPUT
+    elif extra_denials.is_restricted:
+        provenance = TurnOutput(
+            TurnRestrictions.combine((provenance.restrictions, extra_denials)),
+            acting_requester=provenance.acting_requester if isinstance(provenance, TurnOutput) else None,
+        )
     content_extra[SOURCE_KIND_KEY] = HOOK_DISPATCH_SOURCE_KIND if trigger_dispatch else HOOK_SOURCE_KIND
     content_extra[HOOK_SOURCE_KEY] = source_hook
 
@@ -142,7 +161,7 @@ async def send_hook_message(
     if not wake_mentioned:
         # Receivers keep the people this message mentions and drop the agents, so no agent is woken by it.
         content[WAKE_MENTIONED_KEY] = False
-    delivered = await send_matrix_message(client, room_id, content)
+    delivered = await send_matrix_message(client, room_id, content, provenance=provenance)
     if delivered is not None:
         return delivered.event_id
     return None

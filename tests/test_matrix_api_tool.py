@@ -662,7 +662,7 @@ async def test_matrix_api_send_event_room_mode_edit_stays_room_level() -> None:
         }
     )
     assert sent[ACTING_REQUESTER_KEY] == "@user:localhost"
-    assert ACTING_REQUESTER_KEY not in sent["m.new_content"]
+    assert sent["m.new_content"][ACTING_REQUESTER_KEY] == "@user:localhost"
 
 
 @pytest.mark.asyncio

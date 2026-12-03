@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import socket
 import ssl
@@ -11,7 +12,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
 
 import aiohttp
@@ -24,16 +25,19 @@ from nio.store.database import DefaultStore, SqliteStore
 from structlog.testing import capture_logs
 
 from mindroom.constants import (
+    ACTING_REQUESTER_KEY,
     CONFIG_CONFIRMATION_REACTION_KEY,
     STREAM_STATUS_KEY,
+    TURN_RESTRICTIONS_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     RuntimePaths,
     resolve_runtime_paths,
 )
 from mindroom.event_journal import EventJournalStore
 from mindroom.event_journal.models import IngestionConsumer
+from mindroom.hooks.sender import send_matrix_message
 from mindroom.matrix import _owned_session, client_session
-from mindroom.matrix.client_delivery import send_room_event_result
+from mindroom.matrix.client_delivery import send_frozen_outcome, send_message_result, send_room_event_result
 from mindroom.matrix.client_session import (
     MindRoomAsyncClient,
     PermanentMatrixStartupError,
@@ -43,6 +47,15 @@ from mindroom.matrix.client_session import (
     matrix_client_config,
 )
 from mindroom.matrix.large_messages import MatrixSidecarUploadError, prepare_large_message, upload_json_sidecar
+from mindroom.matrix.provenance import FrozenContent, TurnOutput, stamped
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource
+from mindroom.tool_system.context_scope import tool_runtime_context
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.conftest import legacy_default_store_client
 
 if TYPE_CHECKING:
@@ -57,6 +70,82 @@ def _runtime_paths(tmp_path: Path) -> RuntimePaths:
         env_path=tmp_path / ".env",
         storage_root=tmp_path / "data",
     )
+
+
+_TOOL_POLICY = TurnRestrictions(
+    frozenset({AUTOMATION_WRITE_CAPABILITY}),
+    GitHubPRScope("source", "@asker:example.org", "agent", "!room:example.org", "$thread", "a" * 64),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pre_upgrade", [False, True])
+async def test_frozen_send_replays_original_provenance_inside_a_different_tool_turn(pre_upgrade: bool) -> None:
+    """The publisher must not rewrite payloads already frozen under a transaction ID."""
+    room_id = "!room:example.org"
+    client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")
+    client.rooms[room_id] = nio.MatrixRoom(room_id, client.user_id)
+    content = {"body": "already prepared", "msgtype": "m.text"}
+    if not pre_upgrade:
+        content = stamped(content, TurnOutput(TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))))
+    with (
+        patch.object(nio.AsyncClient, "room_send", new_callable=AsyncMock) as parent_send,
+        tool_runtime_context(SimpleNamespace(turn_restrictions=_TOOL_POLICY)),
+    ):
+        parent_send.return_value = nio.RoomSendResponse("$sent", room_id)
+        await send_frozen_outcome(client, room_id, FrozenContent(content), transaction_id="tx")
+
+    parent_send.assert_awaited_once_with(
+        room_id=room_id,
+        message_type="m.room.message",
+        content=content,
+        tx_id="tx",
+        ignore_unverified_devices=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_publisher_keeps_oversized_preview_and_sidecar_provenance_consistent() -> None:
+    """An active tool scope cannot add policy to a preview after the publisher uploads its JSON."""
+    client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")
+    client.rooms[_ROOM_ID] = nio.MatrixRoom(_ROOM_ID, client.user_id)
+    provenance = TurnOutput(TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})), "@asker:example.org")
+    content = {"msgtype": "m.text", "body": "long text " * 7000}
+    mxc = "mxc://example.org/sidecar"
+    with (
+        patch.object(nio.AsyncClient, "room_send", return_value=nio.RoomSendResponse("$sent", _ROOM_ID)) as room_send,
+        patch(
+            "mindroom.matrix.large_messages.upload_media_bytes",
+            return_value=(nio.UploadResponse(mxc), None),
+        ) as upload,
+        tool_runtime_context(SimpleNamespace(turn_restrictions=_TOOL_POLICY)),
+    ):
+        delivered = await send_message_result(client, _ROOM_ID, content, provenance=provenance)
+
+    assert delivered is not None
+    sidecar = json.loads(upload.await_args.args[1])
+    assert sidecar == stamped(content, provenance)
+    preview = room_send.await_args.kwargs["content"]
+    assert preview["url"] == mxc
+    assert preview["body"] != sidecar["body"]
+    for key in (TURN_RESTRICTIONS_KEY, ACTING_REQUESTER_KEY):
+        assert preview[key] == sidecar[key]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provenance", [SYSTEM_OUTPUT, TurnSource(_TOOL_POLICY)], ids=["system", "bound-source"])
+async def test_hook_publisher_keeps_explicit_source_provenance_during_a_restricted_turn(provenance: TurnSource) -> None:
+    """A hook's explicit authority is the only source of policy, even during a restricted tool turn."""
+    client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")
+    client.rooms[_ROOM_ID] = nio.MatrixRoom(_ROOM_ID, client.user_id)
+    with (
+        patch.object(nio.AsyncClient, "room_send", return_value=nio.RoomSendResponse("$sent", _ROOM_ID)) as room_send,
+        tool_runtime_context(SimpleNamespace(turn_restrictions=_TOOL_POLICY)),
+    ):
+        assert await send_matrix_message(client, _ROOM_ID, _MESSAGE, provenance=provenance) is not None
+
+    room_send.assert_awaited_once()
+    assert room_send.await_args.kwargs["content"] == stamped(_MESSAGE, provenance)
 
 
 def test_encryption_exposes_only_mindroom_recovery_markers(
@@ -209,7 +298,10 @@ async def test_matrix_requests_give_up_on_a_homeserver_that_stays_down(
                 await client.room_get_event(_ROOM_ID, "$event")
             assert 60 < sum(waits) < 120
             waits.clear()
-            assert await send_room_event_result(client, _ROOM_ID, "m.room.message", _MESSAGE) is None
+            assert (
+                await send_room_event_result(client, _ROOM_ID, "m.room.message", _MESSAGE, provenance=SYSTEM_OUTPUT)
+                is None
+            )
             assert 60 < sum(waits) < 120
     finally:
         await client.close()
@@ -242,7 +334,7 @@ async def test_matrix_requests_give_up_on_a_homeserver_that_keeps_rate_limiting(
     try:
         async with asyncio.timeout(5):
             lookup = await client.room_get_event(_ROOM_ID, "$event")
-            send = await send_room_event_result(client, _ROOM_ID, "m.room.message", _MESSAGE)
+            send = await send_room_event_result(client, _ROOM_ID, "m.room.message", _MESSAGE, provenance=SYSTEM_OUTPUT)
     finally:
         await client.close()
         await runner.cleanup()

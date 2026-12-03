@@ -89,9 +89,10 @@ from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
     MatrixDeliveryFailure,
     MatrixDeliveryFailureKind,
-    send_message_outcome,
+    send_frozen_outcome,
 )
 from mindroom.matrix.conversation_reads import DeliveredResponse
+from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.message_target import MessageTarget
 from mindroom.reply_scope import ReplyRuntime
@@ -2736,7 +2737,7 @@ class TestAgentBot(AgentBotTestBase):
                 new_callable=AsyncMock,
                 return_value=None,
             ),
-            patch("mindroom.delivery_gateway.send_message_outcome", new=AsyncMock(side_effect=record_send)),
+            patch("mindroom.delivery_gateway.send_frozen_outcome", new=AsyncMock(side_effect=record_send)),
         ):
             await bot._response_runner.generate_response(
                 ResponseRequest(
@@ -2810,7 +2811,7 @@ class TestAgentBot(AgentBotTestBase):
                 new=streamed_answer(AsyncMock(return_value="ok")),
             ),
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$response")),
             ),
             patch(
@@ -2946,7 +2947,7 @@ class TestAgentBot(AgentBotTestBase):
                 new=streamed_answer(AsyncMock(side_effect=fake_ai_response)),
             ),
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$response")),
             ),
             patch(
@@ -3047,9 +3048,9 @@ class TestAgentBot(AgentBotTestBase):
             async def defer(client: nio.AsyncClient, room_id: str, content: dict[str, Any], **kwargs: object) -> object:
                 if COMPACTIONS_CONTENT_KEY in content:
                     return MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "homeserver hiccup")
-                return await send_message_outcome(client, room_id, content, **kwargs)
+                return await send_frozen_outcome(client, room_id, FrozenContent(content), **kwargs)
 
-            with patch("mindroom.delivery_gateway.send_message_outcome", new=defer):
+            with patch("mindroom.delivery_gateway.send_frozen_outcome", new=defer):
                 assert (await reply("$visible")).ending == Owed()
             assert read_scope_state(storage.load_session(session_id)).pending_idle_compaction is None
             recovered = await bot._delivery_gateway.recover_deliveries()
@@ -3146,7 +3147,7 @@ class TestAgentBot(AgentBotTestBase):
                 "mindroom.response_runner.stream_agent_response",
                 new=streamed_answer(AsyncMock(side_effect=fake_ai_response)),
             ),
-            patch("mindroom.delivery_gateway.send_message_outcome", new=AsyncMock(side_effect=record_send)),
+            patch("mindroom.delivery_gateway.send_frozen_outcome", new=AsyncMock(side_effect=record_send)),
             patch(
                 "mindroom.delivery_gateway.edit_message_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$edit")),
@@ -3638,7 +3639,7 @@ class TestAgentBot(AgentBotTestBase):
                 new=AsyncMock(side_effect=RuntimeError("card store unavailable")),
             ),
             patch("mindroom.response_runner.should_use_streaming", new=AsyncMock(return_value=False)),
-            patch("mindroom.delivery_gateway.send_message_outcome", new=AsyncMock(side_effect=send)),
+            patch("mindroom.delivery_gateway.send_frozen_outcome", new=AsyncMock(side_effect=send)),
         ):
             assert await bot._response_runner.generate_response(request) == Owned()
 

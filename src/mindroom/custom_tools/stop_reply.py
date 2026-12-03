@@ -9,9 +9,9 @@ from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_contex
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.matrix.client_delivery import send_room_event_result
 from mindroom.matrix.message_builder import build_reaction_content
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.turn_restrictions import turn_restrictions_extra_content
 
 
 class StopReplyTools(Toolkit):
@@ -59,12 +59,12 @@ class StopReplyTools(Toolkit):
         content = build_reaction_content(reply_event_id, "🛑")
         content[ORIGINAL_SENDER_KEY] = context.requester_id
         content[SOURCE_KIND_KEY] = TRUSTED_INTERNAL_RELAY_SOURCE_KIND
-        content.update(turn_restrictions_extra_content(context.turn_restrictions, derived=True))
         response = await send_room_event_result(
             context.client,
             room_id,
             "m.reaction",
             content,
+            provenance=TurnOutput(context.turn_restrictions),
             operation="stop_agent_reply",
         )
         if not isinstance(response, nio.RoomSendResponse):

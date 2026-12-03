@@ -20,6 +20,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.mentions import format_entity_mention
 from mindroom.matrix.message_builder import build_message_content, markdown_to_html
 from mindroom.matrix.room_reconciliation import read_room_state
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.thread_tags import reopen_thread_if_resolved
 from mindroom.turn_restrictions import UNRESTRICTED
@@ -126,7 +127,7 @@ async def execute_external_trigger(
                 exc_info=True,
             )
 
-    delivered = await send_matrix_message(client, room_id, content)
+    delivered = await send_matrix_message(client, room_id, content, provenance=SYSTEM_OUTPUT)
     if delivered is None:
         return None
     return delivered.event_id
@@ -171,7 +172,13 @@ async def post_external_trigger_notice(
         },
     )
     # Reopening would emit a tag transition that can wake an agent through a reactive trigger.
-    delivered = await send_matrix_message(client, room_id, content, transaction_id=transaction_id)
+    delivered = await send_matrix_message(
+        client,
+        room_id,
+        content,
+        provenance=SYSTEM_OUTPUT,
+        transaction_id=transaction_id,
+    )
     return delivered.event_id if delivered is not None else None
 
 

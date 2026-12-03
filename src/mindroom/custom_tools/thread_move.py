@@ -34,6 +34,7 @@ from mindroom.matrix.inline_media import copy_referenced_inline_media, register_
 from mindroom.matrix.media import is_matrix_media_msgtype
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.message_builder import build_thread_relation
+from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
 from mindroom.requester_identity import is_historical_managed_entity_id
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError, get_thread_tags, set_thread_tag
@@ -43,7 +44,6 @@ from mindroom.tool_system.events import is_visible_tool_marker_line
 from mindroom.turn_restrictions import (
     TurnRestrictions,
     authenticated_content_denials,
-    turn_restrictions_extra_content,
 )
 
 if TYPE_CHECKING:
@@ -83,7 +83,7 @@ def _plan_thread_copy(
     mentioned_user_ids: Callable[[dict[str, Any]], list[str]],
     turn_restrictions: TurnRestrictions,
     carry_inline_media: bool = False,
-) -> list[dict[str, Any]]:
+) -> list[tuple[dict[str, Any], TurnOutput]]:
     """Return the message contents, without thread relations, that recreate one thread in another room.
 
     The moving agent, ``mover_id``, re-posts its own messages as they appeared,
@@ -93,7 +93,7 @@ def _plan_thread_copy(
     Only a current entity may speak for another sender; a historical one can
     still supply denials on its original message.
     """
-    plan: list[dict[str, Any]] = []
+    plan: list[tuple[dict[str, Any], TurnOutput]] = []
     for message in messages:
         if message.content.get("msgtype") == "m.notice" or message.stream_status in UNFINISHED_REPLY_STATUSES:
             continue
@@ -112,7 +112,6 @@ def _plan_thread_copy(
             del content[TOOL_TRACE_CONTENT_KEY]
         original = authenticated_content_denials(message.sender, message.content, sender_is_historically_managed)
         restrictions = TurnRestrictions.combine((turn_restrictions, original))
-        content.update(turn_restrictions_extra_content(restrictions, derived=True))
         named = message.sender == mover_id
         speaks_for = message.content.get(ORIGINAL_SENDER_KEY)
         if isinstance(speaks_for, str) and speaks_for and entity_name_for_sender(message.sender) is not None:
@@ -125,7 +124,7 @@ def _plan_thread_copy(
             named = named or message.content.get(SKIP_MENTIONS_KEY) is True
         if not named:
             _attribute_relay(content, message.sender, display_names.get(message.sender, message.sender))
-        plan.append(content)
+        plan.append((content, TurnOutput(restrictions)))
     return plan
 
 
@@ -151,7 +150,7 @@ class _PreparedMove:
     target_room_id: str
     root_id: str
     last_event_id: str
-    plan: list[dict[str, Any]]
+    plan: list[tuple[dict[str, Any], TurnOutput]]
     skipped: int
 
 
@@ -188,7 +187,7 @@ class ThreadMoveTools(Toolkit):
         via = MatrixID.parse(context.client.user_id).domain
         new_root_id: str | None = None
         previous_event_id: str | None = None
-        for copied, planned in enumerate(prepared.plan):
+        for copied, (planned, provenance) in enumerate(prepared.plan):
             content = planned
             if new_root_id is not None:
                 relation = build_thread_relation(new_root_id, latest_thread_event_id=previous_event_id)
@@ -197,11 +196,12 @@ class ThreadMoveTools(Toolkit):
                 context.client,
                 prepared.target_room_id,
                 content,
+                provenance=provenance,
                 operation="thread_move",
             )
             if delivered is not None:
                 new_root_id = new_root_id or delivered.event_id
-            if delivered is None or _lost_content(content, delivered.content_sent):
+            if delivered is None or _lost_content(stamped(content, provenance), delivered.content_sent):
                 # The source thread stays untouched, so the user can retry or delete the partial copy.
                 partial = {} if new_root_id is None else {"link": _permalink(prepared.target_room_id, new_root_id, via)}
                 return self._payload(
@@ -344,12 +344,20 @@ async def _mark_source_moved(
     notice = {
         "msgtype": "m.notice",
         "body": f"Moved to {link}",
-        **turn_restrictions_extra_content(context.turn_restrictions, derived=True),
         SKIP_MENTIONS_KEY: True,
         "m.mentions": {},
         "m.relates_to": build_thread_relation(prepared.root_id, latest_thread_event_id=prepared.last_event_id),
     }
-    if await send_message_result(context.client, context.room_id, notice, operation="thread_move") is None:
+    if (
+        await send_message_result(
+            context.client,
+            context.room_id,
+            notice,
+            provenance=TurnOutput(context.turn_restrictions),
+            operation="thread_move",
+        )
+        is None
+    ):
         warnings.append("Could not post the move notice in the original thread.")
     try:
         await set_thread_tag(

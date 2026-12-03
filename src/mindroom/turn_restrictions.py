@@ -29,11 +29,12 @@ __all__ = [
     "decode_stored_turn_restrictions",
     "default_capability_denial_message",
     "encode_stored_turn_restrictions",
+    "extract_derived_turn_restrictions",
     "from_legacy_hook_source",
     "github_allowed_repos_digest",
+    "has_derived_turn_restrictions_stamp",
     "parse_turn_restrictions",
     "restamp_derived_turn_restrictions",
-    "turn_restrictions_extra_content",
     "turn_restrictions_from_trusted_content",
 ]
 
@@ -210,12 +211,6 @@ def decode_stored_turn_restrictions(row: Row) -> TurnRestrictions:
     return parse_turn_restrictions(payload).derived()
 
 
-def turn_restrictions_extra_content(restrictions: TurnRestrictions, *, derived: bool = False) -> dict[str, object]:
-    """Return the reserved Matrix metadata for a restricted turn."""
-    policy = restrictions.derived() if derived else restrictions
-    return {TURN_RESTRICTIONS_KEY: value} if (value := policy.to_dict()) is not None else {}
-
-
 def turn_restrictions_from_trusted_content(trusted_content: Mapping[str, object]) -> TurnRestrictions:
     """Read policy metadata only after the caller has authenticated its sender."""
     if TURN_RESTRICTIONS_KEY in trusted_content:
@@ -234,13 +229,26 @@ def authenticated_content_denials(
     return UNRESTRICTED
 
 
+def has_derived_turn_restrictions_stamp(content: object, restrictions: TurnRestrictions) -> bool:
+    """Check that readback preserves exactly the derived denials, including absence."""
+    if not isinstance(content, Mapping):
+        return False
+    stamp = restrictions.derived().to_dict()
+    return content.get(TURN_RESTRICTIONS_KEY) == stamp if stamp is not None else TURN_RESTRICTIONS_KEY not in content
+
+
+def extract_derived_turn_restrictions(*contents: Mapping[str, object]) -> TurnRestrictions:
+    """Combine explicit content stamps, failing closed on malformed values without granting exceptions."""
+    return TurnRestrictions.combine(
+        parse_turn_restrictions(part[TURN_RESTRICTIONS_KEY]) for part in contents if TURN_RESTRICTIONS_KEY in part
+    ).derived()
+
+
 def restamp_derived_turn_restrictions(
     restrictions: TurnRestrictions,
     *contents: Mapping[str, object],
 ) -> list[dict[str, object]]:
     """Copy related payloads, stamping their combined derived denials on every copy."""
-    supplied = (
-        parse_turn_restrictions(part[TURN_RESTRICTIONS_KEY]) for part in contents if TURN_RESTRICTIONS_KEY in part
-    )
-    stamp = turn_restrictions_extra_content(TurnRestrictions.combine((restrictions, *supplied)), derived=True)
+    combined = TurnRestrictions.combine((restrictions, extract_derived_turn_restrictions(*contents)))
+    stamp = {TURN_RESTRICTIONS_KEY: policy} if (policy := combined.derived().to_dict()) is not None else {}
     return [{key: value for key, value in part.items() if key != TURN_RESTRICTIONS_KEY} | stamp for part in contents]

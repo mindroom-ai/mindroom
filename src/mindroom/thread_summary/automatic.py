@@ -18,6 +18,8 @@ from mindroom.ai_policy import (
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_reads import refetched_thread_history, with_delivered_response
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import (
     CrossRoomForkDecision,
@@ -75,6 +77,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.conversation_reads import ConversationReader, DeliveredResponse
+    from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.matrix.thread_history_result import ThreadHistoryResult
 
 logger = get_logger(__name__)
@@ -409,6 +412,11 @@ async def _refresh_tag_vocabulary(
     return format_tag_vocabulary_with_counts(snapshot)
 
 
+def _summary_provenance(restrictions: TurnRestrictions) -> OutboundProvenance:
+    """Use system provenance only when nothing in the summary carries denials."""
+    return TurnOutput(restrictions) if restrictions.is_restricted else SYSTEM_OUTPUT
+
+
 async def _deliver_generated_summary(
     client: nio.AsyncClient,
     room_id: str,
@@ -465,9 +473,9 @@ async def _deliver_generated_summary(
             projected_state.message_count,
             model_name,
             conversation_reader,
+            provenance=_summary_provenance(turn_restrictions),
             initial_enrichment_complete=initial_enrichment_complete,
             generated_at=generated_at,
-            turn_restrictions=turn_restrictions,
         )
     except Exception:
         logger.exception("Thread summary send failed", room_id=room_id, thread_id=thread_id)
@@ -695,7 +703,7 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
                 0,
                 model_name,
                 conversation_reader,
-                turn_restrictions=TurnRestrictions.combine((turn_restrictions, inherited)).derived(),
+                provenance=_summary_provenance(TurnRestrictions.combine((turn_restrictions, inherited))),
             )
     except Exception:
         logger.exception("Prompt thread summary failed", room_id=room_id, thread_id=thread_id)

@@ -69,6 +69,7 @@ from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_c
 from mindroom.llm.messages import EMPTY_META, MessageMeta
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.presence import should_use_streaming
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, TurnOutput
 from mindroom.matrix.thread_forks import fork_parent_scopes
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
@@ -1007,7 +1008,13 @@ class ResponseRunner:
             with suppress(Exception):  # Best-effort notice only; transport failure must not retry this row.
                 if await self._compaction_epoch(event.room_id, origin, event.event_id) is not None:
                     await self.deps.delivery_gateway.send_text(
-                        SendTextRequest(target, notice, skip_mentions=True, extra_content={"msgtype": "m.notice"}),
+                        SendTextRequest(
+                            target,
+                            notice,
+                            provenance=UNRESTRICTED_OUTPUT,
+                            skip_mentions=True,
+                            extra_content={"msgtype": "m.notice"},
+                        ),
                     )
         await self.deps.settle_ignored_sources((event.event_id,))
 
@@ -1602,6 +1609,7 @@ class ResponseRunner:
         try:
             placeholder_event_id = await self.deps.delivery_gateway.send_text(
                 SendTextRequest(
+                    provenance=TurnOutput(handle.base.turn_restrictions),
                     target=target,
                     response_text=placeholder_message,
                     extra_content=extra_content,

@@ -38,6 +38,7 @@ from mindroom.event_journal import (
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
 from mindroom.logging_config import get_logger
+from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 from mindroom.redaction import nests_beyond_redaction_depth, redact_sensitive_data, truncate_review_text
 from mindroom.tool_approval_grants import (
@@ -50,7 +51,7 @@ from mindroom.tool_approval_grants import (
     valid_auto_approve_seconds,
 )
 from mindroom.tool_system.tool_calls import sanitize_failure_text, sanitize_failure_value
-from mindroom.turn_restrictions import UNRESTRICTED, turn_restrictions_extra_content
+from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
@@ -638,7 +639,7 @@ class ApprovalManager:
             labels = _contact_argument_labels(self.config_getter(), self.runtime_paths, raw_arguments, preview)
             if labels is not None:
                 content["argument_labels"] = labels
-        content.update(turn_restrictions_extra_content(turn_restrictions, derived=True))
+        content = stamped(content, TurnOutput(turn_restrictions), event_type=_EVENT_TYPE)
         prepared = await self.transport.prepare_approval_event(room_id, thread_id, content, sender_entity)
         # A reload can remove the sender's bot while the card is prepared; a card without a sender is a legacy router's.
         sender_principal_id = self.transport.responder_principal_id(sender_entity)

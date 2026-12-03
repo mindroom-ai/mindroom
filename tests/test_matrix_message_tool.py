@@ -43,6 +43,7 @@ from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.client_visible_messages import trusted_visible_sender_ids
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
+from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.message_target import MessageTarget
@@ -221,7 +222,7 @@ async def test_matrix_message_send_defaults_to_current_conversation() -> None:
     assert payload["status"] == "ok"
     assert payload["action"] == "send"
     assert payload["thread_id"] == "$ctx-thread:localhost"
-    sent_content = mock_send.await_args.args[2]
+    sent_content = stamped(mock_send.await_args.args[2], mock_send.await_args.kwargs["provenance"])
     assert sent_content["body"] == "hello"
     assert sent_content["m.relates_to"]["event_id"] == "$ctx-thread:localhost"
     assert sent_content[SKIP_MENTIONS_KEY] is True
@@ -254,7 +255,7 @@ async def test_matrix_message_active_mentions_mark_trusted_human_relay() -> None
         )
 
     assert payload["status"] == "ok"
-    sent_content = mock_send.await_args.args[2]
+    sent_content = stamped(mock_send.await_args.args[2], mock_send.await_args.kwargs["provenance"])
     assert sent_content["m.mentions"] == {"user_ids": [ctx.client.user_id]}
     assert SKIP_MENTIONS_KEY not in sent_content
     assert sent_content[ORIGINAL_SENDER_KEY] == ctx.requester_id
@@ -339,7 +340,7 @@ async def test_matrix_message_active_mentions_do_not_promote_non_human_requester
         )
 
     assert payload["status"] == "ok"
-    sent_content = mock_send.await_args.args[2]
+    sent_content = stamped(mock_send.await_args.args[2], mock_send.await_args.kwargs["provenance"])
     assert sent_content["m.mentions"] == {"user_ids": ["@mindroom_code:localhost"]}
     assert SKIP_MENTIONS_KEY not in sent_content
     assert ORIGINAL_SENDER_KEY not in sent_content
@@ -651,6 +652,7 @@ async def test_matrix_message_send_supports_context_attachments(tmp_path: Path) 
         mimetype=attachment.mime_type,
         thread_id=ctx.resolved_thread_id,
         latest_thread_event_id="$evt",
+        provenance=TurnOutput(ctx.turn_restrictions),
         extra_content={SKIP_MENTIONS_KEY: True},
     )
 
@@ -705,6 +707,7 @@ async def test_matrix_message_send_with_attachment_in_room_mode_stays_room_level
         mimetype=attachment.mime_type,
         thread_id=None,
         latest_thread_event_id=None,
+        provenance=TurnOutput(ctx.turn_restrictions),
         extra_content={SKIP_MENTIONS_KEY: True},
     )
 
@@ -811,6 +814,7 @@ async def test_matrix_message_send_with_attachments_keeps_existing_thread(tmp_pa
         # The reply text this same call just sent, not the thread root a
         # projection read would still be answering with until its echo lands.
         latest_thread_event_id="$reply_evt",
+        provenance=TurnOutput(ctx.turn_restrictions),
         extra_content={SKIP_MENTIONS_KEY: True},
     )
 
@@ -868,6 +872,7 @@ async def test_matrix_message_send_with_explicit_thread_and_attachments_keeps_ex
         thread_id=explicit_thread_id,
         # The text this same call just sent into the explicit thread.
         latest_thread_event_id="$send_evt",
+        provenance=TurnOutput(ctx.turn_restrictions),
         extra_content={SKIP_MENTIONS_KEY: True},
     )
 
@@ -916,6 +921,7 @@ async def test_matrix_message_send_allows_attachment_only(tmp_path: Path) -> Non
         mimetype=attachment.mime_type,
         thread_id=ctx.resolved_thread_id,
         latest_thread_event_id=ctx.resolved_thread_id,
+        provenance=TurnOutput(ctx.turn_restrictions),
         extra_content={SKIP_MENTIONS_KEY: True},
     )
 
@@ -1038,6 +1044,7 @@ async def test_matrix_message_send_multiple_attachments_only_in_room_mode_stays_
     second_call = mock_send_file.await_args_list[1]
     assert first_call.args == (ctx.client, ctx.room_id, first_attachment.local_path)
     assert first_call.kwargs == {
+        "provenance": TurnOutput(ctx.turn_restrictions),
         "filename": "first.txt",
         "mimetype": None,
         "thread_id": None,
@@ -1046,6 +1053,7 @@ async def test_matrix_message_send_multiple_attachments_only_in_room_mode_stays_
     }
     assert second_call.args == (ctx.client, ctx.room_id, second_attachment.local_path)
     assert second_call.kwargs == {
+        "provenance": TurnOutput(ctx.turn_restrictions),
         "filename": "second.txt",
         "mimetype": None,
         "thread_id": None,
@@ -1096,6 +1104,7 @@ async def test_matrix_message_send_supports_attachment_file_paths(tmp_path: Path
         mimetype="text/plain",
         thread_id=ctx.resolved_thread_id,
         latest_thread_event_id="$evt",
+        provenance=TurnOutput(ctx.turn_restrictions),
         extra_content={SKIP_MENTIONS_KEY: True},
     )
 
@@ -1140,6 +1149,7 @@ async def test_matrix_message_send_resolves_relative_attachment_file_paths_from_
         mimetype="text/plain",
         thread_id=ctx.resolved_thread_id,
         latest_thread_event_id="$evt",
+        provenance=TurnOutput(ctx.turn_restrictions),
         extra_content={SKIP_MENTIONS_KEY: True},
     )
 
@@ -2684,6 +2694,8 @@ async def test_matrix_message_send_new_thread_with_title_pins_summary(
     assert payload["title_event_id"] == "$title_evt"
     assert thread_summary_baselines.count(ctx.room_id, "$root_evt") == 1
     assert ctx.client.room_send.await_count == 2
+    for sent in ctx.client.room_send.await_args_list:
+        assert sent.kwargs["content"][TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
     notice_content = ctx.client.room_send.await_args_list[1].kwargs["content"]
     assert notice_content["msgtype"] == "m.notice"
     assert notice_content["body"] == "🚀 Deploy fix"

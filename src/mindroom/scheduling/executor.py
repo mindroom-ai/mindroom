@@ -32,6 +32,8 @@ from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix import client_delivery
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix.provenance import FrozenContent
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling.recurring_schedule import (
     RecurringDeliveryHeldError,
@@ -137,7 +139,7 @@ async def send_scheduled_failure_notice(
 ) -> None:
     """Send a visible failure notice that follows the scheduled workflow target."""
     error_content = await _build_scheduled_failure_content(target, error_message, conversation_reader)
-    await client_delivery.send_message_outcome(client, target.room_id, error_content)
+    await client_delivery.send_message_outcome(client, target.room_id, error_content, provenance=SYSTEM_OUTPUT)
 
 
 async def _notify_scheduled_workflow_failure(
@@ -151,7 +153,7 @@ async def _notify_scheduled_workflow_failure(
     error_message = f"❌ Scheduled task failed: {workflow.description}\nError: {error!s}"
     error_content = await _build_scheduled_failure_content(target, error_message, conversation_reader)
     try:
-        await client_delivery.send_message_outcome(client, target.room_id, error_content)
+        await client_delivery.send_message_outcome(client, target.room_id, error_content, provenance=SYSTEM_OUTPUT)
     except Exception:
         logger.exception("Failed to send scheduled workflow failure message")
 
@@ -242,7 +244,12 @@ async def _deliver_scheduled_trigger(
 ) -> ScheduledWorkflowOutcome:
     """Freeze recurring content before sending and classify the typed Matrix result."""
     if occurrence is not None and occurrence.checkpoint.prepared is None:
-        prepared = await client_delivery.prepare_message_content(client, target.room_id, content)
+        prepared = await client_delivery.prepare_message_content(
+            client,
+            target.room_id,
+            content,
+            provenance=SYSTEM_OUTPUT,
+        )
         if isinstance(prepared, client_delivery.MatrixDeliveryFailure):
             status: Literal["failed", "retry"] = (
                 "failed" if prepared.kind is client_delivery.MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE else "retry"
@@ -253,20 +260,28 @@ async def _deliver_scheduled_trigger(
             # text; the replacement prepares the trigger again instead.
             return ScheduledWorkflowOutcome(status="retry", failure_reason="owner stopped during preparation")
         occurrence = await prepare_recurring_delivery(occurrence, prepared, client.device_id)
-        assert occurrence.checkpoint.prepared is not None
-        content = occurrence.checkpoint.prepared.content
 
-    delivered = await client_delivery.send_message_outcome(
-        client,
-        target.room_id,
-        content,
-        message_type=scheduled_trigger_message_type(workflow),
+    message_type = scheduled_trigger_message_type(workflow)
+    if occurrence is None:
         # A one-time task fires once per saved workflow: a replacement's repeat stays one event, an edit posts anew.
-        transaction_id=occurrence.transaction_id
-        if occurrence is not None
-        else f"schedule_{target.room_id}_{task_id}_{hashlib.sha256(workflow.model_dump_json().encode()).hexdigest()[:16]}",
-        content_is_prepared=occurrence is not None,
-    )
+        digest = hashlib.sha256(workflow.model_dump_json().encode()).hexdigest()[:16]
+        delivered = await client_delivery.send_message_outcome(
+            client,
+            target.room_id,
+            content,
+            message_type=message_type,
+            provenance=SYSTEM_OUTPUT,
+            transaction_id=f"schedule_{target.room_id}_{task_id}_{digest}",
+        )
+    else:
+        assert occurrence.checkpoint.prepared is not None
+        delivered = await client_delivery.send_frozen_outcome(
+            client,
+            target.room_id,
+            FrozenContent(occurrence.checkpoint.prepared.content),
+            message_type=message_type,
+            transaction_id=occurrence.transaction_id,
+        )
     if isinstance(delivered, client_delivery.MatrixDeliveryFailure):
         # Once frozen, keep the trigger even if a later send rejects its content; a stopped owner's replacement sends.
         return ScheduledWorkflowOutcome(

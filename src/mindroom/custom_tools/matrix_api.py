@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_args
 
 import nio
 
-from mindroom.constants import ACTING_REQUESTER_KEY
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.custom_tools.matrix_helpers import check_rate_limit
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
@@ -18,6 +17,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_room_event_result
 from mindroom.matrix.client_room_admin import room_admin_power_user
 from mindroom.matrix.inline_media import strip_inline_media_from_content
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.reserved_content import MINDROOM_RESERVED_PREFIXES, reserved_content_keys
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix.thread_mutation_impact import (
@@ -33,7 +33,6 @@ from mindroom.requester_identity import (
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.events import tool_markers_in_text
 from mindroom.tools.native_helpers import validate_action_params
-from mindroom.turn_restrictions import turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -679,25 +678,6 @@ class MatrixApiTools(Toolkit):
             )
         return None
 
-    @staticmethod
-    def _with_reply_provenance(
-        context: ToolRuntimeContext,
-        event_type: str,
-        content: dict[str, object],
-    ) -> dict[str, object]:
-        """Propagate turn denials and, separately, whom a room message acts for."""
-        restrictions = turn_restrictions_extra_content(context.turn_restrictions, derived=True)
-        stamped = content | restrictions
-        if restrictions and isinstance(replacement := content.get("m.new_content"), dict):
-            stamped["m.new_content"] = replacement | restrictions
-        if event_type == "m.room.message" and is_access_checked_requester_id(
-            context.requester_id,
-            context.config,
-            context.runtime_paths,
-        ):
-            stamped[ACTING_REQUESTER_KEY] = context.requester_id
-        return stamped
-
     async def _send_event(  # noqa: PLR0911
         self,
         context: ToolRuntimeContext,
@@ -768,13 +748,20 @@ class MatrixApiTools(Toolkit):
                 message=limit_error,
             )
 
-        normalized_content = self._with_reply_provenance(context, normalized_event_type, normalized_content)
+        acting_requester = None
+        if normalized_event_type == "m.room.message" and is_access_checked_requester_id(
+            context.requester_id,
+            context.config,
+            context.runtime_paths,
+        ):
+            acting_requester = context.requester_id
         try:
             response = await send_room_event_result(
                 context.client,
                 room_id,
                 normalized_event_type,
                 normalized_content,
+                provenance=TurnOutput(context.turn_restrictions, acting_requester=acting_requester),
                 operation="matrix_api_send_event",
             )
         except Exception as exc:

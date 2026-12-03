@@ -7,7 +7,7 @@ import json
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, TypeIs
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 import nio
 from nio.responses import Response, verify
@@ -17,6 +17,7 @@ from mindroom.constants import STREAM_STATUS_KEY, UNREADABLE_EDIT_NOTICE, UNREAD
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo, reply_to_event_id_from_content
+from mindroom.matrix.event_types import is_timeline_event
 from mindroom.matrix.message_content import (
     VisibleRoomMessage,
     extract_and_resolve_message,
@@ -33,10 +34,11 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 
-def is_visible_room_message(event: object) -> TypeIs[VisibleRoomMessage]:
+def is_visible_room_message(event: object) -> TypeGuard[VisibleRoomMessage]:
     """Return whether a server-paginated read treats one parsed event as a visible message.
 
-    Stated as the base class minus its one exclusion, rather than as a list of
+    Matrix state can use the same type string and must never appear as a message.
+    The timeline check uses the base class minus its unknown subtype, rather than a list of
     the children that qualify. That is the whole point of the shape: four
     curated lists of `RoomMessage` subclasses have now each dropped a msgtype
     after shipping -- notices, then emotes at admission, then emotes here, then
@@ -60,7 +62,11 @@ def is_visible_room_message(event: object) -> TypeIs[VisibleRoomMessage]:
     another way rebuilt from ``/messages`` -- which is the divergence the
     projection exists to remove.
     """
-    return isinstance(event, nio.RoomMessage) and not isinstance(event, nio.RoomMessageUnknown)
+    return (
+        isinstance(event, nio.RoomMessage)
+        and not isinstance(event, nio.RoomMessageUnknown)
+        and is_timeline_event(event.source)
+    )
 
 
 @dataclass(slots=True)
@@ -298,7 +304,7 @@ def bundled_replacement_candidates(event_source: Mapping[str, Any]) -> list[dict
             replacement.get("event"),
             replacement,
         ):
-            if isinstance(candidate, Mapping):
+            if isinstance(candidate, Mapping) and is_timeline_event(candidate):
                 candidates.extend(
                     [{key: value for key, value in candidate.items() if isinstance(key, str)}],
                 )
@@ -346,6 +352,8 @@ def _decrypt_wire_event_source(
     room_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Return one wire event source in the clear, decrypting Megolm locally when keys exist."""
+    if not is_timeline_event(event_source):
+        return None
     source = dict(event_source)
     if source.get("type") != "m.room.encrypted":
         return source
@@ -356,7 +364,7 @@ def _decrypt_wire_event_source(
     elif room_id is not None and source["room_id"] != room_id:
         return None
     decrypted = readable_event(client, nio.Event.parse_event(source))
-    return decrypted.source if decrypted is not None and isinstance(decrypted.source, dict) else None
+    return decrypted.source if decrypted is not None and is_timeline_event(decrypted.source) else None
 
 
 def has_redaction_marker(source: Mapping[str, Any]) -> bool:
@@ -435,6 +443,8 @@ async def thread_root_body_preview(
     """Return the canonical preview body for one thread root event."""
     trusted_sender_ids = _resolved_trusted_sender_ids(config, runtime_paths, trusted_sender_ids)
     raw_source = event.source if isinstance(event.source, dict) else {}
+    if not is_timeline_event(raw_source):
+        return ""
     replacement_source: Mapping[str, Any] = raw_source
     if isinstance(event, nio.MegolmEvent):
         if (

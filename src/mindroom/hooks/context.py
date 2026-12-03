@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from mindroom.llm.prompt_cache import PromptCacheStatus
     from mindroom.matrix.agent_message_snapshot import AgentMessageSnapshot
     from mindroom.matrix.conversation_reads import ConversationReader
+    from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.message_target import MessageTarget
     from mindroom.run_telemetry import RunTelemetry
     from mindroom.runtime_protocols import OrchestratorRuntime
@@ -181,6 +182,7 @@ class HookContextSupport:
         trigger_dispatch: bool = False,
         mentions: list[str] | None = None,
         wake_mentioned: bool = True,
+        provenance: OutboundProvenance | None = None,
     ) -> str | None:
         """Send a hook-originated Matrix message as this bot, with the client and config it has when sending."""
         client = self.runtime.client
@@ -200,6 +202,7 @@ class HookContextSupport:
             mentions=mentions,
             wake_mentioned=wake_mentioned,
             conversation_reader=self.conversation_reader,
+            provenance=provenance,
         )
         if event_id:
             self.logger.info("Sent hook message", event_id=event_id, room_id=room_id, source_hook=source_hook)

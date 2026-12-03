@@ -381,7 +381,7 @@ async def test_a_team_reply_s_tools_run_under_its_request_s_turn_id(tmp_path: Pa
     )
     with (
         patch(
-            "mindroom.delivery_gateway.send_message_outcome",
+            "mindroom.delivery_gateway.send_frozen_outcome",
             new=AsyncMock(side_effect=delivered_matrix_side_effect("$team")),
         ),
         patch_response_runner_module(

@@ -15,6 +15,8 @@ from mindroom.matrix.client_delivery import send_message_outcome
 from mindroom.matrix.client_room_admin import get_joined_rooms
 from mindroom.matrix.client_session import MindRoomAsyncClient, _MatrixTransportShutdownError
 from mindroom.matrix.large_messages import upload_json_sidecar
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.message_target import MessageTarget
 from mindroom.streaming import ProgressState, StreamingResponse
@@ -154,11 +156,12 @@ async def test_transient_homeserver_failures_log_warning_with_http_status(
     client.upload = AsyncMock(return_value=(nio.UploadError("unknown error", http_status=http_status), None))
 
     with capture_logs() as logs:
-        await send_message_outcome(client, _ROOM_ID, {"msgtype": "m.text", "body": "hi"})
+        await send_message_outcome(client, _ROOM_ID, {"msgtype": "m.text", "body": "hi"}, provenance=SYSTEM_OUTPUT)
         await send_message_outcome(
             client,
             _ROOM_ID,
             {"msgtype": "m.text", "body": "hi"},
+            provenance=SYSTEM_OUTPUT,
             transient_failure_recoverable=True,
         )
         assert await get_joined_rooms(client) is None
@@ -190,7 +193,7 @@ async def test_shutdown_fenced_delivery_exception_and_non_final_stream_edit_log_
     client.room_send = AsyncMock(side_effect=_MatrixTransportShutdownError())  # type: ignore[method-assign]
 
     with capture_logs() as logs:
-        await send_message_outcome(client, _ROOM_ID, {"msgtype": "m.text", "body": "hi"})
+        await send_message_outcome(client, _ROOM_ID, {"msgtype": "m.text", "body": "hi"}, provenance=SYSTEM_OUTPUT)
     exc_logs = [entry for entry in logs if entry["event"] == "matrix_message_delivery_exception"]
     assert len(exc_logs) == 1
     assert exc_logs[0]["log_level"] == "warning"
@@ -198,6 +201,7 @@ async def test_shutdown_fenced_delivery_exception_and_non_final_stream_edit_log_
     runtime_paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(Config(), runtime_paths)
     stream = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve(_ROOM_ID, None, "$src"),
         config=config,
         runtime_paths=runtime_paths,

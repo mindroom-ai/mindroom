@@ -20,13 +20,14 @@ from mindroom.approval.continuation_runner import ApprovalContinuationRunner
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import RESOLVED_IN_TURN_KEY, STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
+from mindroom.constants import RESOLVED_IN_TURN_KEY, STREAM_STATUS_KEY, STREAM_STATUS_STREAMING, TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools.thread_move import _mark_source_moved
 from mindroom.custom_tools.thread_resolution import ThreadResolutionTools
 from mindroom.event_journal import AdmissionFacts, IngestionBatchAdmission
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
@@ -52,7 +53,6 @@ from mindroom.turn_restrictions import (
     UNRESTRICTED,
     GitHubPRScope,
     TurnRestrictions,
-    turn_restrictions_extra_content,
 )
 from tests.conftest import (
     bind_runtime_paths,
@@ -261,7 +261,7 @@ async def test_auto_reopen_receipts_only_derived_managed_denials(tmp_path: Path,
         GitHubPRScope("test-source", HUMAN, "code", ROOM, ROOT, "a" * 64),
     )
 
-    coord.observe_timeline_event(ROOM, _reply(sender=sender, extra=turn_restrictions_extra_content(restrictions)))
+    coord.observe_timeline_event(ROOM, _reply(sender=sender, extra={TURN_RESTRICTIONS_KEY: restrictions.to_dict()}))
     await _settle()
 
     assert state.tags[resolved_key] == {}
@@ -282,7 +282,7 @@ async def test_auto_reopen_ignores_denials_from_replies_before_resolution(tmp_pa
             ts=999,
             event_id="$old",
             sender="@mindroom_code:localhost",
-            extra=turn_restrictions_extra_content(restrictions),
+            extra={TURN_RESTRICTIONS_KEY: restrictions.to_dict()},
         ),
     )
     coord.observe_timeline_event(ROOM, _reply(ts=1_001, event_id="$new", sender=HUMAN))
@@ -305,8 +305,8 @@ async def test_auto_reopen_unions_older_historical_denials(tmp_path: Path, *, re
     matrix_state.add_account("agent_former_code", "renamed_code", "pw", domain="localhost")
     save_matrix_state(matrix_state, coord.runtime_paths)
 
-    automation = turn_restrictions_extra_content(TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})))
-    slack = turn_restrictions_extra_content(TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})))
+    automation = {TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY]}}
+    slack = {TURN_RESTRICTIONS_KEY: {"denied": [SLACK_WRITE_CAPABILITY]}}
     notice = _reply(
         sender=retired,
         event_id="$retired-notice",
@@ -562,6 +562,7 @@ async def test_thread_resolution_move_and_streaming_stamping(tmp_path: Path) -> 
             assert json.loads(await ThreadResolutionTools().thread_resolution(action="resolve"))["status"] == "ok"
         assert ROOT in ctx.resolved_thread_ids
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=ctx.target,
             config=config,
             runtime_paths=runtime_paths_for(config),

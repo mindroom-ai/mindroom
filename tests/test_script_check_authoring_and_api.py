@@ -420,7 +420,6 @@ async def test_automation_router_relay_and_event_source_watch_turn_guards(tmp_pa
         extra_content={ORIGINAL_SENDER_KEY: _OWNER},
         requester_user_id=_OWNER,
         thread_event_id="$sched_root",
-        restrictions=TurnRestrictions(),
     )
     assert (routed_sched[SOURCE_KIND_KEY], routed_sched[AUTOMATION_ORIGIN_KEY]) == (
         TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
@@ -465,7 +464,6 @@ async def test_automation_router_relay_and_event_source_watch_turn_guards(tmp_pa
         extra_content={AUTOMATION_ORIGIN_KEY: SCHEDULED_SOURCE_KIND},
         requester_user_id=_OWNER,
         thread_event_id="$human_root",
-        restrictions=TurnRestrictions(),
     )
     assert routed_human[SOURCE_KIND_KEY] == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
     assert AUTOMATION_ORIGIN_KEY not in routed_human

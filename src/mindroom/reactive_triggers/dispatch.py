@@ -34,6 +34,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.mentions import format_entity_mention
 from mindroom.matrix.message_builder import build_message_content, markdown_to_html
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_state
+from mindroom.matrix.source_provenance import TurnSource
 from mindroom.reactive_triggers.external_sources import check_external_event_source_access
 from mindroom.reactive_triggers.github_pr import check_github_pr_source_access
 from mindroom.reactive_triggers.matching import REACTIVE_TRIGGER_DEDUPE_KEY, REACTIVE_TRIGGER_ID_KEY
@@ -62,7 +63,6 @@ from mindroom.turn_restrictions import (
     GitHubPRScope,
     TurnRestrictions,
     github_allowed_repos_digest,
-    turn_restrictions_extra_content,
 )
 
 if TYPE_CHECKING:
@@ -526,7 +526,7 @@ async def dispatch_reactive_trigger(
                 exc_info=True,
             )
 
-    content = _build_dispatch_content(
+    content, provenance = _build_dispatch_content(
         rule=rule,
         firing=firing,
         triage_reason=triage_reason,
@@ -543,6 +543,7 @@ async def dispatch_reactive_trigger(
         target_bot.client,
         rule.target.room_id,
         content,
+        provenance=provenance,
         transaction_id=transaction_id,
     )
     if delivered is None:
@@ -635,14 +636,14 @@ async def dispatch_reactive_trigger_health_notice(
             REACTIVE_TRIGGER_ID_KEY: rule.trigger_id,
             SOURCE_KIND_KEY: TRIGGER_HEALTH_SOURCE_KIND,
             TRIGGER_HEALTH_KEY: health,
-            # Error details may come from external responses. Keep denials if the passive notice is read later.
-            **turn_restrictions_extra_content(_POLL_OUTPUT_RESTRICTIONS),
         },
     )
     delivered = await send_matrix_message(
         target_bot.client,
         rule.target.room_id,
         content,
+        # Error details may come from external responses; retain poll denials on passive notices too.
+        provenance=TurnSource(_POLL_OUTPUT_RESTRICTIONS),
         transaction_id=_build_reactive_trigger_health_notice_transaction_id(rule.rule_uid, notice.streak_id, kind),
     )
     if delivered is None:
@@ -792,8 +793,8 @@ def _build_dispatch_content(
     config: Config,
     runtime_paths: RuntimePaths,
     event_sources: EventSourceRegistry | None = None,
-) -> dict[str, Any]:
-    """Format mention, markdown/HTML body, thread relation, and trigger metadata."""
+) -> tuple[dict[str, Any], TurnSource]:
+    """Format a trigger message and return its trusted provenance separately."""
     plain_target, mentioned_user_ids, markdown_target = format_entity_mention(
         rule.target.agent,
         config,
@@ -842,11 +843,10 @@ def _build_dispatch_content(
             restrictions = TurnRestrictions(denied=restrictions.denied, github_pr_scope=scope)
     elif isinstance(rule.source, GitHubPRSourceSpec):
         extra_content[HOOK_SOURCE_KEY] = github_pr_hook_source(rule.source.webhook_source_id)
-    extra_content.update(turn_restrictions_extra_content(restrictions))
     if per_fire_root:
         extra_content[PER_FIRE_THREAD_ROOT_KEY] = True
 
-    return build_message_content(
+    content = build_message_content(
         body=plain_text,
         formatted_body=markdown_to_html(markdown_text),
         mentioned_user_ids=mentioned_user_ids,
@@ -854,6 +854,7 @@ def _build_dispatch_content(
         latest_thread_event_id=latest_thread_event_id,
         extra_content=extra_content,
     )
+    return content, TurnSource(restrictions)
 
 
 def _persist_thread_key_binding(

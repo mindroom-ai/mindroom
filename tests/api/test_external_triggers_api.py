@@ -1893,7 +1893,12 @@ def test_trigger_endpoint_requires_live_human_equivalent_membership(
     target_bot.conversation_reader = conversation_reader
     delivered_owners: list[str] = []
 
-    async def send(client: object, _room_id: str, content: dict[str, object]) -> DeliveredMatrixEvent:
+    async def send(
+        client: object,
+        _room_id: str,
+        content: dict[str, object],
+        **_kwargs: object,
+    ) -> DeliveredMatrixEvent:
         assert client is matrix_client
         delivered_owners.append(cast("str", content[constants.ORIGINAL_SENDER_KEY]))
         return DeliveredMatrixEvent(event_id="$delivered", content_sent=content)

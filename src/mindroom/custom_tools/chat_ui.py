@@ -28,10 +28,11 @@ from mindroom.matrix.identity import parse_historical_matrix_user_id
 from mindroom.matrix.large_messages import EDIT_MESSAGE_SIZE_LIMIT, calculate_event_size
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.message_content import resolve_event_source_content
+from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context
-from mindroom.turn_restrictions import turn_restrictions_extra_content, turn_restrictions_from_trusted_content
+from mindroom.turn_restrictions import turn_restrictions_from_trusted_content
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection
@@ -114,24 +115,20 @@ def _canvas_edit_content(
     canvas_event_id: str,
     body: str,
     metadata: dict[str, object],
-    restrictions: TurnRestrictions,
 ) -> dict[str, object]:
     """Replace a canvas; the page travels once, in m.new_content, with plain text as the fallback.
 
     The generic edit envelope copies the replacement into the fallback, which would carry the page twice.
     """
-    policy_content = turn_restrictions_extra_content(restrictions, derived=True)
     return {
         "msgtype": "m.notice",
         "body": f"* {body}",
-        **policy_content,
         "m.new_content": {
             "msgtype": "m.notice",
             "body": body,
             "format": "org.matrix.custom.html",
             "formatted_body": html_lib.escape(body),
             UI_ACTION_CONTENT_KEY: metadata,
-            **policy_content,
         },
         "m.relates_to": {"rel_type": "m.replace", "event_id": canvas_event_id},
     }
@@ -365,13 +362,13 @@ class ChatUITools(Toolkit):
             extra_content={
                 "msgtype": "m.notice",
                 UI_ACTION_CONTENT_KEY: metadata,
-                **turn_restrictions_extra_content(context.turn_restrictions, derived=True),
             },
         )
         delivered = await send_message_result(
             context.client,
             context.room_id,
             content,
+            provenance=TurnOutput(context.turn_restrictions),
             operation="chat_ui_action",
         )
         if delivered is None:
@@ -712,9 +709,8 @@ class ChatUITools(Toolkit):
                 canvas_event_id or _CANVAS_SIZE_PROBE_EVENT_ID,
                 body,
                 {**metadata, "canvas": inline},
-                context.turn_restrictions,
             )
-            if calculate_event_size(probe) <= EDIT_MESSAGE_SIZE_LIMIT:
+            if calculate_event_size(stamped(probe, TurnOutput(context.turn_restrictions))) <= EDIT_MESSAGE_SIZE_LIMIT:
                 return inline
         # Check the room's encryption trust policy first, so a refused send leaves no orphan upload.
         if not can_send_to_encrypted_room(context.client, context.room_id, operation="chat_ui_canvas_upload"):
@@ -753,7 +749,8 @@ class ChatUITools(Toolkit):
         delivered = await send_message_result(
             context.client,
             context.room_id,
-            _canvas_edit_content(canvas_event_id, body, metadata, context.turn_restrictions),
+            _canvas_edit_content(canvas_event_id, body, metadata),
+            provenance=TurnOutput(context.turn_restrictions),
             operation="chat_ui_canvas_update",
         )
         if delivered is None:

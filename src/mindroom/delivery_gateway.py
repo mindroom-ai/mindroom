@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections import ChainMap
 from collections.abc import Mapping
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
@@ -22,7 +21,7 @@ from mindroom import constants, interactive
 from mindroom import reply_lifecycle as rl
 from mindroom.ai_run_metadata import build_terminal_note_ai_run_metadata_content, model_payload
 from mindroom.cancellation import classify_cancel_source
-from mindroom.constants import ACTING_REQUESTER_KEY, DURABLE_DELIVERY_ID_KEY, ROUTE_EVENT_TYPE, SKIP_MENTIONS_KEY
+from mindroom.constants import DURABLE_DELIVERY_ID_KEY, ROUTE_EVENT_TYPE, SKIP_MENTIONS_KEY
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.error_handling import with_error_fallback
 from mindroom.event_journal import (
@@ -70,6 +69,7 @@ from mindroom.matrix.client_delivery import (
     build_edit_event_content,
     edit_message_outcome,
     resolve_room_encryption_outcome,
+    send_frozen_outcome,
     send_message_outcome,
     send_room_event_result,
 )
@@ -82,6 +82,7 @@ from mindroom.matrix.large_messages import (
 )
 from mindroom.matrix.mentions import room_message_formatter
 from mindroom.matrix.message_builder import build_message_content, build_reaction_content
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent, TurnOutput, stamped
 from mindroom.matrix.room_history_reads import (
     find_outbox_delivery_event_id_via_room_messages,
     find_route_event_id_via_room_messages,
@@ -139,7 +140,6 @@ from mindroom.streaming import (
     stream_progress_edits,
 )
 from mindroom.tool_system.events import tool_markers_in_text
-from mindroom.turn_restrictions import turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
@@ -159,6 +159,7 @@ if TYPE_CHECKING:
         PendingIdleCompaction,
     )
     from mindroom.hooks import MessageEnvelope
+    from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.response_lifecycle import ResponseHookService
     from mindroom.response_sources import ResponseSources
     from mindroom.streaming import (
@@ -455,6 +456,7 @@ class ResponseIdentity:
 class SendTextRequest:  # noqa: D101
     target: MessageTarget
     response_text: str
+    provenance: OutboundProvenance = field(kw_only=True)
     skip_mentions: bool = False
     tool_trace: list[ToolTraceEntry] | None = None
     extra_content: dict[str, Any] | None = None
@@ -480,6 +482,7 @@ class EditTextRequest:  # noqa: D101
     target: MessageTarget
     event_id: str
     new_text: str
+    provenance: OutboundProvenance = field(kw_only=True)
     tool_trace: list[ToolTraceEntry] | None = None
     extra_content: dict[str, Any] | None = None
     delivery_result: dict[str, object] | None = None
@@ -685,7 +688,8 @@ class DeliveryGateway:
             client,
             room_id,
             "m.reaction",
-            build_reaction_content(event_id, key) | turn_restrictions_extra_content(turn_restrictions, derived=True),
+            build_reaction_content(event_id, key),
+            provenance=TurnOutput(turn_restrictions),
             transaction_id=transaction_id,
             operation=f"{kind}_reaction",
         )
@@ -757,13 +761,12 @@ class DeliveryGateway:
         operation: str = "send_message",
     ) -> DeliveredMatrixEvent:
         """Send one frozen event of a claimed delivery, mapping refusals to exceptions."""
-        outcome = await send_message_outcome(
+        outcome = await send_frozen_outcome(
             self._ready_client(),
             claimed.room_id,
-            content,
+            FrozenContent(content),
             operation=operation,
             transaction_id=transaction_id,
-            content_is_prepared=True,
             transient_failure_recoverable=True,
         )
         if isinstance(outcome, MatrixDeliveryFailure):
@@ -1007,12 +1010,19 @@ class DeliveryGateway:
                 request.reply_write,
                 target=request.target,
                 content=content,
+                provenance=request.provenance,
                 new_text=None,
                 result=request.delivery_result,
                 failed_deliveries=request.failed_deliveries,
             )
         if request.delivery_turn_id is None:
-            return await send_message_outcome(client, room_id, content, transaction_id=request.transaction_id)
+            return await send_message_outcome(
+                client,
+                room_id,
+                content,
+                provenance=request.provenance,
+                transaction_id=request.transaction_id,
+            )
         requested_delivery: DeliveredMatrixEvent | None = None
 
         async def send(claimed: MatrixDelivery) -> str:
@@ -1026,10 +1036,9 @@ class DeliveryGateway:
         payload = None if existing is None else existing.payload
         intent = None
         if payload is None:
-            captured = await self._capture_response_intent(request.target, content)
-            if isinstance(captured, MatrixDeliveryFailure):
-                return captured
-            intent = captured
+            intent = await self._capture_response_intent(request.target, content, provenance=request.provenance)
+            if isinstance(intent, MatrixDeliveryFailure):
+                return intent
         preparation_failures: list[MatrixDeliveryFailure] = []
         try:
             event_id = await self._response_delivery(
@@ -1065,14 +1074,22 @@ class DeliveryGateway:
         content: dict[str, Any],
         new_text: str | None,
         result: dict[str, object] | None,
+        *,
+        provenance: OutboundProvenance,
     ) -> PreparedReplyRow | MatrixDeliveryFailure:
         """Only a new reply write requires admission and a response intent."""
         payload = await self._frozen_reply_payload(write)
         if payload is not None:
             return PreparedReplyRow(payload=payload, result=result)
+        # Presentation owns the history's denials; a producer may only add to them.
+        reply_provenance = TurnOutput(
+            write.shown.with_turn_restrictions(provenance.restrictions).turn_restrictions,
+            acting_requester=provenance.acting_requester if isinstance(provenance, TurnOutput) else None,
+        )
         intent = await self._capture_response_intent(
             target,
             content,
+            provenance=reply_provenance,
             new_text=None if write.stage is DeliveryStage.INITIAL else new_text,
         )
         return (
@@ -1087,6 +1104,7 @@ class DeliveryGateway:
         *,
         target: MessageTarget,
         content: dict[str, Any],
+        provenance: OutboundProvenance,
         new_text: str | None,
         result: dict[str, object] | None,
         failed_deliveries: _FailedDeliveries | None = None,
@@ -1098,10 +1116,7 @@ class DeliveryGateway:
         prepared. A rule that writes no row raises ``ReplyWriteRefusedError``.
         The returned event is the one the reply shows on.
         """
-        # The presentation owns this metadata, not a hook or the caller's extra content. Stamp it before wrapping edits.
-        content.pop(constants.TURN_RESTRICTIONS_KEY, None)
-        content.update(turn_restrictions_extra_content(write.shown.turn_restrictions))
-        prepared = await self._capture_reply_row(write, target, content, new_text, result)
+        prepared = await self._capture_reply_row(write, target, content, new_text, result, provenance=provenance)
         if isinstance(prepared, MatrixDeliveryFailure):
             return prepared
         preparation_failures: list[MatrixDeliveryFailure] = []
@@ -1163,7 +1178,20 @@ class DeliveryGateway:
                 write.handle.note_reply(reply)
         # Every row shows on the reply's original event, including a late-bound edit.
         event_id = delivery.event_id if reply is None or reply.event_id is None else reply.event_id
-        return DeliveredMatrixEvent(event_id=event_id, content_sent=content)
+        assert delivery.enqueue is not None
+        assert delivery.enqueue.delivery_id is not None
+        assert delivery.enqueue.stage is not None
+        if prepared.response_intent is None:
+            assert prepared.payload is not None
+            captured = dict(prepared.payload)
+        else:
+            captured = cast("_ResponseIntent", prepared.response_intent)["content"]
+        return await self._acknowledged_delivery(
+            delivery.enqueue.delivery_id,
+            delivery.enqueue.stage,
+            event_id,
+            captured,
+        )
 
     async def _acknowledge_reply_compactions(self, recorder: ReplyCompactions, row: ReplyRowEnqueue) -> None:
         """Consume entries only from the actual frozen row, not the regenerated payload of a retry."""
@@ -1364,6 +1392,7 @@ class DeliveryGateway:
             write,
             target,
             text=rendered.body,
+            provenance=TurnOutput(write.shown.turn_restrictions),
             tool_trace=list(rendered.tool_trace) or None,
             extra_content=extra_content,
             event_id=event_id,
@@ -1376,6 +1405,7 @@ class DeliveryGateway:
         target: MessageTarget,
         *,
         text: str,
+        provenance: TurnOutput,
         tool_trace: list[ToolTraceEntry] | None,
         extra_content: dict[str, Any],
         event_id: str | None,
@@ -1392,6 +1422,7 @@ class DeliveryGateway:
                 SendTextRequest(
                     target=target,
                     response_text=text,
+                    provenance=provenance,
                     skip_mentions=skip_mentions,
                     tool_trace=tool_trace,
                     extra_content=extra_content,
@@ -1405,6 +1436,7 @@ class DeliveryGateway:
                 target=target,
                 event_id=event_id,
                 new_text=text,
+                provenance=provenance,
                 tool_trace=tool_trace,
                 extra_content=extra_content,
                 delivery_result=delivery_result,
@@ -1810,12 +1842,13 @@ class DeliveryGateway:
         )
         return None
 
-    async def send_route(self, room_id: str, content: dict[str, Any]) -> str | None:
+    async def send_route(self, room_id: str, content: dict[str, Any], *, provenance: OutboundProvenance) -> str | None:
         """Send a steward's hidden route event, a long one with its long-text file or not at all; return its event ID."""
         outcome = await send_message_outcome(
             self._ready_client(),
             room_id,
             content,
+            provenance=provenance,
             message_type=ROUTE_EVENT_TYPE,
             sidecar_required=True,
         )
@@ -1849,6 +1882,7 @@ class DeliveryGateway:
                 request.reply_write,
                 target=request.target,
                 content=content,
+                provenance=request.provenance,
                 new_text=request.new_text,
                 result=request.delivery_result,
                 failed_deliveries=request.failed_deliveries,
@@ -1859,6 +1893,7 @@ class DeliveryGateway:
             request.event_id,
             content,
             request.new_text,
+            provenance=request.provenance,
         )
 
     async def edit_text(self, request: EditTextRequest) -> bool:
@@ -1981,7 +2016,6 @@ class DeliveryGateway:
         interactive_response = interactive.parse_and_format_interactive(draft.response_text, extract_mapping=True)
         display_text = interactive_response.formatted_text
         delivery_extra_content = dict(draft.extra_content or {})
-        delivery_extra_content.update(self._reply_provenance_content(request.identity, handle))
         if interactive_response.interactive_metadata is not None:
             delivery_extra_content.update(
                 interactive.build_prompt_content(
@@ -2031,6 +2065,7 @@ class DeliveryGateway:
                 reply_write,
                 request.target,
                 text=display_text,
+                provenance=self._reply_provenance(request.identity, handle),
                 tool_trace=draft.tool_trace,
                 extra_content=delivery_extra_content,
                 event_id=edited_event_id,
@@ -2144,7 +2179,12 @@ class DeliveryGateway:
                 SKIP_MENTIONS_KEY: True,
             },
         )
-        outcome = await send_message_outcome(self._ready_client(), target.room_id, content)
+        outcome = await send_message_outcome(
+            self._ready_client(),
+            target.room_id,
+            content,
+            provenance=UNRESTRICTED_OUTPUT,
+        )
         delivered = outcome if isinstance(outcome, DeliveredMatrixEvent) else None
         if delivered is not None:
             self.deps.logger.info("Sent compaction lifecycle notice", event_id=delivered.event_id, **target.log_context)
@@ -2239,6 +2279,7 @@ class DeliveryGateway:
             event_id,
             content,
             body,
+            provenance=UNRESTRICTED_OUTPUT,
         )
         delivered = outcome if isinstance(outcome, DeliveredMatrixEvent) else None
         if delivered is not None:
@@ -2254,13 +2295,19 @@ class DeliveryGateway:
         with response_shutdown_phase(ResponseShutdownPhase.STREAMING_RESPONSE):
             return await self._deliver_stream(request)
 
-    def _reply_provenance_content(self, identity: ResponseIdentity, handle: SpanHandle) -> dict[str, object]:
+    def _reply_provenance(self, identity: ResponseIdentity, handle: SpanHandle) -> TurnOutput:
         """Propagate the reply's denials and, separately, whom the turn acts for."""
-        envelope = identity.response_envelope
-        content = turn_restrictions_extra_content(handle.base.turn_restrictions)
-        if is_access_checked_requester_id(envelope.requester_id, self.deps.runtime.config, self.deps.runtime_paths):
-            content[ACTING_REQUESTER_KEY] = envelope.requester_id
-        return content
+        requester = identity.response_envelope.requester_id
+        return TurnOutput(
+            handle.base.turn_restrictions,
+            acting_requester=requester
+            if is_access_checked_requester_id(
+                requester,
+                self.deps.runtime.config,
+                self.deps.runtime_paths,
+            )
+            else None,
+        )
 
     async def _maybe_suppress_final_push(
         self,
@@ -2306,7 +2353,8 @@ class DeliveryGateway:
         handle = current_span()
         assert handle is not None, "every reply stream runs in its reply span"
         handle.base = handle.base.with_turn_restrictions(request.identity.response_envelope.origin.restrictions)
-        reply_hooks = self._reply_stream_hooks(handle, request.target)
+        provenance = self._reply_provenance(request.identity, handle)
+        reply_hooks = self._reply_stream_hooks(handle, request.target, provenance)
         return await send_streaming_response(
             client,
             request.target,
@@ -2318,10 +2366,8 @@ class DeliveryGateway:
             existing_event_id=request.existing_event_id,
             adopt_existing_placeholder=request.adopt_existing_placeholder,
             # A live view, because the caller keeps adding run metadata to its dict while the stream runs.
-            extra_content=ChainMap(
-                self._reply_provenance_content(request.identity, handle),
-                request.extra_content if request.extra_content is not None else {},
-            ),
+            provenance=provenance,
+            extra_content=request.extra_content,
             tool_trace_collector=request.tool_trace_collector,
             compactions=request.compactions,
             active_model=lambda: handle.reply_model,
@@ -2352,6 +2398,7 @@ class DeliveryGateway:
         self,
         handle: SpanHandle,
         target: MessageTarget,
+        provenance: TurnOutput,
     ) -> _ReplyStreamHooks:
         """Return the streamer callbacks that make a span's stream a durable reply.
 
@@ -2383,6 +2430,7 @@ class DeliveryGateway:
                     write,
                     target=target,
                     content=content,
+                    provenance=provenance,
                     # A create's text is its content's body; an edit names its new text.
                     new_text=new_text,
                     result=None,
@@ -2494,7 +2542,8 @@ class DeliveryGateway:
         handle = current_span()
         assert handle is not None, "progress streams into the reply of the span that runs it"
         handle.base = handle.base.with_turn_restrictions(identity.response_envelope.origin.restrictions)
-        hooks = self._reply_stream_hooks(handle, target)
+        provenance = TurnOutput(handle.base.turn_restrictions)
+        hooks = self._reply_stream_hooks(handle, target, provenance)
         progress = stream_progress_edits(
             self._ready_client(),
             target,
@@ -2502,7 +2551,8 @@ class DeliveryGateway:
             self.deps.runtime_paths,
             event_id=event_id,
             show_tool_calls=show_tool_calls,
-            extra_content=dict(extra_content or {}) | turn_restrictions_extra_content(handle.base.turn_restrictions),
+            extra_content=dict(extra_content) if extra_content is not None else None,
+            provenance=provenance,
             active_model=lambda: handle.reply_model,
             ai_run_progress=handle.ai_run_progress,
             visible_progress_callback=visible_progress_callback,
@@ -2542,6 +2592,7 @@ class DeliveryGateway:
         target: MessageTarget,
         content: dict[str, Any],
         *,
+        provenance: OutboundProvenance,
         new_text: str | None = None,
     ) -> _ResponseIntent | MatrixDeliveryFailure:
         """Admit the room and snapshot volatile inline-media descriptors before enqueue."""
@@ -2553,7 +2604,7 @@ class DeliveryGateway:
         if isinstance(encryption, MatrixDeliveryFailure):
             return encryption
         intent: _ResponseIntent = {
-            "content": attach_inline_media(content, target.room_id, room_encrypted=encryption),
+            "content": attach_inline_media(stamped(content, provenance), target.room_id, room_encrypted=encryption),
             "continuation_reply_to_event_id": target.reply_to_event_id,
         }
         if new_text is not None:

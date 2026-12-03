@@ -38,10 +38,12 @@ from mindroom.contacts.store import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import ensure_managed_room_power_levels, get_room_membership, invite_to_room
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
+    SCRIPT_CHECK_WRITE_CAPABILITY,
     SLACK_WRITE_CAPABILITY,
-    UNATTENDED_TURN_RESTRICTIONS,
     TurnRestrictions,
 )
 
@@ -51,12 +53,13 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.matrix.provenance import OutboundProvenance
 
 logger = get_logger(__name__)
 
 # The invite carries no remote turn policy. Apply local ingress denials to the reason it brings here.
-_INBOUND_REQUEST_RESTRICTIONS = TurnRestrictions.combine(
-    (TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY})), UNATTENDED_TURN_RESTRICTIONS),
+_REMOTE_CONTACT_INVITE_RESTRICTIONS = TurnRestrictions(
+    frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, SCRIPT_CHECK_WRITE_CAPABILITY}),
 )
 
 
@@ -113,7 +116,7 @@ def _store_request(book: ContactBook, *, record: ContactRecord, agent_name: str)
             if stored.requester == record.requester and stored.status == "pending" and stored.notice_event_id is None:
                 # An old invite whose notice never landed still starts at this deployment's ingress floor.
                 stored.turn_restrictions = TurnRestrictions.combine(
-                    (stored.resolved_turn_restrictions(), _INBOUND_REQUEST_RESTRICTIONS),
+                    (stored.resolved_turn_restrictions(), _REMOTE_CONTACT_INVITE_RESTRICTIONS),
                 ).to_dict()
             # A room whose request was answered or withdrawn is no new request.
             return (stored.model_copy(deep=True), False) if stored.status in {"pending", "active"} else "settled_room"
@@ -187,7 +190,7 @@ async def store_contact_invite(
         origin_thread_id=None,
         room_id=room_id,
         requested_at=datetime.now(UTC),
-        turn_restrictions=_INBOUND_REQUEST_RESTRICTIONS.to_dict(),
+        turn_restrictions=_REMOTE_CONTACT_INVITE_RESTRICTIONS.to_dict(),
     )
     store = partial(_store_request, record=record, agent_name=agent_name)
     stored = await run_blocking_until_complete(update_contacts, runtime_paths, store)
@@ -219,7 +222,7 @@ async def answer_contact_invite(
     if answer.notice is None:
         return
     try:
-        await post_request_notice(actor, answer.notice)
+        await post_request_notice(actor, answer.notice, provenance=TurnOutput(_REMOTE_CONTACT_INVITE_RESTRICTIONS))
     except ValueError as exc:
         logger.warning(
             "contact_request_notice_failed",
@@ -319,6 +322,12 @@ async def contact_room_left(
     await _end(actor, record, agent_name, record.status, leave=False)
 
 
+def _settlement_provenance(record: ContactRecord) -> OutboundProvenance:
+    """Carry stored denials; an unrestricted settlement keeps system provenance."""
+    restrictions = record.resolved_turn_restrictions()
+    return TurnOutput(restrictions) if restrictions.is_restricted else SYSTEM_OUTPUT
+
+
 async def _accepted(actor: ContactActor, record: ContactRecord, agent_name: str) -> None:
     """Make the request active, give the other agent the power to seat its owner, invite this owner, and continue."""
     change = _settle(record.id, "pending", "active")
@@ -333,7 +342,7 @@ async def _accepted(actor: ContactActor, record: ContactRecord, agent_name: str)
         logger.warning("contact_room_power_grant_failed", contact_id=record.id, user_id=accepted.target.id)
     if client is None or not await invite_to_room(client, accepted.room_id, actor.owner):
         logger.warning("contact_room_owner_invite_failed", contact_id=record.id, user_id=actor.owner)
-    await announce_acceptance(actor, accepted, agent_name)
+    await announce_acceptance(actor, accepted, agent_name, provenance=_settlement_provenance(accepted))
 
 
 async def _declined(actor: ContactActor, record: ContactRecord, agent_name: str) -> None:
@@ -349,6 +358,7 @@ async def _declined(actor: ContactActor, record: ContactRecord, agent_name: str)
         declined.origin_room_id,
         declined.origin_thread_id,
         f'{declined.target.id} declined contact {declined.id}; remove it with contacts_write(action="remove", ...) to ask again.',
+        provenance=_settlement_provenance(declined),
     )
     await leave_contact_room(actor, declined, declined.room_id)
 

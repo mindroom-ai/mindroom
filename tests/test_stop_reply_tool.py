@@ -25,6 +25,7 @@ from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     bind_runtime_paths,
     make_conversation_reader_mock,
+    make_matrix_client_mock,
     make_relation_lookup,
     runtime_paths_for,
     test_runtime_paths,
@@ -54,8 +55,7 @@ def _context(tmp_path: Path) -> ToolRuntimeContext:
         Config(agents={"general": AgentConfig(display_name="General"), "helper": AgentConfig(display_name="Helper")}),
         test_runtime_paths(tmp_path),
     )
-    client = AsyncMock(spec=nio.AsyncClient)
-    client.user_id = entity_ids(config, runtime_paths_for(config))["general"].full_id
+    client = make_matrix_client_mock(user_id=entity_ids(config, runtime_paths_for(config))["general"].full_id)
     return make_test_tool_runtime_context(
         agent_name="general",
         target=MessageTarget.resolve(room_id=_ROOM, thread_id=_THREAD, reply_to_event_id=None),
@@ -79,21 +79,18 @@ def test_stop_agent_reply_schema_asks_the_model_for_the_target_name() -> None:
 @pytest.mark.asyncio
 async def test_stop_agent_reply_sends_a_stop_for_the_requester_on_the_agents_reply(tmp_path: Path) -> None:
     """The stop is a 🛑 on the agent's reply in this conversation that relays the user the caller acts for."""
-    send = AsyncMock(return_value=nio.RoomSendResponse("$stop:localhost", _ROOM))
     ctx = _context(tmp_path)
+    ctx.client.room_send.return_value = nio.RoomSendResponse("$stop:localhost", _ROOM)
     scope = GitHubPRScope("github", ctx.requester_id, ctx.agent_name, _ROOM, _THREAD, "1" * 64)
     ctx = replace(ctx, turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope))
-    with (
-        patch("mindroom.custom_tools.stop_reply.send_room_event_result", new=send),
-        tool_runtime_context(ctx),
-    ):
+    with tool_runtime_context(ctx):
         payload = json.loads(await StopReplyTools().stop_agent_reply("helper"))
 
     assert payload["status"] == "ok"
     assert payload["reply_event_id"] == "$helper-reply:localhost"
-    room_id, event_type, content = send.await_args.args[1:]
-    assert (room_id, event_type) == (_ROOM, "m.reaction")
-    assert content == {
+    sent = ctx.client.room_send.await_args.kwargs
+    assert (sent["room_id"], sent["message_type"]) == (_ROOM, "m.reaction")
+    assert sent["content"] == {
         "m.relates_to": {"rel_type": "m.annotation", "event_id": "$helper-reply:localhost", "key": "🛑"},
         ORIGINAL_SENDER_KEY: "@user:localhost",
         SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,

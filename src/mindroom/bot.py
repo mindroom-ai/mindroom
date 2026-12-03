@@ -45,6 +45,7 @@ from mindroom.matrix.health import (
 from mindroom.matrix.invited_rooms_store import read_invited_rooms
 from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.presence import build_agent_status_message, set_presence_status
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.sync_loop import bot_ingestion_config, subscribe_sliding_rooms
@@ -373,6 +374,7 @@ class AgentBot:
         ) -> str | None:
             return await self._delivery_gateway.send_text(
                 SendTextRequest(
+                    provenance=UNRESTRICTED_OUTPUT,
                     target=target,
                     response_text=response_text,
                     skip_mentions=skip_mentions,

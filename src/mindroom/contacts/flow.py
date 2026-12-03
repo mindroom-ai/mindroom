@@ -59,8 +59,9 @@ from mindroom.matrix.client_room_admin import (
     kick_from_room,
 )
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.requester_identity import resolve_human_requester_alias
-from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, turn_restrictions_extra_content
+from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 logger = get_logger(__name__)
@@ -234,7 +236,24 @@ def _request_turn_restrictions(actor: ContactActor, record: ContactRecord) -> Tu
     return TurnRestrictions.combine((actor.turn_restrictions, record.resolved_turn_restrictions())).derived()
 
 
-async def post_request_notice(actor: ContactActor, record: ContactRecord) -> ContactRecord:
+def _request_provenance(
+    actor: ContactActor,
+    record: ContactRecord,
+    provenance: OutboundProvenance,
+) -> TurnOutput:
+    """Keep all denials on contact notices without relaying source authority."""
+    return TurnOutput(
+        TurnRestrictions.combine((provenance.restrictions, _request_turn_restrictions(actor, record))),
+        acting_requester=provenance.acting_requester if isinstance(provenance, TurnOutput) else None,
+    )
+
+
+async def post_request_notice(
+    actor: ContactActor,
+    record: ContactRecord,
+    *,
+    provenance: OutboundProvenance,
+) -> ContactRecord:
     """Post the request as a new thread in the target owner's personal room and store its event ID.
 
     Return the contact as stored, notice event ID included.
@@ -251,10 +270,15 @@ async def post_request_notice(actor: ContactActor, record: ContactRecord) -> Con
             "msgtype": "m.notice",
             SKIP_MENTIONS_KEY: True,
             CONVERSATION_CONTENT_KEY: True,
-            **turn_restrictions_extra_content(_request_turn_restrictions(actor, record)),
         },
     )
-    delivered = await send_message_result(client, room_id, content, transaction_id=f"contact-request-{record.id}")
+    delivered = await send_message_result(
+        client,
+        room_id,
+        content,
+        provenance=_request_provenance(actor, record, provenance),
+        transaction_id=f"contact-request-{record.id}",
+    )
     if delivered is None:
         msg = f"The request to {record.target.id} could not be posted to its owner's personal room; ask again to retry"
         raise ValueError(msg)
@@ -353,6 +377,7 @@ async def request_contact(
     context: ToolRuntimeContext,
     agent_name: str,
     *,
+    provenance: OutboundProvenance,
     target: str,
     reason: str,
     rules: str | None,
@@ -419,7 +444,7 @@ async def request_contact(
 
     record = await run_blocking_until_complete(update_contacts, paths, create)
     if record.status == "pending" and record.notice_event_id is None:
-        return actor, await post_request_notice(actor, record), True
+        return actor, await post_request_notice(actor, record, provenance=provenance), True
     return actor, record, False
 
 
@@ -533,6 +558,8 @@ async def post_in_thread(
     room_id: str,
     thread_id: str | None,
     body: str,
+    *,
+    provenance: OutboundProvenance,
 ) -> None:
     """Post a notice in one thread as one agent; one that fails is logged, as the decision it reports stands.
 
@@ -552,10 +579,10 @@ async def post_in_thread(
             extra_content={
                 SKIP_MENTIONS_KEY: True,
                 "m.mentions": {},
-                **turn_restrictions_extra_content(_request_turn_restrictions(actor, record)),
             },
         )
-        sent = await send_message_result(bot.client, room_id, content)
+        output = _request_provenance(actor, record, provenance)
+        sent = await send_message_result(bot.client, room_id, content, provenance=output)
     if sent is None:
         logger.warning("contact_thread_post_failed", contact_id=record.id, agent_name=agent_name, room_id=room_id)
 
@@ -565,6 +592,8 @@ async def _answer_request_thread(
     record: ContactRecord,
     personal: tuple[str, str],
     body: str,
+    *,
+    provenance: OutboundProvenance,
 ) -> None:
     """Answer the request's thread in the owner's personal room, as its agent, after a decision made on the page.
 
@@ -574,7 +603,7 @@ async def _answer_request_thread(
     if actor.agent_name is not None or record.notice_event_id is None:
         return
     poster, room_id = personal
-    await post_in_thread(actor, record, poster, room_id, record.notice_event_id, body)
+    await post_in_thread(actor, record, poster, room_id, record.notice_event_id, body, provenance=provenance)
 
 
 def _with_another_deployment(record: ContactRecord) -> bool:
@@ -741,7 +770,13 @@ async def reject_contact_invite(actor: ContactActor, agent_name: str, room_id: s
     return gone
 
 
-async def announce_acceptance(actor: ContactActor, record: ContactRecord, agent_name: str) -> None:
+async def announce_acceptance(
+    actor: ContactActor,
+    record: ContactRecord,
+    agent_name: str,
+    *,
+    provenance: OutboundProvenance,
+) -> None:
     """Start the requesting agent's turn in the thread it asked from, as its owner, so it continues its task.
 
     A person who asked has no agent to continue, so the accepting agent tells their thread, when it is in that room.
@@ -767,10 +802,8 @@ async def announce_acceptance(actor: ContactActor, record: ContactRecord, agent_
                     f"Continue the task in the contact room: {record.reason}",
                     record.origin_thread_id,
                     f"{CONTACT_ACCEPTANCE_HOOK_PREFIX}{record.id}",
-                    {
-                        ORIGINAL_SENDER_KEY: requester.local_owner,
-                        **turn_restrictions_extra_content(_request_turn_restrictions(actor, record)),
-                    },
+                    {ORIGINAL_SENDER_KEY: requester.local_owner},
+                    provenance=_request_provenance(actor, record, provenance),
                     trigger_dispatch=True,
                     mentions=[current_entity_id(requester.id, actor.runtime_paths).full_id],
                 )
@@ -789,6 +822,7 @@ async def announce_acceptance(actor: ContactActor, record: ContactRecord, agent_
         origin_room_id,
         record.origin_thread_id,
         f"{target} accepted your contact request. The contact room is ready.",
+        provenance=provenance,
     )
 
 
@@ -823,6 +857,7 @@ async def accept_contact(
     actor: ContactActor,
     contact_id: str,
     *,
+    provenance: OutboundProvenance,
     rules: str | None,
     tools: list[str] | None,
 ) -> ContactRecord:
@@ -844,12 +879,13 @@ async def accept_contact(
     checked = _validate_side_tools(config, paths, target.id, tools)
     accept = _accept_remote if record.requester.kind == "remote_agent" else _accept_here
     accepted = await accept(actor, record, agents, rules, checked)
-    await announce_acceptance(actor, accepted, personal[0])
+    await announce_acceptance(actor, accepted, personal[0], provenance=provenance)
     await _answer_request_thread(
         actor,
         accepted,
         personal,
         "Accepted on the Connections page. The contact room is ready.",
+        provenance=provenance,
     )
     return accepted
 
@@ -1020,7 +1056,7 @@ async def _join_while_asked(bot: AgentBot, client: nio.AsyncClient, room_id: str
     return members is None or requester_id in members
 
 
-async def decline_contact(actor: ContactActor, contact_id: str) -> ContactRecord:
+async def decline_contact(actor: ContactActor, contact_id: str, *, provenance: OutboundProvenance) -> ContactRecord:
     """Decline a pending request for its target owner and tell the thread it came from.
 
     A request from another deployment is declined by rejecting its invite first, so a rejection that fails leaves the
@@ -1032,7 +1068,7 @@ async def decline_contact(actor: ContactActor, contact_id: str) -> ContactRecord
         if not await _reject_remote_request(actor, asked):
             msg = f"The invite from {asked.requester.id} could not be rejected, so the request still waits; decline again later"
             raise ValueError(msg)
-        return await _decline(actor, contact_id, personal)
+        return await _decline(actor, contact_id, personal, provenance=provenance)
 
 
 async def _reject_remote_request(actor: ContactActor, record: ContactRecord) -> bool:
@@ -1042,7 +1078,13 @@ async def _reject_remote_request(actor: ContactActor, record: ContactRecord) -> 
     return await reject_contact_invite(actor, record.target.id, record.room_id)
 
 
-async def _decline(actor: ContactActor, contact_id: str, personal: tuple[str, str]) -> ContactRecord:
+async def _decline(
+    actor: ContactActor,
+    contact_id: str,
+    personal: tuple[str, str],
+    *,
+    provenance: OutboundProvenance,
+) -> ContactRecord:
     """Record the decline and tell the thread the request came from."""
 
     def decline(book: ContactBook) -> ContactRecord:
@@ -1064,8 +1106,9 @@ async def _decline(actor: ContactActor, contact_id: str, personal: tuple[str, st
             record.origin_thread_id,
             f"{record.target.owner} declined contact {record.id} with {record.target.id}; "
             "they must remove it before you can ask again.",
+            provenance=provenance,
         )
-    await _answer_request_thread(actor, record, personal, "Declined on the Connections page.")
+    await _answer_request_thread(actor, record, personal, "Declined on the Connections page.", provenance=provenance)
     return record
 
 

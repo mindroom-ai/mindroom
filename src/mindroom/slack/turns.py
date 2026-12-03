@@ -27,6 +27,7 @@ from mindroom.hooks.sender import send_matrix_message
 from mindroom.logging_config import get_logger
 from mindroom.matrix.mentions import format_entity_mention
 from mindroom.matrix.message_builder import build_message_content, markdown_to_html
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.slack.api import SlackApiError, slack_permalink
 from mindroom.slack.identity import slack_author, slack_channel
@@ -320,7 +321,7 @@ async def _send_slack_turn(
         latest_thread_event_id=latest_thread_event_id,
         extra_content=metadata,
     )
-    delivered = await send_matrix_message(client, turn.room_id, content)
+    delivered = await send_matrix_message(client, turn.room_id, content, provenance=SYSTEM_OUTPUT)
     return None if delivered is None else delivered.event_id
 
 

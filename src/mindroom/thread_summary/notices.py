@@ -19,7 +19,6 @@ from mindroom.thread_summary.state import (
     current_thread_summary_from_history,
     load_complete_thread_history,
 )
-from mindroom.turn_restrictions import UNRESTRICTED, turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     import nio
@@ -28,7 +27,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.conversation_reads import ConversationReader
-    from mindroom.turn_restrictions import TurnRestrictions
+    from mindroom.matrix.provenance import OutboundProvenance
 
 logger = get_logger(__name__)
 _MARKDOWN_LINK_RE = re.compile(r"!\[([^\]]*)\]\([^)]+\)|\[([^\]]+)\]\([^)]+\)")
@@ -112,13 +111,13 @@ async def send_thread_summary_notice(
     model_name: str,
     conversation_reader: ConversationReader,
     *,
+    provenance: OutboundProvenance,
     initial_enrichment_complete: bool | None = None,
     pinned: bool | None = None,
     generated_at: datetime | None = None,
     known_latest_thread_event_id: str | None = None,
     transaction_id: str | None = None,
     already_normalized: bool = False,
-    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> str | None:
     """Send a thread summary as a standard Matrix notice event.
 
@@ -179,13 +178,14 @@ async def send_thread_summary_notice(
             "msgtype": "m.notice",
             THREAD_SUMMARY_CONTENT_KEY: summary_metadata,
             SUPPRESS_PUSH_KEY: True,
-            **turn_restrictions_extra_content(turn_restrictions, derived=True),
         },
     )
-    delivered = (
-        await send_message_result(client, room_id, content, transaction_id=transaction_id)
-        if transaction_id is not None
-        else await send_message_result(client, room_id, content)
+    delivered = await send_message_result(
+        client,
+        room_id,
+        content,
+        provenance=provenance,
+        transaction_id=transaction_id,
     )
     if delivered is not None:
         logger.info(
@@ -204,6 +204,8 @@ async def send_welcome_thread_summary(
     room_id: str,
     welcome_event_id: str,
     conversation_reader: ConversationReader,
+    *,
+    provenance: OutboundProvenance,
 ) -> None:
     """Title the welcome message without counting it toward automatic summaries.
 
@@ -218,6 +220,7 @@ async def send_welcome_thread_summary(
         0,
         "manual",
         conversation_reader,
+        provenance=provenance,
     )
 
 
@@ -227,10 +230,10 @@ async def _send_and_record_manual_summary(
     thread_id: str,
     normalized_summary: str,
     *,
+    provenance: OutboundProvenance,
     message_count: int,
     conversation_reader: ConversationReader,
     pinned: bool,
-    turn_restrictions: TurnRestrictions,
     generated_at: datetime | None = None,
     known_latest_thread_event_id: str | None = None,
     transaction_id: str | None = None,
@@ -245,12 +248,12 @@ async def _send_and_record_manual_summary(
             message_count,
             "manual",
             conversation_reader,
+            provenance=provenance,
             pinned=pinned,
             generated_at=generated_at,
             known_latest_thread_event_id=known_latest_thread_event_id,
             transaction_id=transaction_id,
             already_normalized=True,
-            turn_restrictions=turn_restrictions,
         )
     except Exception as exc:
         msg = "Failed to send thread summary event."
@@ -273,12 +276,12 @@ async def set_initial_thread_summary(
     thread_id: str,
     summary: str,
     *,
+    provenance: OutboundProvenance,
     message_count: int,
     conversation_reader: ConversationReader,
     known_latest_thread_event_id: str | None = None,
     transaction_id: str | None = None,
     already_normalized: bool = False,
-    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> _ThreadSummaryWriteResult:
     """Write one validated pinned initial summary for a newly started thread without waiting for sync echo."""
     normalized_summary = validate_thread_summary_text(summary, already_normalized=already_normalized)
@@ -289,10 +292,10 @@ async def set_initial_thread_summary(
             room_id,
             thread_id,
             normalized_summary,
+            provenance=provenance,
             message_count=effective_count,
             conversation_reader=conversation_reader,
             pinned=True,
-            turn_restrictions=turn_restrictions,
             known_latest_thread_event_id=known_latest_thread_event_id,
             transaction_id=transaction_id,
         )
@@ -304,13 +307,13 @@ async def set_manual_thread_summary(
     thread_id: str,
     summary: str,
     *,
+    provenance: OutboundProvenance,
     config: Config,
     runtime_paths: RuntimePaths,
     conversation_reader: ConversationReader,
     entity_name: str,
     membership_index: AgentReplyMembershipIndex,
     pin: bool = True,
-    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> _ThreadSummaryWriteResult:
     """Write one validated manual summary for a canonical thread root.
 
@@ -350,9 +353,9 @@ async def set_manual_thread_summary(
             room_id,
             thread_id,
             normalized_summary,
+            provenance=provenance,
             message_count=state.message_count,
             conversation_reader=conversation_reader,
             pinned=pin,
-            turn_restrictions=turn_restrictions,
             generated_at=generated_at,
         )

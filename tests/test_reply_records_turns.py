@@ -46,7 +46,7 @@ from mindroom.hooks import FinalResponseDraft, HookRegistry, ResponseDraft
 from mindroom.live_frames.transport import LiveSendOutcome
 from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.media import Image
-from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind, send_message_outcome
+from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind, send_frozen_outcome
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.mid_turn import MidTurnGate
@@ -312,7 +312,7 @@ async def test_a_turn_whose_reply_still_owes_a_row_is_ready_for_shutdown(tmp_pat
     bot = await _streaming_bot(tmp_path)
     await _pending_turn(bot)
     flaky = _FlakyHomeserver(failures=1_000)
-    with patch("mindroom.delivery_gateway.send_message_outcome", new=flaky.send):
+    with patch("mindroom.delivery_gateway.send_frozen_outcome", new=flaky.send):
         await _answer(bot, _plain_request(_target()), AsyncMock(return_value="A complete answer."))
 
     reply = await _reply(bot)
@@ -1230,7 +1230,7 @@ async def test_an_edit_before_the_create_is_acknowledged_regenerates_the_event_i
     async def slow_homeserver(*args: object, **kwargs: object) -> object:
         sending.set()
         await acknowledged.wait()
-        return await send_message_outcome(*args, **kwargs)
+        return await send_frozen_outcome(*args, **kwargs)
 
     async def stream(*_args: object, **_kwargs: object) -> AsyncIterator[str]:
         yield "Original answer."
@@ -1238,7 +1238,7 @@ async def test_an_edit_before_the_create_is_acknowledged_regenerates_the_event_i
         yield "never"
 
     with (
-        patch("mindroom.delivery_gateway.send_message_outcome", new=slow_homeserver),
+        patch("mindroom.delivery_gateway.send_frozen_outcome", new=slow_homeserver),
         patch_response_runner_module(
             stream_agent_response=stream,
             should_use_streaming=AsyncMock(return_value=True),
@@ -1642,7 +1642,7 @@ class _FlakyHomeserver:
 
     def __init__(self, failures: int) -> None:
         self.failures = failures
-        self.real = send_message_outcome
+        self.real = send_frozen_outcome
         self.refused = asyncio.Event()
 
     async def send(self, *args: object, **kwargs: object) -> object:
@@ -1657,7 +1657,7 @@ async def test_an_answer_is_recorded_before_an_earlier_row_that_cannot_be_sent_y
     """A placeholder Matrix refused twice does not cost the answer: both rows are owed and sent in order."""
     bot = await _streaming_bot(tmp_path)
     flaky = _FlakyHomeserver(failures=2)
-    with patch("mindroom.delivery_gateway.send_message_outcome", new=flaky.send):
+    with patch("mindroom.delivery_gateway.send_frozen_outcome", new=flaky.send):
         assert await _answer(bot, _plain_request(_target()), AsyncMock(return_value="A complete answer.")) == Owned()
 
     reply = await _reply(bot)
@@ -1697,7 +1697,7 @@ async def test_a_retried_terminal_edit_resolves_to_the_row_it_recorded(tmp_path:
         return await real_send(*args, **kwargs)
 
     with (
-        patch("mindroom.delivery_gateway.send_message_outcome", new=fail_terminal_once),
+        patch("mindroom.delivery_gateway.send_frozen_outcome", new=fail_terminal_once),
         patch_response_runner_module(
             stream_agent_response=stream,
             should_use_streaming=AsyncMock(return_value=True),
@@ -1884,7 +1884,7 @@ async def test_a_stop_before_the_create_is_acknowledged_applies_when_it_is(tmp_p
     bot = await _streaming_bot(tmp_path)
     # The homeserver created the placeholder, but its answers keep failing.
     flaky = _FlakyHomeserver(failures=1_000)
-    with patch("mindroom.delivery_gateway.send_message_outcome", new=flaky.send):
+    with patch("mindroom.delivery_gateway.send_frozen_outcome", new=flaky.send):
         # The answer shows nothing yet: its first text would be a create this
         # homeserver refuses, which fails the stream before the Stop arrives.
         response = await _blocked_stream(bot, first_chunk=None)
@@ -1925,7 +1925,7 @@ async def test_a_stop_reaches_a_reply_whose_attempt_created_its_event(tmp_path: 
 
     # The placeholder's send fails, so the attempt starts without an event.
     flaky = _FlakyHomeserver(failures=1)
-    with patch("mindroom.delivery_gateway.send_message_outcome", new=flaky.send):
+    with patch("mindroom.delivery_gateway.send_frozen_outcome", new=flaky.send):
         response = await _blocked_stream(bot)
         reply = await asyncio.wait_for(created(), timeout=5)
         assert reply.event_id is not None
@@ -2759,7 +2759,7 @@ async def test_a_regeneration_that_waits_for_earlier_writes_keeps_its_edit(tmp_p
             return MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "homeserver hiccup")
         return await real_send(*args, **kwargs)
 
-    with patch("mindroom.delivery_gateway.send_message_outcome", new=refuse_answers):
+    with patch("mindroom.delivery_gateway.send_frozen_outcome", new=refuse_answers):
         await _answer(bot, _plain_request(_target()), AsyncMock(return_value="The first answer."))
     reply = await _reply(bot)
     assert reply.event_id == "$sent1"

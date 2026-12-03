@@ -6,6 +6,7 @@ import asyncio
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -40,11 +41,12 @@ from mindroom.custom_tools.todo_state import state_root as todo_state_root
 from mindroom.custom_tools.todo_state import todo_item, todos_path
 from mindroom.entity_resolution import MissingManagedEntityAccountError, mindroom_user_id
 from mindroom.event_journal import ConversationCursor, ConversationPage, RefreshRequest, VisibleMessage
-from mindroom.hooks.sender import build_hook_message_sender
+from mindroom.hooks.sender import send_hook_message
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.large_messages import prepare_large_message
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.orchestration.todo_poke_runtime import TodoPokeRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.scheduling.tasks import ScheduledWorkflow
@@ -58,7 +60,13 @@ from mindroom.turn_restrictions import (
     TurnRestrictions,
 )
 from tests.authorization_helpers import make_test_turn_policy_deps
-from tests.conftest import bind_runtime_paths, make_conversation_reader_mock, runtime_paths_for, test_runtime_paths
+from tests.conftest import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
 from tests.identity_helpers import entity_ids
 from tests.runtime_fakes import ready_runtime
 from tests.scheduling_helpers import schedule_runtime_paths, scheduled_task_state_event, serve_full_room_state
@@ -208,6 +216,7 @@ async def test_assigned_agent_query_and_send_wiring(tmp_path: Path) -> None:
         "todo_poke",
         {ORIGINAL_SENDER_KEY: "@mindroom_user:localhost"},
         trigger_dispatch=True,
+        provenance=UNRESTRICTED_OUTPUT,
     )
     router_bot.hook_context.send_message.assert_not_awaited()
 
@@ -239,6 +248,7 @@ async def test_assigned_agent_query_and_send_wiring(tmp_path: Path) -> None:
         "todo_poke",
         {ORIGINAL_SENDER_KEY: "@alice:localhost", TODO_POKE_CONTENT_KEY: metadata},
         trigger_dispatch=True,
+        provenance=UNRESTRICTED_OUTPUT,
     )
 
     agent_bot.hook_context.send_message.reset_mock()
@@ -259,6 +269,7 @@ async def test_assigned_agent_query_and_send_wiring(tmp_path: Path) -> None:
         "todo_poke",
         {TODO_POKE_CONTENT_KEY: metadata},
         trigger_dispatch=True,
+        provenance=UNRESTRICTED_OUTPUT,
     )
 
 
@@ -281,7 +292,8 @@ async def test_oversized_todo_poke_offloads_metadata_to_long_text_sidecar(tmp_pa
     agent_bot = _bot()
     conversation_reader = make_conversation_reader_mock()
     conversation_reader.latest_thread_event_id = AsyncMock(return_value="$latest")
-    agent_bot.hook_context.send_message = build_hook_message_sender(
+    agent_bot.hook_context.send_message = partial(
+        send_hook_message,
         MagicMock(),
         config,
         runtime_paths,
@@ -456,20 +468,12 @@ async def test_poke_applies_assignee_access_policy_to_human_requester(tmp_path: 
     runtime_paths = runtime_paths_for(config)
     ids = entity_ids(config, runtime_paths)
     secret_id = ids["secret"].full_id
-    sent_contents: list[dict[str, Any]] = []
-
-    async def send_message_result(
-        _client: object,
-        _room_id: str,
-        content: dict[str, Any],
-        **_kwargs: object,
-    ) -> DeliveredMatrixEvent:
-        sent_contents.append(content)
-        return DeliveredMatrixEvent(event_id=f"$poke-{len(sent_contents)}", content_sent=content)
-
+    client = make_matrix_client_mock()
+    client.room_send.return_value = nio.RoomSendResponse("$poke", "!room:localhost")
     agent_bot = _bot()
-    agent_bot.hook_context.send_message = build_hook_message_sender(
-        MagicMock(),
+    agent_bot.hook_context.send_message = partial(
+        send_hook_message,
+        client,
         config,
         runtime_paths,
         conversation_reader=make_conversation_reader_mock(),
@@ -485,17 +489,17 @@ async def test_poke_applies_assignee_access_policy_to_human_requester(tmp_path: 
         frozenset({AUTOMATION_WRITE_CAPABILITY}),
         GitHubPRScope("watch", "@alice:localhost", "secret", "!room:localhost", None, "0" * 64),
     )
-    with patch("mindroom.matrix.client_delivery.send_message_result", new=send_message_result):
-        for requester_id in ("@alice:localhost", "@mallory:localhost", None):
-            await coordinator._send_poke(
-                "secret",
-                "!room:localhost",
-                "@secret **1 todo ready** — continue with this actionable item:\n- Review audit — Medium · `t1`",
-                None,
-                requester_id,
-                poke_metadata,
-                turn_restrictions,
-            )
+    for requester_id in ("@alice:localhost", "@mallory:localhost", None):
+        await coordinator._send_poke(
+            "secret",
+            "!room:localhost",
+            "@secret **1 todo ready** — continue with this actionable item:\n- Review audit — Medium · `t1`",
+            None,
+            requester_id,
+            poke_metadata,
+            turn_restrictions,
+        )
+    sent_contents = [entry.kwargs["content"] for entry in client.room_send.await_args_list]
 
     config.defaults.enable_streaming = False
     runtime = BotRuntimeState(orchestrator=ready_runtime(config, runtime_paths))

@@ -15,6 +15,7 @@ import mindroom.tools  # noqa: F401
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.custom_tools.thread_summary import ThreadSummaryTools
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.message_target import MessageTarget
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, _ThreadSummaryWriteResult
 from mindroom.thread_summary.state import THREAD_SUMMARY_MAX_LENGTH
@@ -161,7 +162,7 @@ async def test_set_thread_summary_defaults_to_context_room_and_thread() -> None:
         entity_name=context.agent_name,
         membership_index=context.require_agent_reply_memberships(),
         pin=True,
-        turn_restrictions=restrictions,
+        provenance=TurnOutput(context.turn_restrictions),
     )
 
 
@@ -197,7 +198,7 @@ async def test_set_thread_summary_returns_helper_summary() -> None:
         entity_name=context.agent_name,
         membership_index=context.require_agent_reply_memberships(),
         pin=True,
-        turn_restrictions=context.turn_restrictions,
+        provenance=TurnOutput(context.turn_restrictions),
     )
 
 
@@ -261,7 +262,7 @@ async def test_set_thread_summary_normalizes_explicit_thread_id() -> None:
         entity_name=context.agent_name,
         membership_index=context.require_agent_reply_memberships(),
         pin=True,
-        turn_restrictions=context.turn_restrictions,
+        provenance=TurnOutput(context.turn_restrictions),
     )
 
 
