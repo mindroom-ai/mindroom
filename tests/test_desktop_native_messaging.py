@@ -229,11 +229,12 @@ def test_chrome_web_store_archive_is_keyless_and_deterministic(tmp_path: Path) -
 
 def test_store_and_unpacked_origins(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """The installer and shim agree on both IDs, and the shim still accepts exactly one origin."""
-    store_id = "a" * 32
-    monkeypatch.setattr(native_messaging_framing, "MINDROOM_CHROME_WEB_STORE_EXTENSION_ID", store_id)
+    store_id = native_messaging_framing.MINDROOM_CHROME_WEB_STORE_EXTENSION_ID
+    assert store_id == "fhemaejefdfpeohidegklmbpbnbbinij"
     monkeypatch.setattr(native_entry, "run_native_messaging_shim", lambda: 0)
     assert allowed_browser_extension_ids() == (store_id, MINDROOM_BROWSER_EXTENSION_ID)
-    origins = (f"chrome-extension://{store_id}/", f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/")
+    unpacked_origin = f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"
+    origins = (f"chrome-extension://{store_id}/", unpacked_origin)
     assert allowed_browser_extension_origins() == origins
     assert build_native_messaging_manifest(Path("/helper"))["allowed_origins"] == list(origins)
     for origin in origins:
@@ -241,6 +242,16 @@ def test_store_and_unpacked_origins(monkeypatch: pytest.MonkeyPatch, capsys: pyt
     assert native_entry._dispatch_native_messaging_argv(origins) == 1
     error = capsys.readouterr().err
     assert all(origin in error for origin in origins)
+
+    custom_id = "a" * 32
+    monkeypatch.setattr(native_messaging_framing, "MINDROOM_CHROME_WEB_STORE_EXTENSION_ID", custom_id)
+    assert allowed_browser_extension_ids() == (custom_id, MINDROOM_BROWSER_EXTENSION_ID)
+    assert allowed_browser_extension_origins() == (f"chrome-extension://{custom_id}/", unpacked_origin)
+
+    monkeypatch.setattr(native_messaging_framing, "MINDROOM_CHROME_WEB_STORE_EXTENSION_ID", None)
+    assert allowed_browser_extension_ids() == (MINDROOM_BROWSER_EXTENSION_ID,)
+    assert allowed_browser_extension_origins() == (unpacked_origin,)
+
     for invalid in ("a" * 31, "q" * 32, store_id.upper()):
         monkeypatch.setattr(native_messaging_framing, "MINDROOM_CHROME_WEB_STORE_EXTENSION_ID", invalid)
         with pytest.raises(ValueError, match="Invalid Chromium extension ID"):
@@ -327,18 +338,17 @@ async def test_uds_security_permissions_symlink_and_active_listener_protection(
 
 
 def test_native_entry_cli_validates_chrome_extension_origin(short_sock_dir: Path) -> None:
-    """native_entry accepts the pinned MindRoom extension origin and rejects unknown origins."""
-    src_env = {**os.environ, "PYTHONPATH": str(Path("src").resolve())}
+    """native_entry accepts both pinned MindRoom extension origins and rejects unknown origins."""
+    src_env = {
+        **os.environ,
+        "PYTHONPATH": str(Path("src").resolve()),
+        "MINDROOM_BROWSER_RELAY_SOCKET": str(short_sock_dir / "absent.sock"),
+    }
 
-    valid = subprocess.run(
-        [sys.executable, "-m", "mindroom.desktop.native_entry", f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"],
-        input=b"",
-        capture_output=True,
-        env={**src_env, "MINDROOM_BROWSER_RELAY_SOCKET": str(short_sock_dir / "absent.sock")},
-        timeout=15,
-        check=False,
-    )
-    assert valid.returncode == 0, valid.stderr
+    for origin in allowed_browser_extension_origins():
+        argv = [sys.executable, "-m", "mindroom.desktop.native_entry", origin]
+        valid = subprocess.run(argv, input=b"", capture_output=True, env=src_env, timeout=15, check=False)
+        assert valid.returncode == 0, valid.stderr
 
     invalid = subprocess.run(
         [sys.executable, "-m", "mindroom.desktop.native_entry", "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"],
@@ -775,7 +785,7 @@ def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeyp
             str(first_host.resolve()),
             "stdio",
         )
-        assert data["allowed_origins"] == [f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"]
+        assert data["allowed_origins"] == list(allowed_browser_extension_origins())
 
     (res1.extension_dir / "stale-file.txt").write_text("stale", encoding="utf-8")
     second_host = tmp_path / "MindRoom Desktop Helper v2"
@@ -811,7 +821,7 @@ def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeyp
     )
     manifest = json.loads(chrome_manifest.read_text(encoding="utf-8"))
     assert manifest["path"] == str(wrapper)
-    assert manifest["allowed_origins"] == [f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"]
+    assert manifest["allowed_origins"] == list(allowed_browser_extension_origins())
 
 
 def test_installer_launcher_preserves_venv_symlink_and_executes_cleanly(
@@ -841,15 +851,10 @@ def test_installer_launcher_preserves_venv_symlink_and_executes_cleanly(
         "PYTHONPATH": str(Path("src").resolve()),
         "MINDROOM_BROWSER_RELAY_SOCKET": str(short_sock_dir / "absent.sock"),
     }
-    valid = subprocess.run(
-        [str(installed.host_executable), f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"],
-        input=b"",
-        capture_output=True,
-        env=run_env,
-        timeout=15,
-        check=False,
-    )
-    assert valid.returncode == 0, valid.stderr
+    for origin in allowed_browser_extension_origins():
+        argv = [str(installed.host_executable), origin]
+        valid = subprocess.run(argv, input=b"", capture_output=True, env=run_env, timeout=15, check=False)
+        assert valid.returncode == 0, valid.stderr
     invalid = subprocess.run(
         [str(installed.host_executable), "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"],
         input=b"",
@@ -886,7 +891,7 @@ def test_macos_brave_only_install_writes_chrome_native_messaging_manifest(tmp_pa
     data = json.loads(chrome_manifest.read_text(encoding="utf-8"))
     assert data["name"] == NATIVE_MESSAGING_HOST_NAME
     assert data["path"] == str(host_exe.absolute())
-    assert data["allowed_origins"] == [f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"]
+    assert data["allowed_origins"] == list(allowed_browser_extension_origins())
 
     # Also detects /Applications/Brave Browser.app even before Brave creates its Application Support profile dir.
     fresh_home = tmp_path / "fresh-home"

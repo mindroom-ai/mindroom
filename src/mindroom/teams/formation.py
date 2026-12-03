@@ -21,6 +21,7 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.helper_usage import record_system_usage
 from mindroom.judgment.evaluator import create_choice_evaluator
 from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, fit_judgment_request
+from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
 from mindroom.providers import registry as provider_registry
 from mindroom.teams.spec import TeamMode
@@ -203,6 +204,7 @@ async def select_ad_hoc_team_mode(
                 prompt,
                 instructions=["Determine team mode"],
                 schema=_TeamModeDecision,
+                overrides=RequestOverrides(prompt_cache=False),
             ),
             timeout=5.0,
         )

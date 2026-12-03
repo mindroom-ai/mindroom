@@ -18,7 +18,7 @@ from typing import Any, BinaryIO, Protocol
 from uuid import uuid4
 
 MINDROOM_BROWSER_EXTENSION_ID = "jihdpbhkelcipolllkdcioljjlipmjfo"
-MINDROOM_CHROME_WEB_STORE_EXTENSION_ID: str | None = None
+MINDROOM_CHROME_WEB_STORE_EXTENSION_ID: str | None = "fhemaejefdfpeohidegklmbpbnbbinij"
 NATIVE_MESSAGING_HOST_NAME = "chat.mindroom.browser"
 MAX_FRAME_BYTES = 64 * 1024 * 1024
 CHUNK_THRESHOLD_BYTES = 512 * 1024
