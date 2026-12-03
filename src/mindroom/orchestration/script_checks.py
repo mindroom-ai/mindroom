@@ -49,7 +49,7 @@ from mindroom.tool_system.worker_routing import (
     serialize_tool_execution_identity,
 )
 from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS
-from mindroom.workers.backend import WorkerStartTimeoutError, worker_ready_timeout_seconds
+from mindroom.workers.backend import WorkerStartTimeoutError, worker_startup_timeout_seconds
 
 if TYPE_CHECKING:
     from typing import Literal
@@ -72,11 +72,9 @@ _CLEANUP_TASK_TIMEOUT_SECONDS = 30.0
 _STOP_DRAIN_TIMEOUT_SECONDS = 5.0
 
 
-def _launch_timeout_seconds(manager: ScriptRunManager, context: ToolRuntimeContext) -> float:
-    ready_timeout = worker_ready_timeout_seconds(manager.worker_backend)
-    if ready_timeout is not None and workflow_placement(context.config, context.runtime_paths) == "worker":
-        return _LAUNCH_TIMEOUT_SECONDS + ready_timeout
-    return _LAUNCH_TIMEOUT_SECONDS
+def script_check_launch_timeout_seconds(backend: object) -> float:
+    """Return the launch watchdog budget, including startup when placed on a worker backend."""
+    return _LAUNCH_TIMEOUT_SECONDS + (worker_startup_timeout_seconds(backend) or 0.0)
 
 
 def _is_clean_exit(final: ScriptRunRecord | None) -> bool:
@@ -417,7 +415,10 @@ class _ScriptCheckRunner:
         *,
         timeout_seconds: int,
     ) -> ScriptCheckTickOutcome | None:
-        launch_timeout = _launch_timeout_seconds(manager, context)
+        backend = manager.worker_backend
+        if backend is not None and workflow_placement(context.config, context.runtime_paths) != "worker":
+            backend = None
+        launch_timeout = script_check_launch_timeout_seconds(backend)
         # The process manager persists the rebuilt context's derived restrictions.
         launch_task: asyncio.Task[ScriptRunRecord] = asyncio.create_task(
             manager.run(

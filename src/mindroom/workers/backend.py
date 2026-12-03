@@ -113,19 +113,19 @@ class WorkerBackend(WorkerBackendDefaults, Protocol):
 
 
 @runtime_checkable
-class _ReadinessTimedWorkerBackend(Protocol):
-    """Backend advertising a worker readiness timeout."""
+class _StartupTimedWorkerBackend(Protocol):
+    """Backend advertising a budget for its cold-start readiness phases."""
 
     @property
-    def ready_timeout_seconds(self) -> object:
-        """Read the configured worker readiness timeout."""
+    def startup_timeout_seconds(self) -> object:
+        """Read the combined readiness timeout for a fresh worker, excluding tool setup."""
 
 
-def worker_ready_timeout_seconds(backend: object) -> float | None:
-    """Return a finite positive readiness timeout, if the backend exposes one."""
-    if not isinstance(backend, _ReadinessTimedWorkerBackend):
+def worker_startup_timeout_seconds(backend: object) -> float | None:
+    """Return a finite positive startup budget, if the backend exposes one."""
+    if not isinstance(backend, _StartupTimedWorkerBackend):
         return None
-    timeout = backend.ready_timeout_seconds
+    timeout = backend.startup_timeout_seconds
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
         return None
     try:

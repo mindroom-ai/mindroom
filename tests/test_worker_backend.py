@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from mindroom.workers.backend import worker_ready_timeout_seconds
+from mindroom.workers.backend import worker_startup_timeout_seconds
 
 
 @pytest.mark.parametrize(
@@ -22,13 +22,13 @@ from mindroom.workers.backend import worker_ready_timeout_seconds
         pytest.param(10**400, None, id="out-of-float-range"),
     ],
 )
-def test_worker_ready_timeout_seconds(value: object, expected: float | None) -> None:
+def test_worker_startup_timeout_seconds(value: object, expected: float | None) -> None:
     """Only finite positive numbers represent a readiness timeout."""
-    actual = worker_ready_timeout_seconds(SimpleNamespace(ready_timeout_seconds=value))
+    actual = worker_startup_timeout_seconds(SimpleNamespace(startup_timeout_seconds=value))
     assert actual == expected
     assert actual is None or isinstance(actual, float)
 
 
-def test_worker_backend_without_readiness_timeout() -> None:
-    """A backend need not expose a readiness timeout."""
-    assert worker_ready_timeout_seconds(object()) is None
+def test_worker_backend_without_startup_timeout() -> None:
+    """A backend need not expose a startup budget."""
+    assert worker_startup_timeout_seconds(object()) is None
