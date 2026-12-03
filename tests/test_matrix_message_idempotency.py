@@ -12,12 +12,18 @@ from typing import TYPE_CHECKING, Any, cast
 import nio
 import pytest
 
-from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
+from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools import matrix_message_idempotency as durable
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.delegation.lifecycle import child_run_context, start_child_turn
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    MALFORMED_TURN_RESTRICTIONS,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.conftest import make_latest_thread_event_id_mock, make_thread_reply_lookup
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
@@ -655,14 +661,20 @@ async def test_keyed_new_thread_with_title_replays_identically_without_duplicate
     assert notice[THREAD_SUMMARY_CONTENT_KEY]["pinned"] is True
 
 
+@pytest.mark.parametrize("stored_policy", ["original", "legacy", "null", "malformed"])
 async def test_keyed_new_thread_with_title_recovers_after_lost_root_response(
     context: ToolRuntimeContext,
     transport: MatrixTransport,
     thread_summary_baselines: _ThreadSummaryBaselines,
+    stored_policy: str,
 ) -> None:
-    """Retrying after a lost root response without repeating title still pins the stored title once."""
+    """An unrestricted retry pins the original title once, retaining its saved denials."""
+    restrictions = TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        GitHubPRScope("watch", context.requester_id, context.agent_name, context.room_id, None, "1" * 64),
+    )
     transport.lose_response = True
-    with tool_runtime_context(context):
+    with tool_runtime_context(replace(context, turn_restrictions=restrictions)):
         first = json.loads(
             await MatrixMessageTools().matrix_message(
                 action="send",
@@ -672,8 +684,19 @@ async def test_keyed_new_thread_with_title_recovers_after_lost_root_response(
                 idempotency_key="titled-retry",
             ),
         )
-        assert first["status"] == "error"
-        assert len(transport.events) == 1
+    assert first["status"] == "error"
+    assert len(transport.events) == 1
+    path = _receipt_store_path(context)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    row = next(iter(raw["sends"].values()))
+    if stored_policy == "legacy":
+        row.pop("title_turn_restrictions", None)
+    elif stored_policy in {"null", "malformed"}:
+        row["title_turn_restrictions"] = None if stored_policy == "null" else "invalid policy"
+    if stored_policy != "original":
+        path.write_text(json.dumps(raw), encoding="utf-8")
+
+    with tool_runtime_context(context):
         second = json.loads(
             await MatrixMessageTools().matrix_message(
                 action="send",
@@ -695,7 +718,21 @@ async def test_keyed_new_thread_with_title_recovers_after_lost_root_response(
     assert len(transport.events) == 2
     assert len(transport.attempts) == 3
     assert thread_summary_baselines.count(context.room_id, second["thread_id"]) == 1
-    assert transport.attempts[2]["content"][THREAD_SUMMARY_CONTENT_KEY]["summary"] == "🚀 Ship"
+    notice = transport.attempts[2]["content"]
+    assert notice[THREAD_SUMMARY_CONTENT_KEY]["summary"] == "🚀 Ship"
+    expected = {
+        "original": restrictions.derived().to_dict(),
+        "legacy": None,
+        "null": MALFORMED_TURN_RESTRICTIONS.to_dict(),
+        "malformed": MALFORMED_TURN_RESTRICTIONS.to_dict(),
+    }[stored_policy]
+    assert notice.get(TURN_RESTRICTIONS_KEY) == expected
+    completed = next(iter(json.loads(path.read_text(encoding="utf-8"))["sends"].values()))
+    assert completed["payload"] is None
+    if stored_policy == "original":
+        assert row["title_turn_restrictions"] == completed["title_turn_restrictions"] == expected
+    elif stored_policy == "legacy":
+        assert "title_turn_restrictions" not in completed
 
 
 def _receipt_store_path(context: ToolRuntimeContext) -> Path:

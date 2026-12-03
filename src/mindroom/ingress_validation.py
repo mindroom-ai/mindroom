@@ -174,6 +174,7 @@ class IngressValidator:
             room_id=room_id,
             agent_name=self.deps.agent_name,
             sender_ids=filter(None, (sender, lane_requester_id, acting_requester_id)),
+            sender=sender,
             # Preserve the party's own echo without skipping the non-party room check.
             self_echo=(
                 sender == lane_requester_id == self.deps.matrix_id.full_id
@@ -210,9 +211,12 @@ class IngressValidator:
         if (
             sender_entity_name is None
             and (TURN_RESTRICTIONS_KEY in content or HOOK_SOURCE_KEY in content)
-            and is_historical_managed_entity_id(sender, self.deps.runtime.config, self.deps.runtime_paths)
+            and (
+                (contact is not None and contact.remote_agent_id == sender)
+                or is_historical_managed_entity_id(sender, self.deps.runtime.config, self.deps.runtime_paths)
+            )
         ):
-            # A retired account can still authenticate denials, but not a PR exception.
+            # Retired bots and admitted remote contacts can authenticate denials, but not a PR exception.
             restrictions = _trusted_turn_restrictions(content, source_dict, event_id=event_id).derived()
         else:
             restrictions = _trusted_turn_restrictions(trusted_content, source_dict, event_id=event_id)

@@ -13864,6 +13864,7 @@ depends_on = [
     "mindroom.durable_write",
     "mindroom.file_locks",
     "mindroom.requester_identity",
+    "mindroom.turn_restrictions",
 ]
 visibility = [
     "mindroom.custom_tools.matrix_conversation_operations",

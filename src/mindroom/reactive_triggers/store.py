@@ -59,6 +59,20 @@ RetryResult = Literal["retrying", "failed"]
 _CREATION_THREAD_LOCKS_GUARD = threading.Lock()
 _CREATION_THREAD_LOCKS: dict[Path, threading.Lock] = {}
 
+_PRESENT_TAG_CHECKPOINT = """
+    EXISTS (
+        SELECT 1 FROM reactive_triggers AS rule
+        JOIN thread_checkpoints AS checkpoint ON checkpoint.trigger_id = rule.trigger_id
+        WHERE rule.source_type = 'thread_tag'
+          AND rule.enabled = 1
+          AND (rule.expires_at IS NULL OR rule.expires_at > :now)
+          AND rule.source_room_id = receipt.room_id
+          AND json_extract(rule.spec_json, '$.source.thread_id') = receipt.thread_root_id
+          AND lower(json_extract(rule.spec_json, '$.source.tag')) = receipt.tag
+          AND checkpoint.tag_present = 1
+    )
+"""
+
 
 class ReactiveTriggerStoreError(RuntimeError):
     """Base error raised when the reactive trigger store cannot read or persist state."""
@@ -1607,24 +1621,15 @@ class ReactiveTriggerStore:
         """Receipt an accepted tombstone; while inactive, only keep removals that a watcher can catch up on."""
         with self._write_transaction() as conn:
             conn.execute(
-                """
+                f"""
                 INSERT INTO tag_removal_receipts (
                     state_event_id, room_id, thread_root_id, tag, denied_capabilities_json, created_at
                 )
-                SELECT :state_event_id, :room_id, :thread_root_id, :tag, :denials, :now
-                WHERE NOT :only_if_present_checkpoint OR EXISTS (
-                    SELECT 1 FROM reactive_triggers AS rule
-                    JOIN thread_checkpoints AS checkpoint ON checkpoint.trigger_id = rule.trigger_id
-                    WHERE rule.source_type = 'thread_tag'
-                      AND rule.enabled = 1
-                      AND (rule.expires_at IS NULL OR rule.expires_at > :now)
-                      AND rule.source_room_id = :room_id
-                      AND json_extract(rule.spec_json, '$.source.thread_id') = :thread_root_id
-                      AND lower(json_extract(rule.spec_json, '$.source.tag')) = :tag
-                      AND checkpoint.tag_present = 1
-                )
+                SELECT :state_event_id, receipt.room_id, receipt.thread_root_id, receipt.tag, :denials, :now
+                FROM (SELECT :room_id AS room_id, :thread_root_id AS thread_root_id, :tag AS tag) AS receipt
+                WHERE NOT :only_if_present_checkpoint OR {_PRESENT_TAG_CHECKPOINT}
                 ON CONFLICT(state_event_id) DO NOTHING
-                """,
+                """,  # noqa: S608 - only the static checkpoint predicate is interpolated
                 {
                     "state_event_id": state_event_id,
                     "room_id": room_id,
@@ -1674,22 +1679,11 @@ class ReactiveTriggerStore:
             conn.execute("DELETE FROM trigger_thread_keys WHERE updated_at < ?", (thread_key_cutoff,))
             # An active watcher whose room was offline may not have reconciled the removal yet.
             conn.execute(
-                """
+                f"""
                 DELETE FROM tag_removal_receipts AS receipt
-                WHERE receipt.created_at < ?
-                  AND NOT EXISTS (
-                    SELECT 1 FROM reactive_triggers AS rule
-                    JOIN thread_checkpoints AS checkpoint ON checkpoint.trigger_id = rule.trigger_id
-                    WHERE rule.source_type = 'thread_tag'
-                      AND rule.enabled = 1
-                      AND (rule.expires_at IS NULL OR rule.expires_at > ?)
-                      AND rule.source_room_id = receipt.room_id
-                      AND json_extract(rule.spec_json, '$.source.thread_id') = receipt.thread_root_id
-                      AND lower(json_extract(rule.spec_json, '$.source.tag')) = receipt.tag
-                      AND checkpoint.tag_present = 1
-                )
-                """,
-                (cutoff, current_time),
+                WHERE receipt.created_at < :cutoff AND NOT {_PRESENT_TAG_CHECKPOINT}
+                """,  # noqa: S608 - only the static checkpoint predicate is interpolated
+                {"cutoff": cutoff, "now": current_time},
             )
             conn.execute(
                 "DELETE FROM trigger_health_notices WHERE trigger_id IN ("

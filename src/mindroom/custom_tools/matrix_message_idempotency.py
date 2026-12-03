@@ -20,12 +20,14 @@ from mindroom.durable_write import create_directory_durable, write_json_file_dur
 from mindroom.file_locks import async_exclusive_file_lock
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, prepare_message_content, send_message_outcome
 from mindroom.requester_identity import resolve_human_requester_alias
+from mindroom.turn_restrictions import parse_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.turn_restrictions import TurnRestrictions
 
 _RETENTION_SECONDS = 8 * 86400
 _CLAIM_TIMEOUT_SECONDS = 60.0
@@ -58,9 +60,18 @@ class _Intent(BaseModel):
     thread_id: str | None
     starts_thread: bool
     title: str | None = None
+    title_turn_restrictions: object = None
     event_id: str | None = None
     completed_at: float | None = None
     title_event_id: str | None = None
+
+    @property
+    def title_denials(self) -> TurnRestrictions:
+        """Rehydrate denials only; an absent field, not an explicit null, is unrestricted."""
+        return parse_turn_restrictions(
+            self.title_turn_restrictions,
+            allow_none="title_turn_restrictions" not in self.model_fields_set,
+        ).derived()
 
 
 class _State(BaseModel):
@@ -92,11 +103,13 @@ def _check_admission(state: _State) -> None:
 def _serialize_state(state: _State) -> dict[str, Any]:
     """Serialize state while omitting null title fields so untitled v1 receipts stay rollback-compatible."""
     payload = state.model_dump(mode="json")
-    for row in payload["sends"].values():
+    for key, row in payload["sends"].items():
         if row["title"] is None:
             row.pop("title")
         if row["title_event_id"] is None:
             row.pop("title_event_id")
+        if "title_turn_restrictions" not in state.sends[key].model_fields_set:
+            row.pop("title_turn_restrictions")
     return payload
 
 
@@ -180,7 +193,7 @@ class MatrixMessageSendClaim:
         if not isinstance(prepared, dict):
             msg = "Matrix message could not be prepared; retry with the same idempotency_key."
             raise MatrixMessageIdempotencyError(msg)
-        self.state.sends[self.key] = _Intent(
+        intent = _Intent(
             payload=prepared,
             transaction_id=f"matrix-message-{uuid4().hex}",
             sender_id=context.client.user_id,
@@ -191,6 +204,9 @@ class MatrixMessageSendClaim:
             starts_thread=starts_thread,
             title=title,
         )
+        if title is not None and (title_policy := context.turn_restrictions.derived().to_dict()) is not None:
+            intent.title_turn_restrictions = title_policy
+        self.state.sends[self.key] = intent
         reserved_size = (
             _serialized_size(_serialize_state(self.state)) + _pending_count(self.state) * _RECEIPT_RESERVE_BYTES
         )

@@ -46,7 +46,7 @@ from mindroom.matrix.thread_forks import with_fork_prefix
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import set_initial_thread_summary
 from mindroom.tool_system.events import body_without_tool_markers, has_tool_trace, strip_visible_tool_markers
-from mindroom.turn_restrictions import turn_restrictions_extra_content
+from mindroom.turn_restrictions import TurnRestrictions, turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -317,7 +317,9 @@ class MatrixMessageOperations:
                     known_latest_thread_event_id=known_latest_thread_event_id,
                     transaction_id=f"{intent.transaction_id}-title" if intent is not None else None,
                     already_normalized=True,
-                    turn_restrictions=context.turn_restrictions,
+                    turn_restrictions=TurnRestrictions.combine(
+                        (context.turn_restrictions.derived(), intent.title_denials if intent is not None else None),
+                    ),
                 )
         except Exception as exc:
             error_detail = (
