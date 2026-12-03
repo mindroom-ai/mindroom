@@ -2476,7 +2476,6 @@ async def test_computer_scope_ends_with_its_grant(transport: AsyncMock, ending: 
     if ending == "revoke":
         bridge.revoke_local_control()
     elif ending == "saved_apps_grant":
-        bridge.revoke_local_control()
         bridge.grant_local_control(60)
     else:
         await bridge.stop()
@@ -2523,6 +2522,44 @@ async def test_revoked_computer_scope_asks_user_to_resume(transport: AsyncMock, 
     assert provider.calls == calls
     bridge.grant_local_control(computer=True, controller_key=controller_journal_key(CONTROLLER))
     assert await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 3) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paused_first", [False, True])
+async def test_controller_scoped_revoke_keeps_the_allowlist_error(transport: AsyncMock, paused_first: bool) -> None:
+    """Edit limits revokes Full Access, including any previous HUD pause for that controller."""
+    provider = FakeProvider()
+    bridge = _granting_bridge(provider, [NOW_SECONDS])
+    bridge.grant_local_control(computer=True)
+    if paused_first:
+        bridge.revoke_local_control()
+        assert "no longer active" in (await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 1) or "")
+
+    bridge.revoke_local_control(controller_key=controller_journal_key(CONTROLLER))
+    assert await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 2) == (
+        "Desktop command must target an application in the local allowlist."
+    )
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_expired_saved_apps_lease_keeps_allowlist_after_computer_scope(transport: AsyncMock) -> None:
+    """A bounded saved-apps grant replaces the previous computer scope, even after the lease expires."""
+    now = [NOW_SECONDS]
+    provider = FakeProvider()
+    bridge = _granting_bridge(provider, now)
+    bridge.grant_local_control(computer=True)
+    bridge.revoke_local_control()
+    bridge.grant_local_control(60)
+    assert await _app_error(bridge, transport, "get_app_state", APP_ID, 1) is None
+
+    calls = list(provider.calls)
+    now[0] += 61
+    assert await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 2) == (
+        "Desktop command must target an application in the local allowlist."
+    )
+    assert await _app_error(bridge, transport, "click", APP_ID, 3) == "Local desktop control lease has expired."
+    assert provider.calls == calls
 
 
 @pytest.mark.asyncio
