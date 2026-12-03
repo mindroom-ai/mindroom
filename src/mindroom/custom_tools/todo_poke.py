@@ -364,10 +364,9 @@ def _legacy_fingerprint(snapshot: _TodoThreadSnapshot, actionable_items: tuple[T
 def _poke_scopes(
     snapshots: tuple[_TodoThreadSnapshot, ...],
     seen_warning_keys: set[_StateWarningKey],
-    requester_kind: Callable[[str, str, str], TodoPokeRequesterKind],
+    classify_requester: Callable[[str, str, str], TodoPokeRequesterKind],
 ) -> list[_TodoPokeScope]:
     scopes: list[_TodoPokeScope] = []
-    classify_requester = cache(requester_kind)
     for snapshot in snapshots:
         items_by_owner: dict[tuple[str, str | None], list[TodoItemSnapshot]] = {}
         for item in snapshot.items:
@@ -645,6 +644,46 @@ def _activity_since_ts_ms(previous: _PokeRecord | None, quiet_start_ms: int) -> 
     return since_ts_ms
 
 
+def _item_matches_scope(
+    item: TodoItemSnapshot,
+    scope: _TodoPokeScope,
+    classify_requester: Callable[[str, str, str], TodoPokeRequesterKind],
+) -> bool:
+    kind = TodoPokeRequesterKind.INTERNAL if scope.requester_id is None else TodoPokeRequesterKind.HUMAN
+    return any(
+        agent == scope.assigned_agent
+        and requester is not None
+        and (scope.requester_id is None or requester == scope.requester_id)
+        and classify_requester(requester, agent, scope.room_id) is kind
+        for agent, requester in ((item.assigned_agent, item.requester_id), *item.former_scopes)
+    )
+
+
+def _poke_delivery_scope(
+    scope: _TodoPokeScope,
+    previous: _PokeRecord | None,
+    classify_requester: Callable[[str, str, str], TodoPokeRequesterKind],
+    *,
+    new_human_message: bool,
+) -> _TodoPokeScope | None:
+    if previous is None or (delivered_at := previous.last_delivered_at) is None or new_human_message:
+        return scope
+    # A change can wake this scope even if the changed item is no longer actionable here.
+    changed_policies = (
+        item.turn_restrictions.derived()
+        for item in scope.snapshot.items
+        if item.updated_at.timestamp() >= delivered_at
+        and item.turn_restrictions.is_restricted
+        and _item_matches_scope(item, scope, classify_requester)
+    )
+    try:
+        restrictions = TurnRestrictions.combine(chain((scope.turn_restrictions,), changed_policies))
+    except TodoPokeDeliveryUnavailableError:
+        # Retry once historical requesters can be classified, rather than guessing which denials apply.
+        return None
+    return replace(scope, turn_restrictions=restrictions)
+
+
 async def _eligible_pokes(
     scopes: list[_TodoPokeScope],
     poke_state: Mapping[str, Any],
@@ -691,19 +730,9 @@ async def _eligible_pokes(
         if previous is not None and previous.last_fingerprint == scope.fingerprint and not new_human_message:
             continue
 
-        delivery_scope = scope
-        if previous is not None and (delivered_at := previous.last_delivered_at) is not None and not new_human_message:
-            # A change can wake this scope even if the changed item is no longer actionable here.
-            changed_policies = (
-                item.turn_restrictions.derived()
-                for item in scope.snapshot.items
-                if item.updated_at.timestamp() >= delivered_at
-            )
-            delivery_scope = replace(
-                scope,
-                turn_restrictions=TurnRestrictions.combine(chain((scope.turn_restrictions,), changed_policies)),
-            )
-        candidates.append((delivery_scope, previous, activity))
+        delivery_scope = _poke_delivery_scope(scope, previous, deps.requester_kind, new_human_message=new_human_message)
+        if delivery_scope is not None:
+            candidates.append((delivery_scope, previous, activity))
     return candidates
 
 
@@ -797,6 +826,7 @@ async def scan_todo_pokes(
     seen_warning_keys: set[_StateWarningKey] | None = None,
 ) -> int:
     """Scan native todo state once and return the number of delivered pokes."""
+    deps = replace(deps, requester_kind=cache(deps.requester_kind))
     remembered_pokes = session_poke_records if session_poke_records is not None else {}
     remembered_warnings = seen_warning_keys if seen_warning_keys is not None else set()
     todo_root = deps.state_root

@@ -171,6 +171,7 @@ class MidTurnGate:
     _acknowledged: set[str] = field(default_factory=set)
     _checked: tuple[QueuedMessage, ...] | None = None
     _outcome: MidTurnOutcome = MidTurnOutcome.PAUSE
+    _outcome_restrictions: TurnRestrictions = field(default=UNRESTRICTED, init=False)
     # Messages, as they read then, in a queue that could wait, and those this reply's verdicts say it cannot wait for.
     _waited: set[QueuedMessage] = field(default_factory=set)
     _stopping: set[QueuedMessage] = field(default_factory=set)
@@ -181,13 +182,19 @@ class MidTurnGate:
         self.conversation_context = context
         self._checked = None
         self._outcome = MidTurnOutcome.PAUSE
+        self._outcome_restrictions = UNRESTRICTED
 
     def record_visible_response(self, text: str, tool_trace: Sequence[ToolTraceEntry]) -> None:
         """Keep the latest Matrix-acknowledged text, with its tool calls as tags, for later queue snapshots."""
         # Without a trace, marker-shaped lines are the agent's own text.
         self.visible_response_text = body_with_tool_tags(text, tool_trace) if tool_trace else text
 
-    async def acknowledge_queued(self, message: QueuedMessage) -> None:
+    async def acknowledge_queued(
+        self,
+        message: QueuedMessage,
+        *,
+        verdict_restrictions: TurnRestrictions = UNRESTRICTED,
+    ) -> None:
         """Attempt one best-effort acknowledgement per message, once its caller accepts that it waits."""
         event_ids = message.display_event_ids
         if self.on_defer is None or not event_ids or message.event_id in self._acknowledged:
@@ -195,7 +202,10 @@ class MidTurnGate:
         self._acknowledged.add(message.event_id)
         try:
             # A route answers the last event it names. Keep one reaction per queued message.
-            await self.on_defer(event_ids[-1], message.turn_restrictions)
+            await self.on_defer(
+                event_ids[-1],
+                TurnRestrictions.combine((message.turn_restrictions, verdict_restrictions)),
+            )
         except Exception:
             logger.warning("mid_turn_reaction_failed")
 
@@ -212,10 +222,10 @@ class MidTurnGate:
         A queue that changes while it is acknowledged pauses the reply; callers still check their own snapshot.
         """
         try:
-            outcome = await self._decide(pending, judge=judge)
+            outcome, verdict_restrictions = await self._decide(pending, judge=judge)
         except Exception:
             # Callers hand off as on a failed judgment, so a judgment that raises never costs the active reply.
-            outcome = MidTurnOutcome.PAUSE
+            return MidTurnOutcome.PAUSE
         if outcome is not MidTurnOutcome.WAIT:
             return outcome
         for message in pending:
@@ -224,15 +234,21 @@ class MidTurnGate:
                 return MidTurnOutcome.PAUSE
             # Whether the agent answers another person's remark is decided after the reply, not promised here.
             if not message._between_people(self.requester_id):
-                await self.acknowledge_queued(message)
+                await self.acknowledge_queued(message, verdict_restrictions=verdict_restrictions)
         return MidTurnOutcome.WAIT if current() else MidTurnOutcome.PAUSE
 
-    async def _decide(self, pending: tuple[QueuedMessage, ...], *, judge: bool) -> MidTurnOutcome:
+    async def _decide(
+        self,
+        pending: tuple[QueuedMessage, ...],
+        *,
+        judge: bool,
+    ) -> tuple[MidTurnOutcome, TurnRestrictions]:
         """Let the queue wait only with sufficient confidence that no interruption is needed."""
         async with self._lock:
             if judge and self._checked == pending:
-                return self._outcome
+                return self._outcome, self._outcome_restrictions
             outcome = MidTurnOutcome.PAUSE
+            verdict_restrictions = UNRESTRICTED
             # An earlier judgment weighed the work that ran then, not a reply that only waits on jobs.
             request = self._request(pending) if judge else "only_waiting_on_jobs"
             reason: str | None
@@ -244,8 +260,8 @@ class MidTurnGate:
                     active = self.active_turn_restrictions() if self.active_turn_restrictions is not None else None
                     # A complete request reads this whole snapshot, not later arrivals or messages set to Queue.
                     restrictions = TurnRestrictions.combine(
-                        (active, *(message.turn_restrictions.derived() for message in pending)),
-                    )
+                        (active, *(message.turn_restrictions for message in pending)),
+                    ).derived()
                     try:
                         with bind_judgment_input_restrictions(restrictions):
                             verdict = await self.evaluate(request)
@@ -254,6 +270,7 @@ class MidTurnGate:
                         reason = "judge_error"
                     else:
                         outcome = _verdict_outcome(verdict)
+                        verdict_restrictions = restrictions if outcome is MidTurnOutcome.WAIT else UNRESTRICTED
                         reason = "no_answer" if verdict is None else None
                     # An evaluator can absorb its cancellation and still answer; a cancelled judgment commits nothing.
                     if (task := asyncio.current_task()) is not None and task.cancelling():
@@ -273,7 +290,8 @@ class MidTurnGate:
             # same queue standing, while a queue that could wait then pauses from now on.
             if judge or self._checked != pending or self._outcome is not MidTurnOutcome.CANNOT_WAIT:
                 self._checked, self._outcome = pending, outcome
-            return outcome
+                self._outcome_restrictions = verdict_restrictions
+            return outcome, verdict_restrictions
 
     def _record_stopping(self, pending: tuple[QueuedMessage, ...], outcome: MidTurnOutcome) -> None:
         """Keep, per reply, the messages its verdicts let wait and those they say it cannot wait for."""

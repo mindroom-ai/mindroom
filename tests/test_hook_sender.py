@@ -36,6 +36,7 @@ from mindroom.hooks import (
     AgentLifecycleContext,
     BeforeResponseContext,
     EnrichmentItem,
+    HookBindings,
     HookContext,
     HookMessageSender,
     HookRegistry,
@@ -49,7 +50,7 @@ from mindroom.hooks import (
 )
 from mindroom.hooks.execution import emit
 from mindroom.hooks.sender import HookMessageSender as SenderAlias
-from mindroom.hooks.sender import send_hook_message
+from mindroom.hooks.sender import build_hook_message_sender, send_hook_message
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.logging_config import get_logger
 from mindroom.matrix.users import AgentMatrixUser
@@ -70,6 +71,7 @@ from tests.access_schema_support import (
     with_current_room_member_access,
     with_responder_access,
 )
+from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import _hook_plugin as _plugin
 from tests.bot_helpers import make_test_agent_bot
 from tests.conftest import (
@@ -79,6 +81,7 @@ from tests.conftest import (
     install_runtime_journal_support,
     make_conversation_reader_mock,
     make_matrix_client_mock,
+    make_relation_lookup,
     message_origin,
     prepare_payload_via_seam,
     replace_turn_deps,
@@ -147,6 +150,62 @@ async def test_hook_send_formats_only_joined_agent_aliases(tmp_path: Path) -> No
 def test_hooks_package_reexports_hook_message_sender() -> None:
     """The public hooks package should keep exporting HookMessageSender."""
     assert HookMessageSender is SenderAlias
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["sender", "tool"])
+@pytest.mark.parametrize("policy", ["scoped", "null", "malformed"])
+async def test_unrestricted_hook_sender_normalizes_edit_denials(tmp_path: Path, lane: str, policy: str) -> None:
+    """A direct sender call stamps both views of an edit and never forwards the caller's PR scope."""
+    config = _config(tmp_path)
+    paths = runtime_paths_for(config)
+    entity_ids(config, paths)
+    client = make_matrix_client_mock()
+    reader = make_conversation_reader_mock()
+    reader.latest_thread_event_id.return_value = "$source"
+    sender = build_hook_message_sender(client, config, paths, conversation_reader=reader)
+    room_id = "!room:localhost"
+    requester = "@user:localhost"
+    if lane == "tool":
+        tool_context = make_test_tool_runtime_context(
+            agent_name="code",
+            target=MessageTarget.resolve(room_id, "$thread", "$source"),
+            requester_id=requester,
+            client=client,
+            config=config,
+            runtime_paths=paths,
+            conversation_reader=reader,
+            relations=make_relation_lookup(),
+            hooks=HookBindings(message_sender=sender),
+        )
+        assert tool_context.hooks.message_sender is sender
+        sender = tool_context.hooks.message_sender
+
+    scope = GitHubPRScope("source", requester, "code", room_id, "$thread", "1" * 64)
+    scoped = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    raw = {"scoped": scoped.to_dict(), "null": None, "malformed": {}}[policy]
+    inner = {"body": "changed", "msgtype": "m.text"}
+    extra = {
+        "m.new_content": inner,
+        "m.relates_to": {"rel_type": "m.replace", "event_id": "$source"},
+        TURN_RESTRICTIONS_KEY: raw,
+    }
+    send = AsyncMock(return_value=delivered_matrix_event("$edit"))
+    with patch("mindroom.hooks.sender.send_matrix_message", send):
+        assert await sender(room_id, "* changed", "$thread", "test", extra) == "$edit"
+
+    content = send.await_args.args[2]
+    expected = (
+        scoped.derived().to_dict()
+        if policy == "scoped"
+        else {
+            "denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY],
+        }
+    )
+    assert content[TURN_RESTRICTIONS_KEY] == expected
+    assert content["m.new_content"] == {**inner, TURN_RESTRICTIONS_KEY: expected}
+    assert TURN_RESTRICTIONS_KEY not in inner
+    assert extra[TURN_RESTRICTIONS_KEY] is raw
 
 
 def _message_received_context(

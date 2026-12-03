@@ -7,6 +7,7 @@ import json
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
@@ -62,6 +63,7 @@ from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.turn_origin import SenderKind, TurnIntent
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, UNRESTRICTED, GitHubPRScope, TurnRestrictions
 from tests.agent_loop.helpers import collect, context, external, gated, spec, toolkit
 from tests.conftest import install_model_providers, make_visible_message, request_envelope, test_runtime_paths
 from tests.cpu_budget_helpers import cpu_budget
@@ -93,7 +95,6 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.execution_authority import JobTool
     from mindroom.tool_jobs.runtime import ToolJobRuntime
     from mindroom.tool_system.tool_function import AdaptedToolkit
-    from mindroom.turn_restrictions import TurnRestrictions
 
 _NOTICE = "WRAP UP NOW"
 _NOTICE_HOOKS = LoopHooks(
@@ -366,6 +367,33 @@ async def test_defer_reaction_requires_accepted_current_decision(outcome: str) -
     if outcome == "reaction_error":
         assert not any(_has_notice(request) for request in resumed.sent)
     assert state.has_pending_human_messages()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [False, True], ids=["fresh", "cached"])
+async def test_joint_wait_reactions_carry_judged_denials_but_queue_acknowledgments_do_not(*, cached: bool) -> None:
+    """The same batch verdict explains both reactions; explicit Queue acknowledges only its own message."""
+    scope = GitHubPRScope("watch", _REQUESTER, "code", "!room:localhost", "$thread", "0" * 64)
+    restricted = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    a = QueuedMessage("$auto-a", "Thanks", requester_id=_REQUESTER)
+    b = QueuedMessage("$auto-b", "No rush", requester_id=_REQUESTER, turn_restrictions=restricted)
+    evaluate = AsyncMock(return_value=True)
+    on_defer = AsyncMock()
+    gate = MidTurnGate(active_text="Do the task", evaluate=evaluate, requester_id=_REQUESTER, on_defer=on_defer)
+    if cached:
+        assert await gate.decide((a, b), current=lambda: False) is MidTurnOutcome.PAUSE
+        on_defer.assert_not_awaited()
+
+    assert await gate.decide((a, b), current=lambda: True) is MidTurnOutcome.WAIT
+    evaluate.assert_awaited_once()
+    assert [call.args for call in on_defer.await_args_list] == [
+        (a.event_id, restricted.derived()),
+        (b.event_id, restricted.derived()),
+    ]
+
+    await gate.acknowledge_queued(replace(a, event_id="$queue-a", mode=MidTurnMode.QUEUE))
+    on_defer.assert_awaited_with("$queue-a", UNRESTRICTED)
+    evaluate.assert_awaited_once()
 
 
 @pytest.mark.asyncio

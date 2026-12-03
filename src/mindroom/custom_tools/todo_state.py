@@ -52,6 +52,19 @@ class TodoItemSnapshot:
     requester_id: str | None
     updated_at: datetime
     turn_restrictions: TurnRestrictions = UNRESTRICTED
+    former_scopes: tuple[tuple[str, str], ...] = ()
+
+
+def read_todo_former_scopes(item: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+    """Read valid historical assignee/requester pairs used only for denial inheritance."""
+    scopes: list[tuple[str, str]] = []
+    raw = item.get("former_scopes")
+    if isinstance(raw, list):
+        for entry in raw:
+            match entry:
+                case [str(agent), str(requester)] if agent and requester:
+                    scopes.append((agent, requester))
+    return tuple(scopes)
 
 
 def read_todo_turn_restrictions(item: Mapping[str, object]) -> TurnRestrictions:
@@ -158,6 +171,7 @@ def parse_todo_item(raw_item: object) -> TodoItemSnapshot:
         requester_id=requester_id,
         updated_at=_parse_updated_at(require_string(item_data, "updated_at")),
         turn_restrictions=read_todo_turn_restrictions(item_data),
+        former_scopes=read_todo_former_scopes(item_data),
     )
 
 

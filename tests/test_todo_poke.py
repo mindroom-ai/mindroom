@@ -1089,32 +1089,72 @@ async def test_finishing_one_todo_repokes_remaining_unrestricted_work(tmp_path: 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("other_agent", "other_requester"),
+    [
+        ("reviewer", "@bob:localhost"),
+        ("planner", "@bob:localhost"),
+        ("reviewer", "@alice:localhost"),
+    ],
+)
+async def test_a_recent_change_to_another_scope_does_not_restrict_our_poke(
+    tmp_path: Path,
+    other_agent: str,
+    other_requester: str,
+) -> None:
+    """Another requester's or assignee's unrelated change does not taint Alice's planner."""
+    a1 = _item("a1", assigned_agent="planner", requester_id="@alice:localhost")
+    a2 = _item("a2", assigned_agent="planner", requester_id="@alice:localhost")
+    b = _item("b", status="waiting", assigned_agent=other_agent, requester_id=other_requester)
+    _write_thread(tmp_path, "scope", items=[a1, a2, b])
+    now = _NOW
+    deps, _, _ = _deps(tmp_path, clock=lambda: now)
+    sender = AsyncMock(side_effect=["$first", "$second"])
+    deps = replace(deps, sender=sender)
+    policy = TodoPokePolicy(quiet_seconds=0)
+
+    assert await scan_todo_pokes(policy, deps) == 1
+    now += timedelta(seconds=policy.cooldown_seconds)
+    a1.update(status="done", updated_at=now.isoformat())
+    b.update(title="Review B", turn_restrictions={"denied": [SLACK_WRITE_CAPABILITY]}, updated_at=now.isoformat())
+    _write_thread(tmp_path, "scope", items=[a1, a2, b])
+
+    assert await scan_todo_pokes(policy, deps) == 1
+    assert [item["id"] for item in sender.await_args.args[-2]["items"]] == ["a2"]
+    assert sender.await_args.args[-1] == UNRESTRICTED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requester_id", ["@alice:localhost", _AGENT_REQUESTER], ids=["human", "internal"])
+@pytest.mark.parametrize(
     "transition",
     [
         pytest.param({"status": "done"}, id="done"),
         pytest.param({"status": "waiting"}, id="waiting"),
+        pytest.param({"status": "cancelled"}, id="cancelled"),
         pytest.param({"assigned_agent": "reviewer"}, id="reassigned"),
+        pytest.param({"requester_id": "@bob:localhost"}, id="requester-changed"),
     ],
 )
 async def test_todo_leaving_scope_repokes_with_derived_denials_without_new_human_message(
     tmp_path: Path,
     transition: dict[str, str],
+    requester_id: str,
 ) -> None:
-    """Recent thread changes add denials for automatic follow-ups without replacing scope denials."""
+    """Recent changes in the current or former scope add denials to follow-up pokes."""
     a_restrictions = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
     b_restrictions = TurnRestrictions(
         frozenset({AUTOMATION_WRITE_CAPABILITY}),
         GitHubPRScope("watch", _AGENT_REQUESTER, "code", "!room:localhost", "$thread", "0" * 64),
     )
-    a = {**_item("a"), "turn_restrictions": a_restrictions.to_dict()}
-    b = {**_item("b"), "turn_restrictions": b_restrictions.to_dict()}
+    a = {**_item("a", requester_id=requester_id), "turn_restrictions": a_restrictions.to_dict()}
+    b = {**_item("b", requester_id=requester_id), "turn_restrictions": b_restrictions.to_dict()}
     _write_thread(tmp_path, "scope", items=[a, b])
     now = _NOW
     deps, _, _ = _deps(tmp_path, clock=lambda: now, idle_check=lambda agent: agent == "code")
     sender = AsyncMock(side_effect=["$first", "$second", "$third"])
     activity = AsyncMock(return_value=ThreadHumanActivity(None))
     deps = replace(deps, sender=sender, thread_activity_query=activity)
-    policy = TodoPokePolicy(quiet_seconds=0)
+    policy = TodoPokePolicy(quiet_seconds=0, max_pokes_per_scan=1)
     expected = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
 
     assert await scan_todo_pokes(policy, deps) == 1
@@ -1123,6 +1163,8 @@ async def test_todo_leaving_scope_repokes_with_derived_denials_without_new_human
 
     # A change at the same instant as the successful poke is inside the historical window.
     b.update(transition, updated_at=now.isoformat())
+    if "status" not in transition:
+        b["former_scopes"] = [["code", requester_id]]
     _write_thread(tmp_path, "scope", items=[a, b])
     now += timedelta(seconds=policy.cooldown_seconds)
     assert await scan_todo_pokes(policy, deps) == 1

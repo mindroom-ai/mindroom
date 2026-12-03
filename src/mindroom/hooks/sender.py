@@ -15,6 +15,7 @@ from mindroom.constants import (
 from mindroom.dispatch_source import HOOK_DISPATCH_SOURCE_KIND, HOOK_SOURCE_KIND
 from mindroom.hooks.types import HookMessageSender  # noqa: TC001
 from mindroom.turn_restrictions import (
+    UNRESTRICTED,
     TurnRestrictions,
     parse_present_turn_restrictions,
     turn_restrictions_extra_content,
@@ -187,7 +188,7 @@ def build_hook_message_sender(
             body,
             thread_id,
             source_hook,
-            extra_content,
+            _hook_message_content(extra_content, UNRESTRICTED),
             trigger_dispatch=trigger_dispatch,
             mentions=mentions,
             wake_mentioned=wake_mentioned,
