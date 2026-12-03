@@ -48,6 +48,7 @@ from mindroom.custom_tools.browser import (
     _profile_dir,
     _validate_desktop_browser_url,
 )
+from mindroom.desktop import DESKTOP_REQUESTER_REPAIR_GUIDANCE
 from mindroom.desktop.client import desktop_response_router
 from mindroom.desktop.credentials import delete_desktop_credentials, save_desktop_credentials
 from mindroom.desktop.protocol import (
@@ -5136,8 +5137,9 @@ async def test_desktop_target_resolves_paired_credentials_with_precedence_and_wo
         requester_id="@alice:example.org",
         agent_name="routed_agent",
     )
-    with pytest.raises(ValueError, match="timeout_seconds must be a number"):
+    with pytest.raises(ValueError, match="timeout_seconds must be a number") as exc_info:
         await with_static.browser_read(action="tabs")
+    assert DESKTOP_REQUESTER_REPAIR_GUIDANCE in str(exc_info.value)
 
     # 4. Paired SETUP_REQUIRED falls back to static config when configured.
     delete_desktop_credentials(
@@ -5202,8 +5204,9 @@ async def test_desktop_target_corrupt_paired_credentials_fails_closed_without_st
         worker_target=worker_target,
     )
 
-    with pytest.raises(ValueError, match="could not be read"):
+    with pytest.raises(ValueError, match="could not be read") as exc_info:
         await browser.browser_read(action="tabs")
+    assert DESKTOP_REQUESTER_REPAIR_GUIDANCE in str(exc_info.value)
 
     request.assert_not_awaited()
 

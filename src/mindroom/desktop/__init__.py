@@ -5,3 +5,4 @@ DESKTOP_PAIRING_GUIDANCE = (
     "or send a bare `/desktop` there. Otherwise, send `/desktop setup` in a private room with only you and this agent."
 )
 DESKTOP_REQUESTER_PAIRING_GUIDANCE = f"Ask the requester to pair. {DESKTOP_PAIRING_GUIDANCE}"
+DESKTOP_REQUESTER_REPAIR_GUIDANCE = f"Ask the requester to pair again to replace it. {DESKTOP_PAIRING_GUIDANCE}"

@@ -43,7 +43,7 @@ from mindroom.custom_tools.desktop_attachment import (
     register_runtime_screenshot_attachment,
     screenshot_attachment_result_fields,
 )
-from mindroom.desktop import DESKTOP_REQUESTER_PAIRING_GUIDANCE
+from mindroom.desktop import DESKTOP_REQUESTER_PAIRING_GUIDANCE, DESKTOP_REQUESTER_REPAIR_GUIDANCE
 from mindroom.desktop.browser_contract import (
     BROWSER_OUTCOME_UNKNOWN_WARNING,
     SUPPORTED_BROWSER_ACTIONS,
@@ -1414,7 +1414,8 @@ class BrowserTools(Toolkit):
             if configuration.status is DesktopConfigurationStatus.READY and configuration.target is not None:
                 return configuration.target
             if configuration.status is DesktopConfigurationStatus.INVALID:
-                msg = configuration.error or "Desktop configuration is invalid."
+                error = configuration.error or "Desktop configuration is invalid."
+                msg = f"{error} {DESKTOP_REQUESTER_REPAIR_GUIDANCE}"
                 raise ValueError(msg)
         if self._desktop_target is not None:
             return self._desktop_target

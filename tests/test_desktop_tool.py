@@ -23,6 +23,7 @@ from mindroom.credentials.manager import (
 )
 from mindroom.custom_tools.desktop import DesktopTools, _AppArguments, _LocalArguments, desktop_configuration_for_scope
 from mindroom.delegation.state import SubagentPersona
+from mindroom.desktop import DESKTOP_REQUESTER_REPAIR_GUIDANCE
 from mindroom.desktop.client import DesktopRequestError, DeviceCapabilitiesCache
 from mindroom.desktop.configuration import DesktopConfigurationStatus, desktop_configuration_state
 from mindroom.desktop.credentials import (
@@ -1658,6 +1659,7 @@ async def test_unreadable_scoped_desktop_credentials_fail_closed(
     assert payload["status"] == "setup_required"
     assert "Desktop configuration is invalid" in payload["message"]
     assert "could not be read" in payload["message"]
+    assert DESKTOP_REQUESTER_REPAIR_GUIDANCE in payload["message"]
     request.assert_not_awaited()
 
 
