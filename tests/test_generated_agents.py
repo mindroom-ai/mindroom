@@ -732,18 +732,143 @@ def test_only_owners_may_change_a_created_agent(tmp_path: Path) -> None:
     assert read_personal_agent_roster_file(paths).created == [_created()]
 
 
-def test_a_new_tool_choice_takes_filesystem_by_an_old_name_and_a_saved_one_is_kept(tmp_path: Path) -> None:
-    """An owner's change may say coding or file; an unrelated change leaves a saved old name as it was written."""
+def test_a_tool_delta_canonicalizes_only_requested_names(tmp_path: Path) -> None:
+    """A dormant alias does not grant a tool until it is explicitly added."""
     data = deepcopy(BASE)
     data["agents"]["creator"]["tools"].append("coding")
     saved = _created(edits=GeneratedAgentEdits(display_name="Research", tools=["coding"]))
     config = _load(tmp_path, data, created=[saved])
     paths = test_runtime_paths(tmp_path)
 
+    settings = generated_agent_settings(config, paths, "creator_research", requester_id=OWNER)
+    assert settings["edits"]["tools"] == []
     _update(config, paths, {"role": "Scout"})
     assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["coding"]
-    _update(config, paths, {"tools": ["coding", "shell", "file"]})
+    _update(config, paths, {"add_tools": ["shell"]})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["shell"]
+    _update(config, paths, {"add_tools": ["file"]})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["shell", "filesystem"]
+
+
+def test_tool_deltas_compose_without_reloading_and_null_restores_base(tmp_path: Path) -> None:
+    """Two writes against one config use the roster, including an empty edit and a reset."""
+    data = deepcopy(BASE)
+    data["agents"]["creator"]["tools"].append("filesystem")
+    config = _load(tmp_path, data, created=[_created(edits=GeneratedAgentEdits(tools=[]))])
+    paths = test_runtime_paths(tmp_path)
+
+    with pytest.raises(_GeneratedAgentError, match=r"Tools not present: shell; current: \(none\)$"):
+        _update(config, paths, {"remove_tools": ["shell"]})
+    _update(config, paths, {"add_tools": ["file"]})
+    _update(config, paths, {"add_tools": ["shell"]})
+    settings = generated_agent_settings(config, paths, "creator_research", requester_id=OWNER)
+    assert settings["edits"]["tools"] == ["filesystem", "shell"]
     assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["filesystem", "shell"]
+    _update(config, paths, {"tools": None})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools is None
+    _update(config, paths, {"remove_tools": ["coding"]})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["calculator", "shell"]
+
+
+@pytest.mark.parametrize(
+    ("changes", "error"),
+    [
+        ({"tools": ["calculator"]}, "use add_tools or remove_tools"),
+        ({"tools": None, "add_tools": ["shell"]}, "cannot be combined"),
+        ({"add_tools": ["coding"], "remove_tools": ["file"]}, "both add and remove: filesystem"),
+        ({"add_tools": ["calculator"]}, "already present: calculator"),
+        ({"remove_tools": ["browser"]}, "not present: browser; current: calculator, shell"),
+        ({"add_tools": "shell"}, "add_tools must be a list of tool names"),
+        ({"remove_tools": [1]}, "remove_tools must be a list of tool names"),
+        ({"add_tools": []}, "no tool names given"),
+    ],
+)
+def test_invalid_tool_deltas_leave_the_roster_unchanged(
+    tmp_path: Path,
+    changes: dict[str, object],
+    error: str,
+) -> None:
+    """Refuse invalid or contradictory requests before storing any edits."""
+    saved = _created()
+    config = _load(tmp_path, created=[saved])
+    paths = test_runtime_paths(tmp_path)
+    with pytest.raises(ValueError, match=error):
+        _update(config, paths, changes | {"role": "Scout"})
+    assert read_personal_agent_roster_file(paths).created == [saved]
+
+
+def test_delta_drops_tools_the_base_no_longer_offers(tmp_path: Path) -> None:
+    """A stale roster choice neither shows in settings nor blocks an allowed addition."""
+    saved = _created(edits=GeneratedAgentEdits(tools=["calculator", "browser"]))
+    config = _load(tmp_path, created=[saved])
+    paths = test_runtime_paths(tmp_path)
+
+    settings = generated_agent_settings(config, paths, "creator_research", requester_id=OWNER)
+    assert settings["edits"]["tools"] == ["calculator"]
+    _update(config, paths, {"add_tools": ["shell"]})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["calculator", "shell"]
+
+
+def test_delta_refuses_to_remove_a_tool_that_would_be_brought_back(tmp_path: Path) -> None:
+    """Removing an implied tool requires removing the toolkit that brings it along."""
+    data = deepcopy(BASE)
+    tools = ["calculator", "matrix_message", "attachments"]
+    data["agents"]["creator"]["tools"] = tools
+    saved = _created(edits=GeneratedAgentEdits(tools=["calculator", "matrix_message"]))
+    config = _load(tmp_path, data, created=[saved])
+    paths = test_runtime_paths(tmp_path)
+
+    with pytest.raises(
+        _GeneratedAgentError,
+        match="attachments is brought in by matrix_message; remove matrix_message too",
+    ):
+        _update(config, paths, {"remove_tools": ["attachments"]})
+    assert read_personal_agent_roster_file(paths).created == [saved]
+    _update(config, paths, {"remove_tools": ["attachments", "matrix_message"]})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["calculator"]
+
+    _update(config, paths, {"add_tools": ["attachments"]})
+    with pytest.raises(
+        _GeneratedAgentError,
+        match="attachments would be brought back by matrix_message, which this change adds",
+    ):
+        _update(config, paths, {"add_tools": ["matrix_message"], "remove_tools": ["attachments"]})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["calculator", "attachments"]
+
+
+def test_delta_explains_removal_of_a_tool_implied_by_the_base(tmp_path: Path) -> None:
+    """An implied tool outside the authored list still has a source the owner can remove."""
+    data = deepcopy(BASE)
+    data["agents"]["creator"]["tools"] = ["calculator", "matrix_message"]
+    saved = _created()
+    config = _load(tmp_path, data, created=[saved])
+    paths = test_runtime_paths(tmp_path)
+
+    with pytest.raises(
+        _GeneratedAgentError,
+        match="attachments is brought in by matrix_message; remove matrix_message instead",
+    ):
+        _update(config, paths, {"remove_tools": ["attachments"]})
+    assert read_personal_agent_roster_file(paths).created == [saved]
+
+
+def test_settings_match_loaded_tools_after_a_delta_and_reset(tmp_path: Path) -> None:
+    """Settings and the loader agree on implied tools and restored defaults."""
+    data = deepcopy(BASE)
+    data["agents"]["creator"]["tools"] = ["calculator", "matrix_message", "attachments"]
+    config = _load(tmp_path, data, created=[_created(edits=GeneratedAgentEdits(tools=["calculator"]))])
+    paths = test_runtime_paths(tmp_path)
+    name = "creator_research"
+
+    for changes, expected in (
+        ({"add_tools": ["matrix_message"], "remove_tools": ["calculator"]}, ["matrix_message", "attachments"]),
+        ({"tools": None}, ["calculator", "matrix_message", "attachments", "shell"]),
+    ):
+        _update(config, paths, changes)
+        reloaded = validate_config_with_runtime(deepcopy(data), paths)
+        settings = generated_agent_settings(reloaded, paths, name, requester_id=OWNER)
+        assert settings["edits"]["tools"] == [tool.name for tool in authored_tool_entries(reloaded, name)]
+        assert settings["edits"]["tools"] == expected
 
 
 def test_co_owners_cannot_change_co_owners(tmp_path: Path) -> None:
@@ -786,8 +911,8 @@ def test_update_refuses_tools_outside_the_ceiling_with_the_allowed_names(tmp_pat
     config = _load(tmp_path, created=[_created()])
     paths = test_runtime_paths(tmp_path)
     with pytest.raises(_GeneratedAgentError, match=ALLOWED):
-        _update(config, paths, {"tools": ["calculator", "browser"]})
-    _update(config, paths, {"tools": ["calculator"]})
+        _update(config, paths, {"add_tools": ["browser"]})
+    _update(config, paths, {"remove_tools": ["shell"]})
     assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["calculator"]
 
 
@@ -799,7 +924,7 @@ async def test_a_tool_that_cannot_be_deferred_can_be_chosen(tmp_path: Path, tool
     data["agents"]["creator"]["tools"] = ["calculator", tool]
     config = _load(tmp_path, data, created=[_created()])
     paths = test_runtime_paths(tmp_path)
-    _update(config, paths, {"tools": ["calculator", tool]})
+    _update(config, paths, {"remove_tools": ["calculator"]})
     await _create(config, paths, _register(), name="writer", tools=[tool])
     with capture_logs() as logs:
         reloaded = validate_config_with_runtime(deepcopy(data), paths)
@@ -843,7 +968,7 @@ def test_update_refuses_fields_that_are_not_editable(tmp_path: Path) -> None:
     paths = test_runtime_paths(tmp_path)
     with pytest.raises(
         _GeneratedAgentError,
-        match="model cannot be changed; allowed: display_name, role, instructions, tools, co_owners",
+        match=r"model cannot be changed; allowed: display_name, role, instructions, tools \(null only\), add_tools, remove_tools, co_owners",
     ):
         _update(config, paths, {"model": "opus"})
     with pytest.raises(_GeneratedAgentError, match="co_owners cannot be changed"):
@@ -888,7 +1013,7 @@ def test_personal_agent_owner_may_update_but_not_delete(tmp_path: Path) -> None:
     """The owner of a personal agent edits it within its template, and nobody else does."""
     config = _load(tmp_path, _with_template(), entries=[_personal()])
     paths = test_runtime_paths(tmp_path)
-    _update(config, paths, {"display_name": "Scout", "tools": ["shell"]}, agent_name="mind_alice")
+    _update(config, paths, {"display_name": "Scout", "remove_tools": ["calculator"]}, agent_name="mind_alice")
     with pytest.raises(_GeneratedAgentError, match=re.escape(OWNER)):
         _update(config, paths, {"role": "Spy"}, requester=CO_OWNER, agent_name="mind_alice")
     with pytest.raises(_GeneratedAgentError, match="mind_alice is a personal agent and cannot be deleted"):
