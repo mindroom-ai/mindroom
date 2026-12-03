@@ -1345,10 +1345,11 @@ async def test_extraction_runs_on_the_extractor_model_when_one_is_set(
     session = _thread("t1")
     _seed(config, session, [_run("r1", session, T0 + 10)])
     requested: list[str] = []
+    model = ScriptedModel([answer("NO_REPLY")])
 
     def model_provider(_config: object, _runtime_paths: object, model_name: str, **_kwargs: object) -> ScriptedModel:
         requested.append(model_name)
-        return ScriptedModel([answer("NO_REPLY")])
+        return model
 
     monkeypatch.setattr("mindroom.providers.registry.build_model_provider", model_provider)
 
@@ -1363,6 +1364,7 @@ async def test_extraction_runs_on_the_extractor_model_when_one_is_set(
     )
 
     assert requested == [used_model]
+    assert not model.requests[0].overrides.prompt_cache
 
 
 @pytest.mark.asyncio

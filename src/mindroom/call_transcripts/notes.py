@@ -12,6 +12,7 @@ from mindroom.agent_loop.helper import complete_prompt
 from mindroom.ai_policy import is_model_allowed
 from mindroom.call_transcripts.service import call_minutes
 from mindroom.helper_usage import record_system_usage
+from mindroom.llm.provider import RequestOverrides
 from mindroom.providers import registry as provider_registry
 
 if TYPE_CHECKING:
@@ -77,7 +78,13 @@ class ModelNotesWriter:
         if model_name is None:
             return None
         provider = provider_registry.build_model_provider(config, self.runtime_paths, model_name, purpose="summary")
-        result = await complete_prompt(provider, _prompt(transcript), instructions=[_INSTRUCTIONS], schema=_CallNotes)
+        result = await complete_prompt(
+            provider,
+            _prompt(transcript),
+            instructions=[_INSTRUCTIONS],
+            schema=_CallNotes,
+            overrides=RequestOverrides(prompt_cache=False),
+        )
         await record_system_usage(result.usage, runtime_paths=self.runtime_paths, kind="call_transcript")
         if not isinstance(result.content, _CallNotes) or not (notes := _markdown(result.content)):
             msg = "The notes model did not answer with the notes' four parts"
