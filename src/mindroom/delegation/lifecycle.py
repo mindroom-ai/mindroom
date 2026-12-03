@@ -300,7 +300,9 @@ async def _retire_stale_child_pauses(child: DelegationChild, *, config: Config, 
                 tool.external_execution_required = False
             storage.save_run(session, run, record_usage=False)
 
-    await run_session_storage_operation(partial(open_child_storage, storage_config, runtime_paths, identity), clear)
+    # The lane inherits the parent's context; the retired runs must keep only their own receipts.
+    with receiving_subagent_cost(SubagentCost()):
+        await run_session_storage_operation(partial(open_child_storage, storage_config, runtime_paths, identity), clear)
 
 
 async def start_child_turn(

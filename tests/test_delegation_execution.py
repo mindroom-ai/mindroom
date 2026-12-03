@@ -34,7 +34,13 @@ from mindroom.config.models import BackgroundToolJobsConfig, CompactionConfig, D
 from mindroom.constants import SUBAGENT_COST_RUN_METADATA_KEY
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import activity, execution, lifecycle
-from mindroom.delegation.cost import SubagentCost, receipts_metadata, receiving_subagent_cost, stored_receipts
+from mindroom.delegation.cost import (
+    SubagentCost,
+    receipts_metadata,
+    receive_subagent_cost,
+    receiving_subagent_cost,
+    stored_receipts,
+)
 from mindroom.delegation.lifecycle import authorize_delegation
 from mindroom.delegation.parent_updates import ParentChannelState, record_parent_update, serialize_parent_channel
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
@@ -1808,15 +1814,21 @@ async def test_a_child_follow_up_retires_an_approval_left_by_a_failed_save(
             lock_completed_run_save(lock, "code")
             result = await _approve_the_child_s_pending_call(config, paths, paused, "card")
         assert isinstance(result, CompletedApprovalRun)
-        assert _child_record(child, config, paths).status is RunStatus.paused
+        previous = _child_record(child, config, paths)
+        assert previous.status is RunStatus.paused
+        previous_receipts = stored_receipts(previous.metadata)
         stale = storage.load_session(child.session_id)
         assert stale is not None
         assert idle_session_blocked(stale)
         assert not can_prune_tool_outputs(code, ModelRequest(messages=()), stale.runs, allowed=True)
 
+        async def record_parent_receipt() -> None:
+            receive_subagent_cost("parent-only", 2.34)
+
+        follow = tool_call("continue_subagent", "follow", subagent_id=child.subagent_id, message="Next")
         leader.turns.extend(
             [
-                calls(tool_call("continue_subagent", "follow", subagent_id=child.subagent_id, message="Next")),
+                [Await(record_parent_receipt), *calls(follow)],
                 answer("Done"),
             ],
         )
@@ -1829,9 +1841,12 @@ async def test_a_child_follow_up_retires_an_approval_left_by_a_failed_save(
         assert "Follow-up done" in str(tool_result)
         assert report.written == ["written"]
 
-    previous = _child_record(child, config, paths)
-    assert previous.status is RunStatus.cancelled
-    assert not previous.requirements
+    parent = _parent_record(config, paths, identity, "follow-up")
+    assert stored_receipts(parent.metadata)["parent-only"] == 2.34
+    retired = _child_record(child, config, paths)
+    assert retired.status is RunStatus.cancelled
+    assert stored_receipts(retired.metadata) == previous_receipts
+    assert not retired.requirements
     reloaded = storage.load_session(child.session_id)
     assert reloaded is not None
     assert not has_active_pause(reloaded.runs)
