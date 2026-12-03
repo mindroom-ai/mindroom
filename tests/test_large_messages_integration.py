@@ -30,6 +30,7 @@ from mindroom.matrix.large_messages import (
     should_send_oversized_nonterminal_streaming_edit,
 )
 from mindroom.matrix.message_builder import markdown_to_html
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.streaming import (
@@ -95,6 +96,7 @@ def _runtime_paths() -> RuntimePaths:
 def _streaming_response(target: MessageTarget | None = None) -> StreamingResponse:
     """Build a streaming response with fresh configuration and reply hooks."""
     return StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=target or MessageTarget.resolve("!test:room", None, None),
         config=MockConfig(),
         runtime_paths=_runtime_paths(),
@@ -677,6 +679,7 @@ async def test_structured_stream_chunk_adds_tool_trace_metadata() -> None:
         yield StructuredStreamChunk(content="🔧 `save_file` [1] ⏳", tool_trace=trace)
 
     outcome = await send_streaming_response(
+        provenance=UNRESTRICTED_OUTPUT,
         client=client,
         target=MessageTarget.resolve("!test:room", None, None),
         config=config,
@@ -707,6 +710,7 @@ async def test_streaming_with_extra_content_metadata() -> None:
         extra_content[AI_RUN_METADATA_KEY] = {"version": 1, "usage": {"total_tokens": 10}}
 
     outcome = await send_streaming_response(
+        provenance=UNRESTRICTED_OUTPUT,
         client=client,
         target=MessageTarget.resolve("!test:room", None, None),
         config=config,
@@ -740,6 +744,7 @@ async def test_structured_stream_chunk_does_not_drop_trace_on_stale_snapshot() -
         yield StructuredStreamChunk(content="🔧 `save_file` [1]", tool_trace=trace_stale)
 
     outcome = await send_streaming_response(
+        provenance=UNRESTRICTED_OUTPUT,
         client=client,
         target=MessageTarget.resolve("!test:room", None, None),
         config=config,
@@ -771,6 +776,7 @@ async def test_replacement_streaming_preserves_text_on_tool_completion() -> None
         yield ToolCompleted(call=tool.call)
 
     outcome = await send_streaming_response(
+        provenance=UNRESTRICTED_OUTPUT,
         client=client,
         target=MessageTarget.resolve("!test:room", None, None),
         config=config,
@@ -802,6 +808,7 @@ async def test_replacement_streaming_tool_start_preserves_prior_visible_text() -
         )
 
     outcome = await send_streaming_response(
+        provenance=UNRESTRICTED_OUTPUT,
         client=client,
         target=MessageTarget.resolve("!test:room", None, None),
         config=config,
@@ -838,6 +845,7 @@ async def test_replacement_streaming_preserves_visible_tool_marker_across_snapsh
         yield ToolCompleted(call=tool.call)
 
     outcome = await send_streaming_response(
+        provenance=UNRESTRICTED_OUTPUT,
         client=client,
         target=MessageTarget.resolve("!test:room", None, None),
         config=config,
@@ -876,6 +884,7 @@ async def test_hidden_tool_calls_coalesce_placeholder_spacing() -> None:
         yield "Done"
 
     outcome = await send_streaming_response(
+        provenance=UNRESTRICTED_OUTPUT,
         client=client,
         target=MessageTarget.resolve("!test:room", None, None),
         config=config,

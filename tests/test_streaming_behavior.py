@@ -43,6 +43,7 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent, build_edit_eve
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.large_messages import calculate_event_size
 from mindroom.matrix.mentions import format_message_with_mentions
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
@@ -268,6 +269,7 @@ def test_a_tool_trace_snapshot_never_drops_the_longer_trace(
     """A snapshot from another stream style keeps the longer trace, and a same-length one replaces it."""
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
     streaming = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -290,6 +292,7 @@ async def test_dropped_optional_delivery_still_sends_latest_visible_text(tmp_pat
     mock_client.room_send.return_value = mock_response
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
     streaming = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -332,6 +335,7 @@ async def test_a_progress_edit_its_records_defer_is_skipped_not_failed(tmp_path:
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
     records = FakeReplyRecords(progress_permissions=[ProgressPermission.DEFER, ProgressPermission.SEND])
     streaming = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -646,6 +650,7 @@ class TestStreamingBehavior:
         # Create streaming response
         config = self.config
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=config,
             runtime_paths=runtime_paths_for(config),
@@ -712,6 +717,7 @@ class TestStreamingBehavior:
 
         mock_edit = AsyncMock(side_effect=delivered_edit)
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", "$thread_123", "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -752,6 +758,7 @@ class TestStreamingBehavior:
         """Skipping an oversized in-progress edit should still unblock capture waiters."""
         mock_client = _make_matrix_client_mock()
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", "$thread_123", "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -778,6 +785,7 @@ class TestStreamingBehavior:
     def test_streaming_update_interval_starts_fast_then_slows(self) -> None:
         """Test progressive throttling: frequent edits first, slower later."""
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -801,6 +809,7 @@ class TestStreamingBehavior:
     def test_streaming_char_threshold_starts_small_then_grows(self) -> None:
         """Character trigger should ramp from a low threshold to steady-state."""
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -824,6 +833,7 @@ class TestStreamingBehavior:
     def test_replacement_streaming_tracks_chars_since_last_update(self) -> None:
         """Replacement streams should still advance char-trigger counters."""
         streaming = ReplacementStreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -839,6 +849,7 @@ class TestStreamingBehavior:
     def test_stream_started_at_not_set_before_first_send(self) -> None:
         """Test that stream_started_at is None until first _throttled_send."""
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -932,6 +943,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -957,6 +969,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -985,6 +998,7 @@ class TestStreamingBehavior:
             mock_client.room_send.return_value = mock_response
 
             streaming = StreamingResponse(
+                provenance=UNRESTRICTED_OUTPUT,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
                 config=self.config,
                 runtime_paths=runtime_paths_for(self.config),
@@ -1035,6 +1049,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1091,6 +1106,7 @@ class TestStreamingBehavior:
         mock_client.room_send.side_effect = slow_room_send
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1153,6 +1169,7 @@ class TestStreamingBehavior:
         mock_client.room_send.side_effect = slow_room_send
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1221,6 +1238,7 @@ class TestStreamingBehavior:
         mock_client.room_send.side_effect = slow_room_send
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1288,6 +1306,7 @@ class TestStreamingBehavior:
         mock_client.room_send.side_effect = room_send
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1344,6 +1363,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1421,6 +1441,7 @@ class TestStreamingBehavior:
         mock_client.room_send.side_effect = slow_room_send
 
         streaming = streaming_cls(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1472,6 +1493,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1528,6 +1550,7 @@ class TestStreamingBehavior:
         mock_client.room_send.side_effect = room_send
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1573,6 +1596,7 @@ class TestStreamingBehavior:
         """A long gap before the next text chunk should trigger an idle flush on that text event."""
         mock_client = _make_matrix_client_mock()
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1612,6 +1636,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1650,6 +1675,7 @@ class TestStreamingBehavior:
         """A stream that outruns every edit's round trip still gets throttled edits, not one per delta."""
         mock_client = _make_matrix_client_mock()
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1693,6 +1719,7 @@ class TestStreamingBehavior:
         mock_client = _make_matrix_client_mock()
         first_send_landed = asyncio.Event()
         streaming = ReplacementStreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1754,6 +1781,7 @@ class TestStreamingBehavior:
 
         mock_client.room_send.side_effect = room_send
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1805,6 +1833,7 @@ class TestStreamingBehavior:
         """A tool-trace change with no new text, made while an edit is in flight, leaves no characters pending."""
         mock_client = _make_matrix_client_mock()
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1851,6 +1880,7 @@ class TestStreamingBehavior:
         mock_client.room_send.side_effect = room_send
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1910,6 +1940,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$boundary_refresh_start"
         mock_client.room_send.return_value = mock_response
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1932,6 +1963,7 @@ class TestStreamingBehavior:
         """An idle flush should reset the idle baseline before the next small chunk arrives."""
         mock_client = _make_matrix_client_mock()
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1967,6 +1999,7 @@ class TestStreamingBehavior:
         """Small inter-delta gaps should not inflate edit cadence via the idle trigger."""
         mock_client = _make_matrix_client_mock()
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -1996,6 +2029,7 @@ class TestStreamingBehavior:
         """A single buffered chunk should flush once the idle gap exceeds max_idle."""
         mock_client = _make_matrix_client_mock()
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -2036,6 +2070,7 @@ class TestStreamingBehavior:
             return DeliveredMatrixEvent(event_id="$final", content_sent=dict(content))
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -2086,6 +2121,7 @@ class TestStreamingBehavior:
         """Idle-triggered edits should still respect the anti-spam minimum interval floor."""
         mock_client = _make_matrix_client_mock()
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -2121,6 +2157,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -2147,6 +2184,7 @@ class TestStreamingBehavior:
         mock_client = _make_matrix_client_mock()
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -2187,6 +2225,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -2217,6 +2256,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -2252,6 +2292,7 @@ class TestStreamingBehavior:
         )
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -2295,6 +2336,7 @@ class TestStreamingBehavior:
         records = FakeReplyRecords(edit=mock_edit)
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -2333,6 +2375,7 @@ class TestStreamingBehavior:
 
         with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
             outcome = await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
                 config=self.config,
@@ -2455,6 +2498,7 @@ class TestStreamingBehavior:
             return DeliveredMatrixEvent(event_id="$stream_1", content_sent=dict(content))
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=target,
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -2633,6 +2677,7 @@ class TestStreamingBehavior:
         # Create streaming response
         config = self.config
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=config,
             runtime_paths=runtime_paths_for(config),
@@ -2682,6 +2727,7 @@ class TestStreamingBehavior:
 
         async def run_stream() -> None:
             await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
                 config=self.config,
@@ -2732,6 +2778,7 @@ class TestStreamingBehavior:
             pytest.raises(asyncio.CancelledError),
         ):
             await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
                 config=self.config,
@@ -2761,6 +2808,7 @@ class TestStreamingBehavior:
             pytest.raises(asyncio.CancelledError),
         ):
             await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
                 config=self.config,
@@ -2813,6 +2861,7 @@ class TestStreamingBehavior:
             pytest.raises(StreamingDeliveryError, match=error_text) as exc_info,
         ):
             await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
                 config=self.config,
@@ -2867,6 +2916,7 @@ class TestStreamingBehavior:
             pytest.raises(StreamingDeliveryError, match="edit blew up") as exc_info,
         ):
             await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
                 config=self.config,
@@ -2926,6 +2976,7 @@ class TestStreamingBehavior:
             pytest.raises(StreamingDeliveryError, match="edit blew up"),
         ):
             await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
                 config=self.config,
@@ -2973,6 +3024,7 @@ class TestStreamingBehavior:
             patch("mindroom.streaming._drain_worker_progress_events", new=lingering_drain),
         ):
             outcome = await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
                 config=self.config,
@@ -3032,6 +3084,7 @@ class TestStreamingBehavior:
             pytest.raises(StreamingDeliveryError, match="edit blew up") as exc_info,
         ):
             await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
                 config=self.config,
@@ -3079,6 +3132,7 @@ class TestStreamingBehavior:
             pytest.raises(StreamingDeliveryError, match="late edit blew up") as exc_info,
         ):
             await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
                 config=self.config,
@@ -3118,6 +3172,7 @@ class TestStreamingBehavior:
         records = FakeReplyRecords(edit=record_edit)
         with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
             outcome = await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
                 config=self.config,
@@ -3176,6 +3231,7 @@ class TestStreamingBehavior:
         records = FakeReplyRecords(edit=record_edit)
         with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
             outcome = await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
                 config=self.config,
@@ -3218,6 +3274,7 @@ class TestStreamingBehavior:
             visible.append(body)
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -3283,6 +3340,7 @@ class TestStreamingBehavior:
         client = _make_matrix_client_mock()
         records = FakeReplyRecords()
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -3301,6 +3359,7 @@ class TestStreamingBehavior:
         """Merged requests must retain the oldest unsent delta so idle flush still fires."""
         mock_client = _make_matrix_client_mock()
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -3342,6 +3401,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = ReplacementStreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -3418,6 +3478,7 @@ class TestStreamingBehavior:
 
         async def run_stream() -> None:
             await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
                 config=self.config,
@@ -3490,6 +3551,7 @@ class TestStreamingBehavior:
             pytest.raises(ResponsePausedForApproval) as raised_pause,
         ):
             await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
                 config=self.config,
@@ -3556,6 +3618,7 @@ class TestStreamingBehavior:
 
         with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
             await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
                 config=self.config,
@@ -3619,6 +3682,7 @@ class TestStreamingBehavior:
 
         with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
             await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=_make_matrix_client_mock(),
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
                 config=self.config,
@@ -3640,6 +3704,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -3732,6 +3797,7 @@ class TestStreamingBehavior:
             yield "x" * 300
 
         outcome = await send_streaming_response(
+            provenance=UNRESTRICTED_OUTPUT,
             client=mock_client,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -3754,6 +3820,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -3791,6 +3858,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -3833,6 +3901,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -3943,6 +4012,7 @@ class TestStreamingBehavior:
             if terminal_kind == "cancel":
                 with pytest.raises(asyncio.CancelledError):
                     await send_streaming_response(
+                        provenance=UNRESTRICTED_OUTPUT,
                         client=mock_client,
                         target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
                         config=self.config,
@@ -3954,6 +4024,7 @@ class TestStreamingBehavior:
                     )
             else:
                 await send_streaming_response(
+                    provenance=UNRESTRICTED_OUTPUT,
                     client=mock_client,
                     target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
                     config=self.config,
@@ -4046,6 +4117,7 @@ class TestStreamingBehavior:
             pytest.raises(StreamingDeliveryError, match="worker failed"),
         ):
             await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
                 config=self.config,
@@ -4074,6 +4146,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -4113,6 +4186,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -4147,6 +4221,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -4194,6 +4269,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -4232,6 +4308,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -4279,6 +4356,7 @@ class TestStreamingBehavior:
         mock_client.room_send.return_value = mock_response
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -4342,6 +4420,7 @@ class TestStreamingBehavior:
         mock_client.room_send.side_effect = room_send
 
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
@@ -4443,6 +4522,7 @@ class TestStreamingConfig:
                 captured.append(self)
 
         outcome = await send_streaming_response(
+            provenance=UNRESTRICTED_OUTPUT,
             client=mock_client,
             target=MessageTarget.resolve("!r:localhost", None, "$orig", room_mode=True),
             config=config,
@@ -4513,6 +4593,7 @@ class TestTerminalEditDurability:
         records = FakeReplyRecords(edit=AsyncMock(return_value=delivered))
         config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$root"),
             config=config,
             runtime_paths=runtime_paths_for(config),
@@ -4550,6 +4631,7 @@ class TestStreamTransportStopsWithItsMembership:
         """Return one stream already showing a message, under a live or ended membership."""
         config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$root"),
             config=config,
             runtime_paths=runtime_paths_for(config),
@@ -4641,6 +4723,7 @@ async def test_the_final_transform_shapes_the_terminal_payload_not_a_later_edit(
 
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
     streaming = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -4672,6 +4755,7 @@ async def test_a_progressive_payload_is_never_transformed(tmp_path: Path) -> Non
 
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
     streaming = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -4707,6 +4791,7 @@ async def test_a_failing_final_transform_still_delivers_the_streamed_answer(tmp_
 
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
     streaming = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -4884,6 +4969,7 @@ async def test_tool_markers_strip_to_clean_wire_body_without_blank_lines(
             yield chunk
 
     streaming = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
         runtime_paths=paths,
@@ -4920,6 +5006,7 @@ async def test_tool_markers_strip_to_clean_wire_body_without_blank_lines(
     assert tool_markers_in_text(collected_wire) == collected_content
 
     hidden = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
         runtime_paths=paths,
@@ -4936,6 +5023,7 @@ async def test_prose_boundary_is_preserved_in_streamed_and_collected_replies(tmp
     """A model-request boundary starts one new paragraph even if its first delta is only newlines."""
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
     streaming = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -4959,6 +5047,7 @@ async def test_tool_marker_edge_cases_hidden_progress_replacement_and_teams(tmp_
 
     # 1. Leading hidden ToolStarted marks progress while accumulated_text stays empty.
     hidden = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
         runtime_paths=paths,
@@ -4990,6 +5079,7 @@ async def test_tool_marker_edge_cases_hidden_progress_replacement_and_teams(tmp_
     # 3. Replacement-mode snapshot quoting a pending marker inline still appends and completes the real marker line.
     inline_sentence = "What does 🔧 `read` [1] ⏳ mean?"
     replacement = ReplacementStreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
         runtime_paths=paths,
@@ -5058,6 +5148,7 @@ async def test_marker_shaped_prose_joins_as_plain_text_however_its_deltas_split(
     """With no tool event between them, deltas that look like a marker join as they came, in every kind of reply."""
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
     streaming = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -5109,6 +5200,7 @@ async def test_a_replacement_snapshot_holds_its_pending_call_as_one_marker_parag
     """A snapshot that only quotes its pending call's marker gets the call's own, which alone the completion marks."""
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
     replacement = ReplacementStreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -5130,6 +5222,7 @@ def test_newlines_dropped_after_a_tool_call_do_not_count_as_received_text(tmp_pa
     """Only appended characters count toward the next edit; an empty append still marks a presentation change."""
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
     streaming = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -5166,6 +5259,7 @@ async def test_streaming_tool_calls_only_progress_edit_sends_thinking_placeholde
 
     pending_call = ToolExecution(tool_call_id="call-2", tool_name="shell", tool_args={"cmd": "pwd"}).call
     streaming = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
         runtime_paths=paths,

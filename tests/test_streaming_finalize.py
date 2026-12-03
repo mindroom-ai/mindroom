@@ -31,6 +31,7 @@ from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolStart
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import (
@@ -103,6 +104,7 @@ async def _empty_stream() -> AsyncIterator[str]:
 
 def _streaming_response(config: Config, records: FakeReplyRecords | None = None) -> StreamingResponse:
     return StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$reply"),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -397,6 +399,7 @@ async def test_transport_empty_adopted_placeholder_keeps_committed_placeholder(
 
     with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
         outcome = await send_streaming_response(
+            provenance=UNRESTRICTED_OUTPUT,
             client=client,
             target=MessageTarget.resolve("!room:localhost", None, "$reply", room_mode=True),
             config=config,
@@ -596,6 +599,7 @@ async def test_transport_final_event_only_body_uses_canonical_final_candidate(tm
 
     with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
         outcome = await send_streaming_response(
+            provenance=UNRESTRICTED_OUTPUT,
             client=client,
             target=MessageTarget.resolve("!room:localhost", None, "$reply", room_mode=True),
             config=config,
@@ -638,6 +642,7 @@ async def test_run_completed_content_does_not_rewrite_visible_stream_text(tmp_pa
 
     with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
         outcome = await send_streaming_response(
+            provenance=UNRESTRICTED_OUTPUT,
             client=client,
             target=MessageTarget.resolve("!room:localhost", None, "$reply", room_mode=True),
             config=config,
@@ -688,6 +693,7 @@ async def test_streamed_interactive_final_reply_registers_reactions_on_root_even
 
     with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_stream_edit)):
         stream_outcome = await send_streaming_response(
+            provenance=UNRESTRICTED_OUTPUT,
             client=client,
             target=target,
             config=config,
@@ -799,6 +805,7 @@ async def test_streamed_interactive_metadata_survives_unparseable_canonical_fina
     edit = AsyncMock(return_value=DeliveredMatrixEvent("$edit", {}))
     with patch("mindroom.streaming.edit_message_result", new=edit):
         stream_outcome = await send_streaming_response(
+            provenance=UNRESTRICTED_OUTPUT,
             client=client,
             target=target,
             config=config,

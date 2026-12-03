@@ -55,9 +55,12 @@ def test_stamp_replaces_spoofed_metadata_without_mutating_input(provenance: Turn
 def test_reaction_is_not_stamped() -> None:
     """Unencrypted reactions do not carry the provenance of the sender's turn."""
     content = {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$root", "key": "👍"}}
-    result = stamped(content, TurnOutput(_POLICY, "@asker:example.org"), event_type="m.reaction")
+    spoof = {TURN_RESTRICTIONS_KEY: {"denied": []}, ACTING_REQUESTER_KEY: "@spoof:example.org"}
+    content["m.new_content"] = {"body": "nested"}
+    inbound = {**content, **spoof, "m.new_content": {**content["m.new_content"], **spoof}}
+    result = stamped(inbound, TurnOutput(_POLICY, "@asker:example.org"), event_type="m.reaction")
     assert result == content
-    assert result is not content
+    assert TURN_RESTRICTIONS_KEY in inbound["m.new_content"]
 
 
 @pytest.mark.asyncio

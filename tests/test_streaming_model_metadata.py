@@ -53,6 +53,7 @@ from mindroom.llm.errors import STREAM_STALLED, ProviderUnavailable
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.providers.identity import model_identity
 from mindroom.reply_presentation import (
@@ -287,6 +288,7 @@ async def test_streaming_initial_send_progress_switch_and_final_settled_metadata
         config,
         runtime_paths_for(config),
         chunks(),
+        provenance=UNRESTRICTED_OUTPUT,
         extra_content=run_metadata_content,
         active_model=lambda: active_model[0],
         **records.hooks(),
@@ -354,6 +356,7 @@ async def test_streaming_final_snapshots_read_only_metadata_and_stamps_terminal_
             config,
             runtime_paths_for(config),
             chunks(),
+            provenance=UNRESTRICTED_OUTPUT,
             extra_content=MappingProxyType(extra_content),
             active_model=lambda: model,
             **records.hooks(),
@@ -1706,6 +1709,7 @@ async def test_streaming_response_failed_reply_chunk_sets_error_ai_run_status(
         config,
         runtime_paths_for(config),
         chunks(),
+        provenance=UNRESTRICTED_OUTPUT,
         extra_content=run_metadata_content,
         active_model=(lambda: model) if with_model else None,
         **records.hooks(),
@@ -1810,6 +1814,7 @@ async def test_streaming_response_failed_reply_without_extra_content_populates_a
         config,
         runtime_paths_for(config),
         chunks(),
+        provenance=UNRESTRICTED_OUTPUT,
         extra_content=None,
         active_model=lambda: model,
         **records.hooks(),
@@ -1866,6 +1871,7 @@ async def test_streaming_response_empty_failed_reply_omits_error_fallback(tmp_pa
         config,
         runtime_paths_for(config),
         chunks(),
+        provenance=UNRESTRICTED_OUTPUT,
         extra_content=None,
         active_model=lambda: model,
         **records.hooks(),

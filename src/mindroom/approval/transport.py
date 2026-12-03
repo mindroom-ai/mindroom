@@ -28,10 +28,9 @@ from mindroom.matrix.large_messages import (
     upload_json_sidecar,
 )
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content, build_thread_relation
-from mindroom.matrix.provenance import FrozenContent, TurnOutput
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent
 from mindroom.matrix.room_history_reads import find_outbox_delivery_event_id_via_room_messages
 from mindroom.matrix_identifiers import storable_text
-from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -401,7 +400,7 @@ class ApprovalMatrixTransport:
             room_id,
             "m.room.message",
             content,
-            provenance=TurnOutput(UNRESTRICTED),
+            provenance=UNRESTRICTED_OUTPUT,
             operation="send_approval_notice",
         )
         return isinstance(response, nio.RoomSendResponse)

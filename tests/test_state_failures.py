@@ -15,6 +15,7 @@ from mindroom.matrix.client_delivery import send_message_outcome
 from mindroom.matrix.client_room_admin import get_joined_rooms
 from mindroom.matrix.client_session import MindRoomAsyncClient, _MatrixTransportShutdownError
 from mindroom.matrix.large_messages import upload_json_sidecar
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.message_target import MessageTarget
@@ -200,6 +201,7 @@ async def test_shutdown_fenced_delivery_exception_and_non_final_stream_edit_log_
     runtime_paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(Config(), runtime_paths)
     stream = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve(_ROOM_ID, None, "$src"),
         config=config,
         runtime_paths=runtime_paths,

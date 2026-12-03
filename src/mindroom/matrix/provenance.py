@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NewType
 
 from mindroom.constants import ACTING_REQUESTER_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from mindroom.matrix.source_provenance import TurnSource
@@ -27,6 +28,8 @@ class TurnOutput:
         object.__setattr__(self, "restrictions", self.restrictions.derived())
 
 
+UNRESTRICTED_OUTPUT = TurnOutput(UNRESTRICTED)
+
 type OutboundProvenance = TurnOutput | TurnSource
 FrozenContent = NewType("FrozenContent", dict[str, Any])
 
@@ -39,17 +42,19 @@ def stamped(
 ) -> dict[str, Any]:
     """Replace caller-supplied provenance on a payload and its replacement, if any."""
     result = dict(content)
-    if event_type == "m.reaction":
-        return result
     layers = [result]
     if isinstance(replacement := result.get("m.new_content"), Mapping):
         result["m.new_content"] = inner = dict(replacement)
         layers.append(inner)
+    restrictions = None if event_type == "m.reaction" else provenance.restrictions.to_dict()
+    acting_requester = (
+        provenance.acting_requester if event_type != "m.reaction" and isinstance(provenance, TurnOutput) else None
+    )
     for layer in layers:
         for key in PROVENANCE_CONTENT_KEYS:
             layer.pop(key, None)
-        if (restrictions := provenance.restrictions.to_dict()) is not None:
+        if restrictions is not None:
             layer[TURN_RESTRICTIONS_KEY] = restrictions
-        if isinstance(provenance, TurnOutput) and provenance.acting_requester:
-            layer[ACTING_REQUESTER_KEY] = provenance.acting_requester
+        if acting_requester:
+            layer[ACTING_REQUESTER_KEY] = acting_requester
     return result

@@ -36,6 +36,7 @@ from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
@@ -171,6 +172,7 @@ def _streaming_response(
 ) -> StreamingResponse:
     """Construct a streaming response with the explicit runtime bound to the test config."""
     return StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve(room_id, thread_id, reply_to_event_id, room_mode=room_mode),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -1501,6 +1503,7 @@ class TestSendStreamingResponseRoomMode:
                 config,
                 runtime_paths_for(config),
                 empty_stream(),
+                provenance=UNRESTRICTED_OUTPUT,
                 **FakeReplyRecords(send=mock_send, edit=mock_edit).hooks(),
             )
 

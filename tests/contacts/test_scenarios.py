@@ -21,7 +21,8 @@ from mindroom.bot_room_lifecycle import BotRoomLifecycle
 from mindroom.constants import SKIP_MENTIONS_KEY
 from mindroom.contacts import flow
 from mindroom.contacts.store import contact_room_ids
-from mindroom.hooks.sender import build_hook_message_sender
+from mindroom.hooks.sender import send_hook_message
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
@@ -209,7 +210,8 @@ def _world(tmp_path: Path) -> _World:
         bot = world.runtime.bots[name]
         bot.client = client
         bot.change_local_membership = AsyncMock(side_effect=partial(world.server.membership, account))
-        bot.hook_context.send_message = build_hook_message_sender(
+        bot.hook_context.send_message = partial(
+            send_hook_message,
             client,
             config,
             paths,
@@ -301,7 +303,7 @@ async def test_a_declined_retry_is_answered_in_the_thread_that_retried(tmp_path:
     record = await _ask(world, SECOND_THREAD)
 
     bob = _context(world.config, world.paths, "mind_bob", CO_OWNER, world.runtime)
-    await flow.decline_contact(flow.tool_actor(bob, "mind_bob"), record.id)
+    await flow.decline_contact(flow.tool_actor(bob, "mind_bob"), record.id, provenance=SYSTEM_OUTPUT)
 
     [(_room_id, notice)] = _answers(world)
     assert notice.content["body"].startswith(f"{CO_OWNER} declined contact {record.id}")
@@ -457,7 +459,7 @@ async def test_an_owner_accepts_and_removes_a_contact_on_the_connections_page(tm
     record = await _ask(world)
     bob = _portal(world.config, world.paths, world.runtime, CO_OWNER)
 
-    accepted = await flow.accept_contact(bob, record.id, rules=None, tools=None)
+    accepted = await flow.accept_contact(bob, record.id, rules=None, tools=None, provenance=SYSTEM_OUTPUT)
     assert accepted.room_id is not None
     room = world.server.rooms[accepted.room_id]
     assert room.members == {_account(world.paths, "mind_alice"), _account(world.paths, "mind_bob")}

@@ -66,6 +66,7 @@ from mindroom.llm.media import Audio
 from mindroom.logging_config import get_logger
 from mindroom.matrix.guarded_rooms import guarded_room, send_refused
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
@@ -1107,7 +1108,12 @@ async def test_acceptance_kickoff_gives_only_its_room_to_the_dispatched_model(
         room.add_member(member, member, None)
 
     bot.client.rooms[OTHER_ROOM] = room
-    await announce_acceptance(ContactActor(OWNER, None, config, paths, lambda _name: bot), record, "mind_alice")
+    await announce_acceptance(
+        ContactActor(OWNER, None, config, paths, lambda _name: bot),
+        record,
+        "mind_alice",
+        provenance=SYSTEM_OUTPUT,
+    )
 
     [kickoff] = bot.client.room_send.await_args_list
     content = kickoff.kwargs["content"]

@@ -82,7 +82,7 @@ from mindroom.matrix.large_messages import (
 )
 from mindroom.matrix.mentions import room_message_formatter
 from mindroom.matrix.message_builder import build_message_content, build_reaction_content
-from mindroom.matrix.provenance import FrozenContent, TurnOutput, stamped
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent, TurnOutput, stamped
 from mindroom.matrix.room_history_reads import (
     find_outbox_delivery_event_id_via_room_messages,
     find_route_event_id_via_room_messages,
@@ -140,7 +140,6 @@ from mindroom.streaming import (
     stream_progress_edits,
 )
 from mindroom.tool_system.events import tool_markers_in_text
-from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
@@ -689,7 +688,7 @@ class DeliveryGateway:
             room_id,
             "m.reaction",
             build_reaction_content(event_id, key),
-            provenance=TurnOutput(UNRESTRICTED),
+            provenance=UNRESTRICTED_OUTPUT,
             transaction_id=transaction_id,
             operation=f"{kind}_reaction",
         )
@@ -1178,7 +1177,20 @@ class DeliveryGateway:
                 write.handle.note_reply(reply)
         # Every row shows on the reply's original event, including a late-bound edit.
         event_id = delivery.event_id if reply is None or reply.event_id is None else reply.event_id
-        return DeliveredMatrixEvent(event_id=event_id, content_sent=content)
+        assert delivery.enqueue is not None
+        assert delivery.enqueue.delivery_id is not None
+        assert delivery.enqueue.stage is not None
+        if prepared.response_intent is None:
+            assert prepared.payload is not None
+            captured = dict(prepared.payload)
+        else:
+            captured = cast("_ResponseIntent", prepared.response_intent)["content"]
+        return await self._acknowledged_delivery(
+            delivery.enqueue.delivery_id,
+            delivery.enqueue.stage,
+            event_id,
+            captured,
+        )
 
     async def _acknowledge_reply_compactions(self, recorder: ReplyCompactions, row: ReplyRowEnqueue) -> None:
         """Consume entries only from the actual frozen row, not the regenerated payload of a retry."""
@@ -2165,7 +2177,7 @@ class DeliveryGateway:
             self._ready_client(),
             target.room_id,
             content,
-            provenance=TurnOutput(UNRESTRICTED),
+            provenance=UNRESTRICTED_OUTPUT,
         )
         delivered = outcome if isinstance(outcome, DeliveredMatrixEvent) else None
         if delivered is not None:
@@ -2261,7 +2273,7 @@ class DeliveryGateway:
             event_id,
             content,
             body,
-            provenance=TurnOutput(UNRESTRICTED),
+            provenance=UNRESTRICTED_OUTPUT,
         )
         delivered = outcome if isinstance(outcome, DeliveredMatrixEvent) else None
         if delivered is not None:

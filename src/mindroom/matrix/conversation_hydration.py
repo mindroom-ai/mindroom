@@ -72,6 +72,7 @@ from mindroom.event_journal import (
 from mindroom.event_journal.projection import is_newer_revision
 from mindroom.event_journal.reads import PAGE_CONTENT_BUDGET_BYTES
 from mindroom.logging_config import get_logger
+from mindroom.matrix.event_types import is_timeline_event
 from mindroom.matrix.legacy_media_edits import readable_legacy_file_edit
 from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar, without_sidecar_reference
@@ -261,6 +262,8 @@ def readable_event(
 
     ``unreadable``, when given, records each event that stayed unreadable.
     """
+    if isinstance(event, nio.MegolmEvent) and not is_timeline_event(event.source):
+        return None
     if isinstance(event, nio.MegolmEvent) and client.olm is not None and event.sender_key and event.session_id:
         with contextlib.suppress(nio.EncryptionError):
             event = client.decrypt_event(event)
@@ -289,6 +292,8 @@ def _projected_from_event(room_id: str, event: nio.Event, *, self_sender: str) -
     live admission, because a cold read fetches the whole relation tree and
     would otherwise reinstall every progress edit the live path just declined.
     """
+    if not is_timeline_event(event.source):
+        return None
     content = event.source.get("content")
     content = content if isinstance(content, dict) else {}
     if has_agent_username(event.sender):

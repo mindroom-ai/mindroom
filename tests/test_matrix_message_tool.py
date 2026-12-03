@@ -2661,6 +2661,8 @@ async def test_matrix_message_send_new_thread_with_title_pins_summary(
     """new_thread=True with title pins an initial manual thread summary and advances baselines."""
     tool = MatrixMessageTools()
     ctx = _make_context(thread_id="$ctx-thread:localhost")
+    scope = GitHubPRScope("github", ctx.requester_id, ctx.agent_name, ctx.room_id, "$root", "1" * 64)
+    ctx = replace(ctx, turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope))
     sent_events = ["$root_evt", "$title_evt"]
     ctx.client.room_send = AsyncMock(
         side_effect=[nio.RoomSendResponse(event_id, ctx.room_id) for event_id in sent_events],
@@ -2685,6 +2687,8 @@ async def test_matrix_message_send_new_thread_with_title_pins_summary(
     assert payload["title_event_id"] == "$title_evt"
     assert thread_summary_baselines.count(ctx.room_id, "$root_evt") == 1
     assert ctx.client.room_send.await_count == 2
+    for sent in ctx.client.room_send.await_args_list:
+        assert sent.kwargs["content"][TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
     notice_content = ctx.client.room_send.await_args_list[1].kwargs["content"]
     assert notice_content["msgtype"] == "m.notice"
     assert notice_content["body"] == "🚀 Deploy fix"

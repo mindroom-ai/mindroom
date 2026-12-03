@@ -100,7 +100,7 @@ def build_route_content(
     source_content: Mapping[str, Any],
     voice_transcripts: dict[str, str],
     max_bytes: int,
-    provenance: OutboundProvenance | None = None,
+    provenance: OutboundProvenance,
 ) -> dict[str, Any]:
     """Build the wire content, retaining any supplied revision and bounding the prompt and transcript sizes."""
     route = {"entity": entity, "event_ids": event_ids, "has_media": has_media}
@@ -114,7 +114,7 @@ def build_route_content(
     content |= {"body": body, ROUTE_PROMPT_STRUCTURED_KEY: prompt_is_structured}
     if ROUTE_REVISION_KEY in source_content:
         content[ROUTE_REVISION_KEY] = source_content[ROUTE_REVISION_KEY]
-    sized = content if provenance is None else stamped(content, provenance, event_type=ROUTE_EVENT_TYPE)
+    sized = stamped(content, provenance, event_type=ROUTE_EVENT_TYPE)
     if len(json.dumps(sized, ensure_ascii=False, separators=(",", ":")).encode()) > max_bytes:
         content |= {"body": ROUTE_TOO_LARGE_NOTICE, ROUTE_TOO_LARGE_KEY: True}
     return content

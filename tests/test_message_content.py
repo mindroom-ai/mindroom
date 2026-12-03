@@ -12,10 +12,12 @@ import mindroom.matrix.message_content as message_content_module
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import (
+    ACTING_REQUESTER_KEY,
     AGENT_AUTHORED_KEY,
     ROUTE_REVISION_KEY,
     STREAM_STATUS_KEY,
     STREAM_WARMUP_SUFFIX_KEY,
+    TURN_RESTRICTIONS_KEY,
     RuntimePaths,
 )
 from mindroom.entity_resolution import entity_identity_registry
@@ -143,6 +145,44 @@ async def test_sidecar_chain_has_a_bounded_download_budget() -> None:
     resolved = await resolve_event_source_content({"content": preview(0)}, client)
     assert client.download.await_count == 8
     assert holds_unresolved_sidecar(resolved["content"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("placement", ["none", "message", "outer-edit", "inner-edit", "both-edit"])
+async def test_sidecar_hydration_trusts_only_wire_provenance(placement: str) -> None:
+    """Reusing a sidecar cannot lose wire denials or give an event an old acting requester."""
+    denial = {"denied": ["slack:write"]}
+    forged = {ACTING_REQUESTER_KEY: "@forged:server", TURN_RESTRICTIONS_KEY: {"denied": []}}
+    full = {"msgtype": "m.text", "body": "full", **(forged if placement != "message" else {})}
+    preview = {
+        "msgtype": "m.file",
+        "body": "preview",
+        "url": "mxc://server/sidecar",
+        "io.mindroom.long_text": {"version": 2, "encoding": "matrix_event_content_json"},
+    }
+    expected: dict[str, object] = {}
+    if placement == "message":
+        # A raw plugin forwarded this unrestricted upload, and the client floored its wire preview only.
+        preview[TURN_RESTRICTIONS_KEY] = denial
+        expected = {TURN_RESTRICTIONS_KEY: denial}
+    elif placement.endswith("edit"):
+        relation = {"rel_type": "m.replace", "event_id": "$root"}
+        full = {**full, "m.relates_to": relation, "m.new_content": full}
+        preview = {"msgtype": "m.text", "body": "* preview", "m.relates_to": relation, "m.new_content": preview}
+        expected = {TURN_RESTRICTIONS_KEY: denial, ACTING_REQUESTER_KEY: "@real:server"}
+        if placement == "outer-edit":
+            preview.update(expected)
+        else:
+            preview["m.new_content"].update(expected)
+            if placement == "both-edit":
+                preview.update(forged)
+    client = _make_client()
+    client.download.return_value = nio.DownloadResponse(json.dumps(full).encode(), "application/json", None)
+    resolved = (await resolve_event_source_content({"content": preview}, client))["content"]
+    client.download.assert_awaited_once()
+    for layer in [resolved, resolved["m.new_content"]] if "m.new_content" in full else [resolved]:
+        assert layer["body"] == "full"
+        assert {key: layer[key] for key in forged if key in layer} == expected
 
 
 class TestResolvedMessageExtraction:

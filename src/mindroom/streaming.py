@@ -67,7 +67,6 @@ from mindroom.tool_system.events import (
     tool_markers_match_trace,
 )
 from mindroom.tool_system.runtime_context import worker_progress_pump_scope
-from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -83,8 +82,6 @@ if TYPE_CHECKING:
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.runtime_context import WorkerProgressEvent, WorkerProgressPump
-
-_UNRESTRICTED_OUTPUT = TurnOutput(UNRESTRICTED)
 
 logger = get_logger(__name__)
 
@@ -648,7 +645,7 @@ class StreamingResponse:
     show_tool_calls: bool = True  # When False, omit inline tool call text and tool-trace metadata
     tool_trace: list[ToolTraceEntry] = field(default_factory=list)
     presentation_state: dict[str, object] | None = None
-    provenance: TurnOutput = field(default=_UNRESTRICTED_OUTPUT, kw_only=True)
+    provenance: TurnOutput = field(kw_only=True)
     extra_content: Mapping[str, Any] | None = None
     interactive_creator_agent: str | None = None
     interactive_source_event_id: str | None = None
@@ -2590,7 +2587,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     existing_event_id: str | None = None,
     adopt_existing_placeholder: bool = False,
     show_tool_calls: bool = True,
-    provenance: TurnOutput = _UNRESTRICTED_OUTPUT,
+    provenance: TurnOutput,
     extra_content: Mapping[str, Any] | None = None,
     tool_trace_collector: list[ToolTraceEntry] | None = None,
     compactions: ReplyCompactions | None = None,
@@ -2784,7 +2781,7 @@ async def stream_progress_edits(
     show_tool_calls: bool,
     progress_write_ahead: ProgressWriteAhead,
     progress_delivered: ProgressDelivered,
-    provenance: TurnOutput = _UNRESTRICTED_OUTPUT,
+    provenance: TurnOutput,
     extra_content: dict[str, Any] | None = None,
     active_model: Callable[[], Mapping[str, str] | None] | None = None,
     ai_run_progress: ReplyAiRunProgress | None = None,

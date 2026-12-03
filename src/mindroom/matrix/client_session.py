@@ -27,7 +27,7 @@ from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tls_trust import verifying_ssl_context
 from mindroom.tool_system.context_scope import get_tool_runtime_context
-from mindroom.turn_restrictions import TurnRestrictions, parse_turn_restrictions
+from mindroom.turn_restrictions import TurnRestrictions, turn_restrictions_from_trusted_content
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator
@@ -123,16 +123,20 @@ def _apply_turn_restriction_floor(content: Mapping[Any, Any], floor: TurnRestric
     result = dict(content)
     inner = content.get("m.new_content")
     replacement = dict(inner) if isinstance(inner, Mapping) else None
-    restrictions = TurnRestrictions.combine(
-        (
-            floor.derived(),
-            parse_turn_restrictions(content.get(TURN_RESTRICTIONS_KEY)),
-            parse_turn_restrictions(replacement.get(TURN_RESTRICTIONS_KEY)) if replacement is not None else None,
-        ),
+    restrictions = (
+        TurnRestrictions.combine(
+            (
+                floor,
+                turn_restrictions_from_trusted_content(content),
+                turn_restrictions_from_trusted_content(replacement) if replacement is not None else None,
+            ),
+        )
+        .derived()
+        .to_dict()
     )
-    result[TURN_RESTRICTIONS_KEY] = restrictions.to_dict()
+    result[TURN_RESTRICTIONS_KEY] = restrictions
     if replacement is not None:
-        replacement[TURN_RESTRICTIONS_KEY] = restrictions.to_dict()
+        replacement[TURN_RESTRICTIONS_KEY] = restrictions
         result["m.new_content"] = replacement
     return result
 

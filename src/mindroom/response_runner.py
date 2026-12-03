@@ -69,7 +69,7 @@ from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_c
 from mindroom.llm.messages import EMPTY_META, MessageMeta
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.presence import should_use_streaming
-from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, TurnOutput
 from mindroom.matrix.thread_forks import fork_parent_scopes
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
@@ -170,7 +170,7 @@ from mindroom.turn_model import (
 from mindroom.turn_origin import SenderKind, TurnIntent
 from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
 from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError
-from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions
+from mindroom.turn_restrictions import TurnRestrictions
 
 from .delivery_gateway import (
     FinalDeliveryRequest,
@@ -995,7 +995,7 @@ class ResponseRunner:
                         SendTextRequest(
                             target,
                             notice,
-                            provenance=TurnOutput(UNRESTRICTED),
+                            provenance=UNRESTRICTED_OUTPUT,
                             skip_mentions=True,
                             extra_content={"msgtype": "m.notice"},
                         ),

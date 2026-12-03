@@ -27,6 +27,7 @@ from structlog.testing import capture_logs
 from mindroom.constants import (
     ACTING_REQUESTER_KEY,
     CONFIG_CONFIRMATION_REACTION_KEY,
+    HOOK_SOURCE_KEY,
     STREAM_STATUS_KEY,
     TURN_RESTRICTIONS_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
@@ -47,6 +48,7 @@ from mindroom.matrix.client_session import (
     matrix_client_config,
 )
 from mindroom.matrix.large_messages import MatrixSidecarUploadError, prepare_large_message, upload_json_sidecar
+from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.matrix.provenance import FrozenContent, TurnOutput, stamped
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource
 from mindroom.tool_system.context_scope import tool_runtime_context
@@ -123,6 +125,33 @@ async def test_direct_tool_room_send_applies_a_derived_policy_floor(kind: str) -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("placement", ["legacy-message", "legacy-edit", "bound-source"])
+async def test_direct_room_send_floors_legacy_layers_and_drops_bound_exceptions(placement: str) -> None:
+    """Old watch denials survive forwarding; a raw caller can never forward a bound PR grant."""
+    client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")
+    content: dict[str, object] = {"body": "forwarded", "msgtype": "m.text"}
+    floor = _TOOL_POLICY.derived()
+    if placement == "legacy-message":
+        content[HOOK_SOURCE_KEY] = "slack-watch/older"
+    elif placement == "legacy-edit":
+        content["m.new_content"] = {**content, HOOK_SOURCE_KEY: "slack-watch/older"}
+    else:
+        content[TURN_RESTRICTIONS_KEY] = _TOOL_POLICY.to_dict()
+        floor = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    with (
+        patch.object(nio.AsyncClient, "room_send", return_value=nio.RoomSendResponse("$sent", _ROOM_ID)) as room_send,
+        tool_runtime_context(SimpleNamespace(turn_restrictions=floor)),
+    ):
+        await client.room_send(_ROOM_ID, "m.room.message", content)
+
+    delivered = room_send.await_args.args[2]
+    expected = {"denied": sorted([AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY])}
+    assert delivered[TURN_RESTRICTIONS_KEY] == expected
+    if placement == "legacy-edit":
+        assert delivered["m.new_content"][TURN_RESTRICTIONS_KEY] == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("pre_upgrade", [False, True])
 async def test_frozen_send_replays_original_provenance_inside_a_different_tool_turn(pre_upgrade: bool) -> None:
     """The plugin safety floor does not rewrite payloads already frozen under a transaction ID."""
@@ -170,6 +199,28 @@ async def test_publisher_keeps_oversized_preview_and_sidecar_provenance_consiste
     assert preview["body"] != sidecar["body"]
     for key in (TURN_RESTRICTIONS_KEY, ACTING_REQUESTER_KEY):
         assert preview[key] == sidecar[key]
+
+
+@pytest.mark.asyncio
+async def test_forwarded_sidecar_keeps_raw_plugin_floor_after_hydration() -> None:
+    """A reused unrestricted upload does not undo denials added to the forwarded preview."""
+    client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")
+    preview = {
+        "msgtype": "m.file",
+        "body": "preview",
+        "url": "mxc://example.org/old-sidecar",
+        "io.mindroom.long_text": {"version": 2, "encoding": "matrix_event_content_json"},
+    }
+    upload = json.dumps(_MESSAGE).encode()
+    with (
+        patch.object(nio.AsyncClient, "room_send", return_value=nio.RoomSendResponse("$sent", _ROOM_ID)) as room_send,
+        patch("mindroom.matrix.message_content.download_mxc_bytes", return_value=upload) as download,
+        tool_runtime_context(SimpleNamespace(turn_restrictions=_TOOL_POLICY)),
+    ):
+        await client.room_send(_ROOM_ID, "m.room.message", preview)
+        resolved = await resolve_event_source_content({"content": room_send.await_args.args[2]}, client)
+    download.assert_awaited_once()
+    assert resolved["content"] == {**_MESSAGE, TURN_RESTRICTIONS_KEY: _TOOL_POLICY.derived().to_dict()}
 
 
 @pytest.mark.asyncio

@@ -25,6 +25,7 @@ from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import LiveSendOutcome, frame_fits
 from mindroom.llm.events import ReasoningDelta, ReportedCall, TextDelta, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.streaming import (
     PROGRESS_PLACEHOLDER,
@@ -171,6 +172,7 @@ async def _run(
             config,
             runtime_paths_for(config),
             stream,
+            provenance=UNRESTRICTED_OUTPUT,
             existing_event_id=placeholder_event_id or existing_answer_event_id,
             adopt_existing_placeholder=placeholder_event_id is not None,
             show_tool_calls=show_tool_calls,
@@ -673,6 +675,7 @@ def test_a_compaction_change_is_never_uncommitted_presentation(tmp_path: Path) -
     recorder = ReplyCompactions()
     config = _config(tmp_path)
     streaming = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve(_ROOM_ID, None, "$question"),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -980,6 +983,7 @@ async def test_a_continued_reply_shows_a_running_calls_output_in_frames(tmp_path
             MessageTarget.resolve(_ROOM_ID, None, "$question"),
             config,
             runtime_paths_for(config),
+            provenance=UNRESTRICTED_OUTPUT,
             event_id="$answer",
             show_tool_calls=True,
             **FakeReplyRecords().progress_hooks(),
@@ -1342,6 +1346,7 @@ async def test_a_terminal_update_cancelled_before_it_is_recorded_keeps_what_fram
                 config,
                 runtime_paths_for(config),
                 _stream("Hello", 0.05, " world", 0.05),
+                provenance=UNRESTRICTED_OUTPUT,
                 final_text_transform=transform,
                 **records.hooks(),
             ),
@@ -1448,6 +1453,7 @@ async def test_a_continued_reply_left_early_keeps_what_frames_showed(
             MessageTarget.resolve(_ROOM_ID, None, "$question"),
             config,
             runtime_paths_for(config),
+            provenance=UNRESTRICTED_OUTPUT,
             event_id="$answer",
             show_tool_calls=True,
             **records.progress_hooks(),
@@ -1494,6 +1500,7 @@ async def test_frames_are_recorded_only_after_the_edit_in_flight_landed(tmp_path
             MessageTarget.resolve(_ROOM_ID, None, "$question"),
             config,
             runtime_paths_for(config),
+            provenance=UNRESTRICTED_OUTPUT,
             event_id="$answer",
             show_tool_calls=True,
             **records.progress_hooks(),
@@ -1557,6 +1564,7 @@ def test_sync_live_tools_cache_key_tracks_started_at(tmp_path: Path) -> None:
     config = _config(tmp_path)
     records = _records()
     streaming = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve(_ROOM_ID, None, "$question"),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -1580,6 +1588,7 @@ def test_sync_live_tools_guards_reused_call_id_progress_to_running_entry(tmp_pat
     """A running call's progress never attaches to an earlier completed trace row with the same call ID."""
     config = _config(tmp_path)
     streaming = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve(_ROOM_ID, None, "$question"),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -1609,6 +1618,7 @@ async def test_structured_started_at_update_reaches_live_frames_without_durable_
     """Adding `started_at` to a tracked running entry updates live frames without triggering a durable edit."""
     config = _config(tmp_path)
     streaming = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve(_ROOM_ID, None, "$question"),
         config=config,
         runtime_paths=runtime_paths_for(config),
@@ -1640,6 +1650,7 @@ async def test_structured_started_at_update_reaches_live_frames_without_durable_
             MessageTarget.resolve(_ROOM_ID, None, "$question"),
             config,
             runtime_paths_for(config),
+            provenance=UNRESTRICTED_OUTPUT,
             event_id="$answer",
             show_tool_calls=True,
             **records.progress_hooks(),

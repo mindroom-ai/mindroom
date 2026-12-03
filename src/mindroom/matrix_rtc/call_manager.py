@@ -35,7 +35,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_room_event_result
 from mindroom.matrix.olm_to_device import authenticated_sender_is_current
 from mindroom.matrix.personal_room_store import personal_room_ids
-from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.room_membership import cached_joined_member_ids
 from mindroom.matrix_rtc.audio_process import ProcessLiveVoiceBridge, prewarm_call_audio_process
 from mindroom.matrix_rtc.call_backends import fetch_sfu_grant, resolve_livekit_service, resolve_voice_backend
@@ -93,7 +93,6 @@ from mindroom.timing import elapsed_ms_between
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.families import load_o200k, openai_model_counter
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
-from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Mapping
@@ -1624,7 +1623,7 @@ class CallManager:
                             "body": message,
                             "chat.mindroom.call_failure": {"version": 1},
                         },
-                        provenance=TurnOutput(UNRESTRICTED),
+                        provenance=UNRESTRICTED_OUTPUT,
                         operation="send_call_failure_notice",
                     )
                 except _MATRIX_NETWORK_ERRORS as error:

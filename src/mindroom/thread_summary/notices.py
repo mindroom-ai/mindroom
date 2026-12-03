@@ -12,7 +12,6 @@ from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.message_builder import build_message_content
-from mindroom.matrix.provenance import TurnOutput
 from mindroom.thread_summary import schedule
 from mindroom.thread_summary.state import (
     THREAD_SUMMARY_MAX_LENGTH,
@@ -20,7 +19,6 @@ from mindroom.thread_summary.state import (
     current_thread_summary_from_history,
     load_complete_thread_history,
 )
-from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     import nio
@@ -29,6 +27,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.conversation_reads import ConversationReader
+    from mindroom.matrix.provenance import OutboundProvenance
 
 logger = get_logger(__name__)
 _MARKDOWN_LINK_RE = re.compile(r"!\[([^\]]*)\]\([^)]+\)|\[([^\]]+)\]\([^)]+\)")
@@ -112,6 +111,7 @@ async def send_thread_summary_notice(
     model_name: str,
     conversation_reader: ConversationReader,
     *,
+    provenance: OutboundProvenance,
     initial_enrichment_complete: bool | None = None,
     pinned: bool | None = None,
     generated_at: datetime | None = None,
@@ -180,16 +180,12 @@ async def send_thread_summary_notice(
             SUPPRESS_PUSH_KEY: True,
         },
     )
-    delivered = (
-        await send_message_result(
-            client,
-            room_id,
-            content,
-            provenance=TurnOutput(UNRESTRICTED),
-            transaction_id=transaction_id,
-        )
-        if transaction_id is not None
-        else await send_message_result(client, room_id, content, provenance=TurnOutput(UNRESTRICTED))
+    delivered = await send_message_result(
+        client,
+        room_id,
+        content,
+        provenance=provenance,
+        transaction_id=transaction_id,
     )
     if delivered is not None:
         logger.info(
@@ -208,6 +204,8 @@ async def send_welcome_thread_summary(
     room_id: str,
     welcome_event_id: str,
     conversation_reader: ConversationReader,
+    *,
+    provenance: OutboundProvenance,
 ) -> None:
     """Title the welcome message without counting it toward automatic summaries.
 
@@ -222,6 +220,7 @@ async def send_welcome_thread_summary(
         0,
         "manual",
         conversation_reader,
+        provenance=provenance,
     )
 
 
@@ -231,6 +230,7 @@ async def _send_and_record_manual_summary(
     thread_id: str,
     normalized_summary: str,
     *,
+    provenance: OutboundProvenance,
     message_count: int,
     conversation_reader: ConversationReader,
     pinned: bool,
@@ -248,6 +248,7 @@ async def _send_and_record_manual_summary(
             message_count,
             "manual",
             conversation_reader,
+            provenance=provenance,
             pinned=pinned,
             generated_at=generated_at,
             known_latest_thread_event_id=known_latest_thread_event_id,
@@ -275,6 +276,7 @@ async def set_initial_thread_summary(
     thread_id: str,
     summary: str,
     *,
+    provenance: OutboundProvenance,
     message_count: int,
     conversation_reader: ConversationReader,
     known_latest_thread_event_id: str | None = None,
@@ -290,6 +292,7 @@ async def set_initial_thread_summary(
             room_id,
             thread_id,
             normalized_summary,
+            provenance=provenance,
             message_count=effective_count,
             conversation_reader=conversation_reader,
             pinned=True,
@@ -304,6 +307,7 @@ async def set_manual_thread_summary(
     thread_id: str,
     summary: str,
     *,
+    provenance: OutboundProvenance,
     config: Config,
     runtime_paths: RuntimePaths,
     conversation_reader: ConversationReader,
@@ -349,6 +353,7 @@ async def set_manual_thread_summary(
             room_id,
             thread_id,
             normalized_summary,
+            provenance=provenance,
             message_count=state.message_count,
             conversation_reader=conversation_reader,
             pinned=pin,

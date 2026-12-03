@@ -20,9 +20,8 @@ from mindroom.constants import CALL_CONTENT_KEY, CALL_TRANSCRIPT_CONTENT_KEY, SK
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import build_edit_event_content, send_message_result
 from mindroom.matrix.message_builder import build_message_content
-from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.room_power import privileged_creators, send_power_level, user_power_level
-from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping
@@ -248,7 +247,7 @@ class CallRoom:
                 client,
                 room_id,
                 content,
-                provenance=TurnOutput(UNRESTRICTED),
+                provenance=UNRESTRICTED_OUTPUT,
                 operation=operation,
                 transaction_id=transaction_id,
                 write_allowed=lambda: self.ready(room_id) and self.poster(room_id) is client,

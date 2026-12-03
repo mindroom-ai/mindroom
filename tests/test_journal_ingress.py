@@ -53,7 +53,11 @@ from mindroom.event_journal import (
 )
 from mindroom.journal_dispatch import _BINDINGS, JournalCallbacks, JournalDispatcher
 from mindroom.matrix.client_delivery import build_edit_event_content
-from mindroom.matrix.client_visible_messages import is_visible_room_message
+from mindroom.matrix.client_visible_messages import (
+    RawRoomEventResponse,
+    is_visible_room_message,
+    latest_visible_sources,
+)
 from mindroom.matrix.conversation_hydration import _projected_from_event
 from mindroom.matrix.event_types import CALL_MEMBER_EVENT_TYPE
 from mindroom.matrix.journal_ingress import (
@@ -61,6 +65,7 @@ from mindroom.matrix.journal_ingress import (
     _event_class_for,
     _event_kind,
     _inbound_event,
+    _ingested_kind,
     _projected_event,
     ingestion_timeline_views,
     parse_journal_event,
@@ -70,7 +75,7 @@ from mindroom.response_lifecycle import ResponseLifecycleCoordinator, response_l
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY
 from tests.approval_card_helpers import resolve_card_event
 from tests.approval_continuation_helpers import claim_continuation
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, parsed_route, request_envelope
+from tests.conftest import SETTLE_TIMEOUT_SECONDS, make_matrix_client_mock, parsed_route, request_envelope
 from tests.journal_helpers import admit_dispatch_event
 from tests.journal_membership_helpers import admit_room_membership, room_membership_admission
 from tests.reply_span_helpers import paused_for_approval
@@ -588,9 +593,10 @@ class TestAdmissionAdapter:
         assert views is None
 
     @pytest.mark.parametrize("decrypted", [False, True])
-    async def test_a_room_message_written_as_state_is_not_ingested(self, decrypted: bool) -> None:
-        """Mimicking a timeline message with put_state never dispatches a turn."""
-        source = {**text_event("$state-message", sender=BOT).source, "state_key": ""}
+    async def test_state_message_is_neither_admitted_nor_projected_nor_read(self, decrypted: bool) -> None:
+        """History and optional direct reads must not turn a state event into timeline text."""
+        event = text_event("$state-message", sender=BOT)
+        source = {**event.source, "state_key": ""}
         assert (
             ingestion_timeline_views(
                 room_id=ROOM,
@@ -602,6 +608,53 @@ class TestAdmissionAdapter:
             )
             is None
         )
+        # Exercise each guard even when the Matrix parser has already typed the payload.
+        event.source = source
+        event.decrypted = decrypted
+        assert _ingested_kind(event, lambda _: True) is None
+        assert _projected_from_event(ROOM, event, self_sender=BOT) is None
+        client = make_matrix_client_mock()
+        client._send.return_value = RawRoomEventResponse(event)
+        assert await latest_visible_sources(client, ROOM, [event.event_id], []) == {}
+        client._send.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ("event_type", "content", "expected"),
+        [
+            (ROUTE_EVENT_TYPE, {}, None),
+            (SILENT_SCHEDULE_EVENT_TYPE, {}, None),
+            ("m.reaction", {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$root", "key": "👍"}}, None),
+            ("m.room.member", {"membership": "join"}, EventKind.ROOM_LIFECYCLE),
+            (CALL_MEMBER_EVENT_TYPE, {}, EventKind.RTC),
+        ],
+    )
+    async def test_timeline_only_kinds_reject_state_but_membership_does_not(
+        self,
+        event_type: str,
+        content: dict[str, object],
+        expected: EventKind | None,
+    ) -> None:
+        """State writes cannot dispatch a fake timeline event, but real membership state still admits."""
+        source = {
+            "event_id": "$state",
+            "type": event_type,
+            "state_key": BOT,
+            "sender": BOT,
+            "content": content,
+            "origin_server_ts": 1,
+        }
+        views = ingestion_timeline_views(
+            room_id=ROOM,
+            source=source,
+            self_sender=BOT,
+            provenance=nio.TimelineEventProvenance.LIVE,
+            sender_is_managed=lambda _: True,
+        )
+        if expected is None:
+            assert views is None
+        else:
+            assert views is not None
+            assert views[0].kind is expected
 
     @pytest.mark.parametrize("in_content", [False, True], ids=["top-level", "content"])
     async def test_a_redaction_naming_no_event_settles_as_malformed(self, in_content: bool) -> None:

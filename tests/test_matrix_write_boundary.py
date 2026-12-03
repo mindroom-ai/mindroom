@@ -127,10 +127,15 @@ def test_source_provenance_visibility_is_reserved_for_turn_origins() -> None:
     config = tomllib.loads((_ROOT / "tach.toml").read_text(encoding="utf-8"))
     source = next(module for module in config["modules"] if module.get("path") == "mindroom.matrix.source_provenance")
     assert set(source["visibility"]) == {
+        "mindroom.api.connections_contacts",
+        "mindroom.automations.runner",
+        "mindroom.bot_room_lifecycle",
+        "mindroom.contacts.federation",
         "mindroom.external_triggers.executor",
         "mindroom.hooks.sender",
         "mindroom.reactive_triggers.dispatch",
         "mindroom.router.relay",
         "mindroom.scheduling.executor",
         "mindroom.slack.turns",
+        "mindroom.thread_summary.automatic",
     }

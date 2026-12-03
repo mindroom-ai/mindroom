@@ -14,11 +14,10 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.joined_members import read_joined_members
 from mindroom.matrix.message_builder import build_message_content
-from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.mcp_gateway.admission import OnboardingRateLimiter
 from mindroom.requester_identity import is_human_requester_id
-from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -150,7 +149,7 @@ class _Receiver:
                 self.client,
                 invite.room_id,
                 content,
-                provenance=TurnOutput(UNRESTRICTED),
+                provenance=UNRESTRICTED_OUTPUT,
             )
         except (aiohttp.ClientError, TimeoutError, nio.LocalProtocolError):
             delivered = None

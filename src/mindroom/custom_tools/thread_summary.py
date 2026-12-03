@@ -8,6 +8,7 @@ from mindroom.custom_tools.attachment_helpers import (
     room_access_allowed,
 )
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, set_manual_thread_summary
 from mindroom.tool_system.authoring import Toolkit
 
@@ -95,6 +96,7 @@ class ThreadSummaryTools(Toolkit):
                 resolved_room_id,
                 normalized_thread_id,
                 summary,
+                provenance=TurnOutput(context.turn_restrictions),
                 config=context.config,
                 runtime_paths=context.runtime_paths,
                 conversation_reader=context.conversation_reader,

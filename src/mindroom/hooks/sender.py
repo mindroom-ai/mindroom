@@ -56,6 +56,7 @@ async def send_hook_message(
     mentions: list[str] | None = None,
     wake_mentioned: bool = True,
     conversation_reader: ConversationReader,
+    provenance: OutboundProvenance | None = None,
 ) -> str | None:
     """Send one hook-originated Matrix message."""
     # why-lazy: mentions imports config during hooks facade startup.
@@ -82,8 +83,7 @@ async def send_hook_message(
     if not wake_mentioned:
         # Receivers keep the people this message mentions and drop the agents, so no agent is woken by it.
         content[WAKE_MENTIONED_KEY] = False
-    # HookContext.send_message keeps its existing independent hook-origin semantics.
-    delivered = await send_matrix_message(client, room_id, content, provenance=SYSTEM_OUTPUT)
+    delivered = await send_matrix_message(client, room_id, content, provenance=provenance or SYSTEM_OUTPUT)
     if delivered is not None:
         return delivered.event_id
     return None

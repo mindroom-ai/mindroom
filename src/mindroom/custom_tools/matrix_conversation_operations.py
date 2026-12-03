@@ -314,6 +314,7 @@ class MatrixMessageOperations:
                     room_id,
                     thread_id,
                     title,
+                    provenance=TurnOutput(context.turn_restrictions),
                     message_count=message_count,
                     conversation_reader=context.conversation_reader,
                     known_latest_thread_event_id=known_latest_thread_event_id,
