@@ -8261,7 +8261,7 @@
         "desktop_control",
         "run_desktop_shell"
       ],
-      "helper_text": "In the MindRoom Mac app, click the Computer access (screen-share) button in the room header or send a bare `/desktop`. In other clients, send `/desktop setup` in a private room with only you and this agent.",
+      "helper_text": "In the MindRoom Mac app, click the Give Mac Access (screen-share) button in the room header or send a bare `/desktop`. In other clients, send `/desktop setup` in a private room with only you and this agent.",
       "icon": "MonitorUp",
       "icon_color": "text-cyan-500",
       "name": "desktop",

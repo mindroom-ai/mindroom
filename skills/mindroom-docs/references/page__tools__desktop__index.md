@@ -56,7 +56,7 @@ To drive the user's signed-in browser, also configure the [`browser`](https://do
 
 ## 2. Pair the Computer
 
-**In the MindRoom Mac app**, click the **Computer access** (screen-share) button in the room header, or send `/desktop` with no subcommand. Follow the prompts in the **Give this Mac access** sheet.
+**In the MindRoom Mac app**, click the **Give Mac Access** (screen-share) button in the room header, or send `/desktop` with no subcommand. Follow the prompts in the sheet that opens.
 
 **In a browser or another client**, use the manual pairing flow:
 

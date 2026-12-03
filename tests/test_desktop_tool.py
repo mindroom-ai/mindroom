@@ -166,7 +166,7 @@ async def test_unconfigured_normal_desktop_tool_advertises_chat_pairing(tmp_path
     payload = json.loads(result.content)
     assert payload["status"] == "setup_required"
     message = payload["message"]
-    assert "In the MindRoom Mac app, click the Computer access (screen-share) button" in message
+    assert "In the MindRoom Mac app, click the Give Mac Access (screen-share) button" in message
     assert "send a bare `/desktop`" in message
     assert message.index("send a bare `/desktop`") < message.index("In other clients, send `/desktop setup`")
 
