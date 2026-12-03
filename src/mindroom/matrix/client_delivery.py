@@ -18,7 +18,6 @@ from nio.exceptions import OlmTrustError
 from mindroom.constants import EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
 from mindroom.llm.media import named_mime_type
 from mindroom.logging_config import get_logger
-from mindroom.matrix.client_session import prepared_message_transport
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.inline_media import attach_inline_media
 from mindroom.matrix.large_messages import (
@@ -216,16 +215,15 @@ async def _send_prepared_room_message(
                 data,
                 response_data=(room_id,),
             )
-        with prepared_message_transport(content_sent):
-            # Bots have no interactive device-verification flow, so encrypted sends
-            # always deliver to unverified devices.
-            return await client.room_send(
-                room_id=room_id,
-                message_type=message_type,
-                content=content_sent,
-                ignore_unverified_devices=True,
-                **({"tx_id": transaction_id} if transaction_id is not None else {}),
-            )
+        # Bots have no interactive device-verification flow, so encrypted sends
+        # always deliver to unverified devices.
+        return await client.room_send(
+            room_id=room_id,
+            message_type=message_type,
+            content=content_sent,
+            ignore_unverified_devices=True,
+            **({"tx_id": transaction_id} if transaction_id is not None else {}),
+        )
     except Exception as error:
         _log_matrix_delivery_exception(
             client,

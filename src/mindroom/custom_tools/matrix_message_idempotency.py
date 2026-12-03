@@ -60,6 +60,7 @@ class _Intent(BaseModel):
     thread_id: str | None
     starts_thread: bool
     title: str | None = None
+    title_turn_restrictions: dict[str, Any] | None = None
     event_id: str | None = None
     completed_at: float | None = None
     title_event_id: str | None = None
@@ -95,10 +96,9 @@ def _serialize_state(state: _State) -> dict[str, Any]:
     """Serialize state while omitting null title fields so untitled v1 receipts stay rollback-compatible."""
     payload = state.model_dump(mode="json")
     for row in payload["sends"].values():
-        if row["title"] is None:
-            row.pop("title")
-        if row["title_event_id"] is None:
-            row.pop("title_event_id")
+        for field in ("title", "title_event_id", "title_turn_restrictions"):
+            if row[field] is None:
+                row.pop(field)
     return payload
 
 
@@ -193,6 +193,7 @@ class MatrixMessageSendClaim:
             thread_id=thread_id,
             starts_thread=starts_thread,
             title=title,
+            title_turn_restrictions=provenance.restrictions.to_dict() if title is not None else None,
         )
         reserved_size = (
             _serialized_size(_serialize_state(self.state)) + _pending_count(self.state) * _RECEIPT_RESERVE_BYTES

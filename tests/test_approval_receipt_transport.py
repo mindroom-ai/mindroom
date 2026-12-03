@@ -266,7 +266,13 @@ async def test_claimed_approval_sent_in_a_restricted_turn_is_adopted_after_devic
         ),
     ):
         assert await send(claimed) == "$card"
-    room_send.assert_awaited_once_with(_ROOM, _CARD_TYPE, claimed.payload, claimed.transaction_id, True)
+    room_send.assert_awaited_once_with(
+        room_id=_ROOM,
+        message_type=_CARD_TYPE,
+        content=claimed.payload,
+        tx_id=claimed.transaction_id,
+        ignore_unverified_devices=True,
+    )
     wire_event = nio.Event.parse_event(
         {
             "event_id": "$card",
@@ -274,7 +280,7 @@ async def test_claimed_approval_sent_in_a_restricted_turn_is_adopted_after_devic
             "sender": sender,
             "origin_server_ts": 1000,
             "type": _CARD_TYPE,
-            "content": room_send.await_args.args[2],
+            "content": room_send.await_args.kwargs["content"],
         },
     )
     assert isinstance(wire_event, nio.Event)

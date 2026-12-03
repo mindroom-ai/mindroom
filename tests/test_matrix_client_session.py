@@ -27,7 +27,6 @@ from structlog.testing import capture_logs
 from mindroom.constants import (
     ACTING_REQUESTER_KEY,
     CONFIG_CONFIRMATION_REACTION_KEY,
-    HOOK_SOURCE_KEY,
     STREAM_STATUS_KEY,
     TURN_RESTRICTIONS_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
@@ -48,7 +47,6 @@ from mindroom.matrix.client_session import (
     matrix_client_config,
 )
 from mindroom.matrix.large_messages import MatrixSidecarUploadError, prepare_large_message, upload_json_sidecar
-from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.matrix.provenance import FrozenContent, TurnOutput, stamped
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource
 from mindroom.tool_system.context_scope import tool_runtime_context
@@ -81,80 +79,9 @@ _TOOL_POLICY = TurnRestrictions(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["message", "edit", "reaction"])
-async def test_direct_tool_room_send_applies_a_derived_policy_floor(kind: str) -> None:
-    """Direct plugin writes inherit the turn, keep prior denials and never stamp reactions."""
-    room_id = "!room:example.org"
-    client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")
-    if kind == "reaction":
-        content = {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$root", "key": "👍"}}
-    else:
-        content = {"body": "edited", "msgtype": "m.text", ACTING_REQUESTER_KEY: "@asker:example.org"}
-    if kind == "edit":
-        content = {
-            **content,
-            TURN_RESTRICTIONS_KEY: {"denied": ["another:write"]},
-            "m.relates_to": {"rel_type": "m.replace", "event_id": "$root"},
-            "m.new_content": {**content, TURN_RESTRICTIONS_KEY: {"denied": [SLACK_WRITE_CAPABILITY]}},
-        }
-    message_type = "m.reaction" if kind == "reaction" else "m.room.message"
-    with (
-        patch.object(nio.AsyncClient, "room_send", new_callable=AsyncMock) as parent_send,
-        tool_runtime_context(SimpleNamespace(turn_restrictions=_TOOL_POLICY)),
-    ):
-        await client.room_send(room_id, message_type, content, "tx", ignore_unverified_devices=True)
-
-    _, _, actual, _, _ = parent_send.await_args.args
-    parent_send.assert_awaited_once_with(room_id, message_type, actual, "tx", True)
-    if kind == "reaction":
-        assert actual == content
-        assert TURN_RESTRICTIONS_KEY not in actual
-        return
-    assert actual is not content
-    if kind == "edit":
-        assert actual["m.new_content"] is not content["m.new_content"]
-        expected = {AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, "another:write"}
-        for sent in (actual, actual["m.new_content"]):
-            assert sent[TURN_RESTRICTIONS_KEY] == {"denied": sorted(expected)}
-            assert sent[ACTING_REQUESTER_KEY] == "@asker:example.org"
-        assert content[TURN_RESTRICTIONS_KEY] == {"denied": ["another:write"]}
-        assert content["m.new_content"][TURN_RESTRICTIONS_KEY] == {"denied": [SLACK_WRITE_CAPABILITY]}
-    else:
-        assert actual[TURN_RESTRICTIONS_KEY] == _TOOL_POLICY.derived().to_dict()
-        assert TURN_RESTRICTIONS_KEY not in content
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("placement", ["legacy-message", "legacy-edit", "bound-source"])
-async def test_direct_room_send_floors_legacy_layers_and_drops_bound_exceptions(placement: str) -> None:
-    """Old watch denials survive forwarding; a raw caller can never forward a bound PR grant."""
-    client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")
-    content: dict[str, object] = {"body": "forwarded", "msgtype": "m.text"}
-    floor = _TOOL_POLICY.derived()
-    if placement == "legacy-message":
-        content[HOOK_SOURCE_KEY] = "slack-watch/older"
-    elif placement == "legacy-edit":
-        content["m.new_content"] = {**content, HOOK_SOURCE_KEY: "slack-watch/older"}
-    else:
-        content[TURN_RESTRICTIONS_KEY] = _TOOL_POLICY.to_dict()
-        floor = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
-    with (
-        patch.object(nio.AsyncClient, "room_send", return_value=nio.RoomSendResponse("$sent", _ROOM_ID)) as room_send,
-        tool_runtime_context(SimpleNamespace(turn_restrictions=floor)),
-    ):
-        await client.room_send(_ROOM_ID, "m.room.message", content)
-
-    delivered = room_send.await_args.args[2]
-    expected = {"denied": sorted([AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY])}
-    assert delivered[TURN_RESTRICTIONS_KEY] == expected
-    if placement == "legacy-edit":
-        assert delivered["m.new_content"][TURN_RESTRICTIONS_KEY] == expected
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("pre_upgrade", [False, True])
 async def test_frozen_send_replays_original_provenance_inside_a_different_tool_turn(pre_upgrade: bool) -> None:
-    """The plugin safety floor does not rewrite payloads already frozen under a transaction ID."""
+    """The publisher must not rewrite payloads already frozen under a transaction ID."""
     room_id = "!room:example.org"
     client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")
     client.rooms[room_id] = nio.MatrixRoom(room_id, client.user_id)
@@ -167,10 +94,14 @@ async def test_frozen_send_replays_original_provenance_inside_a_different_tool_t
     ):
         parent_send.return_value = nio.RoomSendResponse("$sent", room_id)
         await send_frozen_outcome(client, room_id, FrozenContent(content), transaction_id="tx")
-        await client.room_send(room_id, "m.room.message", content)
 
-    assert parent_send.await_args_list[0].args == (room_id, "m.room.message", content, "tx", True)
-    assert AUTOMATION_WRITE_CAPABILITY in parent_send.await_args_list[1].args[2][TURN_RESTRICTIONS_KEY]["denied"]
+    parent_send.assert_awaited_once_with(
+        room_id=room_id,
+        message_type="m.room.message",
+        content=content,
+        tx_id="tx",
+        ignore_unverified_devices=True,
+    )
 
 
 @pytest.mark.asyncio
@@ -194,7 +125,7 @@ async def test_publisher_keeps_oversized_preview_and_sidecar_provenance_consiste
     assert delivered is not None
     sidecar = json.loads(upload.await_args.args[1])
     assert sidecar == stamped(content, provenance)
-    preview = room_send.await_args.args[2]
+    preview = room_send.await_args.kwargs["content"]
     assert preview["url"] == mxc
     assert preview["body"] != sidecar["body"]
     for key in (TURN_RESTRICTIONS_KEY, ACTING_REQUESTER_KEY):
@@ -202,31 +133,9 @@ async def test_publisher_keeps_oversized_preview_and_sidecar_provenance_consiste
 
 
 @pytest.mark.asyncio
-async def test_forwarded_sidecar_keeps_raw_plugin_floor_after_hydration() -> None:
-    """A reused unrestricted upload does not undo denials added to the forwarded preview."""
-    client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")
-    preview = {
-        "msgtype": "m.file",
-        "body": "preview",
-        "url": "mxc://example.org/old-sidecar",
-        "io.mindroom.long_text": {"version": 2, "encoding": "matrix_event_content_json"},
-    }
-    upload = json.dumps(_MESSAGE).encode()
-    with (
-        patch.object(nio.AsyncClient, "room_send", return_value=nio.RoomSendResponse("$sent", _ROOM_ID)) as room_send,
-        patch("mindroom.matrix.message_content.download_mxc_bytes", return_value=upload) as download,
-        tool_runtime_context(SimpleNamespace(turn_restrictions=_TOOL_POLICY)),
-    ):
-        await client.room_send(_ROOM_ID, "m.room.message", preview)
-        resolved = await resolve_event_source_content({"content": room_send.await_args.args[2]}, client)
-    download.assert_awaited_once()
-    assert resolved["content"] == {**_MESSAGE, TURN_RESTRICTIONS_KEY: _TOOL_POLICY.derived().to_dict()}
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("provenance", [SYSTEM_OUTPUT, TurnSource(_TOOL_POLICY)], ids=["system", "bound-source"])
 async def test_hook_publisher_keeps_explicit_source_provenance_during_a_restricted_turn(provenance: TurnSource) -> None:
-    """A hook's explicit authority survives the publisher, but a subsequent raw plugin call is still floored."""
+    """A hook's explicit authority is the only source of policy, even during a restricted tool turn."""
     client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")
     client.rooms[_ROOM_ID] = nio.MatrixRoom(_ROOM_ID, client.user_id)
     with (
@@ -234,11 +143,9 @@ async def test_hook_publisher_keeps_explicit_source_provenance_during_a_restrict
         tool_runtime_context(SimpleNamespace(turn_restrictions=_TOOL_POLICY)),
     ):
         assert await send_matrix_message(client, _ROOM_ID, _MESSAGE, provenance=provenance) is not None
-        await client.room_send(_ROOM_ID, "m.room.message", _MESSAGE)
 
-    published, raw = (call.args[2] for call in room_send.await_args_list)
-    assert published == stamped(_MESSAGE, provenance)
-    assert raw[TURN_RESTRICTIONS_KEY] == _TOOL_POLICY.derived().to_dict()
+    room_send.assert_awaited_once()
+    assert room_send.await_args.kwargs["content"] == stamped(_MESSAGE, provenance)
 
 
 def test_encryption_exposes_only_mindroom_recovery_markers(

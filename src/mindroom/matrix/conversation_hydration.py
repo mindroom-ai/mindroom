@@ -75,6 +75,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.event_types import is_timeline_event
 from mindroom.matrix.legacy_media_edits import readable_legacy_file_edit
 from mindroom.matrix.message_content import resolve_event_source_content
+from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar, without_sidecar_reference
 from mindroom.matrix.transport_progress import is_transport_progress_revision, is_unfinished_reply
 from mindroom.matrix_identifiers import has_agent_username, storable_matrix_id
@@ -537,12 +538,17 @@ def _reduce_current_revision(
         ):
             continue
         winner = relation
+    content = visible_content(winner.content)
+    # Legacy edits may carry wire provenance only on the wrapper. Keep it when resolving the visible sidecar.
+    fallback = {
+        key: winner.content[key] for key in PROVENANCE_CONTENT_KEYS if key not in content and key in winner.content
+    }
     return _Revision(
         event_id=winner.event_id,
         origin_server_ts=winner.origin_server_ts,
         sender=winner.sender,
         transaction_id=winner.transaction_id,
-        content=visible_content(winner.content),
+        content={**content, **fallback} if fallback else content,
     )
 
 

@@ -162,7 +162,7 @@ async def test_sidecar_hydration_trusts_only_wire_provenance(placement: str) -> 
     }
     expected: dict[str, object] = {}
     if placement == "message":
-        # A raw plugin forwarded this unrestricted upload, and the client floored its wire preview only.
+        # A forwarded preview can carry stricter provenance than its original upload.
         preview[TURN_RESTRICTIONS_KEY] = denial
         expected = {TURN_RESTRICTIONS_KEY: denial}
     elif placement.endswith("edit"):

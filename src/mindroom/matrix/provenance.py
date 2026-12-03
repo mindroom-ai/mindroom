@@ -1,4 +1,7 @@
-"""The outbound Matrix boundary for turn-scoped provenance."""
+"""The outbound Matrix boundary for turn-scoped provenance.
+
+Plugins should publish via ``matrix.client_delivery`` with ``TurnOutput(context.turn_restrictions)``, not raw ``client.room_send``.
+"""
 
 from __future__ import annotations
 

@@ -27,11 +27,6 @@ _RAW_WRITERS = {
     ("matrix/client_room_admin.py", "_set_room_join_rule", "room_put_state"): "room join rules",
     ("matrix/client_room_admin.py", "ensure_room_name", "room_put_state"): "room name state",
     ("matrix/client_room_admin.py", "add_room_to_space", "room_put_state"): "space child state",
-    (
-        "matrix/client_session.py",
-        "MindRoomAsyncClient.room_send",
-        "room_send",
-    ): "plugin policy floor before nio encryption",
     ("matrix/personal_rooms.py", "PersonalRoomService._set_avatar", "room_put_state"): "personal room avatar",
     ("matrix/room_accounts.py", "reconcile_room_accounts", "room_put_state"): "room account bindings",
     ("matrix/room_accounts.py", "reconcile_room_router_binding", "room_put_state"): "room router binding",
@@ -61,7 +56,6 @@ _PROVENANCE_NAMES = {
 _PROVENANCE_OWNERS = {
     "constants.py",
     "ingress_validation.py",
-    "matrix/client_session.py",
     "matrix/provenance.py",
     "router/route_event.py",
     "thread_workflow.py",
@@ -109,17 +103,20 @@ class _WriteBoundary(ast.NodeVisitor):
 def test_matrix_writes_stay_at_their_reviewed_boundary() -> None:
     """New raw writes and stale exceptions both require an explicit boundary change."""
     writes: Counter[tuple[str, str, str]] = Counter()
-    manual_provenance: dict[str, set[str]] = {}
+    provenance_owners: dict[str, set[str]] = {}
     for path in _SRC.rglob("*.py"):
         module = path.relative_to(_SRC).as_posix()
         boundary = _WriteBoundary(module)
         boundary.visit(ast.parse(path.read_text(encoding="utf-8"), filename=module))
         writes.update(boundary.writes)
-        if boundary.provenance_references and module not in _PROVENANCE_OWNERS:
-            manual_provenance[module] = boundary.provenance_references
+        if boundary.provenance_references:
+            provenance_owners[module] = boundary.provenance_references
     expected = Counter(dict.fromkeys(_RAW_WRITERS, 1)) + Counter(_ADDITIONAL_REFERENCES)
     assert writes == expected, f"Unreviewed raw writes: {writes - expected}; stale entries: {expected - writes}"
-    assert not manual_provenance, f"Provenance must use the outbound boundary, not raw keys: {manual_provenance}"
+    assert provenance_owners.keys() == _PROVENANCE_OWNERS, (
+        f"Unreviewed provenance references: {provenance_owners.keys() - _PROVENANCE_OWNERS}; "
+        f"stale entries: {_PROVENANCE_OWNERS - provenance_owners.keys()}"
+    )
 
 
 def test_source_provenance_visibility_is_reserved_for_turn_origins() -> None:

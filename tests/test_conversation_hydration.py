@@ -17,6 +17,7 @@ from structlog.testing import capture_logs
 
 from mindroom.attachments.storage import register_thread_history_media_attachments
 from mindroom.constants import (
+    ACTING_REQUESTER_KEY,
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_CANCELLED,
     STREAM_STATUS_COMPLETED,
@@ -25,6 +26,7 @@ from mindroom.constants import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
+    TURN_RESTRICTIONS_KEY,
     UNREADABLE_EDIT_NOTICE,
 )
 from mindroom.event_journal import EventClass, EventKind, HistoryRecoveryState, HydrationPolicy, ProjectedEvent, reads
@@ -2513,6 +2515,27 @@ class TestSidecarResolution:
             (await refreshes(alice))[0],
         )
         assert await bodies(alice) == ["whole"]
+
+    async def test_refetch_keeps_outer_only_sidecar_edit_provenance(self, alice: PrincipalStore) -> None:
+        """The winning wire edit's provenance survives selecting and downloading its replacement."""
+        original = raw("$m", "first answer", ts=1_000)
+        edit = raw("$e1", "preview", ts=2_000, replaces="$m")
+        preview = self._sidecar_source("$e1", "preview", "mxc://s/edit", ts=2_000)
+        wire = {TURN_RESTRICTIONS_KEY: {"denied": ["slack:write"]}, ACTING_REQUESTER_KEY: BOB}
+        edit["content"].update({**wire, "m.new_content": preview["content"]})
+        await admit_all(alice, [original, edit])
+        client = FakeClient(
+            events={"$m": original},
+            relations={"$m": [edit]},
+            sidecars={"mxc://s/edit": self._payload("The edit, whole")},
+        )
+
+        assert await hydrator(alice, client).refresh((await refreshes(alice))[0])
+        page = await alice.read_conversation(room_id=ROOM, thread_id=None, limit=10)
+        assert [dict(message.content) for message in page.messages] == [
+            {"msgtype": "m.text", "body": "The edit, whole", **wire},
+        ]
+        assert page.refresh_pending == ()
 
     async def test_a_streamed_answer_downloads_only_the_revision_that_won(
         self,

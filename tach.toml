@@ -798,6 +798,7 @@ depends_on = [
     "mindroom.runtime_protocols",
     "mindroom.event_journal",
     "mindroom.matrix.message_content",
+    "mindroom.matrix.provenance",
     "mindroom.matrix.sidecar_content",
     "mindroom.matrix.transport_progress",
     "mindroom.tool_system.events",
@@ -4506,6 +4507,7 @@ depends_on = [
     "mindroom.dispatch_source",
     "mindroom.logging_config",
     "mindroom.requester_identity",
+    "mindroom.turn_restrictions",
 ]
 visibility = [
     "mindroom.custom_tools.matrix_message",
@@ -6825,7 +6827,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.matrix.client_delivery"
 depends_on = [
-    "mindroom.matrix.client_session",
     "mindroom.constants",
     "mindroom.llm",
     "mindroom.matrix.guarded_rooms",
@@ -7005,14 +7006,11 @@ depends_on = [
     "mindroom.failure_text",
     "mindroom.matrix.encrypted_event_metadata",
     "mindroom.tls_trust",
-    "mindroom.tool_system.context_scope",
-    "mindroom.turn_restrictions",
     "mindroom.logging_config",
     "mindroom.startup_errors",
 ]
 visibility = [
     "mindroom.bot",
-    "mindroom.matrix.client_delivery",
     "mindroom.matrix.large_messages",
     "mindroom.cli.doctor",
     "mindroom.desktop.session",
@@ -8822,7 +8820,6 @@ depends_on = []
 visibility = [
     "mindroom.agent_loop",
     "mindroom.approval.plugin_decisions",
-    "mindroom.matrix.client_session",
     "mindroom.providers.registry",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.invocation",
@@ -11037,11 +11034,6 @@ visibility = [
     "mindroom.orchestration.runtime",
     "mindroom.matrix.user_masquerade",
 ]
-
-[[interfaces]]
-expose = ["prepared_message_transport"]
-from = ["mindroom.matrix.client_session"]
-visibility = ["mindroom.matrix.client_delivery"]
 
 [[interfaces]]
 expose = ["single_attempt_transport"]
