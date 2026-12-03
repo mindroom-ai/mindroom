@@ -843,8 +843,7 @@ async def test_pause_then_stop_without_resume_and_owed_note_preserve_metrics(
             ),
         ),
     )
-    gateway = unwrap_extracted_collaborator(turn_owed.bot._delivery_gateway)
-    await gateway._flush_owed_write(claimed.reply_id)
+    assert await turn_owed.bot._delivery_gateway.settle_reply_debt(claimed.reply_id)
     owed_write = turn_owed.homeserver.writes[-1]
     assert stream_status(owed_write) == STREAM_STATUS_ERROR
     assert ai_run(owed_write) == {**saved_ai_run, "status": "error"}

@@ -1008,13 +1008,12 @@ async def test_terminal_notes_always_carry_terminal_ai_run_status(
         },
     }
 
-    # (c) Post-crash restart owed note (_flush_owed_write with write.handle=None)
+    # (c) Post-crash owed note via settle_reply_debt, without a live span handle.
     turn_owed = await _setup_turn(
         tmp_path / "owed",
         monkeypatch,
         scripts={"default": [answer("unused")]},
     )
-    gateway_owed = unwrap_extracted_collaborator(turn_owed.bot._delivery_gateway)
     request = _plain_request(_target())
     async with turn_owed.bot._reply_runtime.span_scope() as slot:
         handle = await turn_owed.bot._reply_runtime.claim(
@@ -1039,12 +1038,12 @@ async def test_terminal_notes_always_carry_terminal_ai_run_status(
         assert placeholder_id is not None
         reply_id = handle.reply_id
         span = handle.span
-    # Simulate a crash leaving an owed note on the reply, then flush with no running span handle (write.handle=None).
+    # Simulate a crash leaving an owed note on the reply.
     await turn_owed.bot.journal_principal().replies.update(
         reply_id,
         lambda current: rl.dispatch_failed(current, span, error_text="Crash before delivery", now_ns=time.time_ns()),
     )
-    await gateway_owed._flush_owed_write(reply_id)
+    assert await turn_owed.bot._delivery_gateway.settle_reply_debt(reply_id)
 
     owed_write = turn_owed.homeserver.writes[-1]
     assert _stream_status(owed_write) == STREAM_STATUS_ERROR
@@ -2005,7 +2004,6 @@ async def test_delivery_gateway_error_notes_override_fallback_with_rendered_note
 
     # (b) Owed NoteKind.ERROR overrides stale fallback with the rendered owed note text.
     turn_owed = await _setup_turn(tmp_path / "owed", monkeypatch, scripts={"default": [answer("unused")]})
-    gateway_owed = unwrap_extracted_collaborator(turn_owed.bot._delivery_gateway)
     request = _plain_request(_target())
     async with turn_owed.bot._reply_runtime.span_scope() as slot:
         handle = await turn_owed.bot._reply_runtime.claim(
@@ -2037,7 +2035,7 @@ async def test_delivery_gateway_error_notes_override_fallback_with_rendered_note
             now_ns=time.time_ns(),
         ),
     )
-    await gateway_owed._flush_owed_write(reply_id)
+    assert await turn_owed.bot._delivery_gateway.settle_reply_debt(reply_id)
     owed_write = turn_owed.homeserver.writes[-1]
     assert _visible_content(owed_write).get("body") == "Rendered owed error note."
     assert (_ai_run(owed_write) or {})["error"] == {**stale_error, "fallback": "Rendered owed error note."}
