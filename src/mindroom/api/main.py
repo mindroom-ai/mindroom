@@ -71,6 +71,7 @@ from mindroom.api.thread_exports import router as thread_exports_router
 from mindroom.api.tools import router as tools_router
 from mindroom.api.usage import router as usage_router
 from mindroom.api.usage_export import close_usage_export_runner
+from mindroom.api.voice_calls import router as voice_calls_router
 from mindroom.api.workers import maintain_leased_workers
 from mindroom.api.workers import router as workers_router
 from mindroom.api.workflow_gateway import bind_workflow_engine
@@ -117,6 +118,7 @@ _CLIENT_ORIGIN_PATHS = (
     "/api/client/triggers",
     "/api/plugins",
     _CALL_TRANSCRIPTS_PATH,
+    "/api/calls",
     _DICTATION_PATH,
     "/api/rooms",
     "/api/github",
@@ -548,6 +550,7 @@ app.include_router(computers_router)
 app.include_router(agent_terminals_router)  # Authenticates client sessions.
 app.include_router(client_sessions_router)  # Authenticates with a Matrix OpenID token, not verify_user.
 app.include_router(call_transcripts_router)  # Authenticates client sessions; 404 while call transcripts are off.
+app.include_router(voice_calls_router)  # Authenticates client sessions.
 app.include_router(dictation_router)  # Authenticates client sessions; 404 while dictation is off.
 app.include_router(workspace_files_router)  # Authenticates client sessions.
 app.include_router(agent_profiles_router)  # Authenticates client sessions.

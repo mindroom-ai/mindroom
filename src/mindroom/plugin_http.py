@@ -51,7 +51,12 @@ from mindroom.plugin_context import PluginContext, build_plugin_context
 from mindroom.plugin_worker_relay import WorkerRelay, open_worker_relay
 from mindroom.requester_identity import is_access_checked_requester_id, resolve_human_requester_alias
 from mindroom.response_admission import ResponseAdmissionRefusedError
-from mindroom.room_agent_access import AgentWorkspace, room_agent_workspaces, room_execution_identity
+from mindroom.room_agent_access import (
+    AgentWorkspace,
+    joined_room_members,
+    room_agent_workspaces,
+    room_execution_identity,
+)
 from mindroom.room_settings import (
     REPLY_MODE,
     THREAD_MODE,
@@ -143,7 +148,7 @@ async def require_room_member(request: Request, room_id: Annotated[str, Path()])
     without a ``{room_id}`` answers 422 rather than check a room the query string names.
     """
     user = await require_client_user(request)
-    await _require_joined(request, user.user_id, room_id)
+    await joined_room_members(request, user.user_id, room_id)
     return user
 
 
@@ -176,7 +181,7 @@ async def client_stream(
     session = read_session(websocket)
     user = ClientUser(session.user_id)
     if room_id is not None:
-        await _require_joined(websocket, session.user_id, room_id)
+        await joined_room_members(websocket, session.user_id, room_id)
     if admit is not None:
         answer = admit(user)
         if inspect.isawaitable(answer):
@@ -260,7 +265,7 @@ async def _membership_end(websocket: WebSocket, user_id: str, room_id: str) -> t
     while True:
         await asyncio.sleep(_MEMBERSHIP_RECHECK_SECONDS)
         try:
-            await _require_joined(websocket, user_id, room_id)
+            await joined_room_members(websocket, user_id, room_id)
         except HTTPException as error:
             gone = error.status_code == status.HTTP_403_FORBIDDEN
             return status.WS_1008_POLICY_VIOLATION if gone else status.WS_1013_TRY_AGAIN_LATER, error.detail
@@ -466,7 +471,7 @@ async def stream_room_reader(websocket: HTTPConnection, user: ClientUser, room_i
 
 
 async def _room_reader(connection: HTTPConnection, user: ClientUser, room_id: str) -> RoomReader:
-    members = await _require_joined(connection, user.user_id, room_id)
+    members = await joined_room_members(connection, user.user_id, room_id)
     state = ensure_app_state(connection.app)
     return RoomReader(
         user,
@@ -671,14 +676,6 @@ def _bound[T](reader: T | None) -> T:
     if reader is None:
         raise HTTPException(503, "Room membership is unavailable.")
     return reader
-
-
-async def _require_joined(connection: HTTPConnection, user_id: str, room_id: str) -> Mapping[str, str | None]:
-    """Return the room's joined users with their display names, once ``user_id`` is one of them."""
-    members = await _bound(ensure_app_state(connection.app).room_members)(room_id)
-    if user_id not in members:
-        raise HTTPException(403, _NOT_A_MEMBER)
-    return members
 
 
 async def require_platform_administrator(request: Request) -> ClientUser:

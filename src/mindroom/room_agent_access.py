@@ -32,7 +32,7 @@ from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.workers.backend_kinds import worker_backend_kind
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Iterator
+    from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
     from pathlib import Path
 
     from fastapi.requests import HTTPConnection
@@ -105,6 +105,17 @@ def _agent_user_ids(room_id: str, config: Config, runtime_paths: RuntimePaths) -
     return user_ids
 
 
+async def joined_room_members(connection: HTTPConnection, user_id: str, room_id: str) -> Mapping[str, str | None]:
+    """Return the authoritative joined roster, only to a user who belongs to it."""
+    read_members = ensure_app_state(connection.app).room_members
+    if read_members is None:
+        raise HTTPException(503, "Room membership is unavailable.")
+    members = await read_members(room_id)
+    if user_id not in members:
+        raise HTTPException(403, "Not a member of this room.")
+    return members
+
+
 async def admit_room_agent(
     requester_id: str,
     room_id: str,
@@ -137,7 +148,7 @@ async def admit_room_agent(
     return name
 
 
-async def _admitted_agents(
+async def admitted_room_agents(
     requester_id: str,
     room_id: str,
     joined: Collection[str],
@@ -321,7 +332,7 @@ async def room_agent_workspaces(
     try:
         async with asyncio.timeout(_ACCESS_TIMEOUT_SECONDS):
             if agent_user_id is None:
-                admitted = await _admitted_agents(
+                admitted = await admitted_room_agents(
                     user_id,
                     room_id,
                     members,
