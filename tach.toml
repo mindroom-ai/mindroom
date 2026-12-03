@@ -7329,6 +7329,7 @@ depends_on = [
 path = "mindroom.desktop.extension_cdp_relay"
 depends_on = [
     "mindroom.desktop.browser_extension_hub",
+    "mindroom.desktop.browser_extension_install",
 ]
 
 [[modules]]

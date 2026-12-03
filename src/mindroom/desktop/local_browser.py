@@ -405,14 +405,10 @@ class LocalPlaywrightDesktopBrowser:
         playwright: Playwright | None,
         relay: ExtensionCDPRelay | None,
         proxy: BrowserDestinationProxy | None,
-        close_agent_tabs: bool = False,
     ) -> None:
         if relay is not None:
-            if self._extension is not None:
-                await self._extension.stop(close_agent_tabs=close_agent_tabs, relay=relay)
-            else:
-                with suppress(Exception):
-                    await relay.stop(close_agent_tabs=close_agent_tabs)
+            with suppress(Exception):
+                await relay.stop()
         if playwright is not None:
             with suppress(Exception):
                 await playwright.stop()
@@ -451,9 +447,10 @@ class LocalPlaywrightDesktopBrowser:
                 self._stopping = False
 
     async def _teardown_handles(self, *, close_agent_tabs: bool = False) -> None:
-        await pc.close_tabs_for_teardown(self.registry.tabs.values())
+        # Chrome, not the current Python tab state, knows which extension tabs the user kept.
+        await pc.close_tabs_for_teardown(self.registry.tabs.values(), dismiss_owned_dialogs=self._extension is None)
         if close_agent_tabs and self._extension is not None:
-            await self._extension.retire_owned_tabs()
+            await self._extension.stop(close_agent_tabs=True)
         context, browser, playwright, proxy, relay = self._clear_live_handles()
         target = context if self._mode == "profile" else browser
         try:
@@ -465,7 +462,6 @@ class LocalPlaywrightDesktopBrowser:
                 playwright=playwright,
                 relay=relay,
                 proxy=proxy,
-                close_agent_tabs=close_agent_tabs,
             )
 
     def _contexts(self) -> tuple[BrowserContext, ...]:
@@ -572,11 +568,17 @@ class LocalPlaywrightDesktopBrowser:
         if self._extension is not None:
             await self._extension.activate_tab(target_id)
 
-    async def close_unattached_tab(self, target_id: str | None) -> str | None:
-        """Close an unattached extension tab directly without attaching the Chrome debugger."""
-        if target_id is not None and self.running and self._extension is not None:
-            return target_id if await self._extension.close_unattached_tab(target_id) else None
-        return None
+    async def close_extension_tab(self, target_id: str | None, *, action: str) -> str | None:
+        """Close via the extension Tabs API, or leave non-extension modes to Playwright."""
+        if self._extension is None:
+            return None
+        await self._require_running(action)
+        resolved_id = self.registry.active_target_id if target_id is None else target_id
+        if resolved_id is None:
+            raise self._no_active_tab_error()
+        if not await self._extension.close_tab(resolved_id, on_page_closed=self.owned_pages.discard):
+            raise self._tab_not_found_error(resolved_id)
+        return resolved_id
 
     @staticmethod
     async def _lookup_browser_context_id(cdp: Any) -> str | None:  # noqa: ANN401
@@ -667,6 +669,31 @@ class LocalPlaywrightDesktopBrowser:
             # Reattachment creates a fresh Page; do not dispatch until its guards are installed.
             await self.install_page_route(tab.page)
 
+    async def _require_running(self, action: str) -> None:
+        if not self.running and self._extension is not None and self._extension.should_auto_connect():
+            await self.ensure_started()
+        if not self.running:
+            msg = (
+                f"Local desktop browser is not running for action={action}. "
+                "Run browser_control(action='start', target='desktop') or open a tab first."
+            )
+            raise PlaywrightBrowserError(msg)
+
+    @staticmethod
+    def _tab_not_found_error(target_id: str | None) -> PlaywrightBrowserError:
+        return PlaywrightBrowserError(
+            f"Desktop browser tab {target_id!r} was not found or is already closed. "
+            "Run browser_read(action='tabs', target='desktop') to inspect open tabs.",
+        )
+
+    @staticmethod
+    def _no_active_tab_error() -> PlaywrightBrowserError:
+        return PlaywrightBrowserError(
+            "No live desktop browser tab is currently active. "
+            "Pass an explicit targetId from browser_read(action='tabs', target='desktop'), "
+            "focus a tab, or open a new tab first.",
+        )
+
     async def require_bound_tab(
         self,
         target_id: str | None,
@@ -678,14 +705,7 @@ class LocalPlaywrightDesktopBrowser:
         if require_explicit and target_id is None:
             msg = f"targetId is required for action={action}."
             raise PlaywrightBrowserError(msg)
-        if not self.running and self._extension is not None and self._extension.should_auto_connect():
-            await self.ensure_started()
-        if not self.running:
-            msg = (
-                f"Local desktop browser is not running for action={action}. "
-                "Run browser_control(action='start', target='desktop') or open a tab first."
-            )
-            raise PlaywrightBrowserError(msg)
+        await self._require_running(action)
         if self._extension is not None and target_id is not None:
             await self._extension.ensure_target_attached(target_id)
         await self.sync_contexts()
@@ -694,20 +714,11 @@ class LocalPlaywrightDesktopBrowser:
         except ValueError:
             if target_id is not None and target_id in self.registry.tabs:
                 self.registry.remove(target_id, retire=self._extension is None)
-            msg = (
-                f"Desktop browser tab {target_id!r} was not found or is already closed. "
-                "Run browser_read(action='tabs', target='desktop') to inspect open tabs."
-            )
-            raise PlaywrightBrowserError(msg) from None
+            raise self._tab_not_found_error(target_id) from None
         if tab is None:
             if self.registry.active_target_id is not None:
                 self.registry.remove(self.registry.active_target_id)
-            msg = (
-                "No live desktop browser tab is currently active. "
-                "Pass an explicit targetId from browser_read(action='tabs', target='desktop'), "
-                "focus a tab, or open a new tab first."
-            )
-            raise PlaywrightBrowserError(msg)
+            raise self._no_active_tab_error()
         if tab.page.is_closed():
             self.registry.remove(tab.target_id, retire=self._extension is None)
             msg = f"Desktop browser tab {tab.target_id!r} closed before dispatch."

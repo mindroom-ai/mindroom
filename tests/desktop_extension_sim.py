@@ -230,7 +230,7 @@ class SimulatedChromeExtension:
                 "t": "hello",
                 "browserName": self._browser_name,
                 "userAgent": self._user_agent,
-                "extensionVersion": "1.1.0",
+                "extensionVersion": "1.2.1",
                 "instanceId": self._instance_id,
                 "paused": False,
             },
@@ -543,14 +543,18 @@ class SimulatedChromeExtension:
         self.detach_all_close_flags.append(close_agent_tabs)
         for tab_id in list(self._tab_to_cdp_sid):
             await self._rpc_detach_tab(tab_id)
+        removed_tab_ids = []
         if close_agent_tabs:
-            for tab_id in [tid for tid in list(self._agent_created_tabs) if tid not in self._user_kept_tabs]:
+            for tab_id in self._agent_created_tabs.copy() - self._user_kept_tabs:
+                try:
+                    await self._dispatch_tab_rpc("tabs.remove", tab_id)
+                except RuntimeError as exc:
+                    if str(exc) != f"No tab with id: {tab_id}.":
+                        continue
                 self._agent_created_tabs.discard(tab_id)
                 self._chrome_tabs_ungroup(tab_id)
-                if (target_id := self._tab_to_target.get(tab_id)) is not None:
-                    with suppress(Exception):
-                        await self._cdp_send("Target.closeTarget", {"targetId": target_id})
-        return {}
+                removed_tab_ids.append(tab_id)
+        return {"removedTabIds": removed_tab_ids}
 
     async def _dispatch_rpc(self, method: str, params: dict[str, Any]) -> Any:  # noqa: ANN401
         if method == "tabs.list":
@@ -563,7 +567,11 @@ class SimulatedChromeExtension:
 
     async def _dispatch_tab_rpc(self, method: str, tab_id: int) -> dict[str, Any]:
         if method == "tabs.attach":
-            return {"tabId": tab_id, "targetInfo": await self._attach_tab_cdp(tab_id)}
+            return {
+                "tabId": tab_id,
+                "targetInfo": await self._attach_tab_cdp(tab_id),
+                "agentCreated": tab_id in self._agent_created_tabs,
+            }
         if method == "tabs.detach":
             await self._rpc_detach_tab(tab_id)
             return {}
@@ -571,10 +579,17 @@ class SimulatedChromeExtension:
             self._keep_tab(tab_id)
             return {}
         target_id = self._tab_to_target.get(tab_id)
-        if method in {"tabs.remove", "tabs.activate"}:
-            if target_id is not None:
-                cdp_method = "Target.closeTarget" if method == "tabs.remove" else "Target.activateTarget"
-                await self._cdp_send(cdp_method, {"targetId": target_id})
+        if method == "tabs.remove":
+            if target_id is None:
+                msg = f"No tab with id: {tab_id}."
+                raise RuntimeError(msg)
+            result = await self._cdp_send("Target.closeTarget", {"targetId": target_id})
+            if result.get("success") is not True:
+                msg = "Chromium refused to close the tab."
+                raise RuntimeError(msg)
+            return {}
+        if method == "tabs.activate" and target_id is not None:
+            await self._cdp_send("Target.activateTarget", {"targetId": target_id})
             return {}
         if method == "tabs.getWindow" and target_id is not None:
             return await self._cdp_send("Browser.getWindowForTarget", {"targetId": target_id})
@@ -615,6 +630,7 @@ async def extension_e2e_harness(
             mode="extension",
             output_dir=tmp_path / "out",
             allow_private_networks=allow_private_networks,
+            allow_loopback=allow_private_networks,
             filesystem=filesystem,
             extension_hub=hub,
         )

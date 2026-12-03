@@ -21,7 +21,6 @@ if TYPE_CHECKING:
     from mindroom.browser import page_controller as pc
 
 _EXTENSION_ATTACH_PAGE_TIMEOUT_SECONDS = 15.0
-_STOP_TAB_LIST_TIMEOUT_SECONDS = 2.0
 
 
 class ExtensionBrowserController:
@@ -234,20 +233,27 @@ class ExtensionBrowserController:
         except ExtensionRPCError as exc:
             raise PlaywrightBrowserError(str(exc)) from exc
 
-    async def close_unattached_tab(self, target_id: str) -> bool:
-        """Close an unattached tab directly without attaching the Chrome debugger."""
+    async def close_tab(self, target_id: str, *, on_page_closed: Callable[[Page], None]) -> bool:
+        """Close an attached or unattached tab via Chrome, refreshing the catalog after reconnect."""
+        if target_id in self._registry.retired_target_ids:
+            return False
+        if target_id not in self._target_id_to_chrome_tab:
+            await self.list_tabs()
         relay = self.relay
-        chrome_tab_id = self.unattached_tab_ids.get(target_id)
+        chrome_tab_id = self._target_id_to_chrome_tab.get(target_id)
         if chrome_tab_id is None or target_id in self._registry.retired_target_ids or relay is None:
             return False
+        # The extension's onRemoved event can clear the registry before the RPC returns.
+        tab = self._registry.tabs.get(target_id)
         try:
             await relay.remove_tab(chrome_tab_id)
         except ExtensionRPCError as exc:
             raise PlaywrightBrowserError(str(exc)) from exc
+        if tab is not None:
+            on_page_closed(tab.page)
         if relay is self.relay:
             self._on_tab_removed(chrome_tab_id)
         else:
-            self._target_ownership.pop(target_id, None)
             self._registry.remove(target_id)
         return True
 
@@ -365,25 +371,6 @@ class ExtensionBrowserController:
             self._target_ownership.pop(tid, None)
             self._registry.remove(tid)
 
-    async def retire_owned_tabs(self) -> None:
-        """Retire only targets Chrome still marks for closure on an explicit disconnect."""
-        relay = self.relay
-        if relay is None or not self._chrome_tab_to_target_id:
-            return
-        # A tab in owned_pages can have been kept in Chrome since the last listing.
-        # Query only Chrome metadata so unresponsive Playwright pages do not delay stop.
-        with suppress(ExtensionRPCError, TimeoutError):
-            raw_tabs = await asyncio.wait_for(relay.list_tabs(), timeout=_STOP_TAB_LIST_TIMEOUT_SECONDS)
-            if relay is self.relay:
-                self._registry.retired_target_ids.update(
-                    target_id
-                    for raw in raw_tabs
-                    if raw.get("agentCreated", False)
-                    and isinstance(tab_id := raw.get("tabId"), int)
-                    and not isinstance(tab_id, bool)
-                    and (target_id := self._chrome_tab_to_target_id.get(tab_id)) is not None
-                )
-
     def reset_session_state(self) -> ExtensionCDPRelay | None:
         """Clear session tab mappings and detach the relay reference for async cleanup."""
         if self._pending_page_future is not None and not self._pending_page_future.done():
@@ -400,20 +387,14 @@ class ExtensionBrowserController:
         relay, self.relay = self.relay, None
         return relay
 
-    async def stop(
-        self,
-        *,
-        close_agent_tabs: bool = False,
-        relay: ExtensionCDPRelay | None = None,
-    ) -> None:
-        """Stop the active or detached extension relay, optionally closing unmarked agent tabs."""
-        if relay is None:
-            if close_agent_tabs:
-                await self.retire_owned_tabs()
-            relay = self.reset_session_state()
+    async def stop(self, *, close_agent_tabs: bool = False) -> None:
+        """Stop the relay and retire only the target IDs that Chrome confirms closing."""
+        targets = self._chrome_tab_to_target_id.copy() if close_agent_tabs else {}
+        relay = self.reset_session_state()
         if relay is not None:
             with suppress(Exception):
-                await relay.stop(close_agent_tabs=close_agent_tabs)
+                removed = await relay.stop(close_agent_tabs=close_agent_tabs)
+                self._registry.retired_target_ids.update(targets[tab_id] for tab_id in removed if tab_id in targets)
 
     async def stop_owned_hub(self) -> None:
         """Stop the fallback ``BrowserExtensionHub`` if this controller created it."""

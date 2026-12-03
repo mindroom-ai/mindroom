@@ -207,7 +207,7 @@ _HOST_READ_PARAM_DESCRIPTIONS: dict[str, str] = {
 _HOST_CONTROL_PARAM_DESCRIPTIONS: dict[str, str] = {
     "profile": "Profile name (default mindroom).",
     "targetId": "Tab ID (required for focus; defaults to active tab).",
-    "timeoutMs": "Upload/dialog timeout (ms).",
+    "timeoutMs": "Upload timeout or next-dialog arm lifetime (ms).",
     "observation": "Post-action observation for open/navigate/act ('snapshot' by default for updated refs after settling, 'none' to omit; evaluate defaults to 'none').",
 }
 
@@ -386,13 +386,19 @@ def _validate_desktop_browser_url(
     stable_targeting: bool | None,
 ) -> str:
     """Validate a desktop browser URL on the server, deferring loopback policy only to stable-targeted bridges."""
-    allow_loopback = stable_targeting is True
+    allow_loopback = True if stable_targeting is True else None
     return validate_server_fetch_url(
         url,
         allow_private_networks=allow_private_networks,
         allow_loopback=allow_loopback,
         resolve_hostnames=not (allow_loopback and is_loopback_url_target(url)),
     )
+
+
+def _validate_browser_timeout(timeout_ms: int | None) -> None:
+    if timeout_ms is not None and (isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0):
+        msg = "timeoutMs must be a positive integer."
+        raise ValueError(msg)
 
 
 def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
@@ -462,9 +468,7 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
     if timeout_ms is not None and action not in {"upload", "dialog"}:
         msg = "Browser target=desktop does not support: timeoutMs."
         raise ValueError(msg)
-    if timeout_ms is not None and (isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0):
-        msg = "timeoutMs must be a positive integer."
-        raise ValueError(msg)
+    _validate_browser_timeout(timeout_ms)
 
     if action == "open":
         normalized_url = _clean_str(target_url)
@@ -1008,7 +1012,7 @@ class BrowserTools(Toolkit):
             ref: Element ref or CSS selector (required for upload).
             inputRef: Upload input selector/ref.
             element: CSS selector for element upload.
-            timeoutMs: Upload/dialog timeout in ms.
+            timeoutMs: Upload timeout or next-dialog arm lifetime in ms.
             accept: Accept next dialog.
             promptText: Dialog prompt text.
             request: Action payload for action='act'.
@@ -1189,7 +1193,7 @@ class BrowserTools(Toolkit):
                     validate_server_fetch_url,
                     target_url,
                     allow_private_networks=self._allow_private_networks,
-                    allow_loopback=self._worker_display is not None,
+                    allow_loopback=True if self._worker_display is not None else None,
                 )
                 return json.dumps(
                     await self._open_tab(profile_name, target_url, observation=observation),
@@ -1244,7 +1248,7 @@ class BrowserTools(Toolkit):
                     validate_server_fetch_url,
                     target_url,
                     allow_private_networks=self._allow_private_networks,
-                    allow_loopback=self._worker_display is not None,
+                    allow_loopback=True if self._worker_display is not None else None,
                 )
                 return json.dumps(
                     await self._navigate(profile_name, target_url, _clean_str(targetId), observation=observation),
@@ -1872,6 +1876,7 @@ class BrowserTools(Toolkit):
         prompt_text: str | None,
         timeout_ms: int | None,
     ) -> dict[str, Any]:
+        _validate_browser_timeout(timeout_ms)
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
         payload: dict[str, Any] = {
@@ -1889,7 +1894,7 @@ class BrowserTools(Toolkit):
             payload.update(armed=False, dialogType=resolved.dialog_type, resolved=True)
             payload.update(await pc.capture_post_action_observation(tab))
             return payload
-        pc.arm_dialog(tab, accept=accept, prompt_text=prompt_text)
+        pc.arm_dialog(tab, accept=accept, prompt_text=prompt_text, timeout_ms=timeout_ms)
         return payload
 
     async def _require_running_read_tab(
@@ -2056,7 +2061,7 @@ class BrowserTools(Toolkit):
         async with session.lock:
             launch_settings = self._launch_settings(profile_name)
             egress, allow_private_networks = launch_settings.egress, launch_settings.allow_private_networks
-            allow_loopback = self._worker_display is not None
+            allow_loopback = True if self._worker_display is not None else None
             state = session.profiles.get(profile_name)
             if state is not None:
                 # A toolkit sharing this session may have launched it under settings the operator has since changed.

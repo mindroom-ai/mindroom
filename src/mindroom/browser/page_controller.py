@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
@@ -94,11 +95,17 @@ async def _dismiss_then_close_cdp(tab: BrowserTabState, active: ActiveDialog) ->
     await tab.cdp_session.close(fast=True)
 
 
+def _take_pending_dialog(tab: BrowserTabState) -> PendingDialog | None:
+    behavior, tab.pending_dialog = tab.pending_dialog, None
+    if behavior is not None and (behavior.deadline is None or time.monotonic() < behavior.deadline):
+        return behavior
+    return None
+
+
 def _on_page_dialog(tab: BrowserTabState, dialog: Dialog) -> None:
-    if (behavior := tab.pending_dialog) is None:
+    if (behavior := _take_pending_dialog(tab)) is None:
         record_active_dialog(tab, dialog)
         return
-    tab.pending_dialog = None
     spawn_dialog_task(_answer_pending_dialog_safe(dialog, behavior))
 
 
@@ -379,10 +386,9 @@ async def list_tabs(
 
 async def handle_dialog(tab: BrowserTabState, dialog: Dialog) -> None:
     """Answer one browser dialog if pre-armed; otherwise record it passively as ``tab.active_dialog``."""
-    if (behavior := tab.pending_dialog) is None:
+    if (behavior := _take_pending_dialog(tab)) is None:
         record_active_dialog(tab, dialog)
         return
-    tab.pending_dialog = None
     await _answer_pending_dialog(dialog, behavior)
 
 
@@ -399,9 +405,10 @@ async def resolve_dialog_and_settle(
     return resolved
 
 
-def arm_dialog(tab: BrowserTabState, *, accept: bool, prompt_text: str | None) -> None:
-    """Arm how the next browser dialog on one tab should be handled."""
-    tab.pending_dialog = PendingDialog(accept=accept, prompt_text=prompt_text)
+def arm_dialog(tab: BrowserTabState, *, accept: bool, prompt_text: str | None, timeout_ms: int | None = None) -> None:
+    """Arm how the next browser dialog on one tab should be handled, optionally until a deadline."""
+    deadline = None if timeout_ms is None else time.monotonic() + timeout_ms / 1000
+    tab.pending_dialog = PendingDialog(accept=accept, prompt_text=prompt_text, deadline=deadline)
 
 
 __all__ = [

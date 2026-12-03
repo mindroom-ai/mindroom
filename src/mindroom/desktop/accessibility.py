@@ -12,6 +12,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
@@ -431,6 +432,11 @@ class AccessibilityCapture:
     input_window_id: int | None = None
 
 
+@dataclass(slots=True)
+class _KeyboardInputProgress:
+    started: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class KeyboardTarget:
     """One validated keyboard target and pre-input guard."""
@@ -442,9 +448,36 @@ class KeyboardTarget:
     input_window_id: int | None = None
     allow_xpc_panel: bool = False
     element_reference: object | None = None
+    recipient_focus_guard: Callable[[int], None] | None = None
+    preflight_guard: Callable[[], None] | None = None
+    _progress: _KeyboardInputProgress = field(default_factory=_KeyboardInputProgress, repr=False, compare=False)
+
+    @property
+    def input_started(self) -> bool:
+        """Whether any keyboard input has reached the delivery boundary."""
+        return self._progress.started
+
+    def mark_input_started(self) -> None:
+        """Record that input is about to be posted; never call this during preflight."""
+        self._progress.started = True
+
+    def preflight(self) -> None:
+        """Verify the pinned target before changing focus, without inspecting the old window's focused field."""
+        (self.preflight_guard or self.guard)()
+
+    def for_recipient(self, pid: int) -> KeyboardTarget:
+        """Add a focus check for a separately owned recipient, such as an XPC panel."""
+        if pid == self.process_id or (check_focus := self.recipient_focus_guard) is None:
+            return self
+
+        def guard() -> None:
+            self.guard()
+            check_focus(pid)
+
+        return replace(self, guard=guard)
 
     def __call__(self) -> None:
-        """Run the pre-input target guard."""
+        """Check the input target without marking any input as sent."""
         self.guard()
 
 
@@ -1146,10 +1179,14 @@ class MacAccessibilityBackend:
         """Revalidate a target without activating and return a guard to run before each keyboard input."""
         revalidate = self._current_window_state if allow_window_fallback else self._fresh_state
         stored = revalidate(app_id, state_id)
+        progress = _KeyboardInputProgress()
         application = stored.application
         if application is None:
             _require_no_visible_protected_security_app()
-            return KeyboardTarget(_primary_screen_keyboard_guard)
+            return KeyboardTarget(
+                lambda: self._primary_screen_keyboard_guard(input_posted=progress.started),
+                _progress=progress,
+            )
         if stored.window_reference is None:
             msg = "Accessibility target window is missing; request get_app_state again before typing."
             raise AccessibilityError(msg)
@@ -1159,11 +1196,10 @@ class MacAccessibilityBackend:
         expected_rect = stored.public.window
         expected_title = stored.raw_window_title
         expected_sheets = _attached_sheet_signature(stored.attached_sheets)
-        input_window_id = self._keyboard_input_window_id(expected_pid, stored)
-        input_posted = False
+        app_reference = self._services.AXUIElementCreateApplication(expected_pid)
+        input_window_id = self._keyboard_input_window_id(app_reference, stored)
 
-        def guard() -> None:
-            nonlocal input_posted
+        def check_window() -> None:
             try:
                 resolved = self._resolve_window(
                     app_id,
@@ -1183,7 +1219,7 @@ class MacAccessibilityBackend:
                 and resolved.window_id != expected_window_id
             )
             title_changed = (
-                not input_posted
+                not progress.started
                 and resolved is not None
                 and expected_title is not None
                 and resolved.raw_window_title != expected_title
@@ -1198,12 +1234,15 @@ class MacAccessibilityBackend:
                 or title_changed
                 or sheets_changed
             ):
-                if not input_posted:
+                if not progress.started:
                     msg = "The allowed application window changed before any input was sent; nothing was typed."
                     raise AccessibilityError(msg) from cause
                 msg = "The allowed application window changed; input stopped and its outcome may be partial."
                 raise AccessibilityActionOutcomeUnknownError(msg) from cause
-            input_posted = True
+
+        def guard() -> None:
+            check_window()
+            self._require_nonsecure_keyboard_focus(app_reference, input_posted=progress.started)
 
         return KeyboardTarget(
             guard=guard,
@@ -1212,6 +1251,9 @@ class MacAccessibilityBackend:
             window=expected_rect,
             input_window_id=input_window_id,
             allow_xpc_panel=stored.allow_xpc_panel,
+            recipient_focus_guard=partial(self._require_nonsecure_recipient_focus, progress),
+            preflight_guard=check_window,
+            _progress=progress,
         )
 
     def prepare_capture(self, app_id: str, state_id: str) -> AccessibilityCapture:
@@ -1632,6 +1674,7 @@ class MacAccessibilityBackend:
         guard()
         process_id = None if current.application is None else int(current.application.processIdentifier())
         input_window_id = macos_skylight.ax_window_id(reference)
+        progress = _KeyboardInputProgress()
         return KeyboardTarget(
             guard=guard,
             process_id=process_id,
@@ -1640,6 +1683,8 @@ class MacAccessibilityBackend:
             input_window_id=input_window_id,
             allow_xpc_panel=current.allow_xpc_panel,
             element_reference=reference,
+            recipient_focus_guard=partial(self._require_nonsecure_recipient_focus, progress),
+            _progress=progress,
         )
 
     def _ensure_window_main_for_focus(self, current: _StoredMacState) -> object | None:
@@ -1848,7 +1893,7 @@ class MacAccessibilityBackend:
         focused_attr = self._services.kAXFocusedWindowAttribute
         previous_window = self._copy_attribute(app_reference, focused_attr)
         if target is not None:
-            target()
+            target.preflight()
         previous_pid = pid if previous is None else previous.processIdentifier()
         if self._frontmost_pid() != previous_pid or os_safety.is_macos_screen_locked():
             return False
@@ -2995,9 +3040,60 @@ class MacAccessibilityBackend:
             return None
         return pid
 
-    def _keyboard_input_window_id(self, expected_pid: int, stored: _StoredMacState) -> int | None:
+    def _primary_screen_keyboard_guard(self, *, input_posted: bool) -> None:
+        _require_no_visible_protected_security_app()
+        if callable(create_system_wide := getattr(self._services, "AXUIElementCreateSystemWide", None)):
+            self._require_nonsecure_keyboard_focus(create_system_wide(), input_posted=input_posted)
+
+    def _require_nonsecure_recipient_focus(self, progress: _KeyboardInputProgress, pid: int) -> None:
+        self._require_nonsecure_keyboard_focus(
+            self._services.AXUIElementCreateApplication(pid),
+            input_posted=progress.started,
+        )
+
+    def _require_nonsecure_keyboard_focus(self, focus_root: object, *, input_posted: bool) -> None:
+        read = partial(self._keyboard_focus_attribute, input_posted=input_posted)
+        focused = read(focus_root, self._services.kAXFocusedUIElementAttribute, optional=True)
+        if focused is None:
+            return
+        role = read(focused, self._services.kAXRoleAttribute, optional=False)
+        subrole = read(focused, self._services.kAXSubroleAttribute, optional=True)
+        if "AXSecureTextField" in (role, subrole):
+            reason = "A secure text field took focus"
+            raise self._keyboard_focus_error(reason, input_posted=input_posted)
+
+    def _keyboard_focus_attribute(
+        self,
+        reference: object,
+        attribute: str,
+        *,
+        optional: bool,
+        input_posted: bool,
+    ) -> object | None:
+        error, value = self._services.AXUIElementCopyAttributeValue(reference, attribute, None)
+        if error == self._services.kAXErrorSuccess:
+            return value
+        if optional:
+            if error == getattr(self._services, "kAXErrorNoValue", -25212):
+                return None
+            if attribute == self._services.kAXSubroleAttribute and error in (
+                getattr(self._services, "kAXErrorAttributeUnsupported", -25205),
+                getattr(self._services, "kAXErrorNotImplemented", -25208),
+            ):
+                return None
+        reason = f"Could not verify keyboard focus through macOS accessibility ({attribute}, error {error})"
+        raise self._keyboard_focus_error(reason, input_posted=input_posted)
+
+    @staticmethod
+    def _keyboard_focus_error(reason: str, *, input_posted: bool) -> AccessibilityError:
+        if input_posted:
+            msg = f"{reason}; input stopped and its outcome may be partial."
+            return AccessibilityActionOutcomeUnknownError(msg)
+        msg = f"{reason}; no keyboard input was sent."
+        return AccessibilityError(msg)
+
+    def _keyboard_input_window_id(self, app_element: object, stored: _StoredMacState) -> int | None:
         """Resolve the target window's own focused or embedded child window ID without leaking sibling host windows."""
-        app_element = self._services.AXUIElementCreateApplication(expected_pid)
         focused = self._copy_attribute(app_element, self._services.kAXFocusedUIElementAttribute)
         if focused is not None:
             focused_window = self._copy_attribute(focused, getattr(self._services, "kAXWindowAttribute", "AXWindow"))
