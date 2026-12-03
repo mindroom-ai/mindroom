@@ -691,7 +691,9 @@ class MatrixRoomTools(Toolkit):
         unfinished = [
             i
             for i, result in enumerate(results)
-            if len(result.rows) < limit and result.page and result.page.has_native_more
+            if result.page
+            and result.page.has_native_more
+            and (len(result.rows) < limit or any(row["reply_count"] == 0 for row, _event in result.rows))
         ]
         if unfinished:
             # Give each unfinished room a fair share of the extra native pages, up to the per-room cap.

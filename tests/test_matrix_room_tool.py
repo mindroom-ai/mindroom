@@ -2283,7 +2283,8 @@ async def test_threads_all_rooms_keeps_first_pass_rows_when_top_up_is_rate_limit
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_membership")
-async def test_threads_all_rooms_later_prefers_newer_native_roots_from_second_pass() -> None:
+@pytest.mark.parametrize("limit", [1, 2])
+async def test_threads_all_rooms_later_prefers_newer_native_roots_from_second_pass(limit: int) -> None:
     """An older standalone root found on pass one must not displace a newer match from pass two."""
     ctx = _all_rooms_context(shared_members=_joined(_AGENT_ID))
     roots = ["$newest", "$newer", "$standalone"]
@@ -2294,20 +2295,55 @@ async def test_threads_all_rooms_later_prefers_newer_native_roots_from_second_pa
     _serve_workflow_pages(
         ctx,
         {
-            (ctx.room_id, None): ([_thread_event("$not-snoozed", ts=4000)], "older"),
-            (ctx.room_id, "older"): ([_thread_event("$newest", ts=3000), _thread_event("$newer", ts=2000)], None),
+            (ctx.room_id, None): (
+                [_thread_event(f"$not-snoozed-{i}", ts=4100 - i, reply_count=1) for i in range(100)],
+                "older",
+            ),
+            (ctx.room_id, "older"): (
+                [_thread_event("$newest", ts=3000, reply_count=1), _thread_event("$newer", ts=2000, reply_count=1)],
+                None,
+            ),
         },
         messages={(ctx.room_id, None): ([_thread_event("$standalone", ts=1000)], None)},
     )
     tool = MatrixRoomTools()
     with tool_runtime_context(ctx), patch(_APPROVAL_STORE, return_value=None):
-        cross_room = json.loads(await tool.matrix_room(action="threads", room_id="all", workflow="later", limit=2))
+        cross_room = json.loads(await tool.matrix_room(action="threads", room_id="all", workflow="later", limit=limit))
         named_room = json.loads(
-            await tool.matrix_room(action="threads", room_id=ctx.room_id, workflow="later", limit=2),
+            await tool.matrix_room(action="threads", room_id=ctx.room_id, workflow="later", limit=limit),
         )
-    assert [row["thread_id"] for row in named_room["threads"]] == roots[:2]
-    assert [row["thread_id"] for row in cross_room["threads"]] == roots[:2]
+    assert [row["thread_id"] for row in named_room["threads"]] == roots[:limit]
+    assert [row["thread_id"] for row in cross_room["threads"]] == roots[:limit]
     assert cross_room["has_more"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_membership")
+@pytest.mark.parametrize("has_replies", [True, False], ids=["native-only", "native-exhausted"])
+async def test_threads_all_rooms_full_page_skips_unneeded_second_pass(*, has_replies: bool) -> None:
+    """A full native page or exhausted native history does not trigger a second pass."""
+    ctx = _all_rooms_context(shared_members=_joined(_AGENT_ID))
+    ctx.client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
+        events=[_tag_event(tid, "snoozed", _SNOOZE) for tid in ("$here", "$unseen")],
+        room_id=room_id,
+    )
+    root = _thread_event("$here", reply_count=int(has_replies))
+    counts = _serve_workflow_pages(
+        ctx,
+        {(ctx.room_id, None): ([root], "older") if has_replies else ([], None)},
+        messages={(ctx.room_id, None): ([] if has_replies else [root], None)},
+    )
+    with tool_runtime_context(ctx), patch(_APPROVAL_STORE, return_value=None):
+        payload = json.loads(
+            await MatrixRoomTools().matrix_room(action="threads", room_id="all", workflow="later", limit=1),
+        )
+    (row,) = payload["threads"]
+    assert row["thread_id"] == "$here"
+    assert type(row["reply_count"]) is int
+    assert row["reply_count"] == int(has_replies)
+    assert payload["has_more"] is has_replies
+    assert counts == {ctx.room_id: 1}
+    assert "failed_room_ids" not in payload
 
 
 @pytest.mark.asyncio
