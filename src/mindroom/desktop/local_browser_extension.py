@@ -242,21 +242,22 @@ class ExtensionBrowserController:
 
         ready = self._page_ready.get(chrome_tab_id)
         try:
-            async with asyncio.timeout(min(self._call_timeout_seconds, _EXTENSION_ATTACH_PAGE_TIMEOUT_SECONDS)):
-                if ready is not None:
-                    await ready.wait()
-                else:
-                    ready = self._page_ready[chrome_tab_id] = asyncio.Event()
-                    try:
-                        if relay.has_announced_page(chrome_tab_id):
+            if ready is not None:
+                await ready.wait()
+            else:
+                ready = self._page_ready[chrome_tab_id] = asyncio.Event()
+                try:
+                    announced = relay.has_announced_page(chrome_tab_id)
+                    if not announced:
+                        await relay.attach_tab(chrome_tab_id, before_send=before_send)
+                    async with asyncio.timeout(min(self._call_timeout_seconds, _EXTENSION_ATTACH_PAGE_TIMEOUT_SECONDS)):
+                        if announced:
                             await self._recover_page(relay, target_id, live_pages())
-                        else:
-                            await relay.attach_tab(chrome_tab_id, before_send=before_send)
                         await ready.wait()
-                    finally:
-                        if self._page_ready.get(chrome_tab_id) is ready:
-                            self._page_ready.pop(chrome_tab_id)
-                        ready.set()
+                finally:
+                    if self._page_ready.get(chrome_tab_id) is ready:
+                        self._page_ready.pop(chrome_tab_id)
+                    ready.set()
         except (ExtensionRPCError, TimeoutError) as exc:
             msg = (
                 f"Timed out waiting for browser extension tab {target_id!r} to attach."

@@ -1823,8 +1823,10 @@ async def test_relay_ignores_boolean_tab_ids() -> None:
 
 
 @pytest.mark.asyncio
-async def test_extension_target_id_recovers_from_catalogue_and_is_retired_on_removal() -> None:
-    """The first targeted action can rediscover a stable ID, but catalogue ownership does not bind a Page."""
+async def test_extension_target_id_recovers_from_catalogue_and_is_retired_on_removal(  # noqa: PLR0915 - one target lifecycle
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A slow shared attach can bind a catalogue ID, and only removal retires it."""
     registry = BrowserTabRegistry(retire_on_page_close=False)
     controller = ExtensionBrowserController(registry)
     relay = AsyncMock(spec=ExtensionCDPRelay)
@@ -1842,16 +1844,35 @@ async def test_extension_target_id_recovers_from_catalogue_and_is_retired_on_rem
     relay.tab_for_page_identity.return_value = None
     assert await controller.bind_new_page(page, relay) is None
 
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: now)
+    queued, send, attached = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
     async def attach(tab_id: int, *, before_send: Callable[[], None]) -> None:
+        queued.set()
+        await send.wait()
         before_send()
         assert tab_id == 7
         relay.tab_for_page_identity.return_value = 7
         relay.tab_ownership.return_value = True
+        attached.set()
+
+    async def prove_page() -> None:
+        await attached.wait()
         assert await controller.bind_new_page(page, relay) == expected
 
     relay.attach_tab.side_effect = attach
     relay.has_announced_page.return_value = False
-    await controller.ensure_target_attached(expected, live_pages=tuple)
+    async with asyncio.TaskGroup() as group:
+        group.create_task(controller.ensure_target_attached(expected, live_pages=tuple))
+        await queued.wait()
+        group.create_task(controller.ensure_target_attached(expected, live_pages=tuple))
+        group.create_task(prove_page())
+        await asyncio.sleep(0)  # Let the co-waiter join before advancing the clock.
+        loop.call_later(20, send.set)
+        now += 20  # Attachment alone exceeds the 15-second Page budget.
+    relay.attach_tab.assert_awaited_once()
     registry.active_target_id = expected
     bound, unattached = await controller.list_tabs()
     assert (bound["targetId"], bound["active"], bound["attached"], bound["owned"]) == (expected, False, True, True)
