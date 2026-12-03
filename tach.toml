@@ -1480,6 +1480,9 @@ visibility = [
     "mindroom.history.conversation_text",
     "mindroom.history.request_messages",
     "mindroom.history.run_checkpoint",
+    "mindroom.history.idle_compaction",
+    "mindroom.history.native_checkpoint",
+    "mindroom.history.tool_pruning",
 ]
 
 [[modules]]
@@ -4763,7 +4766,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.history.tool_pruning"
-depends_on = ["mindroom.llm", "mindroom.logging_config"]
+depends_on = ["mindroom.history.run_visibility", "mindroom.logging_config"]
 visibility = [
     "mindroom.history.idle_compaction",
     "mindroom.history.mid_turn_compaction",
@@ -4861,6 +4864,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.history.compaction",
     "mindroom.history.replay",
+    "mindroom.history.run_visibility",
     "mindroom.history.runtime",
     "mindroom.history.storage",
     "mindroom.history.summarizer",
@@ -4978,6 +4982,7 @@ depends_on = [
     "mindroom.history.native_compaction_hook",
     "mindroom.history.tool_pruning",
     "mindroom.history.replay",
+    "mindroom.history.run_visibility",
     "mindroom.history.storage",
     "mindroom.history.summary_call",
     "mindroom.history.summary_fork",

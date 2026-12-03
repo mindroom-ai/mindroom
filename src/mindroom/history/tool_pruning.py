@@ -8,7 +8,7 @@ from ast import literal_eval
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.llm.runs import RunStatus
+from mindroom.history.run_visibility import has_active_pause
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
@@ -314,7 +314,7 @@ def can_prune_tool_outputs(
     allowed: bool,
 ) -> bool:
     """Require permission to prune and preserve exact replay for paused runs and strict thinking prefixes."""
-    if not allowed or any(run.status == RunStatus.paused for run in runs):
+    if not allowed or has_active_pause(runs):
         return False
     strict = model.capabilities.strict_thinking_prefix
     return strict is None or not strict(request)

@@ -17,6 +17,7 @@ from mindroom.history.compaction import (
 )
 from mindroom.history.native_compaction_hook import native_transcript
 from mindroom.history.replay import current_summary_text, scope_visible_runs
+from mindroom.history.run_visibility import has_active_pause
 from mindroom.history.storage import latest_summary_row_id, persist_native_after_checkpoint, read_chunk_basis
 from mindroom.history.summary_call import CompactionSummaryIncompleteError, request_native_compaction
 from mindroom.history.summary_fork import SummaryFork, compaction_fork_request, pin_warm_dispatch
@@ -25,7 +26,6 @@ from mindroom.history.tool_pruning import tier1_min_headroom
 from mindroom.history.types import CompactionOutcome, NativeCompactionAnchor, owner_scope
 from mindroom.hooks import EVENT_COMPACTION_BEFORE
 from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
-from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import (
     AFTER_CHECKPOINT_KEY,
@@ -135,7 +135,7 @@ def _native_anchor(
 ) -> tuple[Message, str] | None:
     """Return the final assistant anchor and strict coverage proof, or decline without a provider call."""
     native = request.native_compaction
-    if native is None or any(run.status is RunStatus.paused for run in session.runs):
+    if native is None or has_active_pause(session.runs):
         return None
     answer = runs[-1].messages[-1] if runs and runs[-1].messages else None
     if (

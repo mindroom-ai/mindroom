@@ -363,7 +363,6 @@ class ConversationStore:
         usage: dict[str, object] | None,
         state: dict[str, Any] | None,
         interrupted: bool = False,
-        retry_failed_member: bool = False,
     ) -> SaveOutcome:
         """Save one run from its stored dict, its ``usage`` snapshot when given, and ``state`` in one transaction.
 
@@ -374,16 +373,7 @@ class ConversationStore:
             try:
                 with self.transaction(write=True) as connection:
                     created = ensure_session_row(connection, self.names, session)
-                    saved = _write_run(
-                        connection,
-                        self.names,
-                        session.session_id,
-                        data,
-                        kind,
-                        interrupted,
-                        written,
-                        retry_failed_member=retry_failed_member,
-                    )
+                    saved = _write_run(connection, self.names, session.session_id, data, kind, interrupted, written)
                     if usage is not None and saved.outcome != "final":
                         _record_usage(
                             connection,
@@ -824,23 +814,15 @@ def persist_to(
     The save mirrors itself in ``session.runs`` in the lane, where the session's saves run one at a time; it completes
     even when the caller is cancelled, as the lane's operations do. ``on_saved``, when given, runs after each record
     whose turn row is written; a hook failure is logged but does not undo the save.
-
-    A retry of a live member's failed terminal save may fill in a missing or still-paused row after its team is final.
     """
 
     async def persist(record: AnyRunRecord) -> None:
         data, kind, usage = _stored_dict(record), run_kind(record), run_usage_snapshot(record, kind=usage_kind)
         turn = replays is None or replays(record)
-        retry_member = (
-            record.persist_failed
-            and kind == "agent"
-            and record.parent_run_id is not None
-            and record.status not in (RunStatus.paused, RunStatus.running)
-        )
 
         def save(opened: ConversationStore, state: dict[str, Any]) -> SaveOutcome | None:
             if turn:
-                return opened._save(session, data, kind, usage=usage, state=state, retry_failed_member=retry_member)
+                return opened._save(session, data, kind, usage=usage, state=state)
             opened._save_usage(session, data, usage, state=state)
             return None
 
@@ -1032,8 +1014,6 @@ def _write_run(
     kind: SessionKind,
     interrupted: bool,
     written: dict[str, _Rows],
-    *,
-    retry_failed_member: bool,
 ) -> _Saved:
     """Write one run from its stored dict by ``ConversationStore.save_run``'s rules; an interrupted one is not final.
 
@@ -1058,13 +1038,7 @@ def _write_run(
         raise ValueError(msg)
     # A top-level run, or a member's team run, whose stored status is visible is final; a member's own is not.
     judged = team_run if parent_run_id is not None else stored
-    # A live deferred save can settle a missing or paused member, but cannot overwrite an already settled outcome.
-    retry_unsettled_member = (
-        retry_failed_member
-        and team_run is not None
-        and (stored is None or (stored.parent_run_id == parent_run_id and stored.status == RunStatus.paused))
-    )
-    if not interrupted and judged is not None and judged.status not in _NON_VISIBLE and not retry_unsettled_member:
+    if not interrupted and judged is not None and judged.status not in _NON_VISIBLE:
         return _Saved(run_id, "final")
     if stored is None:
         moved, created_at, seq = True, data.get("created_at") or now, _next_seq(connection, names)

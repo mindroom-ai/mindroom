@@ -16,6 +16,7 @@ from mindroom.history.native_checkpoint import (
     pending_idle_compaction_is_current,
 )
 from mindroom.history.replay import estimate_prompt_visible_history_tokens, estimate_summary_tokens, scope_visible_runs
+from mindroom.history.run_visibility import has_active_pause
 from mindroom.history.runtime import history_budget_for_runs, scope_fork_from_warm_frame
 from mindroom.history.storage import read_scope_state, set_pending_idle_compaction
 from mindroom.history.summarizer import Summarizer, SummaryModel
@@ -23,7 +24,6 @@ from mindroom.history.tool_pruning import tier1_min_headroom
 from mindroom.history.types import PendingIdleCompaction, owner_scope
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import answering_identity
-from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.model_usage import message_context_tokens
 from mindroom.native_compaction import native_checkpoint_id
@@ -55,9 +55,7 @@ _PLAIN_ANSWER_WRAPPER_BYTES = 128  # Heuristic allowance for the serialized repl
 
 def idle_session_blocked(session: ConversationSession) -> bool:
     """Keep idle compaction out of persisted forced-compaction and paused approval work."""
-    return read_scope_state(session).force_compact_before_next_run or any(
-        run.status is RunStatus.paused for run in session.runs
-    )
+    return read_scope_state(session).force_compact_before_next_run or has_active_pause(session.runs)
 
 
 def resolve_idle_compaction_threshold(

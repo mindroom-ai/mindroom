@@ -18,14 +18,17 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.history import native_checkpoint
 from mindroom.history.idle_compaction import idle_session_blocked
 from mindroom.history.request_messages import build_resume_request
+from mindroom.history.run_visibility import has_active_pause
 from mindroom.history.storage import new_scope_session
+from mindroom.history.tool_pruning import can_prune_tool_outputs
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
+from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunMetrics, RunRecord, RunStatus, TeamRunRecord
 from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.store import persist_to
@@ -62,8 +65,10 @@ if TYPE_CHECKING:
 
     import httpx
 
+    from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import MessageMetrics
+    from mindroom.session_storage.types import ConversationSession
     from mindroom.teams.runtime import TeamRunEvent
 
 pytestmark = pytest.mark.asyncio
@@ -314,8 +319,8 @@ async def test_member_terminal_save_failure_still_hands_an_outcome_to_the_leader
     writes: list[RunStatus] = []
 
     async def persist(record: AnyRunRecord) -> None:
-        writes.append(record.status)
         if isinstance(record, RunRecord):
+            writes.append(record.status)
             msg = "database is locked"
             raise sqlite3.OperationalError(msg)
 
@@ -329,7 +334,7 @@ async def test_member_terminal_save_failure_still_hands_an_outcome_to_the_leader
     )
 
     [member] = record.ended_member_runs
-    assert writes == ([RunStatus.paused, RunStatus.completed, RunStatus.error] if paused else [RunStatus.completed] * 3)
+    assert writes == [RunStatus.paused if paused else RunStatus.completed]
     assert member.status is (RunStatus.error if paused else RunStatus.completed)
     assert member.persist_failed
     assert not member.requirements
@@ -468,8 +473,25 @@ async def test_repausing_flushes_a_completed_member_before_saving_the_team(tmp_p
         assert stored_member.status is RunStatus.paused
 
 
-@pytest.mark.parametrize("failure", ["member-once", "member-retry", "leader"])
-async def test_a_completed_team_retries_the_unsaved_member_only_after_saving_the_leader(
+def _assert_history_pause_guards(
+    session: ConversationSession,
+    model: ModelProvider,
+    anchor: AnyRunRecord,
+    *,
+    blocked: bool,
+) -> None:
+    reply = anchor.messages[-1]
+    request = ModelRequest(messages=(reply,), native_compaction=NativeCompactionReplay(route="test", threshold=None))
+    assert has_active_pause(session.runs) is blocked
+    assert idle_session_blocked(session) is blocked
+    assert can_prune_tool_outputs(model, request, session.runs, allowed=True) is not blocked
+    assert native_checkpoint._native_anchor(session, request, [anchor], warm_basis="prefix") == (
+        None if blocked else (reply, "prefix")
+    )
+
+
+@pytest.mark.parametrize("failure", ["transient", "persistent", "cancel-during-leader-save"])
+async def test_a_settled_team_does_not_leave_its_members_approval_active(
     tmp_path: Path,
     failure: str,
 ) -> None:
@@ -484,34 +506,64 @@ async def test_a_completed_team_retries_the_unsaved_member_only_after_saving_the
 
     async def persist(record: AnyRunRecord) -> None:
         writes.append(record.run_id)
-        is_member = isinstance(record, RunRecord)
-        if (is_member and (len(writes) == 1 or failure == "member-retry")) or (not is_member and failure == "leader"):
+        if isinstance(record, RunRecord) and (len(writes) == 1 or failure == "persistent"):
             msg = "database is locked"
             raise sqlite3.OperationalError(msg)
+        if (
+            isinstance(record, TeamRunRecord)
+            and record.status is RunStatus.completed
+            and failure == "cancel-during-leader-save"
+        ):
+            task = asyncio.current_task()
+            assert task is not None
+            # Deliver cancellation once the save has handed the write off to the lane. The lane still commits.
+            asyncio.get_running_loop().call_soon(task.cancel)
         await save(record)
 
-    _, finished = await collect(
-        resume_team(
-            team,
-            paused,
-            build_resume_request(paused=paused.messages, summary=None, history=[]),
-            context=lambda run_id: run_context(run_id, SQUAD),
-            approved={("checker", "c1"): approval("c1", "multiply", {"a": 6, "b": 7}, agent="checker")},
-            persist=persist,
-        ),
+    events = resume_team(
+        team,
+        paused,
+        build_resume_request(paused=paused.messages, summary=None, history=[]),
+        context=lambda run_id: run_context(run_id, SQUAD),
+        approved={("checker", "c1"): approval("c1", "multiply", {"a": 6, "b": 7}, agent="checker")},
+        persist=persist,
     )
+    if failure == "cancel-during-leader-save":
+        with pytest.raises(asyncio.CancelledError):
+            await collect(events)
+    else:
+        _, finished = await collect(events)
+        assert finished.ended_member_runs[0].persist_failed
 
-    [member] = finished.ended_member_runs
-    assert (finished.status, finished.content) == (RunStatus.completed, "Checked.")
-    assert finished.persist_failed is (failure == "leader")
-    assert writes == [member.run_id, finished.run_id] + ([] if failure == "leader" else [member.run_id])
     reloaded = store.load_session(SQUAD)
     assert reloaded is not None
-    stored_member = next(row for row in reloaded.runs if row.run_id == member.run_id)
-    recovered = failure == "member-once"
-    assert stored_member.status is (RunStatus.completed if recovered else RunStatus.paused)
-    assert idle_session_blocked(reloaded) is not recovered
-    assert member.persist_failed is not recovered
+    member, stored_team = reloaded.runs
+    assert (stored_team.status, stored_team.content) == (RunStatus.completed, "Checked.")
+    _assert_history_pause_guards(reloaded, leader, stored_team, blocked=False)
+    assert member.status is RunStatus.paused
+    assert writes == [member.run_id, stored_team.run_id]
+
+
+@pytest.mark.parametrize(
+    "pending",
+    [
+        RunRecord(run_id="agent", status=RunStatus.paused),
+        TeamRunRecord(run_id="team", team_id="squad", status=RunStatus.paused),
+        RunRecord(run_id="member", status=RunStatus.paused, parent_run_id="missing-team"),
+    ],
+    ids=["agent", "team", "orphan-member"],
+)
+async def test_active_pauses_still_block_changes_to_history(pending: AnyRunRecord) -> None:
+    session = new_scope_session(session_id=SQUAD, scope=HistoryScope(kind="team", scope_id="squad"))
+    anchor = TeamRunRecord(
+        run_id="earlier",
+        team_id="squad",
+        status=RunStatus.completed,
+        messages=[Message(role="assistant", content="Hi")],
+    )
+    session.runs = [anchor, pending]
+
+    _assert_history_pause_guards(session, scripted("leader-model"), anchor, blocked=True)
 
 
 async def test_a_collaborate_run_stores_labeled_member_results_in_member_order() -> None:

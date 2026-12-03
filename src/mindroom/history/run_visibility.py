@@ -7,11 +7,19 @@ from typing import TYPE_CHECKING
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from mindroom.history.types import HistoryScope
     from mindroom.llm.runs import AnyRunRecord
 
 # A paused, stopped, or failed run is not part of the conversation the model sees.
 NON_VISIBLE_RUN_STATUSES = frozenset({RunStatus.paused, RunStatus.cancelled, RunStatus.error})
+
+
+def has_active_pause(runs: Sequence[AnyRunRecord]) -> bool:
+    """Return whether ``runs`` holds a paused run not superseded by a settled parent team run."""
+    settled_parents = {run.run_id for run in runs if run.parent_run_id is None and run.status is not RunStatus.paused}
+    return any(run.status is RunStatus.paused and run.parent_run_id not in settled_parents for run in runs)
 
 
 def is_model_history_visible_run(run: AnyRunRecord) -> bool:
