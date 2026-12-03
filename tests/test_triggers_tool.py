@@ -34,12 +34,22 @@ from mindroom.config.triggers import (
     TriggersConfig,
 )
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
-from mindroom.custom_tools.triggers import TriggersTools
+from mindroom.custom_tools.triggers import TriggersTools, _is_room_scoped
 from mindroom.event_journal import ConversationCursor
+from mindroom.event_sources import EventSource, EventSourceRegistry
+from mindroom.external_triggers.store import ExternalTriggerStore, ExternalTriggerTarget
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers import store as trigger_store_module
-from mindroom.reactive_triggers.models import RoomCursor, TriggerEvent
+from mindroom.reactive_triggers.models import (
+    ExternalEventSourceSpec,
+    GitHubPRCheckpoint,
+    ReactiveTriggerRecord,
+    RoomCursor,
+    RoomMessageSourceSpec,
+    TriggerEvent,
+    TriggerTargetSpec,
+)
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.reactive_triggers.triage import TriageOutcome
 from mindroom.requester_identity import runtime_matrix_domain
@@ -60,6 +70,7 @@ from tests.conftest import (
 from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
@@ -2493,10 +2504,8 @@ async def test_history_hides_and_refuses_firings_after_owner_loses_source_access
     assert "no longer have access to the source for trigger watch-gh" in scoped_gh["message"].lower()
     assert [row["dedupe_key"] for row in unscoped_gh["firings"]] == ["$ev_lobby"]
 
-    # Admins still see all firings
-    with tool_runtime_context(
-        _context(tmp_path, requester_id="@admin:example.org", config=revoked_config, client=client, orchestrator=orch),
-    ):
+    # A single-human admin room still lists operational firing metadata across owners.
+    with tool_runtime_context(_context(tmp_path, requester_id="@admin:example.org", config=revoked_config)):
         admin_hist = _payload(await tool.triggers_read(action="history"))
     assert admin_hist["status"] == "ok"
     assert [row["trigger_id"] for row in admin_hist["firings"]] == [
@@ -2969,7 +2978,8 @@ async def test_non_owner_admin_history_redacts_event_content_while_keeping_opera
     tool = TriggersTools()
     store = ReactiveTriggerStore(_runtime_paths(tmp_path))
     live_members: dict[str, list[str]] = {
-        "!lobby:example.org": ["@owner:example.org", "@admin:example.org"],
+        "!lobby:example.org": ["@owner:example.org"],
+        "!admin-room:example.org": ["@admin:example.org"],
     }
     client = _room_state_client(room_members=live_members)
 
@@ -2980,6 +2990,7 @@ async def test_non_owner_admin_history_redacts_event_content_while_keeping_opera
             ]
             == "ok"
         )
+    live_members["!lobby:example.org"] = ["@admin:example.org"]
     with tool_runtime_context(_context(tmp_path, requester_id="@admin:example.org", config=config, client=client)):
         assert (
             _payload(await tool.triggers_write(action="watch_room", trigger_id="admin-own", prompt="Watch own"))[
@@ -3023,7 +3034,14 @@ async def test_non_owner_admin_history_redacts_event_content_while_keeping_opera
         ),
     )
 
-    with tool_runtime_context(_context(tmp_path, requester_id="@admin:example.org", config=config, client=client)):
+    admin_context = _context(
+        tmp_path,
+        requester_id="@admin:example.org",
+        room_id="!admin-room:example.org",
+        config=config,
+        client=client,
+    )
+    with tool_runtime_context(admin_context):
         scoped_other = _payload(await tool.triggers_read(action="history", trigger_id="owner-private"))
         scoped_own = _payload(await tool.triggers_read(action="history", trigger_id="admin-own"))
         unscoped = _payload(await tool.triggers_read(action="history"))
@@ -3054,7 +3072,7 @@ async def test_non_owner_admin_history_redacts_event_content_while_keeping_opera
 
     # Once admin leaves the watched room, even their own trigger's event content is redacted.
     live_members["!lobby:example.org"] = ["@owner:example.org"]
-    with tool_runtime_context(_context(tmp_path, requester_id="@admin:example.org", config=config, client=client)):
+    with tool_runtime_context(admin_context):
         scoped_own_after_leave = _payload(await tool.triggers_read(action="history", trigger_id="admin-own"))
         unscoped_after_leave = _payload(await tool.triggers_read(action="history"))
     for row in (*scoped_own_after_leave["firings"], *unscoped_after_leave["firings"]):
@@ -3194,3 +3212,301 @@ async def test_reactive_triggers_room_escape_and_reopen_on_fire(tmp_path: Path) 
         bad = _payload(await tool.triggers_write(action="delete", trigger_id="wr-room", reopen_on_fire=True))
         assert bad["status"] == "error"
         assert "cannot be used with action='delete'" in bad["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admin", [False, True])
+async def test_shared_room_lists_and_manages_only_contained_triggers(tmp_path: Path, admin: bool) -> None:
+    """A shared multi-user room is not a place to inspect or manage private trigger records."""
+    _record_rooms(tmp_path)
+    owner = "@owner:example.org"
+    other = "@other-owner:example.org"
+    room = "!lobby:example.org"
+    private = "!other-room:example.org"
+    config = _config(admin_users=[owner] if admin else [])
+    config.triggers.event_sources["example"] = HmacEventSourceConfig(
+        secret_env="EXAMPLE_WEBHOOK_SECRET",  # noqa: S106
+        subscribers=[owner],
+        allowed_kinds=["example.event"],
+    )
+    tool = TriggersTools()
+    write: Callable[..., Awaitable[str]] = tool.triggers_write
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    direct = ExternalTriggerStore(_runtime_paths(tmp_path))
+    for trigger_id, user_id, room_id, agent in (
+        ("direct", owner, "lobby", "watcher"),
+        ("wrong-room", owner, private, "other"),
+        ("wrong-owner", other, room, "watcher"),
+    ):
+        direct.create_record(
+            trigger_id=trigger_id,
+            owner_user_id=user_id,
+            created_by_agent_name="watcher",
+            created_in_room_id=room,
+            created_in_thread_id=None,
+            target=ExternalTriggerTarget(agent=agent, room_id=room_id),
+            public_key=_PUBLIC_KEY,
+            config=config,
+        )
+    now = time.time()
+    for trigger_id, src, agent in (
+        ("room-watch", room, "watcher"),
+        ("cross-room-watch", private, "watcher"),
+        ("cross-agent-watch", room, "other"),
+        ("unreadable", room, "watcher"),
+    ):
+        rule = store.create_trigger(
+            ReactiveTriggerRecord(
+                trigger_id=trigger_id,
+                owner_user_id=owner,
+                target=TriggerTargetSpec(room_id=room, agent=agent, prompt="Watch"),
+                source=RoomMessageSourceSpec(room_id=src),
+                created_at=now,
+                updated_at=now,
+            ),
+        )
+        store.enqueue_firing(
+            trigger_id,
+            trigger_id,
+            TriggerEvent(
+                source_type="room_message",
+                source_id=src,
+                room_id=src,
+                kind="room.message",
+                event_id=f"${trigger_id}",
+                timestamp=now,
+            ),
+            expected_rule_uid=rule.rule_uid,
+        )
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute("UPDATE reactive_triggers SET spec_json = '{}' WHERE trigger_id = 'unreadable'")
+
+    client = _room_state_client(room_members={room: [owner, other]})
+    with tool_runtime_context(_context(tmp_path, config=config, client=client)):
+        listed = _payload(await tool.triggers_read(action="list"))
+        assert {row["trigger_id"] for row in listed["triggers"]} == {"direct", "room-watch"}
+        assert listed["event_sources"] == []
+        assert "unreadable_trigger_ids" not in listed
+        client.room_get_state.reset_mock()
+        history = _payload(await tool.triggers_read(action="history"))
+        assert [row["trigger_id"] for row in history["firings"]] == ["room-watch"]
+        client.room_get_state.assert_awaited_once_with(room)
+        for hidden_id in ("wrong-room", "wrong-owner", "cross-room-watch", "cross-agent-watch", "unreadable"):
+            for action in ("history", "test"):
+                absent = _payload(await tool.triggers_read(action=action, trigger_id="absent"))
+                denied = _payload(await tool.triggers_read(action=action, trigger_id=hidden_id))
+                assert denied == {**absent, "message": absent["message"].replace("absent", hidden_id)}
+            for action, kwargs in (
+                ("update", {"prompt": "Do not change"}),
+                ("set_enabled", {"enabled": True}),
+                ("set_enabled", {"enabled": False}),
+                ("delete", {}),
+                ("rotate_key", {"public_key": _PUBLIC_KEY}),
+            ):
+                absent = _payload(await write(action=action, trigger_id="absent", **kwargs))
+                denied = _payload(await write(action=action, trigger_id=hidden_id, **kwargs))
+                assert denied == {**absent, "message": absent["message"].replace("absent", hidden_id)}
+        assert (
+            _payload(await tool.triggers_read(action="test", trigger_id="room-watch", text="hello"))["status"] == "ok"
+        )
+    assert {args.args for args in client.room_get_state.await_args_list} == {(room,)}
+    assert all(record.enabled and record.version == 1 for record in direct.list_records())
+    assert store.get_trigger_row_identity("unreadable") is not None
+
+
+@pytest.mark.asyncio
+async def test_shared_room_refuses_cross_room_and_agent_authoring_before_probes(tmp_path: Path) -> None:
+    """Shared multi-user rooms cannot send an automation across room or agent boundaries."""
+    _record_rooms(tmp_path)
+    config = _config(admin_users=["@owner:example.org"])
+    client = _room_state_client(room_members={"!lobby:example.org": ["@owner:example.org", "@bob:example.org"]})
+    context = _context(tmp_path, config=config, client=client)
+    tool = TriggersTools()
+    write: Callable[..., Awaitable[str]] = tool.triggers_write
+    with (
+        tool_runtime_context(context),
+        patch("mindroom.custom_tools.triggers.explicit_thread_root") as thread_root,
+        patch("mindroom.custom_tools.triggers._read_initial_room_cursor") as cursor,
+        patch("mindroom.custom_tools.triggers.ghpr.seed_github_pr_watch") as seed,
+        patch("mindroom.custom_tools.triggers.resolve_script_check_source") as script_source,
+    ):
+        for action, kwargs in (
+            ("watch_room", {"room_id": "other-room", "thread_id": "$example", "prompt": "Watch"}),
+            ("watch_thread", {"room_id": "#other-room:example.org", "prompt": "Watch"}),
+            ("watch_pr", {"target_agent": "other", "repo": "org/repo", "number": 1}),
+            ("watch_script", {"target_room_id": "other-room", "prompt": "Watch"}),
+            (
+                "subscribe_event",
+                {"target_agent": "other", "source_id": "example", "kind": "example", "prompt": "Watch"},
+            ),
+            ("create", {"target_room_id": "other-room", "target_thread_id": "$example", "public_key": _PUBLIC_KEY}),
+        ):
+            payload = _payload(await write(action=action, **kwargs))
+            assert payload["status"] == "error", payload
+            assert "current room and agent" in payload["message"]
+        thread_root.assert_not_called()
+        cursor.assert_not_called()
+        seed.assert_not_called()
+        script_source.assert_not_called()
+    with tool_runtime_context(context):
+        for action, kwargs in (
+            ("watch_room", {"room_id": "lobby", "prompt": "Watch"}),
+            ("watch_thread", {"prompt": "Watch"}),
+            ("create", {"target_room_id": "#lobby:example.org", "public_key": _PUBLIC_KEY}),
+        ):
+            created = _payload(await write(action=action, **kwargs))
+            assert created["status"] == "ok", created
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "scoped", "reads"),
+    [
+        ("shared worker", True, 0),
+        ("single human plus bot", False, 1),
+        ("joined", True, 1),
+        ("invited", True, 1),
+        ("world readable", True, 1),
+        ("public", True, 1),
+        ("state unavailable", True, 1),
+        ("no state method", True, 0),
+        ("no room", True, 0),
+        ("requester invited", True, 1),
+    ],
+)
+async def test_room_scope_uses_authoritative_state(tmp_path: Path, case: str, scoped: bool, reads: int) -> None:
+    """Ambiguous room membership must not grant access to personal triggers."""
+    config = _config()
+    if case == "shared worker":
+        config.agents["watcher"].worker_scope = "shared"
+    room = "!lobby:example.org"
+    requester = "@owner:example.org"
+    domain = runtime_matrix_domain(_runtime_paths(tmp_path))
+    events = [
+        {"type": "m.room.member", "state_key": requester, "content": {"membership": "join"}},
+        {"type": "m.room.member", "state_key": f"@mindroom_watcher:{domain}", "content": {"membership": "join"}},
+        {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": "shared"}},
+        {"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": "invite"}},
+    ]
+    if case in {"joined", "invited"}:
+        events.append(
+            {
+                "type": "m.room.member",
+                "state_key": "@bob:example.org",
+                "content": {"membership": "join" if case == "joined" else "invite"},
+            },
+        )
+    if case == "world readable":
+        events[2]["content"] = {"history_visibility": "world_readable"}
+    if case == "public":
+        events[3]["content"] = {"join_rule": "public"}
+    if case == "requester invited":
+        events[0]["content"] = {"membership": "invite"}
+    get_state = AsyncMock(return_value=None if case == "state unavailable" else nio.RoomGetStateResponse(events, room))
+    client = SimpleNamespace() if case == "no state method" else SimpleNamespace(room_get_state=get_state)
+    context = _context(tmp_path, config=config, client=client)
+    if case == "no room":
+        object.__setattr__(context.target, "room_id", "")
+    assert await _is_room_scoped(context, room_state_cache={}) is scoped
+    assert get_state.await_count == reads
+
+
+@pytest.mark.asyncio
+async def test_shared_room_event_subscriptions_hide_private_and_unknown_sources(tmp_path: Path) -> None:
+    """Private source discovery, validation, and rule metadata must not appear in a shared trace."""
+    _record_rooms(tmp_path)
+    room = "!lobby:example.org"
+    owner = "@owner:example.org"
+    tool = TriggersTools()
+    config = _config(
+        event_sources={
+            "public-feed": HmacEventSourceConfig(
+                secret_env="EXAMPLE_WEBHOOK_SECRET",  # noqa: S106
+                subscribers=[owner],
+                allowed_kinds=["example.event"],
+            ),
+        },
+    )
+    private = EventSource()
+    private.source_id = "private-feed"
+    private.private_room_only = True
+    registry = EventSourceRegistry(lambda: config, AsyncMock(return_value=0))
+    registry.register(private)
+    orch = _make_orchestrator()
+    orch.reactive_triggers.event_sources = registry
+    context = _context(
+        tmp_path,
+        config=config,
+        orchestrator=orch,
+        client=_room_state_client(room_members={room: [owner, "@bob:example.org"]}),
+    )
+    store = ReactiveTriggerStore(context.runtime_paths)
+    for source_id in ("private-feed", "missing-feed"):
+        store.create_trigger(
+            ReactiveTriggerRecord(
+                trigger_id=source_id,
+                owner_user_id=owner,
+                source=ExternalEventSourceSpec(source_id=source_id, kind="example.event", source_origin="registered"),
+                target=TriggerTargetSpec(room_id=room, agent="watcher", prompt="Watch"),
+                created_at=1_000.0,
+                updated_at=1_000.0,
+            ),
+        )
+    with (
+        tool_runtime_context(context),
+        patch.object(private, "describe_for_user", wraps=private.describe_for_user) as describe,
+    ):
+        for source_id in ("private-feed", "missing-feed"):
+            rejected = _payload(
+                await tool.triggers_write(
+                    action="subscribe_event",
+                    source_id=source_id,
+                    kind="example.event",
+                    prompt="Watch",
+                ),
+            )
+            assert rejected == {
+                "status": "error",
+                "tool": "triggers",
+                "message": f"Event source {source_id!r} is unavailable.",
+            }
+        created = _payload(
+            await tool.triggers_write(
+                action="subscribe_event",
+                source_id="public-feed",
+                kind="example.event",
+                prompt="Watch",
+            ),
+        )
+        assert created["status"] == "ok", created
+        listed = _payload(await tool.triggers_read(action="list"))
+        assert listed["reactive_triggers"] == [created["trigger"]]
+        assert listed["event_sources"] == []
+        describe.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_shared_room_can_watch_pr_for_current_agent(tmp_path: Path) -> None:
+    """A PR seed can be installed locally, without targeting another room or agent."""
+    _record_rooms(tmp_path)
+    config = _config()
+    config.triggers.github_pr_polling_enabled = True
+    config.agents["watcher"].worker_scope = "shared"
+    with (
+        tool_runtime_context(_context(tmp_path, config=config)),
+        patch(
+            "mindroom.custom_tools.triggers.ghpr.seed_github_pr_watch",
+            return_value=SimpleNamespace(
+                checkpoint=GitHubPRCheckpoint(next_poll_at=1_000.0, updated_at=1_000.0),
+                auth_mode="anonymous",
+                ci=None,
+                note=None,
+            ),
+        ),
+    ):
+        created = _payload(await TriggersTools().triggers_write(action="watch_pr", repo="org/repo", number=1))
+    assert created["status"] == "ok", created
+    assert (created["trigger"]["target"]["room_id"], created["trigger"]["target"]["agent"]) == (
+        "!lobby:example.org",
+        "watcher",
+    )

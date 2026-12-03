@@ -16293,6 +16293,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.triggers"
 depends_on = [
+    "mindroom.config.resolution",
     "mindroom.config.judgment_resolution",
     "mindroom.reactive_triggers.monty_check",
     "mindroom.custom_tools.attachment_helpers",

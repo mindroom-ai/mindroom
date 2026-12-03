@@ -612,13 +612,13 @@ async def test_triggers_tool_history_and_paused_reason_review_focus_3(tmp_path: 
     assert (admin_hist_scoped["status"], admin_hist_unscoped["count"]) == ("error", 0)
     assert "Secret deal" not in json.dumps(admin_hist_unscoped)
 
-    # Inviting another human surfaces paused_reason in triggers(action="list").
+    # Inviting another person makes the room scoped, hiding the private trigger entirely.
     invited_client = _multi_room_client(
         {WATCH_ROOM: room_state_client((ALICE, env.agent_id), invited=(BOB,), room_id=WATCH_ROOM)},
     )
     listed = await env.call("list", client=invited_client)
-    row = next(r for r in listed["triggers"] if r["trigger_id"] == rule.trigger_id)
-    assert row["paused_reason"] == "another person is in this room"
+    assert listed["triggers"] == []
+    assert listed["event_sources"] == []
 
 
 @pytest.mark.asyncio
