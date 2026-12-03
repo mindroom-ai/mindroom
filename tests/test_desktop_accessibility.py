@@ -1246,8 +1246,10 @@ def test_untargeted_keyboard_rechecks_secure_focus(monkeypatch: pytest.MonkeyPat
         target()
 
 
-@pytest.mark.parametrize("attribute", ["focused_element", "subrole"])
-@pytest.mark.parametrize("ax_error", [-25212, -25205, -25208])
+@pytest.mark.parametrize(
+    ("attribute", "ax_error"),
+    [("focused_element", -25212), ("subrole", -25212), ("subrole", -25205), ("subrole", -25208)],
+)
 def test_macos_keyboard_allows_missing_optional_focus_attributes(
     monkeypatch: pytest.MonkeyPatch,
     attribute: str,
@@ -1269,7 +1271,14 @@ def test_macos_keyboard_allows_missing_optional_focus_attributes(
 
 @pytest.mark.parametrize(
     ("attribute", "ax_error"),
-    [("focused_element", -25204), ("role", -25204), ("subrole", -25204), ("role", -25205)],
+    [
+        ("focused_element", -25204),
+        ("focused_element", -25205),
+        ("focused_element", -25208),
+        ("role", -25204),
+        ("role", -25205),
+        ("subrole", -25204),
+    ],
 )
 @pytest.mark.parametrize("sent_first_chunk", [False, True], ids=["before-input", "partial-input"])
 def test_macos_type_text_fails_closed_on_ax_focus_errors(

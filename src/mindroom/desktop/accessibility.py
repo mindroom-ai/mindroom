@@ -3073,12 +3073,14 @@ class MacAccessibilityBackend:
         error, value = self._services.AXUIElementCopyAttributeValue(reference, attribute, None)
         if error == self._services.kAXErrorSuccess:
             return value
-        if optional and error in (
-            getattr(self._services, "kAXErrorNoValue", -25212),
-            getattr(self._services, "kAXErrorAttributeUnsupported", -25205),
-            getattr(self._services, "kAXErrorNotImplemented", -25208),
-        ):
-            return None
+        if optional:
+            if error == getattr(self._services, "kAXErrorNoValue", -25212):
+                return None
+            if attribute == self._services.kAXSubroleAttribute and error in (
+                getattr(self._services, "kAXErrorAttributeUnsupported", -25205),
+                getattr(self._services, "kAXErrorNotImplemented", -25208),
+            ):
+                return None
         reason = f"Could not verify keyboard focus through macOS accessibility ({attribute}, error {error})"
         raise self._keyboard_focus_error(reason, input_posted=input_posted)
 
