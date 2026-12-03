@@ -378,6 +378,7 @@ __all__ = [
     "resolve_local_cdp_ws_url",
     "resolve_local_chromium_executable",
     "resolve_profile_chromium_executable",
+    "start_local_playwright",
     "validate_local_browser_url",
     "write_pdf_artifact",
 ]

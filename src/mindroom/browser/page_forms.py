@@ -635,6 +635,7 @@ __all__ = [
     "DOM_POINTER_HELPERS_JS",
     "BrowserActionNotSentError",
     "dispatch_mouse_click",
+    "hold_mouse_button",
     "raise_pointer_probe_error",
     "resilient_click",
     "resilient_drag",
