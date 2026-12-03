@@ -1008,7 +1008,11 @@ class TriggersTools(Toolkit):
     @tool(
         offer_background_after=False,
         offer_output_path=False,
-        required_capability=AUTOMATION_WRITE_CAPABILITY,
+        required_capability=lambda args: (
+            (AUTOMATION_WRITE_CAPABILITY, SCRIPT_CHECK_WRITE_CAPABILITY)
+            if args.get("action") == "watch_script"
+            else AUTOMATION_WRITE_CAPABILITY
+        ),
         capability_verifier=_verify_watch_pr_restriction,
         capability_error_formatter=lambda message: custom_tool_payload("triggers", "error", message=message),
     )

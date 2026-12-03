@@ -404,6 +404,30 @@ def _create_live_rule(
     return h.trig_store.create_trigger(rule, initial_script_check_checkpoint=cp)
 
 
+def test_script_check_rejects_a_saved_identity_owned_by_someone_else(tmp_path: Path) -> None:
+    """The script check must authorize its rule's bound owner before rebuilding live context."""
+    context = _script_ctx(tmp_path, tools=["triggers", "script"])
+    source = ScriptCheckSourceSpec(agent="coder", room_id=_ROOM, source_digest="1" * 64)
+    rule = ReactiveTriggerRecord(
+        trigger_id="check",
+        owner_user_id=context.requester_id,
+        source=source,
+        target=TriggerTargetSpec(agent="coder", room_id=_ROOM, prompt="Check"),
+        created_at=1,
+        updated_at=1,
+    )
+    checkpoint = ScriptCheckCheckpoint(
+        source_utf8="def check(): return None",
+        identity_json=serialize_tool_execution_identity(context.execution_identity),
+        updated_at=1,
+    )
+    parse = sc_mod._ScriptCheckRunner._parse_identity
+    assert parse(rule, source, checkpoint) == context.execution_identity
+    assert parse(rule.model_copy(update={"owner_user_id": "@other:example.org"}), source, checkpoint).error_code == (
+        "identity_mismatch"
+    )
+
+
 def test_legacy_script_run_rows_default_to_process_runtime(tmp_path: Path) -> None:
     """Loading an existing database adds runtime without changing a process-backed tick."""
     ctx = _script_ctx(tmp_path, tools=["triggers", "script"])

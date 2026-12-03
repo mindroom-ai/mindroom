@@ -66,7 +66,8 @@ Omission, JSON `null`, and SQL `NULL` are distinct:
 Scheduled, hook, and trigger ingress, including trusted router relays with an automation origin, deny `script_check:write`.
 Job follow-ups start with that denial too, even when all their jobs were unrestricted.
 Provenance can disappear on a Matrix relay or when a durable run rebinds its identity, so provenance checks alone cannot protect script-check authoring.
-Make the limit an inherited denial; keep the source-kind and correlation checks as defense in depth.
+Check `script_check:write` alongside `automation:write` for `watch_script` before requesting approval.
+Keep the source-kind and correlation checks as defense in depth.
 Do not replace it with `automation:write`: ordinary schedules can still schedule work or create room and PR watches, and the exact PR watch exception must survive its own ingress.
 
 ## Extending authority without another schema

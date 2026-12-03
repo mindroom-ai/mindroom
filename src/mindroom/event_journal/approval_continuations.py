@@ -206,7 +206,7 @@ def _origin_from_dict(stored: Mapping[str, object], *, legacy_hook_source: objec
         # Legacy format: `context_json.hook_source` when `origin.restrictions` is absent.
         # Last legacy release: v2026.12.80 is the newest native writer at implementation; replacement: unreleased.
         # Handling: restore legacy denials only; a new snapshot retains the exact bound scope of the paused turn.
-        # Coverage: tests/test_durable_turn_authority.py::test_approval_continuation_authority.
+        # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_restores_turn_restrictions.
         restrictions=(
             parse_turn_restrictions(stored["restrictions"], allow_none=True)
             if "restrictions" in stored

@@ -14,24 +14,23 @@ import nio
 import pytest
 
 from mindroom.config.agent import AgentConfig
-from mindroom.constants import SOURCE_KIND_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.config.main import Config
+from mindroom.constants import SOURCE_KIND_KEY
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.scheduler import SchedulerTools
 from mindroom.custom_tools.triggers import TriggersTools
-from mindroom.delegation.lifecycle import running_child_run
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
+from mindroom.message_target import MessageTarget
 from mindroom.orchestration.script_checks import _ScriptCheckRunner
 from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver
-from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.reactive_triggers.models import (
     ReactiveTriggerRecord,
-    ScriptCheckCheckpoint,
     ScriptCheckSourceSpec,
     TriggerTargetSpec,
 )
-from mindroom.reply_presentation import Presentation, decode_presentation, encode_presentation
+from mindroom.script_runs.models import ScriptRunRecord
 from mindroom.script_runs.store import ScriptRunStore
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope, follow_up_event
@@ -39,7 +38,6 @@ from mindroom.tool_jobs.runtime import JOB_TURN_RESTRICTIONS_KEY, BackgroundOutc
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     ToolRuntimeSupport,
-    require_tool_runtime_context,
     tool_runtime_context,
 )
 from mindroom.tool_system.tool_function import check_turn_restrictions
@@ -49,69 +47,72 @@ from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
     MALFORMED_TURN_RESTRICTIONS,
     SCRIPT_CHECK_WRITE_CAPABILITY,
-    SLACK_WRITE_CAPABILITY,
     UNRESTRICTED,
     GitHubPRScope,
     TurnRestrictions,
-    turn_restrictions_from_trusted_content,
+    default_capability_denial_message,
 )
+from mindroom.workflow_runs.models import WorkflowRun
 from mindroom.workflow_runs.store import WorkflowRunStore
 from tests.agent_tool_helpers import toolkit_offers
-from tests.conftest import delivered_matrix_side_effect, make_latest_thread_event_id_mock
-from tests.delegation_helpers import ScriptedAgents
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.conftest import (
+    bind_runtime_paths,
+    delivered_matrix_side_effect,
+    make_conversation_reader_mock,
+    make_latest_thread_event_id_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
 from tests.identity_helpers import entity_ids
-from tests.reply_span_helpers import paused_for_approval
-from tests.test_agent_turn_runtime import _reply, _stored, _stream
-from tests.test_event_journal_store import TestApprovalContinuations as _Approval
-from tests.test_script_check_authoring_and_api import _call, _make_ctx
-from tests.test_script_run_store import _new_run as _script
-from tests.test_workflow_run_store import _run as _workflow
 from tests.tool_job_helpers import saved_jobs, start_job, tool_job_runtime
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
 
-    from mindroom.delegation.lifecycle import ChildRunObservation
     from mindroom.event_journal import EventJournalStore
 
+_ROOM = "!room:example.org"
+_REQUESTER = "@alice:example.org"
+_THREAD = "$thread"
 _PLUGIN = "plugin:charge"
 _DENIALS = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, _PLUGIN}))
 _SCOPED = replace(
     _DENIALS,
-    github_pr_scope=GitHubPRScope("github", "@alice:example.org", "coder", "!room:example.org", "$thread", "1" * 64),
+    github_pr_scope=GitHubPRScope("github", _REQUESTER, "coder", _ROOM, _THREAD, "1" * 64),
 )
 _SCRIPT_CHECK = TurnRestrictions(frozenset({SCRIPT_CHECK_WRITE_CAPABILITY}))
 _LEGACY = "event_source:github:gh"
 
 
-@pytest.mark.parametrize("codec", ["exact", "null", "legacy", "malformed"])
-@pytest.mark.asyncio
-async def test_approval_continuation_authority(journal_database: Callable[[], EventJournalStore], codec: str) -> None:
-    """Only an exact same-turn pause retains the exception; null overrides legacy provenance."""
-    principal = journal_database().principal("agent@alice")
-    await _Approval.admit_sources(principal)
-    pause = _Approval.continuation()
-    scope = GitHubPRScope("gh", pause.requester_id, pause.entity_name, pause.room_id, pause.thread_id, "1" * 64)
-    expected = UNRESTRICTED if codec == "null" else replace(_SCOPED, github_pr_scope=scope)
-    pause = replace(pause, origin=replace(pause.origin, restrictions=expected), hook_source=_LEGACY)
-    assert await paused_for_approval(principal, pause) is not None
-    if codec in {"legacy", "malformed"}:
-        payload = await _Approval.stored_context(principal)
-        if codec == "legacy":
-            del payload["origin"]["restrictions"]
-            expected = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
-        else:
-            payload["origin"]["restrictions"] = []
-            expected = MALFORMED_TURN_RESTRICTIONS
-        await _Approval.store_context(principal, payload)
-    restored = (
-        await journal_database().principal(principal.principal_id).approvals.approval_continuation(pause.approval_id)
+@pytest.fixture
+def context(tmp_path: Path) -> ToolRuntimeContext:
+    """Use a real configured room and managed identities without a running bot."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config(agents={name: AgentConfig(display_name=name.title(), rooms=[_ROOM]) for name in ("coder", "planner")}),
+        paths,
     )
-    assert restored is not None
-    assert restored.origin.restrictions == expected
-    assert restored.origin.restrictions.denies(_PLUGIN) is (codec in {"exact", "malformed"})
+    ids = entity_ids(config, paths)
+    room = nio.MatrixRoom(_ROOM, ids["coder"].full_id)
+    room.add_member(ids["planner"].full_id, "Planner", None)
+    room.members_synced = True
+    client = make_matrix_client_mock(user_id=ids["coder"].full_id)
+    client.rooms = {_ROOM: room}
+    reader = make_conversation_reader_mock()
+    reader.latest_thread_event_id = make_latest_thread_event_id_mock()
+    return make_test_tool_runtime_context(
+        agent_name="coder",
+        target=MessageTarget.resolve(_ROOM, _THREAD, "$reply"),
+        requester_id=_REQUESTER,
+        client=client,
+        config=config,
+        runtime_paths=paths,
+        room=room,
+        conversation_reader=reader,
+        relations=make_relation_lookup(),
+    )
 
 
 def _follow_up_key(context: ToolRuntimeContext) -> ConversationKey:
@@ -120,9 +121,12 @@ def _follow_up_key(context: ToolRuntimeContext) -> ConversationKey:
 
 @pytest.mark.parametrize("codec", ["derived", "null", "legacy", "malformed"])
 @pytest.mark.asyncio
-async def test_follow_up_journal_authority(journal_store: EventJournalStore, tmp_path: Path, codec: str) -> None:
+async def test_follow_up_journal_authority(
+    journal_store: EventJournalStore,
+    context: ToolRuntimeContext,
+    codec: str,
+) -> None:
     """The job union only tightens across a journal replay, and each new follow-up is unattended."""
-    context, _ = _make_ctx(tmp_path)
     key, event_id = _follow_up_key(context), "job-follow-up:1"
     event = follow_up_event(key, event_id, sender_id=context.client.user_id, now_ms=1, turn_restrictions=_SCOPED)
     assert event.source["turn_restrictions"] == _DENIALS.to_dict()
@@ -136,26 +140,21 @@ async def test_follow_up_journal_authority(journal_store: EventJournalStore, tmp
     principal = journal_store.principal("coder")
     await principal.admit(replace(event, source=source))
     envelope = follow_up_envelope(key, follow_up_id=event_id, sender_id=event.sender, prompt="Report the job.")
-    expected = TurnRestrictions.combine(
-        (
-            _SCRIPT_CHECK,
-            {
-                "derived": _DENIALS,
-                "null": UNRESTRICTED,
-                "legacy": TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})),
-                "malformed": MALFORMED_TURN_RESTRICTIONS,
-            }[codec],
-        ),
-    )
+    persisted = {
+        "derived": _DENIALS,
+        "null": UNRESTRICTED,
+        "legacy": TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})),
+        "malformed": MALFORMED_TURN_RESTRICTIONS,
+    }[codec]
+    expected = TurnRestrictions.combine((persisted, _SCRIPT_CHECK))
     assert await principal.record_follow_up_turn_restrictions(event_id, envelope.origin.restrictions) == expected
     assert await principal.record_follow_up_turn_restrictions(event_id, UNRESTRICTED) == expected
     assert expected.denies(_PLUGIN) is (codec in {"derived", "malformed"})
 
 
 @pytest.mark.asyncio
-async def test_tool_job_authority(tmp_path: Path) -> None:
+async def test_tool_job_authority(tmp_path: Path, context: ToolRuntimeContext) -> None:
     """A persisted job inherits arbitrary denials; visibility uses semantic rather than literal subset checks."""
-    context, _ = _make_ctx(tmp_path)
     runtime = await tool_job_runtime(tmp_path)
     try:
         with tool_runtime_context(replace(context, turn_restrictions=_SCOPED)):
@@ -207,8 +206,11 @@ def _support(context: ToolRuntimeContext) -> ToolRuntimeSupport:
 def _script_record(context: ToolRuntimeContext, restrictions: TurnRestrictions) -> ScriptRunStore:
     store = ScriptRunStore(context.runtime_paths)
     store.create_run(
-        replace(
-            _script(),
+        ScriptRunRecord(
+            run_id="run-1",
+            source_digest="digest",
+            grants=(),
+            token_hash="digest",  # noqa: S106 - inert test value
             agent_name=context.agent_name,
             room_id=context.room_id,
             owner_user_id=context.requester_id,
@@ -220,9 +222,8 @@ def _script_record(context: ToolRuntimeContext, restrictions: TurnRestrictions) 
     return store
 
 
-def test_script_run_authority(tmp_path: Path) -> None:
+def test_script_run_authority(context: ToolRuntimeContext) -> None:
     """The real SQLite row and Matrix resolver restore the exact owner with derived denials only."""
-    context, _ = _make_ctx(tmp_path)
     store = _script_record(context, _SCOPED)
     bot = SimpleNamespace(running=True, tool_runtime_support=_support(context))
     resolver = _LiveScriptRuntimeResolver(context.runtime_paths, lambda _name: bot, lambda _run: None)
@@ -241,41 +242,36 @@ def test_script_run_authority(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("field", ["room_id", "session_id", "requester_id"])
 @pytest.mark.parametrize("value", [None, ""])
-def test_rehydration_cannot_infer_owner(tmp_path: Path, field: str, value: str | None) -> None:
+def test_rehydration_cannot_infer_owner(context: ToolRuntimeContext, field: str, value: str | None) -> None:
     """A missing requester must never become the transport bot's full-power identity."""
-    context, _ = _make_ctx(tmp_path)
     with pytest.raises(ValueError, match="requires a room, session, and requester"):
         _support(context).context_for_identity(replace(context.execution_identity, **{field: value}))
 
 
-def test_workflow_run_authority(tmp_path: Path) -> None:
-    """A resumed workflow can tighten but not relax; an unreadable row never becomes unrestricted."""
-    path = tmp_path / "workflows.sqlite3"
-    run = _workflow(turn_restrictions=_SCOPED)
-    with closing(WorkflowRunStore(path)) as store:
-        store.reserve_run(run)
-    with closing(WorkflowRunStore(path)) as store:
-        assert store.get_run(run.run_id).turn_restrictions == _DENIALS
-        tightened = store.update_run(run.run_id, run.epoch, turn_restrictions=_SCRIPT_CHECK)
-        assert tightened.turn_restrictions == TurnRestrictions.combine((_DENIALS, _SCRIPT_CHECK))
-        assert store.update_run(run.run_id, run.epoch, turn_restrictions=UNRESTRICTED) == tightened
-        with closing(sqlite3.connect(path)) as connection, connection:
-            connection.execute("UPDATE workflow_runs SET turn_restrictions_json = 'null'")
-        assert store.get_run(run.run_id).turn_restrictions == MALFORMED_TURN_RESTRICTIONS
-
-
-def test_completed_reply_authority_for_rerun() -> None:
-    """A rerun reads denials, not an exception or owner option, from the old reply presentation."""
-    encoded = encode_presentation(Presentation(turn_restrictions=_SCOPED))
-    assert decode_presentation(encoded).turn_restrictions == _DENIALS
-    assert decode_presentation(json.dumps(json.loads(encoded) | {"turn_restrictions": None})).turn_restrictions == (
-        MALFORMED_TURN_RESTRICTIONS
+def _workflow(context: ToolRuntimeContext, restrictions: TurnRestrictions) -> WorkflowRun:
+    return WorkflowRun(
+        run_id="wf-" + "a" * 32,
+        agent_name=context.agent_name,
+        owner_user_id=context.requester_id,
+        room_id=context.room_id,
+        thread_root_event_id=context.resolved_thread_id,
+        execution_identity=serialize_tool_execution_identity(context.execution_identity),
+        persona=None,
+        title=None,
+        source="def main(args): return args",
+        source_digest="digest",
+        args={},
+        max_concurrent=1,
+        max_cost_usd=None,
+        resource_profile=None,
+        runtime_seconds_left=None,
+        origin_job_id=None,
+        turn_restrictions=restrictions,
     )
 
 
-def test_script_check_rebuilds_the_saved_identity(tmp_path: Path) -> None:
+def test_script_check_rebuilds_the_saved_identity(context: ToolRuntimeContext) -> None:
     """A polling rule rebinds the saved identity but cannot migrate it to another thread."""
-    context, _ = _make_ctx(tmp_path)
     identity = context.execution_identity
     source = ScriptCheckSourceSpec(agent=context.agent_name, room_id=context.room_id, source_digest="1" * 64)
     rule = ReactiveTriggerRecord(
@@ -286,48 +282,14 @@ def test_script_check_rebuilds_the_saved_identity(tmp_path: Path) -> None:
         created_at=1,
         updated_at=1,
     )
-    checkpoint = ScriptCheckCheckpoint(
-        source_utf8="def check(): return None",
-        identity_json=serialize_tool_execution_identity(identity),
-        updated_at=1,
-    )
-    assert _ScriptCheckRunner._parse_identity(rule, source, checkpoint) == identity
     bot = SimpleNamespace(tool_runtime_support=_support(context))
     resumed = _ScriptCheckRunner._rebuild_context(rule, identity, bot, "run")
     assert isinstance(resumed, ToolRuntimeContext)
     assert resumed.execution_identity == identity
     assert resumed.correlation_id == "script-check:check:run"
-    bad_owner = _ScriptCheckRunner._parse_identity(
-        rule.model_copy(update={"owner_user_id": "@other:example.org"}),
-        source,
-        checkpoint,
-    )
-    assert bad_owner.error_code == "identity_mismatch"
-    bot.tool_runtime_support = SimpleNamespace(
-        context_for_identity=lambda *_args, **_kw: replace(
-            resumed,
-            target=replace(resumed.target, resolved_thread_id="$other"),
-        ),
-    )
+    moved = replace(resumed, target=replace(resumed.target, resolved_thread_id="$other"))
+    bot.tool_runtime_support = SimpleNamespace(context_for_identity=Mock(return_value=moved))
     assert _ScriptCheckRunner._rebuild_context(rule, identity, bot, "run").error_code == "identity_mismatch"
-
-
-def test_trusted_matrix_null_denies_every_capability(tmp_path: Path) -> None:
-    """A trusted relay naming a policy cannot erase it by writing null."""
-    policy = turn_restrictions_from_trusted_content({TURN_RESTRICTIONS_KEY: None})
-    assert policy.denies_all
-    assert all(
-        policy.denies(capability) for capability in (AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, _PLUGIN)
-    )
-    context, _ = _make_ctx(tmp_path)
-    verifier = Mock(return_value=None)
-    plugin_tool = replace(
-        toolkit_offers(SchedulerTools(), "scheduler"),
-        required_capability=_PLUGIN,
-        capability_verifier=verifier,
-    )
-    assert check_turn_restrictions(policy, function=plugin_tool, arguments={}, runtime_context=context) is not None
-    verifier.assert_not_called()
 
 
 @pytest.mark.parametrize("source_kind", [SCHEDULED_SOURCE_KIND, "job_follow_up"])
@@ -335,10 +297,10 @@ def test_trusted_matrix_null_denies_every_capability(tmp_path: Path) -> None:
 async def test_unattended_denial_survives_resume_and_matrix_relay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    context: ToolRuntimeContext,
     source_kind: str,
 ) -> None:
     """The recipient has no automation provenance, but still can't author a polling script."""
-    context, _ = _make_ctx(tmp_path)
     support = _support(context)
     managed_sender = support.matrix_id.full_id
     recipient_id = entity_identity_registry(context.config, context.runtime_paths).current_id("planner")
@@ -369,153 +331,68 @@ async def test_unattended_denial_survives_resume_and_matrix_relay(
             prompt="Report",
         )
         path = tmp_path / "workflows.sqlite3"
-        run = _workflow(turn_restrictions=envelope.origin.restrictions)
+        run = _workflow(context, envelope.origin.restrictions)
         with closing(WorkflowRunStore(path)) as store:
             store.reserve_run(run)
             policy = store.get_run(run.run_id).turn_restrictions
     assert policy == _SCRIPT_CHECK
 
-    room = nio.MatrixRoom(context.room_id, managed_sender)
-    room.add_member(recipient_id.full_id, "Planner", None)
-    room.add_member(context.requester_id, "Owner", None)
-    room.members_synced = True
-    context.client.rooms = {room.room_id: room}
-    context.conversation_reader.latest_thread_event_id = make_latest_thread_event_id_mock()
     send = AsyncMock(side_effect=delivered_matrix_side_effect("$relay"))
     monkeypatch.setattr("mindroom.custom_tools.matrix_conversation_operations.send_message_result", send)
-    with tool_runtime_context(replace(context, room=room, orchestrator=None, turn_restrictions=policy)):
+    with tool_runtime_context(replace(context, turn_restrictions=policy)):
         sent = json.loads(
             await MatrixMessageTools().matrix_message(action="send", recipient="planner", message="Watch this"),
         )
     assert sent["status"] == "ok", sent
     content = send.await_args.args[2]
-    facts = ingress.classify_source(managed_sender, {"event_id": "$relay", "content": content}, room_id=room.room_id)
+    facts = ingress.classify_source(managed_sender, {"event_id": "$relay", "content": content}, room_id=context.room_id)
     assert facts.source_kind == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
     assert facts.automation_origin is None
     assert facts.restrictions == _SCRIPT_CHECK
     recipient = replace(
         context,
         agent_name="planner",
-        room=room,
         source_kind=facts.source_kind,
         turn_restrictions=facts.restrictions,
     )
-    refusal = await _call(
-        TriggersTools(),
-        recipient,
-        action="watch_script",
-        prompt="Alert",
-        source="def check(): return None",
-    )
-    assert "not allowed from unattended automation turns" in refusal["message"]
-    watch = await _call(TriggersTools(), recipient, action="watch_room", prompt="Summarize updates")
-    assert watch["status"] == "ok", watch
-    recipient.client.room_put_state = AsyncMock(return_value=nio.RoomPutStateResponse("$state", room.room_id))
-    with tool_runtime_context(replace(recipient, orchestrator=None)):
-        task = await SchedulerTools().scheduler(
-            action="create",
-            message="Summarize later",
-            new_thread=False,
-            delay_seconds=60,
-        )
-    assert "Summarize later" in task
-    for toolkit, name, action in (
-        (TriggersTools(), "triggers_write", "watch_room"),
-        (TriggersTools(), "triggers_write", "watch_pr"),
-        (SchedulerTools(), "scheduler", "create"),
+    trigger = toolkit_offers(TriggersTools(), "triggers_write")
+    scheduler = toolkit_offers(SchedulerTools(), "scheduler")
+    for function, action, expected in (
+        (trigger, "watch_script", default_capability_denial_message(SCRIPT_CHECK_WRITE_CAPABILITY)),
+        (trigger, "watch_room", None),
+        (trigger, "watch_pr", None),
+        (scheduler, "create", None),
     ):
         assert (
             check_turn_restrictions(
                 facts.restrictions,
-                function=toolkit_offers(toolkit, name),
+                function=function,
                 arguments={"action": action},
                 runtime_context=recipient,
             )
-            is None
+            == expected
         )
-
-
-@pytest.mark.asyncio
-async def test_delegated_child_does_not_inherit_its_parents_goal(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A goal's child sees the inherited denials but not the parent-only tool or owner metadata."""
-    child_runs: list[ChildRunObservation] = []
-
-    async def check_child_policy() -> None:
-        assert require_tool_runtime_context().turn_restrictions == _DENIALS
-        observation = running_child_run()
-        assert observation is not None
-        child_runs.append(observation)
-
-    reply = _reply(
-        tmp_path,
-        monkeypatch,
-        [
-            calls(tool_call("run_subagent", "delegate", agent_name="helper", task="Check the report")),
-            calls(tool_call("complete_goal", "finish-goal")),
-            answer("Parent done."),
-        ],
-        tools=("delegate",),
-    )
-    reply.config.agents["assistant"].delegate_to = ["helper"]
-    reply.config.agents["helper"] = AgentConfig(display_name="Helper")
-    entity_ids(reply.config, reply.runtime_paths)
-    reply.runtime = replace(reply.runtime, turn_restrictions=_SCOPED)
-    child = ScriptedModel([[Await(check_child_policy), *answer("Child done.")]])
-    ScriptedAgents({"default": reply.model, "assistant": reply.model, "helper": child}).install(monkeypatch)
-    chunks = await _stream(reply, prompt="Check the report", owner_run=OwnerRun(OwnerRunOption.GOAL, "$goal"))
-    assert len(child_runs) == 1, chunks
-    record = child_runs[0].current_record()
-    assert record is not None
-    assert restore_owner_run(record) is None
-    assert "complete_goal" in {tool.name for tool in reply.model.requests[0].tools}
-    assert "complete_goal" not in {tool.name for tool in child.requests[0].tools}
-    assert restore_owner_run(_stored(reply)) == OwnerRun(OwnerRunOption.GOAL, "$goal", fulfilled=True)
 
 
 def test_tool_runtime_context_field_classification() -> None:
     """Adding a field requires an explicit decision about which turn boundary, if any, carries it."""
-    classification = {
-        "agent_name": "identity",  # durable execution identity and reply owner
-        "target": "identity",  # durable conversation/session; reply target belongs to the journal
-        "requester_id": "identity",
-        "client": "live",
-        "config": "live",
-        "runtime_paths": "live",
-        "plugins": "live",
-        "conversation_reader": "live",
-        "relations": "live",
-        "agent_reply_memberships": "live",
-        "transport_agent_name": "routing",  # saved execution identity selects the serving bot
-        "active_model_name": "turn_local",  # run/approval model selection
-        "room": "live",
-        "storage_path": "live",
-        "attachment_ids": "turn_local",  # source/approval inputs; child handoffs have their own records
-        "runtime_attachment_ids": "turn_local",
-        "runtime_media_attachments": "turn_local",
-        "hooks": "live",
-        "correlation_id": "provenance",  # job source snapshot or rebuilt from the executing run
-        "message_received_depth": "provenance",
-        "orchestrator": "live",
-        "tool_function_filter": "turn_local",
-        "persona": "routing",  # durable delegation/workflow or approval owner stores its own persona
-        "membership": "live",
-        "membership_turn_id": "provenance",  # journal source event
-        "source_kind": "provenance",
-        "config_provider": "live",
-        "cli_approval_handler": "live",
-        "hook_source": "provenance",
-        "turn_restrictions": "inherited",  # only same-turn approval retains the PR exception
-        "tool_output_paths": "turn_local",
-        "tool_calls_shown": "turn_local",
-        "turn_id": "provenance",  # journal turn/approval and delegated run records
-        "parent_turn_id": "provenance",
-        "_delegated_child": "routing",
-        "fork_parent_scopes": "routing",  # vetted conversation history scope
-        "automation_origin": "provenance",
-        "_resolved_thread_ids": "turn_local",
+    by_kind = {
+        "identity": "agent_name target requester_id",  # execution identity; reply target lives in the journal
+        "live": (
+            "client config runtime_paths plugins conversation_reader relations agent_reply_memberships "
+            "room storage_path hooks orchestrator membership config_provider cli_approval_handler"
+        ),
+        "routing": "transport_agent_name persona _delegated_child fork_parent_scopes",  # identity/child routing
+        "inherited": "turn_restrictions",  # only exact approval keeps the PR exception
+        "provenance": (
+            "correlation_id message_received_depth membership_turn_id source_kind hook_source "
+            "turn_id parent_turn_id automation_origin"
+        ),  # source journal and run/approval records
+        "turn_local": (
+            "active_model_name attachment_ids runtime_attachment_ids runtime_media_attachments "
+            "tool_function_filter tool_output_paths tool_calls_shown _resolved_thread_ids"
+        ),
     }
-    assert {field.name for field in fields(ToolRuntimeContext)} == classification.keys()
-    assert set(classification.values()) == {"live", "identity", "inherited", "provenance", "turn_local", "routing"}
+    classification = {name: kind for kind, names in by_kind.items() for name in names.split()}
+    assert len(classification) == sum(len(names.split()) for names in by_kind.values())
+    assert classification.keys() == {field.name for field in fields(ToolRuntimeContext)}

@@ -17,7 +17,14 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, MALFORMED_TURN_RESTRICTIONS, TurnRestrictions
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    MALFORMED_TURN_RESTRICTIONS,
+    SCRIPT_CHECK_WRITE_CAPABILITY,
+    UNRESTRICTED,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from mindroom.workflow_runs import store as store_module
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import (
@@ -1345,3 +1352,25 @@ def test_octet_length_fallback_registers_on_older_sqlite(
     store, _ = _store_with_node(open_store, tmp_path)
     store.settle_node(_RUN_A, "@0", 1, 0, state=WorkflowNodeState.COMPLETED, result="fallback ok")
     assert store.node_previews(_RUN_A) == {"@0": "fallback ok"}
+
+
+def test_workflow_run_authority(open_store: OpenStore, tmp_path: Path) -> None:
+    """A resumed workflow can tighten but not relax; a malformed row never becomes unrestricted."""
+    path = tmp_path / "workflows.sqlite3"
+    denials = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, "plugin:charge"}))
+    run = _run()
+    scope = GitHubPRScope("github", run.owner_user_id, run.agent_name, run.room_id, run.thread_root_event_id, "1" * 64)
+    store = open_store(path)
+    store.reserve_run(replace(run, turn_restrictions=replace(denials, github_pr_scope=scope)))
+    reopened = open_store(path)
+    assert reopened.get_run(run.run_id).turn_restrictions == denials
+    tightened = reopened.update_run(
+        run.run_id,
+        run.epoch,
+        turn_restrictions=TurnRestrictions(frozenset({SCRIPT_CHECK_WRITE_CAPABILITY})),
+    )
+    assert tightened.turn_restrictions == TurnRestrictions(denials.denied | {SCRIPT_CHECK_WRITE_CAPABILITY})
+    assert reopened.update_run(run.run_id, run.epoch, turn_restrictions=UNRESTRICTED) == tightened
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("UPDATE workflow_runs SET turn_restrictions_json = 'null'")
+    assert reopened.get_run(run.run_id).turn_restrictions == MALFORMED_TURN_RESTRICTIONS

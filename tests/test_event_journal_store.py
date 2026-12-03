@@ -92,6 +92,13 @@ from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.response_sources import ResponseSources
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import TurnRecord
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    MALFORMED_TURN_RESTRICTIONS,
+    UNRESTRICTED,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.approval_card_helpers import card_is_terminal, pending_card, resolve_card_event, terminal_edit
 from tests.approval_continuation_helpers import advance_continuation, approval_continuation, claim_continuation
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, postgres_journal_schema_url
@@ -6963,6 +6970,45 @@ class TestApprovalContinuations:
         assert restored.scheduled_history_budget == (
             ScheduledHistoryBudget(limit=0, source_event_id="$source-2") if local_only else None
         )
+
+    @pytest.mark.parametrize("codec", ["exact", "null", "legacy", "malformed"])
+    async def test_continuation_restores_turn_restrictions(
+        self,
+        journal_database: Callable[[], EventJournalStore],
+        codec: str,
+    ) -> None:
+        """Only a snapshot of the same turn retains the exception; explicit null overrides legacy provenance."""
+        principal = journal_database().principal("agent@alice")
+        await self.admit_sources(principal)
+        pause = self.continuation()
+        plugin = "plugin:charge"
+        scope = GitHubPRScope("gh", pause.requester_id, pause.entity_name, pause.room_id, pause.thread_id, "1" * 64)
+        expected = (
+            UNRESTRICTED
+            if codec == "null"
+            else TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, plugin}), scope)
+        )
+        pause = replace(
+            pause,
+            origin=replace(pause.origin, restrictions=expected),
+            hook_source="event_source:github:gh",
+        )
+        assert await paused_for_approval(principal, pause) is not None
+        stored = await self.stored_context(principal)
+        if codec == "null":
+            assert stored["origin"]["restrictions"] is None
+        elif codec == "legacy":
+            del stored["origin"]["restrictions"]
+            expected = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+            await self.store_context(principal, stored)
+        elif codec == "malformed":
+            stored["origin"]["restrictions"] = []
+            expected = MALFORMED_TURN_RESTRICTIONS
+            await self.store_context(principal, stored)
+        restored = await journal_database().principal("agent@alice").approvals.approval_continuation(pause.approval_id)
+        assert restored is not None
+        assert restored.origin.restrictions == expected
+        assert restored.origin.restrictions.denies(plugin) is (codec in {"exact", "malformed"})
 
     async def test_continuation_without_a_turn_id_loads_with_its_approval_id(self, alice: PrincipalStore) -> None:
         """A continuation keeps its paused turn's ID; one stored before continuations kept it reads its approval's ID."""

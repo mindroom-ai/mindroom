@@ -103,7 +103,7 @@ def test_codec_stores_only_derived_denials() -> None:
     assert decode_presentation(json.dumps(empty)).turn_restrictions == UNRESTRICTED
 
     policy = TurnRestrictions(
-        frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        frozenset({AUTOMATION_WRITE_CAPABILITY, "plugin:charge"}),
         GitHubPRScope("github", "@user:localhost", "general", "!room:localhost", "$thread", "1" * 64),
     )
     presentation = Presentation(turn_restrictions=policy)
@@ -117,7 +117,9 @@ def test_codec_fails_closed_on_present_malformed_restrictions(invalid: object) -
     """A malformed stored restriction cannot be interpreted as no restrictions."""
     stored = json.loads(encode_presentation(Presentation()))
     stored["turn_restrictions"] = invalid
-    assert decode_presentation(json.dumps(stored)).turn_restrictions == MALFORMED_TURN_RESTRICTIONS
+    denials = decode_presentation(json.dumps(stored)).turn_restrictions
+    assert denials == MALFORMED_TURN_RESTRICTIONS
+    assert denials.denies("plugin:charge")
 
 
 @pytest.mark.parametrize(
