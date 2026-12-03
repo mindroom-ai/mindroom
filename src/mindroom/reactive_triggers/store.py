@@ -1601,24 +1601,39 @@ class ReactiveTriggerStore:
         tag: str,
         denied_capabilities: tuple[str, ...],
         *,
+        only_if_present_checkpoint: bool = False,
         now: float | None = None,
     ) -> None:
-        """Persist the denials for one accepted empty tag tombstone, including an unrestricted receipt."""
+        """Receipt an accepted tombstone; while inactive, only keep removals that a watcher can catch up on."""
         with self._write_transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO tag_removal_receipts (
                     state_event_id, room_id, thread_root_id, tag, denied_capabilities_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(state_event_id) DO NOTHING
+                )
+                SELECT :state_event_id, :room_id, :thread_root_id, :tag, :denials, :now
+                WHERE NOT :only_if_present_checkpoint OR EXISTS (
+                    SELECT 1 FROM reactive_triggers AS rule
+                    JOIN thread_checkpoints AS checkpoint ON checkpoint.trigger_id = rule.trigger_id
+                    WHERE rule.source_type = 'thread_tag'
+                      AND rule.enabled = 1
+                      AND (rule.expires_at IS NULL OR rule.expires_at > :now)
+                      AND rule.source_room_id = :room_id
+                      AND json_extract(rule.spec_json, '$.source.thread_id') = :thread_root_id
+                      AND lower(json_extract(rule.spec_json, '$.source.tag')) = :tag
+                      AND checkpoint.tag_present = 1
+                )
+                ON CONFLICT(state_event_id) DO NOTHING
                 """,
-                (
-                    state_event_id,
-                    room_id,
-                    thread_root_id,
-                    tag,
-                    json.dumps(denied_capabilities),
-                    time.time() if now is None else now,
-                ),
+                {
+                    "state_event_id": state_event_id,
+                    "room_id": room_id,
+                    "thread_root_id": thread_root_id,
+                    "tag": tag,
+                    "denials": json.dumps(denied_capabilities),
+                    "now": time.time() if now is None else now,
+                    "only_if_present_checkpoint": only_if_present_checkpoint,
+                },
             )
 
     def get_tag_removal_denials(self, state_event_id: str) -> tuple[str, ...] | None:

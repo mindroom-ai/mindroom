@@ -74,7 +74,7 @@ from mindroom.reactive_triggers.service import (
     _UNFINISHED_WAIT_SECONDS,
     ReactiveTriggerService,
 )
-from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
+from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE, put_thread_tag_tombstone
 from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
 from mindroom.turn_restrictions import (
     ALL_CAPABILITIES,
@@ -778,24 +778,102 @@ async def test_unreceipted_managed_removal_reconciles_without_firing(
     [(False, True), (True, False)],
     ids=["triggers-disabled", "reactive-disabled"],
 )
-async def test_track_tag_removal_skips_inactive_reactive_triggers(
+async def test_inactive_tag_removal_skips_receipts_without_a_matching_present_checkpoint(
     tmp_path: Path,
     *,
     enabled: bool,
     reactive_enabled: bool,
 ) -> None:
-    """A configured store does not enable tag removal receipts when reactive triggers are inactive."""
+    """An inactive service writes no receipts where a watcher has no removal to catch up on."""
     config, paths = _make_config(tmp_path, enabled=enabled, reactive_enabled=reactive_enabled)
+    store = ReactiveTriggerStore(paths)
     service = ReactiveTriggerService(
         runtime_paths=paths,
         config_provider=lambda: config,
         bots=dict,
         memberships=AgentReplyMembershipIndex(),
-        store=ReactiveTriggerStore(paths),
+        store=store,
     )
 
+    def record_checkpoint(trigger_id: str, *, present: bool, **source: str) -> None:
+        store.create_trigger(
+            _thread_tag_rule(trigger_id, transition="removed", **source),
+            initial_checkpoint=ThreadCheckpoint(tag_present=present, state_event_id="$old", updated_at=time.time()),
+        )
+
     async with service.track_tag_removal(_ROOM_A, TurnRestrictions()) as on_removed:
-        assert on_removed is None
+        assert on_removed is not None
+        await on_removed("$unwatched", _THREAD_A, "resolved")
+        record_checkpoint("tr_absent", present=False)
+        record_checkpoint("tr_other_room", present=True, room_id=_ROOM_B)
+        record_checkpoint("tr_other_thread", present=True, thread_id=_THREAD_B)
+        record_checkpoint("tr_other_tag", present=True, tag="blocked")
+        await on_removed("$no_match", _THREAD_A, "resolved")
+
+    assert store.get_tag_removal_denials("$unwatched") is None
+    assert store.get_tag_removal_denials("$no_match") is None
+
+
+@pytest.mark.asyncio
+async def test_restore_catches_managed_tag_removal_while_reactive_triggers_were_disabled(tmp_path: Path) -> None:
+    """Re-enabling an existing watcher observes one removal with the tombstone receipt's exact denials."""
+    config, paths = _make_config(tmp_path)
+    store = ReactiveTriggerStore(paths)
+    bot = _make_fake_bot()
+    sender = entity_ids(config, paths)["research"].full_id
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": bot},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    rule = _thread_tag_rule(transition="removed")
+    store.create_trigger(rule)
+    tag_state = _tag_state_source(event_id="$present")
+    bot.client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
+        [_member_state_source(), tag_state],
+        room_id,
+    )
+    await service.restore_room(bot, _ROOM_A)
+    checkpoint = store.get_thread_checkpoint(rule.trigger_id)
+    assert checkpoint is not None
+    assert checkpoint.tag_present
+
+    config.triggers.reactive_enabled = False
+    await service.sync(config)
+    restrictions = TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY, "plugin:write"}),
+        GitHubPRScope("github", _OWNER, "research", _ROOM_A, _THREAD_A, "0" * 64),
+    )
+    bot.client.room_put_state = AsyncMock(return_value=nio.RoomPutStateResponse("$removed", _ROOM_A))
+    await put_thread_tag_tombstone(
+        bot.client,
+        _ROOM_A,
+        tag_state["state_key"],
+        tag_removal_tracker=service,
+        turn_restrictions=restrictions,
+    )
+    bot.client.room_put_state.assert_awaited_once_with(
+        room_id=_ROOM_A,
+        event_type=THREAD_TAGS_EVENT_TYPE,
+        state_key=tag_state["state_key"],
+        content={},
+    )
+    tag_state = _tag_state_source(present=False, sender=sender, event_id="$removed")
+    await service.restore_room(bot, _ROOM_A)
+    assert store.list_firings(trigger_id=rule.trigger_id) == []
+    assert store.get_thread_checkpoint(rule.trigger_id) == checkpoint
+
+    config.triggers.reactive_enabled = True
+    await service.restore_room(bot, _ROOM_A)
+    await service.restore_room(bot, _ROOM_A)
+
+    [firing] = store.list_firings(trigger_id=rule.trigger_id)
+    assert firing.event.kind == "thread_tag.removed"
+    assert firing.event.event_id == "$removed"
+    assert firing.event.actor == sender
+    assert firing.event.denied_capabilities == (AUTOMATION_WRITE_CAPABILITY, "plugin:write")
 
 
 @pytest.mark.asyncio

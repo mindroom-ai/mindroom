@@ -641,12 +641,13 @@ class ReactiveTriggerService:
         *,
         room_id: str,
         restrictions: TurnRestrictions,
+        only_if_present_checkpoint: bool = False,
     ) -> None:
         assert self._store is not None
         denials = tuple(sorted(restrictions.denied))
         try:
             await run_blocking_until_complete(
-                self._store.record_tag_removal,
+                partial(self._store.record_tag_removal, only_if_present_checkpoint=only_if_present_checkpoint),
                 state_event_id,
                 room_id,
                 thread_root_id,
@@ -664,11 +665,16 @@ class ReactiveTriggerService:
         restrictions: TurnRestrictions,
     ) -> AsyncIterator[TagRemovalCallback | None]:
         """Keep sync and restore from processing a tombstone before its receipt is persisted."""
-        if self._store is None or not self.config_provider().triggers.is_reactive_active:
+        if self._store is None:
             yield None
             return
         async with self._tag_observe_lock(room_id):
-            yield partial(self._record_tag_removal, room_id=room_id, restrictions=restrictions)
+            yield partial(
+                self._record_tag_removal,
+                room_id=room_id,
+                restrictions=restrictions,
+                only_if_present_checkpoint=not self.config_provider().triggers.is_reactive_active,
+            )
 
     def _tag_observation_denials(
         self,
