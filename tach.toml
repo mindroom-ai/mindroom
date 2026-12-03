@@ -681,7 +681,6 @@ depends_on = [
     "mindroom.reply_presentation",
     "mindroom.response_sources",
     "mindroom.stop",
-    "mindroom.streaming",
     "mindroom.tool_system.call_record",
     "mindroom.tool_system.events",
     "mindroom.tool_system.tool_function",
@@ -5722,6 +5721,7 @@ depends_on = [
     "mindroom.memory",
     "mindroom.reply_lifecycle",
     "mindroom.teams.presentation",
+    "mindroom.tool_system.events",
     "mindroom.user_turn_time",
     "mindroom.dispatch_source",
 ]

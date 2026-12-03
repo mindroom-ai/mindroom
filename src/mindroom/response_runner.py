@@ -82,7 +82,7 @@ from mindroom.participation import ParticipationGate
 from mindroom.participation_judgment import create_participation_decider
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.providers import registry as provider_registry
-from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation
+from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation, Segment
 from mindroom.reply_scope import (
     ClaimRefused,
     ReplyWriteRefusedError,
@@ -139,7 +139,6 @@ from mindroom.skill_learning.capture import SkillReviewCapture
 from mindroom.streaming import (
     ReplacementStreamingResponse,
     StreamingResponse,
-    UnfinishedStreamedReply,
 )
 from mindroom.teams.envelope import TeamTurnSpec, team_response_stream
 from mindroom.teams.formation import select_ad_hoc_team_mode
@@ -235,16 +234,16 @@ def _paused_with_committed_presentation(
     return replace(
         error.paused,
         response_text=error.presentation.response_text,
-        acknowledged_response_text=error.presentation.rendered_response_text,
+        acknowledged_response_text=error.presentation.acknowledged_body,
         tool_trace=tool_trace,
         response_presentation_state=presentation_state,
     )
 
 
-def _resumed_reply() -> UnfinishedStreamedReply | None:
+def _stopped_work() -> Segment | None:
     """Return what the stopped attempt at the current span's reply showed, which this attempt continues below."""
     handle = current_span()
-    return None if handle is None else handle.resumed
+    return None if handle is None else handle.stopped_work()
 
 
 def _thread_resolved_in_turn(tool_context: ToolRuntimeContext) -> bool:
@@ -263,7 +262,7 @@ def _replaceable_placeholder(request: ResponseRequest) -> bool:
 
     A resumed reply shows its stopped attempt's work, which no failure may remove.
     """
-    return _shows_placeholder(request) and _resumed_reply() is None
+    return _shows_placeholder(request) and _stopped_work() is None
 
 
 def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
@@ -1504,11 +1503,11 @@ class ResponseRunner:
         recorded: tuple[ToolTraceEntry, ...],
     ) -> ResponseRequest:
         """Tell a new attempt what its stopped attempts showed and which tool calls they made, from the reply's records."""
-        unfinished = handle.resumed if handle.span.kind is rl.SpanKind.REPLAY else None
+        stopped_work = handle.stopped_work()
         model_prompt = interrupted_attempt_model_prompt(
             request.model_prompt if request.model_prompt is not None else request.prompt,
             span_kind=handle.span.kind,
-            unfinished=unfinished,
+            stopped_work=stopped_work,
             recorded=recorded,
         )
         if model_prompt is None:
@@ -1516,7 +1515,7 @@ class ResponseRunner:
         self.deps.logger.info(
             "interrupted_attempt_resumed",
             response_event_id=existing_event_id(request),
-            attempt_shown=unfinished is not None,
+            attempt_shown=stopped_work is not None,
             recorded_tool_calls=len(recorded),
         )
         return replace(request, model_prompt=model_prompt)
@@ -2287,7 +2286,7 @@ class ResponseRunner:
         # A quiet turn never streams. Otherwise a resumed reply streams below what its stopped attempt showed.
         if turn.collect_only:
             use_streaming = False
-        elif request.quiet or _resumed_reply() is not None:
+        elif request.quiet or _stopped_work() is not None:
             use_streaming = not request.quiet
         else:
             streaming_decision = await self._run_cancellable_preparation(
@@ -2781,7 +2780,7 @@ class ResponseRunner:
             or thread_id is None
             # A regenerated or resumed answer follows one the agent model just gave.
             or request.edit_regeneration
-            or _resumed_reply() is not None
+            or _stopped_work() is not None
             # The judge cannot see media, and the cheap model may not read it.
             or request.has_media
         ):

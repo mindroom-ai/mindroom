@@ -201,7 +201,11 @@ class _Harness:
 
 def _oracle_docs(streaming: StreamingResponse) -> tuple[str, LiveDocs]:
     assert streaming.event_id is not None
-    display, _ = streaming_module._visible_text(streaming.accumulated_text, in_progress=True)
+    display, _ = streaming_module._visible_text(
+        streaming.accumulated_text,
+        in_progress=True,
+        check_cutoff_mention=True,
+    )
     md = (
         ""
         if display == streaming_module._PROGRESS_PLACEHOLDER
@@ -556,7 +560,7 @@ async def test_randomized_stream_matches_oracle_byte_for_byte(
         identity = streaming_module._tool_trace_identity
         ack = streaming._acknowledged_progress
         delivered_text, delivered_trace, delivered_state = (
-            (ack.accumulated_text, ack.tool_trace, ack.presentation_state) if ack is not None else ("", [], None)
+            (ack.span.text, ack.span.tool_trace, ack.span.team_state) if ack is not None else ("", [], None)
         )
         expected_uncommitted = (
             normalize(streaming.accumulated_text) != normalize(delivered_text)

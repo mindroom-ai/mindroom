@@ -204,6 +204,7 @@ def _paused_answer() -> PausedAnswer:
 
 def _paused_presentation(handle: SpanHandle, paused: PausedAttempt, *, waiting_text: str | None) -> Presentation:
     """Return what a span's reply shows while it waits for approval."""
+    # The resume restores this trace even when the pause's Matrix payload hides tools.
     return handle.presentation(
         paused.response_text or "",
         tuple(paused.tool_trace),

@@ -1726,6 +1726,53 @@ async def test_a_transformed_final_only_replay_freezes_display_but_keeps_structu
     assert _body(final.payload) == turn.homeserver.bodies[-1] == display
 
 
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("show_tool_calls", [False, True], ids=["tools-hidden", "tools-shown"])
+@pytest.mark.parametrize("new_text", [None, "New work."], ids=["before-text", "after-text"])
+async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    show_tool_calls: bool,
+    new_text: str | None,
+) -> None:
+    """Pausing saves span-local work while the reply shows its whole body and tool sequence."""
+    running = asyncio.Event()
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        show_tool_calls=show_tool_calls,
+        tools=[_ECHO_TOOL],
+        scripts={
+            "default": [
+                calls(tool_call("echo", "call-old", text="old")),
+                _streams_then_blocks("Earlier work.", running),
+                calls(tool_call("echo", "call-new", text="new"), content=new_text),
+            ],
+        },
+    )
+    await _shut_down_after_showing(turn, running, "Earlier work.")
+    await _restart_reply_runtime(turn)
+    _require_echo_approval(turn)
+    try:
+        assert await turn.runner.generate_response(_plain_request(_target())) == Owned()
+    finally:
+        await shutdown_approval_runtime()
+
+    assert (await turn.reply()).state is rl.ReplyState.PAUSED
+    assert turn.homeserver.statuses[-1] == "approval_pending"
+    prior = "🔧 `echo` [1]\n\nEarlier work." if show_tool_calls else "Earlier work."
+    parts = [prior, RESTART_INTERRUPTED_RESPONSE_NOTE]
+    if new_text is not None:
+        parts.append(new_text)
+    if show_tool_calls:
+        parts.append("🔧 `echo` [2] ⏳")
+    body = "\n\n".join(parts)
+    assert render_body(await turn.presentation())[0] == body
+    assert turn.homeserver.bodies[-1].rstrip() == body
+    assert len(_trace_events(turn.homeserver.writes[-1])) == (2 if show_tool_calls else 0)
+
+
 @pytest.mark.parametrize("adaptive", [False, True], ids=["solo", "adaptive-multi-human"])
 async def test_editing_the_original_bare_goal_regenerates_its_usage_reply(
     tmp_path: Path,
