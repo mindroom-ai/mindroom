@@ -109,6 +109,119 @@ async def test_output_resamples_with_playout_and_interrupts() -> None:
     await output.aclose()
 
 
+async def test_output_paces_a_long_reply_to_client_progress() -> None:
+    """A burst of 45 seconds stays at most 12 seconds ahead, even within a large provider frame."""
+    sent: list[bytes] = []
+    controls: list[dict] = []
+    output = ws_bridge._WebSocketAudioOutput(controls.append, sent.append)
+    expected = [sample.to_bytes(2, "little") * 320 for sample in range(2250)]
+
+    async def generate() -> None:
+        # Use 500 ms chunks to exercise pacing within a multi-packet capture.
+        for start in range(0, len(expected), 25):
+            await output.audio.capture_frame(rtc.AudioFrame(b"".join(expected[start : start + 25]), 16_000, 1, 8000))
+        output.audio.flush()
+
+    producer = asyncio.create_task(generate())
+    try:
+        await asyncio.sleep(0)
+        assert len(sent) == 600
+        assert not producer.done()
+        output.handle_playout_ack(2, "progressed", 16_000)  # A stale or wrong segment earns no credit.
+        await asyncio.sleep(0)
+        assert len(sent) == 600
+        for played in range(5, 1651, 5):
+            output.handle_playout_ack(1, "progressed", played * 320)
+            await asyncio.sleep(0)
+            assert len(sent) == played + 600
+        async with asyncio.timeout(1):
+            await producer
+        assert sent == expected
+        assert controls[-1] == {"type": "output_segment", "segment_id": 1, "event": "flush"}
+        output.handle_playout_ack(1, "finished", 45 * 16_000)
+        assert (await output.audio.wait_for_playout()).playback_position == 45
+    finally:
+        producer.cancel()
+        await output.aclose()
+        await asyncio.gather(producer, return_exceptions=True)
+
+
+@pytest.mark.parametrize("stop", ["clear", "close", "cancel"])
+async def test_output_unblocks_when_a_paced_segment_stops(stop: str) -> None:
+    """A blocked packet never escapes its interrupted segment or prevents the next turn."""
+    controls: list[dict] = []
+    sent: list[bytes] = []
+    output = ws_bridge._WebSocketAudioOutput(controls.append, sent.append)
+    await output.audio.capture_frame(rtc.AudioFrame(bytes(640 * 600), 16_000, 1, 320 * 600))
+    stale = rtc.AudioFrame(b"\x01\x00" * 320, 16_000, 1, 320)
+    pending = asyncio.create_task(output.audio.capture_frame(stale))
+    try:
+        await asyncio.sleep(0)
+        assert not pending.done()
+        if stop == "clear":
+            output.audio.clear_buffer()
+            assert controls[-1] == {"type": "clear_output", "segment_id": 1}
+        elif stop == "close":
+            await output.aclose()
+        else:
+            pending.cancel()
+        # Wait for capture to exit before any final acknowledgement can arrive.
+        await asyncio.sleep(0)
+        assert pending.done()
+        if stop == "cancel":
+            assert pending.cancelled()
+        else:
+            pending.result()
+        assert len(sent) == 600
+
+        if stop == "clear":
+            output.audio.flush()
+            output.handle_playout_ack(1, "interrupted", 320)
+            output.handle_playout_ack(1, "progressed", 16_000)
+            await output.audio.capture_frame(rtc.AudioFrame(b"\x02\x00" * 320, 16_000, 1, 320))
+            assert controls[-1] == {"type": "output_segment", "segment_id": 2, "event": "start"}
+            assert sent[600:] == [b"\x02\x00" * 320]
+    finally:
+        pending.cancel()
+        await output.aclose()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_output_flush_waits_for_credit_before_sending_the_tail() -> None:
+    """Even a padded final packet obeys the window; the flush marker follows it on the wire."""
+    wire: list[bytes | dict[str, object]] = []
+    output = ws_bridge._WebSocketAudioOutput(wire.append, wire.append)
+    await output.audio.capture_frame(rtc.AudioFrame(bytes(640 * 600) + b"\x07\x00", 16_000, 1, 320 * 600 + 1))
+    output.audio.flush()
+    assert len(wire) == 601  # Segment start and 600 PCM packets, but no tail or flush marker yet.
+    output.handle_playout_ack(1, "progressed", 319)
+    assert len(wire) == 601
+    output.handle_playout_ack(1, "progressed", 320)
+    assert wire[601:] == [b"\x07\x00" + bytes(638), {"type": "output_segment", "segment_id": 1, "event": "flush"}]
+    output.handle_playout_ack(1, "finished", 320 * 601)
+    assert not (await output.audio.wait_for_playout()).interrupted
+    await output.aclose()
+
+
+async def test_output_interrupts_if_playout_progress_stalls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A connected client that never acknowledges playout does not pin a long provider turn."""
+    monkeypatch.setattr(ws_bridge, "_MAX_OUTPUT_AHEAD_SAMPLES", 320)
+    monkeypatch.setattr(ws_bridge, "_PLAYOUT_ACK_GRACE_S", 0)
+    wire: list[bytes | dict[str, object]] = []
+    output = ws_bridge._WebSocketAudioOutput(wire.append, wire.append)
+    try:
+        async with asyncio.timeout(1):
+            await output.audio.capture_frame(rtc.AudioFrame(bytes(1280), 16_000, 1, 640))
+            assert wire == [
+                {"type": "output_segment", "segment_id": 1, "event": "start"},
+                bytes(640),
+                {"type": "clear_output", "segment_id": 1},
+            ]
+            assert (await output.audio.wait_for_playout()).interrupted
+    finally:
+        await output.aclose()
+
+
 @pytest.mark.parametrize("settle", ["interrupted", "finished", "timeout", "close"])
 async def test_clear_output_uses_final_playout_position(settle: str) -> None:
     """Server interruption waits for the client's exact position, but never wedges playout."""

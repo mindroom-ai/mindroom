@@ -6,14 +6,14 @@ import asyncio
 import time
 from array import array
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from mindroom.matrix_rtc.live_voice_agent import LiveVoiceSession
 from mindroom.matrix_rtc.voice_agent import CascadedVoiceAgentOptions, LiveVoiceAgentOptions
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from livekit import rtc
     from livekit.agents import Agent, AgentSession
@@ -27,7 +27,9 @@ WS_AUDIO_CHANNELS = 1
 WS_AUDIO_FRAME_MS = 20
 _AUDIO_FRAME_BYTES = 640
 WS_MAX_INPUT_AUDIO_BYTES = 6_400
+WS_MAX_OUTPUT_AHEAD_FRAMES = 12_000 // WS_AUDIO_FRAME_MS  # 12 seconds of 20 ms wire packets.
 _SAMPLES_PER_FRAME = _AUDIO_FRAME_BYTES // 2
+_MAX_OUTPUT_AHEAD_SAMPLES = WS_MAX_OUTPUT_AHEAD_FRAMES * _SAMPLES_PER_FRAME
 _FRAME_SECONDS = WS_AUDIO_FRAME_MS / 1000
 _SILENCE = bytes(_AUDIO_FRAME_BYTES)
 _PLAYOUT_ACK_GRACE_S = 3.0
@@ -107,10 +109,16 @@ class _Segment:
     started_at: float | None = None
     timeout: asyncio.TimerHandle | None = None  # Set by flush or clear; still accepting audio otherwise.
     clearing: bool = False
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    flush_tail: bytes = b""  # Final resampler/padding packets may still need client playout credit.
+
+    @property
+    def available_samples(self) -> int:
+        return _MAX_OUTPUT_AHEAD_SAMPLES - (self.sent_samples - self.played_samples)
 
 
 class _WebSocketAudioOutput:
-    """Emit fixed-size PCM frames and settle the SDK's playout wait on ack, clear, close or timeout."""
+    """Bound PCM sent ahead of the client's playout and settle the SDK's wait on ack, clear, close or timeout."""
 
     def __init__(
         self,
@@ -128,7 +136,7 @@ class _WebSocketAudioOutput:
                 if self._closed or self._discard_until_flush:
                     return
                 await super().capture_frame(frame)
-                self._capture(frame)
+                await self._capture(frame)
 
             def flush(audio) -> None:  # noqa: N805
                 super().flush()
@@ -149,40 +157,64 @@ class _WebSocketAudioOutput:
         self._discard_until_flush = self._closed = False
         self._resampler: rtc.AudioResampler | None = None
         self._sample_rate = WS_AUDIO_SAMPLE_RATE
-        self._partial = bytearray()
+        self._partial = b""
 
-    def _capture(self, frame: rtc.AudioFrame) -> None:
+    async def _capture(self, frame: rtc.AudioFrame) -> None:
+        if (segment := self._segment) is None:
+            segment = self._segment = _Segment(self._next_id)
+            self._next_id += 1
+            self._segment_event(segment, "start")
+        for data in self._resample(frame):
+            for packet in self._packets(data.data.tobytes()):
+                if not await self._wait_for_credit(segment):
+                    return
+                self._send_packet(segment, packet)
+
+    async def _wait_for_credit(self, segment: _Segment) -> bool:
+        while self._segment is segment and segment.timeout is None:
+            if segment.available_samples >= _SAMPLES_PER_FRAME:
+                return True
+            segment.changed.clear()
+            try:
+                async with asyncio.timeout(_MAX_OUTPUT_AHEAD_SAMPLES / WS_AUDIO_SAMPLE_RATE + _PLAYOUT_ACK_GRACE_S):
+                    await segment.changed.wait()
+            except TimeoutError:
+                # A stalled/non-acknowledging client must not pin the provider mid-turn indefinitely.
+                if self._segment is segment and segment.timeout is None:
+                    self._clear()
+                return False
+        return False
+
+    def _resample(self, frame: rtc.AudioFrame) -> list[rtc.AudioFrame]:
         from livekit import rtc  # noqa: PLC0415
 
-        if self._segment is None:
-            self._segment = _Segment(self._next_id)
-            self._next_id += 1
-            self._segment_event(self._segment, "start")
+        frames: list[rtc.AudioFrame] = []
         if frame.num_channels != WS_AUDIO_CHANNELS:
             samples, n = frame.data, frame.num_channels
             mono = array("h", (sum(samples[i : i + n]) // n for i in range(0, len(samples), n)))
             frame = rtc.AudioFrame(mono.tobytes(), frame.sample_rate, WS_AUDIO_CHANNELS, frame.samples_per_channel)
         if frame.sample_rate != self._sample_rate:
-            self._drain_resampler(self._segment)
+            frames = self._drain_resampler()
             self._sample_rate = frame.sample_rate
             if self._sample_rate != WS_AUDIO_SAMPLE_RATE:
                 self._resampler = rtc.AudioResampler(self._sample_rate, WS_AUDIO_SAMPLE_RATE)
-        for data in self._resampler.push(frame) if self._resampler is not None else [frame]:
-            self._packetize(self._segment, data.data.tobytes())
+        frames.extend(self._resampler.push(frame) if self._resampler is not None else (frame,))
+        return frames
 
-    def _drain_resampler(self, segment: _Segment) -> None:
-        if self._resampler is not None:
-            for data in self._resampler.flush():
-                self._packetize(segment, data.data.tobytes())
-            self._resampler = None
+    def _drain_resampler(self) -> list[rtc.AudioFrame]:
+        resampler, self._resampler = self._resampler, None
+        return resampler.flush() if resampler is not None else []
 
-    def _packetize(self, segment: _Segment, pcm: bytes) -> None:
-        self._partial.extend(pcm)
-        size = len(self._partial) // _AUDIO_FRAME_BYTES * _AUDIO_FRAME_BYTES
+    def _packets(self, pcm: bytes) -> Iterator[bytes]:
+        data = self._partial + pcm
+        size = len(data) // _AUDIO_FRAME_BYTES * _AUDIO_FRAME_BYTES
+        self._partial = data[size:]
         for i in range(0, size, _AUDIO_FRAME_BYTES):
-            segment.sent_samples += _SAMPLES_PER_FRAME
-            self._send(bytes(self._partial[i : i + _AUDIO_FRAME_BYTES]))
-        del self._partial[:size]
+            yield data[i : i + _AUDIO_FRAME_BYTES]
+
+    def _send_packet(self, segment: _Segment, packet: bytes) -> None:
+        segment.sent_samples += _SAMPLES_PER_FRAME
+        self._send(packet)
 
     def _segment_event(self, segment: _Segment, event: str) -> None:
         self._control({"type": "output_segment", "segment_id": segment.id, "event": event})
@@ -191,21 +223,36 @@ class _WebSocketAudioOutput:
         self._discard_until_flush = False
         if (segment := self._segment) is None or segment.timeout is not None:
             return
-        self._drain_resampler(segment)
+        tail = self._partial + b"".join(data.data.tobytes() for data in self._drain_resampler())
+        self._partial = b""
         self._sample_rate = WS_AUDIO_SAMPLE_RATE
-        if self._partial:
-            self._packetize(segment, bytes(_AUDIO_FRAME_BYTES - len(self._partial)))
+        segment.flush_tail = tail + bytes(-len(tail) % _AUDIO_FRAME_BYTES)
+        self._send_flush_tail(segment)
+        segment.changed.set()
+
+    def _send_flush_tail(self, segment: _Segment) -> None:
+        # The SDK's flush is synchronous; an ack can release the remaining tail without exceeding the window.
+        credit_bytes = segment.available_samples // _SAMPLES_PER_FRAME * _AUDIO_FRAME_BYTES
+        size = min(credit_bytes, len(segment.flush_tail))
+        for i in range(0, size, _AUDIO_FRAME_BYTES):
+            self._send_packet(segment, segment.flush_tail[i : i + _AUDIO_FRAME_BYTES])
+        segment.flush_tail = segment.flush_tail[size:]
+        if segment.timeout is not None:
+            segment.timeout.cancel()
         segment.timeout = asyncio.get_running_loop().call_later(
-            segment.sent_samples / WS_AUDIO_SAMPLE_RATE + _PLAYOUT_ACK_GRACE_S,
+            (segment.sent_samples - segment.played_samples) / WS_AUDIO_SAMPLE_RATE + _PLAYOUT_ACK_GRACE_S,
             self._ack_timed_out,
             segment.id,
         )
-        self._segment_event(segment, "flush")
+        if not segment.flush_tail:
+            self._segment_event(segment, "flush")
 
     def _ack_timed_out(self, segment_id: int) -> None:
         if (segment := self._segment) is not None and segment.id == segment_id:
             if segment.clearing:
                 self._finish(segment, interrupted=True)
+            elif segment.flush_tail:
+                self._clear()
             else:
                 self.handle_playout_ack(segment_id, "finished", segment.sent_samples)
 
@@ -215,17 +262,22 @@ class _WebSocketAudioOutput:
         if segment is None or segment.id != segment_id:
             return
         played = min(played_samples, segment.sent_samples)
+        advanced = played > segment.played_samples
         if segment.started_at is None and (played > 0 or event == "started"):
             segment.started_at = time.time() - played / WS_AUDIO_SAMPLE_RATE
             self.audio.on_playback_started(created_at=segment.started_at)
-        if segment.started_at is not None and played > segment.played_samples:
+        if segment.started_at is not None and advanced:
             offset = segment.played_samples / WS_AUDIO_SAMPLE_RATE
             duration = (played - segment.played_samples) / WS_AUDIO_SAMPLE_RATE
             segment.played_samples = played
+            segment.changed.set()
             self.audio.on_playback_progressed(started_at=segment.started_at + offset, offset=offset, duration=duration)
         if event == "interrupted":
             self._clear()
             self._finish(segment, interrupted=True)
+        elif segment.flush_tail:
+            if advanced:
+                self._send_flush_tail(segment)
         elif event == "finished" and segment.timeout is not None:
             self._finish(segment, interrupted=segment.clearing)
 
@@ -236,7 +288,9 @@ class _WebSocketAudioOutput:
         if segment.timeout is not None:
             segment.timeout.cancel()
         segment.clearing = True
+        segment.flush_tail = b""
         segment.timeout = asyncio.get_running_loop().call_later(_CLEAR_ACK_GRACE_S, self._ack_timed_out, segment.id)
+        segment.changed.set()
         self._control({"type": "clear_output", "segment_id": segment.id})
 
     def _finish(self, segment: _Segment, *, interrupted: bool) -> None:
@@ -244,7 +298,8 @@ class _WebSocketAudioOutput:
             segment.timeout.cancel()
         self._segment = self._resampler = None
         self._sample_rate = WS_AUDIO_SAMPLE_RATE
-        self._partial.clear()
+        self._partial = b""
+        segment.changed.set()
         self.audio.on_playback_finished(
             playback_position=segment.played_samples / WS_AUDIO_SAMPLE_RATE,
             interrupted=interrupted,

@@ -25,6 +25,7 @@ from mindroom.matrix_rtc.ws_bridge import (
     WS_AUDIO_FRAME_MS,
     WS_AUDIO_SAMPLE_RATE,
     WS_MAX_INPUT_AUDIO_BYTES,
+    WS_MAX_OUTPUT_AHEAD_FRAMES,
     WebSocketVoiceBridge,
 )
 from mindroom.plugin_http import ClientUser, client_stream, require_room_member
@@ -38,7 +39,8 @@ router = APIRouter(prefix="/api/calls/v1/rooms/{room_id}/agents")
 _START_TIMEOUT_S = 10
 _MAX_CONTROL_BYTES = 16_384
 # Cap server-side buffering before WebSocket transport handoff; clients filter stale playout by segment_id.
-_OUTBOUND_LIMIT = 500
+# The initial paced burst can land here before the writer runs; leave room for control frames too.
+_OUTBOUND_LIMIT = WS_MAX_OUTPUT_AHEAD_FRAMES + 32
 
 
 class _Agent(BaseModel):
