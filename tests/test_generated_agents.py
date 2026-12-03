@@ -7,6 +7,7 @@ import json
 import re
 import threading
 from copy import deepcopy
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
@@ -32,6 +33,8 @@ from mindroom.config.personal_agents import (
 from mindroom.config.resolution import authored_tool_entries
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.slack import slack_answering_agents
+from mindroom.delegation.lifecycle import authorize_delegation
+from mindroom.delegation.workers import dedicated_worker_refusal
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.personal_agents import (
@@ -48,8 +51,11 @@ from mindroom.personal_agents import (
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.workers.runtime import build_worker_launch_config
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.workers.runtime import build_worker_launch_config, idle_worker_cleanup_owner
 from tests.conftest import test_runtime_paths
+from tests.delegation_helpers import turn_tool_context
 from tests.matrix_state_helpers import save_matrix_state
 from tests.test_plugins import _publish, _write_broken_tool_plugin
 
@@ -183,16 +189,22 @@ def test_text_edits_replace_the_base_values(tmp_path: Path) -> None:
 
 
 def test_a_created_agent_replaces_identity_fields(tmp_path: Path) -> None:
-    """A created agent is its owners' and cannot create, delegate, self-configure or have contacts; credentials stay the creator's.
+    """A created agent gets its own account and owners, but credentials stay the creator's.
 
-    It registers its own default account, so it never requests the Matrix localpart its creator chose.
+    It cannot create agents, self-configure, run named workers, or inherit the creator's rooms, automations or contacts.
     """
     raw = deepcopy(BASE)
-    raw["agents"]["creator"]["credential_managers"] = ["@carol:localhost"]
-    raw["agents"]["creator"]["contacts"] = {}
-    raw["agents"]["creator"]["matrix_username"] = "jarvis"
+    raw["agents"]["creator"].update(
+        credential_managers=["@carol:localhost"],
+        automations=[],
+        contacts={},
+        matrix_username="jarvis",
+        named_workers=2,
+        worker_scope="user_agent",
+    )
     config = validate_config_with_runtime(raw, test_runtime_paths(tmp_path))
-    data, _ = _generated_agent_data(config, "creator", _created().edits, created=_created())
+    created = _created()
+    data, _ = _generated_agent_data(config, "creator", created.edits, created=created)
     owners = [OWNER, CO_OWNER]
     assert data["access"] == {"users": owners, "members_of_rooms": []}
     assert data["credential_managers"] == ["@carol:localhost"]
@@ -200,7 +212,8 @@ def test_a_created_agent_replaces_identity_fields(tmp_path: Path) -> None:
     assert data["rooms"] == []
     assert data["automations"] is None
     assert data["contacts"] is None
-    assert data["delegate_to"] == []
+    assert data["delegate_to"] == [created.agent_name]
+    assert data["named_workers"] == 0
     assert data["allow_self_config"] is False
     assert data["created_agents_per_owner"] == 0
     assert data["matrix_username"] is None
@@ -340,6 +353,70 @@ def test_a_created_agent_loads_from_its_creator(tmp_path: Path) -> None:
     assert config.generated_agent("creator") is None
     assert config.tool_ceiling("creator_research") == ("calculator", "shell")
     assert config.tool_ceiling("creator") == ("calculator", "shell")
+
+
+@pytest.mark.parametrize(
+    ("targets", "dedicated", "expected_targets", "expected_dedicated"),
+    [
+        (["creator"], False, ["creator_research"], False),
+        (["creator"], True, ["creator_research"], True),
+        (["creator", "other"], True, ["creator_research"], True),
+        (["other"], True, [], False),
+        ([], True, [], False),
+    ],
+    ids=["self-only", "dedicated", "self-and-other", "other-only", "no-targets"],
+)
+def test_created_agent_delegation_stays_within_the_creators_grant(
+    tmp_path: Path,
+    targets: list[str],
+    expected_targets: list[str],
+    *,
+    dedicated: bool,
+    expected_dedicated: bool,
+) -> None:
+    """A co-owner can run only the created agent's self-copy, even with access to other agents."""
+    raw = deepcopy(BASE)
+    raw["agents"]["other"] = {"display_name": "Other", "access": {"users": [CO_OWNER]}}
+    raw["agents"]["creator"].update(delegate_to=targets, dedicated_subagent_workers=dedicated)
+    created = _created(edits=GeneratedAgentEdits(tools=["calculator"]))
+    paths = test_runtime_paths(tmp_path)
+    paths = replace(
+        paths,
+        process_env={
+            **paths.process_env,
+            "MINDROOM_WORKER_BACKEND": "docker",
+            "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
+        },
+    )
+    config = validate_config_with_runtime(raw, paths, roster=PersonalAgentRoster(created=[created]))
+    name = created.agent_name
+    agent = config.agents[name]
+    assert agent.delegate_to == expected_targets
+    assert agent.dedicated_subagent_workers is expected_dedicated
+    assert config.agents["creator"].delegate_to == targets
+    assert [entry.name for entry in authored_tool_entries(config, name)] == ["calculator"]
+    tools = resolve_agent_tools(config, name, builtin_tool_registry()).candidates()
+    assert ("delegate" in {tool.name for tool in tools}) is bool(expected_targets)
+
+    identity = ToolExecutionIdentity("matrix", name, CO_OWNER, "!lobby:localhost", "$thread", "$thread", "parent")
+    with idle_worker_cleanup_owner(), tool_runtime_context(turn_tool_context(config, paths, identity)):
+        refusal = dedicated_worker_refusal(name, config, paths, resource_profile=None)
+        assert (refusal is None) is expected_dedicated
+        for target in ("creator", "other", name):
+            result = authorize_delegation(
+                name,
+                target,
+                "Research",
+                config=config,
+                runtime_paths=paths,
+                execution_identity=identity,
+                depth=0,
+            )
+            if target in expected_targets:
+                assert result is config
+            else:
+                assert isinstance(result, str)
+                assert result.startswith(f"Cannot delegate to '{target}'. Allowed subagents:")
 
 
 def test_personal_agent_edits_apply_at_load(tmp_path: Path) -> None:
@@ -551,7 +628,9 @@ def test_dedicated_workers_launch_with_the_generated_agents_of_the_applied_confi
 
     agents = build_worker_launch_config(config, tool_validation_snapshot={}).config_data["agents"]
 
+    assert isinstance(agents, dict)
     assert {"creator", "creator_research"} <= set(agents)
+    assert agents["creator_research"]["delegate_to"] == ["creator_research"]
 
 
 @pytest.mark.parametrize("change", ["edit", "remove"])
@@ -592,6 +671,7 @@ async def _create(
     paths: RuntimePaths,
     register: AsyncMock,
     *,
+    creator: str = "creator",
     name: str = "Research",
     requester: str = OWNER,
     tools: list[str] | None = None,
@@ -600,7 +680,7 @@ async def _create(
         return await provision_created_agent(
             config,
             paths,
-            creator="creator",
+            creator=creator,
             requester_id=requester,
             name=name,
             display_name="Research",
@@ -842,6 +922,29 @@ async def test_create_names_the_agent_after_its_creator_and_registers_it(tmp_pat
     reloaded = validate_config_with_runtime(deepcopy(BASE), paths)
     assert reloaded.generated_agent("creator_research") is not None
     assert [entry.name for entry in authored_tool_entries(reloaded, "creator_research")] == ["shell"]
+
+
+@pytest.mark.asyncio
+async def test_a_personal_creator_provisions_an_agent_with_dedicated_self_delegation(tmp_path: Path) -> None:
+    """The template's self target resolves first, then provisioning and reload grant only the created agent's self target."""
+    data = _with_template()
+    data["personal_agents"]["mind"]["agent"].update(
+        delegate_to=["mind"],
+        dedicated_subagent_workers=True,
+        created_agents_per_owner=2,
+    )
+    config = _load(tmp_path, data, entries=[_personal()])
+    paths = test_runtime_paths(tmp_path)
+    assert config.agents["mind_alice"].delegate_to == ["mind_alice"]
+
+    user_id = await _create(config, paths, _register(), creator="mind_alice", name="dev", tools=["calculator"])
+
+    assert user_id == "@mindroom_mind_alice_dev:localhost"
+    reloaded = validate_config_with_runtime(data, paths)
+    agent = reloaded.agents["mind_alice_dev"]
+    assert agent.delegate_to == ["mind_alice_dev"]
+    assert agent.dedicated_subagent_workers is True
+    assert agent.named_workers == 0
 
 
 @pytest.mark.asyncio
