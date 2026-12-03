@@ -642,6 +642,26 @@ async def test_working_threads_match_the_publishers_unpaused_leases() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["shutdown", "cancel"])
+async def test_working_threads_hide_live_leases_while_publisher_is_stopped(stop: str) -> None:
+    """Stopping the Working signal must hide a lease even while its response is still draining."""
+    room = "!r:localhost"
+    publisher = ActiveRunPublisher(get_client=lambda: None, user_id="@bot:localhost")
+    try:
+        async with publisher.track(room, "$running"):
+            assert publisher.active_thread_ids_for_room(room) == {"$running"}
+            if stop == "shutdown":
+                await publisher.shutdown()
+            else:
+                publisher.cancel()
+            assert publisher.active_thread_ids_for_room(room) == frozenset()
+            publisher.reopen()
+            assert publisher.active_thread_ids_for_room(room) == {"$running"}
+    finally:
+        await publisher.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_bot_prepare_for_sync_shutdown_fence_and_restart_clear(tmp_path: Path) -> None:
     """Process shutdown fences transport before yielding; non-fenced shutdown clears active runs."""
     bot = _bot(tmp_path / "process")

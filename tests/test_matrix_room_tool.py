@@ -1812,7 +1812,7 @@ async def test_threads_workflow_distinguishes_approval_holds_and_unpaused_runs(t
     """A durable hold and a foreground pause wait on the requester; a continuation with a live lease is Working."""
     ctx = _workflow_context([_ROOM_MODE_STATE])
     bot = _bot(tmp_path)
-    bot._active_runs.cancel()
+    bot.client = None
     ctx = replace(ctx, orchestrator=MagicMock(agent_bots={"general": bot}))
     tid = "$busy"
     _serve_workflow_pages(ctx, {(ctx.room_id, None): ([_thread_event(tid)], None)})
@@ -1841,6 +1841,7 @@ async def test_threads_workflow_distinguishes_approval_holds_and_unpaused_runs(t
                     await check("needs_you", "approval")
     finally:
         lifecycle.stop_following_approval_holds()
+        await bot._active_runs.shutdown()
 
 
 @pytest.mark.asyncio

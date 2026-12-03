@@ -153,7 +153,7 @@ class ActiveRunPublisher:
 
     def active_thread_ids_for_room(self, room_id: str) -> frozenset[str | None]:
         """Return the unpaused threads eligible for the room's Working signal, before the wire size cap."""
-        return frozenset(self._unpaused_thread_ids(room_id))
+        return frozenset() if self._closing else frozenset(self._unpaused_thread_ids(room_id))
 
     def cancel(self) -> None:
         """Synchronously stop background workers and sweeps without yielding."""
