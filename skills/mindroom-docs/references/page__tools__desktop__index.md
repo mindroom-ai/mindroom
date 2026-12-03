@@ -303,7 +303,10 @@ A pre-armed JavaScript dialog answer only runs under the same live control grant
 Enabling the browser extension grants access to every attachable tab and the signed-in state of the connected profile, not one tab or origin.
 In extension mode, `tabs` lists open tabs without attaching the debugger, while tab-level reads such as `snapshot` and `screenshot` attach `chrome.debugger` on demand to the tab identified by its `targetId`.
 An agent does not need you to attach an eligible tab first.
-Mutating browser actions (`browser_control`) require an active local control lease, and pausing in the extension toolbar popup or disconnecting the browser session detaches all debugger sessions immediately.
+Mutating browser actions (`browser_control`) require an active local control lease.
+**Pause** in the extension toolbar suspends new debugger attachments.
+**Disconnect** in the desktop app begins browser-session teardown, but pending browser work can delay detachment.
+A timeout in the desktop app does not confirm that detachment has completed.
 
 MindRoom validates the URLs explicitly passed to `open` and `navigate` regardless of tab ownership. The default policy blocks private-network and loopback destinations.
 In **Browser extension** and **Local CDP** modes, MindRoom also applies that policy to intercepted HTTP requests and WebSocket connections in agent-owned tabs.
