@@ -738,7 +738,9 @@ def test_docker_worker_projection_includes_created_agents_and_edits(
     """Created agents and owners' edits reach Docker workers through the applied config, scoped per worker."""
     paths = test_runtime_paths(tmp_path)
     helper = {"display_name": "Helper", "model": "default", "tools": ["shell"], "worker_scope": "shared"}
-    config_data = PERSONAL_AGENTS_BASE | {"agents": {"helper": helper | {"created_agents_per_owner": 1}}}
+    config_data = PERSONAL_AGENTS_BASE | {
+        "agents": {"helper": helper | {"created_agents_per_owner": 1, "delegate_to": ["helper"]}},
+    }
     created = CreatedAgentEntry(
         agent_name="helper_research",
         creator="helper",
@@ -769,7 +771,9 @@ def test_docker_worker_projection_includes_created_agents_and_edits(
     agents = projected_agents(None)
     assert agents["helper_research"]["display_name"] == "Research"
     assert agents["mind_alice_smith"]["display_name"] == "Scout"
-    assert list(projected_agents("v1:default:shared:helper_research")) == ["helper_research"]
+    scoped = projected_agents("v1:default:shared:helper_research")
+    assert list(scoped) == ["helper_research"]
+    assert scoped["helper_research"]["delegate_to"] == ["helper_research"]
 
 
 def _backend(

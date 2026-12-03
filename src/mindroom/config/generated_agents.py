@@ -36,7 +36,8 @@ def _generated_agent_data(
     created: CreatedAgentEntry | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Build the raw agent entry of a generated agent and the chosen tool names the base does not offer."""
-    data = base.agents[base_agent].model_dump(mode="json", exclude_unset=True)
+    creator_config = base.agents[base_agent]
+    data = creator_config.model_dump(mode="json", exclude_unset=True)
     dropped: list[str] = []
     if edits is not None:
         for field in ("display_name", "role", "instructions"):
@@ -66,6 +67,8 @@ def _generated_agent_data(
             data["include_default_tools"] = False
     if created is not None:
         owners = created.owners
+        # Grant only self-delegation, never the creator's other targets.
+        can_self_delegate = base_agent in creator_config.delegate_to
         # credential_managers stays the creator's, because an unscoped agent shares its creator's credentials.
         # matrix_username names the creator's account; a created agent registers its own default one.
         data |= {
@@ -75,8 +78,8 @@ def _generated_agent_data(
             "rooms": [],
             "automations": None,
             "contacts": None,
-            "delegate_to": [],
-            "dedicated_subagent_workers": False,
+            "delegate_to": [created.agent_name] if can_self_delegate else [],
+            "dedicated_subagent_workers": bool(can_self_delegate and creator_config.dedicated_subagent_workers),
             "named_workers": 0,
             "allow_self_config": False,
             "created_agents_per_owner": 0,
