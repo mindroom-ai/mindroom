@@ -548,6 +548,11 @@ class FilteredThreadPage:
     continuation: _ThreadCursorState | None = None
 
     @property
+    def has_more(self) -> bool:
+        """Return whether history or buffered matches remain in the search."""
+        return self.continuation is not None
+
+    @property
     def has_native_more(self) -> bool:
         """Return whether another native page could contribute more rows."""
         return self.continuation is not None and not self.continuation.threads_done
@@ -564,7 +569,6 @@ async def get_filtered_room_threads_page(
     paginate: bool = True,
     resume: FilteredThreadPage | None = None,
     max_threads_pages: int = MAX_FILTERED_THREADS_PAGES,
-    max_standalone_pages: int = _MAX_STANDALONE_SCAN_PAGES_PER_CALL,
     match_ids: Collection[str] | None = None,
     skip_ids: Collection[str] = (),
     accept_events: _AcceptEvents | None = None,
@@ -584,7 +588,7 @@ async def get_filtered_room_threads_page(
         limit,
         native_batch_size=100,
         max_threads_pages=max_threads_pages,
-        max_standalone_pages=max_standalone_pages,
+        max_standalone_pages=_MAX_STANDALONE_SCAN_PAGES_PER_CALL if resume is None else 0,
         match_ids=match_ids,
         skip_ids=skip_ids,
         accept_events=accept_events,

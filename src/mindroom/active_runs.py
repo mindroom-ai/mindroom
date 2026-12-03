@@ -151,13 +151,9 @@ class ActiveRunPublisher:
             if activated:
                 self._unregister(lease, immediate=failed)
 
-    def paused_only_thread_ids_for_room(self, room_id: str) -> frozenset[str | None]:
-        """Return threads with registered leases, all of which are paused."""
-        paused, running = set[str | None](), set[str | None]()
-        for lease in self._leases.get(room_id, ()):
-            if lease.registered:
-                (paused if lease.pauses > 0 else running).add(lease.thread_id)
-        return frozenset(paused - running)
+    def active_thread_ids_for_room(self, room_id: str) -> frozenset[str | None]:
+        """Return the unpaused threads eligible for the room's Working signal, before the wire size cap."""
+        return frozenset(lease.thread_id for lease in self._leases.get(room_id, ()) if lease.pauses == 0)
 
     def cancel(self) -> None:
         """Synchronously stop background workers and sweeps without yielding."""

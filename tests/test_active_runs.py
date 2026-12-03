@@ -619,37 +619,26 @@ async def test_tool_job_runtime_wait_pauses_while_job_awaits_approval(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_paused_only_threads_require_all_registered_leases_paused() -> None:
-    """One running lease wins; deferred and delayed-release leases don't count."""
+async def test_working_threads_match_the_publishers_unpaused_leases() -> None:
+    """Deferred leases don't count until activated, and a voice handoff stays visible during its grace period."""
     room = "!r:localhost"
     publisher = ActiveRunPublisher(get_client=lambda: None, user_id="@bot:localhost")
     try:
         async with publisher.track(room, None):
+            assert publisher.active_thread_ids_for_room(room) == {None}
             with pause_current_active_run():
-                assert publisher.paused_only_thread_ids_for_room(room) == {None}
+                assert not publisher.active_thread_ids_for_room(room)
                 async with publisher.track(room, "$gap"), publisher.track(room, None, active=False) as running:
-                    assert publisher.paused_only_thread_ids_for_room(room) == {None}
+                    assert publisher.active_thread_ids_for_room(room) == {"$gap"}
                     async with publisher.activate(running):
                         running.release_delay_seconds = 60
-                        assert not publisher.paused_only_thread_ids_for_room(room)
-                    assert publisher.paused_only_thread_ids_for_room(room) == {None}
-                assert not publisher.paused_only_thread_ids_for_room("!other:localhost")
-        assert not publisher.paused_only_thread_ids_for_room(room)
+                        assert publisher.active_thread_ids_for_room(room) == {"$gap", None}
+                    assert publisher.active_thread_ids_for_room(room) == {"$gap", None}
+                assert publisher.active_thread_ids_for_room(room) == {None}
+                assert not publisher.active_thread_ids_for_room("!other:localhost")
     finally:
         publisher.cancel()
-
-
-@pytest.mark.asyncio
-async def test_bot_working_threads_exclude_paused_runs(tmp_path: Path) -> None:
-    """Keep the lifecycle's unregistered work and drop only threads with paused leases."""
-    bot = _bot(tmp_path)
-    room = "!r:localhost"
-    bot._active_runs.cancel()
-    with patch.object(bot, "active_thread_ids_for_room", return_value=frozenset({"$paused", "$deferred"})):
-        async with bot._active_runs.track(room, "$paused"):
-            with pause_current_active_run():
-                assert bot.active_working_thread_ids_for_room(room) == {"$deferred"}
-            assert bot.active_working_thread_ids_for_room(room) == {"$paused", "$deferred"}
+    assert not publisher.active_thread_ids_for_room(room)
 
 
 @pytest.mark.asyncio
@@ -1337,6 +1326,7 @@ async def test_approval_continuation_tracks_active_run_from_refresh_through_sett
     async def fake_refresh(_req: ResponseRequest) -> None:
         await _wait_for_puts(client, 1)
         assert _threads_of(client.puts[-1]) == ["$root"]
+        assert publisher.active_thread_ids_for_room(target.room_id) == {"$root"}
         refresh_lease.append(_CURRENT_LEASE.get())
 
     async def fake_settle(request: ResponseRequest, *, progress: TurnProgress, **_kw: object) -> None:
