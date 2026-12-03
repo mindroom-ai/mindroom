@@ -552,7 +552,6 @@ class MatrixRoomTools(Toolkit):
         paginate: bool = True,
         previous: _RoomThreads | None = None,
         max_threads_pages: int = MAX_FILTERED_THREADS_PAGES,
-        claim_extra_page: Callable[[], bool] | None = None,
     ) -> _RoomThreads:
         if workflow is None or workflow == "all":
             roots, next_token, has_more, state = await get_room_threads_page_with_state(
@@ -612,7 +611,6 @@ class MatrixRoomTools(Toolkit):
                 match_ids=match_ids,
                 skip_ids=skip_ids,
                 accept_events=accept,
-                claim_extra_page=claim_extra_page,
             )
             roots, next_token, has_more = page.roots, page.next_token, page.has_more
             snapshot = scan_snapshot
@@ -682,20 +680,11 @@ class MatrixRoomTools(Toolkit):
             return self._payload("error", action="threads", room_id="all", message=CONTACT_STATUS_UNAVAILABLE)
         reads = asyncio.Semaphore(self._SUMMARY_READ_CONCURRENCY)
 
-        extra_pages = _SHARED_EXTRA_THREADS_PAGES
-
-        def claim_extra_page() -> bool:
-            nonlocal extra_pages
-            if not extra_pages:
-                return False
-            extra_pages -= 1
-            return True
-
         async def read_room(
             room_id: str,
             previous: _RoomThreads | None = None,
             *,
-            extra: int = 0,
+            max_threads_pages: int = 1,
         ) -> _RoomThreads:
             async with reads:
                 try:
@@ -707,8 +696,7 @@ class MatrixRoomTools(Toolkit):
                         identities=identities,
                         paginate=False,
                         previous=previous,
-                        max_threads_pages=MAX_FILTERED_THREADS_PAGES if closed else extra or 1,
-                        claim_extra_page=claim_extra_page if closed else None,
+                        max_threads_pages=max_threads_pages,
                     )
                 except Exception as exc:  # One unreadable room must not hide the others.
                     logger.warning("matrix_room_threads_room_unreadable", room_id=room_id, exc_info=True)
@@ -716,24 +704,24 @@ class MatrixRoomTools(Toolkit):
             tagged = [({"room_id": room_id, **row}, event) for row, event in page.rows]
             return replace(page, rows=(previous.rows if previous else []) + tagged)
 
-        closed = workflow in ("working", "later")
+        # Keep each room's first page even if a later request for that room fails.
         results = await asyncio.gather(*(read_room(room_id) for room_id in room_ids))
-        if workflow == "needs_you":
+        if workflow in ("working", "later", "needs_you"):
             unfinished = [
                 i
                 for i, result in enumerate(results)
                 if len(result.rows) < limit and result.page and result.page.has_native_more
             ]
             # Give each unfinished room a fair share of the extra native pages, up to the per-room cap.
-            share, remainder = divmod(extra_pages, max(1, len(unfinished)))
+            share, remainder = divmod(_SHARED_EXTRA_THREADS_PAGES, max(1, len(unfinished)))
 
             async def extend(index: int, budget: int) -> None:
-                results[index] = await read_room(room_ids[index], results[index], extra=budget)
+                results[index] = await read_room(room_ids[index], results[index], max_threads_pages=budget)
 
             await asyncio.gather(
                 *(
                     extend(i, min(MAX_FILTERED_THREADS_PAGES - 1, share + (rank < remainder)))
-                    for rank, i in enumerate(unfinished[:extra_pages])
+                    for rank, i in enumerate(unfinished[:_SHARED_EXTRA_THREADS_PAGES])
                 ),
             )
         rows = sorted(

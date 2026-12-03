@@ -302,11 +302,8 @@ async def _top_up_native(
     pages: list[_NativePage],
     resume_limit: int | None,
     batch_size: int | None,
-    claim_extra_page: Callable[[], bool] | None,
 ) -> None:
     while scan.can_read and len(candidates.native) < limit and not candidates.all_matches_seen:
-        if pages and claim_extra_page is not None and not claim_extra_page():
-            break
         page_limit = batch_size or limit
         if not pages:
             page_limit = max(resume_limit or 0, page_limit)
@@ -369,7 +366,6 @@ async def _read_buffered_page(
     match_ids: Collection[str] | None = None,
     skip_ids: Collection[str] = (),
     accept_events: _AcceptEvents | None = None,
-    claim_extra_page: Callable[[], bool] | None = None,
 ) -> tuple[list[ThreadRootEvent], _ThreadCursorState | None]:
     candidates = _PageCandidates({}, {}, set(state.emitted_ids), match_ids, skip_ids, accept_events)
     candidates.standalone.update((eid, ts) for eid, ts in state.standalone if candidates.wanted(eid))
@@ -387,7 +383,6 @@ async def _read_buffered_page(
             native_pages,
             state.threads_limit,
             native_batch_size,
-            claim_extra_page,
         )
         tail_ts = await _top_up_standalone(client, state.room_id, limit, candidates, messages, tail_ts)
         selected = candidates.ordered_ids(limit)
@@ -572,7 +567,6 @@ async def get_filtered_room_threads_page(
     match_ids: Collection[str] | None = None,
     skip_ids: Collection[str] = (),
     accept_events: _AcceptEvents | None = None,
-    claim_extra_page: Callable[[], bool] | None = None,
 ) -> FilteredThreadPage:
     """Scan for one page of matching visible roots, without storing internal-only continuations."""
     state = _load_thread_cursor(page_token, room_id, client, workflow) if resume is None else resume.continuation
@@ -592,7 +586,6 @@ async def get_filtered_room_threads_page(
         match_ids=match_ids,
         skip_ids=skip_ids,
         accept_events=accept_events,
-        claim_extra_page=claim_extra_page,
     )
     return FilteredThreadPage(roots, _store_thread_cursor(cursor) if paginate and cursor is not None else None, cursor)
 
