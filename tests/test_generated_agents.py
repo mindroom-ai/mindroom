@@ -791,6 +791,34 @@ def test_invalid_tool_deltas_leave_the_roster_unchanged(
     assert read_personal_agent_roster_file(paths).created == [saved]
 
 
+def test_delta_drops_tools_the_base_no_longer_offers(tmp_path: Path) -> None:
+    """A stale roster choice neither shows in settings nor blocks an allowed addition."""
+    saved = _created(edits=GeneratedAgentEdits(tools=["calculator", "browser"]))
+    config = _load(tmp_path, created=[saved])
+    paths = test_runtime_paths(tmp_path)
+
+    settings = generated_agent_settings(config, paths, "creator_research", requester_id=OWNER)
+    assert settings["edits"]["tools"] == ["calculator"]
+    _update(config, paths, {"add_tools": ["shell"]})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["calculator", "shell"]
+
+
+def test_delta_refuses_to_remove_a_tool_that_would_be_brought_back(tmp_path: Path) -> None:
+    """Removing an implied tool requires removing the toolkit that brings it along."""
+    data = deepcopy(BASE)
+    tools = ["calculator", "matrix_message", "attachments"]
+    data["agents"]["creator"]["tools"] = tools
+    saved = _created(edits=GeneratedAgentEdits(tools=tools))
+    config = _load(tmp_path, data, created=[saved])
+    paths = test_runtime_paths(tmp_path)
+
+    with pytest.raises(_GeneratedAgentError, match="attachments is brought in by matrix_message; remove that instead"):
+        _update(config, paths, {"remove_tools": ["attachments"]})
+    assert read_personal_agent_roster_file(paths).created == [saved]
+    _update(config, paths, {"remove_tools": ["attachments", "matrix_message"]})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["calculator"]
+
+
 def test_co_owners_cannot_change_co_owners(tmp_path: Path) -> None:
     """A co-owner may edit the agent, but only the owner decides who co-owns it; a bridge alias is stored as its person."""
     data = deepcopy(BASE) | {"authorization": {"aliases": {"@carol:localhost": ["@carol_bridge:localhost"]}}}
@@ -888,7 +916,7 @@ def test_update_refuses_fields_that_are_not_editable(tmp_path: Path) -> None:
     paths = test_runtime_paths(tmp_path)
     with pytest.raises(
         _GeneratedAgentError,
-        match="model cannot be changed; allowed: display_name, role, instructions, tools, add_tools, remove_tools, co_owners",
+        match=r"model cannot be changed; allowed: display_name, role, instructions, tools \(null only\), add_tools, remove_tools, co_owners",
     ):
         _update(config, paths, {"model": "opus"})
     with pytest.raises(_GeneratedAgentError, match="co_owners cannot be changed"):

@@ -363,7 +363,7 @@ def _owned_entry(
 def _current_tool_names(entry: _RosterEntry, allowed: tuple[str, ...]) -> list[str]:
     # The roster may be newer than the active config. Its null edit falls back to the pass-one tool ceiling.
     if entry.edits is not None and entry.edits.tools is not None:
-        return canonical_tool_names(entry.edits.tools)
+        return [name for name in canonical_tool_names(entry.edits.tools) if name in allowed]
     return list(allowed)
 
 
@@ -375,7 +375,13 @@ def _tool_delta_names(changes: Mapping[str, object], field: str) -> list[str]:
     return canonical_tool_names(value)
 
 
-def _apply_tool_delta(current: list[str], changes: Mapping[str, object]) -> tuple[list[str], str]:
+def _apply_tool_delta(
+    config: Config,
+    entry: _RosterEntry,
+    allowed: tuple[str, ...],
+    changes: Mapping[str, object],
+) -> tuple[list[str], str]:
+    current = _current_tool_names(entry, allowed)
     added = _tool_delta_names(changes, "add_tools")
     removed = _tool_delta_names(changes, "remove_tools")
     if not (added or removed):
@@ -389,8 +395,14 @@ def _apply_tool_delta(current: list[str], changes: Mapping[str, object]) -> tupl
         if names:
             msg = f"{reason}: {', '.join(names)}"
             raise _GeneratedAgentError(msg)
+    _refuse_tools(added, allowed)
+    tools = [*(name for name in current if name not in removed), *added]
+    for name in removed:
+        if source := next((tool for tool in tools if name in config.expand_tool_names([tool])), None):
+            msg = f"{name} is brought in by {source}; remove that instead"
+            raise _GeneratedAgentError(msg)
     summary = " ".join(["tools", *(f"+{name}" for name in added), *(f"-{name}" for name in removed)])
-    return [*(name for name in current if name not in removed), *added], summary
+    return tools, summary
 
 
 def generated_agent_settings(
@@ -426,7 +438,8 @@ def update_generated_agent(
         if isinstance(entry, CreatedAgentEntry):
             editable.append("co_owners")
         if unknown := [field for field in changes if field not in editable]:
-            msg = f"{', '.join(unknown)} cannot be changed; allowed: {', '.join(editable)}"
+            labels = ["tools (null only)" if field == "tools" else field for field in editable]
+            msg = f"{', '.join(unknown)} cannot be changed; allowed: {', '.join(labels)}"
             raise _GeneratedAgentError(msg)
         if isinstance(entry, CreatedAgentEntry) and "co_owners" in changes and requester != entry.owner:
             msg = f"Only {entry.owner} may change co_owners of {agent_name}"
@@ -435,12 +448,11 @@ def update_generated_agent(
             msg = "tools only accepts null to restore the base; use add_tools or remove_tools to change tools"
             raise _GeneratedAgentError(msg)
         summary = [field for field in changes if field not in _TOOL_DELTA_FIELDS]
-        allowed = config.tool_ceiling(agent_name)
         if any(field in changes for field in _TOOL_DELTA_FIELDS):
             if "tools" in changes:
                 msg = "tools: null cannot be combined with add_tools or remove_tools"
                 raise _GeneratedAgentError(msg)
-            tools, tool_summary = _apply_tool_delta(_current_tool_names(entry, allowed), changes)
+            tools, tool_summary = _apply_tool_delta(config, entry, config.tool_ceiling(agent_name), changes)
             changes = {**changes, "tools": tools}
             summary.append(tool_summary)
         data = entry.model_dump()
@@ -448,8 +460,6 @@ def update_generated_agent(
         if "co_owners" in changes:
             data["co_owners"] = changes["co_owners"] or []
         updated = type(entry).model_validate(data)
-        if updated.edits is not None and "tools" in changes:
-            _refuse_tools(updated.edits.tools, allowed)
         if isinstance(updated, CreatedAgentEntry):
             # A bridge alias is stored as its person, so it matches the resolved requester.
             co_owners = [resolve_human_requester_alias(user_id, config, runtime_paths) for user_id in updated.co_owners]

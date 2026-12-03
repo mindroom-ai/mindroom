@@ -185,9 +185,11 @@ It calls `agent_settings` to read its current values and the tool names it may c
 
 - Send a changed `instructions` list in full.
 - Change the current tool list with `add_tools` and `remove_tools` in `changes`, not a full `tools` list.
+  A delta starts from the current list, which includes any inherited `defaults.tools`; removing one keeps it off.
   Use toolkit names such as `calculator`, never function names, and choose additions from the `allowed_tools` returned by `agent_settings`.
   The update rejects adding a tool already present, removing one that is absent, or doing both to the same tool.
-  An added tool keeps its settings from the template or creator, as do tools it brings along, such as `attachments` with `matrix_message`.
+  An added tool keeps its settings from the template or creator, as do tools it brings along.
+  To remove a tool like `attachments`, also remove any tool that brings it along, such as `matrix_message`.
 - `null` restores the base value for a field, including `tools: null` to restore the template's or creator's tool list instead of applying a delta.
 - A change that the next config load would reject is refused with `The agent would not load with this change, so nothing was stored: <reason>`, and so is a new agent from `agent_manager_write(action="create", ...)`.
 - A field with no edit follows its template or creator, so a later change to either reaches it.

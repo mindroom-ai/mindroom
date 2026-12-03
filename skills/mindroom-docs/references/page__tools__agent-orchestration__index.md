@@ -615,11 +615,11 @@ agent_manager_write(
 )
 agent_manager_write(
     action="update",
-    changes={"role": "Answer in two sentences.", "instructions": None},
+    changes={"role": "Answer in two sentences.", "remove_tools": ["wikipedia"]},
 )
 ```
 
-`tools` are toolkit names such as `duckduckgo`, never function names, and each value in `changes` replaces the whole field, with `None` restoring the base agent's value.
+`create` takes a full `tools` list, while `update` takes `add_tools` and `remove_tools` in `changes`; use toolkit names such as `duckduckgo`, never function names.
 [Created Agents and Self-Updates](https://docs.mindroom.chat/personal-agents/#created-agents-and-self-updates) covers naming, the cap, owners and co-owners, and what happens when the creator changes.
 
 ## [`claude_agent`]
