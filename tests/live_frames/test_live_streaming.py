@@ -1524,6 +1524,7 @@ async def test_frames_are_recorded_only_after_the_edit_in_flight_landed(tmp_path
 
     kinds = [write.kind for write in records.writes]
     assert kinds == ["progress", "progress_delivered", "progress", "progress_delivered", "shown_live"]
+    assert edits.contents[-1]["body"] == "Approved. Building"
     assert records.writes[-1].progress.text == "Approved. Building now"
 
 
