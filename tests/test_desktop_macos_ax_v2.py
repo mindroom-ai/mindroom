@@ -52,6 +52,7 @@ from tests.test_desktop_accessibility import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -965,7 +966,8 @@ def test_rich_paste_markdown_html_text_and_clipboard_save_restore(
         nonlocal guard_calls
         guard_calls += 1
 
-    def send_paste() -> None:
+    def send_paste(check_clipboard: Callable[[], None]) -> None:
+        check_clipboard()
         seen_during_paste.append(dict(pb.items[0]._data))
 
     md_text = "# Title\n\ncafé — “x” **bold** & <script>alert(1)</script> [docs](https://example.org) [bad](javascript:x)\n\n- item 1\n- `code`"
@@ -1004,16 +1006,18 @@ def test_rich_paste_markdown_html_text_and_clipboard_save_restore(
     assert seen_during_paste[0]["public.html"].decode() == f'<meta charset="utf-8">{html_text}'
 
     # User-modified changeCount safety: if user copies something new during wait, we do NOT overwrite it!
-    def user_copies_during_paste() -> None:
+    def user_copies_during_paste(check_clipboard: Callable[[], None]) -> None:
+        check_clipboard()
         pb.clearContents()
         pb.writeObjects_([_FakePasteboardItem({"public.utf8-plain-text": b"new user copy"})])
 
-    macos_paste.paste_with_clipboard(
-        text="line1\nline2",
-        fmt="text",
-        before_paste=guard,
-        send_paste=user_copies_during_paste,
-    )
+    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="clipboard changed during paste"):
+        macos_paste.paste_with_clipboard(
+            text="line1\nline2",
+            fmt="text",
+            before_paste=guard,
+            send_paste=user_copies_during_paste,
+        )
     assert pb.items[0]._data == {"public.utf8-plain-text": b"new user copy"}
 
 
@@ -1033,7 +1037,7 @@ def test_rich_paste_concealed_items_write_exception_and_single_guard(
             text="hello",
             fmt="text",
             before_paste=lambda: None,
-            send_paste=lambda: None,
+            send_paste=lambda _check: None,
         )
         assert secret_pb.items == []
 
@@ -1048,7 +1052,12 @@ def test_rich_paste_concealed_items_write_exception_and_single_guard(
     failing_pb = _FailingWritePasteboard([_FakePasteboardItem({"public.utf8-plain-text": b"survive-error"})])
     _install_fake_pasteboard(monkeypatch, failing_pb)
     with pytest.raises(RuntimeError, match="Simulated NSPasteboard write failure"):
-        macos_paste.paste_with_clipboard(text="boom", fmt="text", before_paste=lambda: None, send_paste=lambda: None)
+        macos_paste.paste_with_clipboard(
+            text="boom",
+            fmt="text",
+            before_paste=lambda: None,
+            send_paste=lambda _check: None,
+        )
     assert len(failing_pb.items) == 1
     assert failing_pb.items[0]._data == {"public.utf8-plain-text": b"survive-error"}
 
@@ -1065,7 +1074,7 @@ def test_rich_paste_concealed_items_write_exception_and_single_guard(
             text="never-sent",
             fmt="text",
             before_paste=target,
-            send_paste=lambda: pytest.fail("send_paste must not run after guard failure"),
+            send_paste=lambda _check: pytest.fail("send_paste must not run after guard failure"),
         )
     assert not isinstance(exc_info.value, AccessibilityActionOutcomeUnknownError)
     assert window_pb.items[0]._data == {"public.utf8-plain-text": b"before-change"}
@@ -1495,12 +1504,11 @@ def test_plain_paste_stops_if_escape_arrives_during_final_ax_focus_read(monkeypa
     assert not any(attribute == "AXSelectedText" for _, attribute, _ in services.set_attribute_calls)
 
 
-@pytest.mark.parametrize("result", ["inserted", "no-edit", "disabled", "focus-drift"])
-def test_inactive_editor_markdown_paste_and_undo(
+@pytest.fixture
+def inactive_editor(
     monkeypatch: pytest.MonkeyPatch,
-    result: str,
-) -> None:
-    """A pinned inactive editor is changed only by enabled menu items, and paste must prove an edit."""
+) -> tuple[MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard]:
+    """Expose an inactive editor with Paste and Undo menu items and an owned fake pasteboard."""
     backend, services, workspace = _batched_backend()
     app = workspace.applications[0]
     previous = FakeRunningApplication(pid=7, bundle_id="com.example.Previous")
@@ -1515,17 +1523,41 @@ def test_inactive_editor_markdown_paste_and_undo(
             "menubar": {"role": "AXMenuBar", "children": ["edit"]},
             "edit": {"role": "AXMenuBarItem", "children": ["menu"]},
             "menu": {"role": "AXMenu", "children": ["paste", "undo"]},
-            "paste": {"role": "AXMenuItem", "AXMenuItemCmdChar": "V", "enabled": result != "disabled"},
+            "paste": {"role": "AXMenuItem", "AXMenuItemCmdChar": "V", "enabled": True},
             "undo": {"role": "AXMenuItem", "AXMenuItemCmdChar": "Z", "enabled": True},
         },
     )
     monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
     monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_a, **_kw: 7)
     monkeypatch.setattr(macos_paste.time, "sleep", lambda _s: None)
     saved = {"public.utf8-plain-text": b"original clipboard"}
     pb = _FakePasteboard([_FakePasteboardItem(saved)])
     _install_fake_pasteboard(monkeypatch, pb)
+
+    monkeypatch.setattr(macos_input, "keypress_background", lambda *_a, **_kw: pytest.fail("No raw paste fallback"))
+    return backend, services, workspace, pb
+
+
+def _paste_into_inactive_editor(backend: MacAccessibilityBackend) -> None:
+    state = backend.get_app_state(APP_ID)
+    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    provider.paste(app_id=APP_ID, state_id=state.state_id, text="**body**", fmt="md", element_index=1)
+
+
+@pytest.mark.parametrize("result", ["inserted", "no-edit", "disabled", "focus-drift"])
+def test_inactive_editor_markdown_paste_and_undo(
+    monkeypatch: pytest.MonkeyPatch,
+    inactive_editor: tuple[MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
+    result: str,
+) -> None:
+    """A pinned inactive editor is changed only by enabled menu items, and paste must prove an edit."""
+    backend, services, workspace, pb = inactive_editor
+    editor = services.attributes["button"]
+    previous = workspace.frontmostApplication()
+    saved = pb.items[0]._data.copy()
+    services.attributes["paste"]["enabled"] = result != "disabled"
 
     def press_paste() -> None:
         assert workspace.frontmostApplication() is previous
@@ -1534,10 +1566,6 @@ def test_inactive_editor_markdown_paste_and_undo(
             editor["value"] = "body\n"
 
     services.action_hooks[("paste", "AXPress")] = press_paste
-    state = backend.get_app_state(APP_ID)
-    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
-
-    monkeypatch.setattr(macos_input, "keypress_background", lambda *_a, **_kw: pytest.fail("No raw paste fallback"))
     if result == "focus-drift":
         editor_value = backend._editor_value
 
@@ -1552,30 +1580,138 @@ def test_inactive_editor_markdown_paste_and_undo(
 
         monkeypatch.setattr(backend, "_editor_value", move_focus_during_sample)
 
-    def paste() -> None:
-        provider.paste(app_id=APP_ID, state_id=state.state_id, text="**body**", fmt="md", element_index=1)
-
     if result != "inserted":
         error_type, message = {
             "disabled": (AccessibilityError, "No enabled accessibility menu item"),
             "focus-drift": (AccessibilityActionOutcomeUnknownError, "exact text-field focus or target changed"),
             "no-edit": (AccessibilityActionOutcomeUnknownError, "Could not verify"),
         }[result]
-        with pytest.raises(error_type, match=message):
-            paste()
+        with pytest.raises(error_type, match=message) as raised:
+            _paste_into_inactive_editor(backend)
+        assert type(raised.value) is error_type
         assert services.performed_actions == ([("paste", "AXPress")] if result == "no-edit" else [])
     else:
-        paste()
+        _paste_into_inactive_editor(backend)
         assert editor["value"] == "body\n"
         editor["value"] = "body\na"  # The editor's native typing transaction precedes Undo.
         services.action_hooks[("undo", "AXPress")] = lambda: editor.update(value="body\n")
+        state = backend.get_app_state(APP_ID)
+        provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
         provider.keypress(app_id=APP_ID, state_id=state.state_id, keys=["cmd", "z"], element_index=1)
         assert editor["value"] == "body\n"
         assert services.performed_actions == [("paste", "AXPress"), ("undo", "AXPress")]
     assert pb.items[0]._data == saved
     assert workspace.frontmostApplication() is previous
-    assert app.activation_options == previous.activation_options == []
+    assert all(not app.activation_options for app in workspace.applications)
     assert services.frontmost_calls == []
+
+
+@pytest.mark.parametrize("during_delivery", [False, True])
+def test_clipboard_copy_during_menu_paste(
+    monkeypatch: pytest.MonkeyPatch,
+    inactive_editor: tuple[MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
+    during_delivery: bool,
+) -> None:
+    """A new copy during final AX checks prevents delivery; an in-flight copy makes the outcome unknown."""
+    backend, services, _, pb = inactive_editor
+    copied = {"public.utf8-plain-text": b"new user copy"}
+
+    def user_copy() -> None:
+        pb.clearContents()
+        pb.writeObjects_([_FakePasteboardItem(copied)])
+
+    if during_delivery:
+
+        def press_paste() -> None:
+            user_copy()
+            services.attributes["button"]["value"] = "new user copy"
+
+        services.action_hooks[("paste", "AXPress")] = press_paste
+    else:
+        read_ax = services.AXUIElementCopyAttributeValue
+        enabled_reads = 0
+
+        def copy_during_menu_checks(ref: object, attribute: str, unused: object) -> tuple[int, object | None]:
+            nonlocal enabled_reads
+            if ref == "paste" and attribute == services.kAXEnabledAttribute:
+                enabled_reads += 1
+                if enabled_reads == 2:  # The menu's final check occurs after editor sampling.
+                    user_copy()
+            return read_ax(ref, attribute, unused)
+
+        monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", copy_during_menu_checks)
+
+    error = AccessibilityActionOutcomeUnknownError if during_delivery else AccessibilityError
+    message = "clipboard changed during paste" if during_delivery else "clipboard changed before delivery"
+    with pytest.raises(error, match=message) as raised:
+        _paste_into_inactive_editor(backend)
+    assert type(raised.value) is error
+    assert services.performed_actions == ([("paste", "AXPress")] if during_delivery else [])
+    assert pb.items[0]._data == copied
+
+
+@pytest.mark.parametrize("delivery", ["clipboard", "no-edit", "native"])
+def test_xpc_paste_verifies_only_the_recipient_editor(monkeypatch: pytest.MonkeyPatch, delivery: str) -> None:
+    """A changed host editor is not evidence that the routed XPC paste reached its filename field."""
+    backend, services, _ = _batched_backend()
+    services.attributes["window-1"]["sheets"] = ["save-sheet"]
+    services.attributes["save-sheet"] = {"role": "AXSheet", "children": ["filename"]}
+    services.attributes["button"].update(role="AXTextArea", value="old host text")
+    services.focused_element = "button"
+    services.attributes[("app", 778)] = {services.kAXFocusedUIElementAttribute: "filename"}
+    services.attributes["filename"] = {"role": "AXTextField", "value": "old name"}
+    read_ax = services.AXUIElementCopyAttributeValue
+
+    def read_panel_window(ref: object, attr: str, unused: object) -> tuple[int, object | None]:
+        if (ref, attr) == (("app", 778), services.kAXFocusedWindowAttribute):
+            return 0, "save-sheet"
+        return read_ax(ref, attr, unused)
+
+    monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", read_panel_window)
+    if delivery == "native":
+        services.settable_attributes["filename"] = {"AXSelectedText"}
+    window_ids = {"window-1": 81440, "save-sheet": 81441}
+    monkeypatch.setattr("mindroom.desktop.accessibility.macos_skylight.ax_window_id", window_ids.get)
+    state = backend.get_app_state(APP_ID)
+    assert backend.prepare_keyboard(APP_ID, state.state_id).allow_xpc_panel
+
+    def resolve_panel(
+        pid: int,
+        rect: DesktopRect,
+        *,
+        allow_xpc_panel: bool,
+        **_kw: object,
+    ) -> tuple[int, int, DesktopRect]:
+        assert pid == 42
+        assert allow_xpc_panel
+        return 778, 81441, rect
+
+    monkeypatch.setattr(
+        "mindroom.desktop.provider._macos_input_target",
+        resolve_panel,
+    )
+    monkeypatch.setattr(macos_paste.time, "sleep", lambda _s: None)
+    _install_fake_pasteboard(monkeypatch, _FakePasteboard([]))
+
+    def paste_key(pid: int, wid: int, keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
+        assert (pid, wid, keys) == (778, 81441, ("command", "v"))
+        before_deliver()
+        services.attributes["button"]["value"] = "changed host text"
+        if delivery == "clipboard":
+            services.attributes["filename"]["value"] = "new name"
+
+    monkeypatch.setattr(macos_input, "keypress_background", paste_key)
+    provider = object.__new__(PyAutoGuiDesktopProvider)
+    provider._accessibility = backend
+    if delivery != "no-edit":
+        provider.paste(app_id=APP_ID, state_id=state.state_id, text="new name")
+        assert services.attributes["filename"]["value"] == "new name"
+        if delivery == "native":
+            assert services.attributes["button"]["value"] == "old host text"
+            assert ("filename", "AXSelectedText", "new name") in services.set_attribute_calls
+    else:
+        with pytest.raises(AccessibilityActionOutcomeUnknownError, match="Could not verify"):
+            provider.paste(app_id=APP_ID, state_id=state.state_id, text="new name")
 
 
 @pytest.mark.parametrize(("disabled_binding", "range_settable"), [(False, True), (True, True), (True, False)])

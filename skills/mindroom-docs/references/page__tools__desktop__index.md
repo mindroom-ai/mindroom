@@ -330,7 +330,7 @@ The agent normally acts on an element from that state instead of guessing a coor
 On macOS, app screenshots and routine input run in the background without bringing the selected app to the front or moving the physical cursor, including when the window is covered by other windows or on another Space.
 App-targeted Command shortcuts and paste stay in the background.
 A disabled menu item is not invoked; if the app exposes no matching menu item, a shortcut can use guarded input sent directly to the app.
-If paste is sent but the bridge cannot verify that it changed the target editor, it reports `action_outcome: unknown` instead of completion.
+If paste is sent but the bridge cannot verify that it changed the target editor, it reports `action_outcome: unknown` instead of completion. This can happen on the primary screen or in a web area that does not expose an editable value through Accessibility.
 
 `desktop_read(action=...)` provides read-only observation actions: `status` (screen, lease, enabled capabilities, pending shell request, auto-approval time, and the caller's shell handles), `list_apps`, `get_app_state`, `screenshot`, and `request_status` (see [Uncertain Outcomes](#uncertain-outcomes)).
 With `return_attachment=true`, `screenshot` also returns an `att_*` handle that `matrix_message` can send in the same turn.

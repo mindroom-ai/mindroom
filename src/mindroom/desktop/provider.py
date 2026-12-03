@@ -905,45 +905,54 @@ class PyAutoGuiDesktopProvider:
             allow_value_change=allow_value_change,
         )
 
-    def _paste_callbacks(
+    @staticmethod
+    def _paste_recipient(target: KeyboardTarget) -> KeyboardTarget:
+        if target.process_id is None:
+            return target
+        if target.window is None:
+            raise DesktopProviderError(_WINDOW_BINDING_ERROR)
+        pid, window_id, _ = _macos_input_target(
+            target.process_id,
+            target.window,
+            expected_window_id=target.window_id,
+            input_window_id=target.input_window_id,
+            allow_xpc_panel=target.allow_xpc_panel,
+        )
+        return replace(target.for_recipient(pid), process_id=pid, input_window_id=window_id)
+
+    def _paste_callback(
         self,
         *,
         app_id: str,
         state_id: str,
         target: KeyboardTarget,
-        is_interrupted: Callable[[], bool] | None,
-    ) -> tuple[Callable[[], None] | None, Callable[[], None]]:
-        if target.process_id is not None:
-            if target.window is None:
-                raise DesktopProviderError(_WINDOW_BINDING_ERROR)
-            process_id = target.process_id
-            target_pid, resolved_window_id, _ = _macos_input_target(
-                process_id,
-                target.window,
-                expected_window_id=target.window_id,
-                input_window_id=target.input_window_id,
-                allow_xpc_panel=target.allow_xpc_panel,
-            )
+        is_xpc_panel: bool,
+    ) -> Callable[[Callable[[], None]], None]:
+        process_id = target.process_id
 
-            target = _interruptible_keyboard_target(target.for_recipient(target_pid), is_interrupted)
+        def send_paste(check_clipboard: Callable[[], None]) -> None:
+            def before_deliver() -> None:
+                target()
+                check_clipboard()
 
-            def send_paste() -> None:
-                if self._accessibility.perform_menu_shortcut(
-                    app_id,
-                    state_id,
+            if process_id is None:
+                before_deliver()
+                self._pyautogui.hotkey("command", "v")
+            elif not self._accessibility.perform_menu_shortcut(
+                app_id,
+                state_id,
+                ("command", "v"),
+                target=replace(target, before_input=check_clipboard),
+                is_xpc_panel=is_xpc_panel,
+            ):
+                macos_input.keypress_background(
+                    process_id,
+                    target.input_window_id,
                     ("command", "v"),
-                    target=target,
-                    is_xpc_panel=target_pid != process_id,
-                ):
-                    return
-                macos_input.keypress_background(target_pid, resolved_window_id, ("command", "v"), before_deliver=target)
+                    before_deliver=before_deliver,
+                )
 
-            return None, send_paste
-
-        def send_foreground_paste() -> None:
-            self._pyautogui.hotkey("command", "v")
-
-        return target, send_foreground_paste
+        return send_paste
 
     def paste(
         self,
@@ -979,40 +988,46 @@ class PyAutoGuiDesktopProvider:
             )
         )
         before: tuple[object, str] | None = None
-        checked = False
-        read_value = target.read_editor_value
+        read_value: Callable[[], tuple[object, str] | None] | None = None
 
-        def record_before_paste() -> None:
-            nonlocal before, checked
-            if not checked and read_value is not None:
-                before = read_value()
-                checked = True
-            target()  # Sampling can race with focus changes; the delivery guard must run after it.
+        def observe(recipient: KeyboardTarget) -> KeyboardTarget:
+            nonlocal read_value
+            reader = recipient.read_editor_value
+            read_value = reader
 
-        observed_target = replace(target, guard=record_before_paste, preflight_guard=target.preflight)
+            def record_before_paste() -> None:
+                nonlocal before
+                before = reader() if reader is not None else None
+                recipient()  # Sampling can race with focus changes; guard after it.
+
+            observed = replace(recipient, guard=record_before_paste, preflight_guard=recipient.preflight)
+            return _interruptible_keyboard_target(observed, is_interrupted)
+
+        recipient = self._paste_recipient(target) if target.allow_xpc_panel else target
         if not (
             fmt == "text"
-            and target.process_id is not None
+            and recipient.process_id is not None
             and self._accessibility.paste_selected_text(
                 app_id,
                 state_id,
                 text,
-                target=_interruptible_keyboard_target(observed_target, is_interrupted),
+                target=observe(recipient),
                 is_interrupted=is_interrupted,
             )
         ):
-            before, checked = None, False  # Observe again at actual clipboard delivery.
-            base_before_paste, send_paste = self._paste_callbacks(
-                app_id=app_id,
-                state_id=state_id,
-                target=observed_target,
-                is_interrupted=is_interrupted,
-            )
+            before = None  # Observe again at actual clipboard delivery.
+            if recipient is target:
+                recipient = self._paste_recipient(target)
             macos_paste.paste_with_clipboard(
                 text=text,
                 fmt=fmt,
-                before_paste=_interruptible_input_guard(base_before_paste, is_interrupted),
-                send_paste=send_paste,
+                before_paste=_interruptible_input_guard(None, is_interrupted),
+                send_paste=self._paste_callback(
+                    app_id=app_id,
+                    state_id=state_id,
+                    target=observe(recipient),
+                    is_xpc_panel=recipient.process_id != target.process_id,
+                ),
             )
         after = read_value() if before is not None and read_value is not None else None
         if before is None or after is None or after[0] != before[0] or after[1] == before[1]:

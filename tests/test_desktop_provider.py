@@ -154,6 +154,7 @@ class FakeAccessibilityBackend:
     element_bounds: DesktopRect | None = None
     calls: list[tuple[str, object]] = field(default_factory=list)
     keyboard_focus_checks_left: int | None = None
+    editor_values: dict[int | None, str] = field(default_factory=dict)
     fallback_window_flags: list[tuple[str, bool]] = field(default_factory=list)
     include_elements_calls: list[bool] = field(default_factory=list)
     get_app_state_kwargs: list[dict[str, object]] = field(default_factory=list)
@@ -289,6 +290,9 @@ class FakeAccessibilityBackend:
                     raise AccessibilityActionOutcomeUnknownError(msg)
                 self.keyboard_focus_checks_left -= 1
 
+        def read_editor(pid: int | None) -> tuple[object, str] | None:
+            return None if pid not in self.editor_values else ((pid, "editor"), self.editor_values[pid])
+
         return KeyboardTarget(
             guard=guard,
             process_id=self.process_id,
@@ -296,6 +300,8 @@ class FakeAccessibilityBackend:
             window=self.window,
             input_window_id=self.input_window_id,
             allow_xpc_panel=self.allow_xpc_panel,
+            read_editor_value=lambda: read_editor(self.process_id),
+            read_recipient_editor_value=read_editor,
         )
 
     def prepare_typing(
@@ -1691,6 +1697,8 @@ def _install_xpc_panel_quartz_and_appkit(
 
 def _install_recording_macos_background_inputs(
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    editor_values: dict[int | None, str] | None = None,
 ) -> tuple[
     list[tuple[str, int, int | None]],
     list[tuple[str, DesktopRect | None]],
@@ -1715,10 +1723,14 @@ def _install_recording_macos_background_inputs(
         "mindroom.desktop.macos_input.type_text_background",
         lambda pid, wid, _text, *, before_chunk: before_chunk() or events.append(("type", pid, wid)),
     )
-    monkeypatch.setattr(
-        "mindroom.desktop.macos_input.keypress_background",
-        lambda pid, wid, _keys, *, before_deliver: before_deliver() or events.append(("key", pid, wid)),
-    )
+
+    def keypress(pid: int, wid: int, keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
+        before_deliver()
+        events.append(("key", pid, wid))
+        if keys == ("command", "v") and editor_values is not None:
+            editor_values[pid] = "pasted text"
+
+    monkeypatch.setattr("mindroom.desktop.macos_input.keypress_background", keypress)
     monkeypatch.setattr("mindroom.desktop.macos_input.click_background", record_pointer("click"))
     monkeypatch.setattr("mindroom.desktop.macos_input.move_background", record_pointer("hover"))
     monkeypatch.setattr("mindroom.desktop.macos_input.drag_background", record_pointer("drag"))
@@ -1746,16 +1758,20 @@ def test_macos_xpc_panel_routes_keyboard_paste_and_pointer_input_to_service_pid(
         windows,
         {778: "com.apple.appkit.xpc.openAndSavePanelService"},
     )
-    events, pointer_rects, checks = _install_recording_macos_background_inputs(monkeypatch)
+    accessibility.editor_values[778] = "before paste"
+    events, pointer_rects, checks = _install_recording_macos_background_inputs(
+        monkeypatch,
+        editor_values=accessibility.editor_values,
+    )
     monkeypatch.setattr(
         "mindroom.desktop.provider.macos_paste.paste_with_clipboard",
-        lambda *, before_paste, send_paste, **_kw: (before_paste() if before_paste else None, send_paste()),
+        lambda *, send_paste, **_kw: send_paste(lambda: None),
     )
 
     provider.type_text(app_id="com.example.Editor", state_id="state-1", text="report.pdf")
     provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["command", "a"])
-    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="Could not verify"):
-        provider.paste(app_id="com.example.Editor", state_id="state-1", text="report.pdf")
+    provider.paste(app_id="com.example.Editor", state_id="state-1", text="report.pdf")
+    assert accessibility.editor_values[778] == "pasted text"
     provider.click(app_id="com.example.Editor", state_id="state-1", x=500, y=500, button="left")
     provider.hover(app_id="com.example.Editor", state_id="state-1", x=500, y=500)
     provider.drag(app_id="com.example.Editor", state_id="state-1", start_x=100, start_y=100, end_x=500, end_y=500)
@@ -1941,10 +1957,14 @@ def test_macos_in_process_host_sheet_including_overhang_routes_to_host(
         {"pid": 42, "layer": 3, "bounds": overhanging_sheet_rect, "number": 201},
     ]
     _install_xpc_panel_quartz_and_appkit(monkeypatch, windows, {})
-    events, pointer_rects, _ = _install_recording_macos_background_inputs(monkeypatch)
+    accessibility.editor_values[42] = "before paste"
+    events, pointer_rects, _ = _install_recording_macos_background_inputs(
+        monkeypatch,
+        editor_values=accessibility.editor_values,
+    )
     monkeypatch.setattr(
         "mindroom.desktop.provider.macos_paste.paste_with_clipboard",
-        lambda *, before_paste, send_paste, **_kw: (before_paste() if before_paste else None, send_paste()),
+        lambda *, send_paste, **_kw: send_paste(lambda: None),
     )
 
     accessibility.window = parent_rect
@@ -1977,8 +1997,8 @@ def test_macos_in_process_host_sheet_including_overhang_routes_to_host(
 
     provider.type_text(app_id="com.example.Editor", state_id="state-1", text="hi")
     provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["command", "a"])
-    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="Could not verify"):
-        provider.paste(app_id="com.example.Editor", state_id="state-1", text="hi")
+    provider.paste(app_id="com.example.Editor", state_id="state-1", text="hi")
+    assert accessibility.editor_values[42] == "pasted text"
     provider.type_text(app_id="com.example.Editor", state_id="state-1", text="hi", element_index=1)
     provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["return"], element_index=1)
     provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)

@@ -13867,7 +13867,7 @@ visibility = ["mindroom.desktop.macos_capture"]
 
 [[modules]]
 path = "mindroom.desktop.macos_paste"
-depends_on = ["mindroom.desktop.input"]
+depends_on = ["mindroom.desktop.accessibility", "mindroom.desktop.input"]
 visibility = ["mindroom.desktop.provider"]
 
 [[modules]]

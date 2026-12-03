@@ -447,6 +447,8 @@ class KeyboardTarget:
     recipient_focus_guard: Callable[[int], None] | None = None
     preflight_guard: Callable[[], None] | None = None
     read_editor_value: Callable[[], tuple[object, str] | None] | None = None
+    read_recipient_editor_value: Callable[[int], tuple[object, str] | None] | None = None
+    before_input: Callable[[], None] | None = None
     _progress: _KeyboardInputProgress = field(default_factory=_KeyboardInputProgress, repr=False, compare=False)
 
     @property
@@ -463,15 +465,18 @@ class KeyboardTarget:
         (self.preflight_guard or self.guard)()
 
     def for_recipient(self, pid: int) -> KeyboardTarget:
-        """Add a focus check for a separately owned recipient, such as an XPC panel."""
-        if pid == self.process_id or (check_focus := self.recipient_focus_guard) is None:
+        """Guard and observe a separately owned recipient, such as an XPC panel."""
+        if pid == self.process_id:
             return self
+        check_focus = self.recipient_focus_guard
+        read_editor = self.read_recipient_editor_value
 
         def guard() -> None:
             self.guard()
-            check_focus(pid)
+            if check_focus is not None:
+                check_focus(pid)
 
-        return replace(self, guard=guard)
+        return replace(self, guard=guard, read_editor_value=None if read_editor is None else partial(read_editor, pid))
 
     def __call__(self) -> None:
         """Check the input target without marking any input as sent."""
@@ -1244,6 +1249,7 @@ class MacAccessibilityBackend:
             recipient_focus_guard=partial(self._require_nonsecure_recipient_focus, progress),
             preflight_guard=check_window,
             read_editor_value=partial(self._editor_value, app_reference, window=expected_window),
+            read_recipient_editor_value=self._recipient_editor_value,
             _progress=progress,
         )
 
@@ -1676,6 +1682,7 @@ class MacAccessibilityBackend:
             if app_reference is None
             else partial(self._editor_value, app_reference, reference=reference),
             recipient_focus_guard=partial(self._require_nonsecure_recipient_focus, progress),
+            read_recipient_editor_value=self._recipient_editor_value,
             _progress=progress,
         )
 
@@ -1701,6 +1708,11 @@ class MacAccessibilityBackend:
                 macos_skylight.activate_without_raise(pid, current.window_id)
             main_attr = getattr(self._services, "kAXMainAttribute", "AXMain")
             self._services.AXUIElementSetAttributeValue(window, main_attr, True)
+            _poll_until(
+                lambda: self._copy_attribute(app_reference, focused_attr) == window,
+                delays=_ELEMENT_FOCUS_BACKOFF_SECONDS,
+                timeout_seconds=_ELEMENT_FOCUS_CONFIRM_TIMEOUT_SECONDS,
+            )
         return app_reference
 
     def _wait_for_element_focus(self, app_reference: object | None, reference: object) -> None:
@@ -1711,6 +1723,9 @@ class MacAccessibilityBackend:
             delays=_ELEMENT_FOCUS_BACKOFF_SECONDS,
             timeout_seconds=_ELEMENT_FOCUS_CONFIRM_TIMEOUT_SECONDS,
         )
+
+    def _recipient_editor_value(self, pid: int) -> tuple[object, str] | None:
+        return self._editor_value(self._services.AXUIElementCreateApplication(pid))
 
     def _editor_value(
         self,
@@ -1734,6 +1749,36 @@ class MacAccessibilityBackend:
         value = self._copy_attribute(focused, self._services.kAXValueAttribute)
         return (focused, value) if isinstance(value, str) else None
 
+    def _native_paste_target(
+        self,
+        stored: _StoredMacState,
+        target: KeyboardTarget,
+    ) -> tuple[object, Callable[[], bool]] | None:
+        if target.process_id is None or stored.window_reference is None or stored.application is None:
+            return None
+        is_xpc_recipient = target.process_id != stored.application.processIdentifier()
+        panel_window_id = target.input_window_id if is_xpc_recipient else None
+        if target.allow_xpc_panel != is_xpc_recipient or (is_xpc_recipient and panel_window_id is None):
+            return None
+        reference = target.element_reference
+        if reference is not None and not is_xpc_recipient:
+            return reference, lambda: True  # The element target's own delivery guard checks exact focus.
+
+        app_reference = self._services.AXUIElementCreateApplication(target.process_id)
+        focused_attr = self._services.kAXFocusedUIElementAttribute
+
+        def window_matches() -> bool:
+            focused_window = self._copy_attribute(app_reference, self._services.kAXFocusedWindowAttribute)
+            if panel_window_id is None:
+                return focused_window == stored.window_reference
+            return focused_window is not None and macos_skylight.ax_window_id(focused_window) == panel_window_id
+
+        # Inactive XPC panels can ignore Cmd+V; use native selection only in the exact routed window.
+        focused = self._copy_attribute(app_reference, focused_attr) if window_matches() else None
+        if focused is None or reference not in (None, focused):
+            return None
+        return focused, lambda: window_matches() and self._copy_attribute(app_reference, focused_attr) == focused
+
     def paste_selected_text(
         self,
         app_id: str,
@@ -1744,17 +1789,9 @@ class MacAccessibilityBackend:
         is_interrupted: Callable[[], bool] | None,
     ) -> bool:
         """Replace the selection (or insert at the caret) without using the clipboard or activating."""
-        stored = self._stored_state(app_id, state_id)
-        if target.process_id is None or stored.window_reference is None or target.allow_xpc_panel:
+        if (native_target := self._native_paste_target(self._stored_state(app_id, state_id), target)) is None:
             return False
-        app_reference = self._services.AXUIElementCreateApplication(target.process_id)
-        focused_attr = self._services.kAXFocusedUIElementAttribute
-        focused_window_attr = self._services.kAXFocusedWindowAttribute
-        reference = target.element_reference
-        if reference is None and self._copy_attribute(app_reference, focused_window_attr) == stored.window_reference:
-            reference = self._copy_attribute(app_reference, focused_attr)
-        if reference is None:
-            return False
+        reference, still_focused = native_target
         role = self._copy_attribute(reference, self._services.kAXRoleAttribute)
         subrole = self._copy_attribute(reference, self._services.kAXSubroleAttribute)
         if "AXSecureTextField" in (role, subrole):
@@ -1767,10 +1804,7 @@ class MacAccessibilityBackend:
         if not self._attribute_settable(reference, selected_text_attr):
             return False
         target()
-        if target.element_reference is None and (
-            self._copy_attribute(app_reference, focused_attr) != reference
-            or self._copy_attribute(app_reference, focused_window_attr) != stored.window_reference
-        ):
+        if not still_focused():
             msg = "The focused accessibility target changed before paste; nothing was pasted."
             raise AccessibilityError(msg)
         if is_interrupted is not None and is_interrupted():
@@ -1796,14 +1830,14 @@ class MacAccessibilityBackend:
     ) -> bool:
         """Invoke an enabled AX menu equivalent on the pinned app-local responder."""
         shortcut = _expected_menu_shortcut(keys)
-        if shortcut is None or app_id == PRIMARY_SCREEN_APP_ID:
+        if shortcut is None or app_id == PRIMARY_SCREEN_APP_ID or is_xpc_panel:
             return False
         stored = self._stored_state(app_id, state_id)
         application, window = stored.application, stored.window_reference
         if application is None or window is None:
             return False
         app_reference = self._services.AXUIElementCreateApplication(int(application.processIdentifier()))
-        skip_host_menu = is_xpc_panel or stored.allow_xpc_panel or (target is not None and target.allow_xpc_panel)
+        skip_host_menu = stored.allow_xpc_panel or (target is not None and target.allow_xpc_panel)
         focused_attr = self._services.kAXFocusedWindowAttribute
         select_all = shortcut == ("A", 0)
         if not skip_host_menu:
@@ -1824,7 +1858,11 @@ class MacAccessibilityBackend:
         return (
             select_all
             and (skip_host_menu or self._copy_attribute(app_reference, focused_attr) == window)
-            and self._select_all_focused_text_via_ax(app_reference, target=target)
+            and self._select_all_focused_text_via_ax(
+                app_reference,
+                target=target,
+                window=window if skip_host_menu else None,
+            )
         )
 
     def _invoke_pinned_menu_shortcut(
@@ -1839,11 +1877,15 @@ class MacAccessibilityBackend:
         if target is not None:
             target()
         self._require_shortcut_window(app_reference, window)
-        if item is None or self._copy_attribute(item, self._services.kAXEnabledAttribute) != 1:
+        if item is None or self._copy_attribute(item, self._services.kAXEnabledAttribute) == 0:
             if select_all and self._select_all_focused_text_via_ax(app_reference, target=target):
                 return True
             msg = "No enabled accessibility menu item matches the shortcut; no shortcut was invoked."
             raise AccessibilityError(msg)
+        if os_safety.is_macos_screen_locked():
+            raise AccessibilityError(os_safety.SCREEN_LOCKED_ERROR)
+        if target is not None and target.before_input is not None:
+            target.before_input()
         error = self._services.AXUIElementPerformAction(item, self._services.kAXPressAction)
         if error == self._services.kAXErrorSuccess:
             return True
@@ -1890,6 +1932,7 @@ class MacAccessibilityBackend:
         app_reference: object,
         *,
         target: KeyboardTarget | None,
+        window: object | None = None,
     ) -> bool:
         focused = self._copy_attribute(app_reference, self._services.kAXFocusedUIElementAttribute)
         if focused is None:
@@ -1906,13 +1949,19 @@ class MacAccessibilityBackend:
             return False
         num_chars_attr = getattr(self._services, "kAXNumberOfCharactersAttribute", "AXNumberOfCharacters")
         num_chars = self._copy_attribute(focused, num_chars_attr)
-        if isinstance(num_chars, bool) or not isinstance(num_chars, int) or num_chars < 0:
-            return False
-        ax_range = self._create_cf_range_ax_value(0, num_chars)
-        if ax_range is None:
+        if (
+            isinstance(num_chars, bool)
+            or not isinstance(num_chars, int)
+            or num_chars < 0
+            or (ax_range := self._create_cf_range_ax_value(0, num_chars)) is None
+        ):
             return False
         if target is not None:
             target()
+        if window is not None:
+            window_attr = getattr(self._services, "kAXWindowAttribute", "AXWindow")
+            if self._copy_attribute(focused, window_attr) not in (window, *self._attached_sheets(window)):
+                return False
         if self._copy_attribute(app_reference, self._services.kAXFocusedUIElementAttribute) != focused:
             msg = "The focused accessibility target changed before Select All; no shortcut was invoked."
             raise AccessibilityError(msg)
@@ -1973,10 +2022,10 @@ class MacAccessibilityBackend:
             role = self._copy_attribute(node, self._services.kAXRoleAttribute)
             if role in {"AXMenuItem", "AXMenuBarItem"}:
                 enabled = self._copy_attribute(node, self._services.kAXEnabledAttribute)
-                path_enabled = path_enabled and (enabled is None or bool(enabled))
+                path_enabled = path_enabled and enabled != 0
                 if role == "AXMenuItem" and self._menu_item_matches_shortcut(node, *shortcut):
                     matched = True
-                    if path_enabled and enabled == 1:
+                    if path_enabled:
                         return node, True
             if (
                 depth < _MAX_MENU_BAR_DEPTH
