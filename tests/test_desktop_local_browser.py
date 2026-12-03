@@ -1207,7 +1207,7 @@ async def test_guarded_gesture_limits(  # noqa: PLR0915
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("handoff", ["cancel", "locator-denied", "cdp-denied", "locator-uncertain", "cdp-uncertain"])
-async def test_guarded_upload_quota_tracks_file_handoff(  # noqa: PLR0915
+async def test_guarded_upload_quota_tracks_file_handoff(  # noqa: C901, PLR0915 - exercise all handoff outcomes together
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     handoff: str,
@@ -1254,10 +1254,14 @@ async def test_guarded_upload_quota_tracks_file_handoff(  # noqa: PLR0915
         allowed = handoff != "cdp-denied"
         return await operation(SimpleNamespace(send=set_files), None)
 
-    async def cancel_before_attach(_action: str, call: Any) -> None:  # noqa: ANN401
+    run_dispatched = provider.run_dispatched
+
+    async def cancel_before_attach(action: str, call: Any) -> object:  # noqa: ANN401
+        if not stage_paths:
+            return await run_dispatched(action, call)
         task = asyncio.create_task(call)
         task.cancel()
-        await task
+        return await task
 
     def deny_locator() -> _FakeLocator:
         nonlocal allowed
