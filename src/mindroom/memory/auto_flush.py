@@ -36,6 +36,7 @@ from mindroom.history.session_runs import (
     unredacted,
 )
 from mindroom.llm.errors import ModelSafeguardRefusal
+from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
 from mindroom.memory._prompting import redact_memory_text
 from mindroom.memory.functions import append_agent_daily_memory, list_all_agent_memories
@@ -337,6 +338,7 @@ async def _extract_memory_summary(
         prompt,
         instructions=["Extract durable memory statements for long-term memory storage."],
         run_id=uuid4().hex,
+        overrides=RequestOverrides(prompt_cache=False),
     )
     await record_helper_usage(
         response.usage,

@@ -34,6 +34,9 @@ from mindroom.response_turn import ResponsePausedForApproval
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.skill_learning.capture import SkillReviewCapture
+from mindroom.skill_learning.reviewer import review_conversation
+from mindroom.skill_learning.tools import ReviewProgress
+from mindroom.tool_system.skills import agent_workspace_skills_root
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests.approval_continuation_helpers import RECEIPT_CALLS
 from tests.conftest import bind_runtime_paths, install_model_providers, make_turn_context
@@ -1078,6 +1081,61 @@ async def test_a_skill_review_that_forks_an_earlier_request_late_leaves_the_conv
     assert conversation.hold.read_bytes() == before
     [after] = await conversation.turn("Fourth question")
     assert [message["role"] for message in _extends(after, warm, _assistant())] == ["user"]
+
+
+@pytest.mark.asyncio
+async def test_a_multistep_skill_review_keeps_its_one_hour_parent_hold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The review writes five-minute breakpoints but both steps read the forty-minute-old parent prefix."""
+    call = tool_call(
+        "skill_manage",
+        "call_review",
+        action="create",
+        name="sample-review",
+        content=(
+            "---\nname: sample-review\ndescription: Use when testing reviews.\n"
+            "metadata: {mindroom: {learned: true}}\n---\nCheck the cache.\n"
+        ),
+    )
+    asking = _reply({"tool_calls": [{"index": 0, **call}]}, "tool_calls")
+    conversation = _Conversation.start(tmp_path, monkeypatch, _answer(), _answer(), asking, _answer())
+    conversation.config.agents["test_agent"].skill_learning.enabled = True
+    await conversation.turn("First question")
+    conversation.write_rules(_VIOLET)
+    capture = SkillReviewCapture()
+    [parent] = await conversation.turn("Second question", skill_review_capture=capture)
+    captured = capture.latest
+    assert captured is not None
+    assert _VIOLET in system_text(captured.request.messages)
+    assert _AMBER in _system_texts(parent)[0]
+    assert parent["messages"][0]["content"][0]["cache_control"]["ttl"] == "1h"
+    conversation.idle(40 * 60)
+    before = (conversation.hold.read_bytes(), conversation.hold.stat().st_mtime_ns)
+    captured.request.messages[-1].created_at = int(conversation.hold.stat().st_mtime)
+
+    progress = ReviewProgress()
+    await review_conversation(
+        config=conversation.config,
+        runtime_paths=conversation.runtime_paths,
+        agent_name="test_agent",
+        session_id=conversation.session_id,
+        identity=None,
+        skills_root=agent_workspace_skills_root(conversation.workspace),
+        captured=captured,
+        progress=progress,
+    )
+
+    first, second = (json.loads(request.content) for request in conversation.wire.requests[conversation.sent :])
+    assert progress.changes == {"sample-review": "created"}, second["messages"][-1]
+    assert [message["role"] for message in _extends(first, parent, _assistant())] == ["user"]
+    assert _plain(second["messages"][: len(first["messages"])]) == _plain(first["messages"])
+    assert second["messages"][-1]["tool_call_id"] == "call_review"
+    for body in (first, second):
+        assert body["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+        assert body["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert (conversation.hold.read_bytes(), conversation.hold.stat().st_mtime_ns) == before
 
 
 def _billed(prompt_tokens: int = 8500) -> httpx.Response:

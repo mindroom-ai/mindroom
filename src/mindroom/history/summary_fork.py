@@ -271,7 +271,11 @@ def prepare_fork_request(
         ),
     )
     fork_request = compaction_fork_request(
-        replace(base, messages=(*base.messages, prompt_message)),
+        replace(
+            base,
+            messages=(*base.messages, prompt_message),
+            overrides=replace(base.overrides, prompt_cache_ttl="5m"),
+        ),
         warm_only=fork_only,
     )
 

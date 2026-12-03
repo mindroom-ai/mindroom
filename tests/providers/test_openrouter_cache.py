@@ -16,6 +16,8 @@ from tests.providers.openai_family_support import golden_provider
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.llm.provider import PromptCacheTtl
+
 _ONE_HOUR = {"type": "ephemeral", "ttl": "1h"}
 _FIVE_MINUTES = {"type": "ephemeral"}
 _SHARED = "Shared agent instructions."
@@ -174,7 +176,13 @@ async def test_an_authored_tool_marker_turns_the_automatic_markers_off(
     tools[0]["cache_control"] = marker
     messages = _conversation()
 
-    payload, _ = await _send(tmp_path, messages, tools=_TOOLS, **{authored: {"tools": deepcopy(tools)}})
+    payload, _ = await _send(
+        tmp_path,
+        messages,
+        tools=_TOOLS,
+        overrides=RequestOverrides(prompt_cache_ttl="5m"),
+        **{authored: {"tools": deepcopy(tools)}},
+    )
 
     assert _markers(payload) == [marker]
     assert payload["messages"][0]["content"] == system_text(messages)
@@ -188,11 +196,30 @@ async def test_requests_send_markers_and_a_request_can_opt_out(tmp_path: Path) -
         tmp_path / "opted-out",
         _conversation(),
         tools=_TOOLS,
-        overrides=RequestOverrides(prompt_cache=False),
+        overrides=RequestOverrides(prompt_cache=False, prompt_cache_ttl="5m"),
     )
 
     assert _markers(marked) == [_ONE_HOUR] * 4
     assert _markers(unmarked) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("extended", "ttl", "marker"), [(True, "5m", _FIVE_MINUTES), (False, "1h", _ONE_HOUR)])
+async def test_a_write_ttl_override_changes_all_automatic_markers(
+    tmp_path: Path,
+    extended: bool,
+    ttl: PromptCacheTtl,
+    marker: dict[str, str],
+) -> None:
+    """The system, tools and message markers all use the request TTL instead of the configured one."""
+    body, _ = await _send(
+        tmp_path,
+        _conversation(),
+        tools=_TOOLS,
+        overrides=RequestOverrides(prompt_cache_ttl=ttl),
+        extended_cache_time=extended,
+    )
+    assert _markers(body) == [marker] * 4
 
 
 @pytest.mark.asyncio

@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.llm.prompt_cache import SessionWarmKey
+    from mindroom.llm.provider import PromptCacheTtl
 
 
 @pytest.fixture(autouse=True)
@@ -235,10 +236,12 @@ def test_guarded_sidecar_touch_never_marks_replacement(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("beta", [False, True])
+@pytest.mark.parametrize("ttl", [None, "5m"])
 @pytest.mark.asyncio
 async def test_claude_prewarm_sends_zero_nonstreaming_tokens(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    ttl: PromptCacheTtl | None,
     *,
     beta: bool,
 ) -> None:
@@ -274,7 +277,7 @@ async def test_claude_prewarm_sends_zero_nonstreaming_tokens(
             ),
         ),
     )
-    prewarm = replace(request, prewarm=True)
+    prewarm = replace(request, prewarm=True, overrides=replace(request.overrides, prompt_cache_ttl=ttl))
     assert provider.context_key(prewarm) == provider.context_key(request)
     with capture_logs() as logs:
         events = [event async for event in provider.stream(prewarm)]
@@ -285,7 +288,7 @@ async def test_claude_prewarm_sends_zero_nonstreaming_tokens(
     body = wire.body()
     assert (body["max_tokens"], body["stream"], body["thinking"]["type"]) == (0, False, "adaptive")
     assert body["tools"][0]["name"] == "lookup"
-    assert body["system"][0]["cache_control"]["ttl"] == "1h"
+    assert body["system"][0]["cache_control"] == {"type": "ephemeral", **({"ttl": "1h"} if ttl is None else {})}
 
 
 @pytest.mark.parametrize(
@@ -306,11 +309,13 @@ def test_claude_prewarm_is_a_narrow_capability(tmp_path: Path, route: str, kwarg
 
 
 @pytest.mark.parametrize("finish_reason", ["length", "error"])
+@pytest.mark.parametrize("ttl", [None, "5m"])
 @pytest.mark.asyncio
 async def test_openrouter_prewarm_parses_nonstreaming_completion(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     finish_reason: str,
+    ttl: PromptCacheTtl | None,
 ) -> None:
     """Preserve provider prefs and reasoning; a zero-limit finish is not a warning, an error still is."""
     hide_provider_environment(monkeypatch)
@@ -357,7 +362,7 @@ async def test_openrouter_prewarm_parses_nonstreaming_completion(
     )
     assert provider.capabilities.prompt_cache_prewarm
     request = ModelRequest(messages=(Message(role="system", content="System"), Message(role="user", content="Task")))
-    prewarm = replace(request, prewarm=True)
+    prewarm = replace(request, prewarm=True, overrides=replace(request.overrides, prompt_cache_ttl=ttl))
     assert provider.context_key(prewarm) == provider.context_key(request)
     adapter = provider
     provider = WrappedProvider(
@@ -392,7 +397,10 @@ async def test_openrouter_prewarm_parses_nonstreaming_completion(
     assert "max_completion_tokens" not in body
     assert body["provider"] == extra["provider"]
     assert body["reasoning"] == extra["reasoning"]
-    assert body["messages"][0]["content"][0]["cache_control"]["ttl"] == "1h"
+    assert body["messages"][0]["content"][0]["cache_control"] == {
+        "type": "ephemeral",
+        **({"ttl": "1h"} if ttl is None else {}),
+    }
 
 
 @pytest.mark.parametrize(

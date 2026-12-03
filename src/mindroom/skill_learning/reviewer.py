@@ -366,7 +366,7 @@ def _fork(
             messages=(),
             tools=(),
             prompt_hold_pin=[],
-            overrides=replace(request.overrides, wait_for_connectivity=False),
+            overrides=replace(request.overrides, wait_for_connectivity=False, prompt_cache_ttl="5m"),
         ),
         forked=True,
         deferred_runnable=deferred_runnable,
@@ -474,7 +474,7 @@ async def _replay(
         messages=[Message(role="user", content=f"{evidence}\n\n{_review_prompt(config, catalog, runnable)}")],
         definitions=definitions,
         tools=functions,
-        settings=EMPTY_REQUEST,
+        settings=replace(EMPTY_REQUEST, overrides=replace(EMPTY_REQUEST.overrides, prompt_cache_ttl="5m")),
         forked=False,
     )
 

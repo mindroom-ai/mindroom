@@ -555,7 +555,15 @@ class ClaudeProvider:
         """Fingerprint the wire context apart from its messages, or None when raw messages replace them."""
         if self.settings.has_body_overrides(("messages",)):
             return None
-        body = self._request_body(replace(request, messages=(), compact_on_demand=False, prewarm=False))
+        # Anthropic can read the same prefix across write TTLs. Keep the existing route-default stamp.
+        probe = replace(
+            request,
+            messages=(),
+            compact_on_demand=False,
+            prewarm=False,
+            overrides=replace(request.overrides, prompt_cache_ttl=None),
+        )
+        body = self._request_body(probe)
         effective = sdk_request_body(body.kwargs, _SDK_OPTION_KEYS)
         effective = {key: value for key, value in effective.items() if key not in _NON_CONTEXT_FIELDS}
         replay = request.native_compaction
@@ -636,9 +644,16 @@ class ClaudeProvider:
         body: dict[str, Any] = {"model": self.identity.id, "messages": conversation.messages, **params}
         if tools:
             body["tools"] = tools
-        if request.prewarm and contains_cache_marker(sdk_request_body(body, _SDK_OPTION_KEYS)):
-            reason = "authored_cache_markers"
-            raise WarmCacheUnavailableError(reason)
+        cache_system_prompt = settings.cache_system_prompt and overrides.prompt_cache
+        ttl_override = overrides.prompt_cache_ttl if cache_system_prompt else None
+        if (request.prewarm or ttl_override is not None) and contains_cache_marker(
+            sdk_request_body(body, _SDK_OPTION_KEYS),
+        ):
+            if request.prewarm:
+                reason = "authored_cache_markers"
+                raise WarmCacheUnavailableError(reason)
+            # Keep the configured ladder so a generated 5m marker cannot precede an authored 1h marker.
+            ttl_override = None
         body = prepare_request_body(
             body,
             system=conversation.system,
@@ -646,8 +661,8 @@ class ClaudeProvider:
             endpoint=self.identity.endpoint,
             deferred_tool_names=request.deferred_tools.names,
             tool_choice=request.tool_choice,
-            extended_cache_time=settings.effective_cache_ttl() == "1h",
-            cache_system_prompt=settings.cache_system_prompt and overrides.prompt_cache,
+            extended_cache_time=(ttl_override or settings.effective_cache_ttl()) == "1h",
+            cache_system_prompt=cache_system_prompt,
             automatic_breakpoint=settings.effective_cache_control() is not None,
         )
         if output_tool:

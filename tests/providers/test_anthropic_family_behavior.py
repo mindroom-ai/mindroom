@@ -598,7 +598,7 @@ async def test_summary_overrides_drop_thinking_cache_markers_and_sampling(tmp_pa
             "request_params": {"extra_body": {"thinking": {"type": "enabled", "budget_tokens": 2048}, "top_k": 4}},
         },
     )
-    overrides = RequestOverrides(temperature=0.1, prompt_cache=False, omit_thinking_setting=True)
+    overrides = RequestOverrides(temperature=0.1, prompt_cache=False, prompt_cache_ttl="5m", omit_thinking_setting=True)
     messages = [*_user("Summarize."), Message(role="assistant", content="Earlier answer.")]
     await claude_turn(provider, ModelRequest(messages=messages, overrides=overrides))
     body = wire.body()
@@ -2964,6 +2964,58 @@ def _markers(payload: object) -> list[dict[str, Any]]:
     if isinstance(payload, list):
         return [marker for item in payload for marker in _markers(item)]
     return []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["shorten", "extend", "request_params", "extra_body", "disabled"])
+async def test_request_cache_ttl_only_changes_the_automatic_ladder(tmp_path: Path, mode: str) -> None:
+    """A write TTL changes automatic markers without changing the context key or any authored marker."""
+    long = {"type": "ephemeral", "ttl": "1h"}
+    settings: dict[str, Any] = {
+        "extended_cache_time": mode != "extend",
+        "cache_system_prompt": mode != "disabled",
+    }
+    if mode == "request_params":
+        settings["request_params"] = {"cache_control": long}
+    elif mode == "extra_body":
+        settings["request_params"] = {"extra_body": {"cache_control": long}}
+    wire = Wire(sse_reply([{"type": "text", "text": "Hello."}]))
+    provider = route_provider("anthropic", tmp_path, wire, extra_kwargs=settings)
+    normal = ModelRequest(messages=(Message(role="system", content="Shared instructions."), *_user()))
+    override = replace(normal, overrides=RequestOverrides(prompt_cache_ttl="1h" if mode == "extend" else "5m"))
+    assert provider.context_key(override) == provider.context_key(normal)
+    await claude_turn(provider, override)
+    body = wire.body()
+    if mode in ("request_params", "extra_body"):
+        assert body["cache_control"] == long
+        assert body["system"][0]["cache_control"] == long
+    elif mode == "disabled":
+        assert not _markers(body)
+    else:
+        assert _markers(body) == [long if mode == "extend" else {"type": "ephemeral"}] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("authored_in", ["extra_body", "message"])
+async def test_an_authored_block_breakpoint_keeps_the_generated_tool_marker_at_one_hour(
+    tmp_path: Path,
+    authored_in: str,
+) -> None:
+    """Putting a generated 5m tool before an authored 1h block is invalid on the Messages wire."""
+    long = {"type": "ephemeral", "ttl": "1h"}
+    blocks = [{"type": "text", "text": "Authored content.", "cache_control": long}]
+    wire = Wire(sse_reply([{"type": "text", "text": "Hello."}]))
+    extra = {"request_params": {"extra_body": {"system": blocks}}} if authored_in == "extra_body" else {}
+    provider = route_provider("anthropic", tmp_path, wire, extra_kwargs=extra)
+    request = ModelRequest(
+        messages=_user() if extra else (Message(role="user", content=blocks),),
+        tools=(ToolSpec(name="lookup", description=None, parameters={"type": "object"}, strict=None),),
+        overrides=RequestOverrides(prompt_cache_ttl="5m"),
+    )
+    await claude_turn(provider, request)
+    body = wire.body()
+    assert (body["system"] if extra else body["messages"][0]["content"]) == blocks
+    assert body["tools"][0]["cache_control"] == long
 
 
 @pytest.mark.asyncio
