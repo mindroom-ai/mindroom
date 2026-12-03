@@ -263,6 +263,16 @@ See [`browser`](https://docs.mindroom.chat/tools/web-scraping-and-browser/#brows
 To allow loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) in the [desktop browser network checks](#security-model) without also allowing other private destinations, turn on **Allow localhost and loopback sites** in **Settings → This Mac → Browser Control** or set `browser.allow_loopback: true` in the desktop native config and restart the desktop bridge.
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
 
+For independent browser calls in a parallel tool batch, list tabs first with `browser_read(action="tabs", target="desktop")`, then pass a different explicit `targetId` to each call.
+In extension mode, tabs attach lazily. A tab keeps its listed `targetId` when Playwright confirms its Chrome identity; a page that cannot be verified in the current connection cannot receive input.
+A compatible helper queues explicit reads of the same tab in arrival order; for example, you can submit a snapshot and screenshot together, but the helper runs them one at a time.
+Wait for each reply before sending input on that tab, including actions that use snapshot refs. Run tab or browser lifecycle commands, resize, evaluate, and native desktop actions separately.
+If the provider does not advertise `parallel_explicit_targets: true`, send browser calls one at a time or update the helper.
+When calls run one at a time, a successful `navigate` or non-closing `act` makes its still-open tab the default. After a failure, a tab closure, or overlapping calls, do not assume which tab is the default: pass a `targetId` verified in the tab list, or explicitly `focus` the intended still-open tab before omitting `targetId`.
+If physical `Esc` interrupts a browser action, wait for the interrupted calls to return and take a fresh browser snapshot before resuming (or list tabs if no tab is open); a browser-side effect may already have happened, so do not retry it automatically.
+Esc also blocks further input during browser startup or tab setup, but lets the helper settle that setup within its existing browser timeout.
+A pre-armed JavaScript dialog answer only runs under the same live control grant. Revoke and Stop Access invalidate the answer, as does physical Esc during active control. If the tab stays open, you can handle the dialog yourself.
+
 ## Security Model
 
 - **Control is local**: Applications are observe-only until a person at the computer grants a control lease in the macOS app's **Computer access** section or the local terminal, or turns on [full control](#full-control) in the macOS app.
@@ -292,7 +302,10 @@ For app-level control of the browser window, or for Safari and other browsers, a
 Enabling the browser extension grants access to every attachable tab and the signed-in state of the connected profile, not one tab or origin.
 In extension mode, `tabs` lists open tabs without attaching the debugger, while tab-level reads such as `snapshot` and `screenshot` attach `chrome.debugger` on demand to the tab identified by its `targetId`.
 An agent does not need you to attach an eligible tab first.
-Mutating browser actions (`browser_control`) require an active local control lease, and pausing in the extension toolbar popup or disconnecting the browser session detaches all debugger sessions immediately.
+Mutating browser actions (`browser_control`) require an active local control lease.
+**Pause** in the extension toolbar suspends new debugger attachments.
+**Disconnect** in the desktop app begins browser-session teardown, but pending browser work can delay detachment.
+A timeout in the desktop app does not confirm that detachment has completed.
 
 MindRoom validates the URLs explicitly passed to `open` and `navigate` regardless of tab ownership. The default policy blocks private-network and loopback destinations. Allowing private networks on the bridge does not enable loopback; `browser.allow_loopback` governs that separately.
 In **Browser extension** and **Local CDP** modes, MindRoom also applies that policy to intercepted HTTP requests and WebSocket connections in agent-owned tabs.
@@ -463,7 +476,9 @@ Adding a rule matching `run_desktop_shell` adds a chat confirmation before a she
   Use the native helper's `upsert_controller` and `remove_controller` actions (used by MindRoom Chat) to add or remove controllers while keeping existing saved access intact. Run `mindroom desktop setup` (or the legacy macOS menu bar app) to re-pair or rotate an existing controller in place, or to replace a single-controller setup; when multiple controllers are configured, adding another agent requires `upsert_controller` or MindRoom Chat.
 - **Identity mismatch**: A device ID or Ed25519 mismatch is a hard failure; treat it as a rotation or possible substitution and do not bypass it.
 - **Stop**: `Ctrl+C` in the terminal or **Stop Access** in the macOS app stops the bridge and its shell commands.
-  An app or browser action already in progress can still finish, so observe local state before retrying it.
+  **Stop Access** blocks fresh browser input at the driver handoff, including follow-up input in an action paused at a JavaScript dialog. **Revoke** also blocks new input under the revoked grant; re-granting control does not resume that action.
+  If browser startup or tab setup is already in progress, the helper lets it finish or reach its existing browser timeout, then cleans up before reporting that access has stopped.
+  An app action or browser input already handed off can still take effect. If the outcome is unknown, observe local state before deciding what to do next; do not retry automatically.
 - **Stronger isolation**: Run the bridge in a dedicated operating-system account and expose only a non-sensitive desktop session.
 
 ### `!desktop`

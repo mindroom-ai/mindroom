@@ -33,15 +33,22 @@ from mindroom.browser.browser_ax_snapshot import (
 from mindroom.browser.browser_dom_snapshot import index_dom_snapshot_documents
 from mindroom.browser.browser_snapshot_models import FrameAXContext, extract_ax_elements
 from mindroom.browser.browser_state_diff import compute_snapshot_diff
-from mindroom.browser.cdp_targeting import ResolvedRef, dispatch_fill, dispatch_select
-from mindroom.browser.page_snapshot import BrowserTabState, capture_snapshot, give_chromium_a_short_tmpdir
+from mindroom.browser.cdp_targeting import ResolvedRef, dispatch_click, dispatch_drag, dispatch_fill, dispatch_select
+from mindroom.browser.input_authority import (
+    BROWSER_INPUT_GUARD,
+    BrowserInputDeniedError,
+    BrowserInputGuard,
+    dispatch_atomic_browser_gesture,
+)
+from mindroom.browser.page_act import execute_act
+from mindroom.browser.page_snapshot import ActiveDialog, BrowserTabState, capture_snapshot, give_chromium_a_short_tmpdir
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.local_browser_actions import ACTION_HANDLERS
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
     from pathlib import Path
 
     from playwright.async_api import Browser, BrowserContext, Page
@@ -1974,7 +1981,8 @@ def _make_fake_warm_cdp_factory(
 
 
 def _make_fake_warm_page(new_cdp: Any) -> Any:  # noqa: ANN401
-    return SimpleNamespace(
+    # Playwright Page handles are hashable by identity, unlike SimpleNamespace.
+    return MagicMock(
         context=SimpleNamespace(new_cdp_session=new_cdp),
         evaluate=AsyncMock(return_value=[]),
         title=AsyncMock(return_value="Warm"),
@@ -2302,6 +2310,117 @@ async def test_capture_snapshot_short_circuits_on_active_dialog_redacts_secrets_
     assert '[e1] textbox: Prompt input = "Bearer [REDACTED] [REDACTED]"' in staged_secret_ai["snapshot"]
     assert staged_secret_aria["elements"][0]["value"] == "Bearer [REDACTED] [REDACTED]"
     assert tab.snapshot_baseline is baseline
+
+
+@pytest.mark.asyncio
+async def test_prompt_type_checks_freshness_before_staging_without_dispatch() -> None:
+    """Typing a draft checks freshness while the prior draft is still present."""
+    active = ActiveDialog(dialog=object(), dialog_type="prompt", message="", default_value="", staged_prompt_text="old")
+    tab = BrowserTabState(
+        target_id="tab-prompt",
+        page=cast("Page", object()),
+        ref_targets={"e1": ResolvedRef(ref="e1", selector=None, dialog_action="prompt_input")},
+        active_dialog=active,
+    )
+    checked_drafts: list[str | None] = []
+    guard = BrowserInputGuard(
+        check=lambda: checked_drafts.append(active.staged_prompt_text),
+        stopping=lambda: False,
+        park=lambda _task: None,
+    )
+    token = BROWSER_INPUT_GUARD.set(guard)
+    try:
+        result = await execute_act(
+            tab,
+            {"kind": "type", "ref": "e1", "text": "new"},
+            on_close=lambda: None,
+            observation="none",
+            settle_ms=0,
+        )
+    finally:
+        BROWSER_INPUT_GUARD.reset(token)
+
+    assert result == ("type", {"text": "new"})
+    assert checked_drafts == ["old"]
+    assert active.staged_prompt_text == "new"
+    assert guard.dispatches == 0
+
+
+@pytest.mark.asyncio
+async def test_guarded_coordinate_drag_refuses_before_center_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pre-denied split drag must not look up or scroll either target."""
+    center = AsyncMock(return_value=(5, 6))
+    monkeypatch.setattr("mindroom.browser.cdp_targeting._target_center", center)
+
+    def deny() -> None:
+        msg = "Preparation denied."
+        raise BrowserInputDeniedError(msg)
+
+    guard = BrowserInputGuard(deny, lambda: False, lambda _task: None)
+    token = BROWSER_INPUT_GUARD.set(guard)
+    try:
+        with pytest.raises(BrowserInputDeniedError, match="Preparation denied"):
+            await dispatch_drag(
+                cast("Page", object()),
+                ResolvedRef(ref="e1", selector=None, backend_dom_node_id=1),
+                ResolvedRef(ref=None, selector="#end"),
+            )
+    finally:
+        BROWSER_INPUT_GUARD.reset(token)
+    center.assert_not_called()
+    assert guard.dispatches == 0
+
+
+@pytest.mark.asyncio
+async def test_atomic_gesture_preserves_escape_at_dispatch() -> None:
+    """Esc in the dispatch guard is not an independent provider cancellation."""
+    reason = "physical-Esc"
+
+    def escape() -> None:
+        raise asyncio.CancelledError(reason)
+
+    gesture = AsyncMock()
+    guard = BrowserInputGuard(escape, lambda: False, lambda _: None)
+    token = BROWSER_INPUT_GUARD.set(guard)
+    try:
+        with pytest.raises(asyncio.CancelledError, match=reason):
+            await dispatch_atomic_browser_gesture(gesture)
+    finally:
+        BROWSER_INPUT_GUARD.reset(token)
+    gesture.assert_not_called()
+    assert guard.dispatches == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_kind", ["locator", "cdp"])
+async def test_click_preparation_preserves_input_denial(monkeypatch: pytest.MonkeyPatch, target_kind: str) -> None:
+    """Click preparation returns the same typed denial from either driver path."""
+    denied = BrowserInputDeniedError("Preparation denied")
+    preparation = AsyncMock(side_effect=denied)
+    page: object
+    if target_kind == "cdp":
+
+        async def run_main(
+            _page: object,
+            _warm: object,
+            probe: Callable[[object], Awaitable[object]],
+            **_kwargs: object,
+        ) -> object:
+            return await probe(object())
+
+        monkeypatch.setattr("mindroom.browser.cdp_targeting._run_with_main_cdp", run_main)
+        monkeypatch.setattr("mindroom.browser.cdp_targeting._cdp_send", preparation)
+        page = object()
+        target = ResolvedRef(ref="e1", selector=None, backend_dom_node_id=1)
+    else:
+        locator = SimpleNamespace(count=AsyncMock(return_value=1), evaluate=preparation, click=AsyncMock())
+        page = SimpleNamespace(locator=lambda _selector: SimpleNamespace(first=locator))
+        target = ResolvedRef(ref=None, selector="#target")
+
+    with pytest.raises(BrowserInputDeniedError) as caught:
+        await dispatch_click(cast("Page", page), target, {})
+    assert caught.value is denied
+    preparation.assert_awaited_once()
 
 
 @pytest.mark.asyncio

@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 
+from mindroom.config.models import ToolConfigEntry
+from mindroom.desktop.protocol import DesktopResponse
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.models import ScriptRunState
@@ -46,6 +49,51 @@ def _node(stack: WorkflowStack, key: str) -> WorkflowNode:
     node = stack.store.get_node(stack.run_id, key)
     assert node is not None
     return node
+
+
+@pytest.mark.asyncio
+async def test_foreach_desktop_browser_failure_does_not_replay_on_resume(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A partial browser batch is indeterminate even though the wire reply is OK."""
+    stack.context.config.agents["watcher"].tools.append(
+        ToolConfigEntry(
+            name="browser",
+            overrides={
+                "default_target": "desktop",
+                "device_user_id": "@desktop:example.org",
+                "device_id": "DESKTOP",
+                "device_ed25519": "fixture-fingerprint",
+            },
+        ),
+    )
+    arguments = tool_args(
+        "browser",
+        "browser_control",
+        action="act",
+        targetId="tab",
+        request={"kind": "batch", "steps": [{"kind": "click", "ref": "#a"}, {"kind": "click", "ref": "#b"}]},
+    )
+    reply = DesktopResponse("request", "session", True, result={"status": "error", "action_outcome": "partial"})
+    status = DesktopResponse("status", "session", True, result={"stable_targeting": True})
+    request = AsyncMock(side_effect=[status, reply])
+    monkeypatch.setattr("mindroom.desktop.client.DesktopResponseRouter.request", request)
+    stack.show()  # Supply a weak-referenceable mocked Matrix client for the per-client router.
+    await stack.start()
+    await stack.submit("@0", "group", _FOREACH, {"members": ["/0:browser"]})
+
+    pattern = "may already have taken effect"
+    with pytest.raises(NodeFailed, match=pattern) as failure:
+        await stack.result("/0:browser@0", "tool", arguments)
+    assert failure.value.kind == "indeterminate"
+    assert '"action_outcome": "partial"' in str(failure.value)
+    await stack.end_attempt(ScriptRunState.FAILED)
+    await stack.resume(stack.run_id)
+    await stack.submit("@0", "group", _FOREACH, {"members": ["/0:browser"]})
+    with pytest.raises(NodeFailed, match=pattern):
+        await stack.result("/0:browser@0", "tool", arguments)
+    assert [call.args[1].parameters["browser_action"] for call in request.await_args_list] == ["status", "act"]
 
 
 @pytest.mark.asyncio

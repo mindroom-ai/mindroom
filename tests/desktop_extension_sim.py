@@ -416,6 +416,13 @@ class SimulatedChromeExtension:
             payload["agentCreated"] = tab_id in self._agent_created_tabs
         await self._uds_send({"t": "event", "method": "extension.userAttachTab", "params": [payload]})
 
+    async def trigger_user_detach_tab(self, tab_id: int) -> None:
+        """Release a debugger attachment without closing the tab or the relay."""
+        await self._rpc_detach_tab(tab_id)
+        await self._uds_send(
+            {"t": "event", "method": "chrome.debugger.onDetach", "params": [{"tabId": tab_id}, "canceled_by_user"]},
+        )
+
     async def attach_agent_popup(self, opener_tab_id: int, url: str) -> None:
         """Report a real popup using the extension's v1.2 ownership metadata."""
         assert opener_tab_id in self._agent_created_tabs
@@ -529,7 +536,12 @@ class SimulatedChromeExtension:
         self._agent_created_tabs.add(tab_id)
         self._user_kept_tabs.discard(tab_id)
         self._group_agent_tab(tab_id, window_id=1)
-        return {"tabId": tab_id, "windowId": 1, "targetInfo": await self._attach_tab_cdp(tab_id)}
+        return {
+            "tabId": tab_id,
+            "windowId": 1,
+            "targetInfo": await self._attach_tab_cdp(tab_id),
+            "agentCreated": tab_id in self._agent_created_tabs,
+        }
 
     async def _rpc_detach_tab(self, tab_id: int) -> None:
         if (cdp_sid := self._tab_to_cdp_sid.pop(tab_id, None)) is not None:

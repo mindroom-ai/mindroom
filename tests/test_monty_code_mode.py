@@ -13,7 +13,7 @@ from copy import deepcopy
 from dataclasses import replace
 from functools import partial, wraps
 from typing import TYPE_CHECKING, Annotated
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
@@ -35,6 +35,7 @@ from mindroom.config.models import ToolConfigEntry
 from mindroom.config.triggers import GitHubEventSourceConfig
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, resolve_runtime_paths
 from mindroom.custom_tools import code_mode
+from mindroom.custom_tools.browser import BrowserTools
 from mindroom.custom_tools.code_mode import _SESSION, CodeModeTools
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.triggers import TriggersTools
@@ -42,6 +43,7 @@ from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.lifecycle import child_run_context, child_tool_runtime_context, start_child_turn
 from mindroom.delegation.state import DelegationChild, SubagentPersona
 from mindroom.desktop.client import DesktopRequestError
+from mindroom.desktop.protocol import DesktopResponse
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.request_messages import build_resume_request
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, hook
@@ -1441,6 +1443,45 @@ async def _matrix_runtime(tmp_path: Path, config: Config, agent_name: str) -> To
         conversation_reader=make_conversation_reader_mock(),
         relations=make_relation_lookup(),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_batch_marks_interrupted_desktop_browser_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Esc is a failed Monty batch row, not a successful browser tool response."""
+    config = Config.model_validate({"agents": {"code": {"display_name": "Code", "tools": ["code_mode"]}}})
+    runtime = await _matrix_runtime(tmp_path, config, "code")
+    monkeypatch.setattr(runtime.client, "add_to_device_callback", Mock())
+    browser = BrowserTools(
+        runtime.runtime_paths,
+        default_target="desktop",
+        device_user_id="@desktop:example.org",
+        device_id="DESKTOP",
+        device_ed25519="fixture-fingerprint",
+    )
+    reply = DesktopResponse(
+        "request",
+        "session",
+        False,
+        error="Interrupted by Esc.",
+        result={"interrupted_by_user": True, "requires_requery": True, "action_outcome": "not_sent"},
+    )
+    request = AsyncMock(return_value=reply)
+    monkeypatch.setattr("mindroom.desktop.client.DesktopResponseRouter.request", request)
+    with tool_runtime_context(runtime):
+        result = await _script_result(
+            "row = batch([('browser', 'browser_control', {'action': 'start'})])[0]\n"
+            "print(row.get('error', 'no failure'))\n"
+            "row['ok']",
+            runtime,
+            adapt_toolkit(browser, key="browser"),
+        )
+    assert "Result: False" in result, result
+    assert "Interrupted by Esc." in result
+    assert '"action_outcome": "not_sent"' in result
+    assert '"requires_requery": true' in result
+    request.assert_awaited_once()
+    assert request.await_args.args[1].parameters["browser_action"] == "start"
 
 
 @pytest.mark.asyncio

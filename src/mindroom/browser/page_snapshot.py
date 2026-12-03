@@ -25,6 +25,7 @@ from mindroom.browser.browser_snapshot_models import (
 from mindroom.browser.browser_state_diff import SnapshotBaseline, compute_snapshot_diff
 from mindroom.browser.cdp_session import WarmCDPSession, is_session_detach_error
 from mindroom.browser.cdp_targeting import ResolvedRef, cdp_screenshot, cdp_set_input_files
+from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, check_browser_input, dispatch_browser_input
 
 if TYPE_CHECKING:
     import weakref
@@ -75,6 +76,7 @@ class UploadSource(Protocol):
 
 INTERRUPTED_TASK_DRAIN_SECONDS = 0.5
 _DIALOG_TEARDOWN_TIMEOUT_SECONDS = 1.0
+# Keep dialog helpers and parked actions alive until their done callback consumes any failure.
 _PARKED_DIALOG_TASKS: set[asyncio.Task[Any]] = set()
 
 
@@ -85,6 +87,7 @@ class PendingDialog:
     accept: bool
     prompt_text: str | None
     deadline: float | None
+    may_answer: Callable[[], bool] | None = None
 
 
 @dataclass(slots=True)
@@ -157,7 +160,7 @@ def _suppress_task_exc(task: asyncio.Task[Any]) -> None:
 def _track_parked_task(task: asyncio.Task[Any], *, cancel: bool = False) -> None:
     _PARKED_DIALOG_TASKS.add(task)
     task.add_done_callback(_suppress_task_exc)
-    if cancel and not task.done():
+    if cancel and not task.cancelling():
         task.cancel()
 
 
@@ -253,13 +256,14 @@ async def resolve_active_dialog(
     if active is None:
         msg = "No active JavaScript dialog on this tab."
         raise ValueError(msg)
+    check_browser_input()
     interrupted_task = _detach_active_dialog(tab, active)
     try:
         if accept:
             resolved_prompt = prompt_text if prompt_text is not None else active.staged_prompt_text
-            await (active.dialog.accept(resolved_prompt) if resolved_prompt is not None else active.dialog.accept())
+            await dispatch_browser_input(active.dialog.accept, *(() if resolved_prompt is None else (resolved_prompt,)))
         else:
-            await active.dialog.dismiss()
+            await dispatch_browser_input(active.dialog.dismiss)
     finally:
         await _drain_interrupted_task(interrupted_task, tab=tab)
     return active
@@ -278,19 +282,21 @@ async def run_interruptible_by_dialog[T](
     dialog_wait: asyncio.Task[bool] = asyncio.create_task(tab.dialog_opened_event.wait())
     try:
         done, _ = await asyncio.wait({action_task, dialog_wait}, return_when=asyncio.FIRST_COMPLETED)
+        dialog_wait.cancel()
+        # Return cancellation of the waiter as data, but let owner cancellation stop the input task.
+        await asyncio.gather(dialog_wait, return_exceptions=True)
     except BaseException:
         dialog_wait.cancel()
         action_task.cancel()
         with suppress(asyncio.CancelledError, Exception):
             await asyncio.gather(dialog_wait, action_task, return_exceptions=True)
         raise
-    dialog_wait.cancel()
-    with suppress(asyncio.CancelledError):
-        await dialog_wait
     if action_task in done:
         return action_task.result(), tab.active_dialog
-    _track_parked_task(action_task)
     if (active := tab.active_dialog) is not None:
+        if (guard := BROWSER_INPUT_GUARD.get()) is not None:
+            guard.park(action_task)
+        _track_parked_task(action_task)
         active.interrupted_task = action_task
         return None, active
     return await action_task, tab.active_dialog
@@ -304,19 +310,22 @@ async def dismiss_dialog_best_effort(dialog: Any) -> None:  # noqa: ANN401 - Pla
 
 async def close_tab_page(tab: BrowserTabState) -> None:
     """Dismiss any active dialog on an explicitly closed tab, close its warm CDP session, and close the page."""
+    check_browser_input()
     active = clear_active_dialog(tab, cancel_interrupted=True)
     if active is not None and not _page_closed(tab.page):
-        await dismiss_dialog_best_effort(active.dialog)
+        with suppress(Exception):
+            async with asyncio.timeout(_DIALOG_TEARDOWN_TIMEOUT_SECONDS):
+                await dispatch_browser_input(active.dialog.dismiss)
     await tab.cdp_session.close(fast=True)
-    await tab.page.close()
+    await dispatch_browser_input(tab.page.close)
 
 
-async def close_tabs_for_teardown(tabs: Iterable[BrowserTabState], *, dismiss_owned_dialogs: bool = True) -> None:
-    """Clear per-tab state, only dismissing dialogs when ownership is authoritative."""
+async def close_tabs_for_teardown(tabs: Iterable[BrowserTabState]) -> None:
+    """Safely close per-tab dialogs and warm CDP sessions during browser/profile teardown."""
 
     async def _teardown_one(tab: BrowserTabState) -> None:
         active = clear_active_dialog(tab, cancel_interrupted=True)
-        if active is not None and not (dismiss_owned_dialogs and tab.owns_tab):
+        if active is not None and not tab.owns_tab:
             # Leave the dialog open and do not block waiting on cdp.detach().
             tab.cdp_session.schedule_close(fast=True)
             return
@@ -769,7 +778,7 @@ async def capture_screenshot(
     resolved_type: Literal["png", "jpeg"] = "jpeg" if image_type == "jpeg" else "png"
     target = resolve_ref(tab, element or ref)
     if target is None:
-        image_bytes = await tab.page.screenshot(type=resolved_type, full_page=full_page)
+        image_bytes = await dispatch_browser_input(tab.page.screenshot, type=resolved_type, full_page=full_page)
         display_target: str | None = None
     elif target.needs_cdp_targeting:
         image_bytes = await cdp_screenshot(tab.page, target, image_type=resolved_type, warm_cdp=tab.cdp_session)
@@ -778,7 +787,10 @@ async def capture_screenshot(
         msg = f"ref {target.ref!r} is not targetable (missing DOM node and CSS selector)"
         raise ValueError(msg)
     else:
-        image_bytes = await tab.page.locator(target.selector).first.screenshot(type=resolved_type)
+        image_bytes = await dispatch_browser_input(
+            tab.page.locator(target.selector).first.screenshot,
+            type=resolved_type,
+        )
         display_target = target.selector
     if max_width is not None:
         image_bytes = await asyncio.to_thread(
@@ -794,7 +806,7 @@ async def capture_screenshot(
 async def capture_pdf(tab: BrowserTabState) -> bytes:
     """Render one bound tab as PDF bytes."""
     _require_no_active_dialog(tab, "render a PDF")
-    return await tab.page.pdf()
+    return await dispatch_browser_input(tab.page.pdf)
 
 
 def copy_within_limit(source: BinaryIO, output: BinaryIO, max_bytes: int) -> int:
@@ -843,7 +855,9 @@ async def attach_staged_upload(
     is_closing: Callable[[], bool],
     target: ResolvedRef | None = None,
 ) -> None:
-    """Apply staged paths to a file input and retain staging until tab/session teardown."""
+    """Attach staged files; keep guarded staging only if the file-setting call might have run."""
+    guard = BROWSER_INPUT_GUARD.get()
+    before_dispatches = guard.dispatches if guard is not None else 0
     try:
         _require_no_active_dialog(tab, "upload files")
         if target is not None and target.needs_cdp_targeting:
@@ -854,16 +868,14 @@ async def attach_staged_upload(
                 ref_label = target.ref if target is not None else selector
                 msg = f"ref {ref_label!r} is not targetable (missing DOM node and CSS selector)"
                 raise ValueError(msg)
-            await tab.page.locator(resolved_selector).first.set_input_files(
-                staged_paths,
-                timeout=timeout_ms or DEFAULT_TIMEOUT_MS,
-            )
+            set_files = tab.page.locator(resolved_selector).first.set_input_files
+            await dispatch_browser_input(set_files, staged_paths, timeout=timeout_ms or DEFAULT_TIMEOUT_MS)
     finally:
-        if is_closing() or tab.page.is_closed():
-            staging.cleanup()
-        else:
+        if (guard is None or guard.dispatches != before_dispatches) and not is_closing() and not tab.page.is_closed():
             tab.upload_staging.append(staging)
             tab.upload_staged_bytes += staged_bytes
+        else:
+            staging.cleanup()
 
 
 __all__ = [

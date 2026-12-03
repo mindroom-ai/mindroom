@@ -11952,6 +11952,16 @@ See [`browser`](https://docs.mindroom.chat/tools/web-scraping-and-browser/#brows
 To allow loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) in the [desktop browser network checks](#security-model) without also allowing other private destinations, turn on **Allow localhost and loopback sites** in **Settings → This Mac → Browser Control** or set `browser.allow_loopback: true` in the desktop native config and restart the desktop bridge.
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
 
+For independent browser calls in a parallel tool batch, list tabs first with `browser_read(action="tabs", target="desktop")`, then pass a different explicit `targetId` to each call.
+In extension mode, tabs attach lazily. A tab keeps its listed `targetId` when Playwright confirms its Chrome identity; a page that cannot be verified in the current connection cannot receive input.
+A compatible helper queues explicit reads of the same tab in arrival order; for example, you can submit a snapshot and screenshot together, but the helper runs them one at a time.
+Wait for each reply before sending input on that tab, including actions that use snapshot refs. Run tab or browser lifecycle commands, resize, evaluate, and native desktop actions separately.
+If the provider does not advertise `parallel_explicit_targets: true`, send browser calls one at a time or update the helper.
+When calls run one at a time, a successful `navigate` or non-closing `act` makes its still-open tab the default. After a failure, a tab closure, or overlapping calls, do not assume which tab is the default: pass a `targetId` verified in the tab list, or explicitly `focus` the intended still-open tab before omitting `targetId`.
+If physical `Esc` interrupts a browser action, wait for the interrupted calls to return and take a fresh browser snapshot before resuming (or list tabs if no tab is open); a browser-side effect may already have happened, so do not retry it automatically.
+Esc also blocks further input during browser startup or tab setup, but lets the helper settle that setup within its existing browser timeout.
+A pre-armed JavaScript dialog answer only runs under the same live control grant. Revoke and Stop Access invalidate the answer, as does physical Esc during active control. If the tab stays open, you can handle the dialog yourself.
+
 ## Security Model
 
 - **Control is local**: Applications are observe-only until a person at the computer grants a control lease in the macOS app's **Computer access** section or the local terminal, or turns on [full control](#full-control) in the macOS app.
@@ -11981,7 +11991,10 @@ For app-level control of the browser window, or for Safari and other browsers, a
 Enabling the browser extension grants access to every attachable tab and the signed-in state of the connected profile, not one tab or origin.
 In extension mode, `tabs` lists open tabs without attaching the debugger, while tab-level reads such as `snapshot` and `screenshot` attach `chrome.debugger` on demand to the tab identified by its `targetId`.
 An agent does not need you to attach an eligible tab first.
-Mutating browser actions (`browser_control`) require an active local control lease, and pausing in the extension toolbar popup or disconnecting the browser session detaches all debugger sessions immediately.
+Mutating browser actions (`browser_control`) require an active local control lease.
+**Pause** in the extension toolbar suspends new debugger attachments.
+**Disconnect** in the desktop app begins browser-session teardown, but pending browser work can delay detachment.
+A timeout in the desktop app does not confirm that detachment has completed.
 
 MindRoom validates the URLs explicitly passed to `open` and `navigate` regardless of tab ownership. The default policy blocks private-network and loopback destinations. Allowing private networks on the bridge does not enable loopback; `browser.allow_loopback` governs that separately.
 In **Browser extension** and **Local CDP** modes, MindRoom also applies that policy to intercepted HTTP requests and WebSocket connections in agent-owned tabs.
@@ -12152,7 +12165,9 @@ Adding a rule matching `run_desktop_shell` adds a chat confirmation before a she
   Use the native helper's `upsert_controller` and `remove_controller` actions (used by MindRoom Chat) to add or remove controllers while keeping existing saved access intact. Run `mindroom desktop setup` (or the legacy macOS menu bar app) to re-pair or rotate an existing controller in place, or to replace a single-controller setup; when multiple controllers are configured, adding another agent requires `upsert_controller` or MindRoom Chat.
 - **Identity mismatch**: A device ID or Ed25519 mismatch is a hard failure; treat it as a rotation or possible substitution and do not bypass it.
 - **Stop**: `Ctrl+C` in the terminal or **Stop Access** in the macOS app stops the bridge and its shell commands.
-  An app or browser action already in progress can still finish, so observe local state before retrying it.
+  **Stop Access** blocks fresh browser input at the driver handoff, including follow-up input in an action paused at a JavaScript dialog. **Revoke** also blocks new input under the revoked grant; re-granting control does not resume that action.
+  If browser startup or tab setup is already in progress, the helper lets it finish or reach its existing browser timeout, then cleans up before reporting that access has stopped.
+  An app action or browser input already handed off can still take effect. If the outcome is unknown, observe local state before deciding what to do next; do not retry automatically.
 - **Stronger isolation**: Run the bridge in a dedicated operating-system account and expose only a non-sensitive desktop session.
 
 ### `!desktop`
@@ -13999,11 +14014,15 @@ Call `browser_read(action="help")` or `browser_read(action="actions")` to list t
 On both targets, `snapshot()` returns `ai` or `aria` format with a full element ref list by default (pass `diff=True` for a compact incremental diff against the previous snapshot) that later `act()` and `screenshot()` calls can use, and `tabs()` returns stable `targetId` handles for tab-bound actions (`snapshot`, `screenshot`, `console`, `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act`).
 `act()` takes `request.kind` set to `click`, `type`, `press`, `hover`, `drag`, `select`, `fill`, `scroll`, `resize`, `wait`, `evaluate`, `batch`, or `close`.
 `scroll` accepts `direction` (`up`, `down`, `left`, or `right`), optional `pages` (default `1`, up to `10`), and an optional container `ref` (scrolling the nearest scrollable ancestor when needed).
-`batch` runs up to 10 pre-validated steps (`click`, `fill`, `type`, `press`, `select`, `scroll`, `wait`, `hover`) in one tool call and stops on the first error with partial progress and a fresh snapshot.
+`batch` runs up to 10 pre-validated steps (`click`, `fill`, `type`, `press`, `select`, `scroll`, `wait`, `hover`) in one tool call and stops on the first error. Host batch failures include partial progress and a recovery snapshot when available.
+Desktop batch execution failures report progress when available, without including a recovery snapshot in the tool error. Do not retry the batch automatically, even when the failed step did not send input: earlier steps may have taken effect.
+Use a separate `browser_read(action="snapshot", target="desktop", diff=False)` with the original `targetId` to get current refs. If you omitted the ID or cannot verify the original tab, list tabs or stop rather than using the active tab by default.
+When an updated helper captures a recovery snapshot for a failed batch, the next snapshot of that tab returns a full baseline even with `diff=True`. This separate read shows later state, not a record of what happened at the time of failure.
 `open`, `navigate`, and interactive `act` calls default to `observation="snapshot"`, settling the page and returning `snapshot`, `refCount`, `url`, `title`, `diff`, and `revision` in the same tool response — full snapshots on `open` and `navigate`, and compact incremental diffs on `act` (pass `observation="none"` to omit; `evaluate` and `close` default to `observation="none"`, and `evaluate` still accepts explicit `observation="snapshot"`).
 On `target="desktop"`, `open` creates new tabs in the background by default without stealing active tab or window focus; pass `focus=True` on `open` (or call `action="focus"`) to bring a tab to the foreground.
-When a ref-based `act` fails because a ref is stale, missing, or detached, MindRoom refreshes the page snapshot and attaches the current refs directly to the error so the agent can recover on the next call.
-When a JavaScript dialog (`alert`, `confirm`, `prompt`, or `beforeunload`) opens, MindRoom returns immediately with the dialog details and synthetic snapshot refs so you can answer it via `act()` (`click`, `fill`/`type`, or `press` `Enter`/`Escape`) or `browser_control(action="dialog")` (which also pre-arms the next dialog when none is open). Pass `timeoutMs` to expire the arm; a later dialog waits for an explicit answer.
+On the host target, a ref-based `act` that fails because a ref is stale, missing, or detached can include a refreshed snapshot in the error. For stale refs in a failed desktop batch, use the separate read above.
+When a JavaScript dialog (`alert`, `confirm`, `prompt`, or `beforeunload`) opens, MindRoom returns immediately with the dialog details and synthetic snapshot refs so you can answer it via `act()` (`click`, `fill`/`type`, or `press` `Enter`/`Escape`) or `browser_control(action="dialog")` (which also pre-arms the next dialog when none is open).
+Pass `timeoutMs` to expire the arm; a later dialog waits for an explicit answer.
 Form interactions automatically handle controlled inputs, `contenteditable` editors, visually hidden checkboxes and radios, and open `<select>` menus.
 A host-target call that has not finished after 120 seconds fails with an error and the reply continues, but work it already sent to the page, such as a running script or a pending upload, may keep going.
 After such a failure, check the tab with `tabs()`: close it with `close()` if it is marked unresponsive, and otherwise take a new `snapshot()` before acting on it again.

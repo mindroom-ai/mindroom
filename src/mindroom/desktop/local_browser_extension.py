@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections import deque
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
+from mindroom.browser.cdp_session import detach_cdp_session
+from mindroom.browser.input_authority import check_browser_input, mark_browser_dispatch
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub, ExtensionRPCError
 from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from playwright.async_api import Page
 
@@ -32,22 +34,23 @@ class ExtensionBrowserController:
         *,
         extension_hub: BrowserExtensionHub | None = None,
         call_timeout_seconds: float = 90.0,
+        is_closing: Callable[[], bool] = lambda: False,
     ) -> None:
         self._registry = registry
         self._hub = extension_hub
         self._owns_hub = False
         self._call_timeout_seconds = call_timeout_seconds
+        self._is_closing = is_closing
         self.relay: ExtensionCDPRelay | None = None
         self.user_disconnected = False
 
         self.unattached_tab_ids: dict[str, int] = {}
         self._chrome_tab_to_target_id: dict[int, str] = {}
         self._target_id_to_chrome_tab: dict[str, int] = {}
+        # Keep a detached Page's old proof until it dies, so it cannot bind to a successor.
+        self._page_bindings: WeakKeyDictionary[Page, tuple[str, str, str]] = WeakKeyDictionary()
+        self._page_ready: dict[int, asyncio.Event] = {}
         self._target_ownership: dict[str, bool] = {}
-        self._pending_attached_chrome_tabs: deque[tuple[int, bool | None]] = deque()
-        self._attach_lock = asyncio.Lock()
-        self._pending_bind_chrome_tab_id: int | None = None
-        self._pending_page_future: asyncio.Future[Page] | None = None
 
     @property
     def hub(self) -> BrowserExtensionHub | None:
@@ -60,7 +63,7 @@ class ExtensionBrowserController:
 
     def is_relay_for_active_peer(self) -> bool:
         """Return whether the running relay is still bound to the hub's active extension peer."""
-        return (
+        return not self._is_closing() and (
             self.relay is not None
             and self.relay.peer.connected
             and (self._hub is None or self._hub.active_peer is self.relay.peer)
@@ -82,7 +85,7 @@ class ExtensionBrowserController:
                 msg = f"Failed to start browser extension relay hub: {exc}"
                 raise PlaywrightBrowserError(msg) from exc
         peer = self._hub.active_peer
-        if peer is None:
+        if peer is None or not peer.connected:
             msg = (
                 "MindRoom Browser Control extension is not connected. "
                 "Run `mindroom desktop install-browser-extension`, load the unpacked extension in your browser, "
@@ -96,13 +99,19 @@ class ExtensionBrowserController:
             )
             raise PlaywrightBrowserError(msg)
 
+        async with peer.relay_retirement:
+            # Retire only the previous relay on this connection, then recheck the pinned request.
+            if self._hub.active_peer is not peer or not peer.connected or peer.paused:
+                msg = "Browser extension is no longer available for setup."
+                raise PlaywrightBrowserError(msg)
+            check_browser_input()
+
         relay = ExtensionCDPRelay(
             self._hub,
             peer,
             rpc_timeout_seconds=self._call_timeout_seconds,
-            on_before_attach_event=self._on_before_attach_event,
-            on_tab_detached=self._on_tab_detached,
-            on_tab_removed=self._on_tab_removed,
+            on_tab_detached=lambda tab, _: self._drop_tab(relay, tab, retire=False),
+            on_tab_removed=lambda tab: self._drop_tab(relay, tab),
             on_peer_disconnect=lambda: on_relay_invalidated(relay),
         )
         try:
@@ -112,9 +121,6 @@ class ExtensionBrowserController:
             raise PlaywrightBrowserError(msg) from exc
         self.relay = relay
         return ws_url
-
-    def _on_before_attach_event(self, chrome_tab_id: int, owned: bool | None) -> None:
-        self._pending_attached_chrome_tabs.append((chrome_tab_id, owned))
 
     def _target_id_for_chrome_tab(self, chrome_tab_id: int) -> str:
         peer = self.relay.peer if self.relay is not None else self._hub.active_peer if self._hub is not None else None
@@ -144,94 +150,150 @@ class ExtensionBrowserController:
         """Return whether Chrome has confirmed ownership for this target."""
         return target_id in self._target_ownership
 
-    def bind_new_page(self, page: Page, *, attach_dialog_handler: bool) -> str:
-        """Register one newly attached Playwright ``Page`` while preserving any pre-assigned ``targetId``."""
-        if any(tab.page is page for tab in self._registry.tabs.values()):
-            return self._registry.register(page, attach_dialog_handler=attach_dialog_handler)
-        chrome_tab_id, owned = (
-            self._pending_attached_chrome_tabs.popleft() if self._pending_attached_chrome_tabs else (None, None)
+    def is_bound(self, target_id: str, page: Page) -> bool:
+        """Check cached proof against the live relay without another browser round trip."""
+        relay = self.relay
+        binding = self._page_bindings.get(page)
+        return (
+            relay is not None
+            and self.is_relay_for_active_peer()
+            and not page.is_closed()
+            and binding is not None
+            and binding[0] == target_id
+            and (tab := self._registry.tabs.get(target_id)) is not None
+            and tab.page is page
+            and (chrome_tab_id := self._target_id_to_chrome_tab.get(target_id)) is not None
+            and relay.tab_for_page_identity(binding[1], binding[2]) == chrome_tab_id
         )
-        target_id = None
-        if chrome_tab_id is not None:
-            existing_tid = self._chrome_tab_to_target_id.get(chrome_tab_id)
-            if owned is None and existing_tid is not None:
-                owned = self._target_ownership.get(existing_tid)
-            if (
-                existing_tid is not None
-                and existing_tid in self.unattached_tab_ids
-                and existing_tid not in self._registry.retired_target_ids
-            ):
-                target_id = existing_tid
-            else:
-                target_id = self._target_id_for_chrome_tab(chrome_tab_id)
-            if existing_tid is not None:
-                self.unattached_tab_ids.pop(existing_tid, None)
-                if existing_tid != target_id:
-                    self._target_id_to_chrome_tab.pop(existing_tid, None)
-                    self._target_ownership.pop(existing_tid, None)
-                    self._registry.remove(existing_tid)
-            self._chrome_tab_to_target_id[chrome_tab_id] = target_id
-            self._target_id_to_chrome_tab[target_id] = chrome_tab_id
-            if owned is not None:
-                self._target_ownership[target_id] = owned
-        effective_owned = attach_dialog_handler or owned is True
-        target_id = self._registry.register(page, attach_dialog_handler=effective_owned, target_id=target_id)
+
+    async def bind_new_page(
+        self,
+        page: Page,
+        relay: ExtensionCDPRelay,
+        *,
+        expected_target_id: str | None = None,
+    ) -> str | None:
+        """Register a Page only after its page-scoped CDP session proves the current attachment."""
+        if self.relay is not relay or not self.is_relay_for_active_peer() or page.is_closed():
+            return None
+        if (binding := self._page_bindings.get(page)) is not None:
+            return binding[0] if self.is_bound(binding[0], page) else None
+        try:
+            async with asyncio.timeout(min(self._call_timeout_seconds, _EXTENSION_ATTACH_PAGE_TIMEOUT_SECONDS)):
+                cdp = await page.context.new_cdp_session(page)
+                try:
+                    info = await cdp.send("Target.getTargetInfo")
+                finally:
+                    await detach_cdp_session(cdp, fast=True)
+        except Exception:
+            return None  # Closed, detached or otherwise not a verified extension page.
+        raw_target = info.get("targetInfo")
+        cdp_target = raw_target.get("targetId") if isinstance(raw_target, dict) else None
+        attachment_id = info.get("mindroomAttachmentId")
         if (
-            self._pending_page_future is not None
-            and not self._pending_page_future.done()
-            and (self._pending_bind_chrome_tab_id is None or chrome_tab_id == self._pending_bind_chrome_tab_id)
+            self.relay is not relay
+            or not self.is_relay_for_active_peer()
+            or page.is_closed()
+            or not isinstance(cdp_target, str)
+            or not isinstance(attachment_id, str)
+            or (chrome_tab_id := relay.tab_for_page_identity(cdp_target, attachment_id)) is None
+            or (expected_target_id is not None and self.unattached_tab_ids.get(expected_target_id) != chrome_tab_id)
         ):
-            self._pending_page_future.set_result(page)
+            return None
+        existing_id = self._chrome_tab_to_target_id.get(chrome_tab_id)
+        if page in self._page_bindings or existing_id in self._registry.tabs:
+            return existing_id if existing_id is not None and self.is_bound(existing_id, page) else None
+        target_id = self._remember_unattached_tab(chrome_tab_id)
+        if (owned := relay.tab_ownership(chrome_tab_id)) is not None:
+            self._target_ownership[target_id] = owned
+        self._registry.register(page, attach_dialog_handler=self.is_target_owned(target_id), target_id=target_id)
+        self.unattached_tab_ids.pop(target_id, None)
+        self._page_bindings[page] = (target_id, cdp_target, attachment_id)
+        page.on("close", lambda _=None: self._on_bound_page_closed(relay, chrome_tab_id, target_id, page))
+        if (ready := self._page_ready.get(chrome_tab_id)) is not None:
+            ready.set()
         return target_id
 
-    async def ensure_target_attached(self, target_id: str) -> None:
-        """Lazily attach the Chrome debugger if ``target_id`` refers to a known unattached tab."""
+    async def ensure_target_attached(  # noqa: C901 - one scoped attach and Page-proof waiter
+        self,
+        target_id: str,
+        *,
+        live_pages: Callable[[], Iterable[Page]],
+    ) -> None:
+        """Attach once per Chrome tab and wait for that tab's verified Page, not just the next callback."""
         if target_id in self._registry.tabs or target_id in self._registry.retired_target_ids:
             return
         if target_id not in self.unattached_tab_ids:
-            # Recover the mapping on the first targeted action after a relay restart.
-            await self.list_tabs()
-        async with self._attach_lock:
-            if target_id in self._registry.tabs:
-                self.unattached_tab_ids.pop(target_id, None)
-                return
-            chrome_tab_id = self.unattached_tab_ids.get(target_id)
-            if chrome_tab_id is None or target_id in self._registry.retired_target_ids:
-                return
-            if self.relay is None:
-                msg = "Browser extension relay is not connected."
-                raise PlaywrightBrowserError(msg)
-
-            loop = asyncio.get_running_loop()
-            page_future: asyncio.Future[Page] = loop.create_future()
-            self._pending_bind_chrome_tab_id = chrome_tab_id
-            self._pending_page_future = page_future
-            try:
-                try:
-                    await self.relay.attach_tab(chrome_tab_id)
-                except ExtensionRPCError as exc:
-                    raise PlaywrightBrowserError(str(exc)) from exc
-                if target_id not in self._registry.tabs:
-                    await asyncio.wait_for(
-                        page_future,
-                        timeout=min(self._call_timeout_seconds, _EXTENSION_ATTACH_PAGE_TIMEOUT_SECONDS),
-                    )
-            except TimeoutError as exc:
-                msg = f"Timed out waiting for browser extension tab {target_id!r} to attach."
-                raise PlaywrightBrowserError(msg) from exc
-            finally:
-                self._pending_bind_chrome_tab_id = None
-                self._pending_page_future = None
-
-    async def activate_tab(self, target_id: str) -> None:
-        """Activate the underlying Chrome tab and window for ``target_id`` when attached."""
-        chrome_tab_id = self._target_id_to_chrome_tab.get(target_id)
-        if chrome_tab_id is None or self.relay is None:
+            await self.list_tabs()  # Recover a stable ID from the current Chrome catalogue.
+        chrome_tab_id = self.unattached_tab_ids.get(target_id)
+        if chrome_tab_id is None:
             return
+        relay = self.relay
+        if relay is None:
+            msg = "Browser extension relay is not connected."
+            raise PlaywrightBrowserError(msg)
+
+        def before_send() -> None:
+            if (
+                self.relay is not relay
+                or self.unattached_tab_ids.get(target_id) != chrome_tab_id
+                or target_id in self._registry.retired_target_ids
+            ):
+                msg = f"Browser extension tab {target_id!r} is no longer available to attach."
+                raise PlaywrightBrowserError(msg)
+            check_browser_input()
+
+        ready = self._page_ready.get(chrome_tab_id)
         try:
-            await self.relay.activate_tab(chrome_tab_id)
-        except ExtensionRPCError as exc:
-            raise PlaywrightBrowserError(str(exc)) from exc
+            if ready is not None:
+                await ready.wait()
+            else:
+                ready = self._page_ready[chrome_tab_id] = asyncio.Event()
+                try:
+                    announced = relay.has_announced_page(chrome_tab_id)
+                    if not announced:
+                        await relay.attach_tab(chrome_tab_id, before_send=before_send)
+                    async with asyncio.timeout(min(self._call_timeout_seconds, _EXTENSION_ATTACH_PAGE_TIMEOUT_SECONDS)):
+                        if announced:
+                            await self._recover_page(relay, target_id, live_pages())
+                        await ready.wait()
+                finally:
+                    if self._page_ready.get(chrome_tab_id) is ready:
+                        self._page_ready.pop(chrome_tab_id)
+                    ready.set()
+        except (ExtensionRPCError, TimeoutError) as exc:
+            msg = (
+                f"Timed out waiting for browser extension tab {target_id!r} to attach."
+                if isinstance(exc, TimeoutError)
+                else str(exc)
+            )
+            raise PlaywrightBrowserError(msg) from exc
+        tab = self._registry.tabs.get(target_id)
+        if self.relay is not relay or tab is None or not self.is_bound(target_id, tab.page):
+            msg = f"Browser extension tab {target_id!r} closed or detached before page initialization."
+            raise PlaywrightBrowserError(msg)
+
+    async def _recover_page(self, relay: ExtensionCDPRelay, target_id: str, pages: Iterable[Page]) -> None:
+        # A fresh request can recover a missed proof, without reattaching or replaying input.
+        for page in pages:
+            if await self.bind_new_page(page, relay, expected_target_id=target_id) == target_id:
+                return
+
+    async def activate_tab(self, target_id: str, page: Page) -> None:
+        """Activate the verified Chrome tab and its window."""
+        relay = self.relay
+        chrome_tab_id = self._target_id_to_chrome_tab.get(target_id)
+        if relay is None or chrome_tab_id is None:
+            msg = f"Browser extension tab {target_id!r} is no longer attached."
+            raise PlaywrightBrowserError(msg)
+
+        def before_send() -> None:
+            if self.relay is not relay or not self.is_bound(target_id, page):
+                msg = f"Browser extension tab {target_id!r} is no longer attached."
+                raise PlaywrightBrowserError(msg)
+            mark_browser_dispatch()
+
+        await relay.activate_tab(chrome_tab_id, before_send=before_send)
 
     async def close_tab(self, target_id: str, *, on_page_closed: Callable[[Page], None]) -> bool:
         """Close an attached or unattached tab via Chrome, refreshing the catalog after reconnect."""
@@ -241,19 +303,28 @@ class ExtensionBrowserController:
             await self.list_tabs()
         relay = self.relay
         chrome_tab_id = self._target_id_to_chrome_tab.get(target_id)
-        if chrome_tab_id is None or target_id in self._registry.retired_target_ids or relay is None:
+        if relay is None or chrome_tab_id is None or target_id in self._registry.retired_target_ids:
             return False
+
+        def before_send() -> None:
+            if (
+                self.relay is not relay
+                or self._target_id_to_chrome_tab.get(target_id) != chrome_tab_id
+                or target_id in self._registry.retired_target_ids
+            ):
+                msg = f"Browser extension tab {target_id!r} is no longer available to close."
+                raise PlaywrightBrowserError(msg)
+            mark_browser_dispatch()
+
         # The extension's onRemoved event can clear the registry before the RPC returns.
         tab = self._registry.tabs.get(target_id)
-        try:
-            await relay.remove_tab(chrome_tab_id)
-        except ExtensionRPCError as exc:
-            raise PlaywrightBrowserError(str(exc)) from exc
+        await relay.remove_tab(chrome_tab_id, before_send=before_send)
         if tab is not None:
             on_page_closed(tab.page)
         if relay is self.relay:
-            self._on_tab_removed(chrome_tab_id)
+            self._drop_tab(relay, chrome_tab_id)
         else:
+            # Retire the confirmed close, even if an external disconnect cleared the old mapping first.
             self._registry.remove(target_id)
         return True
 
@@ -271,24 +342,34 @@ class ExtensionBrowserController:
         self.unattached_tab_ids[target_id] = chrome_tab_id
         return target_id
 
-    def _prune_missing_tabs(self, known_tabs: dict[int, str], seen_chrome_ids: set[int]) -> None:
+    def _prune_missing_tabs(
+        self,
+        relay: ExtensionCDPRelay,
+        known_tabs: dict[int, str],
+        seen_chrome_ids: set[int],
+    ) -> None:
         for chrome_tab_id, target_id in known_tabs.items():
             if chrome_tab_id not in seen_chrome_ids and self._chrome_tab_to_target_id.get(chrome_tab_id) == target_id:
-                self._on_tab_removed(chrome_tab_id)
+                self._drop_tab(relay, chrome_tab_id)
 
     def _catalogue_target(self, tab_id: int, *, attachable: bool, owned: bool) -> str | None:
         target_id = self._chrome_tab_to_target_id.get(tab_id)
-        if attachable and target_id not in self._registry.tabs:
+        if target_id not in self._registry.tabs:
+            if not attachable:
+                if target_id is not None:
+                    self.unattached_tab_ids.pop(target_id, None)
+                return None
             target_id = self._remember_unattached_tab(tab_id)
-        if target_id is not None:
-            self._target_ownership[target_id] = owned
+        self._target_ownership[target_id] = owned
+        if (tab := self._registry.tabs.get(target_id)) is not None:
+            tab.owns_tab = owned
         return target_id
 
     async def list_tabs(self) -> list[dict[str, Any]]:
         """List attached Playwright tabs alongside attachable unattached extension tabs."""
+        relay = self.relay
         bound_tabs = await self._registry.list_tabs()
         bound_by_id = {str(entry["targetId"]): entry for entry in bound_tabs}
-        relay = self.relay
         if relay is None:
             return [{**entry, "active": False, "attached": True, "owned": False} for entry in bound_tabs]
 
@@ -309,7 +390,7 @@ class ExtensionBrowserController:
             if isinstance(tab_id, bool) or not isinstance(tab_id, int):
                 continue
             seen_chrome_ids.add(tab_id)
-            owned = bool(raw.get("agentCreated", False))
+            owned = raw.get("agentCreated") is True
             # Per-tab active means browser foreground, not the agent's activeTargetId.
             active = bool(raw.get("active", False))
             attachable = bool(raw.get("attachable", False))
@@ -332,7 +413,7 @@ class ExtensionBrowserController:
                     },
                 )
 
-        self._prune_missing_tabs(known_tabs, seen_chrome_ids)
+        self._prune_missing_tabs(relay, known_tabs, seen_chrome_ids)
 
         combined.extend(
             {**entry, "active": False, "attached": True, "owned": False}
@@ -341,60 +422,46 @@ class ExtensionBrowserController:
         )
         return combined
 
-    def _drop_pending_attach(self, chrome_tab_id: int) -> None:
-        self._pending_attached_chrome_tabs = deque(
-            entry for entry in self._pending_attached_chrome_tabs if entry[0] != chrome_tab_id
-        )
+    def _on_bound_page_closed(self, relay: ExtensionCDPRelay, tab: int, target: str, page: Page) -> None:
         if (
-            self._pending_bind_chrome_tab_id == chrome_tab_id
-            and self._pending_page_future is not None
-            and not self._pending_page_future.done()
+            self.relay is relay
+            and page in self._page_bindings
+            and self._chrome_tab_to_target_id.get(tab) == target
+            and target not in self._registry.tabs
         ):
-            self._pending_page_future.set_exception(
-                PlaywrightBrowserError("Browser extension tab closed or detached before page initialization."),
-            )
+            self.unattached_tab_ids[target] = tab
 
-    def _on_tab_detached(self, chrome_tab_id: int, _reason: str) -> None:
-        self._drop_pending_attach(chrome_tab_id)
-        # The underlying tab still exists. Keep its mapping for reattach or a subsequent onRemoved.
-        tid = self._chrome_tab_to_target_id.get(chrome_tab_id)
-        if tid is not None:
-            self._registry.remove(tid, retire=False)
-            self.unattached_tab_ids[tid] = chrome_tab_id
+    def _drop_tab(self, relay: ExtensionCDPRelay, chrome_tab_id: int, *, retire: bool = True) -> None:
+        if relay is not self.relay:
+            return
+        if (ready := self._page_ready.pop(chrome_tab_id, None)) is not None:
+            ready.set()
+        if (target_id := self._chrome_tab_to_target_id.get(chrome_tab_id)) is None:
+            return
+        if (tab := self._registry.tabs.get(target_id)) is not None:
+            tab.owns_tab = False  # Chrome, not Page teardown, owns dismissal/closure on detach.
+        self._registry.remove(target_id, retire=retire)
+        self._target_ownership.pop(target_id, None)
+        if not retire:
+            self.unattached_tab_ids[target_id] = chrome_tab_id
+            return
+        self._chrome_tab_to_target_id.pop(chrome_tab_id)
+        self._target_id_to_chrome_tab.pop(target_id, None)
+        self.unattached_tab_ids.pop(target_id, None)
 
-    def _on_tab_removed(self, chrome_tab_id: int) -> None:
-        self._drop_pending_attach(chrome_tab_id)
-        tid = self._chrome_tab_to_target_id.pop(chrome_tab_id, None)
-        if tid is not None:
-            self._target_id_to_chrome_tab.pop(tid, None)
-            self.unattached_tab_ids.pop(tid, None)
-            self._target_ownership.pop(tid, None)
-            self._registry.remove(tid)
-
-    def reset_session_state(self) -> ExtensionCDPRelay | None:
-        """Clear session tab mappings and detach the relay reference for async cleanup."""
-        if self._pending_page_future is not None and not self._pending_page_future.done():
-            self._pending_page_future.set_exception(
-                PlaywrightBrowserError("Browser extension session disconnected while attaching tab."),
-            )
-        self._pending_page_future = None
-        self._pending_bind_chrome_tab_id = None
-        self._pending_attached_chrome_tabs.clear()
+    def reset_session_state(self) -> tuple[ExtensionCDPRelay | None, dict[int, str]]:
+        """Clear session state, handing the relay and its target map to async cleanup."""
+        targets = self._chrome_tab_to_target_id.copy()
+        for ready in self._page_ready.values():
+            ready.set()
+        self._page_ready.clear()
+        self._page_bindings.clear()
         self.unattached_tab_ids.clear()
         self._chrome_tab_to_target_id.clear()
         self._target_id_to_chrome_tab.clear()
         self._target_ownership.clear()
         relay, self.relay = self.relay, None
-        return relay
-
-    async def stop(self, *, close_agent_tabs: bool = False) -> None:
-        """Stop the relay and retire only the target IDs that Chrome confirms closing."""
-        targets = self._chrome_tab_to_target_id.copy() if close_agent_tabs else {}
-        relay = self.reset_session_state()
-        if relay is not None:
-            with suppress(Exception):
-                removed = await relay.stop(close_agent_tabs=close_agent_tabs)
-                self._registry.retired_target_ids.update(targets[tab_id] for tab_id in removed if tab_id in targets)
+        return relay, targets
 
     async def stop_owned_hub(self) -> None:
         """Stop the fallback ``BrowserExtensionHub`` if this controller created it."""
