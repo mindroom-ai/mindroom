@@ -14,7 +14,7 @@ from mindroom.browser.cdp_session import (
     is_session_detach_error,
     release_remote_object,
 )
-from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, dispatch_browser_input
+from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputDeniedError, dispatch_browser_input
 from mindroom.browser.page_forms import (
     DOM_POINTER_HELPERS_JS,
     BrowserActionNotSentError,
@@ -25,6 +25,7 @@ from mindroom.browser.page_forms import (
     resilient_drag,
     resilient_hover,
     scroll_into_view_safe,
+    suppress_pointer_preparation_errors,
 )
 
 if TYPE_CHECKING:
@@ -281,10 +282,9 @@ async def _cdp_send(
     params: dict[str, Any] | None = None,
     *,
     timeout_s: float = CDP_ACTION_TIMEOUT_SECONDS,
-    cleanup: bool = False,
 ) -> dict[str, Any]:
     args = (method,) if params is None else (method, params)
-    call = dispatch_browser_input(cdp.send, *args) if not cleanup and _cdp_mutates(method) else cdp.send(*args)
+    call = dispatch_browser_input(cdp.send, *args) if _cdp_mutates(method) else cdp.send(*args)
     return await asyncio.wait_for(call, timeout=timeout_s)
 
 
@@ -373,14 +373,14 @@ async def _scroll_node_into_view(
 ) -> None:
     if oopif_frame is not None:
         for ancestor in reversed(_oopif_frame_chain(oopif_frame)):
-            with suppress(Exception):
+            with suppress_pointer_preparation_errors():
                 fe = await asyncio.wait_for(ancestor.frame_element(), timeout=timeout_s)
                 try:
                     await scroll_into_view_safe(fe, timeout_s=timeout_s)
                 finally:
                     with suppress(Exception):
                         await fe.dispose()
-    with suppress(Exception):
+    with suppress_pointer_preparation_errors():
         await _cdp_send(cdp, "DOM.scrollIntoViewIfNeeded", {"backendNodeId": backend_node_id})
 
 
@@ -655,7 +655,7 @@ async def _same_process_hit_matches(
                 await _call_cdp_function(main_cdp, obj_id, _IS_HIT_TARGET_JS, arguments=[{"objectId": hit_obj_id}]),
             )
     except Exception as exc:
-        if is_session_detach_error(exc):
+        if isinstance(exc, BrowserInputDeniedError) or is_session_detach_error(exc):
             raise
         return False
 
@@ -737,7 +737,7 @@ async def _verify_subframe_click_on_main(
                 return None
             vp_x, vp_y = owner_box[0] + hidden_local[0], owner_box[1] + hidden_local[1]
             if metrics is not None and not (0.0 <= vp_x < metrics[2] and 0.0 <= vp_y < metrics[3]):
-                with suppress(Exception):
+                with suppress_pointer_preparation_errors():
                     await _cdp_send(main_cdp, "DOM.scrollIntoViewIfNeeded", {"backendNodeId": owner_bid})
                 assert target.frame_id is not None
                 owner_bid, owner_box = await _get_frame_owner(main_cdp, target.frame_id, with_box=True)
@@ -880,7 +880,7 @@ async def _dispatch_cdp_mouse_click(
             )
         else:
             await _cdp_send(cdp, "Input.dispatchMouseEvent", press_params)
-        await _cdp_send(cdp, "Input.dispatchMouseEvent", {"type": "mouseReleased", "buttons": 0, **base}, cleanup=True)
+        await _cdp_send(cdp, "Input.dispatchMouseEvent", {"type": "mouseReleased", "buttons": 0, **base})
 
 
 async def _dispatch_cdp_mouse_hover(cdp: CDPSession, x: float, y: float) -> None:
@@ -915,7 +915,7 @@ async def _verify_child_in_oopif(
     if hidden_local is not None:
         vp_x, vp_y = owner_box[0] + hidden_local[0], owner_box[1] + hidden_local[1]
         if metrics is not None and not (0.0 <= vp_x < metrics[2] and 0.0 <= vp_y < metrics[3]):
-            with suppress(Exception):
+            with suppress_pointer_preparation_errors():
                 await _cdp_send(oopif_cdp, "DOM.scrollIntoViewIfNeeded", {"backendNodeId": owner_bid})
             owner_bid, owner_box = await _get_frame_owner(oopif_cdp, target.frame_id, with_box=True)
             metrics = await _get_layout_metrics(oopif_cdp)
@@ -1059,8 +1059,8 @@ async def _cdp_click(
                 is_plain_left=is_plain_left,
                 warm_cdp=warm_cdp,
             )
-        except TimeoutError:
-            raise  # Let the warm session invalidate itself before surfacing the timeout.
+        except (BrowserInputDeniedError, TimeoutError):
+            raise  # Preserve the denial; let the warm session handle timeout invalidation.
         except Exception as exc:
             # This probe (including the main-frame hit test) runs before both mouse and JS clicks.
             raise BrowserActionNotSentError(str(exc)) from exc
@@ -1323,9 +1323,9 @@ async def dispatch_drag(
     if not (start.has_cdp_target or end.has_cdp_target):
         await resilient_drag(page, _require_selector(start), _require_selector(end))
         return
+    refuse_split_pointer_gesture("drags that require direct coordinate dispatch")
     sx, sy = await _target_center(page, start, warm_cdp=warm_cdp)
     ex, ey = await _target_center(page, end, warm_cdp=warm_cdp)
-    refuse_split_pointer_gesture("drags that require direct coordinate dispatch")
     pressed = False
     try:
         await dispatch_browser_input(page.mouse.move, sx, sy)

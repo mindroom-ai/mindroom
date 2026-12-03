@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 
-from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, dispatch_browser_input
+from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputDeniedError, dispatch_browser_input
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
 
     from playwright.async_api import Page
 
@@ -290,6 +290,16 @@ def _is_pointer_intercept_error(exc: BaseException) -> bool:
     return any(marker in lower for marker in _POINTER_INTERCEPT_MARKERS)
 
 
+@contextmanager
+def suppress_pointer_preparation_errors() -> Iterator[None]:
+    """Tolerate best-effort pointer preparation errors, but never an input denial."""
+    try:
+        yield
+    except Exception as exc:
+        if isinstance(exc, BrowserInputDeniedError):
+            raise
+
+
 async def scroll_into_view_safe(
     target_obj: Any,  # noqa: ANN401 - Playwright Locator or ElementHandle
     *,
@@ -299,7 +309,7 @@ async def scroll_into_view_safe(
     if callable(getattr(target_obj, "evaluate", None)):
         probe_s = min(1.0, timeout_s)
         count_fn = getattr(target_obj, "count", None)
-        with suppress(Exception):
+        with suppress_pointer_preparation_errors():
             if callable(count_fn):
                 if await asyncio.wait_for(count_fn(), timeout=probe_s) > 0 and (
                     await dispatch_browser_input(
@@ -356,15 +366,14 @@ async def _probe_pointer_target(
     if await locator.count() == 0:
         return None
     opts = {"checkHiddenToggle": check_hidden_toggle, "requireEnabled": require_enabled}
-    with suppress(Exception):
+    with suppress_pointer_preparation_errors():
         raw = await dispatch_browser_input(
             locator.evaluate,
             _INSPECT_POINTER_TARGET_JS,
             opts,
             timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS,
         )
-        if isinstance(raw, dict):
-            return raw
+        return raw if isinstance(raw, dict) else None
     return None
 
 
@@ -484,14 +493,7 @@ async def resilient_click(
     except Exception as exc:
         if BROWSER_INPUT_GUARD.get() is not None or _is_pointer_intercept_error(exc):
             raise
-        if (
-            await dispatch_browser_input(
-                locator.evaluate,
-                _ACTIVATE_HIDDEN_TOGGLE_JS,
-                timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS,
-            )
-            is True
-        ):
+        if await locator.evaluate(_ACTIVATE_HIDDEN_TOGGLE_JS, timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS) is True:
             return
         raise
 
@@ -627,4 +629,5 @@ __all__ = [
     "resilient_hover",
     "resilient_select",
     "scroll_into_view_safe",
+    "suppress_pointer_preparation_errors",
 ]

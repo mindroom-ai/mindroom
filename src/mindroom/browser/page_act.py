@@ -221,7 +221,7 @@ async def _execute_single_act(
         )
     except Exception as exc:
         cause = exc.__cause__ if isinstance(exc, BrowserActionNotSentError) else None
-        if raw_refs and is_stale_ref_error(cause or exc):
+        if raw_refs and not isinstance(cause or exc, BrowserInputDeniedError) and is_stale_ref_error(cause or exc):
             fresh_obs = await best_effort_snapshot(tab, max_chars=snapshot_max_chars)
             reason = f"Element ref {', '.join(repr(r) for r in raw_refs)} is stale, detached, or not found: {exc}"
             raise BrowserRefError(reason, snapshot_obs=fresh_obs) from exc
