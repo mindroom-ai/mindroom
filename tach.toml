@@ -4513,6 +4513,7 @@ depends_on = [
     "mindroom.dispatch_source",
     "mindroom.logging_config",
     "mindroom.requester_identity",
+    "mindroom.turn_restrictions",
 ]
 visibility = [
     "mindroom.custom_tools.matrix_message",

@@ -49,7 +49,9 @@ def stamped(
     if isinstance(replacement := result.get("m.new_content"), Mapping):
         result["m.new_content"] = inner = dict(replacement)
         layers.append(inner)
-    restrictions = provenance.restrictions.to_dict()
+    restrictions = (
+        provenance.restrictions.derived() if event_type == "m.reaction" else provenance.restrictions
+    ).to_dict()
     acting_requester = (
         provenance.acting_requester if event_type == "m.room.message" and isinstance(provenance, TurnOutput) else None
     )

@@ -46,6 +46,7 @@ from mindroom.matrix.thread_forks import with_fork_prefix
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import set_initial_thread_summary
 from mindroom.tool_system.events import body_without_tool_markers, has_tool_trace, strip_visible_tool_markers
+from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -307,6 +308,9 @@ class MatrixMessageOperations:
         if intent is not None and intent.title_event_id is not None:
             return {"title": title, "title_event_id": intent.title_event_id}
         # A keyed title is part of the original send, even after the root payload has been cleared.
+        restrictions = TurnRestrictions.combine(
+            (context.turn_restrictions, None if intent is None else intent.title_denials),
+        )
         timeout_scope = asyncio.timeout(send_claim.title_timeout_seconds) if send_claim is not None else nullcontext()
         try:
             async with timeout_scope:
@@ -315,7 +319,7 @@ class MatrixMessageOperations:
                     room_id,
                     thread_id,
                     title,
-                    provenance=TurnOutput(context.turn_restrictions if intent is None else intent.title_denials),
+                    provenance=TurnOutput(restrictions),
                     message_count=message_count,
                     conversation_reader=context.conversation_reader,
                     known_latest_thread_event_id=known_latest_thread_event_id,

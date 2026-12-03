@@ -24,6 +24,8 @@ def test_only_a_turn_source_can_preserve_the_pr_exception() -> None:
     assert TurnOutput(_POLICY).restrictions == _POLICY.derived()
     assert TurnSource(_POLICY).restrictions is _POLICY
     assert stamped({}, TurnSource(_POLICY))[TURN_RESTRICTIONS_KEY] == _POLICY.to_dict()
+    reaction = stamped({}, TurnSource(_POLICY), event_type="m.reaction")
+    assert reaction[TURN_RESTRICTIONS_KEY] == _POLICY.derived().to_dict()
     assert SYSTEM_OUTPUT.restrictions == UNRESTRICTED
 
 
