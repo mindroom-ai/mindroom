@@ -615,6 +615,7 @@ async def build_call_tools(
     requester_id: str,
     authorize_operation: _CallAuthorizationGuard,
     session_id: str | None = None,
+    thread_id: str | None = None,
     enable_responder: bool = False,
     reconcile_spoken_response: bool = True,
     voice_instructions: str | None = None,
@@ -635,8 +636,8 @@ async def build_call_tools(
     requested_model_name = (await asyncio.to_thread(resolve_turn_model, config, runtime_paths, scope, None)).model_name
     target = MessageTarget(
         room_id=room_id,
-        source_thread_id=None,
-        resolved_thread_id=None,
+        source_thread_id=thread_id,
+        resolved_thread_id=thread_id,
         reply_to_event_id=None,
         session_id=session_id,
     )

@@ -7876,6 +7876,8 @@ depends_on = []
 [[modules]]
 path = "mindroom.matrix_rtc.call_manager"
 depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.matrix.joined_members",
     "mindroom.matrix.provenance",
     "mindroom.matrix_rtc.audio_process",
     "mindroom.matrix_rtc.call_backends",
