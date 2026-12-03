@@ -101,7 +101,9 @@ These permissions are only used to provide the corresponding app features.
 The extension communicates only with the locally installed MindRoom Desktop Native Messaging host (`chat.mindroom.browser`) on the same machine.
 The extension itself does not open remote network connections, load remote code, or send telemetry or analytics.
 
-The extension can relay open-tab metadata (including URLs, titles, and whether a tab is active) to the local bridge without attaching a debugger.
+When it connects, the extension automatically sends the local host the browser name, user agent, extension version, and per-session instance ID, along with the pause state and attached tab IDs.
+While connected, it sends metadata for newly opened tabs (including their URL, title, and active state) and the IDs of closed tabs, even while paused.
+The extension does not send separate tab-update notifications; the local bridge can request current tab metadata without attaching a debugger.
 The toolbar popup reads tab metadata locally to show the active and attached tabs.
 For page-level access, the extension attaches `chrome.debugger` as needed for an agent request on an eligible tab or when you choose **Attach Active Tab**.
 It can also attach to tabs an agent creates and eligible pop-ups opened by attached pages.
@@ -114,17 +116,19 @@ The extension uses these browser permissions:
 - `tabGroups`: Place agent-created tabs in a blue **MindRoom** tab group where supported.
 - `nativeMessaging`: Exchange requests and results with the local MindRoom Desktop host.
 - `alarms`: Check once a minute and reconnect to the local host if needed, including after the Manifest V3 service worker restarts.
-- `storage`: Keep tab-ownership metadata in `chrome.storage.session`.
-  Version 1.2 also stores a per-session instance ID there and saves your **Pause** setting in `chrome.storage.local`.
-  If that setting cannot be read, automation starts paused. Reloading from the popup temporarily carries the instance ID and tab-ownership metadata in local storage.
+- `storage`: Keep the per-session instance ID and tab-ownership metadata in `chrome.storage.session`, and save your **Pause** setting in `chrome.storage.local`.
+  If reading the saved setting fails, automation starts paused. Reloading from the popup temporarily carries the instance ID and tab-ownership metadata in local storage.
 
-Data relayed to the local bridge follows the privacy boundaries of your paired MindRoom installation.
-To fulfill an agent request, the installation may send relevant tab metadata, page content, or screenshots through your configured Matrix homeserver or to your configured AI model provider.
+Native Messaging traffic stays on your computer.
+To fulfill an agent request, your paired MindRoom installation may send relevant tab metadata, page content, or screenshots off-device through your configured Matrix homeserver or to your configured AI model provider.
+Separately, websites receive form data and files directly from your browser when you or an authorized agent submit a form or upload a file.
 Results may remain in local storage or agent session history as described in [Data Retention](#data-retention).
+
 MindRoom project maintainers do not collect browser data through the extension, sell that data, or use it for advertising or model training.
+MindRoom uses and transfers information received through the Chrome Web Store version of the extension in accordance with the Chrome Web Store User Data Policy, including the [Limited Use requirements](https://developer.chrome.com/docs/webstore/program-policies/limited-use).
 
 In the toolbar popup you can pause automation, detach individual tabs or all tabs, and close agent-created tabs.
-**Pause** detaches debugger sessions and blocks new attachments, but it does not disconnect the extension or stop tab metadata from being relayed locally.
+**Pause** detaches debugger sessions and blocks new attachments without disconnecting the local relay.
 You can uninstall the extension at any time from your browser's extension settings.
 
 ## How We Use Information

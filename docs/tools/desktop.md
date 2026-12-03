@@ -251,9 +251,11 @@ The extension connects to the MindRoom Desktop bridge on the same computer using
 2. **Load the extension in the profile you want to use.** Open the browser's extensions page (for example, `chrome://extensions` or `brave://extensions`), turn on **Developer mode**, click **Load unpacked**, and select the synced folder.
    Once the Chrome Web Store listing is available, you can install from the store instead if your version of MindRoom Desktop supports the listing. You still need the local host.
    Enable **Allow access to file URLs** on the extension's details page only if you want agents to access `file://` pages or upload local files through the browser.
-3. **Start the bridge.** Start computer access in the macOS app, or run `mindroom desktop run --browser-extension` to enable browser access for one run.
-   The flag does not change the saved browser mode. If browser extension access is already enabled in your saved settings, `mindroom desktop run` is enough.
-   To use `browser_control`, grant a local control lease in the app or add `--allow-control` to the run command. You also need at least one saved application or an application selected with `--allow-app` for that run.
+3. **Start the bridge.** Start computer access in the macOS app, or run `mindroom desktop run --browser-extension` from a terminal.
+   The flag sets `browser.enabled` to `true` for that run; it does not switch a saved `profile` or `cdp` mode to `extension`.
+   For this setup, `browser.mode` must be `extension` (the default). If browser control is already enabled in that mode, `mindroom desktop run` uses your saved settings.
+   Starting the bridge still requires at least one allowed app, a read-only folder, or enabled shell access.
+   To use `browser_control`, you need an allowed app (saved or passed with `--allow-app`) and a local control lease (granted in the app or with `--allow-control`).
 
 Open the extension's toolbar popup to check that it shows **Connected**.
 Use **Attach Active Tab** to attach the current tab, **Pause** to detach debugger sessions and suspend new attachments, or **Detach** and **Detach all** to release tabs without pausing.
@@ -262,7 +264,7 @@ If more than one browser is connected, choose **Use This Browser** to switch whi
 Restricted pages, such as browser settings and the Chrome Web Store, cannot be attached.
 
 See [`browser`](web-scraping-and-browser.md#browser) for desktop target configuration and supported actions, and the [Privacy Policy](../privacy.md#browser-extension) for what data the extension handles.
-Localhost and loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) are blocked by default on the desktop browser target. To allow local development servers without enabling `allow_private_networks` for LAN addresses, turn on **Allow localhost and loopback sites** in **Settings → This Mac → Browser Control** or set `browser.allow_loopback: true` in the desktop native config (default `false`) and restart the desktop bridge.
+To allow loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) in the [desktop browser network checks](#security-model) without also allowing other private destinations, turn on **Allow localhost and loopback sites** in **Settings → This Mac → Browser Control** or set `browser.allow_loopback: true` in the desktop native config and restart the desktop bridge.
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
 
 ## Security Model
@@ -295,7 +297,11 @@ Enabling the browser extension grants access to every attachable tab and the sig
 In extension mode, `tabs` lists open tabs without attaching the debugger, while tab-level reads such as `snapshot` and `screenshot` attach `chrome.debugger` on demand to the tab identified by its `targetId`.
 An agent does not need you to attach an eligible tab first.
 Mutating browser actions (`browser_control`) require an active local control lease, and pausing in the extension toolbar popup or disconnecting the browser session detaches all debugger sessions immediately.
-It is not a network sandbox: MindRoom validates URLs passed to `open`, but redirects and page scripts keep the profile's normal network reach.
+
+MindRoom validates the URLs explicitly passed to `open` and `navigate` regardless of tab ownership. The default policy blocks private-network and loopback destinations.
+In **Browser extension** and **Local CDP** modes, MindRoom also applies that policy to intercepted HTTP requests and WebSocket connections in agent-owned tabs.
+Existing user tabs do not get those request guards and keep the profile's normal network access.
+These checks do not cover all browser traffic and are not a network sandbox.
 
 ### What Leaves the Computer
 
