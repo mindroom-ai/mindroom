@@ -97,8 +97,7 @@ class ExtensionCDPRelay:
         self._invalidated = False
         self._tab_sessions: dict[int, _TabSession] = {}
         self._session_to_tab: dict[str, int] = {}
-        # Keep retired IDs as tombstones: a late Page-scoped session must never attach to a new lifetime.
-        self._target_to_tab: dict[str, int | None] = {}
+        self._target_to_tab: dict[str, int] = {}
         self._child_sessions: dict[str, _ChildSession] = {}
         self._browser_sessions: set[str] = set()
         self._virtual_sessions: dict[str, _VirtualSession] = {}
@@ -382,8 +381,9 @@ class ExtensionCDPRelay:
         if not isinstance(target_id, str) or not target_id:
             msg = "Browser extension did not report a CDP target ID."
             raise ExtensionRPCError(msg)
-        while target_id in self._target_to_tab:
-            target_id = f"tab-{uuid4().hex}"
+        if target_id in self._target_to_tab:
+            msg = "Browser extension reported a CDP target ID already attached to another tab."
+            raise ExtensionRPCError(msg)
         raw_ctx = raw_info.get("browserContextId")
         normalized: dict[str, Any] = {
             **raw_info,
@@ -462,7 +462,7 @@ class ExtensionCDPRelay:
         if (session := self._tab_sessions.pop(chrome_tab_id, None)) is None:
             return
         self._session_to_tab.pop(session.session_id, None)
-        self._target_to_tab[session.target_id] = None
+        self._target_to_tab.pop(session.target_id, None)
         for child_sid in [sid for sid, child in self._child_sessions.items() if child.chrome_tab_id == chrome_tab_id]:
             self._child_sessions.pop(child_sid, None)
         self._detach_virtual_sessions(lambda virtual: virtual.chrome_tab_id == chrome_tab_id)
@@ -511,10 +511,16 @@ class ExtensionCDPRelay:
     def _tab_id_for_target(self, target_id: object) -> int | None:
         return self._target_to_tab.get(target_id) if isinstance(target_id, str) else None
 
-    def tab_for_page_identity(self, target_id: object) -> int | None:
-        """Resolve a page proof against the current primary attachment, not a reused Chrome target ID."""
+    def tab_for_page_identity(self, target_id: object, attachment_id: object) -> int | None:
+        """Match the relay's attachment token as well as Chrome's stable target ID."""
         tab_id = self._tab_id_for_target(target_id)
-        return tab_id if tab_id is not None and self.has_announced_page(tab_id) else None
+        if (
+            tab_id is not None
+            and self.has_announced_page(tab_id)
+            and self._tab_sessions[tab_id].session_id == attachment_id
+        ):
+            return tab_id
+        return None
 
     def has_announced_page(self, tab_id: int) -> bool:
         """Report whether the relay already announced this tab; this is not Page proof."""
@@ -593,11 +599,18 @@ class ExtensionCDPRelay:
             self._detach_virtual_sessions(lambda virtual: virtual.parent_session_id == sid)
             self._emit_detached(sid)
             return {}
-        tab_id = (self._session_to_tab.get(sid) if isinstance(sid, str) else None) or self._tab_id_for_target(tid)
-        if tab_id is not None:
+        tab_id = self._session_to_tab.get(sid) if isinstance(sid, str) else self._tab_id_for_target(tid)
+        if tab_id is not None and (session := self._tab_sessions.get(tab_id)) is not None:
+
+            def require_attachment() -> None:
+                if self._tab_sessions.get(tab_id) is not session:
+                    msg = "Session with given id not found"
+                    raise ExtensionRPCError(msg, code=-32001)
+
             with suppress(ExtensionRPCError):
-                await self._rpc("tabs.detach", {"tabId": tab_id})
-            self._cleanup_and_detach_tab(tab_id)
+                await self._rpc("tabs.detach", {"tabId": tab_id}, before_send=require_attachment)
+            if self._tab_sessions.get(tab_id) is session:
+                self._cleanup_and_detach_tab(tab_id)
         return {}
 
     async def _cdp_attach_or_window(
@@ -656,9 +669,10 @@ class ExtensionCDPRelay:
             return await self._cdp_detach_target(params, parent_session_id=parent_session_id)
         target_id = params.get("targetId")
         tab_id = self._tab_id_for_target(target_id)
+        session = self._tab_sessions.get(tab_id) if tab_id is not None else None
 
         def require_target() -> None:
-            if self._tab_id_for_target(target_id) != tab_id:
+            if tab_id is None or self._tab_sessions.get(tab_id) is not session:
                 msg = f"Target not found: {target_id!r}"
                 raise ExtensionRPCError(msg, code=-32000)
 
@@ -705,7 +719,9 @@ class ExtensionCDPRelay:
             and not params.get("targetId")
             and (session := self._tab_sessions.get(chrome_tab_id)) is not None
         ):
-            return {"targetInfo": session.target_info}
+            # Playwright needs Chrome's real targetId to match Page.getFrameTree. A page-scoped
+            # proof also carries the relay's primary session ID to distinguish debugger lifetimes.
+            return {"targetInfo": session.target_info, "mindroomAttachmentId": session.session_id}
         if method == "Target.detachFromTarget" and isinstance(child_sid := params.get("sessionId"), str):
             self._cleanup_child_session(child_sid)
         rpc_params: dict[str, Any] = {"tabId": chrome_tab_id, "method": method, "params": params}

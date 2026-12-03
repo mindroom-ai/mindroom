@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+
+CDP_ACTION_TIMEOUT_SECONDS = 30.0
+INPUT_RELEASE_TIMEOUT_SECONDS = 2.0
 
 
 class BrowserInputDeniedError(RuntimeError):
@@ -72,3 +76,43 @@ async def dispatch_browser_input[**P, T](call: Callable[P, Awaitable[T]], /, *ar
     """Hand fresh input to the driver only while the command's owner permits it."""
     mark_browser_dispatch()
     return await call(*args, **kwargs)
+
+
+async def dispatch_atomic_browser_gesture[T](
+    action: Callable[[], Awaitable[T]],
+    *,
+    timeout: float = CDP_ACTION_TIMEOUT_SECONDS,  # noqa: ASYNC109 - bound the shielded child, not the caller
+) -> T:
+    """Authorize one gesture at handoff, then let its bounded press/release sequence finish."""
+    if BROWSER_INPUT_GUARD.get() is None:
+        return await action()
+    started = False
+
+    async def run() -> T:
+        nonlocal started
+        mark_browser_dispatch()
+        started = True
+        token = BROWSER_INPUT_GUARD.set(None)
+        try:
+            return await asyncio.wait_for(action(), timeout=timeout)
+        finally:
+            BROWSER_INPUT_GUARD.reset(token)
+
+    task = asyncio.create_task(run(), name="atomic_browser_gesture")
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if task.cancelled() and (owner := asyncio.current_task()) is not None and not owner.cancelling():
+            return task.result()  # shield drops a child's cancellation reason (including Esc).
+        task.add_done_callback(_consume_gesture_result)
+        if not started:
+            task.cancel()  # Nothing was sent; do not start input after caller cancellation.
+        # Keep the tab lane and any scoped CDP session alive through the release on first cancellation.
+        with suppress(asyncio.CancelledError, Exception):
+            await asyncio.shield(task)
+        raise
+
+
+def _consume_gesture_result(task: asyncio.Task[object]) -> None:
+    if not task.cancelled():
+        task.exception()

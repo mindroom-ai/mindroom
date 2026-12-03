@@ -46,6 +46,7 @@ from mindroom.desktop.local_browser_runtime import (
     load_async_playwright,
     resolve_local_cdp_ws_url,
     resolve_profile_chromium_executable,
+    start_local_playwright,
     validate_local_browser_url,
 )
 from mindroom.desktop.native_config import NativeBrowserConfig, NativeConfigError, validate_local_cdp_url
@@ -322,7 +323,7 @@ class LocalPlaywrightDesktopBrowser:
 
         manager = pw_factory()
         try:
-            playwright = await manager.start()
+            playwright = await start_local_playwright(manager)
             self._playwright = playwright
             if self._mode == "profile":
                 await self._launch_profile_locked(playwright)

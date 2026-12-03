@@ -14,13 +14,21 @@ from mindroom.browser.cdp_session import (
     is_session_detach_error,
     release_remote_object,
 )
-from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputDeniedError, dispatch_browser_input
+from mindroom.browser.input_authority import (
+    BROWSER_INPUT_GUARD,
+    CDP_ACTION_TIMEOUT_SECONDS,
+    INPUT_RELEASE_TIMEOUT_SECONDS,
+    BrowserInputDeniedError,
+    check_browser_input,
+    dispatch_atomic_browser_gesture,
+    dispatch_browser_input,
+)
 from mindroom.browser.page_forms import (
     DOM_POINTER_HELPERS_JS,
     BrowserActionNotSentError,
     dispatch_mouse_click,
+    hold_mouse_button,
     raise_pointer_probe_error,
-    refuse_split_pointer_gesture,
     resilient_click,
     resilient_drag,
     resilient_hover,
@@ -36,7 +44,6 @@ if TYPE_CHECKING:
 
     from mindroom.browser.browser_snapshot_models import SnapshotElement
 
-CDP_ACTION_TIMEOUT_SECONDS = 30.0
 _OOPIF_PAINT_SYNC_TIMEOUT_SECONDS = 0.25
 _CDP_MODIFIER_BITS: dict[str, int] = {"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}
 _CDP_MOUSE_BUTTONS: dict[Literal["left", "middle", "right"], int] = {"left": 1, "right": 2, "middle": 4}
@@ -865,26 +872,34 @@ async def _dispatch_cdp_mouse_click(
     modifiers: Sequence[str] = (),
 ) -> None:
     """Dispatch trusted CDP mouse click events directly on a target session (bypassing stale OOPIF compositor state)."""
-    refuse_split_pointer_gesture("direct pointer clicks in a separate-process iframe")
 
-    async def send(params: dict[str, Any]) -> None:
-        await asyncio.wait_for(cdp.send("Input.dispatchMouseEvent", params), timeout=CDP_ACTION_TIMEOUT_SECONDS)
+    async def send(params: dict[str, Any], *, timeout_s: float = CDP_ACTION_TIMEOUT_SECONDS) -> None:
+        await asyncio.wait_for(cdp.send("Input.dispatchMouseEvent", params), timeout=timeout_s)
 
     mod_mask = _cdp_modifiers_mask(modifiers)
     btn_mask = _CDP_MOUSE_BUTTONS[button]
     move_params = {"type": "mouseMoved", "x": x, "y": y, "modifiers": mod_mask}
-    for count in range(1, max(1, click_count) + 1):
-        base = {"x": x, "y": y, "button": button, "clickCount": count, "modifiers": mod_mask}
-        press_params = {"type": "mousePressed", "buttons": btn_mask, **base}
-        if count == 1:
-            # Pipeline mouseMoved + first mousePressed so hidden-tab OOPIFs flush the move immediately instead of hitting Chromium's 5s ack timeout.
-            await asyncio.gather(
-                send(move_params),
-                send(press_params),
-            )
-        else:
-            await send(press_params)
-        await send({"type": "mouseReleased", "buttons": 0, **base})
+
+    async def click() -> None:
+        for count in range(1, max(1, click_count) + 1):
+            base = {"x": x, "y": y, "button": button, "clickCount": count, "modifiers": mod_mask}
+            press = {"type": "mousePressed", "buttons": btn_mask, **base}
+            release = {"type": "mouseReleased", "buttons": 0, **base}
+            released = False
+            try:
+                if count == 1:
+                    # Pipeline the move and first press to flush hidden-tab OOPIF input before Chrome's ack timeout.
+                    await asyncio.gather(send(move_params), send(press))
+                else:
+                    await send(press)
+                await send(release)
+                released = True
+            finally:
+                if not released:
+                    with suppress(Exception):
+                        await send(release, timeout_s=INPUT_RELEASE_TIMEOUT_SECONDS)
+
+    await dispatch_atomic_browser_gesture(click, timeout=CDP_ACTION_TIMEOUT_SECONDS)
 
 
 async def _dispatch_cdp_mouse_hover(cdp: CDPSession, x: float, y: float) -> None:
@@ -1321,21 +1336,16 @@ async def dispatch_drag(
     if not (start.has_cdp_target or end.has_cdp_target):
         await resilient_drag(page, _require_selector(start), _require_selector(end))
         return
-    refuse_split_pointer_gesture("drags that require direct coordinate dispatch")
+    check_browser_input()
     sx, sy = await _target_center(page, start, warm_cdp=warm_cdp)
     ex, ey = await _target_center(page, end, warm_cdp=warm_cdp)
-    pressed = False
-    try:
+
+    async def drag() -> None:
         await page.mouse.move(sx, sy)
-        await page.mouse.down()
-        pressed = True
-        await page.mouse.move(ex, ey, steps=5)
-        await page.mouse.up()
-        pressed = False
-    finally:
-        if pressed:
-            with suppress(Exception):
-                await page.mouse.up()
+        async with hold_mouse_button(page):
+            await page.mouse.move(ex, ey, steps=5)
+
+    await dispatch_atomic_browser_gesture(drag, timeout=CDP_ACTION_TIMEOUT_SECONDS)
 
 
 async def dispatch_select(

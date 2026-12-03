@@ -34,9 +34,13 @@ from mindroom.browser.browser_dom_snapshot import index_dom_snapshot_documents
 from mindroom.browser.browser_snapshot_models import FrameAXContext, extract_ax_elements
 from mindroom.browser.browser_state_diff import compute_snapshot_diff
 from mindroom.browser.cdp_targeting import ResolvedRef, dispatch_click, dispatch_drag, dispatch_fill, dispatch_select
-from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputDeniedError, BrowserInputGuard
+from mindroom.browser.input_authority import (
+    BROWSER_INPUT_GUARD,
+    BrowserInputDeniedError,
+    BrowserInputGuard,
+    dispatch_atomic_browser_gesture,
+)
 from mindroom.browser.page_act import execute_act
-from mindroom.browser.page_forms import BrowserActionNotSentError
 from mindroom.browser.page_snapshot import ActiveDialog, BrowserTabState, capture_snapshot, give_chromium_a_short_tmpdir
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
@@ -2341,12 +2345,18 @@ async def test_prompt_type_checks_freshness_before_staging_without_dispatch() ->
 
 @pytest.mark.asyncio
 async def test_guarded_coordinate_drag_refuses_before_center_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A split drag cannot begin center preparation under a guard."""
+    """A pre-denied split drag must not look up or scroll either target."""
     center = AsyncMock(return_value=(5, 6))
     monkeypatch.setattr("mindroom.browser.cdp_targeting._target_center", center)
-    token = BROWSER_INPUT_GUARD.set(BrowserInputGuard(lambda: None, lambda: False, lambda _task: None))
+
+    def deny() -> None:
+        msg = "Preparation denied."
+        raise BrowserInputDeniedError(msg)
+
+    guard = BrowserInputGuard(deny, lambda: False, lambda _task: None)
+    token = BROWSER_INPUT_GUARD.set(guard)
     try:
-        with pytest.raises(BrowserActionNotSentError, match="direct coordinate dispatch"):
+        with pytest.raises(BrowserInputDeniedError, match="Preparation denied"):
             await dispatch_drag(
                 cast("Page", object()),
                 ResolvedRef(ref="e1", selector=None, backend_dom_node_id=1),
@@ -2355,6 +2365,27 @@ async def test_guarded_coordinate_drag_refuses_before_center_lookup(monkeypatch:
     finally:
         BROWSER_INPUT_GUARD.reset(token)
     center.assert_not_called()
+    assert guard.dispatches == 0
+
+
+@pytest.mark.asyncio
+async def test_atomic_gesture_preserves_escape_at_dispatch() -> None:
+    """Esc in the dispatch guard is not an independent provider cancellation."""
+    reason = "physical-Esc"
+
+    def escape() -> None:
+        raise asyncio.CancelledError(reason)
+
+    gesture = AsyncMock()
+    guard = BrowserInputGuard(escape, lambda: False, lambda _: None)
+    token = BROWSER_INPUT_GUARD.set(guard)
+    try:
+        with pytest.raises(asyncio.CancelledError, match=reason):
+            await dispatch_atomic_browser_gesture(gesture)
+    finally:
+        BROWSER_INPUT_GUARD.reset(token)
+    gesture.assert_not_called()
+    assert guard.dispatches == 0
 
 
 @pytest.mark.asyncio

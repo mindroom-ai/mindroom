@@ -7,6 +7,7 @@ import hashlib
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 from mindroom.browser.cdp_session import detach_cdp_session
 from mindroom.browser.input_authority import check_browser_input, mark_browser_dispatch
@@ -47,7 +48,8 @@ class ExtensionBrowserController:
         self.unattached_tab_ids: dict[str, int] = {}
         self._chrome_tab_to_target_id: dict[int, str] = {}
         self._target_id_to_chrome_tab: dict[str, int] = {}
-        self._page_bindings: dict[Page, tuple[str, str]] = {}
+        # Keep a detached Page's old proof until it dies, so it cannot bind to a successor.
+        self._page_bindings: WeakKeyDictionary[Page, tuple[str, str, str]] = WeakKeyDictionary()
         self._page_ready: dict[int, asyncio.Event] = {}
         self._target_ownership: dict[str, bool] = {}
 
@@ -162,7 +164,7 @@ class ExtensionBrowserController:
             and (tab := self._registry.tabs.get(target_id)) is not None
             and tab.page is page
             and (chrome_tab_id := self._target_id_to_chrome_tab.get(target_id)) is not None
-            and relay.tab_for_page_identity(binding[1]) == chrome_tab_id
+            and relay.tab_for_page_identity(binding[1], binding[2]) == chrome_tab_id
         )
 
     async def bind_new_page(
@@ -188,24 +190,26 @@ class ExtensionBrowserController:
             return None  # Closed, detached or otherwise not a verified extension page.
         raw_target = info.get("targetInfo")
         cdp_target = raw_target.get("targetId") if isinstance(raw_target, dict) else None
+        attachment_id = info.get("mindroomAttachmentId")
         if (
             self.relay is not relay
             or not self.is_relay_for_active_peer()
             or page.is_closed()
             or not isinstance(cdp_target, str)
-            or (chrome_tab_id := relay.tab_for_page_identity(cdp_target)) is None
+            or not isinstance(attachment_id, str)
+            or (chrome_tab_id := relay.tab_for_page_identity(cdp_target, attachment_id)) is None
             or (expected_target_id is not None and self.unattached_tab_ids.get(expected_target_id) != chrome_tab_id)
         ):
             return None
         existing_id = self._chrome_tab_to_target_id.get(chrome_tab_id)
-        if existing_id is not None and (tab := self._registry.tabs.get(existing_id)) is not None:
-            return existing_id if tab.page is page and self.is_bound(existing_id, page) else None
+        if page in self._page_bindings or existing_id in self._registry.tabs:
+            return existing_id if existing_id is not None and self.is_bound(existing_id, page) else None
         target_id = self._remember_unattached_tab(chrome_tab_id)
         if (owned := relay.tab_ownership(chrome_tab_id)) is not None:
             self._target_ownership[target_id] = owned
         self._registry.register(page, attach_dialog_handler=self.is_target_owned(target_id), target_id=target_id)
         self.unattached_tab_ids.pop(target_id, None)
-        self._page_bindings[page] = (target_id, cdp_target)
+        self._page_bindings[page] = (target_id, cdp_target, attachment_id)
         page.on("close", lambda _=None: self._on_bound_page_closed(relay, chrome_tab_id, target_id, page))
         if (ready := self._page_ready.get(chrome_tab_id)) is not None:
             ready.set()
@@ -410,7 +414,7 @@ class ExtensionBrowserController:
     def _on_bound_page_closed(self, relay: ExtensionCDPRelay, tab: int, target: str, page: Page) -> None:
         if (
             self.relay is relay
-            and self._page_bindings.pop(page, None) is not None
+            and page in self._page_bindings
             and self._chrome_tab_to_target_id.get(tab) == target
             and target not in self._registry.tabs
         ):
@@ -424,7 +428,6 @@ class ExtensionBrowserController:
         if (target_id := self._chrome_tab_to_target_id.get(chrome_tab_id)) is None:
             return
         if (tab := self._registry.tabs.get(target_id)) is not None:
-            self._page_bindings.pop(tab.page, None)
             tab.owns_tab = False  # Chrome, not Page teardown, owns dismissal/closure on detach.
         self._registry.remove(target_id, retire=retire)
         self._target_ownership.pop(target_id, None)

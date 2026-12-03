@@ -19,7 +19,9 @@ from urllib.parse import urlsplit
 import httpx
 import pytest
 from PIL import Image
+from playwright.async_api import Error as PlaywrightError
 
+from mindroom.browser.cdp_session import detach_cdp_session
 from mindroom.browser.page_controller import BrowserTabRegistry
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub, ExtensionPeer, ExtensionRPCError
@@ -620,7 +622,7 @@ async def test_extension_e2e_active_peer_switching_and_failover_across_two_brows
 
 
 @pytest.mark.asyncio
-async def test_extension_binds_pages_by_current_cdp_identity() -> None:
+async def test_extension_binds_pages_by_current_cdp_identity() -> None:  # noqa: PLR0915 - exercise the attachment lifetime
     """Out-of-order page readiness preserves listed IDs; old relay callbacks cannot bind."""
     from types import SimpleNamespace  # noqa: PLC0415
     from unittest.mock import AsyncMock  # noqa: PLC0415
@@ -680,13 +682,68 @@ async def test_extension_binds_pages_by_current_cdp_identity() -> None:
     relay._on_peer_event(peer, "chrome.debugger.onDetach", [{"tabId": 7}, "detached"])
     successor = relay._register_tab_session(7, {"targetInfo": {"targetId": "t-7"}, "agentCreated": False})
     relay._emit_attached(successor)
+    assert successor.target_id == first.target_id
+    assert relay.tab_for_page_identity(first.target_id, first.session_id) is None
+    await relay._handle_root_command("Target.detachFromTarget", {"sessionId": first.session_id, "targetId": "t-7"})
+    assert relay.tab_for_page_identity("t-7", successor.session_id) == 7
     assert await controller.bind_new_page(first_page, relay) is None
+    first_page.context.new_cdp_session.assert_awaited_once()
     successor_page = page_for(successor)
     assert await controller.bind_new_page(successor_page, relay) == first_id
     await first_page.close()
     assert registry.tabs[first_id].page is successor_page
     controller.reset_session_state()
     assert await controller.bind_new_page(page_for(second), relay) is None
+
+
+@pytest.mark.asyncio
+async def test_extension_reattaches_same_chrome_target_without_reusing_old_page(tmp_path: Path) -> None:
+    """After a user detach, Playwright can snapshot and navigate the same real Chrome frame ID."""
+    runner, port = await start_fixture_http_server(
+        {"/first": "<title>First</title>", "/second": "<title>Second</title>"},
+    )
+    base = f"http://127.0.0.1:{port}"
+    try:
+        async with extension_e2e_harness(tmp_path, initial_url=f"{base}/first") as (_, sim, provider):
+            tabs = (await provider.execute("tabs", {})).payload["tabs"]
+            target_id = next(tab["targetId"] for tab in tabs if tab["url"].endswith("/first"))
+            assert (await provider.execute("snapshot", {"targetId": target_id})).payload["title"] == "First"
+            extension = provider._extension
+            assert extension is not None
+            relay = extension.relay
+            assert relay is not None
+            old_page = provider.registry.tabs[target_id].page
+            [chrome_tab] = sim.attached_tab_ids
+            old_session = relay._tab_sessions[chrome_tab]
+            old_cdp = await old_page.context.new_cdp_session(old_page)
+            try:
+                tree = await old_cdp.send("Page.getFrameTree")
+                chrome_target = tree["frameTree"]["frame"]["id"]
+                assert old_session.target_id == chrome_target
+
+                await sim.trigger_user_detach_tab(chrome_tab)
+                await wait_for_condition(old_page.is_closed)
+                await sim.trigger_user_attach_tab(chrome_tab)
+                await wait_for_condition(lambda: target_id in provider.registry.tabs)
+                assert extension.relay is relay
+                successor = relay._tab_sessions[chrome_tab]
+                assert successor.target_id == chrome_target
+                assert successor.session_id != old_session.session_id
+                assert provider.registry.tabs[target_id].page is not old_page
+                assert not extension.is_bound(target_id, old_page)
+                assert await extension.bind_new_page(old_page, relay) is None
+                with pytest.raises(PlaywrightError, match=r"closed|Session with given id not found"):
+                    await old_cdp.send("Page.getFrameTree")
+                with pytest.raises(ExtensionRPCError, match="Session with given id not found"):
+                    await relay._handle_session_command(old_session.session_id, "Page.getFrameTree", {})
+
+                assert (await provider.execute("snapshot", {"targetId": target_id})).payload["title"] == "First"
+                nav = await provider.execute("navigate", {"targetId": target_id, "targetUrl": f"{base}/second"})
+                assert (nav.payload["targetId"], nav.payload["title"]) == (target_id, "Second")
+            finally:
+                await detach_cdp_session(old_cdp, fast=True)
+    finally:
+        await runner.cleanup()
 
 
 @pytest.mark.asyncio
@@ -1886,7 +1943,7 @@ async def test_extension_target_id_recovers_from_catalogue_and_is_retired_on_rem
     expected = hashlib.sha256(b"chrome-1:7").hexdigest()[:12]
     page = _FakePage()
     cdp = AsyncMock()
-    cdp.send.return_value = {"targetInfo": {"targetId": "page-proof"}}
+    cdp.send.return_value = {"targetInfo": {"targetId": "page-proof"}, "mindroomAttachmentId": "attachment"}
     page.context = Mock(new_cdp_session=AsyncMock(return_value=cdp))
     relay.tab_for_page_identity.return_value = None
     assert await controller.bind_new_page(page, relay) is None
@@ -1954,7 +2011,8 @@ async def test_explicit_read_rechecks_unbound_page_for_announced_tab(
     provider = LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path, call_timeout_seconds=1)
     relay, _, session, calls = _make_fake_relay_with_announced_tab()
     relay._emit_attached(session)
-    relay._emit_attached(relay._register_tab_session(8, {"targetInfo": {"targetId": "other"}}))
+    other = relay._register_tab_session(8, {"targetInfo": {"targetId": "other"}})
+    relay._emit_attached(other)
     relay.list_tabs = AsyncMock(return_value=[{"tabId": 7, "attachable": True}])
     extension = provider._extension
     assert extension is not None
@@ -1968,11 +2026,11 @@ async def test_explicit_read_rechecks_unbound_page_for_announced_tab(
     await provider.sync_contexts()  # The ordinary event path could not prove this Page.
     [tab] = await provider.list_tabs()
     target_id = tab["targetId"]
-    cdp.send.return_value = {"targetInfo": {"targetId": "other"}}
+    cdp.send.return_value = await relay._handle_session_command(other.session_id, "Target.getTargetInfo", {})
     with pytest.raises(PlaywrightBrowserError):
         await provider.execute("console", {"targetId": target_id})
     assert not provider.registry.tabs
-    cdp.send.return_value = {"targetInfo": {"targetId": session.target_id}}
+    cdp.send.return_value = await relay._handle_session_command(session.session_id, "Target.getTargetInfo", {})
     result = await provider.execute("console", {"targetId": target_id})
     assert result.payload["targetId"] == target_id
     assert provider.registry.tabs[target_id].page is page

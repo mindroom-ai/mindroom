@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 
-from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputDeniedError, dispatch_browser_input
+from mindroom.browser.input_authority import (
+    BROWSER_INPUT_GUARD,
+    CDP_ACTION_TIMEOUT_SECONDS,
+    INPUT_RELEASE_TIMEOUT_SECONDS,
+    BrowserInputDeniedError,
+    dispatch_atomic_browser_gesture,
+    dispatch_browser_input,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 
     from playwright.async_api import Page
 
@@ -19,13 +26,6 @@ _POINTER_INTERCEPT_MARKERS = ("intercepts pointer events", "another element woul
 
 class BrowserActionNotSentError(RuntimeError):
     """An action was refused before dispatching its input or user script."""
-
-
-def refuse_split_pointer_gesture(gesture: str) -> None:
-    """Paired desktop control cannot fence separate pointer or modifier events as one gesture."""
-    if BROWSER_INPUT_GUARD.get() is not None:
-        msg = f"Gesture not sent: paired desktop browser control does not support {gesture}."
-        raise BrowserActionNotSentError(msg)
 
 
 DOM_POINTER_HELPERS_JS = """
@@ -341,18 +341,23 @@ async def dispatch_mouse_click(
     modifiers: Sequence[str] = (),
 ) -> None:
     """Dispatch trusted CDP mouse click input at ``(cx, cy)`` while holding/releasing ``modifiers``."""
-    if modifiers:
-        refuse_split_pointer_gesture("clicks that hold modifiers separately from the pointer input")
-    held: list[str] = []
-    try:
-        for mod in modifiers:
-            await page.keyboard.down(mod)
-            held.append(mod)
+    if not modifiers:
         await dispatch_browser_input(page.mouse.click, cx, cy, button=button, click_count=click_count)
-    finally:
-        for mod in reversed(held):
-            with suppress(Exception):
-                await page.keyboard.up(mod)
+        return
+
+    async def click() -> None:
+        held: list[str] = []
+        try:
+            for mod in modifiers:
+                held.append(mod)  # The driver may press it before acknowledging the down event.
+                await page.keyboard.down(mod)
+            await page.mouse.click(cx, cy, button=button, click_count=click_count)
+        finally:
+            for mod in reversed(held):
+                with suppress(Exception):
+                    await asyncio.wait_for(page.keyboard.up(mod), timeout=INPUT_RELEASE_TIMEOUT_SECONDS)
+
+    await dispatch_atomic_browser_gesture(click, timeout=CDP_ACTION_TIMEOUT_SECONDS)
 
 
 async def _probe_pointer_target(
@@ -509,6 +514,21 @@ async def resilient_hover(page: Page, selector: str) -> None:
     await dispatch_browser_input(page.mouse.move, cx, cy)
 
 
+@asynccontextmanager
+async def hold_mouse_button(page: Page) -> AsyncIterator[None]:
+    """Release a drag's button even if the down acknowledgement or the movement fails."""
+    released = False
+    try:
+        await page.mouse.down()
+        yield
+        await page.mouse.up()
+        released = True
+    finally:
+        if not released:
+            with suppress(Exception):
+                await asyncio.wait_for(page.mouse.up(), timeout=INPUT_RELEASE_TIMEOUT_SECONDS)
+
+
 async def resilient_drag(page: Page, start_selector: str, end_selector: str) -> None:
     """Drag from ``start_selector`` to ``end_selector``, using trusted CDP mouse input on hidden tabs."""
     start_probe = await _probe_pointer_target(
@@ -524,23 +544,17 @@ async def resilient_drag(page: Page, start_selector: str, end_selector: str) -> 
     missing_end = f"Element is not attached to the DOM: {end_selector!r}"
     if callable(getattr(end_locator, "count", None)) and await end_locator.count() == 0:
         raise BrowserActionNotSentError(missing_end)
-    refuse_split_pointer_gesture("selector drags in hidden tabs")
-    pressed = False
-    try:
+
+    async def drag() -> None:
         await page.mouse.move(sx, sy)
-        await page.mouse.down()
-        pressed = True
-        end_probe = await _probe_pointer_target(end_locator, check_hidden_toggle=False, require_enabled=False)
-        if end_probe is None:
-            raise RuntimeError(missing_end)
-        ex, ey = _extract_hidden_pointer_point(end_selector, end_probe)
-        await page.mouse.move(ex, ey, steps=5)
-        await page.mouse.up()
-        pressed = False
-    finally:
-        if pressed:
-            with suppress(Exception):
-                await page.mouse.up()
+        async with hold_mouse_button(page):
+            end_probe = await _probe_pointer_target(end_locator, check_hidden_toggle=False, require_enabled=False)
+            if end_probe is None:
+                raise RuntimeError(missing_end)
+            ex, ey = _extract_hidden_pointer_point(end_selector, end_probe)
+            await page.mouse.move(ex, ey, steps=5)
+
+    await dispatch_atomic_browser_gesture(drag, timeout=CDP_ACTION_TIMEOUT_SECONDS)
 
 
 async def _fill_contenteditable(locator: Any, value: str, *, before_value: str) -> None:  # noqa: ANN401 - Playwright Locator
@@ -622,7 +636,6 @@ __all__ = [
     "BrowserActionNotSentError",
     "dispatch_mouse_click",
     "raise_pointer_probe_error",
-    "refuse_split_pointer_gesture",
     "resilient_click",
     "resilient_drag",
     "resilient_fill",
