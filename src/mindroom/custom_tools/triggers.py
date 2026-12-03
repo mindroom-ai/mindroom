@@ -292,7 +292,8 @@ class _TriggerCall:
                 ctx = await _build_event_source_context(
                     self.context,
                     owner_user_id=record.owner_user_id,
-                    target=record.target,
+                    target_room_id=record.target.room_id,
+                    target_agent=record.target.agent,
                     read_calling_state=True,
                     room_state_cache=self.room_state_cache,
                 )
@@ -1530,26 +1531,20 @@ class TriggersTools(Toolkit):
         now = time.time()
         current_room_id = resolve_room_id(context.room_id, context.runtime_paths)
         match = dict(args["match"]) if args["match"] is not None else {}
-        source_config, registered = _resolve_event_source(
-            context,
-            resolved_source_id,
-            room_scoped=call.in_scope is not None,
-        )
+        room_scoped = call.in_scope is not None
+        source_config, registered = _resolve_event_source(context, resolved_source_id, room_scoped=room_scoped)
         descriptor = (
             await _describe_subscription_source(
                 registered,
                 await _build_event_source_context(
                     context,
                     owner_user_id=context.requester_id,
-                    target=(
-                        TriggerTargetSpec(room_id=current_room_id, agent=context.agent_name, prompt=resolved_prompt)
-                        if call.in_scope is not None
-                        else None
-                    ),
-                    read_calling_state=call.in_scope is not None,
+                    target_room_id=current_room_id if room_scoped else None,
+                    target_agent=context.agent_name if room_scoped else None,
+                    read_calling_state=room_scoped,
                     room_state_cache=call.room_state_cache,
                 ),
-                room_scoped=call.in_scope is not None,
+                room_scoped=room_scoped,
             )
             if source_config is None and registered is not None
             else None
@@ -1562,7 +1557,7 @@ class TriggersTools(Toolkit):
         if not available:
             msg = (
                 f"Event source {resolved_source_id!r} is unavailable."
-                if call.in_scope is not None
+                if room_scoped
                 else await _unavailable_event_source_message(context, resolved_source_id)
             )
             raise ValueError(msg)
@@ -1601,7 +1596,8 @@ class TriggersTools(Toolkit):
                 await _build_event_source_context(
                     context,
                     owner_user_id=context.requester_id,
-                    target=target,
+                    target_room_id=target.room_id,
+                    target_agent=target.agent,
                     read_calling_state=target.room_id == current_room_id,
                     room_state_cache=call.room_state_cache,
                 ),
@@ -1745,7 +1741,8 @@ class TriggersTools(Toolkit):
                 ctx = await _build_event_source_context(
                     context,
                     owner_user_id=record.owner_user_id,
-                    target=record.target,
+                    target_room_id=record.target.room_id,
+                    target_agent=record.target.agent,
                     room_state_cache=call.room_state_cache,
                 )
                 payload["paused_reason"] = await delivery_pause_reason(registered, ctx, record)
@@ -2369,7 +2366,8 @@ async def _check_registered_history_access(
     ctx = await _build_event_source_context(
         context,
         owner_user_id=context.requester_id,
-        target=rule.target,
+        target_room_id=rule.target.room_id,
+        target_agent=rule.target.agent,
         read_calling_state=True,
         room_state_cache=room_state_cache,
     )
@@ -2433,20 +2431,19 @@ async def _build_event_source_context(
     context: ToolRuntimeContext,
     *,
     owner_user_id: str,
-    target: TriggerTargetSpec | None = None,
+    target_room_id: str | None = None,
+    target_agent: str | None = None,
     read_calling_state: bool = False,
     room_state_cache: _RoomStateCache | None = None,
 ) -> EventSourceContext:
     cache = room_state_cache if room_state_cache is not None else {}
 
-    target_room_id = resolve_room_id(target.room_id, context.runtime_paths) if target is not None else None
-    target_agent = target.agent if target is not None else None
-    target_client = (
-        _client_for_room(context, target_room_id, preferred_agent=target_agent) if target_room_id is not None else None
-    )
-    target_room_state = (
-        await _cached_room_state(target_client, target_room_id, cache) if target_room_id is not None else None
-    )
+    target_client = None
+    target_room_state = None
+    if target_room_id is not None:
+        target_room_id = resolve_room_id(target_room_id, context.runtime_paths)
+        target_client = _client_for_room(context, target_room_id, preferred_agent=target_agent)
+        target_room_state = await _cached_room_state(target_client, target_room_id, cache)
     calling_room_id = resolve_room_id(context.room_id, context.runtime_paths) if read_calling_state else None
     calling_room_state = (
         await _cached_room_state(
@@ -2681,7 +2678,8 @@ async def _resolve_updated_source(
             ctx = await _build_event_source_context(
                 context,
                 owner_user_id=existing.owner_user_id,
-                target=existing.target,
+                target_room_id=existing.target.room_id,
+                target_agent=existing.target.agent,
                 read_calling_state=call.in_scope is not None,
                 room_state_cache=call.room_state_cache,
             )

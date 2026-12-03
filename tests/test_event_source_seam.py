@@ -2051,13 +2051,18 @@ async def test_shared_room_hides_rule_after_descriptor_only_plugin_reload(tmp_pa
     """A reloaded descriptor can make an existing public rule private without changing its saved spec."""
     env = _seam_env(tmp_path)
     source_id = "example_alerts"
-    source = FakeEventSource(source_id, allowed_kinds=("alert",))
-    env.registry.register(source, owner_plugin="example")
 
     async def shared_call(action: str, **kwargs: Any) -> dict[str, Any]:  # noqa: ANN401
         return await env.call(action, room_id=_SHARED_ROOM, **kwargs)
 
     args = {"source_id": source_id, "kind": "alert", "prompt": "Watch"}
+    invalid_requests = ({"prompt": "x" * 4_001}, {"new_thread": True, "target_thread_id": "$example"})
+    unavailable = {"status": "error", "tool": "triggers", "message": f"Event source {source_id!r} is unavailable."}
+    for overrides in invalid_requests:
+        assert await shared_call("subscribe_event", **(args | overrides)) == unavailable
+
+    source = FakeEventSource(source_id, allowed_kinds=("alert",))
+    env.registry.register(source, owner_plugin="example")
     created = await shared_call("subscribe_event", **args)
     assert created["status"] == "ok", created
     trigger_id = created["trigger"]["trigger_id"]
@@ -2070,7 +2075,8 @@ async def test_shared_room_hides_rule_after_descriptor_only_plugin_reload(tmp_pa
     private = FakeEventSource(source_id, allowed_kinds=("alert",), descriptor_private_room_only=True)
     env.registry.register(private, owner_plugin="example")
     assert (await shared_call("list"))["reactive_triggers"] == []
-    assert (await shared_call("subscribe_event", **args))["message"] == f"Event source {source_id!r} is unavailable."
+    for overrides in ({}, *invalid_requests):
+        assert await shared_call("subscribe_event", **(args | overrides)) == unavailable
     for action, kwargs in (
         ("history", {}),
         ("test", {}),
