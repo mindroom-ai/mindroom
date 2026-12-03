@@ -126,6 +126,22 @@ def test_equal_rank_refreshes_error_and_new_occurrences_reset_ending(tmp_path: P
     )
 
 
+def test_late_outcomes_from_an_overlapping_occurrence_do_not_replace_the_latest(tmp_path: Path) -> None:
+    """A delayed failure or send acknowledgement belongs to A even though B has already fired."""
+    paths = test_runtime_paths(tmp_path)
+    record_schedule_run_started(paths, _ROOM, _TASK, source_event_id="$a", started_at=_NOW)
+    record_schedule_fired(paths, _ROOM, _TASK, source_event_id="$b", fired_at=_LATER)
+    record_schedule_outcome(paths, _ROOM, _TASK, source_event_id="$b", outcome="no_report", completed_at=_LATER)
+    latest = get_schedule_telemetry(paths, _ROOM, _TASK)
+    assert latest is not None
+    assert (latest.run_count, latest.last_source_event_id, latest.last_outcome) == (2, "$b", "no_report")
+
+    reopened = test_runtime_paths(tmp_path)
+    record_schedule_outcome(reopened, _ROOM, _TASK, source_event_id="$a", outcome="failed", error="earlier run failed")
+    record_schedule_fired(reopened, _ROOM, _TASK, source_event_id="$a")
+    assert get_schedule_telemetry(reopened, _ROOM, _TASK) == latest
+
+
 def test_sqlite_errors_are_fail_open_with_warnings(tmp_path: Path) -> None:
     """A damaged DB neither looks like a completed run nor breaks the caller trying to record it."""
     paths = test_runtime_paths(tmp_path)

@@ -173,6 +173,8 @@ class FinalDeliveryOutcome:
     tool_trace: tuple[ToolTraceEntry, ...] = ()
     extra_content: dict[str, Any] | None = None
     interactive_metadata: InteractiveMetadata | None = None
+    # An approval ran quietly but still closed its visible waiting message.
+    silent_no_report: bool = False
 
     def __post_init__(self) -> None:  # noqa: D105
         object.__setattr__(self, "tool_trace", tuple(self.tool_trace or ()))

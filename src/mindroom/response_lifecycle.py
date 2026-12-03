@@ -55,9 +55,9 @@ from mindroom.message_target import ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnMode, MidTurnOutcome, QueuedMessage, message_text_for_judgment
 from mindroom.post_response_effects import apply_post_response_effects
 from mindroom.response_admission import ResponseAdmissionRefusedError
-from mindroom.scheduling.run_telemetry import record_schedule_outcome
+from mindroom.scheduling.run_telemetry import MODEL_RUN_FAILED, record_schedule_outcome
 from mindroom.scheduling.scheduled_run_records import record_silent_schedule_result_if_needed
-from mindroom.streaming import strip_matching_visible_tool_markers
+from mindroom.streaming import is_error_ai_run, strip_matching_visible_tool_markers
 from mindroom.tool_jobs.control import ReplyToolCalls, pending_human_messages_context
 
 if TYPE_CHECKING:
@@ -1299,8 +1299,12 @@ class ResponseLifecycle:
                 outcome = "no_report"
             case Suppressed():
                 outcome = "suppressed"
-            case Completed() if self._turn_end is TurnOutcome.FAILED and self.identity.response_kind in {"ai", "team"}:
-                outcome, error = "failed", delivery.final_visible_body
+            case Completed() if is_error_ai_run(delivery.extra_content) or (
+                self._turn_end is TurnOutcome.FAILED and self.identity.response_kind in {"ai", "team"}
+            ):
+                outcome, error = "failed", MODEL_RUN_FAILED
+            case Completed() if delivery.silent_no_report:
+                outcome = "no_report"
             case Completed() if delivery.final_visible_event_id is not None:
                 outcome = "reported"
             case _:

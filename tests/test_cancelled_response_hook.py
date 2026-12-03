@@ -897,6 +897,29 @@ async def test_process_shutdown_escapes_real_best_effort_final_response_transfor
 
 
 @pytest.mark.asyncio
+async def test_schedule_model_failure_does_not_store_its_visible_body(tmp_path: Path) -> None:
+    """The room schedule API reads a safe failure reason, not a partial streamed answer."""
+    config, hooks = _response_hook_service(tmp_path, HookRegistry.empty())
+    envelope = replace(_envelope(), scheduled_task_id="daily")
+    lifecycle = _response_lifecycle(hooks, response_envelope=envelope, correlation_id="corr-model-failed")
+    await lifecycle.finalize(
+        FinalDeliveryOutcome(
+            ending=Completed(),
+            event_id="$response",
+            is_visible_response=True,
+            final_visible_body="Private partial answer\n\nThe model failed.",
+            delivery_kind="edited",
+        ),
+        build_post_response_outcome=lambda _delivery: ResponseOutcome(run_succeeded=False),
+        post_response_deps=_no_effects,
+    )
+
+    run = get_schedule_telemetry(runtime_paths_for(config), envelope.room_id, "daily")
+    assert run is not None
+    assert (run.last_outcome, run.last_error) == ("failed", "Model run failed")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("process_shutdown", [False, True], ids=["stop", "shutdown"])
 async def test_schedule_cancellation_is_terminal_only_for_a_turn_stop(tmp_path: Path, process_shutdown: bool) -> None:
     """Shutdown leaves the running observation intact for replay; a stopped turn gets a completion."""

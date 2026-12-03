@@ -1117,6 +1117,63 @@ async def test_a_final_status_write_refused_while_the_steward_restarts_lands_onc
 
 
 @pytest.mark.asyncio
+async def test_one_time_final_status_ack_loss_clears_its_eta_on_retry(tmp_path: Path) -> None:
+    """A homeserver that saved the status but lost the ACK won't see another write or fire."""
+    room, runtime, bots, ids = _due_task_under_a_steward(tmp_path)
+    workflow = _workflow()
+    put_state = bots["helper"].client.room_put_state.side_effect
+
+    async def lose_ack(**kwargs: object) -> object:
+        await put_state(**kwargs)
+        msg = "ACK lost after saving state"
+        raise RuntimeError(msg)
+
+    bots["helper"].client.room_put_state.side_effect = lose_ack
+    with patch("mindroom.scheduling.executor.execute_scheduled_workflow", new=_delivered()) as execute:
+        runtime.start_new_task(TASK_ID, workflow, owner_id=ids["general"])
+        _runner, task = runtime._runners[TASK_ID]
+        await asyncio.wait_for(task, timeout=2)
+
+    execute.assert_awaited_once()
+    bots["helper"].client.room_put_state.assert_awaited_once()
+    assert room.task()["content"]["status"] == "completed"
+    run = get_schedule_telemetry(runtime.runtime_paths, ROOM_ID, TASK_ID)
+    assert run is not None
+    assert run.next_run_at is None
+
+
+@pytest.mark.asyncio
+async def test_waiting_runner_only_publishes_its_unchanged_eta_once(tmp_path: Path) -> None:
+    """State still gets polled while waiting, without opening SQLite again on each poll."""
+    room, runtime, bots, _ids = _due_task_under_a_steward(tmp_path)
+    workflow = _workflow(due=False)
+    await _save_task(runtime, bots["general"].client, workflow)
+    polls = 0
+
+    async def poll(_seconds: float) -> None:
+        nonlocal polls
+        polls += 1
+        if polls == 3:
+            room.task()["content"]["status"] = "cancelled"
+
+    with (
+        patch.object(scheduling_runtime.asyncio, "sleep", new=poll),
+        patch.object(
+            scheduling_runtime,
+            "set_schedule_next_run",
+            wraps=scheduling_runtime.set_schedule_next_run,
+        ) as publish,
+    ):
+        await scheduling_runtime._TaskRunner(runtime, "general", ROOM_ID, TASK_ID).run_once(workflow)
+
+    assert polls == 3
+    assert [call.args[3] for call in publish.call_args_list] == [workflow.execute_at, None]
+    run = get_schedule_telemetry(runtime.runtime_paths, ROOM_ID, TASK_ID)
+    assert run is not None
+    assert run.next_run_at is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("replacement_slot", ["absent", "not synced"])
 async def test_a_final_status_write_refused_while_the_steward_is_replaced_lands_once_it_synced(
     tmp_path: Path,

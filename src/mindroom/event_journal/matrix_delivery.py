@@ -183,6 +183,8 @@ class MatrixDeliveryWorker:
     # Told the reply whose row just stopped being unknown, so claims that
     # waited for that reply's earlier writes run again.
     reply_row_resolved: Callable[[str], None] | None = None
+    # Observe the authoritative row after its acknowledgement or terminal refusal commits.
+    delivery_resolved: Callable[[MatrixDelivery], Awaitable[None]] | None = None
     # Runs what a reply row's acknowledgement or failure left for after its commit.
     run_reply_effects: Callable[[tuple[PostCommitEffect, ...]], Awaitable[None]] | None = None
     delivery_locks: WeakValueDictionary[str, asyncio.Lock] = field(
@@ -446,9 +448,11 @@ class MatrixDeliveryWorker:
             outcome = await self._flush(delivery_id=delivery_id, stage=stage, cancellation=cancellation)
         return await self._finish_flush(outcome, cancellation)
 
-    def _notify_reply_row_resolved(self, delivery: MatrixDelivery) -> None:
+    async def _notify_delivery_resolved(self, delivery: MatrixDelivery, stored: MatrixDelivery | None) -> None:
         if delivery.reply_id is not None and self.reply_row_resolved is not None:
             self.reply_row_resolved(delivery.reply_id)
+        if stored is not None and self.delivery_resolved is not None:
+            await self.delivery_resolved(stored)
 
     async def _prepare_pending_delivery(
         self,
@@ -463,7 +467,7 @@ class MatrixDeliveryWorker:
         if pending.membership_epoch != await self.store.membership_epoch(pending.room_id):
             retired = await self.store.retire_unattempted_intent(pending)
             if retired:
-                self._notify_reply_row_resolved(pending)
+                await self._notify_delivery_resolved(pending, replace(pending, retired=True))
             # A claimed winner still needs reconciliation.
             return _FlushOutcome(event_id=None) if retired else None
         if stage is DeliveryStage.INITIAL:
@@ -505,7 +509,7 @@ class MatrixDeliveryWorker:
             outcome = await self._record_permanent_failure(pending, error)
             current = await self.store.load_matrix_delivery(delivery_id=pending.delivery_id, stage=pending.stage)
             if current is None or current.resolved:
-                self._notify_reply_row_resolved(pending)
+                await self._notify_delivery_resolved(pending, current)
                 return outcome if current is None else replace(outcome, event_id=current.acknowledged_event_id)
             # A concurrent enqueue or materialization won the CAS. Only the store's row can be claimed.
         return None
@@ -557,10 +561,12 @@ class MatrixDeliveryWorker:
             )
             return _FlushOutcome(event_id=None, retry_required=retry_required, blocked_by_initial=blocked_final)
         outcome = await self._flush_claimed(claimed, cancellation)
-        if claimed.reply_id is not None and self.reply_row_resolved is not None:
+        if (claimed.reply_id is not None and self.reply_row_resolved is not None) or (
+            claimed.result is not None and self.delivery_resolved is not None
+        ):
             stored = await self.store.load_matrix_delivery(delivery_id=delivery_id, stage=stage)
             if stored is None or stored.resolved:
-                self._notify_reply_row_resolved(claimed)
+                await self._notify_delivery_resolved(claimed, stored)
         return outcome
 
     async def _flush_claimed(self, claimed: MatrixDelivery, cancellation: _DeliveryPass) -> _FlushOutcome:

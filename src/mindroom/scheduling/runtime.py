@@ -409,6 +409,16 @@ class _TaskRunner:
     task_id: str
     # Whether this runner ever borrowed its owner's bot; one that did is never replaced.
     used_owner: bool = field(default=False, init=False)
+    _published_next_run: datetime | None = field(default=None, init=False)
+
+    def _publish_next_run(self, next_run: datetime) -> None:
+        if next_run != self._published_next_run and set_schedule_next_run(
+            self.runtime.runtime_paths,
+            self.room_id,
+            self.task_id,
+            next_run,
+        ):
+            self._published_next_run = next_run
 
     @asynccontextmanager
     async def _operation(self) -> AsyncIterator[tuple[AgentBot, nio.AsyncClient]]:
@@ -455,6 +465,7 @@ class _TaskRunner:
                             runtime_paths=runtime.runtime_paths,
                         )
                         if current_task is None:
+                            set_schedule_next_run(runtime.runtime_paths, self.room_id, self.task_id, None)
                             return None
                         if current_task != departed_task:
                             continue
@@ -562,7 +573,9 @@ class _TaskRunner:
                             stored := await _get_pending_task_record(client, task.room_id, task.task_id, paths)
                         ):
                             self.runtime._runner_finished(self.task_id)
-                            if stored is not None:
+                            if stored is None:
+                                set_schedule_next_run(paths, task.room_id, task.task_id, None)
+                            else:
                                 self.runtime._start_runner(self.owner, self.task_id, stored.workflow)
                             return
                         await _save_task_status(client, task, status, writers=self.runtime)
@@ -614,12 +627,7 @@ class _TaskRunner:
                     except RecurringCheckpointUnavailableError:
                         await asyncio.sleep(_TASK_STATE_POLL_INTERVAL_SECONDS)
                         continue
-                    set_schedule_next_run(
-                        self.runtime.runtime_paths,
-                        self.room_id,
-                        task_id,
-                        occurrence.checkpoint.next_run_at,
-                    )
+                    self._publish_next_run(occurrence.checkpoint.next_run_at)
                     delay = (occurrence.checkpoint.next_run_at - datetime.now(UTC)).total_seconds()
                     if delay > 0:
                         await asyncio.sleep(min(delay, _TASK_STATE_POLL_INTERVAL_SECONDS))
@@ -635,7 +643,7 @@ class _TaskRunner:
                         datetime.now(UTC),
                         cron_timezone=scheduled_cron_timezone(workflow),
                     )
-                    set_schedule_next_run(self.runtime.runtime_paths, self.room_id, task_id, next_run)
+                    self._publish_next_run(next_run)
         except asyncio.CancelledError:
             with bound_log_context(**current_target.log_context):
                 logger.info("cron_task_cancelled", task_id=task_id)
@@ -672,7 +680,7 @@ class _TaskRunner:
                             logger.error("No execution time provided for one-time task", task_id=task_id)
                             return
 
-                        set_schedule_next_run(self.runtime.runtime_paths, self.room_id, task_id, execute_at)
+                        self._publish_next_run(execute_at)
                         delay = (execute_at - datetime.now(UTC)).total_seconds()
                         if delay <= 0:
                             break

@@ -66,6 +66,7 @@ from mindroom.delivery_gateway import (
     EditTextRequest,
     FinalDeliveryRequest,
     SendTextRequest,
+    scheduled_reply_result,
 )
 from mindroom.error_handling import StructuredReplyError, describe_reply_error, model_error_labels
 from mindroom.event_journal import (
@@ -140,6 +141,7 @@ from mindroom.reply_turn.request import (
 )
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt
 from mindroom.run_telemetry import TurnTelemetry, prior_approval_provider_calls, project_run_telemetry
+from mindroom.scheduling.run_telemetry import record_schedule_outcome
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.streaming import PROGRESS_PLACEHOLDER
 from mindroom.teams.resume import continue_paused_team_run, hydrate_team_member_runs
@@ -1147,6 +1149,7 @@ class ApprovalContinuationRunner:
             raise RuntimeError(msg)
         # What the FINAL showed: the final transform's display when it reshaped the answer.
         body, _trace = render_body(decode_presentation(reply.possibly_shown or reply.presentation))
+        scheduled = scheduled_reply_result(delivery)
         return FinalDeliveryOutcome(
             # A frozen FINAL may be the failure or cancellation its span ended with.
             ending=_ending_of_span(span),
@@ -1156,6 +1159,7 @@ class ApprovalContinuationRunner:
             delivery_kind="edited" if delivery.edits_event_id is not None else "sent",
             extra_content=visible,
             interactive_metadata=interactive_metadata,
+            silent_no_report=scheduled is not None and scheduled[2] == "no_report",
         )
 
     @with_ai_policy_scope(
@@ -1841,20 +1845,36 @@ class ApprovalContinuationRunner:
         current = await self._prepare_failure(current if current.state == "failing" else observed, failure)
         if current is None:
             return False
-        if await self.deps.replies.finish_approval(current.approval_id):
-            return True
-        written = await self.deps.delivery_gateway.write_approval_failure_note(
-            current.response_event_id,
-            approval_id=current.approval_id,
-            note=_FAILURE_NOTES.get(failure.kind, NoteKind.ERROR),
-            text=failure.reason,
-            target=continuation_target(current),
-            model_name=current.runtime_model_name,
-            error_info=failure.error_info if failure.kind is ApprovalFailureKind.ERROR else None,
-            turn_restrictions=current.origin.restrictions,
-        )
-        # The reply's records show the note; the finish ends the reply.
-        return written and await self.deps.replies.finish_approval(current.approval_id)
+        if not await self.deps.replies.finish_approval(current.approval_id):
+            written = await self.deps.delivery_gateway.write_approval_failure_note(
+                current.response_event_id,
+                approval_id=current.approval_id,
+                note=_FAILURE_NOTES.get(failure.kind, NoteKind.ERROR),
+                text=failure.reason,
+                target=continuation_target(current),
+                model_name=current.runtime_model_name,
+                error_info=failure.error_info if failure.kind is ApprovalFailureKind.ERROR else None,
+                turn_restrictions=current.origin.restrictions,
+            )
+            if not written or not await self.deps.replies.finish_approval(current.approval_id):
+                return False
+        failure = current.failure or failure
+        if (
+            current.scheduled_task_id is not None
+            and failure.kind is not ApprovalFailureKind.SHUTDOWN
+            and not current_task_is_process_shutdown()
+        ):
+            failed = failure.kind is ApprovalFailureKind.ERROR
+            await asyncio.to_thread(
+                record_schedule_outcome,
+                self.deps.runtime_paths,
+                current.room_id,
+                current.scheduled_task_id,
+                source_event_id=current.scheduled_source_event_id or current.source_event_ids[0],
+                outcome="failed" if failed else "cancelled",
+                error=failure.reason if failed else None,
+            )
+        return True
 
     async def _release_to_replay(self, continuation: ApprovalContinuation, failure: ApprovalFailure) -> None:
         """End an interrupted continuation's cards and release it: its sources go back to replay unless a Stop ends the reply."""

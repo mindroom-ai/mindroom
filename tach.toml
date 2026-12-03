@@ -1780,6 +1780,7 @@ visibility = [
 [[modules]]
 path = "mindroom.approval.continuation_runner"
 depends_on = [
+    "mindroom.scheduling.run_telemetry",
     "mindroom.ai_policy",
     "mindroom.agent_cli.cli_approval_waits",
     "mindroom.ai_run_metadata",
@@ -4641,6 +4642,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.delivery_gateway"
 depends_on = [
+    "mindroom.scheduling.run_telemetry",
     "mindroom.ai_run_metadata",
     "mindroom.cancellation",
     "mindroom.failure_text",
@@ -8734,6 +8736,8 @@ depends_on = ["mindroom.durable_write", "mindroom.logging_config", "mindroom.red
 visibility = [
     "mindroom.api.room_schedules",
     "mindroom.api.schedules",
+    "mindroom.approval.continuation_runner",
+    "mindroom.delivery_gateway",
     "mindroom.response_lifecycle",
     "mindroom.response_runner",
     "mindroom.scheduling.executor",

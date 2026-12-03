@@ -125,6 +125,7 @@ from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.response_lifecycle import answer_suppression
 from mindroom.response_shutdown_diagnostics import ResponseShutdownPhase, response_shutdown_phase
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
+from mindroom.scheduling.run_telemetry import MODEL_RUN_FAILED, record_schedule_outcome
 from mindroom.stop import send_stop_button
 from mindroom.streaming import (
     USER_STOP_CANCEL_MSG,
@@ -179,6 +180,37 @@ logger = get_logger(__name__)
 
 _BEFORE_RESPONSE_HOOK_FAILURE_TEXT = "Response failed. Please retry."
 _SEGMENT_PAYLOADS_RESULT_KEY = "io.mindroom.matrix_segment_payloads"
+_SCHEDULE_RUN_RESULT_KEY = "scheduled_run"
+type _DeliveredScheduleOutcome = Literal["reported", "no_report", "failed"]
+
+
+def _scheduled_reply_result(
+    identity: ResponseIdentity,
+    content: Mapping[str, Any],
+    *,
+    no_report: bool = False,
+) -> dict[str, object] | None:
+    envelope = identity.response_envelope
+    if envelope.scheduled_task_id is None:
+        return None
+    outcome = "failed" if is_error_ai_run(content) else "no_report" if no_report else "reported"
+    return {
+        _SCHEDULE_RUN_RESULT_KEY: [
+            envelope.scheduled_task_id,
+            envelope.scheduled_source_event_id or envelope.source_event_id,
+            outcome,
+        ],
+    }
+
+
+def scheduled_reply_result(
+    delivery: MatrixDelivery,
+) -> tuple[str, str, _DeliveredScheduleOutcome] | None:
+    """Read schedule identity and semantic outcome from a frozen answer (not its Matrix body)."""
+    match (delivery.result or {}).get(_SCHEDULE_RUN_RESULT_KEY):
+        case [str(task_id), str(source_event_id), "reported" | "no_report" | "failed" as outcome]:
+            return task_id, source_event_id, cast("_DeliveredScheduleOutcome", outcome)
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -877,8 +909,26 @@ class DeliveryGateway:
             process_shutdown_requested=current_task_is_process_shutdown,
             delivery_locks=self._delivery_turn_locks,
             reply_row_resolved=self.deps.reply_row_resolved,
+            delivery_resolved=self._settle_scheduled_delivery,
             run_reply_effects=self._run_reply_effects,
             prepare_before_claim=partial(self._prepare_unattempted_delivery, on_failure=on_preparation_failure),
+        )
+
+    async def _settle_scheduled_delivery(self, delivery: MatrixDelivery) -> None:
+        if (scheduled := scheduled_reply_result(delivery)) is None:
+            return
+        task_id, source_event_id, outcome = scheduled
+        error = MODEL_RUN_FAILED if outcome == "failed" else None
+        if delivery.acknowledged_event_id is None:
+            outcome, error = "failed", FailureCause.DELIVERY_FAILED.value
+        await asyncio.to_thread(
+            record_schedule_outcome,
+            self.deps.runtime_paths,
+            delivery.room_id,
+            task_id,
+            source_event_id=source_event_id,
+            outcome=outcome,
+            error=error,
         )
 
     def _recovery_worker(self) -> MatrixDeliveryWorker:
@@ -2032,11 +2082,7 @@ class DeliveryGateway:
             )
         # What the reply shows is what its outcome reports and freezes, earlier spans' work included.
         shown_text, _shown_trace = _reply_body(display_text, draft.tool_trace, reply_write.shown)
-        delivery_result: dict[str, object] | None = None
         metadata = interactive_response.interactive_metadata
-        if handle.span.kind is rl.SpanKind.APPROVAL_RESUME:
-            # Recovery after a restart registers an approved run's question from its frozen answer.
-            delivery_result = None if metadata is None else {"interactive": metadata.to_metadata()}
 
         edited_event_id = request.existing_event_id
         if edited_event_id is not None:
@@ -2048,6 +2094,11 @@ class DeliveryGateway:
             provisional=handle.ai_run_progress.payload(fallback_model=handle.reply_model),
             edited_existing=edited_event_id is not None,
         )
+        no_report = suppression_reason is Suppression.SILENT_NO_REPORT
+        delivery_result = _scheduled_reply_result(request.identity, delivery_extra_content, no_report=no_report)
+        if handle.span.kind is rl.SpanKind.APPROVAL_RESUME and metadata is not None:
+            # Recovery after a restart registers an approved run's question from its frozen answer.
+            delivery_result = {**(delivery_result or {}), "interactive": metadata.to_metadata()}
         await self._maybe_suppress_final_push(
             delivery_extra_content,
             target=request.target,
@@ -2090,6 +2141,7 @@ class DeliveryGateway:
             tool_trace=tuple(draft.tool_trace or ()),
             extra_content=delivery_extra_content,
             interactive_metadata=interactive_response.interactive_metadata,
+            silent_no_report=no_report,
         )
 
     async def _reply_hook_failed(
@@ -2348,7 +2400,7 @@ class DeliveryGateway:
         assert handle is not None, "every reply stream runs in its reply span"
         handle.base = handle.base.with_turn_restrictions(request.identity.response_envelope.origin.restrictions)
         provenance = self._reply_provenance(request.identity, handle)
-        reply_hooks = self._reply_stream_hooks(handle, request.target, provenance)
+        reply_hooks = self._reply_stream_hooks(handle, request.target, provenance, request.identity)
         return await send_streaming_response(
             client,
             request.target,
@@ -2393,6 +2445,7 @@ class DeliveryGateway:
         handle: SpanHandle,
         target: MessageTarget,
         provenance: TurnOutput,
+        identity: ResponseIdentity,
     ) -> _ReplyStreamHooks:
         """Return the streamer callbacks that make a span's stream a durable reply.
 
@@ -2416,6 +2469,7 @@ class DeliveryGateway:
             *,
             content: dict[str, Any],
             new_text: str | None,
+            terminal: bool = False,
         ) -> DeliveredMatrixEvent | None:
             """Deliver one stream row; a Stop committed after it was rendered ends the stream instead."""
             self._ready_client()
@@ -2427,7 +2481,7 @@ class DeliveryGateway:
                     provenance=provenance,
                     # A create's text is its content's body; an edit names its new text.
                     new_text=new_text,
-                    result=None,
+                    result=_scheduled_reply_result(identity, content) if terminal else None,
                 )
             except ReplyWriteRefusedError as refused:
                 if refused.transition.outcome is not ReplyOutcome.RECOMPUTE:
@@ -2483,7 +2537,7 @@ class DeliveryGateway:
             del client, room_id, display_text
             if progress.placeholder_only:
                 return None
-            return await deliver(terminal(progress), content=content, new_text=None)
+            return await deliver(terminal(progress), content=content, new_text=None, terminal=True)
 
         async def terminal_edit(
             client: nio.AsyncClient,
@@ -2497,7 +2551,7 @@ class DeliveryGateway:
             del client, room_id
             if progress.placeholder_only:
                 return DeliveredMatrixEvent(event_id=event_id, content_sent=content)
-            return await deliver(terminal(progress), content=content, new_text=display_text)
+            return await deliver(terminal(progress), content=content, new_text=display_text, terminal=True)
 
         async def progress_write_ahead(progress: ProgressState, *, shown_live: bool = False) -> ProgressPermission:
             return await handle.runtime.write_ahead(handle, shown(progress), shown_live=shown_live)
@@ -2537,7 +2591,7 @@ class DeliveryGateway:
         assert handle is not None, "progress streams into the reply of the span that runs it"
         handle.base = handle.base.with_turn_restrictions(identity.response_envelope.origin.restrictions)
         provenance = TurnOutput(handle.base.turn_restrictions)
-        hooks = self._reply_stream_hooks(handle, target, provenance)
+        hooks = self._reply_stream_hooks(handle, target, provenance, identity)
         progress = stream_progress_edits(
             self._ready_client(),
             target,

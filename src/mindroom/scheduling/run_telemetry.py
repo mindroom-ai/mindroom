@@ -31,6 +31,8 @@ _PRECEDENCE = {
     "failed": 7,
 }
 _UNFINISHED = {"delivered", "running"}
+_RECENT_EVENT_LIMIT = 32
+MODEL_RUN_FAILED = "Model run failed"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schedule_run_telemetry (
@@ -45,6 +47,15 @@ CREATE TABLE IF NOT EXISTS schedule_run_telemetry (
     next_run_at TEXT,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (room_id, task_id)
+)
+"""
+_EVENT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS schedule_run_events (
+    room_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    source_event_id TEXT NOT NULL,
+    seen_seq INTEGER NOT NULL,
+    PRIMARY KEY (room_id, task_id, source_event_id)
 )
 """
 
@@ -80,6 +91,7 @@ def _database(path: Path, *, write: bool = False) -> Iterator[sqlite3.Connection
         if write:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute(_SCHEMA)
+            db.execute(_EVENT_SCHEMA)
         yield db
 
 
@@ -127,12 +139,12 @@ def set_schedule_next_run(
     room_id: str,
     task_id: str,
     next_run_at: datetime | None,
-) -> None:
-    """Publish the planned occurrence, leaving unchanged observations untouched."""
+) -> bool:
+    """Publish the planned occurrence; return whether the ETA was set or already current."""
     path = _path(runtime_paths)
     try:
         if next_run_at is None and not path.exists():
-            return
+            return True
         with _database(path, write=True) as db:
             if next_run_at is None:
                 db.execute(
@@ -140,18 +152,21 @@ def set_schedule_next_run(
                     WHERE room_id = ? AND task_id = ? AND next_run_at IS NOT NULL""",
                     (_iso(datetime.now(UTC)), room_id, task_id),
                 )
-                return
-            db.execute(
-                """
+            else:
+                db.execute(
+                    """
                 INSERT INTO schedule_run_telemetry (room_id, task_id, next_run_at, updated_at) VALUES (?, ?, ?, ?)
                 ON CONFLICT (room_id, task_id) DO UPDATE SET
                     next_run_at = excluded.next_run_at, updated_at = excluded.updated_at
                 WHERE next_run_at IS NOT excluded.next_run_at
                 """,
-                (room_id, task_id, _iso(next_run_at), _iso(datetime.now(UTC))),
-            )
+                    (room_id, task_id, _iso(next_run_at), _iso(datetime.now(UTC))),
+                )
     except (OSError, sqlite3.Error):
         logger.warning("schedule_telemetry_write_failed", room_id=room_id, task_id=task_id, exc_info=True)
+        return False
+    else:
+        return True
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -163,6 +178,15 @@ def _safe_error(error: str | None) -> str | None:
         return None
     printable = "".join(char if char.isprintable() else " " for char in redact_sensitive_text(error))
     return " ".join(printable.split())[:240].rstrip() or None
+
+
+def _remember_event(db: sqlite3.Connection, room_id: str, task_id: str, event_id: str, count: int) -> bool:
+    return bool(
+        db.execute(
+            "INSERT OR IGNORE INTO schedule_run_events (room_id, task_id, source_event_id, seen_seq) VALUES (?, ?, ?, ?)",
+            (room_id, task_id, event_id, count),
+        ).rowcount,
+    )
 
 
 def record_schedule_outcome(
@@ -189,11 +213,23 @@ def record_schedule_outcome(
                 FROM schedule_run_telemetry WHERE room_id = ? AND task_id = ?""",
                 (room_id, task_id),
             ).fetchone()
-            same_run = (
-                source_event_id is not None and last is not None and source_event_id == last["last_source_event_id"]
-            )
             count = last["run_count"] if last is not None else 0
-            if same_run:
+            previous_event = last["last_source_event_id"] if last is not None else None
+            if previous_event is not None:
+                # Keep the old identity even when upgrading from the single-row store.
+                _remember_event(db, room_id, task_id, previous_event, count)
+            same_run = source_event_id is not None and source_event_id == previous_event
+            if source_event_id is not None and not same_run:
+                if not _remember_event(db, room_id, task_id, source_event_id, count + 1):
+                    return  # A responder for an earlier run must not replace the latest one.
+                db.execute(
+                    """DELETE FROM schedule_run_events WHERE room_id = ? AND task_id = ? AND source_event_id IN (
+                        SELECT source_event_id FROM schedule_run_events WHERE room_id = ? AND task_id = ?
+                        ORDER BY seen_seq DESC LIMIT -1 OFFSET ?
+                    )""",
+                    (room_id, task_id, room_id, task_id, _RECENT_EVENT_LIMIT),
+                )
+            if same_run and last is not None:
                 fired = last["last_fired_at"] or fired
                 if _PRECEDENCE[outcome] < _PRECEDENCE.get(last["last_outcome"], 0):
                     outcome, completed, safe_error = last["last_outcome"], last["last_completed_at"], last["last_error"]

@@ -54,6 +54,7 @@ from mindroom.config.models import ModelConfig
 from mindroom.constants import (
     CONTINUED_RUNS_METADATA_KEY,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+    SILENT_SCHEDULE_NO_REPLY_TOKEN,
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_CANCELLED,
     STREAM_STATUS_COMPLETED,
@@ -156,7 +157,7 @@ from mindroom.runtime_shutdown import (
     ResponseShutdownTimeoutError,
     RuntimeShutdownIntent,
 )
-from mindroom.scheduling.run_telemetry import get_schedule_telemetry
+from mindroom.scheduling.run_telemetry import get_schedule_telemetry, record_schedule_run_started
 from mindroom.session_storage.summary_rows import Fold, append_summary
 from mindroom.stop import SpanRegistry
 from mindroom.streaming import (
@@ -4188,6 +4189,97 @@ async def test_streamed_approval_continuation_that_pauses_again_ends_on_its_new_
         (STREAM_STATUS_STREAMING, "Checked the report."),
         (STREAM_STATUS_APPROVAL_PENDING, paused.response_text),
     ]
+
+
+@pytest.mark.asyncio
+async def test_stopping_a_paused_scheduled_approval_settles_its_run(tmp_path: Path) -> None:
+    """A Stop ends a paused schedule even when no model attempt is running to finalize it."""
+    runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
+    unique_room_send_responses(runner.locked.client())
+    store = runner.deps.replies.store
+    await _admit_approval_source(store)
+    continuation = approval_continuation(
+        state="waiting",
+        scheduled_task_id="daily",
+        scheduled_source_event_id="$trigger",
+    )
+    assert await paused_for_approval(store, continuation) is not None
+    paths = runner.deps.runtime_paths
+    record_schedule_run_started(paths, continuation.room_id, "daily", source_event_id="$trigger")
+
+    with patch(
+        "mindroom.approval.response.approval_manager.get_approval_store",
+        return_value=MagicMock(expire_continuation_cards=AsyncMock(return_value=True)),
+    ):
+        assert await runner.deps.delivery_gateway.stop_reply(
+            "$waiting",
+            7,
+            room_id=continuation.room_id,
+            may_wait=False,
+        )
+        stopped = await store.approvals.approval_continuation(continuation.approval_id)
+        assert stopped is not None
+        assert stopped.state == "failing"
+        await dispatch_approval(
+            runner.approvals,
+            stopped,
+            target=_target(thread_id="$thread", reply_to_event_id="$source"),
+        )
+
+    assert await store.approvals.approval_continuation(continuation.approval_id) is None
+    run = get_schedule_telemetry(paths, continuation.room_id, "daily")
+    assert run is not None
+    assert (run.run_count, run.last_source_event_id, run.last_outcome) == (1, "$trigger", "cancelled")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [False, True], ids=["live", "recovered"])
+async def test_resumed_silent_schedule_closes_waiting_reply_without_reporting(tmp_path: Path, *, recover: bool) -> None:
+    """The approval's closing edit is visible, but it is not a finding."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    unique_room_send_responses(runner.locked.client())
+    store = runner.deps.replies.store
+    await _admit_approval_source(store)
+    continuation = approval_continuation(
+        origin=message_origin(sender_id="@user:localhost", source_kind=SILENT_SCHEDULE_SOURCE_KIND),
+        scheduled_task_id="daily",
+        scheduled_source_event_id="$trigger",
+    )
+    assert await paused_for_approval(store, continuation) is not None
+    paths = runner.deps.runtime_paths
+    record_schedule_run_started(paths, continuation.room_id, "daily", source_event_id="$trigger")
+    continued = CompletedApprovalRun(response_text=SILENT_SCHEDULE_NO_REPLY_TOKEN, metadata_content={})
+    client = runner.locked.client()
+    matrix_unavailable = (
+        patch.object(
+            client,
+            "room_send",
+            new=AsyncMock(side_effect=OSError("homeserver temporarily unreachable")),
+        )
+        if recover
+        else nullcontext()
+    )
+    target = _target(thread_id="$thread", reply_to_event_id="$source")
+    async with resumed_approval(bot, continuation) as claimed:
+        with (
+            matrix_unavailable,
+            patch.object(
+                runner.approvals,
+                "_continue_entity_call",
+                new=AsyncMock(return_value=continued),
+            ),
+        ):
+            ending = await runner.approvals._run_claimed_approval_lifecycle(claimed, target=target)
+
+    assert ending == (Owed() if recover else Completed())
+    if recover:
+        await dispatch_approval(runner.approvals, claimed, target=target)
+    assert _approval_reply_edits(client) == [(STREAM_STATUS_COMPLETED, "Done.")]
+    assert await store.approvals.approval_continuation(continuation.approval_id) is None
+    run = get_schedule_telemetry(paths, continuation.room_id, "daily")
+    assert run is not None
+    assert (run.run_count, run.last_source_event_id, run.last_outcome) == (1, "$trigger", "no_report")
 
 
 @pytest.mark.asyncio

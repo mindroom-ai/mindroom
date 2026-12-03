@@ -3013,6 +3013,53 @@ class TestAgentBot(AgentBotTestBase):
         assert "thread_summary_!test:localhost_$root_event" in scheduled_names
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [False, True], ids=["collected", "streamed"])
+    async def test_outbox_recovery_settles_the_scheduled_run(
+        self,
+        mock_agent_user: AgentMatrixUser,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        streaming: bool,
+    ) -> None:
+        """Only a terminal answer's Matrix acknowledgement makes it a reported run."""
+        config = self._config_for_storage(tmp_path)
+        paths = runtime_paths_for(config)
+        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=paths)
+        install_direct_response_admission(bot)
+        bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client, prefix="$response")
+        _set_knowledge_for_agent(bot, MagicMock(return_value=None))
+        install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Finding")])})
+        envelope = replace(request_envelope(source_kind=SCHEDULED_SOURCE_KIND), scheduled_task_id="daily")
+        request = _response_request(response_envelope=envelope)
+
+        async def defer_final(
+            client: nio.AsyncClient,
+            room_id: str,
+            content: dict[str, Any],
+            **kwargs: object,
+        ) -> object:
+            visible = content.get("m.new_content", content)
+            if visible.get(AI_RUN_METADATA_KEY, {}).get("status") == "completed":
+                return MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "homeserver hiccup")
+            return await send_frozen_outcome(client, room_id, FrozenContent(content), **kwargs)
+
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", new=defer_final):
+            assert (await _respond(bot, request, streaming=streaming)).ending == Owed()
+        owed = get_schedule_telemetry(paths, envelope.room_id, "daily")
+        assert owed is not None
+        assert (owed.run_count, owed.last_outcome, owed.last_completed_at) == (1, "running", None)
+
+        result = await bot._delivery_gateway.recover_deliveries()
+        assert result.complete
+        assert result.recovered == 1
+        run = get_schedule_telemetry(paths, envelope.room_id, "daily")
+        assert run is not None
+        assert (run.run_count, run.last_outcome) == (1, "reported")
+        assert run.last_completed_at is not None
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("delivery", ["collected", "streamed", "recovered"])
     async def test_pending_idle_compaction_waits_for_matrix_delivery(
         self,
