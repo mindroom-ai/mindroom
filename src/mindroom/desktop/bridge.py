@@ -272,6 +272,7 @@ class _ControlGrant:
     deadline: float
     expires_at_ms: int | None
     computer: bool
+    revoked: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -784,10 +785,11 @@ class DesktopBridge:
         if controller_key is not None:
             self._require_controller(controller_key)
         with self._control_lock:
-            if controller_key is None:
-                self._control_grants.clear()
-            else:
-                self._control_grants.pop(controller_key, None)
+            keys = (controller_key,) if controller_key is not None else tuple(self._control_grants)
+            for key in keys:
+                if (grant := self._control_grants.pop(key, None)) is not None and grant.computer:
+                    # Retain scope only for diagnostics; HUD Stop and Revoke use the same request.
+                    self._control_grants[key] = replace(grant, revoked=True)
         return self.local_status()
 
     def revoke_control(self, controller_key: str | None = None) -> dict[str, object]:
@@ -1565,13 +1567,12 @@ class DesktopBridge:
             isinstance(app_id, str)
             and app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._computer_scope(controller_key))
         ):
-            # A pause can remove computer scope without changing the saved allowlist.
             if (
                 isinstance(app_id, str)
-                and self._is_controller_interrupted(controller_key)
+                and self._computer_control_ended(controller_key)
                 and app_targetable(app_id, self.policy.allowed_app_ids, all_apps=True)
             ):
-                error = USER_INTERRUPTED_ERROR
+                error = "Whole-computer control is no longer active. Ask the user to resume control."
             else:
                 error = "Desktop command must target an application in the local allowlist."
         elif command.action in DESKTOP_CONTROL_ACTIONS:
@@ -1586,7 +1587,7 @@ class DesktopBridge:
             return USER_INTERRUPTED_ERROR
         with self._control_lock:
             grant = self._control_grants.get(key)
-        if grant is None:
+        if grant is None or grant.revoked:
             return "Desktop control is disabled; this bridge is observe-only."
         if not self._grant_active(grant):
             return "Local desktop control lease has expired."
@@ -2510,8 +2511,10 @@ class DesktopBridge:
 
     def _grant_active(self, grant: _ControlGrant) -> bool:
         return (
-            grant.expires_at_ms is None or self.clock() * 1000 < grant.expires_at_ms
-        ) and self.monotonic_clock() < grant.deadline
+            not grant.revoked
+            and (grant.expires_at_ms is None or self.clock() * 1000 < grant.expires_at_ms)
+            and self.monotonic_clock() < grant.deadline
+        )
 
     def _control_available(self, controller_key: str | None = None) -> bool:
         """Report live control; only a local grant sets the deadline of control that has no expiry."""
@@ -2530,6 +2533,11 @@ class DesktopBridge:
                 return grant is not None and grant.computer and self._grant_active(grant)
             items = list(self._control_grants.items())
         return any(grant.computer and self._grant_active(grant) for key, grant in items if key in self._controllers)
+
+    def _computer_control_ended(self, controller_key: str) -> bool:
+        with self._control_lock:
+            grant = self._control_grants.get(controller_key)
+            return grant is not None and grant.computer and not self._grant_active(grant)
 
     def _live_scope(self, controller_key: str) -> bool:
         """Give the provider, which checks every target itself, the scope live control has right now."""

@@ -57,7 +57,7 @@ from mindroom.desktop.command_journal import (
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media
-from mindroom.desktop.os_safety import USER_INTERRUPTED_ERROR, protected_security_app_error
+from mindroom.desktop.os_safety import protected_security_app_error
 from mindroom.desktop.protocol import (
     DESKTOP_COMMAND_EVENT_TYPE,
     DESKTOP_SHELL_PROTOCOL_VERSION,
@@ -2383,7 +2383,7 @@ async def test_computer_control_never_expires_and_a_timed_lease_keeps_to_the_sav
     assert await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 2) is None
     assert await _app_error(bridge, transport, "click", OTHER_APP_ID, 3) is None
     assert bridge.revoke_local_control()["gui_mode"] == "observe_only"
-    assert "allowlist" in (await _app_error(bridge, transport, "click", OTHER_APP_ID, 4) or "")
+    assert "no longer active" in (await _app_error(bridge, transport, "click", OTHER_APP_ID, 4) or "")
     assert "observe-only" in (await _app_error(bridge, transport, "click", APP_ID, 5) or "")
 
 
@@ -2476,6 +2476,7 @@ async def test_computer_scope_ends_with_its_grant(transport: AsyncMock, ending: 
     if ending == "revoke":
         bridge.revoke_local_control()
     elif ending == "saved_apps_grant":
+        bridge.revoke_local_control()
         bridge.grant_local_control(60)
     else:
         await bridge.stop()
@@ -2483,7 +2484,8 @@ async def test_computer_scope_ends_with_its_grant(transport: AsyncMock, ending: 
     assert bridge.local_status()["control_scope"] == "saved_apps"
     if ending == "stop":
         return
-    assert "allowlist" in (await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 2) or "")
+    expected = "no longer active" if ending == "revoke" else "allowlist"
+    assert expected in (await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 2) or "")
     assert provider.calls == calls
     await _handle(bridge, _event(_command("list_apps", request_id="r3", sequence=3)))
     assert _response(transport).result["apps"] == [DesktopApp(APP_ID, "Editor", True).to_result()]
@@ -2493,8 +2495,8 @@ async def test_computer_scope_ends_with_its_grant(transport: AsyncMock, ending: 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["get_app_state", "keypress"])
 @pytest.mark.parametrize("queued", [False, True], ids=["admission", "execution"])
-async def test_paused_computer_scope_reports_interruption(transport: AsyncMock, action: str, queued: bool) -> None:
-    """A pause reports why the unsaved app is no longer reachable, even for admitted commands."""
+async def test_revoked_computer_scope_asks_user_to_resume(transport: AsyncMock, action: str, queued: bool) -> None:
+    """The HUD's unscoped revoke denies new and queued commands without asking for an allowlist edit."""
     provider = FakeProvider()
     bridge = _granting_bridge(provider, [NOW_SECONDS])
     bridge.grant_local_control(computer=True)
@@ -2507,23 +2509,27 @@ async def test_paused_computer_scope_reports_interruption(transport: AsyncMock, 
     if queued:
         await bridge.on_to_device_event(event)
 
-    bridge._interrupted_controllers.add(bridge._primary_controller_key())
-    bridge.revoke_local_control()
+    status = bridge.revoke_local_control()
+    assert status["control_available"] is False
+    assert "interrupted_by_user" not in status
     if not queued:
         await bridge.on_to_device_event(event)
     await _execute(bridge)
     await bridge.deliver_pending()
 
-    assert _response(transport).error == USER_INTERRUPTED_ERROR
+    response = _response(transport)
+    assert response.error == "Whole-computer control is no longer active. Ask the user to resume control."
+    assert "requires_requery" not in response.result
     assert provider.calls == calls
+    bridge.grant_local_control(computer=True, controller_key=controller_journal_key(CONTROLLER))
+    assert await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 3) is None
 
 
 @pytest.mark.asyncio
-async def test_paused_computer_scope_keeps_hard_block_errors(transport: AsyncMock) -> None:
-    """A pause cannot explain a refusal for an app that computer scope cannot reach."""
+async def test_revoked_computer_scope_keeps_hard_block_errors(transport: AsyncMock) -> None:
+    """A revoke does not change the errors for apps that computer scope cannot reach."""
     bridge = _granting_bridge(FakeProvider(), [NOW_SECONDS])
     bridge.grant_local_control(computer=True)
-    bridge._interrupted_controllers.add(bridge._primary_controller_key())
     bridge.revoke_local_control()
 
     assert await _app_error(bridge, transport, "get_app_state", "chat.mindroom.menubar", 1) == (
