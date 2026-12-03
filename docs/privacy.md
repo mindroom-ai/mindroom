@@ -5,7 +5,7 @@ icon: lucide/eye-off
 
 # Privacy Policy
 
-Last updated: 2026-12-01
+Last updated: 2026-12-02
 
 This Privacy Policy explains how MindRoom and related MindRoom clients/services handle information.
 
@@ -15,7 +15,7 @@ This policy applies to:
 
 - MindRoom software running in local, self-hosted, or hosted installations
 - MindRoom services and documentation operated by MindRoom
-- MindRoom client applications (including the iOS and Android apps)
+- MindRoom client applications (including the iOS and Android apps, the macOS app, and the MindRoom Browser Control browser extension)
 
 ## Who Can Access Your Information
 
@@ -94,6 +94,38 @@ The iOS app may request access to:
 - **Local Network**: to connect to a local/self-hosted Matrix homeserver on your network
 
 These permissions are only used to provide the corresponding app features.
+
+## Browser Extension
+
+**MindRoom Browser Control** lets a paired MindRoom agent work in your signed-in browser profile.
+The extension communicates only with the locally installed MindRoom Desktop Native Messaging host (`chat.mindroom.browser`) on the same machine.
+The extension itself does not open remote network connections, load remote code, or send telemetry or analytics.
+
+The extension can relay open-tab metadata (including URLs, titles, and whether a tab is active) to the local bridge without attaching a debugger.
+The toolbar popup reads tab metadata locally to show the active and attached tabs.
+For page-level access, the extension attaches `chrome.debugger` as needed for an agent request on an eligible tab or when you choose **Attach Active Tab**.
+It can also attach to tabs an agent creates and eligible pop-ups opened by attached pages.
+Internal pages using `chrome://`, `brave://`, `edge://`, `vivaldi://`, `devtools://`, `chrome-extension://`, or `view-source:` and Chrome Web Store pages are blocked from attachment.
+
+The extension uses these browser permissions:
+
+- `debugger`: Inspect the DOM and accessibility structure, capture screenshots, and run requested actions on attached tabs.
+- `tabs`: Read tab metadata and open, switch to, or close tabs for browser control.
+- `tabGroups`: Place agent-created tabs in a blue **MindRoom** tab group where supported.
+- `nativeMessaging`: Exchange requests and results with the local MindRoom Desktop host.
+- `alarms`: Check once a minute and reconnect to the local host if needed, including after the Manifest V3 service worker restarts.
+- `storage`: Keep tab-ownership metadata in `chrome.storage.session`.
+  Version 1.2 also stores a per-session instance ID there and saves your **Pause** setting in `chrome.storage.local`.
+  If that setting cannot be read, automation starts paused. Reloading from the popup temporarily carries the instance ID and tab-ownership metadata in local storage.
+
+Data relayed to the local bridge follows the privacy boundaries of your paired MindRoom installation.
+To fulfill an agent request, the installation may send relevant tab metadata, page content, or screenshots through your configured Matrix homeserver or to your configured AI model provider.
+Results may remain in local storage or agent session history as described in [Data Retention](#data-retention).
+MindRoom project maintainers do not collect browser data through the extension, sell that data, or use it for advertising or model training.
+
+In the toolbar popup you can pause automation, detach individual tabs or all tabs, and close agent-created tabs.
+**Pause** detaches debugger sessions and blocks new attachments, but it does not disconnect the extension or stop tab metadata from being relayed locally.
+You can uninstall the extension at any time from your browser's extension settings.
 
 ## How We Use Information
 
