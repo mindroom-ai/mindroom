@@ -24,6 +24,7 @@ from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.approval import manager as approval_manager
 from mindroom.config.models import ModelPricing
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.recovery import read_child_run
 from mindroom.event_journal import BackgroundApprovalDecision
 from mindroom.history import run_checkpoint
@@ -1785,8 +1786,13 @@ async def test_agent_output_path_uses_the_live_answer_but_the_node_requires_a_te
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The output file is written even when the only readable session row is a non-terminal checkpoint."""
+    """Keep the live answer and spend even when no durable terminal row attests to the outcome."""
     lock_completed_run_save(monkeypatch, "watcher")
+    stack.context.config.models["default"].pricing = ModelPricing(input=1, output=1)
+    descendant_cost = 0.025
+
+    async def receive_descendant() -> None:
+        receive_subagent_cost("descendant", descendant_cost)
 
     async def running_checkpoint(
         store: ConversationStore,
@@ -1802,7 +1808,10 @@ async def test_agent_output_path_uses_the_live_answer_but_the_node_requires_a_te
 
     monkeypatch.setattr(run_checkpoint, "save_run_checkpoint", running_checkpoint)
     text = "Full answer.\n\nNot the checkpoint."
-    stack.child_script(calls(tool_call("append", "c1", line="a")), answer(text))
+    stack.child_script(
+        calls(tool_call("append", "c1", line="a"), metrics=usage(11, 3)),
+        [Await(receive_descendant), *answer(text, usage(50, 20))],
+    )
 
     with pytest.raises(NodeFailed) as failed:
         await stack.result("@0", "agent", {"prompt": "Write the answer.", "output_path": "answer.txt"})
@@ -1811,7 +1820,11 @@ async def test_agent_output_path_uses_the_live_answer_but_the_node_requires_a_te
     assert str(failed.value).startswith(agent_nodes._NO_ANSWER)
     job = stack.node_job("@0")
     assert job.status == "completed"
-    stored = await read_child_run(delegation_child(job), stack.context.config, stack.context.runtime_paths)
+    child = delegation_child(job)
+    assert child.subagents_cost_usd == descendant_cost
+    assert child.cost_usd == pytest.approx(descendant_cost + 0.000084)
+    assert stack.store.tree_usage_entries(stack.run_id) == [{"cost_usd": child.cost_usd, "cost_unknown": True}]
+    stored = await read_child_run(child, stack.context.config, stack.context.runtime_paths)
     assert stored is not None
     assert stored.status is RunStatus.running
     [output] = stack.tmp_path.rglob("answer.txt")

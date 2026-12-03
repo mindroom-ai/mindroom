@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
@@ -62,6 +63,7 @@ from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.run_telemetry import prior_provider_calls
+from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_system.progress import cap_report, report_tool_progress, structured_tool_result
@@ -280,6 +282,27 @@ def note_child_run_id(
     update_subagent_turn_sync(child, runtime_paths)
 
 
+async def _retire_stale_child_pauses(child: DelegationChild, *, config: Config, runtime_paths: RuntimePaths) -> None:
+    """Retire approvals left in storage by older turns of the now-reserved subagent."""
+    storage_config = delegation_storage_config(config, child.storage_bindings)
+    identity = child_execution_identity(child)
+
+    def clear(storage: ConversationStore) -> None:
+        session = storage.load_session(child.session_id)
+        if session is None:
+            return
+        for run in session.runs:
+            if run.status is not RunStatus.paused or run.run_id == child.run_id:
+                continue
+            run.status = RunStatus.cancelled
+            for tool in run.tools or ():
+                tool.requires_confirmation = False
+                tool.external_execution_required = False
+            storage.save_run(session, run, record_usage=False)
+
+    await run_session_storage_operation(partial(open_child_storage, storage_config, runtime_paths, identity), clear)
+
+
 async def start_child_turn(
     child: DelegationChild,
     *,
@@ -303,6 +326,11 @@ async def start_child_turn(
         child.record_locator = locator.to_dict()
 
     await run_coroutine_until_complete(create_record())
+    if child.previous_delegation_id is not None:
+        try:
+            await _retire_stale_child_pauses(child, config=config, runtime_paths=runtime_paths)
+        except Exception:
+            logger.warning("stale_child_pause_retirement_failed", delegation_id=child.delegation_id, exc_info=True)
 
 
 async def settle_child_response(

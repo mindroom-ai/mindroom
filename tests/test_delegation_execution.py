@@ -41,12 +41,15 @@ from mindroom.delegation.records import DelegationRecordLocator, DelegationRecor
 from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
+from mindroom.history.idle_compaction import idle_session_blocked
+from mindroom.history.run_visibility import has_active_pause
 from mindroom.history.storage import new_scope_session
+from mindroom.history.tool_pruning import can_prune_tool_outputs
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ModelOutputLimitError, ProviderError
 from mindroom.llm.events import ToolCompleted
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ReasoningDelta, TurnCompleted
+from mindroom.llm.provider import ModelRequest, ReasoningDelta, TurnCompleted
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
@@ -106,7 +109,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.activity import SubagentSnapshot
     from mindroom.delegation.state import DelegationChild
-    from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import SaveOutcome
     from mindroom.session_storage.types import ConversationSession
@@ -1774,6 +1776,67 @@ async def test_a_child_confirmation_completion_ignores_a_later_ungated_call_with
         "report written" if approved else "Not now",
         not approved,
     )
+
+
+@pytest.mark.asyncio
+async def test_a_child_follow_up_retires_an_approval_left_by_a_failed_save(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A follow-up can prune history again without replaying a tool that was already approved."""
+    paths, identity = _runtime_paths(tmp_path), _leader_identity()
+    config = _config(paths)
+    leader = ScriptedModel(
+        [calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write report")), answer("Parent done")],
+    )
+    code = ScriptedModel(
+        [calls(tool_call("write_report", "write")), answer("Report written"), answer("Follow-up done")],
+    )
+    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+    start = partial(respond, "leader", config=config, runtime_paths=paths, identity=identity)
+
+    with registered_report_tool() as report:
+        paused = await start("Delegate", run_id="parent-run")
+        assert isinstance(paused, PausedAttempt)
+        [child] = DelegationState.from_metadata(_parent_record(config, paths, identity, "parent-run").metadata).children
+        storage = create_session_storage("code", config, paths, _child_identity(child))
+        active = storage.load_session(child.session_id)
+        assert active is not None
+        assert has_active_pause(active.runs)
+
+        with monkeypatch.context() as lock:
+            lock_completed_run_save(lock, "code")
+            result = await _approve_the_child_s_pending_call(config, paths, paused, "card")
+        assert isinstance(result, CompletedApprovalRun)
+        assert _child_record(child, config, paths).status is RunStatus.paused
+        stale = storage.load_session(child.session_id)
+        assert stale is not None
+        assert idle_session_blocked(stale)
+        assert not can_prune_tool_outputs(code, ModelRequest(messages=()), stale.runs, allowed=True)
+
+        leader.turns.extend(
+            [
+                calls(tool_call("continue_subagent", "follow", subagent_id=child.subagent_id, message="Next")),
+                answer("Done"),
+            ],
+        )
+        followed = await start("Follow up", run_id="follow-up")
+        assert isinstance(followed, str)
+        assert followed.endswith("Done")
+        tool_result = next(
+            message.content for message in leader.requests[-1].messages if message.tool_call_id == "follow"
+        )
+        assert "Follow-up done" in str(tool_result)
+        assert report.written == ["written"]
+
+    previous = _child_record(child, config, paths)
+    assert previous.status is RunStatus.cancelled
+    assert not previous.requirements
+    reloaded = storage.load_session(child.session_id)
+    assert reloaded is not None
+    assert not has_active_pause(reloaded.runs)
+    assert not idle_session_blocked(reloaded)
+    assert can_prune_tool_outputs(code, ModelRequest(messages=()), reloaded.runs, allowed=True)
 
 
 def test_a_reused_child_call_id_does_not_inherit_the_previous_tool_owner() -> None:

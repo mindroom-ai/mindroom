@@ -695,9 +695,9 @@ async def _job_outcome(
         # A continued job charges a cut-short turn to the preceding attempt.
         attempt = final_attempt if is_final else final_attempt - 1
         key: int | str = int(node.links.get("turn", 1)) if is_final else f"{_EARLIER_TURN}{turn.run_id}"
-        if rec is None:
+        if rec is None or (is_final and job.status == "completed" and rec.status is not RunStatus.completed):
             if not (is_final and vetoed):
-                # Only the final run is the one the retained child snapshot actually describes.
+                # The retained snapshot describes only the final run and already includes its descendants' costs.
                 usage.append((key, attempt, {"cost_usd": child.cost_usd if is_final else None, "cost_unknown": True}))
             continue
         prior = prior_usage_by_run(rec.metadata)
