@@ -698,7 +698,7 @@ async def test_a_stopped_subagent_job_continues_only_for_a_synced_bot_and_a_prov
     bot = MagicMock(running=True, first_sync_complete=False, admit_job_follow_up=AsyncMock())
     bot.client.rooms.__contains__.return_value = True
     paths = test_runtime_paths(tmp_path)
-    bot.tool_runtime_support.build_context.return_value = _delegate_runtime_context(
+    bot.tool_runtime_support.context_for_identity.return_value = _delegate_runtime_context(
         config,
         paths,
         execution_identity=job.owner,

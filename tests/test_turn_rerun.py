@@ -227,7 +227,7 @@ async def test_reaction_rerun_has_its_own_goal_completion(
     writing_final = asyncio.Event()
     target = _target(thread_id="$root")
     scope = GitHubPRScope("gh", "@user:localhost", "general", target.room_id, "$root", "1" * 64)
-    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, "plugin:charge"}), scope)
     checked: list[TurnRestrictions] = []
 
     async def check_policy() -> None:

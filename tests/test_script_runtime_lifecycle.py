@@ -78,6 +78,7 @@ from mindroom.tool_system.toolkit_connections import RetainedToolkitCleanups
 from mindroom.tool_system.worker_routing import (
     build_agent_toolkit_worker_target,
     build_tool_execution_identity,
+    parse_tool_execution_identity_payload,
     serialize_tool_execution_identity,
     worker_root_path,
 )
@@ -3845,7 +3846,7 @@ def test_live_resolver_reports_a_restarting_agent_runtime(tmp_path: Path, bot_st
     """A run's calls wait while its agent's bot is missing, stopped, or cannot build a tool context yet."""
     runtime_paths = _runtime_paths(tmp_path)
     support = SimpleNamespace(
-        build_context=MagicMock(return_value=None if bot_state == "without_context" else SimpleNamespace()),
+        context_for_identity=MagicMock(return_value=None if bot_state == "without_context" else SimpleNamespace()),
     )
     bot = (
         None
@@ -3885,7 +3886,7 @@ async def test_live_resolver_rebuilds_exact_context_and_worker_authority(
         hook_source="custom-hook",
         turn_restrictions=live,
     )
-    support = SimpleNamespace(build_context=MagicMock(return_value=expected_context))
+    support = SimpleNamespace(context_for_identity=MagicMock(return_value=expected_context))
     bot = SimpleNamespace(agent_name="watcher", running=True, tool_runtime_support=support)
     backend = _Backend([_worker(run)])
     approvals = SimpleNamespace(
@@ -3924,9 +3925,10 @@ async def test_live_resolver_rebuilds_exact_context_and_worker_authority(
     assert authority.worker_id == "worker-1"
     assert authority.worker_target.worker_scope is None
     assert decision.approved is True
-    built_target = support.build_context.call_args.args[0]
-    assert built_target.room_id == run.room_id
-    assert built_target.resolved_thread_id == run.thread_root_event_id
+    support.context_for_identity.assert_called_once_with(
+        parse_tool_execution_identity_payload(run.execution_identity),
+        correlation_id="run-1:call-1",
+    )
     approvals.request_background_approval.assert_awaited_once()
     await runtime.shutdown()
 

@@ -513,7 +513,7 @@ async def test_plain_script_broker_restores_watch_policy_without_removing_grants
 
     bot = SimpleNamespace(
         running=True,
-        tool_runtime_support=SimpleNamespace(build_context=lambda *_args, **_kwargs: context),
+        tool_runtime_support=SimpleNamespace(context_for_identity=lambda *_args, **_kwargs: context),
     )
     runtime = _LiveScriptRuntimeResolver(context.runtime_paths, lambda _name: bot, lambda _run: None)
     resolver = _RuntimeResolver(context, worker_id=run.worker_id)

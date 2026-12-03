@@ -44,7 +44,11 @@ from mindroom.requester_identity import (
 from mindroom.thread_utils import explicit_mentioned_user_ids, mentions_owner_alone
 from mindroom.turn_origin import requester_id_from_trusted_original_sender
 from mindroom.turn_record import TurnRecord
-from mindroom.turn_restrictions import TurnRestrictions, turn_restrictions_from_trusted_content
+from mindroom.turn_restrictions import (
+    UNATTENDED_TURN_RESTRICTIONS,
+    TurnRestrictions,
+    turn_restrictions_from_trusted_content,
+)
 from mindroom.turns.facts import IngressFacts
 
 if TYPE_CHECKING:
@@ -201,6 +205,9 @@ class IngressValidator:
             if is_automation_source_kind(resolved_source_kind)
             else automation_origin_from_content(trusted_content)
         )
+        restrictions = _trusted_turn_restrictions(trusted_content, source_dict, event_id=event_id)
+        if automation_origin is not None:
+            restrictions = TurnRestrictions.combine((restrictions, UNATTENDED_TURN_RESTRICTIONS))
         return IngressFacts(
             physical_sender=sender,
             physical_sender_is_human=sender_entity_name is None
@@ -222,7 +229,7 @@ class IngressValidator:
             mention_names=self._mention_names(content),
             aimed_at_owner=mentions_owner_alone(content, self.deps.runtime.config, self.deps.runtime_paths),
             contact_refused=contact is not None and contact.requester_id is None,
-            restrictions=_trusted_turn_restrictions(trusted_content, source_dict, event_id=event_id),
+            restrictions=restrictions,
         )
 
     def _mention_names(self, content: Mapping[str, object]) -> tuple[str, ...]:
