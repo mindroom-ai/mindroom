@@ -11050,7 +11050,7 @@ visibility = [
 ]
 
 [[interfaces]]
-expose = ["frozen_message_transport"]
+expose = ["prepared_message_transport"]
 from = ["mindroom.matrix.client_session"]
 visibility = ["mindroom.matrix.client_delivery"]
 
@@ -11066,7 +11066,13 @@ from = ["mindroom.matrix.provenance"]
 [[interfaces]]
 expose = ["FrozenContent"]
 from = ["mindroom.matrix.provenance"]
-visibility = ["mindroom.custom_tools.matrix_message_idempotency", "mindroom.delivery_gateway", "mindroom.matrix.client_delivery", "mindroom.scheduling.executor"]
+visibility = [
+    "mindroom.approval.transport",
+    "mindroom.custom_tools.matrix_message_idempotency",
+    "mindroom.delivery_gateway",
+    "mindroom.matrix.client_delivery",
+    "mindroom.scheduling.executor",
+]
 
 [[interfaces]]
 expose = ["SYSTEM_OUTPUT", "TurnSource"]
@@ -11075,7 +11081,12 @@ from = ["mindroom.matrix.source_provenance"]
 [[interfaces]]
 expose = ["send_frozen_outcome"]
 from = ["mindroom.matrix.client_delivery"]
-visibility = ["mindroom.custom_tools.matrix_message_idempotency", "mindroom.delivery_gateway", "mindroom.scheduling.executor"]
+visibility = [
+    "mindroom.approval.transport",
+    "mindroom.custom_tools.matrix_message_idempotency",
+    "mindroom.delivery_gateway",
+    "mindroom.scheduling.executor",
+]
 
 [[interfaces]]
 expose = [

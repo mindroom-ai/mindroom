@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import socket
 import ssl
@@ -34,8 +35,9 @@ from mindroom.constants import (
 )
 from mindroom.event_journal import EventJournalStore
 from mindroom.event_journal.models import IngestionConsumer
+from mindroom.hooks.sender import send_matrix_message
 from mindroom.matrix import _owned_session, client_session
-from mindroom.matrix.client_delivery import send_frozen_outcome, send_room_event_result
+from mindroom.matrix.client_delivery import send_frozen_outcome, send_message_result, send_room_event_result
 from mindroom.matrix.client_session import (
     MindRoomAsyncClient,
     PermanentMatrixStartupError,
@@ -46,7 +48,7 @@ from mindroom.matrix.client_session import (
 )
 from mindroom.matrix.large_messages import MatrixSidecarUploadError, prepare_large_message, upload_json_sidecar
 from mindroom.matrix.provenance import FrozenContent, TurnOutput, stamped
-from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource
 from mindroom.tool_system.context_scope import tool_runtime_context
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
@@ -140,6 +142,52 @@ async def test_frozen_send_replays_original_provenance_inside_a_different_tool_t
 
     assert parent_send.await_args_list[0].args == (room_id, "m.room.message", content, "tx", True)
     assert AUTOMATION_WRITE_CAPABILITY in parent_send.await_args_list[1].args[2][TURN_RESTRICTIONS_KEY]["denied"]
+
+
+@pytest.mark.asyncio
+async def test_publisher_keeps_oversized_preview_and_sidecar_provenance_consistent() -> None:
+    """An active tool scope cannot add policy to a preview after the publisher uploads its JSON."""
+    client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")
+    client.rooms[_ROOM_ID] = nio.MatrixRoom(_ROOM_ID, client.user_id)
+    provenance = TurnOutput(TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})), "@asker:example.org")
+    content = {"msgtype": "m.text", "body": "long text " * 7000}
+    mxc = "mxc://example.org/sidecar"
+    with (
+        patch.object(nio.AsyncClient, "room_send", return_value=nio.RoomSendResponse("$sent", _ROOM_ID)) as room_send,
+        patch(
+            "mindroom.matrix.large_messages.upload_media_bytes",
+            return_value=(nio.UploadResponse(mxc), None),
+        ) as upload,
+        tool_runtime_context(SimpleNamespace(turn_restrictions=_TOOL_POLICY)),
+    ):
+        delivered = await send_message_result(client, _ROOM_ID, content, provenance=provenance)
+
+    assert delivered is not None
+    sidecar = json.loads(upload.await_args.args[1])
+    assert sidecar == stamped(content, provenance)
+    preview = room_send.await_args.args[2]
+    assert preview["url"] == mxc
+    assert preview["body"] != sidecar["body"]
+    for key in (TURN_RESTRICTIONS_KEY, ACTING_REQUESTER_KEY):
+        assert preview[key] == sidecar[key]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provenance", [SYSTEM_OUTPUT, TurnSource(_TOOL_POLICY)], ids=["system", "bound-source"])
+async def test_hook_publisher_keeps_explicit_source_provenance_during_a_restricted_turn(provenance: TurnSource) -> None:
+    """A hook's explicit authority survives the publisher, but a subsequent raw plugin call is still floored."""
+    client = MindRoomAsyncClient("https://example.org", "@mindroom_agent:example.org")
+    client.rooms[_ROOM_ID] = nio.MatrixRoom(_ROOM_ID, client.user_id)
+    with (
+        patch.object(nio.AsyncClient, "room_send", return_value=nio.RoomSendResponse("$sent", _ROOM_ID)) as room_send,
+        tool_runtime_context(SimpleNamespace(turn_restrictions=_TOOL_POLICY)),
+    ):
+        assert await send_matrix_message(client, _ROOM_ID, _MESSAGE, provenance=provenance) is not None
+        await client.room_send(_ROOM_ID, "m.room.message", _MESSAGE)
+
+    published, raw = (call.args[2] for call in room_send.await_args_list)
+    assert published == stamped(_MESSAGE, provenance)
+    assert raw[TURN_RESTRICTIONS_KEY] == _TOOL_POLICY.derived().to_dict()
 
 
 def test_encryption_exposes_only_mindroom_recovery_markers(

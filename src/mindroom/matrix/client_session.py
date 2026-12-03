@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-_FROZEN_PAYLOAD: ContextVar[dict[str, Any] | None] = ContextVar("matrix_frozen_payload", default=None)
+_PREPARED_PAYLOAD: ContextVar[dict[str, Any] | None] = ContextVar("matrix_prepared_payload", default=None)
 _SINGLE_ATTEMPT_TRANSPORT: ContextVar[bool] = ContextVar("matrix_single_attempt_transport", default=False)
 
 _PERMANENT_MATRIX_STARTUP_ERROR_CODES = frozenset(
@@ -109,13 +109,13 @@ def single_attempt_transport() -> Iterator[None]:
 
 
 @contextmanager
-def frozen_message_transport(content: dict[str, Any]) -> Iterator[None]:
-    """Replaying a frozen transaction must not change its policy, even inside a different tool turn."""
-    token = _FROZEN_PAYLOAD.set(content)
+def prepared_message_transport(content: dict[str, Any]) -> Iterator[None]:
+    """Keep the exact payload that already passed the publisher, without applying the raw-send floor."""
+    token = _PREPARED_PAYLOAD.set(content)
     try:
         yield
     finally:
-        _FROZEN_PAYLOAD.reset(token)
+        _PREPARED_PAYLOAD.reset(token)
 
 
 def _apply_turn_restriction_floor(content: Mapping[Any, Any], floor: TurnRestrictions) -> dict[Any, Any]:
@@ -170,7 +170,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
         """Apply the active tool turn's policy floor before nio encrypts any direct plugin send."""
         if (
             message_type != "m.reaction"
-            and content is not _FROZEN_PAYLOAD.get()
+            and content is not _PREPARED_PAYLOAD.get()
             and isinstance(content, Mapping)
             and (context := get_tool_runtime_context()) is not None
             and context.turn_restrictions.is_restricted
@@ -421,7 +421,6 @@ __all__ = [
     "MindRoomAsyncClient",
     "PermanentMatrixStartupError",
     "create_matrix_http_client",
-    "frozen_message_transport",
     "login_flows",
     "matrix_client",
     "matrix_client_config",
@@ -429,6 +428,7 @@ __all__ = [
     "maybe_ssl_context",
     "olm_store_dir",
     "olm_store_exists",
+    "prepared_message_transport",
     "require_runtime_paths_arg",
     "single_attempt_transport",
 ]

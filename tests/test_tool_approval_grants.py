@@ -39,6 +39,7 @@ from mindroom.event_journal import (
 )
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.llm.runs import ToolExecution
+from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.large_messages import content_fits_normal_event
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.message_target import MessageTarget
@@ -2072,15 +2073,14 @@ async def test_revocation_edit_goes_out_after_restart_through_the_account_that_s
 
     async def send_event(
         client: nio.AsyncClient,
-        room_id: str,
-        _type: str,
+        _room_id: str,
         content: dict,
         **_options: object,
-    ) -> object:
+    ) -> DeliveredMatrixEvent:
         sent.append((client, content))
-        return nio.RoomSendResponse("$revoked", room_id)
+        return DeliveredMatrixEvent("$revoked", content)
 
-    monkeypatch.setattr("mindroom.approval.transport.send_room_event_result", send_event)
+    monkeypatch.setattr("mindroom.approval.transport.send_frozen_outcome", send_event)
     cards = journal.principal("router@shared")
     transport = ApprovalMatrixTransport(bots=lambda: bots, room_poster=lambda _room_id: None, cards=lambda: cards)
     manager = ApprovalManager(test_runtime_paths(tmp_path), transport=transport, cards=cards)

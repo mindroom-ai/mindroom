@@ -48,7 +48,7 @@ _RAW_WRITERS = {
     ("topic_generator.py", "ensure_room_has_topic", "room_put_state"): "room topic state",
 }
 _ADDITIONAL_REFERENCES = {
-    ("matrix/client_delivery.py", "_send_prepared_room_message", "room_send"): 2,
+    ("matrix/client_delivery.py", "_send_prepared_room_message", "room_send"): 1,
     ("matrix/rooms.py", "ensure_server_emoji_room", "room_put_state"): 1,
 }
 _PROVENANCE_NAMES = {
@@ -62,7 +62,6 @@ _PROVENANCE_OWNERS = {
     "constants.py",
     "ingress_validation.py",
     "matrix/client_session.py",
-    "matrix/large_messages.py",
     "matrix/provenance.py",
     "router/route_event.py",
     "thread_workflow.py",
