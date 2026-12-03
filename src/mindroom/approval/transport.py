@@ -167,10 +167,13 @@ class ApprovalMatrixTransport:
         )
 
         async def send(claimed: MatrixDelivery) -> str:
+            payload = _approval_delivery_content(claimed)
+            if continuation.origin.restrictions.is_restricted:
+                payload = stamped(payload, TurnOutput(continuation.origin.restrictions))
             response = await send_frozen_outcome(
                 client,
                 claimed.room_id,
-                FrozenContent(_approval_delivery_content(claimed)),
+                FrozenContent(payload),
                 message_type=claimed.event_type,
                 transaction_id=claimed.transaction_id,
                 operation="send_approval_notice",

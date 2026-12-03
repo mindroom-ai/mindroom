@@ -103,11 +103,6 @@ def _store_request(book: ContactBook, *, record: ContactRecord, agent_name: str)
     """
     for stored in book.contacts:
         if stored.room_id == record.room_id and stored.agent_side(agent_name) is not None:
-            # A replay of an inbound invite can also pick up a pre-upgrade pending record.
-            if stored.status == "pending" and stored.requester == record.requester:
-                stored.turn_restrictions = TurnRestrictions.combine(
-                    (stored.turn_restrictions, record.turn_restrictions),
-                )
             # A room whose request was answered or withdrawn is no new request.
             return (stored.model_copy(deep=True), False) if stored.status in {"pending", "active"} else "settled_room"
     for stored in book.contacts:

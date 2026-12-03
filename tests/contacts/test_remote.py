@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import threading
 from contextlib import contextmanager
@@ -14,6 +15,7 @@ import nio
 import pytest
 
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.constants import tracking_dir
 from mindroom.contacts import federation, flow
 from mindroom.contacts.parties import remote_party
 from mindroom.contacts.store import (
@@ -704,21 +706,27 @@ async def test_a_cancelled_acceptance_puts_the_request_back_and_leaves(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_accepting_on_the_page_answers_the_request_thread(tmp_path: Path) -> None:
-    """Bob's personal-room agent says in the request's thread that he accepted on the Connections page."""
+@pytest.mark.parametrize("accept", [True, False], ids=["accept", "decline"])
+async def test_settling_pre_upgrade_remote_request_on_the_page_keeps_denials(tmp_path: Path, *, accept: bool) -> None:
+    """A stored inbound invite predating the field gets a restricted decision notice without invite replay."""
     config, paths = _remote_setup(tmp_path)
     _store(paths, _incoming_with_notice())
+    [stored] = json.loads((tracking_dir(paths) / "contacts.json").read_text(encoding="utf-8"))["contacts"]
+    assert "turn_restrictions" not in stored
     runtime = _runtime()
+    actor = _portal(config, paths, runtime)
     with _matrix(), _delivered() as send:
-        await flow.accept_contact(
-            _portal(config, paths, runtime),
-            "in",
-            rules=None,
-            tools=None,
-            provenance=SYSTEM_OUTPUT,
-        )
+        if accept:
+            await flow.accept_contact(actor, "in", rules=None, tools=None, provenance=SYSTEM_OUTPUT)
+        else:
+            await flow.decline_contact(actor, "in", provenance=SYSTEM_OUTPUT)
     [post] = [call for call in send.await_args_list if call.args[1] == BOB_ROOM]
-    assert post.args[2]["body"] == "Accepted on the Connections page. The contact room is ready."
+    assert post.args[2]["body"] == (
+        "Accepted on the Connections page. The contact room is ready."
+        if accept
+        else "Declined on the Connections page."
+    )
+    assert post.kwargs["provenance"].restrictions.to_dict() == {"denied": [ALL_CAPABILITIES]}
 
 
 async def _member(

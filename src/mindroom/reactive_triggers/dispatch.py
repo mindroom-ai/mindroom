@@ -53,6 +53,7 @@ from mindroom.reactive_triggers.store import ReactiveTriggerStore, ReactiveTrigg
 from mindroom.requester_identity import (
     is_historical_managed_entity_id,
     is_human_requester_id,
+    is_managed_entity_id,
     is_persisted_managed_entity_id,
     managed_entity_user_ids,
     resolve_human_requester_alias,
@@ -335,6 +336,8 @@ async def _check_room_source_access(
     known_room_states: Mapping[str, RoomStateSnapshot] | None,
 ) -> DispatchResult | None:
     """Verify owner source-room membership (live) and room_message sender authorization."""
+    if isinstance(source, ThreadTagSourceSpec) and event.actor is None:
+        return DispatchResult(status="skipped", reason="missing_tag_actor")
     source_room_id = source.room_id
     room_state = await _resolve_source_room_state(
         source_room_id,
@@ -830,7 +833,18 @@ def _build_dispatch_content(
         extra_content[HOOK_SOURCE_KEY] = github_pr_hook_source(rule.source.webhook_source_id)
         restrictions = _POLL_OUTPUT_RESTRICTIONS
     elif isinstance(rule.source, (RoomMessageSourceSpec, ThreadTagSourceSpec)):
-        restrictions = TurnRestrictions(denied=frozenset(firing.event.denied_capabilities))
+        denied = frozenset(firing.event.denied_capabilities)
+        # Queued tag observations from before the upgrade may have no recorded denials.
+        if (
+            isinstance(rule.source, ThreadTagSourceSpec)
+            and (actor := firing.event.actor) is not None
+            and (
+                is_managed_entity_id(actor, config, runtime_paths)
+                or is_historical_managed_entity_id(actor, config, runtime_paths)
+            )
+        ):
+            denied |= {ALL_CAPABILITIES}
+        restrictions = TurnRestrictions(denied=denied)
     if per_fire_root:
         extra_content[PER_FIRE_THREAD_ROOT_KEY] = True
 

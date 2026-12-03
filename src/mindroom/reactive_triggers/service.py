@@ -56,6 +56,7 @@ from mindroom.requester_identity import (
     equivalent_requester_ids,
     is_historical_managed_entity_id,
     is_human_requester_id,
+    is_managed_entity_id,
     is_persisted_managed_entity_id,
     managed_entity_user_ids,
 )
@@ -690,7 +691,10 @@ class ReactiveTriggerService:
                 thread_id=thread_root_id,
                 actor=actor,
                 denied_capabilities=(ALL_CAPABILITIES,)
-                if is_historical_managed_entity_id(actor, config, self.runtime_paths)
+                if (
+                    is_managed_entity_id(actor, config, self.runtime_paths)
+                    or is_historical_managed_entity_id(actor, config, self.runtime_paths)
+                )
                 else (),
                 data={
                     "room_id": room_id,

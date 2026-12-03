@@ -614,7 +614,7 @@ async def test_thread_tag_live_observer_transitions_edits_and_rearming(tmp_path:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["live", "restore"])
 @pytest.mark.parametrize("transition", ["added", "removed"])
-@pytest.mark.parametrize("author", ["human", "current", "retired"])
+@pytest.mark.parametrize("author", ["human", "current", "retired", "unpersisted"])
 async def test_tag_firing_uses_physical_sender_denials(
     tmp_path: Path,
     mode: str,
@@ -627,7 +627,13 @@ async def test_tag_firing_uses_physical_sender_denials(
     state = MatrixState.load(paths)
     state.add_account("agent_retired", "renamed_retired", None, domain="localhost")
     save_matrix_state(state, paths)
-    sender = {"human": _OWNER, "current": current, "retired": "@renamed_retired:localhost"}[author]
+    config.agents["unpersisted"] = AgentConfig(display_name="Unpersisted")
+    sender = {
+        "human": _OWNER,
+        "current": current,
+        "retired": "@renamed_retired:localhost",
+        "unpersisted": "@mindroom_unpersisted:localhost",
+    }[author]
     present = transition == "added"
     source = _tag_state_source(present=present, sender=sender, event_id="$changed")
     if present:
@@ -654,6 +660,7 @@ async def test_tag_firing_uses_physical_sender_denials(
         await service.restore_room(bot, _ROOM_A)
     [firing] = store.list_due_firings()
     assert firing.event.actor == sender
+    assert firing.event.denied_capabilities == (() if author == "human" else (ALL_CAPABILITIES,))
     content, provenance = _build_dispatch_content(
         rule=rule,
         firing=firing,
@@ -666,6 +673,50 @@ async def test_tag_firing_uses_physical_sender_denials(
     )
     expected = None if author == "human" else {"denied": [ALL_CAPABILITIES]}
     assert stamped(content, provenance).get(TURN_RESTRICTIONS_KEY) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actor", ["@mindroom_research:localhost", None], ids=["bot", "actorless"])
+async def test_pre_upgrade_tag_firing_never_dispatches_unrestricted(tmp_path: Path, actor: str | None) -> None:
+    """Drain a tag firing persisted before the observer recorded denials."""
+    config, paths = _make_config(tmp_path)
+    bot = _make_fake_bot()
+    store = ReactiveTriggerStore(paths)
+    rule = store.create_trigger(_thread_tag_rule())
+    event = TriggerEvent(
+        source_type="thread_tag",
+        source_id=_ROOM_A,
+        room_id=_ROOM_A,
+        thread_id=_THREAD_A,
+        kind="thread_tag.added",
+        event_id="$queued",
+        timestamp=time.time(),
+        actor=actor,
+        denied_capabilities=(),
+    )
+    assert store.enqueue_firing(rule.trigger_id, event.event_id, event)
+    [queued] = store.list_due_firings()
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": bot},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    send = AsyncMock(return_value=DeliveredMatrixEvent("$wake", {}))
+    with patch("mindroom.reactive_triggers.dispatch.send_matrix_message", send):
+        await service.drain_due_firings_once()
+
+    finished = store.get_firing(queued.id)
+    assert finished is not None
+    if actor is None:
+        assert (finished.status, finished.error_message) == ("skipped", "missing_tag_actor")
+        send.assert_not_awaited()
+    else:
+        assert finished.status == "delivered"
+        send.assert_awaited_once()
+        wire = stamped(send.await_args.args[2], send.await_args.kwargs["provenance"])
+        assert wire[TURN_RESTRICTIONS_KEY] == {"denied": [ALL_CAPABILITIES]}
 
 
 @pytest.mark.asyncio

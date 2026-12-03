@@ -853,6 +853,47 @@ async def test_unavailable_notice_keeps_its_first_poster(
 
 
 @pytest.mark.asyncio
+async def test_pre_upgrade_unavailable_notice_is_stamped_when_flushed(
+    journal: EventJournalStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flush the original unstamped outbox row under its original Matrix transaction ID."""
+    bot = _bot("code")
+    transport = _notice_transport(journal, {"code": bot})
+    code = journal.principal(_CODE)
+    await admit_room_membership(code, _ROOM, "join")
+    payload = {"msgtype": "m.notice", "body": _GONE}
+    delivery_id = await code.approvals.enqueue_unavailable_approval_notice(
+        approval_id=_PAUSED.approval_id,
+        room_id=_ROOM,
+        thread_id=None,
+        payload=payload,
+    )
+    assert delivery_id is not None
+    pending = await code.load_matrix_delivery(delivery_id=delivery_id, stage=DeliveryStage.FINAL)
+    assert pending is not None
+    assert pending.payload is not None
+    assert TURN_RESTRICTIONS_KEY not in pending.payload
+    scope = GitHubPRScope("source", _PAUSED.requester_id, "code", _ROOM, None, "a" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    continuation = replace(_PAUSED, origin=replace(_PAUSED.origin, restrictions=restrictions))
+    send = AsyncMock(return_value=DeliveredMatrixEvent("$notice", {}))
+    monkeypatch.setattr("mindroom.approval.transport.send_frozen_outcome", send)
+    monkeypatch.setattr("mindroom.approval.transport.can_send_to_encrypted_room", lambda *_, **__: True)
+
+    assert await transport.deliver_unavailable_notice(continuation, _GONE)
+    send.assert_awaited_once_with(
+        bot.client,
+        _ROOM,
+        {**pending.payload, TURN_RESTRICTIONS_KEY: restrictions.derived().to_dict()},
+        message_type="m.room.message",
+        transaction_id=pending.transaction_id,
+        operation="send_approval_notice",
+    )
+    assert await code.approvals.unavailable_notice(_PAUSED.approval_id) == (_CODE, delivery_id, True)
+
+
+@pytest.mark.asyncio
 async def test_unavailable_notice_is_reused_after_its_poster_leaves(
     journal: EventJournalStore,
     sending_clients: list[nio.AsyncClient],
