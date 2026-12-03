@@ -153,20 +153,24 @@ class ExtensionCDPRelay:
         self._stopped = True
         self._clear_unsubs()
         try:
-            # Old workers snapshot only completed attachments for detachAll. Wait for the
-            # admitted setup's own timeout/reply, not for cancelled waiters or unsent work.
-            if (setup := self._submitted_attachment) is not None:
-                await asyncio.wait((setup,))
             if self._peer.connected:
-                with suppress(Exception):
-                    async with asyncio.timeout(_DETACH_ALL_STOP_TIMEOUT_SECONDS):
-                        await self._peer.request(
-                            "tabs.detachAll",
-                            {"closeAgentTabs": close_agent_tabs},
-                            timeout_seconds=_DETACH_ALL_STOP_TIMEOUT_SECONDS,
-                        )
+                async with self._peer.relay_retirement:
+                    await self._detach_all(close_agent_tabs=close_agent_tabs)
         finally:
             await self._close_transport()
+
+    async def _detach_all(self, *, close_agent_tabs: bool) -> None:
+        # Old workers snapshot only completed attachments. Settle admitted setup before detaching.
+        if self._peer.connected and (setup := self._submitted_attachment) is not None:
+            await asyncio.wait((setup,))
+        if self._peer.connected:
+            with suppress(Exception):
+                async with asyncio.timeout(_DETACH_ALL_STOP_TIMEOUT_SECONDS):
+                    await self._peer.request(
+                        "tabs.detachAll",
+                        {"closeAgentTabs": close_agent_tabs},
+                        timeout_seconds=_DETACH_ALL_STOP_TIMEOUT_SECONDS,
+                    )
 
     async def _close_transport(self) -> None:
         self._pending_events.clear()

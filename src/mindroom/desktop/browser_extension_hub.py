@@ -66,6 +66,7 @@ class ExtensionPeer:
     instance_id: str = ""
     paused: bool = False
     attached_tab_ids: set[int] = field(default_factory=set)
+    relay_retirement: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
     _write_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _pending: dict[str, asyncio.Future[Any]] = field(default_factory=dict, repr=False)
     _pending_hooks: dict[str, Callable[[Any, ExtensionRPCError | None], None]] = field(

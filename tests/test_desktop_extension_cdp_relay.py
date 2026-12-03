@@ -497,6 +497,7 @@ def _make_fake_relay_with_announced_tab() -> tuple[Any, Any, Any, list[tuple[str
         peer_id = "peer-1"
         user_agent = "Mozilla/5.0 Chrome/135.0.0.0"
         connected = True
+        relay_retirement = asyncio.Lock()
 
         async def request(
             self,

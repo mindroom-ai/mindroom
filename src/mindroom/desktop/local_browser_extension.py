@@ -79,7 +79,7 @@ class ExtensionBrowserController:
                 msg = f"Failed to start browser extension relay hub: {exc}"
                 raise PlaywrightBrowserError(msg) from exc
         peer = self._hub.active_peer
-        if peer is None:
+        if peer is None or not peer.connected:
             msg = (
                 "MindRoom Browser Control extension is not connected. "
                 "Run `mindroom desktop install-browser-extension`, load the unpacked extension in your browser, "
@@ -92,6 +92,13 @@ class ExtensionBrowserController:
                 "Resume it from the MindRoom Browser toolbar popup and retry."
             )
             raise PlaywrightBrowserError(msg)
+
+        async with peer.relay_retirement:
+            # Retire only the previous relay on this connection, then recheck the pinned request.
+            if self._hub.active_peer is not peer or not peer.connected or peer.paused:
+                msg = "Browser extension is no longer available for setup."
+                raise PlaywrightBrowserError(msg)
+            check_browser_input()
 
         relay = ExtensionCDPRelay(
             self._hub,

@@ -241,9 +241,10 @@ class LocalPlaywrightDesktopBrowser:
         if self._background_tasks:
             await asyncio.gather(*tuple(self._background_tasks), return_exceptions=True)
 
-    def _spawn_background_task(self, coro: Coroutine[Any, Any, None]) -> None:
+    def _spawn_background_task(self, coro: Coroutine[Any, Any, None], *, eager: bool = False) -> None:
         with suppress(RuntimeError):
-            task = asyncio.get_running_loop().create_task(coro)
+            loop = asyncio.get_running_loop()
+            task = asyncio.eager_task_factory(loop, coro) if eager else loop.create_task(coro)
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)
 
@@ -387,6 +388,7 @@ class LocalPlaywrightDesktopBrowser:
         if dead_playwright is not None or dead_proxy is not None or dead_relay is not None:
             self._spawn_background_task(
                 self._close_resources(playwright=dead_playwright, relay=dead_relay, proxy=dead_proxy),
+                eager=dead_relay is not None,  # Enter peer retirement before replacement setup can run.
             )
 
     def _on_extension_relay_invalidated(self, relay: ExtensionCDPRelay) -> None:

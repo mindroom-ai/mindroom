@@ -45,6 +45,8 @@ from mindroom.desktop.browser_contract import (
     PlaywrightBrowserError,
     browser_provider_capabilities,
 )
+from mindroom.desktop.browser_extension_hub import BrowserExtensionHub, ExtensionPeer
+from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser, build_desktop_browser_provider
 from mindroom.desktop.local_browser_runtime import local_browser_runtime_available, resolve_local_cdp_ws_url
@@ -2572,6 +2574,70 @@ async def test_extension_popup_records_dialog_before_identity_is_verified(
     assert tab.active_dialog is None
     dialog.accept.assert_not_awaited()
     dialog.dismiss.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_peer", [True, False], ids=["same-peer", "distinct-peer"])
+async def test_extension_replacement_waits_only_for_same_peer_detach(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    same_peer: bool,
+) -> None:
+    """A disconnected Playwright's peer-wide cleanup must not tear down its replacement."""
+    original, replacement = (ExtensionPeer(name, Mock(is_closing=lambda: False)) for name in ("old", "new"))
+    peer = original
+    hub = BrowserExtensionHub()
+    monkeypatch.setattr(BrowserExtensionHub, "running", property(lambda _: True))
+    monkeypatch.setattr(BrowserExtensionHub, "active_peer", property(lambda _: peer))
+    starts: list[str] = []
+    detach_entered, finish_detach, driver_stopping, finish_driver = (asyncio.Event() for _ in range(4))
+
+    async def start(relay: ExtensionCDPRelay) -> str:
+        starts.append(relay.peer.peer_id)
+        return "ws://127.0.0.1:9222"
+
+    async def detach(method: str, _parameters: object, **_kwargs: object) -> None:
+        assert method == "tabs.detachAll"
+        detach_entered.set()
+        await finish_detach.wait()
+
+    async def stop_driver() -> None:
+        driver_stopping.set()
+        await finish_driver.wait()
+
+    monkeypatch.setattr(ExtensionCDPRelay, "start", start)
+    monkeypatch.setattr(original, "request", detach)
+    monkeypatch.setattr(replacement, "request", AsyncMock())
+    first = _FakePlaywrightManager()
+    managers = iter((first, _FakePlaywrightManager()))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: next(managers))
+    provider = LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path, extension_hub=hub)
+    try:
+        async with asyncio.timeout(3):
+            await provider._ensure_started()
+            monkeypatch.setattr(provider._playwright, "stop", stop_driver)
+            first.cdp_browser.emit("disconnected")
+            assert not provider.running
+            peer = original if same_peer else replacement
+            async with asyncio.TaskGroup() as group:
+                reconnect = group.create_task(provider._ensure_started())
+                await detach_entered.wait()
+                if same_peer:
+                    await asyncio.sleep(0)
+                    assert starts == ["old"]
+                else:
+                    await reconnect
+                    assert starts == ["old", "new"]
+                finish_detach.set()
+                await driver_stopping.wait()
+                await reconnect  # The predecessor's Playwright teardown is still parked.
+                assert starts == ["old", peer.peer_id]
+                assert provider.running
+    finally:
+        finish_detach.set()
+        finish_driver.set()
+        await provider.close()
 
 
 @pytest.mark.asyncio
