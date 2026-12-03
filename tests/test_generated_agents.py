@@ -1039,7 +1039,12 @@ async def test_a_personal_creator_provisions_an_agent_with_dedicated_self_delega
     assert config.agents["mind_alice"].delegate_to == ["mind_alice"]
 
     user_id, _room_id = await _create(
-        config, paths, _register(), creator="mind_alice", name="dev", tools=["calculator"]
+        config,
+        paths,
+        _register(),
+        creator="mind_alice",
+        name="dev",
+        tools=["calculator"],
     )
 
     assert user_id == "@mindroom_mind_alice_dev:localhost"
