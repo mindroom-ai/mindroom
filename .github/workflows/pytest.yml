@@ -71,7 +71,14 @@ jobs:
       - name: Install missing system tools for tests
         run: |
           packages=()
-          command -v busybox >/dev/null || packages+=(busybox)
+          # Ubuntu 26.04 runners pre-install busybox-static, whose standalone/prefer-applets build ignores PATH overrides.
+          empty_path="$(mktemp -d)"
+          trap 'rmdir "$empty_path" 2>/dev/null || true' EXIT
+          if ! busybox_path="$(command -v busybox)" \
+            || env PATH="$empty_path" "$busybox_path" sh -c 'command -v find >/dev/null 2>&1' \
+            || env PATH="$empty_path" "$busybox_path" find "$empty_path" -prune -exec stat {} + >/dev/null 2>&1; then
+            packages+=(busybox)
+          fi
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
             packages+=(ffmpeg)
           fi
@@ -79,7 +86,7 @@ jobs:
           command -v rg >/dev/null || packages+=(ripgrep)
           command -v lsof >/dev/null || packages+=(lsof)
           if ((${#packages[@]})); then
-            sudo apt-get update && sudo apt-get install -y --no-install-recommends "${packages[@]}"
+            sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
           fi
 
       # The root-squash cases run the init in an unprivileged user namespace, which Ubuntu's AppArmor blocks by default.
