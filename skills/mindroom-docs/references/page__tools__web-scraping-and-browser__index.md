@@ -418,14 +418,19 @@ Chromium is taken from `BROWSER_EXECUTABLE_PATH`, `chromium`, or `google-chrome-
 | Option | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `output_dir` | `text` | `null` | Host-target artifact directory; defaults to `browser/` in the agent's state root, or in the worker workspace when routed to a worker. |
-| `allow_private_networks` | `boolean` | `false` | Let the host target, and URLs passed to desktop-target `open`, reach trusted private and loopback addresses; metadata and link-local addresses stay blocked. Pages on the desktop target keep the profile's normal network access either way. |
+| `allow_private_networks` | `boolean` | `false` | Allow trusted private and loopback destinations on the host target and in the tool's URL checks for desktop-target `open` and `navigate`. Cloud metadata and link-local addresses stay blocked. The desktop bridge also applies its own network policy (see below). |
 | `default_target` | `select` | `host` | `host` or `desktop`. |
 | `device_user_id` | `text` | `null` | Required for the desktop target: Matrix user the desktop bridge signs in as. |
 | `device_id` | `text` | `null` | Required for the desktop target: device ID printed by `mindroom desktop login`. |
 | `device_ed25519` | `text` | `null` | Required for the desktop target: Ed25519 fingerprint of that device. |
 | `timeout_seconds` | `number` | `90` | Desktop-target timeout, from 1 to 120 seconds. |
 
-For loopback-only access on a paired desktop bridge (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) without enabling `allow_private_networks`, set `browser.allow_loopback: true` in the desktop native config (default `false`; requires restarting the desktop bridge) or toggle **Allow localhost & loopback** in **Settings -> This Mac -> Browser Control**.
+The desktop bridge validates URLs passed to `open` and `navigate` in every mode.
+In **Browser extension** and **Local CDP** modes, it also guards intercepted HTTP requests and WebSocket connections on agent-owned tabs, while existing user tabs keep the browser profile's normal network access.
+In **Dedicated profile** mode, HTTP and WebSocket connections are subject to the network policy across the managed profile.
+See the [desktop bridge security model](https://docs.mindroom.chat/tools/desktop/#security-model) for the limits of these checks.
+
+For loopback-only access on a paired desktop bridge (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) without allowing other private destinations, set `browser.allow_loopback: true` in the desktop native config (default `false`) or toggle **Allow localhost and loopback sites** in **Settings → This Mac → Browser Control**, then restart the desktop bridge.
 
 ```yaml
 agents:
