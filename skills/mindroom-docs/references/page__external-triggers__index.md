@@ -282,7 +282,12 @@ Users normally describe what they want in plain language in chat and let the age
 - **Pre-bound globals:**
   - `tool(toolkit_name, function_name, **arguments)` or `tool("toolkit.function", **arguments)` invokes an owner-scoped MindRoom tool through the normal tool policy.
     Calls during module import/load outside `check()` are rejected.
-  - `state` persists a strict finite-JSON object (`<= 32 KiB` UTF-8, string keys) across ticks via `state.get(key, default=None)`, `state.set(key, value)`, `state.delete(key)`, `state.pop(key, default=...)`, `state.clear()`, and `state.keys()`. Mutations during module load outside `check()` are rejected.
+  - `state` is dict-like and persists a strict finite-JSON object (`<= 32 KiB` UTF-8, string keys) across ticks.
+    Inside `check()`, use `state[key] = value`, `state.update(...)`, or `state.setdefault("seen", []).append(item)`; edits to nested lists and dicts also persist.
+    Module-load writes are rejected, and nested values read during module load are copies.
+    Iterate over `state.keys()` in either runtime.
+    In Monty, use `len(state.keys())` for size and `if state.keys():` to check for a non-empty state.
+    Use `state.copy()` instead of `dict(state)`, and `state.pop(key)` or `state.delete(key)` instead of `del state[key]`.
   - `agent(...)` is blocked and raises `RuntimeError`; return a `dict` from `check()` to wake the target agent (or attach optional cheap triage).
 - **Return values:**
   - `None` — quiet tick (**0 LLM tokens**); commits any updated `state`.

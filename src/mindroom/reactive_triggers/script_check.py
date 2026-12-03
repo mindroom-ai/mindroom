@@ -177,7 +177,7 @@ def _ensure_json_str_keys(value: object, *, label: str) -> None:
             if not isinstance(key, str):
                 _reject(f"script_check {label} objects must use string keys")
             _ensure_json_str_keys(item, label=label)
-    elif isinstance(value, list):
+    elif isinstance(value, (list, tuple)):
         for item in value:
             _ensure_json_str_keys(item, label=label)
 
@@ -441,7 +441,7 @@ def _check_str_keys(value, label):
         for k, v in value.items():
             if not isinstance(k, str): raise ValueError(f"script_check {label} objects must use string keys")
             _check_str_keys(v, label)
-    elif isinstance(value, list):
+    elif isinstance(value, (list, tuple)):
         for item in value: _check_str_keys(item, label)
 
 def _encode_json(value, label, max_bytes):
@@ -452,7 +452,9 @@ def _encode_json(value, label, max_bytes):
 
 class _CheckState:
     def __init__(self, initial):
-        self._data = _check_json.loads(_encode_json(dict(initial), "state", _MAX_STATE_BYTES))
+        raw = _encode_json(dict(initial), "state", _MAX_STATE_BYTES)
+        self._data = _check_json.loads(raw)
+        self._initial_raw = _encode_json(self._data, "state", _MAX_STATE_BYTES)
         self._active, self.changed = False, False
 
     def _require_active(self):
@@ -460,18 +462,59 @@ class _CheckState:
             raise RuntimeError("state mutations are not allowed during module load; mutate state inside check().")
 
     def _copy(self, value): return _check_json.loads(_check_json.dumps(value, allow_nan=False))
+    def _read(self, value): return value if self._active else self._copy(value)
     def __contains__(self, key): return key in self._data
-    def __getitem__(self, key): return self._copy(self._data[key])
-    def get(self, key, default=None): return default if key not in self._data else self._copy(self._data[key])
+    def __getitem__(self, key): return self._read(self._data[key])
+    def __setitem__(self, key, value): self.set(key, value)
+
+    def __delitem__(self, key):
+        self._require_active()
+        if key not in self._data: raise KeyError(key)
+        self._data.pop(key)
+        self.changed = True
+
+    def __len__(self): return len(self._data)
+    def __bool__(self): return bool(self._data)
+    def __repr__(self): return repr(self._data)
+    def __eq__(self, other): return self._data == (other._data if isinstance(other, _CheckState) else other)
+    def get(self, key, default=None): return default if key not in self._data else self._read(self._data[key])
+    # No __iter__: Monty would interpret the keys as pairs when evaluating dict(state).
     def keys(self): return list(self._data.keys())
-    def items(self): return [(k, self._copy(v)) for k, v in self._data.items()]
-    def snapshot(self): return self._copy(self._data)
+    def values(self): return [self._read(v) for v in self._data.values()]
+    def items(self): return [(k, self._read(v)) for k, v in self._data.items()]
+    def copy(self): return self._copy(self._data)
+    def snapshot(self): return _check_json.loads(_encode_json(self._data, "state", _MAX_STATE_BYTES))
+
+    def has_changed(self):
+        # Detect in-place edits, including key reordering, that bypass the mutators.
+        return (self.changed is True) or (_encode_json(self._data, "state", _MAX_STATE_BYTES) != self._initial_raw)
 
     def set(self, key, value):
         self._require_active()
         if not isinstance(key, str): raise ValueError("state keys must be strings")
-        self._data = _check_json.loads(_encode_json({**self._data, key: value}, "state", _MAX_STATE_BYTES))
+        _encode_json({**self._data, key: value}, "state", _MAX_STATE_BYTES)
+        self._data[key] = value
         self.changed = True
+
+    def update(self, *args, **kwargs):
+        self._require_active()
+        if len(args) > 1: raise TypeError(f"update expected at most 1 argument, got {len(args)}")
+        updates = {}
+        if args:
+            other = args[0]
+            updates.update(other._data if isinstance(other, _CheckState) else other)
+        if kwargs: updates.update(kwargs)
+        if not updates: return
+        for key in updates:
+            if not isinstance(key, str): raise ValueError("state keys must be strings")
+        _encode_json({**self._data, **updates}, "state", _MAX_STATE_BYTES)
+        self._data.update(updates)
+        self.changed = True
+
+    def setdefault(self, key, default=None):
+        self._require_active()
+        if key not in self._data: self.set(key, default)
+        return self._data[key]
 
     def delete(self, key):
         self._require_active()
@@ -482,8 +525,7 @@ class _CheckState:
     def pop(self, key, default=_MISSING):
         self._require_active()
         if key in self._data:
-            value = self.get(key)
-            self._data.pop(key)
+            value = self._data.pop(key)
             self.changed = True
             return value
         if default is _MISSING: raise KeyError(key)
@@ -549,7 +591,8 @@ def _main():
         finally:
             in_check = state._active = False
         if result is not None: _encode_json(result, "result", _MAX_RESULT_BYTES)
-        body = {"result": result, "state": state.snapshot(), "state_changed": state.changed, "error": None}
+        final_state = state.snapshot()
+        body = {"result": result, "state": final_state, "state_changed": state.has_changed(), "error": None}
         transport.request_json("POST", f"runs/{run_id}/check-result", body)
     except Exception as exc:
         err = ("".join(traceback.format_exception_only(type(exc), exc)).strip() or repr(exc))[:_MAX_ERROR_CHARS]

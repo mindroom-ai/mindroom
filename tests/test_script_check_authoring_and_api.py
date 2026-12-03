@@ -1191,6 +1191,15 @@ async def test_unsupported_worker_backend_rejected_at_create_and_reenable(tmp_pa
         ("monty", False, True, "def check():\n    seen = {}\n    del seen['a']\n", "'del' statement"),
         ("monty", False, True, "tool('feed', 'read')\n" + _SRC, "tool() is not allowed during module load"),
         ("monty", False, True, "state.set('x', True)\n" + _SRC, "state mutations are not allowed during module load"),
+        ("monty", False, True, "state['x'] = 1\n" + _SRC, "state mutations are not allowed during module load"),
+        ("monty", False, True, "state.update({'x': 1})\n" + _SRC, "state mutations are not allowed during module load"),
+        (
+            "monty",
+            False,
+            True,
+            "state.setdefault('x', 1)\n" + _SRC,
+            "state mutations are not allowed during module load",
+        ),
     ],
 )
 async def test_watch_script_runtime_selection(
