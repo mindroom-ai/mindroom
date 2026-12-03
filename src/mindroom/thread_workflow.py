@@ -1,4 +1,4 @@
-"""A thread's workflow group as MindRoom Chat's Threads page computes it (`threadWorkflow.ts`, `threadGroups.ts`).
+"""A thread's workflow group as MindRoom Chat's Threads page computes it (`threadWorkflow.ts`).
 
 Both repositories run `tests/fixtures/thread-workflow-cases.json` against their implementation.
 """
@@ -37,22 +37,28 @@ QUESTION_WAITS_MS = 7 * 24 * 60 * 60 * 1000
 _JOB_FIELDS = ("job_id", "kind", "tool", "status", "started_at")
 
 
-def _classify_thread_workflow(status: Mapping[str, Any], now: int) -> dict[str, object]:  # noqa: PLR0911
+def _classify_thread_workflow(status: Mapping[str, Any], now: int) -> dict[str, object]:
     """Group a thread by the case file's status keys (absent: false, 0 or unknown), with `why` or known `back_at`."""
-    if status.get("pending_approval") or (status.get("has_background_approval") and not status.get("is_resolved")):
-        return {"workflow": "needs_you", "why": "approval"}
     if status.get("is_resolved"):
         return {"workflow": "done"}
-    if status.get("pending_question"):
-        return {"workflow": "needs_you", "why": "question"}
     if (snoozed_until_ts := status.get("snoozed_until_ts")) is not None and snoozed_until_ts > now:
         return {"workflow": "later", "back_at": snoozed_until_ts}
+    if status.get("has_background_approval"):
+        return {"workflow": "needs_you", "why": "approval"}
     if status.get("is_streaming") or status.get("has_background_job"):
         return {"workflow": "working"}
-    if status.get("scheduled_task_count", 0) > 0:
+    if (
+        not status.get("is_unread")
+        and not status.get("pending_approval")
+        and not status.get("pending_question")
+        and (status.get("scheduled_task_count", 0) > 0 or status.get("active_trigger_count", 0) > 0)
+    ):
         next_ts = status.get("next_scheduled_ts")
         return {"workflow": "later"} if next_ts is None else {"workflow": "later", "back_at": next_ts}
-    return {"workflow": "needs_you", "why": "your_turn"}
+    why = (
+        "approval" if status.get("pending_approval") else "question" if status.get("pending_question") else "your_turn"
+    )
+    return {"workflow": "needs_you", "why": why}
 
 
 def _lifecycle_tags(events: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str], tuple[ThreadTagRecord, object]]:
@@ -163,17 +169,12 @@ def thread_workflow(
     approval_ts: int | None = None,
     question_ts: int | None = None,
 ) -> dict[str, object]:
-    """Label one thread from its `room_thread_facts` entry.
-
-    In a resolved thread, questions count as answered and only approvals newer than the resolve can still wait.
-    """
-    resolved_ts = facts.get("resolved_ts")
-    cutoff = float("-inf") if resolved_ts is None else resolved_ts
+    """Label one thread from its `room_thread_facts` entry."""
     status = {
         **facts,
-        "is_resolved": resolved_ts is not None,
+        "is_resolved": facts.get("resolved_ts") is not None,
         "is_streaming": replying,
-        "pending_approval": approval_ts is not None and approval_ts > cutoff,
+        "pending_approval": approval_ts is not None,
         "pending_question": question_ts is not None and question_ts > now - QUESTION_WAITS_MS,
     }
     return _classify_thread_workflow(status, now)

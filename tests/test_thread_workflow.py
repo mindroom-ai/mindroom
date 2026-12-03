@@ -200,7 +200,7 @@ _NEEDS_ANSWER = {"workflow": "needs_you", "why": "question"}
     ("facts", "kwargs", "expected"),
     [
         ({"resolved_ts": 5000}, {"approval_ts": 4000}, {"workflow": "done"}),
-        ({"resolved_ts": 5000}, {"approval_ts": 6000}, _NEEDS_APPROVAL),
+        ({"resolved_ts": 5000}, {"approval_ts": 6000}, {"workflow": "done"}),
         ({"resolved_ts": 5000}, {"question_ts": 5000}, {"workflow": "done"}),
         ({"resolved_ts": 5000}, {"question_ts": 6000}, {"workflow": "done"}),
         ({}, {"question_ts": 10_000 - _QUESTION_WAITS_MS}, {"workflow": "needs_you", "why": "your_turn"}),
@@ -209,7 +209,8 @@ _NEEDS_ANSWER = {"workflow": "needs_you", "why": "question"}
         ({"scheduled_task_count": 2}, {}, {"workflow": "later"}),
         ({"has_background_job": True}, {}, {"workflow": "working"}),
         ({}, {"replying": True}, {"workflow": "working"}),
-        ({"has_background_approval": True, "snoozed_until_ts": 20_000}, {}, _NEEDS_APPROVAL),
+        ({"has_background_approval": True, "snoozed_until_ts": 20_000}, {}, {"workflow": "later", "back_at": 20_000}),
+        ({"has_background_approval": True}, {"replying": True}, _NEEDS_APPROVAL),
     ],
 )
 def test_thread_workflow_uses_status_and_request_timestamps(

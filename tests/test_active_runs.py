@@ -619,6 +619,40 @@ async def test_tool_job_runtime_wait_pauses_while_job_awaits_approval(tmp_path: 
 
 
 @pytest.mark.asyncio
+async def test_paused_only_threads_require_all_registered_leases_paused() -> None:
+    """One running lease wins; deferred and delayed-release leases don't count."""
+    room = "!r:localhost"
+    publisher = ActiveRunPublisher(get_client=lambda: None, user_id="@bot:localhost")
+    try:
+        async with publisher.track(room, None):
+            with pause_current_active_run():
+                assert publisher.paused_only_thread_ids_for_room(room) == {None}
+                async with publisher.track(room, "$gap"), publisher.track(room, None, active=False) as running:
+                    assert publisher.paused_only_thread_ids_for_room(room) == {None}
+                    async with publisher.activate(running):
+                        running.release_delay_seconds = 60
+                        assert not publisher.paused_only_thread_ids_for_room(room)
+                    assert publisher.paused_only_thread_ids_for_room(room) == {None}
+                assert not publisher.paused_only_thread_ids_for_room("!other:localhost")
+        assert not publisher.paused_only_thread_ids_for_room(room)
+    finally:
+        publisher.cancel()
+
+
+@pytest.mark.asyncio
+async def test_bot_working_threads_exclude_paused_runs(tmp_path: Path) -> None:
+    """Keep the lifecycle's unregistered work and drop only threads with paused leases."""
+    bot = _bot(tmp_path)
+    room = "!r:localhost"
+    bot._active_runs.cancel()
+    with patch.object(bot, "active_thread_ids_for_room", return_value=frozenset({"$paused", "$deferred"})):
+        async with bot._active_runs.track(room, "$paused"):
+            with pause_current_active_run():
+                assert bot.active_working_thread_ids_for_room(room) == {"$deferred"}
+            assert bot.active_working_thread_ids_for_room(room) == {"$paused", "$deferred"}
+
+
+@pytest.mark.asyncio
 async def test_bot_prepare_for_sync_shutdown_fence_and_restart_clear(tmp_path: Path) -> None:
     """Process shutdown fences transport before yielding; non-fenced shutdown clears active runs."""
     bot = _bot(tmp_path / "process")

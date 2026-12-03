@@ -1093,6 +1093,13 @@ class AgentBot:
         """Return the threads of one room in which this bot holds an active reply."""
         return self._response_runner.lifecycle_coordinator.active_thread_ids_for_room(room_id)
 
+    def active_working_thread_ids_for_room(self, room_id: str) -> frozenset[str | None]:
+        """Return active response threads, excluding those waiting on a paused run."""
+        active = self.active_thread_ids_for_room(room_id)
+        return (
+            active if self._active_runs is None else active - self._active_runs.paused_only_thread_ids_for_room(room_id)
+        )
+
     def is_conversation_busy(self, room_id: str, thread_id: str | None) -> bool:
         """Return whether a turn, approval or locked operation owns the conversation."""
         return self._response_runner.lifecycle_coordinator.is_conversation_busy(room_id, thread_id)
