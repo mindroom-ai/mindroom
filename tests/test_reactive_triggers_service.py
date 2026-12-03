@@ -27,6 +27,7 @@ from mindroom.config.triggers import GitHubEventSourceConfig, TriggersConfig
 from mindroom.constants import (
     AGENT_AUTHORED_KEY,
     HOOK_SOURCE_KEY,
+    ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
@@ -34,6 +35,7 @@ from mindroom.constants import (
     STREAM_STATUS_STREAMING,
     TURN_RESTRICTIONS_KEY,
 )
+from mindroom.contacts.parties import remote_party
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.event_journal import ConversationCursor, RefreshRequest, RoomPage, VisibleMessage
@@ -98,8 +100,11 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.contacts.test_admission import CONTACT_ROOM, _contact
+from tests.contacts.test_admission import _setup as _contact_setup
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
+from tests.test_generated_agents import CO_OWNER
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -3182,6 +3187,74 @@ async def test_include_bots_polling_and_dispatch_allow_other_mindroom_bot_and_bl
     ):
         await service.drain_due_firings_once()
     assert send_mock.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("status", ["active", "removed"])
+async def test_watch_room_relays_only_the_active_remote_counterpartys_denials(
+    tmp_path: Path,
+    status: Literal["active", "removed"],
+) -> None:
+    """A real active contact authenticates only the remote party's physical sender in its room."""
+    config, paths = _contact_setup(tmp_path)
+    config.triggers = TriggersConfig(enabled=True, reactive_enabled=True)
+    remote, other = "@remote:other.org", "@other:other.org"
+    _contact(paths, requester=remote_party(remote), status=status)
+    config.agents["mind_bob"].access.users.extend([remote, other])
+    policy = TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        GitHubPRScope("gh", other, "mind_bob", CONTACT_ROOM, None, "1" * 64),
+    )
+    wire = stamped({ORIGINAL_SENDER_KEY: remote}, TurnSource(policy))
+    page = RoomPage(
+        messages=(
+            _visible_message("$remote", sender=remote, body="remote reply", created_ts=20_100, content_extra=wire),
+            _visible_message("$other", sender=other, body="ordinary message", created_ts=20_200, content_extra=wire),
+        ),
+        refresh_pending=(),
+        more=False,
+        last_cursor=ConversationCursor(20_200, "$other"),
+        stopped_at=None,
+    )
+    bot = _make_fake_bot(
+        agent_name="mind_bob",
+        joined_rooms=[CONTACT_ROOM],
+        reader=_FakeConversationReader(pages=[page]),
+    )
+    store = ReactiveTriggerStore(paths)
+    now = time.time()
+    store.create_trigger(
+        ReactiveTriggerRecord(
+            trigger_id="tr_remote",
+            owner_user_id=CO_OWNER,
+            source=RoomMessageSourceSpec(room_id=CONTACT_ROOM, include_bots=True),
+            target=TriggerTargetSpec(agent="mind_bob", room_id=CONTACT_ROOM, prompt="Follow up"),
+            created_at=now,
+            updated_at=now,
+        ),
+        initial_cursor=RoomCursor(created_ts=10_000, logical_event_id="$init"),
+    )
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: config,
+        bots=lambda: {"mind_bob": bot},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    room_state = AsyncMock(return_value=_room_state_snapshot(CONTACT_ROOM, [CO_OWNER, remote, other]))
+    send = AsyncMock(return_value=DeliveredMatrixEvent("$wake", {}))
+    with (
+        patch("mindroom.reactive_triggers.service.read_room_state", room_state),
+        patch("mindroom.reactive_triggers.dispatch.read_room_state", room_state),
+        patch("mindroom.reactive_triggers.dispatch.send_matrix_message", send),
+    ):
+        await service.poll_room_messages_once()
+        await service.drain_due_firings_once()
+    sent = [stamped(call.args[2], call.kwargs["provenance"]) for call in send.await_args_list]
+    assert [content[ORIGINAL_SENDER_KEY] for content in sent] == [CO_OWNER, CO_OWNER]
+    expected = policy.derived().to_dict() if status == "active" else None
+    assert [content.get(TURN_RESTRICTIONS_KEY) for content in sent] == [expected, None]
 
 
 @pytest.mark.parametrize("retired", [False, True])

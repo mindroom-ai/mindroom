@@ -34,7 +34,7 @@ from mindroom.thread_tags import (
     remove_thread_tag,
     snooze_until,
 )
-from mindroom.turn_restrictions import ALL_CAPABILITIES, TurnRestrictions
+from mindroom.turn_restrictions import DENY_ALL
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -268,7 +268,7 @@ class ThreadSnoozeRuntimeCoordinator:
                 trigger_dispatch=False,
                 mentions=[snooze.mention] if snooze.mention is not None else [],
                 wake_mentioned=False,
-                provenance=TurnOutput(TurnRestrictions(frozenset({ALL_CAPABILITIES}))),
+                provenance=TurnOutput(DENY_ALL),
             )
         except asyncio.CancelledError:
             raise

@@ -37,7 +37,11 @@ from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_sta
 from mindroom.matrix.source_provenance import TurnSource
 from mindroom.reactive_triggers.external_sources import check_external_event_source_access
 from mindroom.reactive_triggers.github_pr import check_github_pr_source_access
-from mindroom.reactive_triggers.matching import REACTIVE_TRIGGER_DEDUPE_KEY, REACTIVE_TRIGGER_ID_KEY
+from mindroom.reactive_triggers.matching import (
+    REACTIVE_TRIGGER_DEDUPE_KEY,
+    REACTIVE_TRIGGER_ID_KEY,
+    is_human_room_trigger_actor,
+)
 from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,
     GitHubPRSourceSpec,
@@ -62,6 +66,7 @@ from mindroom.thread_tags import reopen_thread_if_resolved
 from mindroom.turn_restrictions import (
     ALL_CAPABILITIES,
     AUTOMATION_WRITE_CAPABILITY,
+    DENY_ALL,
     GitHubPRScope,
     TurnRestrictions,
     github_allowed_repos_digest,
@@ -444,11 +449,7 @@ def _check_room_source_sender(
     if source.include_bots:
         if is_persisted_managed_entity_id(actor, config, runtime_paths):
             return None
-    elif not is_human_requester_id(actor, config, runtime_paths) or is_historical_managed_entity_id(
-        actor,
-        config,
-        runtime_paths,
-    ):
+    elif not is_human_room_trigger_actor(actor, config, runtime_paths):
         return DispatchResult(status="skipped", reason="source_sender_not_human")
 
     source_agent_name = getattr(source_bot, "agent_name", None) or rule.target.agent
@@ -843,7 +844,7 @@ def _build_dispatch_content(
                 or is_historical_managed_entity_id(actor, config, runtime_paths)
             )
         ):
-            denied |= {ALL_CAPABILITIES}
+            denied |= DENY_ALL.denied
         restrictions = TurnRestrictions(denied=denied)
     if per_fire_root:
         extra_content[PER_FIRE_THREAD_ROOT_KEY] = True

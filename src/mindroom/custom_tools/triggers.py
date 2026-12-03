@@ -68,7 +68,11 @@ from mindroom.reactive_triggers.management import (
     refresh_reactive_state_on_reenable,
     set_trigger_enabled_sync,
 )
-from mindroom.reactive_triggers.matching import matches_external_event, matches_room_message
+from mindroom.reactive_triggers.matching import (
+    is_human_room_trigger_actor,
+    matches_external_event,
+    matches_room_message,
+)
 from mindroom.reactive_triggers.models import (
     TRIGGER_ID_PATTERN,
     ExternalEventSourceSpec,
@@ -104,11 +108,7 @@ from mindroom.reactive_triggers.store import (
     trigger_id_creation_lock,
 )
 from mindroom.reactive_triggers.triage import evaluate_triage
-from mindroom.requester_identity import (
-    equivalent_requester_ids,
-    is_human_requester_id,
-    managed_entity_user_ids,
-)
+from mindroom.requester_identity import equivalent_requester_ids, managed_entity_user_ids
 from mindroom.thread_tags import ThreadTagsError, normalize_tag_name
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.invocation import DETACHED_SESSION_ID, current_tool_call
@@ -2504,7 +2504,7 @@ def _build_dry_run_event_and_match(
                 False,
                 "Dry run only (no state changed or message sent); messages from the target agent or team are always skipped.",
             )
-        if not rule.source.include_bots and not is_human_requester_id(
+        if not rule.source.include_bots and not is_human_room_trigger_actor(
             sample_actor,
             context.config,
             context.runtime_paths,

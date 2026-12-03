@@ -35,6 +35,7 @@ from mindroom.reactive_triggers.dispatch import (
 )
 from mindroom.reactive_triggers.github_pr import GitHubPRPoller
 from mindroom.reactive_triggers.matching import (
+    is_human_room_trigger_actor,
     is_reactive_trigger_event_content,
     matches_room_message,
     observed_room_message_denials,
@@ -1159,6 +1160,7 @@ class ReactiveTriggerService:
                 msg.content,
                 config=config,
                 runtime_paths=self.runtime_paths,
+                room_id=source_room_id,
             )
             if rule.source.include_bots
             else (),
@@ -1204,11 +1206,7 @@ class ReactiveTriggerService:
         assert isinstance(rule.source, RoomMessageSourceSpec)
         assert bot.client is not None
 
-        sender_is_human = is_human_requester_id(
-            msg.sender,
-            config,
-            self.runtime_paths,
-        ) and not is_historical_managed_entity_id(msg.sender, config, self.runtime_paths)
+        sender_is_human = is_human_room_trigger_actor(msg.sender, config, self.runtime_paths)
         if (
             is_reactive_trigger_event_content(msg.content)
             or not is_human_requester_id(rule.owner_user_id, config, self.runtime_paths)

@@ -64,7 +64,7 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     set_thread_tags_if_empty,
 )
-from mindroom.turn_restrictions import ALL_CAPABILITIES, TurnRestrictions
+from mindroom.turn_restrictions import DENY_ALL, TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Sequence
@@ -81,7 +81,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 # Automatic notices may summarize any turn; add a wildcard to the system source's denials.
-_AUTOMATIC_TITLE_OUTPUT = TurnOutput(TurnRestrictions(SYSTEM_OUTPUT.restrictions.denied | {ALL_CAPABILITIES}))
+_AUTOMATIC_TITLE_OUTPUT = TurnOutput(TurnRestrictions.combine((SYSTEM_OUTPUT.restrictions, DENY_ALL)))
 
 # Rooms already warned that their power levels refuse the agent's automatic tags.
 _rooms_refusing_automatic_tags: set[str] = set()

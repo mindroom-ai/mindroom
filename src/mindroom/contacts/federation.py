@@ -40,7 +40,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import ensure_managed_room_power_levels, get_room_membership, invite_to_room
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
-from mindroom.turn_restrictions import ALL_CAPABILITIES, TurnRestrictions
+from mindroom.turn_restrictions import DENY_ALL
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -50,7 +50,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 logger = get_logger(__name__)
-_REMOTE_INVITE_DENIALS = TurnRestrictions(frozenset({ALL_CAPABILITIES}))
 
 
 def is_contact_invite(config: Config, runtime_paths: RuntimePaths, agent_name: str, inviter: str) -> bool:
@@ -164,7 +163,7 @@ async def store_contact_invite(
     if rejection is not None:
         return _InviteAnswer(room_id, inviter, rejection, None)
     record = ContactRecord(
-        turn_restrictions=_REMOTE_INVITE_DENIALS,
+        turn_restrictions=DENY_ALL,
         id=uuid4().hex[:12],
         status="pending",
         requester=remote_party(inviter),

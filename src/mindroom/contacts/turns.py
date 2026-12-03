@@ -74,6 +74,23 @@ def contact_room(
     return None
 
 
+def is_active_remote_agent_in_room(config: Config, runtime_paths: RuntimePaths, room_id: str, sender_id: str) -> bool:
+    """Match the physical sender to an active federated contact with a local party that still has contacts."""
+    try:
+        contacts = read_contacts(runtime_paths).contacts
+    except (OSError, ValueError):
+        return False
+    return any(
+        remote.kind == "remote_agent"
+        and remote.id == sender_id
+        and local.kind == "agent"
+        and agent_party(config, local.id) is not None
+        for record in contacts
+        if record.room_id == room_id and record.status == "active"
+        for remote, local in ((record.requester, record.target), (record.target, record.requester))
+    )
+
+
 @dataclass(frozen=True)
 class _ContactAdmission:
     """The owner a turn in a contact room runs as, or None when nobody may start it."""

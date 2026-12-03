@@ -61,7 +61,7 @@ from mindroom.matrix.client_room_admin import (
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.requester_identity import resolve_human_requester_alias
-from mindroom.turn_restrictions import ALL_CAPABILITIES, TurnRestrictions
+from mindroom.turn_restrictions import DENY_ALL, TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -230,7 +230,7 @@ def _request_poster(config: Config, runtime_paths: RuntimePaths, owner: str) -> 
 
 
 def _contact_output(record: ContactRecord, provenance: OutboundProvenance) -> TurnOutput:
-    remote_floor = TurnRestrictions(frozenset({ALL_CAPABILITIES})) if record.requester.kind == "remote_agent" else None
+    remote_floor = DENY_ALL if record.requester.kind == "remote_agent" else None
     return TurnOutput(
         TurnRestrictions.combine((provenance.restrictions, record.turn_restrictions, remote_floor)),
         acting_requester=provenance.acting_requester if isinstance(provenance, TurnOutput) else None,

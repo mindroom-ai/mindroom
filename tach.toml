@@ -16157,6 +16157,7 @@ depends_on = [
 path = "mindroom.reactive_triggers.matching"
 depends_on = [
     "mindroom.constants",
+    "mindroom.contacts.turns",
     "mindroom.dispatch_source",
     "mindroom.logging_config",
     "mindroom.requester_identity", "mindroom.turn_restrictions",

@@ -8,9 +8,14 @@ from typing import TYPE_CHECKING, Any
 import regex
 
 from mindroom.constants import SOURCE_KIND_KEY
+from mindroom.contacts.turns import is_active_remote_agent_in_room
 from mindroom.dispatch_source import EXTERNAL_TRIGGER_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.logging_config import get_logger
-from mindroom.requester_identity import equivalent_requester_ids, is_historical_managed_entity_id
+from mindroom.requester_identity import (
+    equivalent_requester_ids,
+    is_historical_managed_entity_id,
+    is_human_requester_id,
+)
 from mindroom.turn_restrictions import authenticated_content_denials
 
 if TYPE_CHECKING:
@@ -38,18 +43,28 @@ def is_reactive_trigger_event_content(content: Mapping[str, object]) -> bool:
     return REACTIVE_TRIGGER_ID_KEY in content or _EXTERNAL_TRIGGER_ID_KEY in content
 
 
+def is_human_room_trigger_actor(actor: str, config: Config, runtime_paths: RuntimePaths) -> bool:
+    """Exclude current and retired bots from human-only room watches."""
+    is_human = is_human_requester_id(actor, config, runtime_paths)
+    return is_human and not is_historical_managed_entity_id(actor, config, runtime_paths)
+
+
 def observed_room_message_denials(
     sender: str,
     content: Mapping[str, object],
     *,
     config: Config,
     runtime_paths: RuntimePaths,
+    room_id: str | None = None,
 ) -> tuple[str, ...]:
-    """Only persisted managed senders can pass along denials; a wake-up never inherits their scope."""
+    """Authenticate denials from persisted bots and active federated counterparties, never scope or identity."""
     policy = authenticated_content_denials(
         sender,
         content,
-        lambda user_id: is_historical_managed_entity_id(user_id, config, runtime_paths),
+        lambda user_id: (
+            is_historical_managed_entity_id(user_id, config, runtime_paths)
+            or (room_id is not None and is_active_remote_agent_in_room(config, runtime_paths, room_id, user_id))
+        ),
     )
     return tuple(sorted(policy.denied))
 
