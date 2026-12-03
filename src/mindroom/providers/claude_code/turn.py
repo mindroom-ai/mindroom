@@ -90,6 +90,8 @@ class _Step:
     spoke: str | None = None
     error: str | None = None
     stop_reason: StopReason | None = None
+    raw_stop_reason: str | None = None
+    reusable: bool = False
     unoffered_rounds: int = 0
     unoffered_message: str | None = None
 
@@ -161,7 +163,9 @@ class _Step:
         session.ledger = ledger
         if any(extra.values()):
             self.usage = add_usage(replace(_metrics(extra), context=None), self.usage)
-        self.stop_reason = stop_reason_of(result.stop_reason) or "end"
+        self.raw_stop_reason = result.stop_reason
+        self.stop_reason = stop_reason_of(self.raw_stop_reason) or "end"
+        self.reusable = True
 
     def _stream_event(self, event: dict[str, Any], session: LiveSession) -> list[ModelEvent]:
         """Return the events of one piece of a model message as it streams."""
@@ -178,16 +182,7 @@ class _Step:
             self.ended = (event.get("delta") or {}).get("stop_reason") or self.ended
             return self._reported()
         if kind == "message_stop":
-            if self.current is not None:
-                self._count(self.current, session)
-            self.current = self.streaming = None
-            if self.calls and self.ended != "tool_use":
-                # Claude Code ends a model message it gave up without that reason, and its calls are not made.
-                msg = "Claude Code gave up the model message that called MindRoom's tools."
-                raise ProviderUnavailable(msg, provider=session.provider)
-            if self.calls:
-                # The model message that called MindRoom's tools has ended: MindRoom's loop runs them now.
-                self.stop_reason = "tool_use"
+            self._stop_message(session)
         # A block can start with its first piece, and its deltas bring the rest.
         piece = event.get("content_block" if kind == "content_block_start" else "delta") or {}
         if kind in {"content_block_start", "content_block_delta"}:
@@ -196,6 +191,23 @@ class _Step:
             if piece.get("type") in {"thinking", "thinking_delta"} and piece.get("thinking"):
                 return self._think(piece["thinking"])
         return []
+
+    def _stop_message(self, session: LiveSession) -> None:
+        if self.current is not None:
+            self._count(self.current, session)
+        self.current = self.streaming = None
+        if self.calls and self.ended != "tool_use":
+            # Claude Code ends a model message it gave up without that reason, and its calls are not made.
+            msg = "Claude Code gave up the model message that called MindRoom's tools."
+            raise ProviderUnavailable(msg, provider=session.provider)
+        if self.calls:
+            # The model message that called MindRoom's tools has ended: MindRoom's loop runs them now.
+            self.stop_reason = "tool_use"
+            self.reusable = True
+        elif self.ended == "max_tokens":
+            # Don't wait for Claude Code's internal output-token recovery attempts.
+            self.stop_reason = "output_limit"
+            self.raw_stop_reason = self.ended
 
     def _keep_call(self, block: ToolUseBlock, session: LiveSession) -> bool:
         if (call := _tool_call(block, session)) is None:
@@ -315,7 +327,7 @@ def _only_mindrooms_tools(init: dict[str, Any], session: LiveSession) -> bool:
 async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTimer) -> AsyncIterator[ModelEvent]:
     """Yield the events of the next model step of ``session``; the finished turn is the last one.
 
-    ``session.answer`` then holds the step's answer, whose tool calls the process is parked on.
+    ``session.answer`` holds the step's answer if the process can be reused, otherwise None.
     """
     step = _Step()
     while step.stop_reason is None:
@@ -330,7 +342,14 @@ async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTi
     for call in step.calls:
         yield timer.output(ToolCallReady(call))
     content = "".join(step.text) or None
-    session.answer = answer_of(content, step.calls)
+    session.answer = answer_of(content, step.calls) if step.reusable else None
+    if step.stop_reason == "output_limit":
+        logger.warning(
+            "claude_output_limit_reached",
+            model_id=identity.id,
+            stop_reason=step.raw_stop_reason,
+            tool_calls=len(step.calls),
+        )
     for event in finished_turn(
         identity,
         timer,
@@ -339,5 +358,6 @@ async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTi
         tool_calls=step.calls,
         usage=step.usage,
         stop_reason=step.stop_reason,
+        raw_stop_reason=step.raw_stop_reason,
     ):
         yield event

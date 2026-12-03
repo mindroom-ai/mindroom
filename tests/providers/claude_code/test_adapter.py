@@ -109,6 +109,7 @@ async def test_a_text_answer_streams_its_reasoning_and_text_and_reports_usage_on
     assert "".join(event.text for event in events if isinstance(event, TextDelta)) == "Hello, Alice."
     completed = completed_turn(events)
     assert completed.stop_reason == "end"
+    assert completed.raw_stop_reason == "end_turn"
     assert completed.message.content == "Hello, Alice."
     assert completed.message.reasoning_content == "Greet them."
     assert completed.message.tool_calls is None
@@ -123,6 +124,57 @@ async def test_a_text_answer_streams_its_reasoning_and_text_and_reports_usage_on
         9,
     )
     assert any(isinstance(event, UsageReported) and not event.final for event in events)
+
+
+@pytest.mark.parametrize("text", ["", "The marker is"], ids=["thinking only", "partial text"])
+@pytest.mark.parametrize("continued", [False, True], ids=["new process", "reused process"])
+async def test_max_tokens_stops_without_waiting_for_claude_codes_recovery(
+    tmp_path: Path,
+    text: str,
+    continued: bool,
+) -> None:
+    recovery = [
+        {"thinking": "Find the marker.", "text": text, "stop_reason": "max_tokens", "usage": {"output_tokens": 17}},
+        {"wait": True},  # No ResultMessage: Claude Code is trying again.
+    ]
+    cli = fake_cli(tmp_path, {"turns": [text_turn("First answer."), recovery] if continued else [recovery]})
+    provider = cli.provider(execution_identity=CONVERSATION)
+    messages = [_SYSTEM, user("Find a marker.")]
+    reused = None
+    if continued:
+        first = await complete(provider, ModelRequest(messages=messages))
+        [reused] = SESSIONS.resting.values()
+        assert reused.answer is not None
+        assert reused.answer.text == "First answer."
+        messages += [first.message, user("Find another.")]
+
+    with capture_logs() as logs:
+        events = await asyncio.wait_for(drain(provider, ModelRequest(messages=messages)), 10)
+    await _closed()
+
+    completed = completed_turn(events)
+    assert (completed.stop_reason, completed.raw_stop_reason) == ("output_limit", "max_tokens")
+    assert completed.message.content == (text or None)
+    assert completed.message.reasoning_content == "Find the marker."
+    assert "".join(event.text for event in events if isinstance(event, TextDelta)) == text
+    [final] = [event for event in events if isinstance(event, UsageReported) and event.final]
+    assert final.usage == completed.message.metrics
+    assert (final.usage.tokens.input_tokens, final.usage.tokens.output_tokens) == (3, 17)
+    assert [entry for entry in logs if entry["event"] == "claude_output_limit_reached"] == [
+        {
+            "event": "claude_output_limit_reached",
+            "log_level": "warning",
+            "model_id": "claude-invented-1",
+            "stop_reason": "max_tokens",
+            "tool_calls": 0,
+        },
+    ]
+    assert len(cli.events("spawn")) == len(cli.events("exit")) == 1
+    assert len(cli.events("turn_end")) == int(continued)
+    if reused is not None:
+        assert reused.answer is None
+    assert not SESSIONS.resting
+    assert not SESSIONS.live
 
 
 async def test_claude_code_starts_isolated_with_mindroom_system_prompt_and_the_user_text_verbatim(
@@ -1420,6 +1472,12 @@ async def test_a_later_turn_of_a_process_must_start_with_exactly_mindrooms_tools
             ProviderUnavailable,
             "gave up the model message",
             id="a retracted message",
+        ),
+        pytest.param(
+            [{"tools": [call("toolu_a", "a")], "stop_reason": "max_tokens"}, {"wait": True}],
+            ProviderUnavailable,
+            "gave up the model message",
+            id="a call cut off by max_tokens",
         ),
         pytest.param(
             [{"tools": [call("toolu_a", "a"), call("toolu_a", "b")]}, {"text": "never"}],
