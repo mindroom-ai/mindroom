@@ -230,6 +230,8 @@ def _catalog_authority(config: Config, agent_name: str) -> dict[str, Any] | None
     ingress, or gateway code read them; per-agent ``slack`` tool overrides and ``tailnet_ssh`` opt-ins stay on the
     agent entry). ``personal_agents`` keeps only this agent's own template; ``tool_approval`` is checked per called
     key.
+    ``config.triggers`` configures no prepared toolkit at build time; ``triggers`` and ``callback_manager`` read
+    ``context.current_config`` on each call via ``require_external_trigger_owner_context()``.
     """
     agent = config.agents.get(agent_name)
     if agent is None:
@@ -252,6 +254,7 @@ def _catalog_authority(config: Config, agent_name: str) -> dict[str, Any] | None
             "slack": True,
             "tailnet_ssh": True,
             "scheduler_catch_up_grace_seconds": True,
+            "triggers": True,
             "personal_agents": True,
             "tool_approval": True,
             "defaults": {"thread_summary_model", "thread_summary_passive"},
