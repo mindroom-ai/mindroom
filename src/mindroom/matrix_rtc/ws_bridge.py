@@ -258,6 +258,7 @@ class WebSocketVoiceBridge(LiveVoiceSession):
         self._on_transcript = on_transcript
         self._input: WebSocketAudioInput | None = None
         self._output: WebSocketAudioOutput | None = None
+        self._muted = False
 
     async def start_agent(self, options: CallVoiceAgentOptions) -> None:
         """Start the selected speech backend with socket audio attached to the SDK."""
@@ -272,6 +273,7 @@ class WebSocketVoiceBridge(LiveVoiceSession):
     async def _start_session(self, session: AgentSession, agent: Agent, options: CallVoiceAgentOptions) -> None:
         self._session = session
         self._input = WebSocketAudioInput(continuous_audio=isinstance(options, LiveVoiceAgentOptions))
+        self._input.set_muted(muted=self._muted)
         self._output = WebSocketAudioOutput(self._control, self._send)
         session.input.audio = self._input.audio
         session.output.audio = self._output.audio
@@ -298,7 +300,8 @@ class WebSocketVoiceBridge(LiveVoiceSession):
             self._input.push_pcm(pcm)
 
     def set_muted(self, *, muted: bool) -> None:
-        """Mute or unmute the microphone."""
+        """Mute or unmute the microphone, retaining the choice during provider startup."""
+        self._muted = muted
         if self._input is not None:
             self._input.set_muted(muted=muted)
 

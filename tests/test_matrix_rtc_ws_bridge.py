@@ -117,11 +117,14 @@ async def test_headless_agents_share_provider_and_final_turn_hooks(
         on_state_changed=states.append,
         on_transcript=lambda role, text: captions.append((role, text)),
     )
+    bridge.set_muted(muted=True)  # A mute can arrive while provider setup is still in progress.
 
     async def start(session: AgentSession, agent: object) -> None:
         assert agent is not None
         assert session.input.audio is not None
         assert session.output.audio is not None
+        bridge.push_audio(b"\x01\x00" * 320)
+        assert not any((await anext(session.input.audio)).data)
         session.emit("agent_state_changed", AgentStateChangedEvent(old_state="listening", new_state="thinking"))
         session.emit(
             "conversation_item_added",

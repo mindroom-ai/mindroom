@@ -678,6 +678,8 @@ class CallManager:
                 if context is None:
                     raise CallUnavailableError
                 async with asyncio.timeout(_ORIGIN_RESOLUTION_TIMEOUT_S):
+                    if not await self._recheck_direct_member(requester_id, room_id):
+                        raise CallUnauthorizedError
                     origin = await resolve_direct_call_origin_context(CallOrigin(room_id, thread_id), context=context)
                 if origin is None or not self._is_direct_member(requester_id, room_id):
                     raise CallUnauthorizedError
@@ -710,7 +712,7 @@ class CallManager:
                     transcript,
                 )
                 return call.active
-        except (ResponseAdmissionRefusedError, TimeoutError, _CallAgentUnavailableError) as error:
+        except (ResponseAdmissionRefusedError, _CallAgentUnavailableError, *_MATRIX_NETWORK_ERRORS) as error:
             raise CallUnavailableError from error
 
     async def _close_ws_call(self, room_id: str, call: _WsCall, *, reason: str | None = None) -> None:
@@ -2073,7 +2075,7 @@ class CallManager:
                         context=context,
                         origin=origin,
                         writeback=writeback,
-                        recheck=partial(self._direct_writeback_allowed, requester_id, room_id),
+                        recheck=partial(self._recheck_direct_member, requester_id, room_id),
                     )
                 elif await room_access_allowed(context, origin.room_id):
                     await post_call_writeback(context=context, origin=origin, writeback=writeback)
@@ -2100,8 +2102,8 @@ class CallManager:
                 error_type=type(error).__name__,
             )
 
-    async def _direct_writeback_allowed(self, requester_id: str, room_id: str) -> bool:
-        # room_access_allowed bypasses same-room checks; ask Matrix again as close to the send as possible.
+    async def _recheck_direct_member(self, requester_id: str, room_id: str) -> bool:
+        # The handshake and sync state may be stale at snapshot or writeback time; same-room access is not a grant.
         if self._shutting_down or not self._is_direct_member(requester_id, room_id):
             return False
         members = await read_joined_members(self._client, room_id)

@@ -306,7 +306,7 @@ def build_call_brief(origin_context: CallOriginContext, *, token_budget: int, co
 
 
 def build_call_handoff_note(origin: CallOrigin | None, *, agent_name: str, direct: bool = False) -> str:
-    """Tell a call agent with matrix_message where to start longer work: the origin, never the call room."""
+    """Direct longer work to the conversation origin, not a separate RTC room."""
     if origin is None:
         target = "the room the caller chooses; ask which one, then pass its name or ID as room_id"
     elif origin.thread_id is None:

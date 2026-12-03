@@ -8371,14 +8371,14 @@ async def test_direct_and_rtc_conflicts_span_agent_managers(
 
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refusal", ["gate", "shutdown", "paused", "authorization", "backend"])
+@pytest.mark.parametrize("refusal", ["gate", "shutdown", "paused", "authorization", "departed", "backend"])
 async def test_direct_admission_does_not_start_a_rejected_provider(
     direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
     refusal: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Recheck runtime and agent policy before materializing or opening the voice provider."""
-    manager, room, _ = direct_call
+    manager, room, matrix = direct_call
     bridge = AsyncMock(spec=WebSocketVoiceBridge)
     if refusal == "gate":
         manager._response_admission_gate.close()
@@ -8388,9 +8388,12 @@ async def test_direct_admission_does_not_start_a_rejected_provider(
         manager._is_accepting_work = lambda: False
     elif refusal == "authorization":
         _set_helper_access(manager._config, users=["@other:example.org"])
+    elif refusal == "departed":
+        # The caller was admitted at the handshake but left before sending start; the bot's sync still has them.
+        matrix.joined_members.return_value = joined_members_response(room.room_id, BOT_USER)
     else:
         monkeypatch.setattr("mindroom.matrix_rtc.call_manager.resolve_voice_backend", lambda *_, **__: None)
-    with pytest.raises(CallUnauthorizedError if refusal == "authorization" else CallUnavailableError):
+    with pytest.raises(CallUnauthorizedError if refusal in {"authorization", "departed"} else CallUnavailableError):
         async with manager.open_ws_call(
             room_id=room.room_id,
             requester_id="@alice:example.org",
@@ -8416,9 +8419,6 @@ async def test_direct_thread_writeback_checks_same_room_membership_at_send(
     caller = "@alice:example.org"
     send = AsyncMock(return_value=object())
     monkeypatch.setattr("mindroom.matrix_rtc.call_writeback.send_message_result", send)
-    if leave == "before_send":
-        # Local sync is stale, but the authoritative membership read no longer has the caller.
-        matrix.joined_members.return_value = joined_members_response(room.room_id, BOT_USER)
     async with manager.open_ws_call(
         room_id=room.room_id,
         requester_id=caller,
@@ -8430,7 +8430,10 @@ async def test_direct_thread_writeback_checks_same_room_membership_at_send(
         active.transcript.record("user", "Book the train", active.transcript.started_at.timestamp())
         if leave == "before_exit":
             room.remove_member(caller)
-        if leave == "no_longer_authorized":
+        elif leave == "before_send":
+            # Local sync is stale, but the authoritative membership read no longer has the caller.
+            matrix.joined_members.return_value = joined_members_response(room.room_id, BOT_USER)
+        elif leave == "no_longer_authorized":
             _set_helper_access(manager._config, users=["@other:example.org"])
     await _drain_background_tasks(manager)
     assert "Book the train" in active.transcript.path.read_text()
