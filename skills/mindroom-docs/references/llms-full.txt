@@ -24299,7 +24299,7 @@ For a dedicated single-target watcher that posts directly to `/api/triggers/<tri
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
-| `trigger_id` | required | Endpoint name; ASCII letters, digits, `_`, and `-` only. |
+| `trigger_id` | required outside shared rooms | Endpoint name; ASCII letters, digits, `_`, and `-` only. Omit in shared rooms to let the server generate it. |
 | `public_key` | required | Ed25519 public key as raw base64, an OpenSSH `ssh-ed25519 ...` line, or PEM. |
 | `key_id` | `default` | Key ID the sender must present. |
 | `description` | `""` | Human-readable purpose. |
@@ -24325,9 +24325,13 @@ Triggers never create rooms or make agents join rooms.
 
 ### Managing, inspecting, and testing triggers
 
-`triggers_read(action=...)` and `triggers_write(action=...)` provide lifecycle, observability, and testing actions available to the trigger owner (and administrators where noted below; `update` is owner-only):
+`triggers_read(action=...)` and `triggers_write(action=...)` provide lifecycle, observability, and testing actions available to the trigger owner (and administrators where noted below; `update` is owner-only).
 
-- `triggers_read(action="list", include_disabled=True)` lists the requester's direct and reactive triggers (or every trigger for administrators) along with `event_sources` metadata for configured sources the requester may subscribe to (never exposing secrets or keys).
+Both tools apply shared-room scoping in multi-user rooms. It also applies on shared-scope workers and in public, world-readable, or Space-joinable (`restricted` or `knock_restricted`) rooms, even with only one human present. Callers (including administrators) are limited to their own triggers in the current room and agent. `list` omits the global event-source catalog. Omit `trigger_id` on creation; the server generates it.
+
+Private event watches that pause when their target room stops being private can still be managed by their owner from an unscoped DM or through the room-triggers API (`/api/rooms/{room_id}/triggers`).
+
+- `triggers_read(action="list", include_disabled=True)` lists direct and reactive triggers. Outside scoped contexts, administrators can also list other owners' non-private triggers, but never their saved-private rules. `event_sources` shows metadata for sources the requester may subscribe to (never secrets or keys).
 - `triggers_write(action="update", trigger_id=..., ...)` is **owner-only** and updates a reactive trigger in place (`prompt`, `description`, `pattern`, `senders`, `include_bots`, `match`, `poll_interval_seconds`, `triage_*`, `cooldown_seconds`, `max_fires_per_hour`, `expires_in_hours`, `reopen_on_fire`, `once`, `enabled`) while preserving `rule_uid`, `fire_count`, `last_fired_at`, room cursors, thread checkpoints, and thread-key bindings. For `script_check` triggers, `update` is metadata-only (delete and call `watch_script` to replace code) and bumps the checkpoint revision atomically when `poll_interval_seconds` changes. Administrators can use `set_enabled` or `delete`, not edit another owner's rule. Pass `pattern=""` to clear the pattern, `senders=[]` to clear sender filtering, or omit (`None`) to keep existing values.
   Pass `triage_judgment=""` to use `judgments.default` again, or `triage_instructions=""` by itself to turn off triage.
 - On a direct trigger, its owner can use `triggers_write(action="update", trigger_id=..., heartbeat_interval_seconds=...)` to change the interval or pass `0` to turn off monitoring.
@@ -24347,7 +24351,7 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
     On service startup or restart, idle webhook-backed watches make one ETag catch-up check to recover changes from webhooks missed during downtime; config hot reload does not trigger this check.
     Later revocation fails closed without falling back to periodic polling.
   - **`"poll"`:** Selected at creation when no covering webhook source exists and `triggers.github_pr_polling_enabled` is `true` (interval clamped to `min_github_pr_poll_interval_seconds..86400`, default `300s`).
-    If an authorized source covers the repository but lacks required events, the success result includes `webhook_fallback_hint`; when polling is disabled, the error includes the same hint.
+    Outside shared rooms, if an authorized source covers the repository but lacks required events, the success result includes `webhook_fallback_hint`; when polling is disabled, the error includes the same hint.
 - **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one all-green notification when every Check Run passes); legacy GitHub Commit Statuses are not tracked.
   Creating a watch returns the seeded baseline in `ci`, plus an actionable `note` when checks already failed, passed, or completed without all passing, when the check list was truncated, or when `head_sha` was unavailable.
   CI notifications fire only for subsequent transitions, not for the seeded baseline.
