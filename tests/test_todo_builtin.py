@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import uuid
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -28,6 +29,7 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY, TurnRestrictions
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
@@ -531,14 +533,17 @@ def test_todo_bundled_templates_are_visible_and_apply(tmp_path: Path) -> None:
     config = _config(tmp_path)
     tool = _todo(config)
 
-    with tool_runtime_context(_tool_context(config)):
+    context = replace(_tool_context(config), turn_restrictions=TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})))
+    with tool_runtime_context(context):
         listing = tool.todo(action="list_templates")
+        tool.todo(action="list")
         preview = tool.todo(
             action="apply_template",
             template_name="mindroom-dev",
             params={"ISSUE_REF": "ISSUE-9", "REPO": "mindroom"},
             dry_run=True,
         )
+        assert not _todos_path(config, room_id=context.room_id, thread_id="$thread-root").exists()
         result = tool.todo(
             action="apply_template",
             template_name="mindroom-dev",
@@ -553,6 +558,7 @@ def test_todo_bundled_templates_are_visible_and_apply(tmp_path: Path) -> None:
     assert "Applied template `mindroom-dev`" in result
     assert "- `BRANCH`: `issue-9`" in result
     state = _read_todos(config)
+    assert state["turn_restrictions"] == {"denied": [SLACK_WRITE_CAPABILITY]}
     items = state["items"]
     assert len(items) > 1
     assert any(item["depends_on"] for item in items)

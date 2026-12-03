@@ -25,6 +25,7 @@ from mindroom.entity_resolution import current_entity_id
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.invited_rooms_store import invited_rooms_path, remember_invited_room
 from mindroom.matrix.personal_room_store import personal_room_record_path
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.users import AgentMatrixUser
@@ -339,7 +340,7 @@ async def test_accept_kicks_off_requesting_agent_as_its_owner(tmp_path: Path) ->
         ORIGIN_THREAD,
         f"native:contacts:{record.id}",
         {ORIGINAL_SENDER_KEY: OWNER},
-        provenance=SYSTEM_OUTPUT,
+        provenance=UNRESTRICTED_OUTPUT,
         trigger_dispatch=True,
         mentions=[current_entity_id("mind_alice", paths).full_id],
     )

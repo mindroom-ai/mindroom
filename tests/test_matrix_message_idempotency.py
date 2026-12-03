@@ -18,7 +18,13 @@ from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.delegation.lifecycle import child_run_context, start_child_turn
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    MALFORMED_TURN_RESTRICTIONS,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.conftest import make_latest_thread_event_id_mock, make_thread_reply_lookup
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
@@ -656,15 +662,16 @@ async def test_keyed_new_thread_with_title_replays_identically_without_duplicate
     assert notice[THREAD_SUMMARY_CONTENT_KEY]["pinned"] is True
 
 
-@pytest.mark.parametrize("restricted", [False, True], ids=["unrestricted", "derived-policy"])
-async def test_keyed_new_thread_with_title_recovers_after_lost_root_response(
-    restricted: bool,
+@pytest.mark.parametrize("mode", ["legacy-unrestricted", "legacy-restricted", "explicit-null", "malformed", "current"])
+async def test_keyed_title_retains_original_and_retry_denials(
+    mode: str,
     context: ToolRuntimeContext,
     transport: MatrixTransport,
     thread_summary_baselines: _ThreadSummaryBaselines,
 ) -> None:
-    """A retry without a title or restrictions pins the title and policy from the first turn."""
+    """A pending title keeps both turns' denials, including across root receipt compaction."""
     initial_context = context
+    restricted = mode in {"legacy-restricted", "current"}
     if restricted:
         scope = GitHubPRScope("source", context.requester_id, context.agent_name, context.room_id, "$thread", "a" * 64)
         policy = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
@@ -682,7 +689,16 @@ async def test_keyed_new_thread_with_title_recovers_after_lost_root_response(
         )
     assert first["status"] == "error"
     assert len(transport.events) == 1
-    with tool_runtime_context(context):
+    path = _receipt_store_path(context)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    [pending] = saved["sends"].values()
+    if mode.startswith("legacy-"):
+        pending.pop("title_turn_restrictions", None)
+    elif mode in {"explicit-null", "malformed"}:
+        pending["title_turn_restrictions"] = None if mode == "explicit-null" else "invalid"
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    retry = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})) if restricted else TurnRestrictions()
+    with tool_runtime_context(replace(context, turn_restrictions=retry)):
         second = json.loads(
             await MatrixMessageTools().matrix_message(
                 action="send",
@@ -706,13 +722,22 @@ async def test_keyed_new_thread_with_title_recovers_after_lost_root_response(
     assert thread_summary_baselines.count(context.room_id, second["thread_id"]) == 1
     title_content = transport.attempts[2]["content"]
     assert title_content[THREAD_SUMMARY_CONTENT_KEY]["summary"] == "🚀 Ship"
-    expected = {"denied": [AUTOMATION_WRITE_CAPABILITY]} if restricted else None
-    assert title_content.get(TURN_RESTRICTIONS_KEY) == expected
-    assert transport.attempts[0]["content"].get(TURN_RESTRICTIONS_KEY) == expected
+    assert transport.attempts[0]["content"].get(TURN_RESTRICTIONS_KEY) == (
+        {"denied": [AUTOMATION_WRITE_CAPABILITY]} if restricted else None
+    )
     assert transport.attempts[1]["content"] == transport.attempts[0]["content"]
-    row = next(iter(json.loads(_receipt_store_path(context).read_text(encoding="utf-8"))["sends"].values()))
+    [row] = json.loads(path.read_text(encoding="utf-8"))["sends"].values()
     assert row["payload"] is None
-    assert row.get("title_turn_restrictions") == expected
+    if restricted:
+        assert row["title_turn_restrictions"] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+        expected = {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]}
+    elif mode in {"explicit-null", "malformed"}:
+        assert "title_turn_restrictions" in row
+        expected = MALFORMED_TURN_RESTRICTIONS.to_dict()
+    else:
+        assert "title_turn_restrictions" not in row
+        expected = None
+    assert title_content.get(TURN_RESTRICTIONS_KEY) == expected
 
 
 def _receipt_store_path(context: ToolRuntimeContext) -> Path:

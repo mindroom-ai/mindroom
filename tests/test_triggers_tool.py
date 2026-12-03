@@ -2515,6 +2515,9 @@ async def test_dry_run_skips_target_self_and_non_human_bots_without_invoking_tri
     _record_rooms(tmp_path)
     runtime_paths = _runtime_paths(tmp_path)
     domain = runtime_matrix_domain(runtime_paths)
+    state = MatrixState.load(runtime_paths)
+    state.add_account("agent_retired", "renamed_retired", None, domain=domain)
+    save_matrix_state(state, runtime_paths)
     base_data = _config().model_dump(mode="json")
     base_data["teams"] = {
         "ops_team": {
@@ -2583,12 +2586,13 @@ async def test_dry_run_skips_target_self_and_non_human_bots_without_invoking_tri
         assert "target agent or team" in team_res["note"].lower()
         assert triage_mock.await_count == 0
 
-        # Other bot is skipped when include_bots=False without invoking triage
-        bot_skip = _payload(
-            await tool.triggers_read(action="test", trigger_id="dr-no-bots", text="prod deploy", actor=other_bot_id),
-        )
-        assert (bot_skip["matched"], bot_skip["would_fire"], bot_skip["triage_decision"]) == (False, False, None)
-        assert "include_bots=false" in bot_skip["note"].lower()
+        # Current and retired bots are both skipped for human-only watches, just as in live polling.
+        for bot_id in (other_bot_id, f"@renamed_retired:{domain}"):
+            bot_skip = _payload(
+                await tool.triggers_read(action="test", trigger_id="dr-no-bots", text="prod deploy", actor=bot_id),
+            )
+            assert (bot_skip["matched"], bot_skip["would_fire"], bot_skip["triage_decision"]) == (False, False, None)
+            assert "include_bots=false" in bot_skip["note"].lower()
         assert triage_mock.await_count == 0
 
         # Other bot IS allowed when include_bots=True and invokes triage

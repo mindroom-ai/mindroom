@@ -20,6 +20,7 @@ from mindroom.custom_tools.todo_poke import (
     TodoPokeWorker,
     todo_poke_policy,
 )
+from mindroom.custom_tools.todo_state import read_json, todo_turn_restrictions, todos_path
 from mindroom.custom_tools.todo_state import state_root as todo_state_root
 from mindroom.entity_resolution import (
     MissingManagedEntityAccountError,
@@ -30,6 +31,7 @@ from mindroom.entity_resolution import (
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_room_admin import get_joined_rooms
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.scheduling.tasks import pending_schedule_thread_ids_from_state
 from mindroom.thread_workflow import suppressed_lifecycle_thread_ids
@@ -285,6 +287,14 @@ class TodoPokeRuntimeCoordinator:
             extra_content[ORIGINAL_SENDER_KEY] = original_sender
         if todo_poke_metadata is not None:
             extra_content[TODO_POKE_CONTENT_KEY] = dict(todo_poke_metadata)
+        path = todos_path(todo_state_root(self.runtime_paths), room_id, thread_id)
+        try:
+            data = await asyncio.to_thread(read_json, path)
+        except (OSError, ValueError) as exc:
+            raise TodoPokeDeliveryUnavailableError from exc
+        if not isinstance(data, dict):
+            raise TodoPokeDeliveryUnavailableError
+        denials = todo_turn_restrictions(data)
         return await agent_bot.hook_context.send_message(
             room_id,
             body,
@@ -292,4 +302,5 @@ class TodoPokeRuntimeCoordinator:
             "todo_poke",
             extra_content or None,
             trigger_dispatch=True,
+            provenance=TurnOutput(denials) if denials.is_restricted else None,
         )

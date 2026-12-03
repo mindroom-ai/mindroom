@@ -37,7 +37,11 @@ from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_sta
 from mindroom.matrix.source_provenance import TurnSource
 from mindroom.reactive_triggers.external_sources import check_external_event_source_access
 from mindroom.reactive_triggers.github_pr import check_github_pr_source_access
-from mindroom.reactive_triggers.matching import REACTIVE_TRIGGER_DEDUPE_KEY, REACTIVE_TRIGGER_ID_KEY
+from mindroom.reactive_triggers.matching import (
+    REACTIVE_TRIGGER_DEDUPE_KEY,
+    REACTIVE_TRIGGER_ID_KEY,
+    is_human_room_trigger_actor,
+)
 from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,
     GitHubPRSourceSpec,
@@ -51,7 +55,9 @@ from mindroom.reactive_triggers.script_check import (
 )
 from mindroom.reactive_triggers.store import ReactiveTriggerStore, ReactiveTriggerStoreError
 from mindroom.requester_identity import (
+    is_historical_managed_entity_id,
     is_human_requester_id,
+    is_managed_entity_id,
     is_persisted_managed_entity_id,
     managed_entity_user_ids,
     resolve_human_requester_alias,
@@ -60,6 +66,7 @@ from mindroom.thread_tags import reopen_thread_if_resolved
 from mindroom.turn_restrictions import (
     ALL_CAPABILITIES,
     AUTOMATION_WRITE_CAPABILITY,
+    DENY_ALL,
     GitHubPRScope,
     TurnRestrictions,
     github_allowed_repos_digest,
@@ -334,6 +341,8 @@ async def _check_room_source_access(
     known_room_states: Mapping[str, RoomStateSnapshot] | None,
 ) -> DispatchResult | None:
     """Verify owner source-room membership (live) and room_message sender authorization."""
+    if isinstance(source, ThreadTagSourceSpec) and event.actor is None:
+        return DispatchResult(status="skipped", reason="missing_tag_actor")
     source_room_id = source.room_id
     room_state = await _resolve_source_room_state(
         source_room_id,
@@ -440,7 +449,7 @@ def _check_room_source_sender(
     if source.include_bots:
         if is_persisted_managed_entity_id(actor, config, runtime_paths):
             return None
-    elif not is_human_requester_id(actor, config, runtime_paths):
+    elif not is_human_room_trigger_actor(actor, config, runtime_paths, room_id=source_room_id):
         return DispatchResult(status="skipped", reason="source_sender_not_human")
 
     source_agent_name = getattr(source_bot, "agent_name", None) or rule.target.agent
@@ -824,8 +833,19 @@ def _build_dispatch_content(
     elif isinstance(rule.source, GitHubPRSourceSpec):
         extra_content[HOOK_SOURCE_KEY] = github_pr_hook_source(rule.source.webhook_source_id)
         restrictions = _POLL_OUTPUT_RESTRICTIONS
-    elif isinstance(rule.source, RoomMessageSourceSpec):
-        restrictions = TurnRestrictions(denied=frozenset(firing.event.denied_capabilities))
+    elif isinstance(rule.source, (RoomMessageSourceSpec, ThreadTagSourceSpec)):
+        denied = frozenset(firing.event.denied_capabilities)
+        # Queued tag observations from before the upgrade may have no recorded denials.
+        if (
+            isinstance(rule.source, ThreadTagSourceSpec)
+            and (actor := firing.event.actor) is not None
+            and (
+                is_managed_entity_id(actor, config, runtime_paths)
+                or is_historical_managed_entity_id(actor, config, runtime_paths)
+            )
+        ):
+            denied |= DENY_ALL.denied
+        restrictions = TurnRestrictions(denied=denied)
     if per_fire_root:
         extra_content[PER_FIRE_THREAD_ROOT_KEY] = True
 

@@ -59,7 +59,9 @@ from mindroom.matrix.client_room_admin import (
     kick_from_room,
 )
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.requester_identity import resolve_human_requester_alias
+from mindroom.turn_restrictions import DENY_ALL, TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -227,6 +229,14 @@ def _request_poster(config: Config, runtime_paths: RuntimePaths, owner: str) -> 
     return personal
 
 
+def _contact_output(record: ContactRecord, provenance: OutboundProvenance) -> TurnOutput:
+    remote_floor = DENY_ALL if record.requester.kind == "remote_agent" else None
+    return TurnOutput(
+        TurnRestrictions.combine((provenance.restrictions, record.turn_restrictions, remote_floor)),
+        acting_requester=provenance.acting_requester if isinstance(provenance, TurnOutput) else None,
+    )
+
+
 async def post_request_notice(
     actor: ContactActor,
     record: ContactRecord,
@@ -251,7 +261,7 @@ async def post_request_notice(
         client,
         room_id,
         content,
-        provenance=provenance,
+        provenance=_contact_output(record, provenance),
         transaction_id=f"contact-request-{record.id}",
     )
     if delivered is None:
@@ -374,8 +384,19 @@ async def request_contact(
     if not reason.strip():
         msg = "A reason is required, so the other owner knows why you ask"
         raise ValueError(msg)
+    denials = provenance.restrictions.derived()
     if target_party.kind == "remote_agent":
-        record, invited = await _request_remote(actor, context, own, target_party, reason.strip(), rules, tools, party)
+        record, invited = await _request_remote(
+            actor,
+            context,
+            own,
+            target_party,
+            reason.strip(),
+            rules,
+            tools,
+            party,
+            denials,
+        )
         return actor, record, invited
     if party == "me":
         if rules is not None or tools is not None:
@@ -399,6 +420,7 @@ async def request_contact(
                 existing.reason = reason.strip()
                 existing.origin_room_id = context.room_id
                 existing.origin_thread_id = context.resolved_thread_id
+                existing.turn_restrictions = TurnRestrictions.combine((existing.turn_restrictions, denials))
             return existing.model_copy(deep=True)
         record = ContactRecord(
             id=uuid4().hex[:12],
@@ -411,6 +433,7 @@ async def request_contact(
             origin_room_id=context.room_id,
             origin_thread_id=context.resolved_thread_id,
             requested_at=datetime.now(UTC),
+            turn_restrictions=denials,
         )
         book.contacts.append(record)
         return record.model_copy(deep=True)
@@ -430,6 +453,7 @@ async def _request_remote(
     rules: str | None,
     tools: list[str] | None,
     party: Literal["agent", "me"],
+    denials: TurnRestrictions,
 ) -> tuple[ContactRecord, bool]:
     """Ask another deployment's agent: open the contact room and invite it with the reason, which is the request.
 
@@ -473,6 +497,7 @@ async def _request_remote(
         origin_thread_id=context.resolved_thread_id,
         room_id=room_id,
         requested_at=datetime.now(UTC),
+        turn_restrictions=denials,
     )
 
     def create(book: ContactBook) -> ContactRecord:
@@ -550,7 +575,7 @@ async def post_in_thread(
             latest_thread_event_id=latest_thread_event_id,
             extra_content={SKIP_MENTIONS_KEY: True, "m.mentions": {}},
         )
-        sent = await send_message_result(bot.client, room_id, content, provenance=provenance)
+        sent = await send_message_result(bot.client, room_id, content, provenance=_contact_output(record, provenance))
     if sent is None:
         logger.warning("contact_thread_post_failed", contact_id=record.id, agent_name=agent_name, room_id=room_id)
 
@@ -771,7 +796,7 @@ async def announce_acceptance(
                     record.origin_thread_id,
                     f"{CONTACT_ACCEPTANCE_HOOK_PREFIX}{record.id}",
                     {ORIGINAL_SENDER_KEY: requester.local_owner},
-                    provenance=provenance,
+                    provenance=_contact_output(record, provenance),
                     trigger_dispatch=True,
                     mentions=[current_entity_id(requester.id, actor.runtime_paths).full_id],
                 )

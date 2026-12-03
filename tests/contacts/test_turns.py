@@ -1551,7 +1551,7 @@ def test_only_another_deployments_agent_itself_speaks_for_it(tmp_path: Path) -> 
     config, paths = _setup(tmp_path)
     _contact(paths, _record(requester=remote_party(REMOTE)))
     admitted = contact_admission(config, paths, room_id=CONTACT_ROOM, agent_name="mind_bob", sender_ids=[REMOTE])
-    assert admitted == _ContactAdmission(CO_OWNER)
+    assert admitted == _ContactAdmission(CO_OWNER, remote_agent_id=REMOTE)
     refused = contact_admission(config, paths, room_id=CONTACT_ROOM, agent_name="mind_bob", sender_ids=[REMOTE_OWNER])
     assert refused == _ContactAdmission(None)
 

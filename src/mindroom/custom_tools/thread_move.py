@@ -36,13 +36,14 @@ from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.message_builder import build_thread_relation
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
+from mindroom.requester_identity import is_historical_managed_entity_id
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError, get_thread_tags, set_thread_tag
 from mindroom.thread_utils import history_mentioned_user_ids
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.events import is_visible_tool_marker_line
 from mindroom.turn_restrictions import (
     TurnRestrictions,
-    turn_restrictions_from_trusted_content,
+    authenticated_content_denials,
 )
 
 if TYPE_CHECKING:
@@ -76,6 +77,7 @@ def _plan_thread_copy(
     messages: Sequence[ResolvedVisibleMessage],
     *,
     entity_name_for_sender: Callable[[str], str | None],
+    is_historical_sender: Callable[[str], bool],
     mover_id: str,
     display_names: Mapping[str, str],
     mentioned_user_ids: Callable[[dict[str, Any]], list[str]],
@@ -88,6 +90,10 @@ def _plan_thread_copy(
     so it still sees its earlier replies as its own turns. It re-posts
     everyone else's with their name visible.
     """
+
+    def authenticates_denials(sender: str) -> bool:
+        return entity_name_for_sender(sender) is not None or is_historical_sender(sender)
+
     plan: list[tuple[dict[str, Any], TurnOutput]] = []
     for message in messages:
         if message.content.get("msgtype") == "m.notice" or message.stream_status in UNFINISHED_REPLY_STATUSES:
@@ -106,7 +112,7 @@ def _plan_thread_copy(
             # No read put this trace's calls back in the text, so nothing vouches for where it puts them.
             del content[TOOL_TRACE_CONTENT_KEY]
         trusted_sender = entity_name_for_sender(message.sender) is not None
-        original = turn_restrictions_from_trusted_content(message.content) if trusted_sender else None
+        original = authenticated_content_denials(message.sender, message.content, authenticates_denials)
         restrictions = TurnRestrictions.combine((turn_restrictions, original))
         named = message.sender == mover_id
         speaks_for = message.content.get(ORIGINAL_SENDER_KEY)
@@ -264,6 +270,11 @@ async def _prepare_move(  # noqa: PLR0911
             context.current_config,
             context.runtime_paths,
         ).current_entity_name_for_user_id,
+        is_historical_sender=lambda sender: is_historical_managed_entity_id(
+            sender,
+            context.current_config,
+            context.runtime_paths,
+        ),
         mover_id=context.client.user_id,
         display_names=room_member_display_names(context.room) if context.room is not None else {},
         mentioned_user_ids=lambda content: history_mentioned_user_ids(

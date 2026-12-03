@@ -28,7 +28,7 @@ from mindroom.matrix.large_messages import (
     upload_json_sidecar,
 )
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content, build_thread_relation
-from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent, TurnOutput, stamped
 from mindroom.matrix.room_history_reads import find_outbox_delivery_event_id_via_room_messages
 from mindroom.matrix_identifiers import storable_text
 
@@ -167,10 +167,13 @@ class ApprovalMatrixTransport:
         )
 
         async def send(claimed: MatrixDelivery) -> str:
+            payload = _approval_delivery_content(claimed)
+            if continuation.origin.restrictions.is_restricted:
+                payload = stamped(payload, TurnOutput(continuation.origin.restrictions))
             response = await send_frozen_outcome(
                 client,
                 claimed.room_id,
-                FrozenContent(_approval_delivery_content(claimed)),
+                FrozenContent(payload),
                 message_type=claimed.event_type,
                 transaction_id=claimed.transaction_id,
                 operation="send_approval_notice",
@@ -187,7 +190,7 @@ class ApprovalMatrixTransport:
                 approval_id=continuation.approval_id,
                 room_id=continuation.room_id,
                 thread_id=continuation.thread_id,
-                payload=content,
+                payload=stamped(content, TurnOutput(continuation.origin.restrictions)),
             )
         )
         if delivery_id is None:
