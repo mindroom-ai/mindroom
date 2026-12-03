@@ -4057,6 +4057,21 @@ async def test_omitted_controller_key_grants_only_primary_while_revoke_clears_al
         assert revoked["controllers"][key_b]["control_available"] is False
         assert revoked["controllers"][key_a]["shell"]["auto_approve_until_revoked"] is False
         assert revoked["controllers"][key_b]["shell"]["auto_approve_remaining_seconds"] == 0
+
+        for controller, requester, agent, error in (
+            (ctrl_a, ALICE, "agent_a", "Whole-computer control is no longer active. Ask the user to resume control."),
+            (ctrl_b, BOB, "agent_b", "Desktop command must target an application in the local allowlist."),
+        ):
+            command = _command(
+                "get_app_state",
+                request_id=f"read-after-revoke-{agent}",
+                sequence=2,
+                requester_id=requester,
+                agent_name=agent,
+                parameters={"app": OTHER_APP_ID},
+            )
+            await _handle(bridge, _controller_event(controller, command))
+            assert _response(transport).error == error
     finally:
         await bridge.stop()
         bridge.close()

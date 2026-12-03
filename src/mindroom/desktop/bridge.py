@@ -2827,10 +2827,7 @@ class DesktopBridge:
 
     def _computer_control_ended(self, controller_key: str) -> bool:
         with self._control_lock:
-            grant = self._control_grants.get(controller_key)
-            return controller_key in self._revoked_computer_controllers or (
-                grant is not None and grant.computer and not self._grant_active(grant)
-            )
+            return controller_key in self._revoked_computer_controllers
 
     def _live_scope(self, controller_key: str) -> bool:
         """Give the provider, which checks every target itself, the scope live control has right now."""
