@@ -177,7 +177,7 @@ def _ensure_json_str_keys(value: object, *, label: str) -> None:
             if not isinstance(key, str):
                 _reject(f"script_check {label} objects must use string keys")
             _ensure_json_str_keys(item, label=label)
-    elif isinstance(value, list):
+    elif isinstance(value, (list, tuple)):
         for item in value:
             _ensure_json_str_keys(item, label=label)
 
@@ -450,13 +450,11 @@ def _encode_json(value, label, max_bytes):
     if len(raw) > max_bytes: raise ValueError(f"script_check {label} exceeds maximum size of {max_bytes} bytes")
     return raw
 
-def _canonical_json(value):
-    return _check_json.dumps(value, allow_nan=False, separators=(",", ":"), sort_keys=True)
-
 class _CheckState:
     def __init__(self, initial):
-        self._data = _check_json.loads(_encode_json(dict(initial), "state", _MAX_STATE_BYTES))
-        self._initial_canonical = _canonical_json(self._data)
+        raw = _encode_json(dict(initial), "state", _MAX_STATE_BYTES)
+        self._data = _check_json.loads(raw)
+        self._initial_raw = _encode_json(self._data, "state", _MAX_STATE_BYTES)
         self._active, self.changed = False, False
 
     def _require_active(self):
@@ -475,12 +473,12 @@ class _CheckState:
         self._data.pop(key)
         self.changed = True
 
-    def __iter__(self): return iter(list(self._data.keys()))
     def __len__(self): return len(self._data)
     def __bool__(self): return bool(self._data)
     def __repr__(self): return repr(self._data)
     def __eq__(self, other): return self._data == (other._data if isinstance(other, _CheckState) else other)
     def get(self, key, default=None): return default if key not in self._data else self._read(self._data[key])
+    # No __iter__: Monty would interpret the keys as pairs when evaluating dict(state).
     def keys(self): return list(self._data.keys())
     def values(self): return [self._read(v) for v in self._data.values()]
     def items(self): return [(k, self._read(v)) for k, v in self._data.items()]
@@ -488,14 +486,14 @@ class _CheckState:
     def snapshot(self): return _check_json.loads(_encode_json(self._data, "state", _MAX_STATE_BYTES))
 
     def has_changed(self):
-        # In-place edits bypass the mutators that set changed.
-        return (self.changed is True) or (_canonical_json(self._data) != self._initial_canonical)
+        # Detect in-place edits, including key reordering, that bypass the mutators.
+        return (self.changed is True) or (_encode_json(self._data, "state", _MAX_STATE_BYTES) != self._initial_raw)
 
     def set(self, key, value):
         self._require_active()
         if not isinstance(key, str): raise ValueError("state keys must be strings")
         _encode_json({**self._data, key: value}, "state", _MAX_STATE_BYTES)
-        self._data[key] = self._copy(value)
+        self._data[key] = value
         self.changed = True
 
     def update(self, *args, **kwargs):
@@ -510,7 +508,7 @@ class _CheckState:
         for key in updates:
             if not isinstance(key, str): raise ValueError("state keys must be strings")
         _encode_json({**self._data, **updates}, "state", _MAX_STATE_BYTES)
-        for k, v in updates.items(): self._data[k] = self._copy(v)
+        self._data.update(updates)
         self.changed = True
 
     def setdefault(self, key, default=None):
@@ -527,7 +525,7 @@ class _CheckState:
     def pop(self, key, default=_MISSING):
         self._require_active()
         if key in self._data:
-            value = self._copy(self._data.pop(key))
+            value = self._data.pop(key)
             self.changed = True
             return value
         if default is _MISSING: raise KeyError(key)

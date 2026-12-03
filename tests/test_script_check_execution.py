@@ -774,7 +774,7 @@ def check():
     assert state == expected
     assert state.values() == list(expected.values())
     assert state.items() == list(expected.items())
-    assert list(state) == list(expected)
+    assert state.keys() == list(expected)
     assert repr(state) == repr(expected)
 """
     async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
@@ -788,6 +788,86 @@ def check():
         second = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert second.last_error_code is None, second.last_error_message
         assert second.state == {**first.state, "seen": ["a", "b"]}
+
+
+@pytest.mark.parametrize("runtime", ["monty", pytest.param("worker", marks=_LINUX_ONLY)])
+@pytest.mark.asyncio
+async def test_state_preserves_assigned_and_popped_references(tmp_path: Path, runtime: ScriptCheckRuntime) -> None:
+    """Assigning or removing a value must not break references to that value."""
+    source = """\
+def check():
+    seen = []
+    state["seen"] = seen
+    seen.append("item")
+    assert state["seen"] == ["item"]
+    seen = state["seen"]
+    state["seen"] += ["b"]
+    seen.append("c")
+
+    u = []
+    state.update({"u": u})
+    u.append(1)
+
+    removed = []
+    state.set("temporary", removed)
+    state.pop("temporary").append(2)
+    assert removed == [2]
+    state["tuple"] = ("x",)
+    assert state["tuple"] == ("x",)
+"""
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
+        rule = _create_live_rule(h, "sc_alias", source, runtime=runtime)
+        assert await h.service.poll_script_checks_once() == 0
+        checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert checkpoint.last_error_code is None, checkpoint.last_error_message
+        assert checkpoint.state == {"seen": ["item", "b", "c"], "u": [1], "tuple": ["x"]}
+
+
+@pytest.mark.parametrize("runtime", ["monty", pytest.param("worker", marks=_LINUX_ONLY)])
+@pytest.mark.asyncio
+async def test_state_persists_nested_key_reordering(tmp_path: Path, runtime: ScriptCheckRuntime) -> None:
+    """Reordering a dict without changing its entries still updates the checkpoint."""
+    source = """\
+def check():
+    if "recent" not in state:
+        state["recent"] = {"a": 1, "b": 2}
+        return None
+    state["recent"]["a"] = state["recent"].pop("a")
+"""
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
+        rule = _create_live_rule(h, "sc_order", source, runtime=runtime)
+        assert await h.service.poll_script_checks_once() == 0
+        first = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert first.last_error_code is None, first.last_error_message
+        assert list(first.state["recent"]) == ["a", "b"]
+        h.trig_store.upsert_script_check_checkpoint(rule.trigger_id, first.model_copy(update={"next_poll_at": 0.0}))
+        assert await h.service.poll_script_checks_once() == 0
+        second = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert second.last_error_code is None, second.last_error_message
+        assert second.state == first.state
+        assert list(second.state["recent"]) == ["b", "a"]
+
+
+@pytest.mark.parametrize("runtime", ["monty", pytest.param("worker", marks=_LINUX_ONLY)])
+@pytest.mark.asyncio
+async def test_state_dict_conversion_fails_loudly_if_unsupported(tmp_path: Path, runtime: ScriptCheckRuntime) -> None:
+    """Monty must reject dict(state), not interpret a two-character key as a key/value pair."""
+    source = """\
+def check():
+    state["id"] = 123
+    assert state.copy() == {"id": 123}
+    assert dict(state) == {"id": 123}
+"""
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
+        rule = _create_live_rule(h, "sc_conversion", source, runtime=runtime)
+        assert await h.service.poll_script_checks_once() == 0
+        checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        if runtime == "monty":
+            assert (checkpoint.last_error_code, checkpoint.state) == ("script_error", {})
+            assert (checkpoint.last_error_message or "").startswith("TypeError:")
+        else:
+            assert checkpoint.last_error_code is None, checkpoint.last_error_message
+            assert checkpoint.state == {"id": 123}
 
 
 @pytest.mark.parametrize("runtime", ["monty", pytest.param("worker", marks=_LINUX_ONLY)])
