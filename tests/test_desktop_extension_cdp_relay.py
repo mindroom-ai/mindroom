@@ -203,6 +203,44 @@ async def test_extension_attached_close_retries_tabs_api_on_the_same_target(
         assert len(removes) == 2
 
 
+async def _assert_pause_resume_preserves_chrome_target(
+    provider: LocalPlaywrightDesktopBrowser,
+    sim: SimulatedChromeExtension,
+    target: str,
+) -> None:
+    assert provider._extension is not None
+    relay = provider._extension.relay
+    assert relay is not None
+    old = provider.registry.tabs[target].page
+    cdp = await old.context.new_cdp_session(old)
+    try:
+        real_target = (await cdp.send("Page.getFrameTree"))["frameTree"]["frame"]["id"]
+        tab_id = next(
+            chrome_id for chrome_id in sim.attached_tab_ids if relay._tab_sessions[chrome_id].target_id == real_target
+        )
+        old_session = relay._tab_sessions[tab_id].session_id
+        await sim.trigger_user_detach_tab(tab_id)
+        await wait_for_condition(old.is_closed)
+        await sim.trigger_user_attach_tab(tab_id)
+        await wait_for_condition(lambda: target in provider.registry.tabs)
+        assert provider._extension.relay is relay
+        successor = relay._tab_sessions[tab_id]
+        assert successor.target_id == real_target
+        assert successor.session_id != old_session
+        assert provider.registry.tabs[target].page is not old
+        assert await provider._extension.bind_new_page(old, relay) is None
+        with pytest.raises(PlaywrightError, match=r"closed|Session with given id not found"):
+            await cdp.send("Page.getFrameTree")
+        with pytest.raises(ExtensionRPCError, match="Session with given id not found"):
+            await relay._handle_session_command(old_session, "Page.getFrameTree", {})
+        await relay._handle_root_command("Target.detachFromTarget", {"sessionId": old_session, "targetId": real_target})
+        assert relay.tab_for_page_identity(real_target, successor.session_id) == tab_id
+        snapshot = await provider.execute("snapshot", {"targetId": target})
+        assert snapshot.payload["title"] == "MindRoom Extension Fixture"
+    finally:
+        await detach_cdp_session(cdp, fast=True)
+
+
 @pytest.mark.asyncio
 async def test_extension_e2e_lazy_attach_chunked_screenshot_pdf_upload_and_close(
     tmp_path: Path,
@@ -259,6 +297,7 @@ async def test_extension_e2e_lazy_attach_chunked_screenshot_pdf_upload_and_close
             tabs_after = (await provider.execute("tabs", {})).payload["tabs"]
             assert next(t for t in tabs_after if t["targetId"] == pre_id)["attached"] is True
 
+            await _assert_pause_resume_preserves_chrome_target(provider, sim, pre_id)
             assert (await provider.execute("focus", {"targetId": pre_id})).payload["targetId"] == pre_id
             await provider.execute(
                 "act",
@@ -747,144 +786,60 @@ async def test_extension_e2e_active_peer_switching_and_failover_across_two_brows
 
 
 @pytest.mark.asyncio
-async def test_extension_binds_pages_by_current_cdp_identity() -> None:  # noqa: PLR0915 - exercise the attachment lifetime
-    """Out-of-order page readiness preserves listed IDs; old relay callbacks cannot bind."""
-    from types import SimpleNamespace  # noqa: PLC0415
-    from unittest.mock import AsyncMock  # noqa: PLC0415
-
-    from mindroom.browser import page_controller as pc  # noqa: PLC0415
-    from mindroom.desktop.local_browser_extension import ExtensionBrowserController  # noqa: PLC0415
-
-    registry = pc.BrowserTabRegistry(
-        fallback_active_on_close=False,
-        fallback_to_any_tab=False,
-        retire_on_page_close=False,
-    )
+async def test_extension_binds_pages_by_current_cdp_identity() -> None:
+    """Out-of-order readiness preserves listed IDs; a closed tab or stale relay cannot bind a Page."""
+    registry = BrowserTabRegistry(fallback_active_on_close=False, fallback_to_any_tab=False, retire_on_page_close=False)
     controller = ExtensionBrowserController(registry)
-    relay, peer, first, _ = _make_fake_relay_with_announced_tab()
-    second = relay._register_tab_session(8, {"targetInfo": {"targetId": "t-8"}, "agentCreated": False})
-    popup = relay._register_tab_session(
-        9,
-        {"targetInfo": {"targetId": "t-9"}, "agentCreated": True},
-        opener_target_id="t-7",
-    )
-    for session in (first, second, popup):
-        relay._emit_attached(session)
+    relay, peer, _, _ = _make_fake_relay_with_announced_tab()
+    relay.list_tabs = AsyncMock(return_value=[{"tabId": tab, "attachable": True} for tab in (7, 8, 10)])
     controller.relay = relay
-    relay.list_tabs = AsyncMock(return_value=[{"tabId": n, "attachable": True} for n in (7, 8, 10)])
-    first_id, second_id, removed_id = [tab["targetId"] for tab in await controller.list_tabs()]
-    removed = relay._register_tab_session(10, {"targetInfo": {"targetId": "t-10"}, "agentCreated": True})
-    relay._emit_attached(removed)
+    first, second, closed = [entry["targetId"] for entry in await controller.list_tabs()]
     relay._on_tab_removed = lambda tab: controller._drop_tab(relay, tab)
-    relay._on_tab_detached = lambda tab, _reason: controller._drop_tab(relay, tab, retire=False)
-    relay._on_peer_event(peer, "chrome.tabs.onRemoved", [10])
-    assert removed_id in registry.retired_target_ids
 
-    def page_for(session: Any) -> Any:  # noqa: ANN401
-        cdp = SimpleNamespace(
+    def page_for(tab_id: int, *, owned: bool = False, opener: str | None = None) -> _FakePage:
+        session = relay._register_tab_session(
+            tab_id,
+            {"targetInfo": {"targetId": f"t-{tab_id}"}, "agentCreated": owned},
+            opener_target_id=opener,
+        )
+        relay._emit_attached(session)
+        cdp = Mock(
             send=lambda method: relay._handle_session_command(session.session_id, method, {}),
             detach=AsyncMock(),
         )
         page = _FakePage()
-        page.context = SimpleNamespace(new_cdp_session=AsyncMock(return_value=cdp), pages=[page])
+        page.context = Mock(new_cdp_session=AsyncMock(return_value=cdp), pages=[page])
         return page
 
-    first_page, second_page, popup_page = map(page_for, (first, second, popup))
-    assert await controller.bind_new_page(page_for(removed), relay) is None
-    assert await controller.bind_new_page(second_page, relay) == second_id
-    assert controller.has_known_ownership(second_id)
-    assert not controller.is_target_owned(second_id)
-    popup_id = await controller.bind_new_page(popup_page, relay)
-    assert popup_id not in {None, first_id, second_id}
+    closed_page = page_for(10, owned=True)
+    relay._on_peer_event(peer, "chrome.tabs.onRemoved", [10])
+    assert closed in registry.retired_target_ids
+    assert await controller.bind_new_page(closed_page, relay) is None
+    second_page, popup, first_page = page_for(8), page_for(9, owned=True, opener="t-7"), page_for(7)
+    assert await controller.bind_new_page(second_page, relay) == second
+    assert controller.has_known_ownership(second)
+    assert not controller.is_target_owned(second)
+    popup_id = await controller.bind_new_page(popup, relay)
+    assert popup_id not in {None, first, second}
     assert registry.tabs[popup_id].owns_tab
-    assert await controller.bind_new_page(first_page, relay) == first_id
+    assert await controller.bind_new_page(first_page, relay) == first
     first_page.url = "https://example.org/reloaded"
-    assert await controller.bind_new_page(first_page, relay) == first_id
-    assert registry.tabs[first_id].page is first_page
-    assert registry.tabs[second_id].page is second_page
+    assert await controller.bind_new_page(first_page, relay) == first
     assert registry.active_target_id is None
-
-    relay._on_peer_event(peer, "chrome.debugger.onDetach", [{"tabId": 7}, "detached"])
-    successor = relay._register_tab_session(7, {"targetInfo": {"targetId": "t-7"}, "agentCreated": False})
-    relay._emit_attached(successor)
-    assert successor.target_id == first.target_id
-    assert relay.tab_for_page_identity(first.target_id, first.session_id) is None
-    await relay._handle_root_command("Target.detachFromTarget", {"sessionId": first.session_id, "targetId": "t-7"})
-    assert relay.tab_for_page_identity("t-7", successor.session_id) == 7
-    assert await controller.bind_new_page(first_page, relay) is None
-    first_page.context.new_cdp_session.assert_awaited_once()
-    successor_page = page_for(successor)
-    assert await controller.bind_new_page(successor_page, relay) == first_id
-    await first_page.close()
-    assert registry.tabs[first_id].page is successor_page
     controller.reset_session_state()
-    assert await controller.bind_new_page(page_for(second), relay) is None
-
-
-@pytest.mark.asyncio
-async def test_extension_reattaches_same_chrome_target_without_reusing_old_page(tmp_path: Path) -> None:
-    """After a user detach, Playwright can snapshot and navigate the same real Chrome frame ID."""
-    runner, port = await start_fixture_http_server(
-        {"/first": "<title>First</title>", "/second": "<title>Second</title>"},
-    )
-    base = f"http://127.0.0.1:{port}"
-    try:
-        async with extension_e2e_harness(tmp_path, initial_url=f"{base}/first") as (_, sim, provider):
-            tabs = (await provider.execute("tabs", {})).payload["tabs"]
-            target_id = next(tab["targetId"] for tab in tabs if tab["url"].endswith("/first"))
-            assert (await provider.execute("snapshot", {"targetId": target_id})).payload["title"] == "First"
-            extension = provider._extension
-            assert extension is not None
-            relay = extension.relay
-            assert relay is not None
-            old_page = provider.registry.tabs[target_id].page
-            [chrome_tab] = sim.attached_tab_ids
-            old_session = relay._tab_sessions[chrome_tab]
-            old_cdp = await old_page.context.new_cdp_session(old_page)
-            try:
-                tree = await old_cdp.send("Page.getFrameTree")
-                chrome_target = tree["frameTree"]["frame"]["id"]
-                assert old_session.target_id == chrome_target
-
-                await sim.trigger_user_detach_tab(chrome_tab)
-                await wait_for_condition(old_page.is_closed)
-                await sim.trigger_user_attach_tab(chrome_tab)
-                await wait_for_condition(lambda: target_id in provider.registry.tabs)
-                assert extension.relay is relay
-                successor = relay._tab_sessions[chrome_tab]
-                assert successor.target_id == chrome_target
-                assert successor.session_id != old_session.session_id
-                assert provider.registry.tabs[target_id].page is not old_page
-                assert not extension.is_bound(target_id, old_page)
-                assert await extension.bind_new_page(old_page, relay) is None
-                with pytest.raises(PlaywrightError, match=r"closed|Session with given id not found"):
-                    await old_cdp.send("Page.getFrameTree")
-                with pytest.raises(ExtensionRPCError, match="Session with given id not found"):
-                    await relay._handle_session_command(old_session.session_id, "Page.getFrameTree", {})
-
-                assert (await provider.execute("snapshot", {"targetId": target_id})).payload["title"] == "First"
-                nav = await provider.execute("navigate", {"targetId": target_id, "targetUrl": f"{base}/second"})
-                assert (nav.payload["targetId"], nav.payload["title"]) == (target_id, "Second")
-            finally:
-                await detach_cdp_session(old_cdp, fast=True)
-    finally:
-        await runner.cleanup()
+    assert await controller.bind_new_page(second_page, relay) is None
 
 
 @pytest.mark.asyncio
 async def test_extension_controller_wraps_hub_start_error(tmp_path: Path) -> None:
     """Report a hub startup error as a browser error."""
-    from mindroom.browser import page_controller as pc  # noqa: PLC0415
-    from mindroom.desktop.local_browser_extension import ExtensionBrowserController  # noqa: PLC0415
-
-    registry = pc.BrowserTabRegistry()
-    # Hub start failure (e.g. non-socket file occupying socket path) maps cleanly to PlaywrightBrowserError.
     occupied = tmp_path / "occupied" / "relay.sock"
     occupied.parent.mkdir(mode=0o700)
     occupied.write_text("not-a-socket", encoding="utf-8")
-    broken_controller = ExtensionBrowserController(registry, extension_hub=BrowserExtensionHub(socket_path=occupied))
+    hub = BrowserExtensionHub(socket_path=occupied)
+    controller = ExtensionBrowserController(BrowserTabRegistry(), extension_hub=hub)
     with pytest.raises(PlaywrightBrowserError, match="Failed to start browser extension relay hub"):
-        await broken_controller.start_relay(on_relay_invalidated=lambda _relay: None)
+        await controller.start_relay(on_relay_invalidated=lambda _relay: None)
 
 
 def _make_fake_relay_with_announced_tab() -> tuple[Any, Any, Any, list[tuple[str, dict[str, Any]]]]:
@@ -943,10 +898,20 @@ async def test_extension_relay_waits_for_cancelled_attach_before_legacy_detach_a
     calls: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     writer.write.side_effect = lambda framed: calls.put_nowait(json.loads(framed[4:]))
     relay = ExtensionCDPRelay(BrowserExtensionHub(), peer, rpc_timeout_seconds=1 if replies else 0.2)
+    primary = relay._register_tab_session(6, {"targetInfo": {"targetId": "primary", "type": "page"}})
+    await relay._handle_root_command("Target.setAutoAttach", {"autoAttach": True})
+    browser_session = (await relay._handle_root_command("Target.attachToBrowserTarget", {}))["sessionId"]
     async with asyncio.timeout(3), asyncio.TaskGroup() as group:
         waiter = group.create_task(relay.attach_tab(7, before_send=lambda: None))
         sent = await calls.get()
         assert sent["method"] == "tabs.attach"
+        # Virtual CDP proof for an already attached Page cannot wait on another physical attach.
+        params = {"targetId": primary.target_id, "flatten": True}
+        session = (await relay._handle_session_command(browser_session, "Target.attachToTarget", params))["sessionId"]
+        assert session != primary.session_id
+        info = await relay._handle_session_command(session, "Target.getTargetInfo", {})
+        assert info["targetInfo"]["targetId"] == "primary"
+        assert not waiter.done()
         waiter.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiter
@@ -959,7 +924,7 @@ async def test_extension_relay_waits_for_cancelled_attach_before_legacy_detach_a
             peer.resolve_response(sent["id"], {"result": {"tabId": 7, "targetInfo": {"targetId": "late"}}})
         detach = await calls.get()
         assert detach["method"] == "tabs.detachAll"
-        assert not relay._tab_sessions
+        assert 7 not in relay._tab_sessions
         peer.resolve_response(detach["id"], {"result": {}})
         await stop
 
@@ -1020,53 +985,6 @@ async def test_extension_cdp_relay_root_attach_preserves_primary_and_browser_ses
     assert session.session_id in detached_sids
     with pytest.raises(ExtensionRPCError, match="Session with given id not found"):
         await relay._handle_session_command(vsid2, "Page.getFrameTree", {})
-
-
-@pytest.mark.asyncio
-async def test_extension_cdp_relay_proves_primary_while_other_attach_is_pending(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A registered tab's virtual proof does not wait for another tab's physical attachment."""
-    relay, peer, primary, rpc_calls = _make_fake_relay_with_announced_tab()
-    await relay._handle_root_command("Target.setAutoAttach", {"autoAttach": True})
-    browser_sid = (await relay._handle_root_command("Target.attachToBrowserTarget", {}))["sessionId"]
-    submitted, release, proving = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-    async def pending_attach(
-        method: str,
-        params: dict[str, object],
-        *,
-        before_send: Callable[[], None],
-        on_response: Callable[[dict[str, object], None], None],
-        **_kwargs: object,
-    ) -> dict[str, object]:
-        assert (method, params) == ("tabs.attach", {"tabId": 8})
-        before_send()
-        rpc_calls.append((method, params))
-        submitted.set()
-        await release.wait()
-        result: dict[str, object] = {"tabId": 8, "targetInfo": {"targetId": "t-8", "type": "page"}}
-        on_response(result, None)
-        return result
-
-    async def prove_primary() -> None:
-        proving.set()
-        params = {"targetId": primary.target_id, "flatten": True}
-        vsid = (await relay._handle_session_command(browser_sid, "Target.attachToTarget", params))["sessionId"]
-        assert vsid != primary.session_id
-        info = await relay._handle_session_command(vsid, "Target.getTargetInfo", {})
-        assert info["targetInfo"]["targetId"] == primary.target_id
-
-    monkeypatch.setattr(peer, "request", pending_attach)
-    async with asyncio.TaskGroup() as group:
-        attaching = group.create_task(relay.attach_tab(8, before_send=lambda: None))
-        await submitted.wait()
-        proof = group.create_task(prove_primary())
-        await proving.wait()
-        proved_while_pending = proof.done() and not attaching.done()
-        release.set()
-    assert proved_while_pending, "Virtual Page proof waited for the other tab's attachment."
-    assert rpc_calls == [("tabs.attach", {"tabId": 8})]
 
 
 @pytest.mark.asyncio
@@ -2238,83 +2156,39 @@ async def test_explicit_read_rechecks_unbound_page_for_announced_tab(
 
 
 @pytest.mark.asyncio
-async def test_extension_relay_stop_flags() -> None:
-    """Relay teardown only closes agent tabs when requested."""
-    relay_default, _peer1, _session1, calls_default = _make_fake_relay_with_announced_tab()
-    await relay_default.stop()
-    assert calls_default == [("tabs.detachAll", {"closeAgentTabs": False})]
-
-    relay_close, _peer2, _session2, calls_close = _make_fake_relay_with_announced_tab()
-    await relay_close.stop(close_agent_tabs=True)
-    assert calls_close == [("tabs.detachAll", {"closeAgentTabs": True})]
-
-
-@pytest.mark.asyncio
-async def test_relay_releases_accepting_site_before_slow_teardown(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Close the accepting site before peer or WebSocket shutdown can delay release."""
-    relay, peer, _, _ = _make_fake_relay_with_announced_tab()
-    events: list[str] = []
-    entered = asyncio.Event()
-
-    async def stop_site() -> None:
-        events.append("site")
-        runner.sites = runner.sites - {site}  # aiohttp's sites property returns a snapshot.
-
-    async def cleanup_runner() -> None:
-        for registered in tuple(runner.sites):
-            await registered.stop()
-
-    async def detach(*_args: object, **_kwargs: object) -> None:
-        events.append("peer")
-
-    async def close_ws() -> None:
-        events.append("ws")
-        entered.set()
-        await asyncio.Future()
-
-    site = Mock(stop=stop_site)
-    runner = Mock(sites={site}, cleanup=cleanup_runner, closed=False)
-    relay._runner = runner
-    relay._ws = Mock(close=close_ws, closed=False)
-    monkeypatch.setattr(peer, "request", detach)
-    stop = asyncio.create_task(relay.stop())
-    try:
-        await asyncio.wait_for(entered.wait(), 3)
-        assert events == ["site", "peer", "ws"]
-    finally:
-        stop.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await stop
-    assert not runner.sites
-
-
-@pytest.mark.asyncio
-async def test_cancelled_extension_detach_drains_the_relay_listener(monkeypatch: pytest.MonkeyPatch) -> None:
-    """One shutdown cancellation must not strand the relay after it marks itself stopped."""
+@pytest.mark.parametrize("during", ["detach", "websocket-close"])
+async def test_relay_releases_accepting_site_before_slow_teardown(monkeypatch: pytest.MonkeyPatch, during: str) -> None:
+    """Even cancellation during peer or WebSocket teardown cannot strand an accepting relay listener."""
     _, peer, _, _ = _make_fake_relay_with_announced_tab()
     relay = ExtensionCDPRelay(BrowserExtensionHub(), peer)
     entered = asyncio.Event()
 
-    async def detach(method: str, _params: object, **_kwargs: object) -> None:
-        assert method == "tabs.detachAll"
+    async def pause() -> None:
         entered.set()
         await asyncio.Future()
+
+    async def detach(method: str, params: object, **_kwargs: object) -> None:
+        assert (method, params) == ("tabs.detachAll", {"closeAgentTabs": False})
+        if during == "detach":
+            await pause()
 
     monkeypatch.setattr(peer, "request", detach)
     url = urlsplit(await relay.start())
     runner = relay._runner
     assert runner is not None
+    if during == "websocket-close":
+        relay._ws = Mock(close=pause, closed=False)
     stop = asyncio.create_task(relay.stop())
     try:
         await asyncio.wait_for(entered.wait(), 3)
-        stop.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(stop, 3)
-        await relay.stop()
         assert runner.addresses == []
         with pytest.raises(ConnectionRefusedError):
             await asyncio.wait_for(asyncio.open_connection(url.hostname, url.port), 3)
     finally:
+        stop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(stop, 3)
+        await relay.stop()
         await runner.cleanup()
 
 

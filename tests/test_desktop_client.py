@@ -90,60 +90,65 @@ def test_browser_wire_scheduling_key_fails_closed(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("capability", [True, "true", None])
 async def test_router_allows_same_tab_reads_but_keeps_same_tab_input_and_global_requests_exclusive(
     monkeypatch: pytest.MonkeyPatch,
+    capability: object,
 ) -> None:
-    """Compatible helpers queue explicit same-tab reads, but overlapping input still conflicts."""
+    """Only an authenticated Boolean capability allows explicit browser requests to overlap."""
     client = FakeClient()
     router = DesktopResponseRouter(client)
-    entered = asyncio.Event()
-    monkeypatch.setattr("mindroom.desktop.client.authenticated_sender_matches", lambda *_args: True)
-    router._record_browser_parallel(TARGET, {"parallel_explicit_targets": True})
-
-    async def send(_client: object, _target: object, *, event_type: str, content: dict[str, object]) -> None:
-        del event_type
-        command = DesktopCommand.from_content(content)
-        if command.request_id == "first":
-            entered.set()
-        else:
-            router.on_to_device_event(
-                _event(
-                    DesktopResponse(
-                        command.request_id,
-                        command.session_id,
-                        True,
-                        result={"parallel_explicit_targets": True},
-                    ),
-                ),
-            )
-
-    monkeypatch.setattr("mindroom.desktop.client.send_encrypted_to_device", send)
-
-    def browser_read(request_id: str, target: str, action: str = "snapshot") -> DesktopCommand:
-        return replace(
-            _command(request_id=request_id, action="browser_observe"),
-            parameters={"browser_action": action, "browser_parameters": {"targetId": target}},
-        )
-
-    same_tab_input = replace(
-        _command(request_id="navigate", action="browser_control"),
-        parameters={
-            "browser_action": "navigate",
-            "browser_parameters": {"targetId": " a ", "targetUrl": "https://example.org/"},
-        },
+    held = asyncio.Event()
+    monkeypatch.setattr(
+        "mindroom.desktop.client.authenticated_sender_matches",
+        lambda _client, event, pin: event.sender == pin.user_id,
     )
 
+    def browser(request_id: str, tab: str, action: str = "snapshot", *, control: bool = False) -> DesktopCommand:
+        return replace(
+            _command(request_id=request_id, action="browser_control" if control else "browser_observe"),
+            parameters={"browser_action": action, "browser_parameters": {"targetId": tab}},
+        )
+
+    async def send(_client: object, _pin: object, *, event_type: str, content: dict[str, object]) -> None:
+        del event_type
+        command = DesktopCommand.from_content(content)
+        if command.request_id == "held":
+            held.set()
+        else:
+            result = {"parallel_explicit_targets": capability} if capability is not None else {}
+            response = DesktopResponse(command.request_id, command.session_id, True, result=result)
+            forged = _event(replace(response, result={"parallel_explicit_targets": True}))
+            prior = router._parallel_browser_enabled(TARGET)
+            router.on_to_device_event(replace(forged, sender="@unpinned:example.org"))
+            assert not router._pending[command.request_id].future.done()
+            assert router._parallel_browser_enabled(TARGET) is prior
+            router.on_to_device_event(_event(response))
+
+    monkeypatch.setattr("mindroom.desktop.client.send_encrypted_to_device", send)
+    status = replace(
+        browser("status", "a", "status"),
+        parameters={"browser_action": "status", "browser_parameters": {}},
+    )
+    await router.request(TARGET, status, timeout_seconds=1)
+    assert router._parallel_browser_enabled(TARGET) is (capability is True)
     async with asyncio.timeout(3), asyncio.TaskGroup() as group:
-        task = group.create_task(router.request(TARGET, browser_read("first", "a"), timeout_seconds=2))
-        await entered.wait()
-        for conflict in (same_tab_input, _command(action="list_apps")):
-            with pytest.raises(DesktopRequestError, match="already in progress"):
-                await router.request(TARGET, conflict, timeout_seconds=1)
-        assert (await router.request(TARGET, browser_read("same", " a ", "screenshot"), timeout_seconds=1)).ok
-        assert (await router.request(TARGET, browser_read("different", "b"), timeout_seconds=1)).ok
+        task = group.create_task(router.request(TARGET, browser("held", "a"), timeout_seconds=2))
+        await held.wait()
+        for candidate, allowed in (
+            (browser("navigate", " a ", "navigate", control=True), False),
+            (_command(action="list_apps"), capability is not True),  # Legacy permits two reads.
+            (browser("same", " a ", "screenshot"), True),
+            (browser("other", "b", "navigate", control=True), capability is True),
+        ):
+            if allowed:
+                assert (await router.request(TARGET, candidate, timeout_seconds=1)).ok
+            else:
+                with pytest.raises(DesktopRequestError, match="already in progress"):
+                    await router.request(TARGET, candidate, timeout_seconds=1)
         assert (await router.request(TARGET, _command(action="request_status"), timeout_seconds=1)).ok
         assert not task.done()
-        router.on_to_device_event(_event(DesktopResponse("first", "session-1", True)))
+        router.on_to_device_event(_event(DesktopResponse("held", "session-1", True)))
 
 
 @pytest.mark.asyncio

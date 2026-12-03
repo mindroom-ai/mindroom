@@ -24,7 +24,6 @@ from urllib.parse import urlsplit
 import pytest
 import pytest_asyncio
 from aiohttp import web
-from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 from playwright.async_api import Error as PlaywrightError
 from pydantic import ValidationError
 from structlog.testing import capture_logs
@@ -49,10 +48,9 @@ from mindroom.custom_tools.browser import (
     _profile_dir,
     _validate_desktop_browser_url,
 )
-from mindroom.desktop.client import DesktopRequestError, desktop_response_router
+from mindroom.desktop.client import desktop_response_router
 from mindroom.desktop.credentials import delete_desktop_credentials, save_desktop_credentials
 from mindroom.desktop.protocol import (
-    DESKTOP_RESPONSE_EVENT_TYPE,
     DesktopCommand,
     DesktopResponse,
     EncryptedDesktopMedia,
@@ -68,7 +66,7 @@ from mindroom.tool_system.declarations import ToolManagedInitArg
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.toolkit_builder import build_agent_toolkit
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
@@ -1130,6 +1128,10 @@ def _desktop_browser(
     )
     monkeypatch.setattr("mindroom.custom_tools.browser.get_tool_runtime_context", lambda: runtime_context)
     _mock_desktop_browser_request(monkeypatch, request)
+    return _new_desktop_browser()
+
+
+def _new_desktop_browser() -> BrowserTools:
     return BrowserTools(
         TEST_RUNTIME_PATHS,
         default_target="desktop",
@@ -1222,130 +1224,40 @@ def test_desktop_browser_batch_failure_keeps_only_valid_progress(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("advertised", "warm_tabs"), [(True, False), (True, True), ("true", False), (None, False)])
-async def test_desktop_fresh_toolkits_share_browser_preflight_but_require_explicit_parallel_flag(  # noqa: C901, PLR0915
+@pytest.mark.parametrize("first_probe", ["status", "tabs"])
+async def test_desktop_fresh_toolkits_share_caller_scoped_browser_preflight(
     monkeypatch: pytest.MonkeyPatch,
-    advertised: object,
-    warm_tabs: bool,
+    first_probe: str,
 ) -> None:
-    """Only a helper's true flag unlocks parallel controls; fresh toolkits share one authorized probe."""
+    """Concurrent fresh toolkits share one caller's probe, not another caller's permissions."""
     client = FakeClient()
-    router = desktop_response_router(client)
     context = SimpleNamespace(requester_id="@alice:example.org", agent_name="computer", client=client)
-    monkeypatch.setattr("mindroom.custom_tools.browser.get_tool_runtime_context", lambda: context)
-    monkeypatch.setattr("mindroom.desktop.client.authenticated_sender_matches", lambda *_args: True)
-    pin = PinnedMatrixDevice("@desktop:example.org", "DESKTOP", "fingerprint")
-    sent: list[DesktopCommand] = []
-    first, probe_entered, probe_release = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    waiting = asyncio.Event()
-    probe_locks = 0
-    probe_lock = router.browser_probe_lock
+    entered, release = asyncio.Event(), asyncio.Event()
+    sent: list[tuple[str, str]] = []
 
-    def track_probe(target: PinnedMatrixDevice, scope: tuple[str, str]) -> asyncio.Lock:
-        nonlocal probe_locks
-        probe_locks += 1
-        if probe_locks == 2:
-            waiting.set()
-        return probe_lock(target, scope)
+    async def request(_pin: PinnedMatrixDevice, command: DesktopCommand, **_kwargs: object) -> DesktopResponse:
+        action = str(command.parameters["browser_action"])
+        sent.append((command.requester_id, action))
+        if len(sent) == 1 and first_probe == "status":
+            entered.set()
+            await release.wait()
+        return DesktopResponse(command.request_id, command.session_id, True, result={"stable_targeting": True})
 
-    monkeypatch.setattr(router, "browser_probe_lock", track_probe)
-    capability: dict[str, object] = {"stable_targeting": True}
-    if advertised is not None:
-        capability["parallel_explicit_targets"] = advertised
-
-    def reply(command: DesktopCommand, *, interrupted: bool = False) -> None:
-        response = DesktopResponse(
-            command.request_id,
-            command.session_id,
-            not interrupted,
-            result={"interrupted_by_user": True, "requires_requery": True, "action_outcome": "unknown"}
-            if interrupted
-            else capability,
-            error="Private helper diagnostic" if interrupted else None,
-        )
-        router.on_to_device_event(
-            AuthenticatedToDeviceEvent(
-                source={"content": response.to_content()},
-                sender=pin.user_id,
-                type=DESKTOP_RESPONSE_EVENT_TYPE,
-                authenticated_sender=AuthenticatedDevice(pin.user_id, pin.device_id, "curve", pin.ed25519),
-            ),
-        )
-
-    async def send(_client: object, _pin: PinnedMatrixDevice, *, event_type: str, content: dict[str, object]) -> None:
-        del event_type
-        command = DesktopCommand.from_content(content)
-        sent.append(command)
-        if command.parameters.get("browser_action") == "status" and not warm_tabs:
-            probe_entered.set()
-            await probe_release.wait()
-        if command.action == "browser_control" and not first.is_set():
-            first.set()  # Keep the first tab running while admitting the second one.
-        else:
-            reply(command, interrupted=command.action == "browser_control")
-
-    monkeypatch.setattr("mindroom.desktop.client.send_encrypted_to_device", send)
-
-    def tool() -> BrowserTools:
-        return BrowserTools(
-            TEST_RUNTIME_PATHS,
-            default_target="desktop",
-            device_user_id=pin.user_id,
-            device_id=pin.device_id,
-            device_ed25519=pin.ed25519,
-        )
-
-    async def run_second() -> None:
-        other = tool()
-        arguments = {"kind": "batch", "steps": [{"kind": "press", "key": "Enter"}]}
-        if advertised is True:
-            payload = await other.browser_control(action="act", targetId="b", request=arguments)
-            assert isinstance(payload, ToolOutcome)
-            assert payload.is_error
-            assert json.loads(payload.content) == {
-                "interrupted_by_user": True,
-                "requires_requery": True,
-                "action_outcome": "unknown",
-                "warning": (
-                    "Interrupted by Esc. Do not retry the batch automatically. "
-                    "Read a desktop snapshot(diff=False) with the original targetId. "
-                    "If omitted or uncertain, list tabs or stop. The new read shows later state, not failure-time "
-                    "evidence. The batch outcome is unknown; actions may already have taken effect."
-                ),
-            }
-        else:
-            with pytest.raises(DesktopRequestError, match="already in progress"):
-                await other.browser_control(action="act", targetId="b", request=arguments)
-
-    if warm_tabs:
-        await tool().browser_read(action="tabs")
-    async with asyncio.timeout(3):
-        async with asyncio.TaskGroup() as group:
-            a = group.create_task(
-                tool().browser_control(action="act", request={"kind": "press", "key": "Enter", "targetId": "a"}),
-            )
-            await (first if warm_tabs else probe_entered).wait()
-            b = group.create_task(run_second())
-            if not warm_tabs:
-                await waiting.wait()  # Both fresh instances needed the same cold status probe.
-                probe_release.set()
-            await first.wait()
-            try:
-                await b
-            finally:
-                reply(next(cmd for cmd in sent if cmd.action == "browser_control"))
-        assert a.result()
-        assert [cmd.parameters["browser_action"] for cmd in sent] == [
-            "tabs" if warm_tabs else "status",
-            "act",
-            *(["act"] if advertised is True else []),
-        ]
-        context.requester_id = "@bob:example.org"
-        await tool().browser_read(action="snapshot", targetId="b")
-        assert [(cmd.requester_id, cmd.parameters["browser_action"]) for cmd in sent[-2:]] == [
-            ("@bob:example.org", "status"),
-            ("@bob:example.org", "snapshot"),
-        ]
+    a = _desktop_browser(monkeypatch, AsyncMock(side_effect=request), context=context)
+    b = _new_desktop_browser()
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        if first_probe == "tabs":
+            await a.browser_read(action="tabs")
+        group.create_task(a.browser_read(action="snapshot", targetId="a"))
+        if first_probe == "status":
+            await entered.wait()
+        group.create_task(b.browser_read(action="snapshot", targetId="b"))
+        await asyncio.sleep(0)  # Let the second caller reach a still-pending status probe.
+        release.set()
+    assert sent == [(context.requester_id, action) for action in (first_probe, "snapshot", "snapshot")]
+    context.requester_id = "@bob:example.org"
+    await a.browser_read(action="snapshot", targetId="b")
+    assert sent[-2:] == [(context.requester_id, "status"), (context.requester_id, "snapshot")]
 
 
 @pytest.mark.asyncio
