@@ -208,18 +208,21 @@ async def _run_focus(host: LocalBrowserActionHost, parameters: dict[str, object]
 async def _run_close(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
     """Close one bound live tab and retire its target ID."""
     reject_unexpected_browser_params(parameters, frozenset({"targetId"}))
-    requested_id = optional_browser_str(parameters, "targetId")
-    if (closed_unattached := await host.close_unattached_tab(requested_id)) is not None:
-        return BrowserProviderResult({**host.base_payload("close", running=True), "targetId": closed_unattached})
-    resolved_id, tab = await host.require_bound_tab(requested_id, action="close")
+    resolved_id = await _close_target(host, optional_browser_str(parameters, "targetId"), action="close")
+    return BrowserProviderResult({**host.base_payload("close", running=True), "targetId": resolved_id})
 
-    async def do_close() -> None:
+
+async def _close_target(host: LocalBrowserActionHost, requested_id: str | None, *, action: str) -> str:
+    async def do_close() -> str:
+        if (closed_unattached := await host.close_unattached_tab(requested_id)) is not None:
+            return closed_unattached
+        resolved_id, tab = await host.require_bound_tab(requested_id, action=action)
         await pc.close_tab_page(tab)
         host.owned_pages.discard(tab.page)
         host.registry.remove(resolved_id)
+        return resolved_id
 
-    await host.run_dispatched("close", do_close())
-    return BrowserProviderResult({**host.base_payload("close", running=True), "targetId": resolved_id})
+    return await host.run_dispatched(action, do_close())
 
 
 def _optional_observation(parameters: dict[str, object]) -> str | None:
@@ -430,7 +433,7 @@ async def _run_dialog(host: LocalBrowserActionHost, parameters: dict[str, object
         payload.update(armed=False, dialogType=resolved.dialog_type, resolved=True)
         _apply_observation_payload(payload, obs)
         return BrowserProviderResult(payload)
-    pc.arm_dialog(tab, accept=accept, prompt_text=prompt_text)
+    pc.arm_dialog(tab, accept=accept, prompt_text=prompt_text, timeout_ms=timeout_ms)
     return BrowserProviderResult(payload)
 
 
@@ -531,7 +534,7 @@ def _parse_act_parameters(
         raise PlaywrightBrowserError(msg)
     request = cast("dict[str, Any]", raw_request)
     param_target_id = optional_browser_str(parameters, "targetId")
-    request_target_id = pc.clean_str(request.get("targetId"))
+    request_target_id = optional_browser_str(request, "targetId")
     if param_target_id is not None and request_target_id is not None and param_target_id != request_target_id:
         msg = "Conflicting targetId values in act parameters and request."
         raise PlaywrightBrowserError(msg)
@@ -563,17 +566,17 @@ def _build_act_payload(
 async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
     """Validate and execute one ``act`` request (or ``batch``) on a bound live tab."""
     request, requested_target_id, observation, settle_ms = _parse_act_parameters(parameters)
-    if (
-        request.get("kind") == "close"
-        and (closed_unattached := await host.close_unattached_tab(requested_target_id)) is not None
-    ):
-        return BrowserProviderResult(
-            {**host.base_payload("act", running=True), "kind": "close", "targetId": closed_unattached},
-        )
+    try:
+        pc.resolve_act_options(request, observation=observation, settle_ms=settle_ms)
+    except ValueError as exc:
+        raise PlaywrightBrowserError(str(exc)) from exc
+    # Close only needs request-level validation; it doesn't resolve refs or need a debugger on an unattached tab.
+    if pc.clean_str(request.get("kind")) == "close":
+        closed_id = await _close_target(host, requested_target_id, action="act")
+        return BrowserProviderResult(_build_act_payload(host, kind="close", target_id=closed_id, extra={}))
     resolved_id, tab = await host.require_bound_tab(requested_target_id, action="act")
     try:
         requested_kind = pc.validate_act_request(tab, request)
-        pc.resolve_act_options(request, observation=observation, settle_ms=settle_ms)
     except ValueError as exc:
         raise PlaywrightBrowserError(str(exc)) from exc
 

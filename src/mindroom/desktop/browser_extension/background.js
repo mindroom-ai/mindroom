@@ -522,10 +522,10 @@ async function handleRpc(method, params = {}) {
       await keepTab(params.tabId);
       return {};
     case "tabs.remove":
+      await chrome.tabs.remove(params.tabId);
       clearTabOwnership(params.tabId);
       groupingTabs.delete(params.tabId);
       if (attachedTabs.delete(params.tabId)) { updateBadge(); emitStateChanged(); }
-      await chrome.tabs.remove(params.tabId);
       return {};
     case "tabs.activate":
       await activateTabAndWindow(params.tabId);

@@ -118,8 +118,39 @@ async def _verify_artifacts_and_lifecycle(
         await provider.execute("snapshot", {"targetId": opened_id})
 
 
+async def _assert_unattached_close(
+    provider: LocalPlaywrightDesktopBrowser,
+    sim: SimulatedChromeExtension,
+    second_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Invalid requests and rejected removes leave the unattached tab available."""
+    close_request = {"kind": "close", "targetId": second_id}
+    with pytest.raises(PlaywrightBrowserError, match="settle_ms"):
+        await provider.execute("act", {"request": {**close_request, "settle_ms": "bad"}})
+    dispatch = sim._dispatch_tab_rpc
+
+    async def refuse_remove(method: str, tab_id: int) -> dict[str, Any]:
+        if method == "tabs.remove":
+            msg = "Browser refused to close the tab."
+            raise RuntimeError(msg)
+        return await dispatch(method, tab_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sim, "_dispatch_tab_rpc", refuse_remove)
+        with pytest.raises(PlaywrightBrowserError, match="refused to close"):
+            await provider.execute("close", {"targetId": second_id})
+    assert second_id not in provider.registry.retired_target_ids
+    assert (await provider.execute("act", {"request": close_request})).payload["targetId"] == second_id
+    assert sim.attach_calls == 0
+    assert second_id in provider.registry.retired_target_ids
+
+
 @pytest.mark.asyncio
-async def test_extension_e2e_lazy_attach_chunked_screenshot_pdf_upload_and_close(tmp_path: Path) -> None:
+async def test_extension_e2e_lazy_attach_chunked_screenshot_pdf_upload_and_close(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Real Chromium + Playwright exercises zero-attach discovery, lazy attach ID reuse, >512KiB chunking, console/PDF/upload, and close."""
     runner, http_port = await start_fixture_http_server(
         {"/fixture": _FIXTURE_HTML, "/second": "<html><title>Second Tab</title><body>Two</body></html>"},
@@ -153,10 +184,8 @@ async def test_extension_e2e_lazy_attach_chunked_screenshot_pdf_upload_and_close
             pre_id, second_id = str(fixture_tab["targetId"]), str(second_tab["targetId"])
             assert re.fullmatch(r"[0-9a-f]{12}", pre_id)
 
-            # 2. Closing an unattached tab calls tabs.remove directly without attaching a debugger.
-            assert (await provider.execute("close", {"targetId": second_id})).payload["targetId"] == second_id
-            assert sim.attach_calls == 0
-            assert second_id in provider.registry.retired_target_ids
+            # 2. Close directly without attaching a debugger, only after full request validation.
+            await _assert_unattached_close(provider, sim, second_id, monkeypatch)
 
             # 3. Lazy attach via snapshot/focus/act preserves the EXACT same targetId.
             assert (await provider.execute("snapshot", {"targetId": pre_id})).payload["status"] == "ok"
@@ -549,7 +578,7 @@ async def test_extension_e2e_active_peer_switching_and_failover_across_two_brows
         provider = LocalPlaywrightDesktopBrowser(
             mode="extension",
             output_dir=tmp_path / "out",
-            allow_private_networks=True,
+            allow_loopback=True,
             extension_hub=hub,
         )
         try:

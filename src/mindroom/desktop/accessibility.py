@@ -1149,7 +1149,7 @@ class MacAccessibilityBackend:
         application = stored.application
         if application is None:
             _require_no_visible_protected_security_app()
-            return KeyboardTarget(_primary_screen_keyboard_guard)
+            return KeyboardTarget(self._primary_screen_keyboard_guard)
         if stored.window_reference is None:
             msg = "Accessibility target window is missing; request get_app_state again before typing."
             raise AccessibilityError(msg)
@@ -1159,7 +1159,8 @@ class MacAccessibilityBackend:
         expected_rect = stored.public.window
         expected_title = stored.raw_window_title
         expected_sheets = _attached_sheet_signature(stored.attached_sheets)
-        input_window_id = self._keyboard_input_window_id(expected_pid, stored)
+        app_reference = self._services.AXUIElementCreateApplication(expected_pid)
+        input_window_id = self._keyboard_input_window_id(app_reference, stored)
         input_posted = False
 
         def guard() -> None:
@@ -1203,6 +1204,7 @@ class MacAccessibilityBackend:
                     raise AccessibilityError(msg) from cause
                 msg = "The allowed application window changed; input stopped and its outcome may be partial."
                 raise AccessibilityActionOutcomeUnknownError(msg) from cause
+            self._require_nonsecure_keyboard_focus(app_reference)
             input_posted = True
 
         return KeyboardTarget(
@@ -2995,9 +2997,22 @@ class MacAccessibilityBackend:
             return None
         return pid
 
-    def _keyboard_input_window_id(self, expected_pid: int, stored: _StoredMacState) -> int | None:
+    def _primary_screen_keyboard_guard(self) -> None:
+        _require_no_visible_protected_security_app()
+        if callable(create_system_wide := getattr(self._services, "AXUIElementCreateSystemWide", None)):
+            self._require_nonsecure_keyboard_focus(create_system_wide())
+
+    def _require_nonsecure_keyboard_focus(self, focus_root: object) -> None:
+        focused = self._copy_attribute(focus_root, self._services.kAXFocusedUIElementAttribute)
+        if focused is not None:
+            role = self._copy_attribute(focused, self._services.kAXRoleAttribute)
+            subrole = self._copy_attribute(focused, self._services.kAXSubroleAttribute)
+            if "AXSecureTextField" in (role, subrole):
+                msg = "Secure text fields cannot be read or changed through the desktop bridge."
+                raise AccessibilityError(msg)
+
+    def _keyboard_input_window_id(self, app_element: object, stored: _StoredMacState) -> int | None:
         """Resolve the target window's own focused or embedded child window ID without leaking sibling host windows."""
-        app_element = self._services.AXUIElementCreateApplication(expected_pid)
         focused = self._copy_attribute(app_element, self._services.kAXFocusedUIElementAttribute)
         if focused is not None:
             focused_window = self._copy_attribute(focused, getattr(self._services, "kAXWindowAttribute", "AXWindow"))

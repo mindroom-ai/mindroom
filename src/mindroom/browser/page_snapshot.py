@@ -84,6 +84,7 @@ class PendingDialog:
 
     accept: bool
     prompt_text: str | None
+    deadline: float | None
 
 
 @dataclass(slots=True)

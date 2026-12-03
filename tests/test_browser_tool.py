@@ -18,7 +18,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 from urllib.parse import urlsplit
 
 import pytest
@@ -1854,14 +1854,21 @@ async def test_act_click_uses_resolved_selector(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("accept", [True, False])
-async def test_dialog_action_answers_only_the_next_dialog(monkeypatch: pytest.MonkeyPatch, accept: bool) -> None:
+@pytest.mark.parametrize(("accept", "expired"), [(True, False), (False, False), (True, True)])
+async def test_dialog_action_answers_only_the_next_dialog(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    accept: bool,
+    expired: bool,
+) -> None:
     """A dialog action pre-arms only the next dialog; later unarmed dialogs surface live without auto-dismiss."""
     tool = BrowserTools(TEST_RUNTIME_PATHS)
     tab = _BrowserTabState(target_id="tab-1", page=SimpleNamespace(url="https://example.test/"))
     monkeypatch.setattr(tool, "_ensure_profile", AsyncMock(return_value=object()))
     monkeypatch.setattr(tool, "_resolve_tab", AsyncMock(return_value=("tab-1", tab)))
 
+    clock = Mock(return_value=10.0)
+    monkeypatch.setattr(pc, "time", SimpleNamespace(monotonic=clock), raising=False)
     payload = json.loads(await tool.browser_control(action="dialog", accept=accept, promptText="yes", timeoutMs=500))
 
     assert payload == {
@@ -1888,7 +1895,15 @@ async def test_dialog_action_answers_only_the_next_dialog(monkeypatch: pytest.Mo
         accept=AsyncMock(),
         dismiss=AsyncMock(),
     )
+    clock.return_value = 10.5 if expired else 10.499
     await pc.handle_dialog(tab, first)
+    if expired:
+        first.accept.assert_not_awaited()
+        first.dismiss.assert_not_awaited()
+        assert tab.active_dialog is not None
+        assert tab.active_dialog.dialog is first
+        assert tab.pending_dialog is None
+        return
     await pc.handle_dialog(tab, later)
     if accept:
         first.accept.assert_awaited_once_with("yes")

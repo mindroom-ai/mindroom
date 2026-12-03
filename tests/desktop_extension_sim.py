@@ -615,6 +615,7 @@ async def extension_e2e_harness(
             mode="extension",
             output_dir=tmp_path / "out",
             allow_private_networks=allow_private_networks,
+            allow_loopback=allow_private_networks,
             filesystem=filesystem,
             extension_hub=hub,
         )

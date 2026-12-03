@@ -213,8 +213,12 @@ class ExtensionCDPRelay:
 
     async def remove_tab(self, chrome_tab_id: int) -> None:
         """Close ``chrome_tab_id`` directly via Chrome Tabs API without attaching the debugger."""
-        with suppress(ExtensionRPCError):
+        try:
             await self._rpc("tabs.remove", {"tabId": chrome_tab_id})
+        except ExtensionRPCError as exc:
+            # Chrome may report the tab missing if the user just closed it.
+            if exc.rpc_message != f"No tab with id: {chrome_tab_id}.":
+                raise
         self._cleanup_and_detach_tab(chrome_tab_id)
 
     def _spawn(self, coro: Coroutine[Any, Any, Any]) -> None:

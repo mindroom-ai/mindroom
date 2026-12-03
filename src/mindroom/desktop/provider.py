@@ -1646,6 +1646,8 @@ def _match_input_window(
     base_target: tuple[int, int],
     region: DesktopRect,
     input_window_id: int,
+    *,
+    allow_xpc_panel: bool,
 ) -> tuple[int, int, DesktopRect]:
     base_owner_pid, base_window_id = base_target
     matches: list[tuple[int, int, DesktopRect]] = []
@@ -1657,7 +1659,7 @@ def _match_input_window(
         if owner_pid == host_process_id:
             matches.append((base_owner_pid, base_window_id, region))
             continue
-        if not _is_xpc_panel_pid(owner_pid):
+        if not allow_xpc_panel or not _is_xpc_panel_pid(owner_pid):
             continue
         bounds = _macos_window_bounds(quartz, info)
         if bounds is not None and rect_inside(bounds, region):
@@ -1721,6 +1723,7 @@ def _macos_input_target(
             (base_owner_pid, base_window_id),
             region,
             input_window_id,
+            allow_xpc_panel=allow_xpc_panel,
         )
     return base_owner_pid, base_window_id, region
 

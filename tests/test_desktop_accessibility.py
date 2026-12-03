@@ -1226,6 +1226,25 @@ def test_untargeted_keyboard_guard_reports_nothing_typed_when_window_changes_bef
     assert type(refused.value) is AccessibilityError
 
 
+@pytest.mark.parametrize("primary_screen", [False, True])
+def test_untargeted_keyboard_rechecks_secure_focus(monkeypatch: pytest.MonkeyPatch, *, primary_screen: bool) -> None:
+    """A focus change after target preparation must not let an untargeted shortcut reach a password field."""
+    backend, services, _workspace = _fake_mac_backend()
+    app_id = PRIMARY_SCREEN_APP_ID if primary_screen else "com.example.Editor"
+    if primary_screen:
+        backend._allowed_app_ids = frozenset({PRIMARY_SCREEN_APP_ID})
+        monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda: None)
+        monkeypatch.setattr(services, "AXUIElementCreateSystemWide", lambda: "system-wide", raising=False)
+    state = backend.get_app_state(app_id)
+    target = backend.prepare_keyboard(app_id, state.state_id)
+    services.focused_element = "password"
+    services.attributes["system-wide"] = {services.kAXFocusedUIElementAttribute: "password"}
+    if primary_screen:
+        services.attributes["password"].update(role="AXSecureTextField", subrole=None)
+    with pytest.raises(AccessibilityError, match="Secure text fields"):
+        target()
+
+
 def test_prepare_keyboard_rejects_app_state_without_window_reference(monkeypatch: pytest.MonkeyPatch) -> None:
     """An app-backed snapshot missing window_reference must fail rather than falling back to primary-screen."""
     backend, _services, _workspace = _fake_mac_backend()

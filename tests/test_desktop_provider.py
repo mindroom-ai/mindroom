@@ -1896,6 +1896,14 @@ def test_macos_xpc_panel_fallback_and_fail_closed_invariants(
         ("scroll", sheet_rect),
     ]
 
+    # The same contained cross-PID child must not be accepted for an ordinary host window.
+    accessibility.input_window_id = 81441
+    accessibility.allow_xpc_panel = False
+    with pytest.raises(DesktopProviderError, match="one exact"):
+        provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["enter"])
+    accessibility.allow_xpc_panel = True
+    accessibility.input_window_id = None
+
     # Standalone out-of-process XPC dialog whose base window is already owned by xpc_pid routes to (xpc_pid, xpc_wid).
     events.clear()
     windows[:] = [{"pid": 778, "layer": 3, "bounds": sheet_rect, "number": 81441}]
@@ -1943,7 +1951,7 @@ def test_macos_in_process_host_sheet_including_overhang_routes_to_host(
     accessibility.window = parent_rect
     accessibility.window_id = 100
     accessibility.input_window_id = 200
-    accessibility.allow_xpc_panel = True
+    accessibility.allow_xpc_panel = False
     accessibility.element_bounds = DesktopRect(260, 180, 120, 40)
     button = AccessibilityElement(
         index=1,
@@ -1964,7 +1972,7 @@ def test_macos_in_process_host_sheet_including_overhang_routes_to_host(
         window=parent_rect,
         window_id=100,
         input_window_id=200,
-        allow_xpc_panel=True,
+        allow_xpc_panel=False,
     )
     monkeypatch.setattr(accessibility, "click_element", lambda _app, _sid, _idx: fallback_target)
 
@@ -2009,6 +2017,7 @@ def test_macos_in_process_host_sheet_including_overhang_routes_to_host(
     accessibility.window = sheet_rect
     accessibility.window_id = 81441
     accessibility.input_window_id = 81440
+    accessibility.allow_xpc_panel = True
     provider.type_text(app_id="com.example.Editor", state_id="state-1", text="xpc-base")
     assert events == [("type", 778, 81441)]
 
