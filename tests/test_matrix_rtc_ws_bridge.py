@@ -19,7 +19,7 @@ pytestmark = pytest.mark.asyncio
 
 async def test_input_bounds_latency_and_paces_muted_live_audio() -> None:
     """Variable packet sizes are reassembled; backlog and muted speech cannot replay later."""
-    audio = ws_bridge.WebSocketAudioInput()
+    audio = ws_bridge._WebSocketAudioInput()
     for sample in range(55):
         pcm = sample.to_bytes(2, "little") * 320
         audio.push_pcm(pcm[:200])
@@ -31,7 +31,7 @@ async def test_input_bounds_latency_and_paces_muted_live_audio() -> None:
     with pytest.raises(StopAsyncIteration):
         await anext(audio)
 
-    live = ws_bridge.WebSocketAudioInput(continuous_audio=True)
+    live = ws_bridge._WebSocketAudioInput(continuous_audio=True)
     live.push_pcm(b"\x01\x00" * 320)
     assert (await anext(live)).data[0] == 1
     live.set_muted(muted=True)
@@ -46,7 +46,7 @@ async def test_output_resamples_with_playout_and_interrupts() -> None:
     """Stereo provider audio becomes fixed mono frames; acks only affect the current segment."""
     controls: list[dict] = []
     frames: list[bytes] = []
-    output = ws_bridge.WebSocketAudioOutput(controls.append, frames.append)
+    output = ws_bridge._WebSocketAudioOutput(controls.append, frames.append)
     starts: list[PlaybackStartedEvent] = []
     progress: list[PlaybackProgressedEvent] = []
     output.audio.on("playback_started", starts.append)
@@ -82,7 +82,7 @@ async def test_output_resamples_with_playout_and_interrupts() -> None:
 async def test_missing_playout_ack_never_holds_sdk_open(monkeypatch: pytest.MonkeyPatch) -> None:
     """A client which never acknowledges playback cannot wedge a provider turn or hangup."""
     monkeypatch.setattr(ws_bridge, "_PLAYOUT_ACK_GRACE_S", 0)
-    output = ws_bridge.WebSocketAudioOutput(lambda _: None, lambda _: None)
+    output = ws_bridge._WebSocketAudioOutput(lambda _: None, lambda _: None)
     await output.audio.capture_frame(rtc.AudioFrame(bytes(640), 16_000, 1, 320))
     output.audio.flush()
     async with asyncio.timeout(1):

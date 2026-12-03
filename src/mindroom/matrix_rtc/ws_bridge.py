@@ -25,15 +25,15 @@ if TYPE_CHECKING:
 WS_AUDIO_SAMPLE_RATE = 16_000
 WS_AUDIO_CHANNELS = 1
 WS_AUDIO_FRAME_MS = 20
-WS_AUDIO_FRAME_BYTES = 640
+_AUDIO_FRAME_BYTES = 640
 WS_MAX_INPUT_AUDIO_BYTES = 6_400
-_SAMPLES_PER_FRAME = WS_AUDIO_FRAME_BYTES // 2
+_SAMPLES_PER_FRAME = _AUDIO_FRAME_BYTES // 2
 _FRAME_SECONDS = WS_AUDIO_FRAME_MS / 1000
-_SILENCE = bytes(WS_AUDIO_FRAME_BYTES)
+_SILENCE = bytes(_AUDIO_FRAME_BYTES)
 _PLAYOUT_ACK_GRACE_S = 3.0
 
 
-class WebSocketAudioInput:
+class _WebSocketAudioInput:
     """Reframe microphone packets, bounding queued speech to one second."""
 
     def __init__(self, *, continuous_audio: bool = False) -> None:
@@ -56,8 +56,8 @@ class WebSocketAudioInput:
         if self._muted or self._closed:
             return
         data = self._partial + pcm
-        size = len(data) // WS_AUDIO_FRAME_BYTES * WS_AUDIO_FRAME_BYTES
-        self._frames.extend(data[i : i + WS_AUDIO_FRAME_BYTES] for i in range(0, size, WS_AUDIO_FRAME_BYTES))
+        size = len(data) // _AUDIO_FRAME_BYTES * _AUDIO_FRAME_BYTES
+        self._frames.extend(data[i : i + _AUDIO_FRAME_BYTES] for i in range(0, size, _AUDIO_FRAME_BYTES))
         self._partial = data[size:]
         self._changed.set()
 
@@ -103,7 +103,7 @@ class _Segment:
     timeout: asyncio.TimerHandle | None = None  # Set by flush; still accepting audio otherwise.
 
 
-class WebSocketAudioOutput:
+class _WebSocketAudioOutput:
     """Emit fixed-size PCM frames and settle the SDK's playout wait on ack, clear, close or timeout."""
 
     def __init__(
@@ -170,10 +170,10 @@ class WebSocketAudioOutput:
 
     def _packetize(self, segment: _Segment, pcm: bytes) -> None:
         self._partial.extend(pcm)
-        size = len(self._partial) // WS_AUDIO_FRAME_BYTES * WS_AUDIO_FRAME_BYTES
-        for i in range(0, size, WS_AUDIO_FRAME_BYTES):
+        size = len(self._partial) // _AUDIO_FRAME_BYTES * _AUDIO_FRAME_BYTES
+        for i in range(0, size, _AUDIO_FRAME_BYTES):
             segment.sent_samples += _SAMPLES_PER_FRAME
-            self._send(bytes(self._partial[i : i + WS_AUDIO_FRAME_BYTES]))
+            self._send(bytes(self._partial[i : i + _AUDIO_FRAME_BYTES]))
         del self._partial[:size]
 
     def _segment_event(self, segment: _Segment, event: str) -> None:
@@ -186,7 +186,7 @@ class WebSocketAudioOutput:
         self._drain_resampler(segment)
         self._sample_rate = WS_AUDIO_SAMPLE_RATE
         if self._partial:
-            self._packetize(segment, bytes(WS_AUDIO_FRAME_BYTES - len(self._partial)))
+            self._packetize(segment, bytes(_AUDIO_FRAME_BYTES - len(self._partial)))
         segment.timeout = asyncio.get_running_loop().call_later(
             segment.sent_samples / WS_AUDIO_SAMPLE_RATE + _PLAYOUT_ACK_GRACE_S,
             self._ack_timed_out,
@@ -256,8 +256,8 @@ class WebSocketVoiceBridge(LiveVoiceSession):
         self._send = on_audio_frame
         self._on_state_changed = on_state_changed
         self._on_transcript = on_transcript
-        self._input: WebSocketAudioInput | None = None
-        self._output: WebSocketAudioOutput | None = None
+        self._input: _WebSocketAudioInput | None = None
+        self._output: _WebSocketAudioOutput | None = None
         self._muted = False
 
     async def start_agent(self, options: CallVoiceAgentOptions) -> None:
@@ -272,9 +272,9 @@ class WebSocketVoiceBridge(LiveVoiceSession):
 
     async def _start_session(self, session: AgentSession, agent: Agent, options: CallVoiceAgentOptions) -> None:
         self._session = session
-        self._input = WebSocketAudioInput(continuous_audio=isinstance(options, LiveVoiceAgentOptions))
+        self._input = _WebSocketAudioInput(continuous_audio=isinstance(options, LiveVoiceAgentOptions))
         self._input.set_muted(muted=self._muted)
-        self._output = WebSocketAudioOutput(self._control, self._send)
+        self._output = _WebSocketAudioOutput(self._control, self._send)
         session.input.audio = self._input.audio
         session.output.audio = self._output.audio
         on_turn = options.on_conversation_turn

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from mindroom.agent_reply_membership import agent_reply_membership_policy_changed
@@ -13,7 +13,13 @@ from mindroom.api import agent_streams
 from mindroom.api.app_state import ensure_app_state
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
 from mindroom.logging_config import get_logger
-from mindroom.matrix_rtc.call_manager import CallBusyError, CallUnauthorizedError, CallUnavailableError
+from mindroom.matrix_rtc.call_manager import (
+    CallBusyError,
+    CallUnauthorizedError,
+    CallUnavailableError,
+    WsCallEnd,
+    direct_call_room_allowed,
+)
 from mindroom.matrix_rtc.ws_bridge import (
     WS_AUDIO_CHANNELS,
     WS_AUDIO_FRAME_MS,
@@ -58,6 +64,7 @@ async def discover_voice_agents(
     """List joined agents configured for calls that the caller may use in this room."""
     snapshot = bind_current_request_snapshot(request)
     config = snapshot.runtime_config
+    paths = snapshot.runtime_paths
     state = ensure_app_state(request.app)
     response.headers["Cache-Control"] = "no-store"
     if config is None:
@@ -82,14 +89,14 @@ async def discover_voice_agents(
                 room_id,
                 members,
                 config=config,
-                runtime_paths=snapshot.runtime_paths,
+                runtime_paths=paths,
                 memberships=runtime.agent_reply_memberships,
                 refresh_memberships=runtime.refresh_agent_reply_memberships_when_needed,
             )
     except TimeoutError:
         raise HTTPException(503, "Voice call discovery timed out.") from None
     for name, user_id in agents:
-        if name not in config.calls.agents:
+        if name not in config.calls.agents or not direct_call_room_allowed(config, paths, room_id, name):
             continue
         bot = (state.room_bots or {}).get(name)
         manager = bot.call_manager if bot is not None and bot.running else None
@@ -149,10 +156,13 @@ class _ProtocolError(Exception):
         self.code, self.close_code = code, close_code
 
 
-async def _receive_frame(websocket: WebSocket) -> bytes | str:
+async def _receive_frame(websocket: WebSocket, end: WsCallEnd) -> bytes | str:
     message = await websocket.receive()
     if message["type"] == "websocket.disconnect":
-        raise WebSocketDisconnect(message["code"])
+        code = message["code"]
+        # Uvicorn disconnects sockets before CallManager.shutdown(). Set the reason before the writer unwinds.
+        end.finish("shutdown" if code == status.WS_1012_SERVICE_RESTART else "hangup")
+        raise WebSocketDisconnect(code)
     if (pcm := message.get("bytes")) is not None:
         return pcm
     text = message["text"]
@@ -161,10 +171,10 @@ async def _receive_frame(websocket: WebSocket) -> bytes | str:
     return text
 
 
-async def _read_start(websocket: WebSocket) -> _Start:
+async def _read_start(websocket: WebSocket, end: WsCallEnd) -> _Start:
     try:
         async with asyncio.timeout(_START_TIMEOUT_S):
-            frame = await _receive_frame(websocket)
+            frame = await _receive_frame(websocket, end)
         if isinstance(frame, str):
             start = _Start.model_validate_json(frame)
             if start.frame_ms in (20, 40, 50):
@@ -184,8 +194,7 @@ class _VoiceSocket:
     def __init__(self, websocket: WebSocket) -> None:
         self._socket = websocket
         self._output: asyncio.Queue[bytes | dict[str, object]] = asyncio.Queue(_OUTBOUND_LIMIT)
-        self._end = asyncio.Event()
-        self._reason = "error"
+        self._end = WsCallEnd()
         self._call: ActiveWsCall | None = None
         self._bridge = WebSocketVoiceBridge(
             on_control_event=self._enqueue,
@@ -197,7 +206,7 @@ class _VoiceSocket:
         )
 
     def _enqueue(self, frame: bytes | dict[str, object]) -> None:
-        if self._end.is_set():
+        if self._end.reason is not None:
             return
         if isinstance(frame, dict) and frame.get("type") == "clear_output":
             # A clear must not wait behind the very audio it cancels. Keep queued metadata in wire order.
@@ -206,18 +215,13 @@ class _VoiceSocket:
                 if not isinstance(pending, bytes):
                     self._output.put_nowait(pending)
         if self._output.full():
-            self._terminate("error")
+            self._end.finish("error")
         else:
             self._output.put_nowait(frame)
 
-    def _terminate(self, reason: str) -> None:
-        if not self._end.is_set():
-            self._reason = reason
-            self._end.set()
-
     async def _receive(self) -> None:
         while True:
-            frame = await _receive_frame(self._socket)
+            frame = await _receive_frame(self._socket, self._end)
             if isinstance(frame, bytes):
                 if len(frame) > WS_MAX_INPUT_AUDIO_BYTES:
                     raise _ProtocolError(code="frame_too_large", message="Audio frame is too large.", close_code=1009)
@@ -242,7 +246,7 @@ class _VoiceSocket:
             elif isinstance(control, _Playout):
                 self._bridge.on_playout_ack(control.segment_id, control.event, control.played_samples)
             else:
-                self._terminate("hangup")
+                self._end.finish("hangup")
                 return
 
     async def _voice(self, manager: CallManager, room_id: str, requester_id: str, start: _Start) -> None:
@@ -251,7 +255,7 @@ class _VoiceSocket:
             requester_id=requester_id,
             thread_id=start.thread_id,
             bridge=self._bridge,
-            on_force_close=self._terminate,
+            end=self._end,
         ) as call:
             self._call = call
             await self._socket.send_json(
@@ -275,11 +279,11 @@ class _VoiceSocket:
     async def run(self, manager: CallManager, room_id: str, requester_id: str) -> None:
         """Run the call until hangup, disconnect, transport failure or a forced end."""
         try:
-            start = await _read_start(self._socket)
+            start = await _read_start(self._socket, self._end)
             await agent_streams.until_first(
                 self._receive(),
                 self._voice(manager, room_id, requester_id, start),
-                self._wait_for_end(),
+                self._end.wait(),
             )
         except _ProtocolError as error:
             await _fatal(self._socket, error.code, str(error), error.close_code)
@@ -291,7 +295,7 @@ class _VoiceSocket:
             await _fatal(self._socket, "unauthorized", "The call or its origin is not accessible.", 1008)
             return
         except CallUnavailableError:
-            if not self._end.is_set():
+            if self._end.reason is None:
                 await _fatal(self._socket, "unavailable", "The voice agent is unavailable.", 1013)
                 return
         except WebSocketDisconnect:
@@ -300,17 +304,15 @@ class _VoiceSocket:
             logger.warning("direct_call_failed", room_id=room_id, error_type=type(error).__name__)
             await _fatal(self._socket, "error", "The voice call could not continue.", 1011)
             return
+        reason = self._end.reason or "error"
         await self._socket.send_json(
             {
                 "type": "ended",
-                "reason": self._reason,
+                "reason": reason,
                 "will_writeback": self._call is not None and self._call.will_writeback,
             },
         )
-        await agent_streams.close(self._socket, 1011 if self._reason == "error" else 1000, self._reason)
-
-    async def _wait_for_end(self) -> None:
-        await self._end.wait()
+        await agent_streams.close(self._socket, 1011 if reason == "error" else 1000, reason)
 
 
 @router.websocket("/{agent_user_id}")
@@ -352,6 +354,8 @@ async def stream_voice_call(websocket: WebSocket, room_id: str, agent_user_id: s
             raise HTTPException(503, "Voice call authorization timed out.") from None
         if name not in config.calls.agents:
             raise HTTPException(403, "This agent is not configured for calls.")
+        if not direct_call_room_allowed(config, snapshot.runtime_paths, room_id, name):
+            raise HTTPException(403, "Direct voice calls are not available in this room.")
         bot = (state.room_bots or {}).get(name)
         if (
             bot is None

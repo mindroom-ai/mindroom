@@ -13,9 +13,12 @@ from starlette.testclient import WebSocketDenialResponse
 
 from mindroom.api import client_sessions, main, voice_calls
 from mindroom.config.calls import CallsConfig
-from mindroom.matrix_rtc.call_manager import ActiveWsCall, CallBusyError
+from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
+from mindroom.matrix_rtc.call_manager import ActiveWsCall, CallBusyError, WsCallEnd
 from mindroom.matrix_rtc.transcript import CallTranscript
-from tests.api.test_plugin_room_agents import ALICE, CAROL, DAVE, ROOM, _agents, _room
+from tests.api.test_plugin_room_agents import ALICE, BOB, CAROL, DAVE, ROOM, _agents, _Room, _room
+from tests.conftest import test_runtime_paths
+from tests.test_generated_agents import _load, _personal, _with_template
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
@@ -36,7 +39,7 @@ class _Probe:
     started: list[tuple[str, str, str | None]] = field(default_factory=list)
     received: list[object] = field(default_factory=list)
     closed: int = 0
-    force_close: Callable[[str], None] | None = None
+    end: WsCallEnd | None = None
 
     def is_authorized_call_member(self, user_id: str, room_id: str) -> bool:
         return user_id == ALICE and room_id == ROOM
@@ -52,12 +55,12 @@ class _Probe:
         requester_id: str,
         thread_id: str | None,
         bridge: WebSocketVoiceBridge,
-        on_force_close: Callable[[str], None],
+        end: WsCallEnd,
     ) -> AsyncIterator[ActiveWsCall]:
         if self.busy:
             raise CallBusyError
         self.started.append((room_id, requester_id, thread_id))
-        self.force_close = on_force_close
+        self.end = end
         await bridge.start_agent(Mock())
         try:
             yield ActiveWsCall("call-1", "Coder", Mock(spec=CallTranscript), will_writeback=True)
@@ -77,11 +80,8 @@ class _Client:
         return {"Authorization": f"Bearer {token}"}
 
 
-@pytest.fixture
-def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Client]:
-    """Serve real client-session and room policy checks; replace only the voice provider/lifecycle boundary."""
-    room = _room(tmp_path, _agents(), MINDROOM_COMPUTER_ALLOWED_ORIGINS=f'["{_ORIGIN}"]')
-    room.config.calls = CallsConfig.model_validate(
+def _calls(agent_name: str) -> CallsConfig:
+    return CallsConfig.model_validate(
         {
             "enabled": True,
             "profiles": {
@@ -92,9 +92,16 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Client]
                     "voice": "marin",
                 },
             },
-            "agents": {"coder": "speech"},
+            "agents": {agent_name: "speech"},
         },
     )
+
+
+@pytest.fixture
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Client]:
+    """Serve real client-session and room policy checks; replace only the voice provider/lifecycle boundary."""
+    room = _room(tmp_path, _agents(), MINDROOM_COMPUTER_ALLOWED_ORIGINS=f'["{_ORIGIN}"]')
+    room.config.calls = _calls("coder")
     room.app.add_middleware(main._RuntimeDashboardCorsMiddleware, api_app=room.app, fallback_runtime_paths=room.paths)
     room.app.include_router(voice_calls.router)
     room.app.include_router(client_sessions.router)
@@ -159,6 +166,41 @@ def test_discovery_only_lists_callable_joined_agents(client: _Client) -> None:
     }
     client.probe.voice_backend_available = False
     assert not client.http.get(_DISCOVERY, headers=client.headers()).json()["agents"][0]["voice_available"]
+
+
+def test_contact_room_does_not_offer_the_owners_agent_or_accept_a_call(tmp_path: Path) -> None:
+    """Being the personal agent's owner does not bypass contact-room message policy."""
+    data = _with_template()
+    data["personal_agents"]["mind"]["agent"]["contacts"] = {}
+    room = _Room(_load(tmp_path, data, entries=[_personal(ALICE)]), test_runtime_paths(tmp_path), ("mind_alice",))
+    room.config.calls = _calls("mind_alice")
+    probe = room.bots["mind_alice"].call_manager = _Probe()
+    room.app.include_router(voice_calls.router)
+    token = client_sessions.client_session_store(room.app).create(ALICE).token
+    headers = {"Authorization": f"Bearer {token}"}
+    with TestClient(room.app) as http:
+        assert http.get(_DISCOVERY, headers=headers).json()["agents"][0]["voice_available"]
+        record = ContactRecord(
+            id="first-contact",
+            status="active",
+            requester=ContactParty(kind="agent", id="mind_alice", owner=ALICE),
+            target=ContactParty(kind="person", id=BOB, owner=BOB),
+            reason="Plan the trip",
+            requester_side=ContactSide(),
+            target_side=ContactSide(),
+            origin_room_id="!personal:localhost",
+            origin_thread_id=None,
+            room_id=ROOM,
+        )
+        update_contacts(room.paths, lambda book: book.contacts.append(record))
+        assert http.get(_DISCOVERY, headers=headers).json() == {"calls_enabled": True, "agents": []}
+        with (
+            pytest.raises(WebSocketDenialResponse) as denied,
+            http.websocket_connect(f"{_DISCOVERY}/{room.ids['mind_alice']}", headers=headers),
+        ):
+            pytest.fail("A contact room accepted a direct call")
+        assert denied.value.status_code == 403
+    assert not probe.started
 
 
 def test_native_full_duplex_call(client: _Client) -> None:
@@ -281,8 +323,8 @@ def test_barge_in_drops_queued_pcm_and_provider_close_ends_the_call(client: _Cli
         assert socket.receive_json()["type"] == "output_segment"
         assert socket.receive_json() == {"type": "clear_output", "segment_id": 1}
         assert client.http.portal is not None
-        assert client.probe.force_close is not None
-        client.http.portal.call(client.probe.force_close, "provider_closed")
+        assert client.probe.end is not None
+        client.http.portal.call(client.probe.end.finish, "provider_closed")
         assert socket.receive_json()["reason"] == "provider_closed"
         assert socket.receive()["code"] == 1000
     assert client.probe.closed == 1

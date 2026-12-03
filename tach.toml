@@ -7892,6 +7892,7 @@ depends_on = []
 path = "mindroom.matrix_rtc.call_manager"
 depends_on = [
     "mindroom.background_tasks",
+    "mindroom.contacts.store",
     "mindroom.matrix.joined_members",
     "mindroom.matrix.provenance",
     "mindroom.matrix_rtc.audio_process",
@@ -8087,12 +8088,9 @@ depends_on = [
 from = ["mindroom.matrix_rtc.ws_bridge"]
 expose = [
     "WS_AUDIO_CHANNELS",
-    "WS_AUDIO_FRAME_BYTES",
     "WS_AUDIO_FRAME_MS",
     "WS_AUDIO_SAMPLE_RATE",
     "WS_MAX_INPUT_AUDIO_BYTES",
-    "WebSocketAudioInput",
-    "WebSocketAudioOutput",
     "WebSocketVoiceBridge",
 ]
 
