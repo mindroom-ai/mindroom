@@ -49,7 +49,8 @@ async def list_room_schedule_status(
                 last_fired_at=_epoch_ms(run.last_fired_at),
                 last_completed_at=_epoch_ms(run.last_completed_at),
                 last_outcome=run.last_outcome,
-                last_error=run.last_error,
+                # Current membership does not grant access to raw diagnostics or pre-join failures' details.
+                last_error=None,
                 next_run_at=_epoch_ms(run.next_run_at),
             )
             for task_id, run in telemetry.items()

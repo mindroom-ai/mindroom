@@ -49,7 +49,7 @@ from mindroom.scheduling.errors import (
     refused_for_power,
 )
 from mindroom.scheduling.recurring_schedule import next_cron_run_utc
-from mindroom.scheduling.run_telemetry import get_room_schedule_telemetry, set_schedule_next_run
+from mindroom.scheduling.run_telemetry import get_room_schedule_telemetry, publish_schedule_next_run
 from mindroom.steward_duties import moderator_rights_message
 from mindroom.tool_approval_grants import ScheduledCallBinding, canonical_arguments
 from mindroom.tool_system.plugins import config_plugins
@@ -863,7 +863,7 @@ async def save_edited_scheduled_task(
             created_at=current_task.created_at,
             writers=writers,
         )
-        set_schedule_next_run(runtime_paths, room_id, task_id, workflow.next_run_at())
+        await publish_schedule_next_run(runtime_paths, room_id, task_id, workflow.next_run_at())
 
     return replace(current_task, workflow=workflow, revision=revision)
 
@@ -1056,7 +1056,7 @@ async def schedule_task(
             owner_id=context.client.user_id,
             writers=task_runtime,
         )
-        set_schedule_next_run(context.runtime_paths, room_id, task_id, workflow.next_run_at())
+        await publish_schedule_next_run(context.runtime_paths, room_id, task_id, workflow.next_run_at())
         if task_runtime is not None:
             task_runtime.start_new_task(task_id, workflow, owner_id=context.client.user_id)
     except SchedulingError as e:
@@ -1264,7 +1264,7 @@ async def schedule_approved_tool_call(
     finally:
         if not task_published and card_reserved is not False:
             await withdraw_scheduled_call(task_id, reason=SCHEDULE_CANCELLED_REASON)
-    set_schedule_next_run(context.runtime_paths, room_id, task_id, workflow.next_run_at())
+    await publish_schedule_next_run(context.runtime_paths, room_id, task_id, workflow.next_run_at())
     # Started only once the task is published, so a failed start never withdraws the approval a stored task uses.
     if task_runtime is not None:
         task_runtime.start_new_task(task_id, workflow, owner_id=context.client.user_id)
@@ -1519,7 +1519,7 @@ async def _cancel_stored_task(
     )
     if task_runtime is not None:
         task_runtime.cancel_runner(task_id)
-    set_schedule_next_run(runtime_paths, room_id, task_id, None)
+    await publish_schedule_next_run(runtime_paths, room_id, task_id, None)
 
 
 async def cancel_scheduled_task(

@@ -46,6 +46,7 @@ from mindroom.final_delivery import (
 )
 from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind, ReplyState
 from mindroom.reply_presentation import Presentation, Segment, encode_presentation
+from mindroom.scheduling.run_telemetry import get_schedule_telemetry, record_schedule_run_started
 from tests.approval_continuation_helpers import (
     admit_approval_source,
     advance_continuation,
@@ -1184,7 +1185,7 @@ def _recovery(bot: AgentBot, observer: _Observer, *, recover_final: AsyncMock) -
             journal_provider=lambda: bot._journal_store,
             recover_unavailable_final=recover_final,
             cancel_delegations=AsyncMock(),
-            manager=MagicMock(expire_continuation_cards=observer.expire),
+            manager=MagicMock(runtime_paths=bot.runtime_paths, expire_continuation_cards=observer.expire),
         ),
         notice,
     )
@@ -1194,9 +1195,12 @@ _UNAVAILABLE = "Requesting agent 'general' is no longer available."
 
 
 async def test_owner_unavailable_without_final_discards_with_a_notice(tmp_path: Path) -> None:
-    """A paused reply whose entity is gone and that has no answer is fenced, its cards expired, and a notice sent."""
+    """A removed owner leaves its scheduled reply running until its notice lands and the discard commits."""
     bot = _new_bot(tmp_path)
-    continuation = await _waiting(bot, None)
+    continuation = await _paused(bot, state="waiting", scheduled_task_id="daily", scheduled_source_event_id="$trigger")
+    store = _store(bot)
+    paths = bot.runtime_paths
+    record_schedule_run_started(paths, continuation.room_id, "daily", source_event_id="$trigger")
     recover_final = AsyncMock(return_value=True)
     with _observed(bot) as observer:
         recovery, notice = _recovery(bot, observer, recover_final=recover_final)
@@ -1211,6 +1215,32 @@ async def test_owner_unavailable_without_final_discards_with_a_notice(tmp_path: 
         failure=ApprovalFailure(ApprovalFailureKind.ERROR, _UNAVAILABLE),
         cards=_UNAVAILABLE,
     )
+    running = get_schedule_telemetry(paths, continuation.room_id, "daily")
+    assert running is not None
+    assert running.last_outcome == "running"
+
+    # Record the visible notice so the real journal can discard the continuation.
+    notice_id = await store.approvals.enqueue_unavailable_approval_notice(
+        approval_id=continuation.approval_id,
+        room_id=continuation.room_id,
+        thread_id=continuation.thread_id,
+        payload={"msgtype": "m.notice", "body": _UNAVAILABLE},
+    )
+    assert notice_id is not None
+    assert await store.claim_matrix_delivery(delivery_id=notice_id, stage=DeliveryStage.FINAL) is not None
+    await store.acknowledge_matrix_delivery(
+        delivery_id=notice_id,
+        stage=DeliveryStage.FINAL,
+        event_id="$notice",
+        delivered_projections=(),
+    )
+    notice.return_value = True
+    assert await recovery._discard_unavailable(principal_id, continuation, _UNAVAILABLE)
+    assert await store.approvals.approval_continuation(continuation.approval_id) is None
+    run = get_schedule_telemetry(paths, continuation.room_id, "daily")
+    assert run is not None
+    assert (run.run_count, run.last_outcome, run.last_error) == (1, "failed", _UNAVAILABLE)
+    assert run.last_completed_at is not None
 
 
 @pytest.mark.parametrize("final", ["pending", "answered", "ended", "refused"])

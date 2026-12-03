@@ -32,6 +32,7 @@ from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.mid_turn import MID_TURN_MODE_KEY, MidTurnMode
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE, _steered_follow_up_prompt
+from mindroom.scheduling.run_telemetry import get_schedule_telemetry, record_schedule_fired
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
 from mindroom.tool_system.authoring import Toolkit
@@ -606,7 +607,7 @@ async def test_hidden_tool_only_steer_has_no_failed_or_stuck_placeholder(
     """A Steer that ends a reply which showed nothing but its placeholder removes it, with no failure note.
 
     The reply wrote no text and hid its tool calls, so it had nothing to show. Its run is stored completed with its
-    call and result, its message counts as answered, and the Steer's reply answers as usual.
+    call and result, its schedule records no report, and the Steer's reply answers as usual.
     """
     turn = await _flow(
         tmp_path,
@@ -615,8 +616,12 @@ async def test_hidden_tool_only_steer_has_no_failed_or_stuck_placeholder(
         show_tool_calls=False,
     )
     notices = _queue_while_tool_runs(turn, tools, mode=MidTurnMode.STEER)
+    request = _first_request()
+    envelope = replace(request.response_envelope, scheduled_task_id="daily")
+    paths = turn.bot.runtime_paths
+    record_schedule_fired(paths, _ROOM, "daily", source_event_id=_SOURCE)
 
-    await turn.runner.generate_response(_first_request())
+    await turn.runner.generate_response(replace(request, response_envelope=envelope))
 
     assert notices[0].stopped_reply
     # One request: a tool-only run is not empty, so nothing retries it.
@@ -624,6 +629,10 @@ async def test_hidden_tool_only_steer_has_no_failed_or_stuck_placeholder(
     [run] = turn.agent_runs()
     assert run.status is RunStatus.completed
     assert [(m.role, m.content) for m in run.messages[1:]] == [("assistant", None), ("tool", "echoed hi")]
+    telemetry = get_schedule_telemetry(paths, _ROOM, "daily")
+    assert telemetry is not None
+    assert (telemetry.run_count, telemetry.last_outcome) == (1, "no_report")
+    assert telemetry.last_completed_at is not None
     old_reply = await _reply(turn, _SOURCE)
     assert old_reply.event_id == "$sent0"
     assert set(turn.homeserver.bodies) == {"Thinking..."}

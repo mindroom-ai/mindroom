@@ -36,7 +36,7 @@ from mindroom.scheduling.recurring_schedule import (
     complete_recurring_occurrence,
     plan_recurring_occurrence,
 )
-from mindroom.scheduling.run_telemetry import set_schedule_next_run
+from mindroom.scheduling.run_telemetry import publish_schedule_next_run
 from mindroom.scheduling.tasks import (
     SCHEDULE_CANCELLED_REASON,
     get_scheduled_task,
@@ -411,8 +411,8 @@ class _TaskRunner:
     used_owner: bool = field(default=False, init=False)
     _published_next_run: datetime | None = field(default=None, init=False)
 
-    def _publish_next_run(self, next_run: datetime) -> None:
-        if next_run != self._published_next_run and set_schedule_next_run(
+    async def _publish_next_run(self, next_run: datetime) -> None:
+        if next_run != self._published_next_run and await publish_schedule_next_run(
             self.runtime.runtime_paths,
             self.room_id,
             self.task_id,
@@ -441,7 +441,7 @@ class _TaskRunner:
                         runtime_paths=runtime.runtime_paths,
                     )
                     if task is None:
-                        set_schedule_next_run(runtime.runtime_paths, self.room_id, self.task_id, None)
+                        await publish_schedule_next_run(runtime.runtime_paths, self.room_id, self.task_id, None)
                         return None
                     if departed_task != task:
                         membership_config = runtime.config_provider()
@@ -465,7 +465,7 @@ class _TaskRunner:
                             runtime_paths=runtime.runtime_paths,
                         )
                         if current_task is None:
-                            set_schedule_next_run(runtime.runtime_paths, self.room_id, self.task_id, None)
+                            await publish_schedule_next_run(runtime.runtime_paths, self.room_id, self.task_id, None)
                             return None
                         if current_task != departed_task:
                             continue
@@ -574,7 +574,7 @@ class _TaskRunner:
                         ):
                             self.runtime._runner_finished(self.task_id)
                             if stored is None:
-                                set_schedule_next_run(paths, task.room_id, task.task_id, None)
+                                await publish_schedule_next_run(paths, task.room_id, task.task_id, None)
                             else:
                                 self.runtime._start_runner(self.owner, self.task_id, stored.workflow)
                             return
@@ -627,7 +627,7 @@ class _TaskRunner:
                     except RecurringCheckpointUnavailableError:
                         await asyncio.sleep(_TASK_STATE_POLL_INTERVAL_SECONDS)
                         continue
-                    self._publish_next_run(occurrence.checkpoint.next_run_at)
+                    await self._publish_next_run(occurrence.checkpoint.next_run_at)
                     delay = (occurrence.checkpoint.next_run_at - datetime.now(UTC)).total_seconds()
                     if delay > 0:
                         await asyncio.sleep(min(delay, _TASK_STATE_POLL_INTERVAL_SECONDS))
@@ -643,7 +643,7 @@ class _TaskRunner:
                         datetime.now(UTC),
                         cron_timezone=scheduled_cron_timezone(workflow),
                     )
-                    self._publish_next_run(next_run)
+                    await self._publish_next_run(next_run)
         except asyncio.CancelledError:
             with bound_log_context(**current_target.log_context):
                 logger.info("cron_task_cancelled", task_id=task_id)
@@ -680,7 +680,7 @@ class _TaskRunner:
                             logger.error("No execution time provided for one-time task", task_id=task_id)
                             return
 
-                        self._publish_next_run(execute_at)
+                        await self._publish_next_run(execute_at)
                         delay = (execute_at - datetime.now(UTC)).total_seconds()
                         if delay <= 0:
                             break
@@ -800,7 +800,7 @@ async def _save_task_status(
         created_at=task.created_at,
         writers=writers,
     )
-    set_schedule_next_run(writers.runtime_paths, task.room_id, task.task_id, None)
+    await publish_schedule_next_run(writers.runtime_paths, task.room_id, task.task_id, None)
 
 
 async def _withdraw_unsent_scheduled_call(task_id: str) -> None:

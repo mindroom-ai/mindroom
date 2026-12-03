@@ -1160,14 +1160,14 @@ async def test_waiting_runner_only_publishes_its_unchanged_eta_once(tmp_path: Pa
         patch.object(scheduling_runtime.asyncio, "sleep", new=poll),
         patch.object(
             scheduling_runtime,
-            "set_schedule_next_run",
-            wraps=scheduling_runtime.set_schedule_next_run,
+            "publish_schedule_next_run",
+            wraps=scheduling_runtime.publish_schedule_next_run,
         ) as publish,
     ):
         await scheduling_runtime._TaskRunner(runtime, "general", ROOM_ID, TASK_ID).run_once(workflow)
 
     assert polls == 3
-    assert [call.args[3] for call in publish.call_args_list] == [workflow.execute_at, None]
+    assert [call.args[3] for call in publish.await_args_list] == [workflow.execute_at, None]
     run = get_schedule_telemetry(runtime.runtime_paths, ROOM_ID, TASK_ID)
     assert run is not None
     assert run.next_run_at is None

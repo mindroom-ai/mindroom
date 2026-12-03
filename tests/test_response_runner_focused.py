@@ -4229,7 +4229,7 @@ async def test_stopping_a_paused_scheduled_approval_settles_its_run(tmp_path: Pa
     assert await store.approvals.approval_continuation(continuation.approval_id) is None
     run = get_schedule_telemetry(paths, continuation.room_id, "daily")
     assert run is not None
-    assert (run.run_count, run.last_source_event_id, run.last_outcome) == (1, "$trigger", "cancelled")
+    assert (run.run_count, run.last_outcome) == (1, "cancelled")
 
 
 @pytest.mark.asyncio
@@ -4279,7 +4279,7 @@ async def test_resumed_silent_schedule_closes_waiting_reply_without_reporting(tm
     assert await store.approvals.approval_continuation(continuation.approval_id) is None
     run = get_schedule_telemetry(paths, continuation.room_id, "daily")
     assert run is not None
-    assert (run.run_count, run.last_source_event_id, run.last_outcome) == (1, "$trigger", "no_report")
+    assert (run.run_count, run.last_outcome) == (1, "no_report")
 
 
 @pytest.mark.asyncio

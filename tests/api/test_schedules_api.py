@@ -20,7 +20,7 @@ from mindroom.api import config_lifecycle, main
 from mindroom.api.schedules import _task_response, _task_response_sort_key
 from mindroom.config.main import Config
 from mindroom.matrix.state import update_matrix_state
-from mindroom.scheduling.run_telemetry import record_schedule_outcome, set_schedule_next_run
+from mindroom.scheduling.run_telemetry import get_schedule_telemetry, record_schedule_outcome, set_schedule_next_run
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
 from mindroom.scheduling.tasks import CronSchedule, ScheduledTaskRecord, ScheduledWorkflow
 from tests.conftest import make_matrix_client_mock, test_runtime_paths
@@ -909,7 +909,12 @@ def test_task_response_derives_display_fields_and_sort_order(tmp_path: Path) -> 
 
     assert once_response.task_id == "once123"
     assert once_response.status == "cancelled"
-    assert once_response.next_run_at == datetime(2026, 1, 2, 9, 30, tzinfo=UTC)
+    assert once_response.next_run_at is None
+    set_schedule_next_run(runtime_paths, once_record.room_id, once_record.task_id, once_record.workflow.execute_at)
+    run = get_schedule_telemetry(runtime_paths, once_record.room_id, once_record.task_id)
+    assert run is not None
+    assert run.next_run_at is not None
+    assert _task_response(once_record, timezone="UTC", runtime_paths=runtime_paths, telemetry=run).next_run_at is None
     assert once_response.cron_expression is None
     assert once_response.new_thread is True
     assert once_response.silent is False

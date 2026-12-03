@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
+from weakref import WeakValueDictionary
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.durable_write import create_directory_durable
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
@@ -33,6 +36,7 @@ _PRECEDENCE = {
 _UNFINISHED = {"delivered", "running"}
 _RECENT_EVENT_LIMIT = 32
 MODEL_RUN_FAILED = "Model run failed"
+_NEXT_RUN_LOCKS: WeakValueDictionary[tuple[Path, str, str], asyncio.Lock] = WeakValueDictionary()
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schedule_run_telemetry (
@@ -67,7 +71,6 @@ class ScheduleRunTelemetry:
     room_id: str
     task_id: str
     run_count: int
-    last_source_event_id: str | None
     last_fired_at: datetime | None
     last_completed_at: datetime | None
     last_outcome: ScheduleRunOutcome | None
@@ -100,7 +103,7 @@ def _read(runtime_paths: RuntimePaths, room_id: str, task_id: str | None = None)
     try:
         if not path.exists():
             return {}
-        query = """SELECT room_id, task_id, run_count, last_source_event_id, last_fired_at, last_completed_at,
+        query = """SELECT room_id, task_id, run_count, last_fired_at, last_completed_at,
             last_outcome, last_error, next_run_at, updated_at FROM schedule_run_telemetry WHERE room_id = ?"""
         with _database(path) as db:
             rows = (
@@ -169,6 +172,22 @@ def set_schedule_next_run(
         return True
 
 
+async def publish_schedule_next_run(
+    runtime_paths: RuntimePaths,
+    room_id: str,
+    task_id: str,
+    next_run_at: datetime | None,
+) -> bool:
+    """Write an ETA off-loop, draining a cancelled write before a follow-up clear can commit."""
+    key = (runtime_paths.storage_root, room_id, task_id)
+    lock = _NEXT_RUN_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _NEXT_RUN_LOCKS[key] = lock
+    async with lock:
+        return await run_blocking_until_complete(set_schedule_next_run, runtime_paths, room_id, task_id, next_run_at)
+
+
 def _iso(value: datetime | None) -> str | None:
     return value.astimezone(UTC).isoformat() if value is not None else None
 
@@ -215,9 +234,6 @@ def record_schedule_outcome(
             ).fetchone()
             count = last["run_count"] if last is not None else 0
             previous_event = last["last_source_event_id"] if last is not None else None
-            if previous_event is not None:
-                # Keep the old identity even when upgrading from the single-row store.
-                _remember_event(db, room_id, task_id, previous_event, count)
             same_run = source_event_id is not None and source_event_id == previous_event
             if source_event_id is not None and not same_run:
                 if not _remember_event(db, room_id, task_id, source_event_id, count + 1):

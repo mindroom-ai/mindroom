@@ -185,9 +185,9 @@ def _task_response(
 ) -> ScheduledTaskResponse:
     """Build the API response payload for a stored scheduled task."""
     workflow = task.workflow
-    next_run_at = workflow.next_run_at(current_time) if telemetry is None else None
-    if telemetry is not None and task.status == "pending":
-        next_run_at = telemetry.next_run_at or workflow.next_run_at(current_time)
+    next_run_at = None
+    if task.status == "pending":
+        next_run_at = (telemetry.next_run_at if telemetry else None) or workflow.next_run_at(current_time)
     return ScheduledTaskResponse(
         task_id=task.task_id,
         room_id=task.room_id,

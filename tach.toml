@@ -8732,11 +8732,12 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.scheduling.run_telemetry"
-depends_on = ["mindroom.durable_write", "mindroom.logging_config", "mindroom.redaction"]
+depends_on = ["mindroom.background_tasks", "mindroom.durable_write", "mindroom.logging_config", "mindroom.redaction"]
 visibility = [
     "mindroom.api.room_schedules",
     "mindroom.api.schedules",
     "mindroom.approval.continuation_runner",
+    "mindroom.approval.recovery",
     "mindroom.delivery_gateway",
     "mindroom.response_lifecycle",
     "mindroom.response_runner",
@@ -12684,9 +12685,11 @@ path = "mindroom.approval.recovery"
 depends_on = [
     "mindroom.approval.continuation_rules",
     "mindroom.approval.failure",
+    "mindroom.cancellation",
     "mindroom.event_journal",
     "mindroom.reply_lifecycle",
     "mindroom.logging_config",
+    "mindroom.scheduling.run_telemetry",
 ]
 visibility = ["mindroom.orchestrator"]
 

@@ -181,7 +181,7 @@ async def test_restart_catches_recent_daily_run_once(tmp_path: Path, monkeypatch
     assert sent.await_count == 1
     run = get_schedule_telemetry(runtime_paths(tmp_path), task.room_id, "daily")
     assert run is not None
-    assert (run.run_count, run.last_source_event_id) == (1, "$trigger")
+    assert (run.run_count, run.last_outcome) == (1, "delivered")
     assert run.next_run_at == datetime(2026, 1, 16, 7, tzinfo=UTC)
 
 
@@ -332,7 +332,7 @@ async def test_crash_after_send_before_checkpoint_does_not_duplicate(
     assert task.room_id is not None
     run = get_schedule_telemetry(runtime_paths(tmp_path), task.room_id, "daily")
     assert run is not None
-    assert (run.run_count, run.last_source_event_id) == (1, "$trigger")
+    assert (run.run_count, run.last_outcome) == (1, "delivered")
 
 
 @pytest.mark.asyncio

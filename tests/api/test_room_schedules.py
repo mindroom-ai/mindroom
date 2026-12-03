@@ -11,7 +11,7 @@ from mindroom.api.app_state import ensure_app_state
 from mindroom.api.main import app as main_app
 from mindroom.api.room_schedules import router
 from mindroom.config.main import Config
-from mindroom.scheduling.run_telemetry import record_schedule_outcome, set_schedule_next_run
+from mindroom.scheduling.run_telemetry import get_schedule_telemetry, record_schedule_outcome, set_schedule_next_run
 from tests.access_schema_support import joined_members_response
 from tests.api.test_plugin_room_readers import _bound, _client
 from tests.conftest import test_runtime_paths
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 
 def test_schedule_status_requires_live_membership_and_projects_utc_milliseconds(tmp_path: Path) -> None:
-    """A nonmember cannot read the mounted route; signed-in readers only see their room's telemetry."""
+    """Joined readers see room outcomes and timestamps, but never stored failure diagnostics."""
     rooms = "!haven:localhost", "!empty:localhost", "!private:localhost"
     room, empty, private = rooms
     url = f"/api/rooms/{room}/schedules/status"
@@ -45,11 +45,15 @@ def test_schedule_status_requires_live_membership_and_projects_utc_milliseconds(
         paths,
         room,
         "daily",
-        outcome="no_report",
+        outcome="failed",
         source_event_id="$trigger",
         fired_at=fired,
         completed_at=fired + timedelta(seconds=1),
+        error="pre-join diagnostic not for the feed",
     )
+    run = get_schedule_telemetry(paths, room, "daily")
+    assert run is not None
+    assert run.last_error == "pre-join diagnostic not for the feed"
     record_schedule_outcome(paths, private, "hidden", outcome="failed", error="not for this reader")
 
     http = TestClient(app)
@@ -64,7 +68,7 @@ def test_schedule_status_requires_live_membership_and_projects_utc_milliseconds(
                 "run_count": 1,
                 "last_fired_at": 1_123,
                 "last_completed_at": 2_123,
-                "last_outcome": "no_report",
+                "last_outcome": "failed",
                 "last_error": None,
                 "next_run_at": 86_401_123,
             },

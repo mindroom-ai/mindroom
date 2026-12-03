@@ -1303,10 +1303,8 @@ class ResponseLifecycle:
                 self._turn_end is TurnOutcome.FAILED and self.identity.response_kind in {"ai", "team"}
             ):
                 outcome, error = "failed", MODEL_RUN_FAILED
-            case Completed() if delivery.silent_no_report:
-                outcome = "no_report"
-            case Completed() if delivery.final_visible_event_id is not None:
-                outcome = "reported"
+            case Completed():
+                outcome = "no_report" if delivery.silent_no_report or not delivery.is_visible_response else "reported"
             case _:
                 return
         await asyncio.to_thread(

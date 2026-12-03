@@ -14,9 +14,11 @@ from mindroom.approval.continuation_rules import (
     next_step,
 )
 from mindroom.approval.failure import prepare_approval_failure, read_final
+from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.event_journal import ApprovalFailure
 from mindroom.logging_config import get_logger
 from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.scheduling.run_telemetry import record_schedule_outcome
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
@@ -162,7 +164,19 @@ class ApprovalRecovery:
         # No bot of the gone entity is there to run what the discard's commit left for afterwards; the conversation
         # its approval held learns of the end from the approval signals.
         effects = await store.approvals.discard_unavailable_approval_continuation(current.approval_id)
-        return effects is not None
+        if effects is None:
+            return False
+        if manager is not None and current.scheduled_task_id is not None and not current_task_is_process_shutdown():
+            await asyncio.to_thread(
+                record_schedule_outcome,
+                manager.runtime_paths,
+                current.room_id,
+                current.scheduled_task_id,
+                outcome="failed",
+                error=reason,
+                source_event_id=current.scheduled_source_event_id or current.source_event_ids[0],
+            )
+        return True
 
     async def _end_cards_without_sender(self) -> None:
         """Expire every pending card the router sent before cards recorded their sender.

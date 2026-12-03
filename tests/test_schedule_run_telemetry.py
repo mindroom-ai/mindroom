@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime, timedelta, timezone
 from stat import S_IMODE
+from threading import Event
 from typing import TYPE_CHECKING
 
+import pytest
 from structlog.testing import capture_logs
 
 from mindroom.scheduling.run_telemetry import (
     get_room_schedule_telemetry,
     get_schedule_telemetry,
+    publish_schedule_next_run,
     record_schedule_fired,
     record_schedule_outcome,
     record_schedule_run_started,
@@ -23,6 +27,8 @@ from tests.conftest import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.constants import RuntimePaths
 
 _ROOM, _TASK = "!room:localhost", "daily"
 _NOW = datetime(2026, 12, 3, 12, tzinfo=UTC)
@@ -111,14 +117,14 @@ def test_equal_rank_refreshes_error_and_new_occurrences_reset_ending(tmp_path: P
     delivered = get_schedule_telemetry(paths, _ROOM, _TASK)
     assert delivered is not None
     assert delivered.run_count == 2
-    assert (delivered.last_source_event_id, delivered.last_outcome) == ("$two", "delivered")
+    assert delivered.last_outcome == "delivered"
     assert delivered.last_completed_at is delivered.last_error is None
     record_schedule_outcome(paths, _ROOM, _TASK, outcome="failed", error="offline")
     record_schedule_outcome(paths, _ROOM, _TASK, outcome="suppressed", completed_at=_LATER)
     suppressed = get_schedule_telemetry(paths, _ROOM, _TASK)
     assert suppressed is not None
     assert suppressed.run_count == 4
-    assert suppressed.last_source_event_id is suppressed.last_error is None
+    assert suppressed.last_error is None
     assert (suppressed.last_fired_at, suppressed.last_completed_at, suppressed.last_outcome) == (
         _LATER,
         _LATER,
@@ -134,7 +140,7 @@ def test_late_outcomes_from_an_overlapping_occurrence_do_not_replace_the_latest(
     record_schedule_outcome(paths, _ROOM, _TASK, source_event_id="$b", outcome="no_report", completed_at=_LATER)
     latest = get_schedule_telemetry(paths, _ROOM, _TASK)
     assert latest is not None
-    assert (latest.run_count, latest.last_source_event_id, latest.last_outcome) == (2, "$b", "no_report")
+    assert (latest.run_count, latest.last_fired_at, latest.last_outcome) == (2, _LATER, "no_report")
 
     reopened = test_runtime_paths(tmp_path)
     record_schedule_outcome(reopened, _ROOM, _TASK, source_event_id="$a", outcome="failed", error="earlier run failed")
@@ -157,3 +163,38 @@ def test_sqlite_errors_are_fail_open_with_warnings(tmp_path: Path) -> None:
         ("warning", "schedule_telemetry_read_failed"),
         ("warning", "schedule_telemetry_write_failed"),
     }
+
+
+@pytest.mark.asyncio
+async def test_cancelling_an_in_flight_eta_write_cannot_resurrect_the_eta(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ETA cleared by a cancellation stays cleared even if publishing it was already in flight."""
+    loop = asyncio.get_running_loop()
+    paths = test_runtime_paths(tmp_path)
+    writing, release = asyncio.Event(), Event()
+
+    def hold_write(paths: RuntimePaths, room_id: str, task_id: str, eta: datetime | None) -> bool:
+        if eta is not None:
+            loop.call_soon_threadsafe(writing.set)
+            assert release.wait(timeout=5)
+        return set_schedule_next_run(paths, room_id, task_id, eta)
+
+    monkeypatch.setattr("mindroom.scheduling.run_telemetry.set_schedule_next_run", hold_write)
+    publisher = asyncio.create_task(publish_schedule_next_run(paths, _ROOM, _TASK, _LATER))
+    await asyncio.wait_for(writing.wait(), timeout=5)
+    publisher.cancel()
+    clear = asyncio.create_task(publish_schedule_next_run(paths, _ROOM, _TASK, None))
+    try:
+        await asyncio.sleep(0)  # Give the clear a chance to enter before allowing the publisher to finish.
+        assert not publisher.done()
+        assert not clear.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await publisher
+    assert await clear
+    run = get_schedule_telemetry(paths, _ROOM, _TASK)
+    assert run is not None
+    assert run.next_run_at is None

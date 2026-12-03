@@ -30,7 +30,7 @@ from mindroom.scheduling.executor import (
     execute_scheduled_workflow,
     send_scheduled_failure_notice,
 )
-from mindroom.scheduling.run_telemetry import get_schedule_telemetry
+from mindroom.scheduling.run_telemetry import get_schedule_telemetry, record_schedule_run_started
 from mindroom.scheduling.tasks import ScheduledWorkflow
 from tests.bot_helpers import _hook_plugin as _plugin
 from tests.conftest import (
@@ -170,13 +170,14 @@ async def test_schedule_transport_preserves_requester_and_history_metadata(
     assert content[SOURCE_KIND_KEY] == source_kind
     assert content["m.relates_to"]["event_id"] == "$thread"
     assert mock_send.await_args.kwargs["message_type"] == message_type
-    telemetry = get_schedule_telemetry(runtime_paths_for(config), "!room:localhost", "scheduled-task")
+    paths = runtime_paths_for(config)
+    telemetry = get_schedule_telemetry(paths, "!room:localhost", "scheduled-task")
     assert telemetry is not None
-    assert (telemetry.run_count, telemetry.last_outcome, telemetry.last_source_event_id) == (
-        1,
-        "delivered",
-        "$delivered",
-    )
+    assert (telemetry.run_count, telemetry.last_outcome) == (1, "delivered")
+    record_schedule_run_started(paths, "!room:localhost", "scheduled-task", source_event_id="$delivered")
+    telemetry = get_schedule_telemetry(paths, "!room:localhost", "scheduled-task")
+    assert telemetry is not None
+    assert (telemetry.run_count, telemetry.last_outcome) == (1, "running")
 
 
 @pytest.mark.asyncio
@@ -334,11 +335,7 @@ async def test_typed_delivery_failure_yields_failure_and_notice(tmp_path: Path) 
     telemetry = get_schedule_telemetry(runtime_paths_for(config), "!room:localhost", "scheduled-task")
     assert telemetry is not None
     assert telemetry.run_count == 1
-    assert (telemetry.last_source_event_id, telemetry.last_outcome, telemetry.last_error) == (
-        None,
-        "failed",
-        "Matrix send failed",
-    )
+    assert (telemetry.last_outcome, telemetry.last_error) == ("failed", "Matrix send failed")
     assert mock_send.await_count == 2
     notice_content = mock_send.await_args_list[1].args[2]
     assert notice_content["body"] == ("❌ Scheduled task failed: executor test task\nError: Matrix send failed")
@@ -531,7 +528,7 @@ async def test_hook_suppression_is_undelivered_outcome(tmp_path: Path) -> None:
     telemetry = get_schedule_telemetry(runtime_paths_for(config), "!room:localhost", "scheduled-task")
     assert telemetry is not None
     assert telemetry.run_count == 1
-    assert (telemetry.last_source_event_id, telemetry.last_outcome, telemetry.last_error) == (None, "suppressed", None)
+    assert (telemetry.last_outcome, telemetry.last_error) == ("suppressed", None)
     mock_send.assert_not_called()
 
 
