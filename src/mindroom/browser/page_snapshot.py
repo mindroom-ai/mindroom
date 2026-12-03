@@ -23,7 +23,7 @@ from mindroom.browser.browser_snapshot_models import (
     redact_secrets,
 )
 from mindroom.browser.browser_state_diff import SnapshotBaseline, compute_snapshot_diff
-from mindroom.browser.cdp_session import WarmCDPSession
+from mindroom.browser.cdp_session import WarmCDPSession, is_session_detach_error
 from mindroom.browser.cdp_targeting import ResolvedRef, cdp_screenshot, cdp_set_input_files
 
 if TYPE_CHECKING:
@@ -49,6 +49,10 @@ PLAYWRIGHT_INSTALL_COMMAND = "uv run playwright install chromium"
 # at startup with "Socket path too long".
 _CHROMIUM_SINGLETON_SOCKET_SUFFIX = "/org.chromium.Chromium.XXXXXX/SingletonSocket"
 _UNIX_SOCKET_PATH_MAX_BYTES = 107
+
+
+class BrowserDialogOpenError(ValueError):
+    """A native JavaScript dialog blocked an operation before it was sent."""
 
 
 class UploadSource(Protocol):
@@ -701,7 +705,8 @@ async def capture_snapshot(
         return {**payload, "elements": [el.to_aria_dict() for el in elements]}
     resolved_max_chars = resolve_snapshot_max_chars(max_chars=max_chars, mode=mode)
     if resolved_max_chars is not None and len(snapshot_text) > resolved_max_chars:
-        snapshot_text = snapshot_text[:resolved_max_chars].rstrip() + "\n…"
+        suffix = "\n…" if resolved_max_chars >= 2 else "…"
+        snapshot_text = snapshot_text[: resolved_max_chars - len(suffix)].rstrip() + suffix
         if diff_baseline is not None:
             tab.snapshot_baseline = replace(diff_baseline, truncated=True)
     return {**payload, "snapshot": snapshot_text}
@@ -746,7 +751,7 @@ def downscale_screenshot(
 def _require_no_active_dialog(tab: BrowserTabState, action_label: str) -> None:
     if (active := tab.active_dialog) is not None:
         msg = f"Cannot {action_label} while an active JavaScript {active.dialog_type} dialog is open; resolve it first."
-        raise ValueError(msg)
+        raise BrowserDialogOpenError(msg)
 
 
 async def capture_screenshot(
@@ -873,6 +878,7 @@ __all__ = [
     "VIEWPORT_HEIGHT",
     "VIEWPORT_WIDTH",
     "ActiveDialog",
+    "BrowserDialogOpenError",
     "BrowserTabState",
     "PendingDialog",
     "ResolvedRef",
@@ -895,6 +901,7 @@ __all__ = [
     "friendly_playwright_browser_error_message",
     "give_chromium_a_short_tmpdir",
     "is_playwright_error",
+    "is_session_detach_error",
     "playwright_error_types",
     "record_active_dialog",
     "record_console",

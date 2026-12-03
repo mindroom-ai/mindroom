@@ -361,7 +361,8 @@ class ExtensionCDPRelay:
     def _child_for_target(self, target_id: object) -> _ChildSession | None:
         if not isinstance(target_id, str) or not target_id:
             return None
-        return next((child for child in self._child_sessions.values() if child.target_id == target_id), None)
+        # A renderer swap can announce the replacement before it detaches the old session for the same target.
+        return next((child for child in reversed(self._child_sessions.values()) if child.target_id == target_id), None)
 
     def _cleanup_and_detach_tab(self, chrome_tab_id: int) -> None:
         if (session := self._tab_sessions.pop(chrome_tab_id, None)) is None:

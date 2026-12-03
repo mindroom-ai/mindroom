@@ -255,6 +255,8 @@ class LocalPlaywrightDesktopBrowser:
         requires_control = browser_action_requires_control(action)
         try:
             return await pc.within_seconds(self._call_timeout_seconds, call)
+        except pc.BrowserDialogOpenError as exc:
+            raise PlaywrightBrowserError(str(exc)) from exc
         except PlaywrightBrowserError:
             raise
         except TimeoutError as exc:

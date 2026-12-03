@@ -42,6 +42,7 @@ from mindroom.desktop.browser_contract import (
     PlaywrightActionOutcomeUnknownError,
     PlaywrightBrowserError,
     browser_provider_capabilities,
+    truncate_result_text,
 )
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser, build_desktop_browser_provider
@@ -51,6 +52,12 @@ from mindroom.server_fetch_url import ServerFetchUrlError
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\nfake-png-bytes"
 PDF_BYTES = b"%PDF-1.4\nfake-pdf\n%%EOF"
+
+
+@pytest.mark.parametrize(("limit", "expected"), [(0, ""), (1, "…"), (2, "\n…"), (4, "ab\n…")])
+def test_truncate_result_text_counts_suffix(limit: int, expected: str) -> None:
+    """A transport truncation marker never overruns even a tiny character budget."""
+    assert truncate_result_text("abcdef", max_chars=limit) == expected
 
 
 class _FakeLocator:
@@ -742,6 +749,37 @@ async def test_closed_tab_fails_closed_without_touching_neighbor_tabs(
     assert act_b.payload["targetId"] == id_b
     assert ("click", "#submit", {}) in page_b.actions
     await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_scoped_snapshot_retries_a_stale_session_on_the_same_target(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A CDP handle can close without closing the requested tab or changing the selected tab."""
+    page = _FakePage(url="https://example.com/fixture")
+    other = _FakePage(url="https://example.com/other")
+    context = _FakeContext([page, other])
+    monkeypatch.setattr(
+        "mindroom.desktop.local_browser._async_playwright",
+        lambda: _FakePlaywrightManager(profile_context=context),
+    )
+    provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path, headless=True)
+    started = await provider.execute("start", {})
+    fixture_id, other_id = (tab["targetId"] for tab in started.payload["tabs"])
+    provider.registry.active_target_id = other_id
+    stale = PlaywrightError("Target page, context or browser has been closed")
+    evaluate = AsyncMock(side_effect=[stale, page.snapshot_rows])
+    monkeypatch.setattr(page, "evaluate", evaluate)
+    try:
+        result = await provider.execute("snapshot", {"targetId": fixture_id, "selector": "main"})
+        assert result.payload["targetId"] == fixture_id
+        assert "Submit" in str(result.payload["snapshot"])
+        assert evaluate.await_count == 2
+        assert all(call.args[1]["selector"] == "main" for call in evaluate.await_args_list)
+        assert not any(action[0] == "snapshot" for action in other.actions)
+    finally:
+        await provider.close()
 
 
 @pytest.mark.asyncio
