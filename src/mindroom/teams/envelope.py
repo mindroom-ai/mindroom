@@ -728,7 +728,7 @@ class _TeamTurn:
         """Return the completed attempt: what its reply still has to show, what replays, and the turn's metadata.
 
         ``shown`` says whether the attempt's chunks showed a document; one that showed nothing ends with the
-        no-response line. ``silent_answer`` is the bare answer a quiet turn's team that reports nothing replies with.
+        no-response line unless it yielded for a follow-up. ``silent_answer`` is the bare answer of a quiet turn.
         """
         tool_executions = run_tool_executions(record)
         header = format_team_header(attempt.members.display_names)
@@ -739,6 +739,8 @@ class _TeamTurn:
         has_visible_output = bool(body_text)
         is_empty = is_empty_reply(record)
         rendered = header + (body_text or NO_TEAM_RESPONSE)
+        if not (shown or has_visible_output) and reply_ended_for_follow_up():
+            rendered = ""
         replayable_text = rendered if has_visible_output else ""
         if silent_answer is not None:
             replayable_text = silent_answer

@@ -1696,6 +1696,7 @@ depends_on = [
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.notices",
+    "mindroom.usage.storage",
     "mindroom.custom_tools.read_tool_output",
     "mindroom.history.tool_pruning",
 ]
@@ -14910,6 +14911,7 @@ visibility = [
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.run_checkpoint",
     "mindroom.history.summary_input",
+    "mindroom.loop_hooks",
     "mindroom.usage.stats",
     "mindroom.usage.stats_storage",
 ]

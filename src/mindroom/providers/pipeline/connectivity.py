@@ -16,10 +16,10 @@ import httpx
 
 from mindroom.constants import runtime_matrix_homeserver, runtime_matrix_ssl_verify
 from mindroom.llm.errors import CONNECTION_ERROR, STREAM_STALLED, TRANSPORT_TIMEOUT, ProviderUnavailable
-from mindroom.llm.provider import ModelSelected, ReportedUsage
+from mindroom.llm.provider import ModelSelected, ReportedUsage, commits_attempt
 from mindroom.llm.usage import add_usage
 from mindroom.logging_config import get_logger
-from mindroom.providers.pipeline.wrapped import commits_attempt, with_carried_usage
+from mindroom.providers.pipeline.wrapped import with_carried_usage
 from mindroom.tls_trust import verifying_ssl_context
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 

@@ -350,6 +350,15 @@ type StreamEvent = (
 )
 
 
+def commits_attempt(event: StreamEvent) -> bool:
+    """Return whether abandoning an in-flight attempt could discard output or repeat work."""
+    if isinstance(event, TextDelta | ReasoningDelta):
+        return bool(event.text)
+    if isinstance(event, StreamProgress):
+        return event.commits
+    return isinstance(event, ToolCallReady)
+
+
 @dataclass(slots=True)
 class ReportedUsage:
     """The usage one request's stream reported so far: its final reports summed, and a partial report none replaced yet.
@@ -599,6 +608,7 @@ __all__ = [
     "TurnCompleted",
     "UsageReported",
     "answering_identity",
+    "commits_attempt",
     "complete",
     "count_turn_usage",
     "hosted_tool_started",
