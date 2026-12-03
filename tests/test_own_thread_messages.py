@@ -21,6 +21,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import ATTACHMENT_IDS_KEY, resolve_runtime_paths
 from mindroom.matrix.client_delivery import send_message_result
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.response_turn import build_matrix_run_metadata
@@ -74,7 +75,7 @@ class _PosterTools(Toolkit):
 
         """
         events = [
-            await send_message_result(self.client, _ROOM, content)
+            await send_message_result(self.client, _ROOM, content, provenance=SYSTEM_OUTPUT)
             for content in ({"msgtype": "m.text", "body": message}, {"msgtype": "m.image", "body": "mockup.png"})
         ]
         return " ".join(event.event_id for event in events if event is not None)

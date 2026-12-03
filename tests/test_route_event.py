@@ -25,6 +25,7 @@ from mindroom.journal_dispatch import _route_as_message
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.media import is_matrix_media_dispatch_event
 from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnMode
 from mindroom.router.relay import execute_router_relay
@@ -58,6 +59,7 @@ _OTHER = "@second:example.org"
 def test_route_wire_round_trip_matches_the_existing_json() -> None:
     """Keep field presence and order, UTF-8 text, and JSON lists byte-for-byte."""
     content = build_route_content(
+        provenance=UNRESTRICTED_OUTPUT,
         entity=_ENTITY,
         event_ids=["$voice", "$text"],
         thread_id="$root",

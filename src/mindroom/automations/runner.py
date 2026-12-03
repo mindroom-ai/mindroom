@@ -41,6 +41,7 @@ from mindroom.entity_resolution import mindroom_user_id
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import get_room_members
 from mindroom.matrix.personal_room_store import personal_room_record_path, read_personal_room
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state import resolve_room_id
 from mindroom.requester_identity import agent_instances, is_human_requester_id, resolve_human_requester_alias
 from mindroom.runtime_resolution import resolve_agent_runtime
@@ -515,6 +516,7 @@ class AutomationRunner:
                 chain.room_id,
                 thread_id,
                 summary,
+                provenance=SYSTEM_OUTPUT,
                 config=config,
                 runtime_paths=self.runtime_paths,
                 conversation_reader=bot.conversation_reader,

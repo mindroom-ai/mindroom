@@ -23,10 +23,10 @@ from mindroom.custom_tools.matrix_helpers import check_rate_limit
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_audio_message
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.voice_message import can_prepare_voice_audio, prepare_voice_audio_bytes
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT, OPENAI_TTS, OPENROUTER_BASE_URL_DEFAULT
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.turn_restrictions import turn_restrictions_extra_content
 from mindroom.voice.openai_realtime_speech import (
     RealtimeSpeechError,
     is_realtime_speech_model,
@@ -440,6 +440,7 @@ class MatrixVoiceMessageTools(Toolkit):
             context.client,
             preflight.room_id,
             prepared_audio.audio_bytes,
+            provenance=TurnOutput(context.turn_restrictions),
             mimetype=prepared_audio.mimetype,
             filename=_OPUS_FILENAME,
             caption=(caption or "").strip() or None,
@@ -447,7 +448,6 @@ class MatrixVoiceMessageTools(Toolkit):
             waveform=prepared_audio.waveform,
             thread_id=effective_thread_id,
             latest_thread_event_id=latest_thread_event_id,
-            extra_content=turn_restrictions_extra_content(context.turn_restrictions, derived=True),
         )
         if event_id is None:
             return self._payload(

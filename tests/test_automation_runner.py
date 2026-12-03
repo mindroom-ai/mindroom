@@ -42,6 +42,7 @@ from mindroom.constants import (
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.hooks.sender import build_hook_message_sender
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.thread_tags import ThreadTagsError
 from mindroom.token_counting import families
@@ -659,6 +660,7 @@ async def test_an_ask_with_a_summary_pins_it_as_its_threads_title(tmp_path: Path
         conversation_reader=bot.conversation_reader,
         entity_name="mind",
         membership_index=runner.agent_reply_memberships,
+        provenance=SYSTEM_OUTPUT,
     )
 
 

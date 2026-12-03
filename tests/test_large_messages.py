@@ -58,6 +58,7 @@ from mindroom.matrix.large_messages import (
 from mindroom.matrix.media import parse_matrix_media_event_source
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.message_content import extract_and_resolve_message
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.tool_system.events import _TOOL_TRACE_KEY, tool_markers_out_of_text
 from tests.conftest import TEST_ACCESS_TOKEN, FakeMediaResponse, make_matrix_client_mock, serve_media_download
 
@@ -1300,6 +1301,7 @@ async def test_tool_trace_stays_inline_when_only_a_duplicate_would_exceed_edit_l
         "$target",
         {"msgtype": "m.text", "body": text},
         text,
+        provenance=SYSTEM_OUTPUT,
         extra_content={_TOOL_TRACE_KEY: trace},
     )
 

@@ -2442,7 +2442,7 @@ async def test_a_response_starting_while_the_notice_is_sent_never_stops_it(
     model = _model(("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED}))
     sending, release, sent = asyncio.Event(), asyncio.Event(), []
 
-    async def send(_client: object, _room_id: str, content: dict[str, object]) -> object:
+    async def send(_client: object, _room_id: str, content: dict[str, object], **_kwargs: object) -> object:
         sending.set()
         await release.wait()
         sent.append(content["body"])

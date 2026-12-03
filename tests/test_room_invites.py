@@ -1943,7 +1943,7 @@ async def test_router_welcome_lists_agents_that_join_after_it(
                 fenced = False
 
     edits_fenced: list[bool] = []
-    welcomed.edit.side_effect = lambda *_args: edits_fenced.append(fenced) or welcomed.edit.return_value
+    welcomed.edit.side_effect = lambda *_args, **_kwargs: edits_fenced.append(fenced) or welcomed.edit.return_value
     lifecycle.deps = replace(lifecycle.deps, admit_response=fence)
 
     for name, membership in [("code", "join"), ("docs", "join"), ("docs", "join"), ("docs", "leave")]:

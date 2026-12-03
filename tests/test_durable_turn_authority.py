@@ -7,7 +7,7 @@ import sqlite3
 from contextlib import closing
 from dataclasses import fields, replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, Mock
 
 import nio
@@ -58,7 +58,6 @@ from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     bind_runtime_paths,
-    delivered_matrix_side_effect,
     make_conversation_reader_mock,
     make_latest_thread_event_id_mock,
     make_matrix_client_mock,
@@ -297,7 +296,6 @@ def test_script_check_rebuilds_the_saved_identity(context: ToolRuntimeContext) -
 @pytest.mark.asyncio
 async def test_unattended_denial_survives_resume_and_matrix_relay(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     context: ToolRuntimeContext,
     source_kind: str,
 ) -> None:
@@ -338,14 +336,15 @@ async def test_unattended_denial_survives_resume_and_matrix_relay(
             policy = store.get_run(run.run_id).turn_restrictions
     assert policy == _SCRIPT_CHECK
 
-    send = AsyncMock(side_effect=delivered_matrix_side_effect("$relay"))
-    monkeypatch.setattr("mindroom.custom_tools.matrix_conversation_operations.send_message_result", send)
+    # Stub only the transport so this relay exercises the real outbound provenance boundary.
+    send = cast("AsyncMock", context.client.room_send)
+    send.return_value = nio.RoomSendResponse("$relay", context.room_id)
     with tool_runtime_context(replace(context, turn_restrictions=policy)):
         sent = json.loads(
             await MatrixMessageTools().matrix_message(action="send", recipient="planner", message="Watch this"),
         )
     assert sent["status"] == "ok", sent
-    content = send.await_args.args[2]
+    content = send.await_args.kwargs["content"]
     facts = ingress.classify_source(managed_sender, {"event_id": "$relay", "content": content}, room_id=context.room_id)
     assert facts.source_kind == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
     assert facts.automation_origin is None

@@ -51,6 +51,7 @@ from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAG
 from mindroom.matrix.conversation_reads import DeliveredResponse, complete_thread_history
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
@@ -3382,6 +3383,7 @@ class TestSendSummaryEvent:
 
         result = await send_thread_summary_notice(
             client,
+            provenance=SYSTEM_OUTPUT,
             room_id=_ROOM,
             thread_id="$root1",
             summary="Discussed deployment plan",
@@ -3428,6 +3430,7 @@ class TestSendSummaryEvent:
 
         result = await send_thread_summary_notice(
             client,
+            provenance=SYSTEM_OUTPUT,
             room_id=_ROOM,
             thread_id="$root1",
             summary=summary,
@@ -3453,6 +3456,7 @@ class TestSendSummaryEvent:
 
         result = await send_thread_summary_notice(
             client,
+            provenance=SYSTEM_OUTPUT,
             room_id=_ROOM,
             thread_id="$root1",
             summary="test",
@@ -3472,6 +3476,7 @@ class TestSendSummaryEvent:
 
         result = await send_thread_summary_notice(
             client,
+            provenance=SYSTEM_OUTPUT,
             room_id=_ROOM,
             thread_id="$root1",
             summary="test",
@@ -3494,6 +3499,7 @@ class TestSendSummaryEvent:
 
         result = await send_thread_summary_notice(
             client,
+            provenance=SYSTEM_OUTPUT,
             room_id=_ROOM,
             thread_id="$root1",
             summary="Provisional title",
@@ -3525,6 +3531,7 @@ class TestSetManualThreadSummary:
             _ROOM,
             "$root1",
             summary,
+            provenance=SYSTEM_OUTPUT,
             config=_mock_config(),
             runtime_paths=self.rp,
             conversation_reader=self.conversation_reader,
@@ -3603,6 +3610,7 @@ class TestSetManualThreadSummary:
             _ROOM,
             "$root2",
             "**1. Deploy**",
+            provenance=SYSTEM_OUTPUT,
             message_count=1,
             conversation_reader=self.conversation_reader,
             known_latest_thread_event_id="$root2",
@@ -4537,6 +4545,7 @@ class TestSummaryWritersLeavePinStateAlone:
             1,
             "manual",
             conversation_reader,
+            provenance=SYSTEM_OUTPUT,
         )
 
         sent_content = client.room_send.await_args.kwargs["content"]
@@ -4556,6 +4565,7 @@ class TestSummaryWritersLeavePinStateAlone:
             1,
             "manual",
             conversation_reader,
+            provenance=SYSTEM_OUTPUT,
             pinned=pinned,
         )
 
@@ -4590,6 +4600,7 @@ async def test_pin_decision_survives_a_real_write_and_read_round_trip(pinned: bo
         4,
         "manual",
         conversation_reader,
+        provenance=SYSTEM_OUTPUT,
         pinned=pinned,
     )
 

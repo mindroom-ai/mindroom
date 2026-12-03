@@ -53,6 +53,7 @@ from mindroom.event_sources import (
 )
 from mindroom.integrations import _SLACK_INTEGRATION
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.provenance import stamped
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
@@ -823,7 +824,7 @@ async def test_registered_source_denials_union_enqueue_and_live_policy(tmp_path:
     ):
         await service.drain_due_firings_once()
     send.assert_awaited_once()
-    restrictions = turn_restrictions_from_trusted_content(send.await_args.args[2])
+    restrictions = send.await_args.kwargs["provenance"].restrictions
     assert restrictions == TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY, "acme:old", "acme:new"}))
 
 
@@ -1578,7 +1579,7 @@ def test_dispatch_stamps_github_watch_authority_only_for_yaml_github(
                 prompt="Handle event.",
             ),
         )
-        content = _build_dispatch_content(
+        content, provenance = _build_dispatch_content(
             rule=rule,
             firing=_make_firing(rule, _ext_event(source_id, "delivery", verified_source_kind=verified_as)),
             triage_reason=None,
@@ -1589,6 +1590,7 @@ def test_dispatch_stamps_github_watch_authority_only_for_yaml_github(
             runtime_paths=paths,
             event_sources=registry,
         )
+        content = stamped(content, provenance)
         assert content[HOOK_SOURCE_KEY] == f"event_source:{source_id}"
         assert TURN_RESTRICTIONS_KEY in content
         restrictions = turn_restrictions_from_trusted_content(content)
@@ -1660,7 +1662,7 @@ async def test_queued_hmac_firing_cannot_gain_github_authority_after_source_relo
             target_bot=_bot(joined_rooms=(_PRIVATE_ROOM,)),
         )
     assert result.status == "delivered"
-    content = send.await_args.args[2]
+    content = stamped(send.await_args.args[2], send.await_args.kwargs["provenance"])
     assert content[HOOK_SOURCE_KEY] == "event_source:shared"
     assert TURN_RESTRICTIONS_KEY in content
     restrictions = turn_restrictions_from_trusted_content(content)
@@ -1684,7 +1686,7 @@ async def test_pr_dispatch_is_a_leaf_turn(tmp_path: Path, webhook_id: str | None
         event_id="pr7",
         timestamp=1000,
     )
-    content = _build_dispatch_content(
+    content, provenance = _build_dispatch_content(
         rule=rule,
         firing=_make_firing(rule, event),
         triage_reason=None,
@@ -1694,6 +1696,7 @@ async def test_pr_dispatch_is_a_leaf_turn(tmp_path: Path, webhook_id: str | None
         config=env.config,
         runtime_paths=env.runtime_paths,
     )
+    content = stamped(content, provenance)
     assert content[HOOK_SOURCE_KEY] == expected_hook
     assert TURN_RESTRICTIONS_KEY in content
     restrictions = turn_restrictions_from_trusted_content(content)

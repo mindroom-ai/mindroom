@@ -1,4 +1,11 @@
-"""Matrix event type constants shared across protocol layers."""
+"""Matrix event types and envelope checks shared across protocol layers."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 CALL_MEMBER_EVENT_TYPE = "org.matrix.msc3401.call.member"
 CALL_ENCRYPTION_KEYS_EVENT_TYPE = "io.element.call.encryption_keys"
@@ -32,3 +39,8 @@ WORKFLOW_ANSWER_REJECTED_EVENT_TYPE = "io.mindroom.workflow_answer_rejected"
 WORKFLOW_CONTROL_EVENT_TYPE = "io.mindroom.workflow_control"
 # Room admins set per-room MindRoom settings, one state event per setting keyed by its name, content `{"value": ...}`.
 ROOM_SETTINGS_EVENT_TYPE = "io.mindroom.room_settings"
+
+
+def is_timeline_event(source: Mapping[str, object]) -> bool:
+    """Whether an event was written to the timeline rather than to a state slot."""
+    return "state_key" not in source

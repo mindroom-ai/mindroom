@@ -18,6 +18,7 @@ from mindroom.ai_policy import (
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_reads import refetched_thread_history, with_delivered_response
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import (
     CrossRoomForkDecision,
@@ -459,6 +460,7 @@ async def _deliver_generated_summary(
             projected_state.message_count,
             model_name,
             conversation_reader,
+            provenance=SYSTEM_OUTPUT,
             initial_enrichment_complete=initial_enrichment_complete,
             generated_at=generated_at,
         )
@@ -687,6 +689,7 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
                 0,
                 model_name,
                 conversation_reader,
+                provenance=SYSTEM_OUTPUT,
             )
     except Exception:
         logger.exception("Prompt thread summary failed", room_id=room_id, thread_id=thread_id)

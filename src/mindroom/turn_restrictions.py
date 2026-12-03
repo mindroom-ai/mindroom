@@ -30,7 +30,6 @@ __all__ = [
     "from_legacy_hook_source",
     "github_allowed_repos_digest",
     "parse_turn_restrictions",
-    "turn_restrictions_extra_content",
     "turn_restrictions_from_trusted_content",
 ]
 
@@ -205,12 +204,6 @@ def decode_stored_turn_restrictions(row: Row) -> TurnRestrictions:
         payload = raw
     # JSON null in a populated column is malformed, not an unrestricted run.
     return parse_turn_restrictions(payload).derived()
-
-
-def turn_restrictions_extra_content(restrictions: TurnRestrictions, *, derived: bool = False) -> dict[str, object]:
-    """Return the reserved Matrix metadata for a restricted turn."""
-    policy = restrictions.derived() if derived else restrictions
-    return {TURN_RESTRICTIONS_KEY: value} if (value := policy.to_dict()) is not None else {}
 
 
 def turn_restrictions_from_trusted_content(trusted_content: Mapping[str, object]) -> TurnRestrictions:

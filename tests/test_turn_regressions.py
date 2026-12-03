@@ -20,6 +20,7 @@ from mindroom.config.main import Config
 from mindroom.constants import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY, MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, MESSAGE_SOURCE_KIND
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.streaming import send_streaming_response
@@ -247,6 +248,7 @@ async def test_handle_interactive_selection_threaded_streaming_keeps_reply_targe
         mock_edit = AsyncMock(side_effect=delivered_matrix_side_effect("$edit:localhost"))
         with patch("mindroom.streaming.edit_message_result", new=mock_edit):
             outcome = await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
                 client=bot.client,
                 target=response_envelope.target,
                 config=config,

@@ -13,6 +13,7 @@ from mindroom.agent_loop.tools import plan_tool_batch
 from mindroom.config.main import Config
 from mindroom.constants import HOOK_SOURCE_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.hooks import HookBindings
+from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.tool_system.authoring import tool
 from mindroom.tool_system.invocation import DETACHED_SESSION_ID, ToolCallContext, run_tool_call
 from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_requester_context
@@ -30,7 +31,6 @@ from mindroom.turn_restrictions import (
     from_legacy_hook_source,
     github_allowed_repos_digest,
     parse_turn_restrictions,
-    turn_restrictions_extra_content,
     turn_restrictions_from_trusted_content,
 )
 from tests.authorization_helpers import isolated_membership_index
@@ -77,7 +77,7 @@ def test_meet_and_bound_scope() -> None:
             replace(policy, denied=denied)
     malformed = (policy.to_dict() or {}) | {"denied": [ALL_CAPABILITIES, AUTOMATION_WRITE_CAPABILITY]}
     assert parse_turn_restrictions(malformed) == MALFORMED_TURN_RESTRICTIONS
-    assert turn_restrictions_extra_content(policy, derived=True) == {TURN_RESTRICTIONS_KEY: policy.derived().to_dict()}
+    assert stamped({}, TurnOutput(policy)) == {TURN_RESTRICTIONS_KEY: policy.derived().to_dict()}
 
 
 @pytest.mark.parametrize(
@@ -104,7 +104,7 @@ def test_legacy_is_read_only_without_typed_metadata() -> None:
     explicit = TurnRestrictions(_SLACK)
     assert (
         turn_restrictions_from_trusted_content(
-            {HOOK_SOURCE_KEY: "event_source:slack", **turn_restrictions_extra_content(explicit)},
+            {HOOK_SOURCE_KEY: "event_source:slack", TURN_RESTRICTIONS_KEY: explicit.to_dict()},
         )
         == explicit
     )

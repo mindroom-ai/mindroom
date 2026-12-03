@@ -36,6 +36,7 @@ from mindroom.judgment.answers import JudgmentResult
 from mindroom.judgment.state import MAX_REQUEST_BYTES
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state import MatrixState
 from mindroom.reactive_triggers import (
     REACTIVE_TRIGGER_DEDUPE_KEY,
@@ -71,6 +72,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.judgment.state import JudgmentRequest
+    from mindroom.matrix.provenance import OutboundProvenance
 
 _OWNER = "@alice:localhost"
 _OWNER_ALIAS = "@telegram_alice:localhost"
@@ -1443,6 +1445,7 @@ async def test_dispatch_passes_exact_same_deterministic_transaction_id_on_retry(
         _room_id: str,
         _content: dict[str, Any],
         *,
+        provenance: OutboundProvenance,  # noqa: ARG001
         transaction_id: str | None = None,
     ) -> DeliveredMatrixEvent | None:
         seen_txns.append(transaction_id)
@@ -1492,6 +1495,7 @@ async def test_hook_send_matrix_message_forwards_transaction_id(monkeypatch: pyt
         client,
         _ROOM_B,
         {"msgtype": "m.text", "body": "hi"},
+        provenance=SYSTEM_OUTPUT,
         transaction_id="rt_deadbeef",
     )
     assert delivered is not None
@@ -1501,6 +1505,7 @@ async def test_hook_send_matrix_message_forwards_transaction_id(monkeypatch: pyt
         _ROOM_B,
         {"msgtype": "m.text", "body": "hi"},
         message_type="m.room.message",
+        provenance=SYSTEM_OUTPUT,
         transaction_id="rt_deadbeef",
     )
 

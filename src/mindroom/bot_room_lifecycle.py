@@ -38,7 +38,9 @@ from mindroom.matrix.invited_rooms_store import (
     update_pending_room_invites,
 )
 from mindroom.matrix.mentions import format_message_with_mentions
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.rooms import leave_non_dm_rooms
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_protocols import SupportsClientConfigMemberships  # noqa: TC001
 from mindroom.thread_summary.notices import send_welcome_thread_summary
@@ -642,6 +644,7 @@ class BotRoomLifecycle:
                 room_id,
                 event_id,
                 self.deps.get_conversation_reader(),
+                provenance=SYSTEM_OUTPUT,
             )
         except Exception:
             self._logger().exception("Welcome thread summary send failed", room_id=room_id)
@@ -666,7 +669,14 @@ class BotRoomLifecycle:
                 text,
                 extra_content={SKIP_MENTIONS_KEY: True},
             )
-            outcome = await edit_message_outcome(self._client(), room_id, sent.event_id, content, text)
+            outcome = await edit_message_outcome(
+                self._client(),
+                room_id,
+                sent.event_id,
+                content,
+                text,
+                provenance=UNRESTRICTED_OUTPUT,
+            )
             if not isinstance(outcome, DeliveredMatrixEvent):
                 self._logger().warning("Welcome message edit failed", room_id=room_id, error=str(outcome))
                 return

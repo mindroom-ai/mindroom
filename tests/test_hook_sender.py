@@ -1211,6 +1211,7 @@ async def test_agent_lifecycle_hooks_can_send_without_global_registration(tmp_pa
         _client: object,
         _room_id: str,
         content: dict[str, object],
+        **_kwargs: object,
     ) -> object:
         captured_content.update(content)
         return delivered_matrix_event("$hook-event", content)
@@ -1240,6 +1241,7 @@ async def test_trigger_dispatch_sets_hook_dispatch_source_kind(tmp_path: Path) -
         _client: object,
         _room_id: str,
         content: dict[str, object],
+        **_kwargs: object,
     ) -> object:
         captured_content.update(content)
         return delivered_matrix_event("$hook-event", content)
