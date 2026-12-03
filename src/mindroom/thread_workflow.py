@@ -218,13 +218,16 @@ async def active_room_thread_trigger_counts(
     return counts
 
 
-def _room_state_facts(
+def room_thread_facts(
     room_id: str,
     state: nio.RoomGetStateResponse,
     runtime_paths: RuntimePaths,
     bot_ids: Collection[str],
     now: int,
-) -> defaultdict[str, dict[str, Any]]:
+    *,
+    active_trigger_counts: Mapping[str, int] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Read room-state facts and apply any precomputed active trigger counts."""
     events = [event for event in state.events if isinstance(event, dict)]
     facts: defaultdict[str, dict[str, Any]] = defaultdict(dict)
     # As the client: a pinned root is not resolved, whatever its tag says.
@@ -256,34 +259,9 @@ def _room_state_facts(
         facts[thread_id]["scheduled_task_count"] = len(times)
         if None not in times:
             facts[thread_id]["next_scheduled_ts"] = min(time for time in times if time is not None)
-    return facts
-
-
-def room_thread_facts(
-    room_id: str,
-    state: nio.RoomGetStateResponse,
-    runtime_paths: RuntimePaths,
-    bot_ids: Collection[str],
-    now: int,
-    *,
-    requester_ids: Collection[str] = (),
-    event_sources: EventSourceRegistry | None = None,
-    active_trigger_counts: Mapping[str, int] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Read classifier inputs, reusing pause-aware trigger counts when supplied."""
-    facts = _room_state_facts(room_id, state, runtime_paths, bot_ids, now)
-    if active_trigger_counts is None:
-        triggers = _visible_active_room_triggers(
-            room_id,
-            runtime_paths,
-            now,
-            requester_ids=requester_ids,
-            event_sources=event_sources,
-        )
-        active_trigger_counts = Counter(thread_id for thread_id, _record in triggers)
-    for thread_id, count in active_trigger_counts.items():
-        if count > 0:
-            facts[thread_id]["active_trigger_count"] = count
+    counts = ((thread_id, count) for thread_id, count in (active_trigger_counts or {}).items() if count > 0)
+    for thread_id, count in counts:
+        facts[thread_id]["active_trigger_count"] = count
     return dict(facts)
 
 

@@ -176,29 +176,20 @@ async def _workflow_snapshot(
 ) -> _RoomWorkflow:
     """Read the room's classifier inputs once, before searching for matching visible roots."""
     now, bot_ids, requester_ids = identities
+    paths = context.runtime_paths
     orchestrator = context.orchestrator
     candidate = orchestrator.reactive_triggers.event_sources if orchestrator is not None else None
     event_sources = candidate if isinstance(candidate, EventSourceRegistry) else None
-    trigger_counts = await active_room_thread_trigger_counts(
+    tally = await active_room_thread_trigger_counts(
         room_id,
         state,
         context.config,
-        context.runtime_paths,
+        paths,
         now,
         requester_ids=requester_ids,
         event_sources=event_sources,
     )
-    facts = await asyncio.to_thread(
-        room_thread_facts,
-        room_id,
-        state,
-        context.runtime_paths,
-        bot_ids,
-        now,
-        requester_ids=requester_ids,
-        event_sources=event_sources,
-        active_trigger_counts=trigger_counts,
-    )
+    facts = await asyncio.to_thread(room_thread_facts, room_id, state, paths, bot_ids, now, active_trigger_counts=tally)
     bots = orchestrator.agent_bots.values() if orchestrator is not None else ()
     replying = set[str | None]().union(*(bot.active_working_thread_ids_for_room(room_id) for bot in bots))
     manager = get_approval_store()

@@ -198,7 +198,8 @@ def test_room_thread_facts_ignores_state_it_cannot_trust(tmp_path: Path) -> None
     assert facts == {"$healthy": {"scheduled_task_count": 1}, "$job": {"has_background_job": True}}
 
 
-def test_room_thread_facts_counts_active_trigger_destinations(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_active_trigger_counts_include_only_live_thread_destinations(tmp_path: Path) -> None:
     """Only live fixed thread destinations count, including persisted room keys and aliases."""
     room_id = "!test:server"
     paths = schedule_runtime_paths(tmp_path)
@@ -230,34 +231,44 @@ def test_room_thread_facts_counts_active_trigger_destinations(tmp_path: Path) ->
         external_room_trigger("other", "!other:server", "$elsewhere"),
     )
     state = nio.RoomGetStateResponse(events=[], room_id=room_id)
-    assert room_thread_facts(room_id, state, paths, set(), _NOW) == {
+    config = Config()
+    counts = await active_room_thread_trigger_counts(room_id, state, config, paths, _NOW)
+    assert counts == {"$both": 3, "$callback": 1}
+    supplied_counts = {**counts, "$zero": 0, "$negative": -1}
+    assert room_thread_facts(room_id, state, paths, set(), _NOW, active_trigger_counts=supplied_counts) == {
         "$both": {"active_trigger_count": 3},
         "$callback": {"active_trigger_count": 1},
     }
+    assert room_thread_facts(room_id, state, paths, set(), _NOW, active_trigger_counts=None) == {}
     # A fractional reactive expiry must not be kept alive by flooring the clock as for external triggers.
-    assert room_thread_facts(room_id, state, paths, set(), _NOW + 1)["$both"] == {"active_trigger_count": 2}
+    later_counts = await active_room_thread_trigger_counts(room_id, state, config, paths, _NOW + 1)
+    assert later_counts == {"$both": 2, "$callback": 1}
 
 
-def test_room_thread_facts_does_not_create_missing_trigger_stores(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_active_trigger_counts_do_not_create_missing_stores(tmp_path: Path) -> None:
     """Neither a primary read nor one without control state initializes any trigger files or locks."""
     paths = schedule_runtime_paths(tmp_path)
     root = paths.control_state_root
     assert root is not None
     room_id = "!test:server"
     state = nio.RoomGetStateResponse(events=[], room_id=room_id)
+    config = Config()
 
-    assert room_thread_facts(room_id, state, paths, set(), _NOW) == {}
-    assert room_thread_facts(room_id, state, replace(paths, control_state_root=None), set(), _NOW) == {}
+    assert await active_room_thread_trigger_counts(room_id, state, config, paths, _NOW) == {}
+    worker_paths = replace(paths, control_state_root=None)
+    assert await active_room_thread_trigger_counts(room_id, state, config, worker_paths, _NOW) == {}
     assert not reactive_trigger_db_path(root).exists()
     assert not (root / "external_triggers").exists()
 
     # Even an existing directory must not acquire a lock file if records are absent.
     (root / "external_triggers").mkdir(parents=True)
-    assert room_thread_facts(room_id, state, paths, set(), _NOW) == {}
+    assert await active_room_thread_trigger_counts(room_id, state, config, paths, _NOW) == {}
     assert list((root / "external_triggers").iterdir()) == []
 
 
-def test_room_thread_facts_hides_private_registered_triggers_from_other_members(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_active_trigger_counts_hide_private_registered_triggers_from_other_members(tmp_path: Path) -> None:
     """Persisted and current source privacy both protect the trigger's workflow effect."""
     room_id, owner, other = "!test:server", "@user:server", "@other:server"
     state = nio.RoomGetStateResponse(events=[_member(owner), _member(other)], room_id=room_id)
@@ -283,23 +294,28 @@ def test_room_thread_facts_hides_private_registered_triggers_from_other_members(
             ),
         )
 
-    assert room_thread_facts(room_id, state, paths, set(), _NOW) == {}
-    owner_facts = room_thread_facts(room_id, state, paths, set(), _NOW, requester_ids={owner}, event_sources=registry)
-    other_facts = room_thread_facts(room_id, state, paths, set(), _NOW, requester_ids={other}, event_sources=registry)
-    assert owner_facts == {
-        f"${tid}": {"active_trigger_count": 1} for tid in ("public", "stored_private", "registry_private")
-    }
-    assert other_facts == {"$public": {"active_trigger_count": 1}}
-    assert thread_workflow(owner_facts["$stored_private"], now=_NOW, replying=False) == {"workflow": "later"}
-    assert thread_workflow(other_facts.get("$stored_private", {}), now=_NOW, replying=False) == {
-        "workflow": "needs_you",
-        "why": "your_turn",
-    }
+    assert await active_room_thread_trigger_counts(room_id, state, config, paths, _NOW) == {}
+    for viewer, visible, expected_label in (
+        (owner, ("$public", "$stored_private", "$registry_private"), {"workflow": "later"}),
+        (other, ("$public",), {"workflow": "needs_you", "why": "your_turn"}),
+    ):
+        counts = await active_room_thread_trigger_counts(
+            room_id,
+            state,
+            config,
+            paths,
+            _NOW,
+            requester_ids={viewer},
+            event_sources=registry,
+        )
+        assert counts == dict.fromkeys(visible, 1)
+        facts = room_thread_facts(room_id, state, paths, set(), _NOW, active_trigger_counts=counts)
+        assert thread_workflow(facts.get("$stored_private", {}), now=_NOW, replying=False) == expected_label
 
 
 @pytest.mark.asyncio
 async def test_paused_registered_trigger_is_not_counted_for_owner(tmp_path: Path) -> None:
-    """An owner-only access check uses room state, and an empty result must not fall back to the stores."""
+    """An owner-only access check uses the fetched room state and excludes the trigger from workflow facts."""
     room_id, owner, other = "!test:server", "@user:server", "@other:server"
     state = nio.RoomGetStateResponse(events=[_member(owner), _member(other)], room_id=room_id)
     paths = schedule_runtime_paths(tmp_path)
@@ -326,23 +342,12 @@ async def test_paused_registered_trigger_is_not_counted_for_owner(tmp_path: Path
     assert ctx.target_room_state is not None
     assert ctx.target_room_state.present_user_ids() == {owner, other}
     assert ctx.credentials_manager is not None
-    assert (
-        room_thread_facts(
-            room_id,
-            state,
-            paths,
-            set(),
-            _NOW,
-            requester_ids={owner},
-            event_sources=registry,
-            active_trigger_counts=counts,
-        )
-        == {}
-    )
+    assert room_thread_facts(room_id, state, paths, set(), _NOW, active_trigger_counts=counts) == {}
 
 
 @pytest.mark.parametrize("corrupt_store", ["reactive", "external"])
-def test_room_thread_facts_skips_a_corrupt_trigger_store(tmp_path: Path, corrupt_store: str) -> None:
+@pytest.mark.asyncio
+async def test_active_trigger_counts_skip_a_corrupt_store(tmp_path: Path, corrupt_store: str) -> None:
     """A broken store logs once without losing state facts or the healthy store's triggers."""
     paths = schedule_runtime_paths(tmp_path)
     root = paths.control_state_root
@@ -359,10 +364,12 @@ def test_room_thread_facts_skips_a_corrupt_trigger_store(tmp_path: Path, corrupt
     state = nio.RoomGetStateResponse(events=[_tag("$done", "resolved")], room_id=room_id)
 
     with capture_logs() as logs:
-        assert room_thread_facts(room_id, state, paths, set(), _NOW) == {
-            "$done": {"is_resolved": True},
-            "$healthy": {"active_trigger_count": 1},
-        }
+        counts = await active_room_thread_trigger_counts(room_id, state, Config(), paths, _NOW)
+    assert counts == {"$healthy": 1}
+    assert room_thread_facts(room_id, state, paths, set(), _NOW, active_trigger_counts=counts) == {
+        "$done": {"is_resolved": True},
+        "$healthy": {"active_trigger_count": 1},
+    }
     assert [(log["event"], log["log_level"]) for log in logs] == [
         (f"thread_workflow_{corrupt_store}_triggers_unreadable", "warning"),
     ]
