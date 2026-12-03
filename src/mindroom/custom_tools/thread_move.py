@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import html
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -43,12 +42,12 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.events import is_visible_tool_marker_line
 from mindroom.turn_restrictions import (
     TurnRestrictions,
+    authenticated_content_denials,
     turn_restrictions_extra_content,
-    turn_restrictions_from_trusted_content,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     import nio
 
@@ -111,11 +110,7 @@ def _plan_thread_copy(
         if isinstance(trace, dict) and trace.get("version") == 3:
             # No read put this trace's calls back in the text, so nothing vouches for where it puts them.
             del content[TOOL_TRACE_CONTENT_KEY]
-        original = (
-            turn_restrictions_from_trusted_content(message.content)
-            if sender_is_historically_managed(message.sender)
-            else None
-        )
+        original = authenticated_content_denials(message.sender, message.content, sender_is_historically_managed)
         restrictions = TurnRestrictions.combine((turn_restrictions, original))
         content.update(turn_restrictions_extra_content(restrictions, derived=True))
         named = message.sender == mover_id
@@ -316,13 +311,10 @@ async def _copy_tags(
     copied: list[str] = []
     for tag, record in sorted(records.items()):
         source = record.state_event or {}
-        sender, content = source.get("sender"), source.get("content")
-        inherited = (
-            turn_restrictions_from_trusted_content(content)
-            if isinstance(sender, str)
-            and isinstance(content, Mapping)
-            and is_historical_managed_entity_id(sender, context.current_config, context.runtime_paths)
-            else None
+        inherited = authenticated_content_denials(
+            source.get("sender"),
+            source.get("content"),
+            lambda sender: is_historical_managed_entity_id(sender, context.current_config, context.runtime_paths),
         )
         try:
             await set_thread_tag(

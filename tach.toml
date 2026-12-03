@@ -5293,7 +5293,6 @@ depends_on = [
     "mindroom.matrix.identity",
     "mindroom.matrix.invited_rooms_store",
     "mindroom.hooks.state",
-    "mindroom.turn_restrictions",
 ]
 
 [[modules]]

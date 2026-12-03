@@ -16,7 +16,7 @@ from weakref import WeakValueDictionary
 import nio
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator
 
-from mindroom.constants import THREAD_TAGS_EVENT_TYPE
+from mindroom.constants import THREAD_TAGS_EVENT_TYPE, TURN_RESTRICTIONS_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.joined_members import read_joined_members
 from mindroom.matrix.room_history_reads import enumerate_room_thread_root_ids, room_thread_mode_from_state_events
@@ -526,11 +526,16 @@ def _verified_state_contains_expected_tag(
     *,
     tag: str,
     expected_record: ThreadTagRecord,
+    turn_restrictions: TurnRestrictions,
 ) -> bool:
     """Require the verification read to preserve one exact tag payload."""
-    if verified_state is None:
+    actual_record = verified_state.tags.get(tag) if verified_state is not None else None
+    if actual_record is None or not _thread_tag_records_match(expected_record, actual_record):
         return False
-    return _thread_tag_records_match(expected_record, verified_state.tags.get(tag))
+    if (stamp := turn_restrictions.derived().to_dict()) is None:
+        return True
+    content = (actual_record.state_event or {}).get("content")
+    return isinstance(content, Mapping) and content.get(TURN_RESTRICTIONS_KEY) == stamp
 
 
 def _verified_remove_state_matches(
@@ -973,6 +978,7 @@ async def _set_thread_tag_under_lock(
             verified_state,
             tag=normalized_tag,
             expected_record=expected_record,
+            turn_restrictions=turn_restrictions,
         ):
             assert verified_state is not None
             return verified_state
@@ -1075,16 +1081,78 @@ async def remove_thread_tag(
         field_name="thread_root_id",
     )
     async with _thread_tag_mutation_lock(room_id, normalized_thread_root_id):
-        return await _remove_thread_tag_under_lock(
+        normalized_tag = normalize_tag_name(tag)
+
+        await _assert_thread_tags_write_allowed(
             client,
             room_id,
-            normalized_thread_root_id,
-            tag,
             requester_user_id=requester_user_id,
-            expected_record=expected_record,
-            tag_removal_tracker=tag_removal_tracker,
-            turn_restrictions=turn_restrictions,
         )
+
+        # The state right after our last accepted removal; once set, a failed read no longer undoes the removal.
+        removed_state: ThreadTagsState | None = None
+        for _ in range(_MAX_THREAD_TAG_WRITE_ATTEMPTS):
+            existing_state = await _get_thread_tags_after_removal(
+                client,
+                room_id,
+                normalized_thread_root_id,
+                normalized_tag,
+                removed_state,
+            )
+            if existing_state is None:
+                if removed_state is not None or expected_record is not None:
+                    return _empty_thread_tags_state(room_id, normalized_thread_root_id)
+                msg = f"No thread tags state exists for {normalized_thread_root_id} in {room_id}."
+                raise ThreadTagsError(msg)
+            current_record = existing_state.tags.get(normalized_tag)
+            if current_record is None:
+                # Gone after our removal, or before a conditional removal that then has nothing left to do.
+                if removed_state is not None or expected_record is not None:
+                    return existing_state
+                msg = f"Thread tag {normalized_tag!r} is not set for {normalized_thread_root_id} in {room_id}."
+                raise ThreadTagsError(msg)
+            if expected_record is None:
+                expected_record = current_record
+            elif not _thread_tag_records_match(expected_record, current_record):
+                # Someone wrote a new value for the tag; removing it would erase their write.
+                return existing_state
+
+            await _put_thread_tag_state(
+                client,
+                room_id,
+                normalized_thread_root_id,
+                normalized_tag,
+                None,
+                error_prefix="Failed to update thread tags state",
+                tag_removal_tracker=tag_removal_tracker,
+                turn_restrictions=turn_restrictions,
+            )
+            removed_state = existing_state.model_copy(
+                update={
+                    "tags": {name: record for name, record in existing_state.tags.items() if name != normalized_tag},
+                },
+            )
+
+            verified_state = await _get_thread_tags_after_removal(
+                client,
+                room_id,
+                normalized_thread_root_id,
+                normalized_tag,
+                removed_state,
+            )
+            if _verified_remove_state_matches(
+                verified_state,
+                removed_tag=normalized_tag,
+            ):
+                if verified_state is None:
+                    return _empty_thread_tags_state(room_id, normalized_thread_root_id)
+                return verified_state
+
+        msg = (
+            f"Failed to remove thread tag {normalized_tag!r} for {normalized_thread_root_id} in {room_id} "
+            f"after {_MAX_THREAD_TAG_WRITE_ATTEMPTS} concurrent-write attempts."
+        )
+        raise ThreadTagsError(msg)
 
 
 async def _get_thread_tags_after_removal(
@@ -1103,94 +1171,6 @@ async def _get_thread_tags_after_removal(
             raise
         logger.warning("Thread tag removal accepted but not verified", room_id=room_id, tag=tag)
         return removed_state
-
-
-async def _remove_thread_tag_under_lock(
-    client: nio.AsyncClient,
-    room_id: str,
-    thread_root_id: str,
-    tag: str,
-    *,
-    requester_user_id: str | None = None,
-    expected_record: ThreadTagRecord | None = None,
-    tag_removal_tracker: TagRemovalTracker | None = None,
-    turn_restrictions: TurnRestrictions = UNRESTRICTED,
-) -> ThreadTagsState:
-    """Remove one tag while the caller holds the thread mutation lock."""
-    normalized_thread_root_id = _require_non_empty_string(
-        thread_root_id,
-        field_name="thread_root_id",
-    )
-    normalized_tag = normalize_tag_name(tag)
-
-    await _assert_thread_tags_write_allowed(
-        client,
-        room_id,
-        requester_user_id=requester_user_id,
-    )
-
-    # The state right after our last accepted removal; once set, a failed read no longer undoes the removal.
-    removed_state: ThreadTagsState | None = None
-    for _ in range(_MAX_THREAD_TAG_WRITE_ATTEMPTS):
-        existing_state = await _get_thread_tags_after_removal(
-            client,
-            room_id,
-            normalized_thread_root_id,
-            normalized_tag,
-            removed_state,
-        )
-        if existing_state is None:
-            if removed_state is not None or expected_record is not None:
-                return _empty_thread_tags_state(room_id, normalized_thread_root_id)
-            msg = f"No thread tags state exists for {normalized_thread_root_id} in {room_id}."
-            raise ThreadTagsError(msg)
-        current_record = existing_state.tags.get(normalized_tag)
-        if current_record is None:
-            # Gone after our removal, or before a conditional removal that then has nothing left to do.
-            if removed_state is not None or expected_record is not None:
-                return existing_state
-            msg = f"Thread tag {normalized_tag!r} is not set for {normalized_thread_root_id} in {room_id}."
-            raise ThreadTagsError(msg)
-        if expected_record is None:
-            expected_record = current_record
-        elif not _thread_tag_records_match(expected_record, current_record):
-            # Someone wrote a new value for the tag; removing it would erase their write.
-            return existing_state
-
-        await _put_thread_tag_state(
-            client,
-            room_id,
-            normalized_thread_root_id,
-            normalized_tag,
-            None,
-            error_prefix="Failed to update thread tags state",
-            tag_removal_tracker=tag_removal_tracker,
-            turn_restrictions=turn_restrictions,
-        )
-        removed_state = existing_state.model_copy(
-            update={"tags": {name: record for name, record in existing_state.tags.items() if name != normalized_tag}},
-        )
-
-        verified_state = await _get_thread_tags_after_removal(
-            client,
-            room_id,
-            normalized_thread_root_id,
-            normalized_tag,
-            removed_state,
-        )
-        if _verified_remove_state_matches(
-            verified_state,
-            removed_tag=normalized_tag,
-        ):
-            if verified_state is None:
-                return _empty_thread_tags_state(room_id, normalized_thread_root_id)
-            return verified_state
-
-    msg = (
-        f"Failed to remove thread tag {normalized_tag!r} for {normalized_thread_root_id} in {room_id} "
-        f"after {_MAX_THREAD_TAG_WRITE_ATTEMPTS} concurrent-write attempts."
-    )
-    raise ThreadTagsError(msg)
 
 
 async def reopen_thread_if_resolved(

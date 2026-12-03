@@ -14,10 +14,22 @@ import nio
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
+from mindroom.hooks import (
+    EVENT_SCHEDULE_FIRED,
+    HookRegistry,
+    HookRegistryState,
+    ScheduleFiredContext,
+    build_hook_room_state_putter,
+    hook,
+)
+from mindroom.hooks.state import chain_hook_room_state_putters
 from mindroom.orchestration.entity_fleet import _FleetShutdown
 from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.reactive_triggers.service import ReactiveTriggerService
+from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.tasks import (
@@ -29,6 +41,8 @@ from mindroom.scheduling.tasks import (
     persist_scheduled_task_state,
     save_edited_scheduled_task,
 )
+from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
+from tests.bot_helpers import _hook_plugin
 from tests.conftest import install_bots, make_matrix_client_mock, orchestrator_runtime_paths
 from tests.identity_helpers import entity_ids
 from tests.scheduling_helpers import (
@@ -1058,6 +1072,63 @@ def _due_task_under_a_steward(
     content = {"task_id": TASK_ID, "workflow": _workflow().model_dump_json(), "status": "pending"}
     room._put("com.mindroom.scheduled.task", TASK_ID, {**content, "owner": ids["general"]}, ids["helper"])
     return room, _runtime(runtime_paths, config, bots), bots, ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [False, True], ids=["receipted", "refused"])
+async def test_schedule_fired_tag_removal_uses_only_the_scheduling_client(tmp_path: Path, *, refused: bool) -> None:
+    """The steward can store task status but cannot retry a fired hook's refused write."""
+    room, runtime, bots, ids = _due_task_under_a_steward(tmp_path)
+    writer, steward = bots["general"], bots["helper"]
+    writer.conversation_reader.latest_thread_event_id.return_value = "$latest"
+    config = runtime.config_provider()
+    config.triggers.reactive_enabled = True
+    store = ReactiveTriggerStore(runtime.runtime_paths)
+    tracker = ReactiveTriggerService(
+        runtime_paths=runtime.runtime_paths,
+        config_provider=runtime.config_provider,
+        bots=lambda: bots,
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    writer.orchestrator.reactive_triggers = tracker
+    writer.hook_context.room_state_putter.return_value = chain_hook_room_state_putters(
+        build_hook_room_state_putter(writer.client, tag_removal_tracker=tracker),
+        build_hook_room_state_putter(steward.client, tag_removal_tracker=tracker),
+    )
+    key = json.dumps(["$thread", "resolved"], separators=(",", ":"))
+    if refused:
+        writer.client.room_put_state.side_effect = None
+        writer.client.room_put_state.return_value = nio.RoomPutStateError(
+            message="forbidden",
+            status_code="M_FORBIDDEN",
+        )
+    writes: list[bool] = []
+
+    @hook(EVENT_SCHEDULE_FIRED)
+    async def remove_tag(ctx: ScheduleFiredContext) -> None:
+        writes.append(await ctx.put_room_state(ROOM_ID, THREAD_TAGS_EVENT_TYPE, key, {}))
+
+    runtime.hooks = HookRegistryState(HookRegistry.from_plugins([_hook_plugin("schedule", [remove_tag])])).lifetime()
+    with patch(
+        "mindroom.scheduling.executor.client_delivery.send_message_outcome",
+        new=AsyncMock(return_value=SimpleNamespace(event_id="$trigger")),
+    ):
+        runtime.start_new_task(TASK_ID, _workflow(), owner_id=ids["general"])
+        await asyncio.wait_for(runtime._runners[TASK_ID][1], timeout=2)
+
+    assert writes == [not refused]
+    assert all(
+        call.kwargs["event_type"] != THREAD_TAGS_EVENT_TYPE for call in steward.client.room_put_state.await_args_list
+    )
+    writer.client.room_put_state.assert_awaited_once_with(
+        room_id=ROOM_ID,
+        event_type=THREAD_TAGS_EVENT_TYPE,
+        state_key=key,
+        content={},
+    )
+    assert ((THREAD_TAGS_EVENT_TYPE, key) in room.events) is not refused
+    assert store.get_tag_removal_denials(f"${key}") == (None if refused else ())
 
 
 @pytest.mark.asyncio

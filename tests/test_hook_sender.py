@@ -154,9 +154,8 @@ def test_hooks_package_reexports_hook_message_sender() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lane", ["sender", "tool"])
 @pytest.mark.parametrize("policy", ["scoped", "null", "malformed"])
-async def test_unrestricted_hook_sender_normalizes_edit_denials(tmp_path: Path, lane: str, policy: str) -> None:
+async def test_unrestricted_hook_sender_normalizes_edit_denials(tmp_path: Path, policy: str) -> None:
     """A direct sender call stamps both views of an edit and never forwards the caller's PR scope."""
     config = _config(tmp_path)
     paths = runtime_paths_for(config)
@@ -167,20 +166,18 @@ async def test_unrestricted_hook_sender_normalizes_edit_denials(tmp_path: Path, 
     sender = build_hook_message_sender(client, config, paths, conversation_reader=reader)
     room_id = "!room:localhost"
     requester = "@user:localhost"
-    if lane == "tool":
-        tool_context = make_test_tool_runtime_context(
-            agent_name="code",
-            target=MessageTarget.resolve(room_id, "$thread", "$source"),
-            requester_id=requester,
-            client=client,
-            config=config,
-            runtime_paths=paths,
-            conversation_reader=reader,
-            relations=make_relation_lookup(),
-            hooks=HookBindings(message_sender=sender),
-        )
-        assert tool_context.hooks.message_sender is sender
-        sender = tool_context.hooks.message_sender
+    tool_context = make_test_tool_runtime_context(
+        agent_name="code",
+        target=MessageTarget.resolve(room_id, "$thread", "$source"),
+        requester_id=requester,
+        client=client,
+        config=config,
+        runtime_paths=paths,
+        conversation_reader=reader,
+        relations=make_relation_lookup(),
+        hooks=HookBindings(message_sender=sender),
+    )
+    assert tool_context.hooks.message_sender is sender
 
     scope = GitHubPRScope("source", requester, "code", room_id, "$thread", "1" * 64)
     scoped = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)

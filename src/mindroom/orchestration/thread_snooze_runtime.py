@@ -34,9 +34,8 @@ from mindroom.thread_tags import (
 from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, turn_restrictions_extra_content
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Iterator, Mapping
     from datetime import datetime
-    from typing import Any
 
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
@@ -203,8 +202,12 @@ class ThreadSnoozeRuntimeCoordinator:
             if bot.running and client is not None and room_id in client.rooms:
                 yield bot, client
 
-    async def _read_tag(self, room_id: str, thread_root_id: str, tag: str) -> dict[str, Any] | None:
-        """Read a thread tag through the first joined bot; None when it is absent or no bot is joined."""
+    async def _read_via_joined_bot[T](
+        self,
+        room_id: str,
+        thread_root_id: str,
+        read: Callable[[nio.AsyncClient, str, str], Awaitable[T | None]],
+    ) -> T | None:
         joined = next(self._joined_bots(room_id), None)
         if joined is None:
             # No running bot sees the room, so its snoozes are gone for us; the next bot to start or join reads its
@@ -212,9 +215,7 @@ class ThreadSnoozeRuntimeCoordinator:
             self._restored_rooms.discard(room_id)
             return None
         try:
-            return await get_thread_tag_content(joined[1], room_id, thread_root_id, tag)
-        except asyncio.CancelledError:
-            raise
+            return await read(joined[1], room_id, thread_root_id)
         except Exception as exc:
             logger.warning("thread_snooze_tag_unread", room_id=room_id, thread_root_id=thread_root_id, exc_info=True)
             raise SnoozeUnavailableError(str(exc)) from exc
@@ -227,20 +228,17 @@ class ThreadSnoozeRuntimeCoordinator:
 
     async def current_snooze(self, room_id: str, thread_root_id: str) -> Snooze | None:
         """Read current snooze from room state; the single-event endpoint returns content without its sender."""
-        joined = next(self._joined_bots(room_id), None)
-        if joined is None:
-            self._restored_rooms.discard(room_id)
-            return None
-        try:
-            state = await get_thread_tags(joined[1], room_id, thread_root_id)
-        except Exception as exc:
-            logger.warning("thread_snooze_tag_unread", room_id=room_id, thread_root_id=thread_root_id, exc_info=True)
-            raise SnoozeUnavailableError(str(exc)) from exc
+        state = await self._read_via_joined_bot(room_id, thread_root_id, get_thread_tags)
         return self._snooze_from_record(room_id, None if state is None else state.tags.get(SNOOZED_THREAD_TAG))
 
     async def is_resolved(self, room_id: str, thread_root_id: str) -> bool:
         """Return whether the thread carries the resolved tag."""
-        return await self._read_tag(room_id, thread_root_id, RESOLVED_THREAD_TAG) is not None
+        state = await self._read_via_joined_bot(
+            room_id,
+            thread_root_id,
+            lambda client, room, root: get_thread_tag_content(client, room, root, RESOLVED_THREAD_TAG),
+        )
+        return state is not None
 
     async def clear(self, snooze: Snooze) -> SnoozeClear:
         """Remove this exact snooze through the first joined bot allowed to, leaving any replacement.

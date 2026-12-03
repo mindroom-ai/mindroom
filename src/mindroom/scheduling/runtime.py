@@ -527,7 +527,7 @@ class _TaskRunner:
                 self.runtime.hooks,
                 self.task_id,
                 bot.hook_context.matrix_admin(),
-                room_state_putter=bot.hook_context.room_state_putter(),
+                tag_removal_tracker=bot.orchestrator.reactive_triggers,
                 occurrence=occurrence,
                 owner_stopped=lambda: bot in self.runtime._fenced,
             )

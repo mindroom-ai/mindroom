@@ -16,7 +16,7 @@ from mindroom.constants import NON_TURN_META_NOTICE_CONTENT_KEYS, THREAD_SUMMARY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_reads import complete_thread_history
 from mindroom.requester_identity import is_historical_managed_entity_id, is_human_requester_id
-from mindroom.turn_restrictions import UNRESTRICTED, turn_restrictions_from_trusted_content
+from mindroom.turn_restrictions import UNRESTRICTED, authenticated_content_denials
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
@@ -139,12 +139,12 @@ class SummaryState:
                 newest_decision = order
                 pinned = recorded
         turn_restrictions = UNRESTRICTED
-        if (
-            winning_notice is not None
-            and is_historical_managed is not None
-            and is_historical_managed(winning_notice.sender)
-        ):
-            turn_restrictions = turn_restrictions_from_trusted_content(winning_notice.content).derived()
+        if winning_notice is not None and is_historical_managed is not None:
+            turn_restrictions = authenticated_content_denials(
+                winning_notice.sender,
+                winning_notice.content,
+                is_historical_managed,
+            )
         return cls(
             ordinary_messages=tuple(ordinary),
             last_summary_count=last_summary_count,

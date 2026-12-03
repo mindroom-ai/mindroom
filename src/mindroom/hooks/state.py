@@ -6,14 +6,13 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.constants import SCHEDULED_TASK_EVENT_TYPE, THREAD_TAGS_EVENT_TYPE, TURN_RESTRICTIONS_KEY
+from mindroom.constants import SCHEDULED_TASK_EVENT_TYPE, THREAD_TAGS_EVENT_TYPE
 from mindroom.logging_config import get_logger
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
     UNRESTRICTED,
     TurnRestrictions,
-    parse_turn_restrictions,
-    turn_restrictions_extra_content,
+    restamp_derived_turn_restrictions,
 )
 
 if TYPE_CHECKING:
@@ -25,12 +24,6 @@ if TYPE_CHECKING:
     from mindroom.thread_tags import TagRemovalTracker
 
     from .types import HookRoomStatePutter, HookRoomStateQuerier
-
-
-logger = get_logger(__name__)
-
-
-if TYPE_CHECKING:
 
     class HookRoomStateTransport(Protocol):
         """Internal state writer that receives the policy for an empty tag tombstone separately."""
@@ -49,6 +42,9 @@ if TYPE_CHECKING:
             ...
 
 
+logger = get_logger(__name__)
+
+
 @dataclass(frozen=True, slots=True)
 class BoundHookRoomStatePutter:
     """Expose the plugin putter signature over a policy-aware room state transport."""
@@ -62,17 +58,7 @@ class BoundHookRoomStatePutter:
             logger.warning("Restricted hook cannot write scheduled task state", room_id=room_id)
             return False
         if event_type == THREAD_TAGS_EVENT_TYPE and content:
-            supplied = (
-                parse_turn_restrictions(content[TURN_RESTRICTIONS_KEY]) if TURN_RESTRICTIONS_KEY in content else None
-            )
-            content = dict(content)
-            content.pop(TURN_RESTRICTIONS_KEY, None)
-            content.update(
-                turn_restrictions_extra_content(
-                    TurnRestrictions.combine((self.restrictions, supplied)),
-                    derived=True,
-                ),
-            )
+            (content,) = restamp_derived_turn_restrictions(self.restrictions, content)
         return await self.transport(room_id, event_type, state_key, content, turn_restrictions=self.restrictions)
 
 

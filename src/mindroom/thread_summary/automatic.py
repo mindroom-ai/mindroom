@@ -62,7 +62,7 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     set_thread_tags_if_empty,
 )
-from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, turn_restrictions_from_trusted_content
+from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, authenticated_content_denials
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Sequence
@@ -842,9 +842,8 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
 
         # Both passes post, even when keeping the title, to record the new count or finalize initial enrichment.
         message_restrictions = TurnRestrictions.combine(
-            turn_restrictions_from_trusted_content(message.content)
+            authenticated_content_denials(message.sender, message.content, is_historical_managed)
             for message in state.ordinary_messages
-            if is_historical_managed(message.sender)
         )
         finalized = await _deliver_generated_summary(
             client,

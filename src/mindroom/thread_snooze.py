@@ -17,7 +17,7 @@ from mindroom.thread_tags import (
     parse_thread_tag_state_key,
     snooze_until,
 )
-from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, turn_restrictions_from_trusted_content
+from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, authenticated_content_denials
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -101,11 +101,7 @@ def snooze_from_state_event(
         until=until,
         note=record.note,
         mention=mention,
-        turn_restrictions=(
-            turn_restrictions_from_trusted_content(content).derived()
-            if isinstance(sender, str) and (is_managed_sender or is_mindroom_account)(sender)
-            else UNRESTRICTED
-        ),
+        turn_restrictions=authenticated_content_denials(sender, content, is_managed_sender or is_mindroom_account),
         sender=sender if isinstance(sender, str) else None,
     )
 

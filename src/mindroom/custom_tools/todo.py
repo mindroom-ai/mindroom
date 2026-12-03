@@ -646,6 +646,11 @@ def _current_scope() -> tuple[Path, str, str, str]:
     return todos_path(state_root(ctx.runtime_paths), ctx.room_id, thread_id), ctx.room_id, thread_id, ctx.agent_name
 
 
+def _requester_and_denials() -> tuple[str, TurnRestrictions]:
+    ctx = _runtime_context()
+    return ctx.requester_id, ctx.turn_restrictions.derived()
+
+
 def _configured_agent_names() -> set[str]:
     return set(_runtime_context().current_config.agents)
 
@@ -881,9 +886,7 @@ class TodoTools(Toolkit):
         assignee_error = _assignee_error(assigned_agent, _configured_agent_names())
         if assignee_error is not None:
             return assignee_error
-        ctx = _runtime_context()
-        requester_id = ctx.requester_id
-        turn_restrictions = ctx.turn_restrictions.derived()
+        requester_id, turn_restrictions = _requester_and_denials()
 
         def create_plan(data: dict[str, Any]) -> list[dict[str, Any]]:
             _ensure_thread_state(data, room_id, thread_id)
@@ -949,9 +952,7 @@ class TodoTools(Toolkit):
         assignee_error = _assignee_error(resolved_agent, _configured_agent_names())
         if assignee_error is not None:
             return assignee_error
-        ctx = _runtime_context()
-        requester_id = ctx.requester_id
-        turn_restrictions = ctx.turn_restrictions.derived()
+        requester_id, turn_restrictions = _requester_and_denials()
 
         def create_item(data: dict[str, Any]) -> dict[str, Any] | NoWriteResult:
             _ensure_thread_state(data, room_id, thread_id)
@@ -1073,9 +1074,7 @@ class TodoTools(Toolkit):
             return "Title cannot be empty."
         if not path.exists():
             return f"Todo `{todo_id}` not found."
-        ctx = _runtime_context()
-        requester_id = ctx.requester_id
-        turn_restrictions = ctx.turn_restrictions.derived()
+        requester_id, turn_restrictions = _requester_and_denials()
 
         def do_update(data: dict[str, Any]) -> str | NoWriteResult:  # noqa: C901, PLR0911, PLR0912
             _ensure_thread_state(data, room_id, thread_id)
@@ -1181,9 +1180,7 @@ class TodoTools(Toolkit):
             assignee_error = _assignee_error(assignee, configured_agents)
             if assignee_error is not None:
                 return assignee_error
-        ctx = _runtime_context()
-        requester_id = ctx.requester_id
-        turn_restrictions = ctx.turn_restrictions.derived()
+        requester_id, turn_restrictions = _requester_and_denials()
 
         def apply_template(data: dict[str, Any]) -> list[dict[str, Any]]:
             _ensure_thread_state(data, room_id, thread_id)

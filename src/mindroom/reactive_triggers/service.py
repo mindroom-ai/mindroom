@@ -608,12 +608,13 @@ class ReactiveTriggerService:
         observed = _extract_thread_tag_observation(source, config, self.runtime_paths)
         if observed is None:
             return
-        thread_root_id, tag, tag_present, state_event_id, _, _ = observed
-        dedupe_key = (room_id, state_event_id, thread_root_id, tag, tag_present) if state_event_id is not None else None
+        key = (observed.thread_root_id, observed.tag)
+        state_event_id = observed.event_id
+        dedupe_key = (room_id, state_event_id, *key, observed.present) if state_event_id is not None else None
         if self._seen_state_event(dedupe_key):
             return
         if (live_keys := self._live_during_restore.get(room_id)) is not None:
-            live_keys.add((thread_root_id, tag))
+            live_keys.add(key)
 
         async with self._tag_observe_lock(room_id):
             if self._seen_state_event(dedupe_key):
@@ -669,13 +670,15 @@ class ReactiveTriggerService:
         async with self._tag_observe_lock(room_id):
             yield partial(self._record_tag_removal, room_id=room_id, restrictions=restrictions)
 
-    def _tag_removal_capabilities(
+    def _tag_observation_denials(
         self,
-        event_id: str | None,
-        actor: str | None,
+        observed: _ThreadTagObservation,
         config: Config,
     ) -> tuple[str, ...] | None:
-        """Return removal denials, or None when the observation may only reconcile state."""
+        """Return the observation's denials, or None when it may only reconcile state."""
+        if observed.present:
+            return observed.denied_capabilities
+        event_id, actor = observed.event_id, observed.actor
         # A snapshot can omit the tombstone, leaving no sender to authenticate.
         if actor is None:
             return None
@@ -700,26 +703,20 @@ class ReactiveTriggerService:
         config: Config,
     ) -> bool:
         """Reconcile a tag observation, returning whether any enabled rule enqueued a firing."""
-        thread_root_id, tag, tag_present, state_event_id, actor, added_denials = observed
-        denials = added_denials if tag_present else self._tag_removal_capabilities(state_event_id, actor, config)
+        denials = self._tag_observation_denials(observed, config)
         now = time.time()
         enqueued = False
         for rule in self._enabled_thread_tag_rules_for_room_sync(room_id, now=now):
             assert isinstance(rule.source, ThreadTagSourceSpec)
-            if rule.source.thread_id != thread_root_id or rule.source.tag.lower() != tag:
+            if rule.source.thread_id != observed.thread_root_id or rule.source.tag.lower() != observed.tag:
                 continue
             enqueued |= self._handle_thread_tag_observation_for_rule(
                 rule=rule,
                 room_id=room_id,
-                thread_root_id=thread_root_id,
-                tag=tag,
-                tag_present=tag_present,
-                state_event_id=state_event_id,
-                actor=actor,
-                denied_capabilities=denials or (),
+                observed=observed,
+                denied_capabilities=denials,
                 now=now,
-                allow_enqueue=denials is not None
-                and is_human_requester_id(rule.owner_user_id, config, self.runtime_paths),
+                config=config,
             )
         return enqueued
 
@@ -728,19 +725,17 @@ class ReactiveTriggerService:
         *,
         rule: ReactiveTriggerRecord,
         room_id: str,
-        thread_root_id: str,
-        tag: str,
-        tag_present: bool,
-        state_event_id: str | None,
-        actor: str | None,
-        denied_capabilities: tuple[str, ...],
+        observed: _ThreadTagObservation,
+        denied_capabilities: tuple[str, ...] | None,
         now: float,
-        allow_enqueue: bool = True,
+        config: Config,
+        joined_members: frozenset[str] | None = None,
     ) -> bool:
         """Apply transition logic for one rule, returning whether its checkpoint update enqueued a firing."""
         assert self._store is not None
         assert isinstance(rule.source, ThreadTagSourceSpec)
 
+        tag_present, state_event_id = observed.present, observed.event_id
         checkpoint = self._store.get_thread_checkpoint(rule.trigger_id)
         if (
             checkpoint is not None
@@ -749,17 +744,22 @@ class ReactiveTriggerService:
         ):
             return False
 
-        matches_transition = (
-            allow_enqueue
+        event: TriggerEvent | None = None
+        if (
+            denied_capabilities is not None
+            and is_human_requester_id(rule.owner_user_id, config, self.runtime_paths)
+            and (
+                joined_members is None
+                or _owner_joined_in_members(joined_members, rule.owner_user_id, config, self.runtime_paths)
+            )
             and checkpoint is not None
             and checkpoint.tag_present != tag_present
             and (
                 (rule.source.transition == "added" and tag_present)
                 or (rule.source.transition == "removed" and not tag_present)
             )
-        )
-        event: TriggerEvent | None = None
-        if matches_transition:
+        ):
+            thread_root_id, tag = observed.thread_root_id, observed.tag
             event = TriggerEvent(
                 source_type="thread_tag",
                 source_id=room_id,
@@ -769,7 +769,7 @@ class ReactiveTriggerService:
                 timestamp=now,
                 room_id=room_id,
                 thread_id=thread_root_id,
-                actor=actor,
+                actor=observed.actor,
                 denied_capabilities=denied_capabilities,
                 data={
                     "room_id": room_id,
@@ -866,33 +866,14 @@ class ReactiveTriggerService:
             if key in live_keys:
                 continue
             observed = snapshot_tags.get(key, _ThreadTagObservation(*key, False, None, None, ()))
-            _, _, tag_present, state_event_id, actor, added_denials = observed
-            denials = added_denials if tag_present else self._tag_removal_capabilities(state_event_id, actor, config)
-            allow_enqueue = (
-                denials is not None
-                and is_human_requester_id(
-                    rule.owner_user_id,
-                    config,
-                    self.runtime_paths,
-                )
-                and _owner_joined_in_members(
-                    joined_members,
-                    rule.owner_user_id,
-                    config,
-                    self.runtime_paths,
-                )
-            )
             enqueued |= self._handle_thread_tag_observation_for_rule(
                 rule=rule,
                 room_id=room_id,
-                thread_root_id=rule.source.thread_id,
-                tag=key[1],
-                tag_present=tag_present,
-                state_event_id=state_event_id,
-                actor=actor,
-                denied_capabilities=denials or (),
+                observed=observed,
+                denied_capabilities=self._tag_observation_denials(observed, config),
                 now=reconcile_now,
-                allow_enqueue=allow_enqueue,
+                config=config,
+                joined_members=joined_members,
             )
         return enqueued
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import regex
@@ -11,7 +12,7 @@ from mindroom.constants import SOURCE_KIND_KEY
 from mindroom.dispatch_source import EXTERNAL_TRIGGER_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.logging_config import get_logger
 from mindroom.requester_identity import equivalent_requester_ids, is_historical_managed_entity_id
-from mindroom.turn_restrictions import turn_restrictions_from_trusted_content
+from mindroom.turn_restrictions import authenticated_content_denials
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
@@ -46,9 +47,8 @@ def observed_room_message_denials(
     runtime_paths: RuntimePaths,
 ) -> tuple[str, ...]:
     """Current and former managed senders can pass along denials; a wake-up never inherits their scope."""
-    if not is_historical_managed_entity_id(sender, config, runtime_paths):
-        return ()
-    return tuple(sorted(turn_restrictions_from_trusted_content(content).denied))
+    is_managed = partial(is_historical_managed_entity_id, config=config, runtime_paths=runtime_paths)
+    return tuple(sorted(authenticated_content_denials(sender, content, is_managed).denied))
 
 
 def matches_room_message(

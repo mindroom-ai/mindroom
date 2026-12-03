@@ -9,7 +9,6 @@ from mindroom.constants import (
     EXACT_MENTIONS_KEY,
     HOOK_SOURCE_KEY,
     SOURCE_KIND_KEY,
-    TURN_RESTRICTIONS_KEY,
     WAKE_MENTIONED_KEY,
 )
 from mindroom.dispatch_source import HOOK_DISPATCH_SOURCE_KIND, HOOK_SOURCE_KIND
@@ -17,8 +16,7 @@ from mindroom.hooks.types import HookMessageSender  # noqa: TC001
 from mindroom.turn_restrictions import (
     UNRESTRICTED,
     TurnRestrictions,
-    parse_turn_restrictions,
-    turn_restrictions_extra_content,
+    restamp_derived_turn_restrictions,
 )
 
 if TYPE_CHECKING:
@@ -35,23 +33,14 @@ def _hook_message_content(
     restrictions: TurnRestrictions,
 ) -> dict[str, Any] | None:
     """Stamp both views of an edit without modifying either caller-owned mapping."""
-    content = dict(extra_content or {})
-    inner = content.get("m.new_content")
-    supplied = (
-        parse_turn_restrictions(part[TURN_RESTRICTIONS_KEY])
-        for part in (content, inner)
-        if isinstance(part, dict) and TURN_RESTRICTIONS_KEY in part
-    )
-    restrictions = TurnRestrictions.combine((restrictions, *supplied))
-    stamp = turn_restrictions_extra_content(restrictions, derived=True)
-    content.pop(TURN_RESTRICTIONS_KEY, None)
-    content.update(stamp)
+    original = extra_content or {}
+    inner = original.get("m.new_content")
     if isinstance(inner, dict):
-        copied = dict(inner)
-        copied.pop(TURN_RESTRICTIONS_KEY, None)
-        copied.update(stamp)
-        content["m.new_content"] = copied
-    return None if extra_content is None and not content else content
+        content, replacement = restamp_derived_turn_restrictions(restrictions, original, inner)
+        content["m.new_content"] = replacement
+        return content
+    (content,) = restamp_derived_turn_restrictions(restrictions, original)
+    return content if extra_content is not None or content else None
 
 
 @dataclass(frozen=True, slots=True)

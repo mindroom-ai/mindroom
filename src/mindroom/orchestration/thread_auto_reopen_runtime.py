@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from mindroom.logging_config import get_logger
 from mindroom.requester_identity import is_historical_managed_entity_id, is_persisted_managed_entity_id
@@ -18,7 +18,7 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     remove_thread_tag,
 )
-from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, turn_restrictions_from_trusted_content
+from mindroom.turn_restrictions import TurnRestrictions, authenticated_content_denials
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -84,12 +84,10 @@ class ThreadAutoReopenCoordinator:
         self._seen_events[event_key] = None
 
         # The qualifier validates sender and content. Historical provenance can only add denials, not qualify replies.
-        sender = cast("str", source["sender"])
-        content = cast("Mapping[str, object]", source["content"])
-        restrictions = (
-            turn_restrictions_from_trusted_content(content).derived()
-            if is_historical_managed_entity_id(sender, self.config_provider(), self.runtime_paths)
-            else UNRESTRICTED
+        restrictions = authenticated_content_denials(
+            source["sender"],
+            source["content"],
+            lambda sender: is_historical_managed_entity_id(sender, self.config_provider(), self.runtime_paths),
         )
         key = (room_id, root)
         pending = self._pending_replies.setdefault(key, {})

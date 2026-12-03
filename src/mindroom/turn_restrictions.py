@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING
 
 from mindroom.constants import HOOK_SOURCE_KEY, TURN_RESTRICTIONS_KEY
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable
     from sqlite3 import Row
 
 __all__ = [
@@ -24,12 +25,14 @@ __all__ = [
     "UNRESTRICTED",
     "GitHubPRScope",
     "TurnRestrictions",
+    "authenticated_content_denials",
     "decode_stored_turn_restrictions",
     "default_capability_denial_message",
     "encode_stored_turn_restrictions",
     "from_legacy_hook_source",
     "github_allowed_repos_digest",
     "parse_turn_restrictions",
+    "restamp_derived_turn_restrictions",
     "turn_restrictions_extra_content",
     "turn_restrictions_from_trusted_content",
 ]
@@ -218,3 +221,26 @@ def turn_restrictions_from_trusted_content(trusted_content: Mapping[str, object]
     if TURN_RESTRICTIONS_KEY in trusted_content:
         return parse_turn_restrictions(trusted_content[TURN_RESTRICTIONS_KEY])
     return from_legacy_hook_source(trusted_content.get(HOOK_SOURCE_KEY))
+
+
+def authenticated_content_denials(
+    sender: object,
+    content: object,
+    is_managed_sender: Callable[[str], bool],
+) -> TurnRestrictions:
+    """Read only denials from content vouched for by a managed sender."""
+    if isinstance(sender, str) and isinstance(content, Mapping) and is_managed_sender(sender):
+        return turn_restrictions_from_trusted_content(content).derived()
+    return UNRESTRICTED
+
+
+def restamp_derived_turn_restrictions(
+    restrictions: TurnRestrictions,
+    *contents: Mapping[str, object],
+) -> list[dict[str, object]]:
+    """Copy related payloads, stamping their combined derived denials on every copy."""
+    supplied = (
+        parse_turn_restrictions(part[TURN_RESTRICTIONS_KEY]) for part in contents if TURN_RESTRICTIONS_KEY in part
+    )
+    stamp = turn_restrictions_extra_content(TurnRestrictions.combine((restrictions, *supplied)), derived=True)
+    return [{key: value for key, value in part.items() if key != TURN_RESTRICTIONS_KEY} | stamp for part in contents]

@@ -890,6 +890,39 @@ async def test_set_thread_tag_raises_on_write_error() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [None, {"denied": ["other:write"]}], ids=["missing", "different"])
+async def test_set_thread_tag_rejects_a_write_whose_restriction_stamp_was_replaced(replacement: object) -> None:
+    """A concurrent writer cannot satisfy verification by copying just the public tag fields."""
+    client = AsyncMock()
+    client.user_id = "@mindroom_general:localhost"
+    requester = "@alice:localhost"
+    client.joined_members.return_value = _joined_members_response(client.user_id, requester)
+    client.room_get_state_event.return_value = _power_levels_response(users={client.user_id: 50, requester: 50})
+    client.room_put_state.return_value = nio.RoomPutStateResponse("$accepted", "!room:localhost")
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+
+    async def readback(_room_id: str) -> nio.RoomGetStateResponse:
+        written = client.room_put_state.await_args.kwargs
+        content = dict(written["content"])
+        assert content.pop(TURN_RESTRICTIONS_KEY) == restrictions.to_dict()
+        if replacement is not None:
+            content[TURN_RESTRICTIONS_KEY] = replacement
+        return _thread_tags_room_state_from_current({written["state_key"]: content})
+
+    client.room_get_state.side_effect = readback
+    with pytest.raises(ThreadTagsError, match=r"Failed to preserve thread tag.*after 3 concurrent-write attempts"):
+        await set_thread_tag(
+            client,
+            "!room:localhost",
+            "$thread-root:localhost",
+            "resolved",
+            set_by=requester,
+            turn_restrictions=restrictions,
+        )
+    assert client.room_put_state.await_count == 3
+
+
+@pytest.mark.asyncio
 async def test_set_thread_tag_keeps_a_concurrently_added_sibling_without_retrying() -> None:
     """A concurrently added sibling tag should survive without forcing a retry."""
     client = AsyncMock()
