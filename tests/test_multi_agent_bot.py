@@ -38,7 +38,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.turn_record import TurnRecord
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.turn_restrictions import MALFORMED_TURN_RESTRICTIONS, TurnRestrictions
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import (
     AgentBotTestBase,
@@ -1031,7 +1031,7 @@ class TestAgentBot(AgentBotTestBase):
         assert await send(target.room_id, "* edit", "$thread", "plugin:event", {"m.new_content": inner}) == "$edit"
         sent = sender.await_args.args[4]
         assert sent[TURN_RESTRICTIONS_KEY] == {
-            "denied": [AUTOMATION_WRITE_CAPABILITY, "plugin:write", SLACK_WRITE_CAPABILITY],
+            "denied": sorted(MALFORMED_TURN_RESTRICTIONS.denied | {"plugin:write"}),
         }
         assert sent["m.new_content"][TURN_RESTRICTIONS_KEY] == sent[TURN_RESTRICTIONS_KEY]
         assert inner[TURN_RESTRICTIONS_KEY] is None

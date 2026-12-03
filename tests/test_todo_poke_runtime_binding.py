@@ -51,7 +51,12 @@ from mindroom.scheduling.tasks import ScheduledWorkflow
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, SNOOZED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE
 from mindroom.turn_policy import TurnPolicy
 from mindroom.turn_record import TurnRecord
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    UNATTENDED_TURN_RESTRICTIONS,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.authorization_helpers import make_test_turn_policy_deps
 from tests.conftest import bind_runtime_paths, make_conversation_reader_mock, runtime_paths_for, test_runtime_paths
 from tests.identity_helpers import entity_ids
@@ -537,9 +542,10 @@ async def test_poke_applies_assignee_access_policy_to_human_requester(tmp_path: 
     ]
     assert [content[TODO_POKE_CONTENT_KEY] for content in sent_contents] == [poke_metadata] * 3
     assert all(content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]} for content in sent_contents)
+    ingress_restrictions = TurnRestrictions.combine((turn_restrictions.derived(), UNATTENDED_TURN_RESTRICTIONS))
     authorized_facts = validator.classify(authorized_event, room_id=room.room_id)
     assert authorized_facts.lane_requester_id == "@alice:localhost"
-    assert authorized_facts.restrictions == turn_restrictions.derived()
+    assert authorized_facts.restrictions == ingress_restrictions
     assert await validator.precheck_event(room, authorized_event, authorized_facts)
     # A human who may not address the assignee gets no turn from the poke.
     assert not await validator.precheck_event(
@@ -549,7 +555,7 @@ async def test_poke_applies_assignee_access_policy_to_human_requester(tmp_path: 
     )
     internal_facts = validator.classify(internal_event, room_id=room.room_id)
     assert internal_facts.lane_requester_id == secret_id
-    assert internal_facts.restrictions == turn_restrictions.derived()
+    assert internal_facts.restrictions == ingress_restrictions
     assert await validator.precheck_event(room, internal_event, internal_facts)
     turn_store.record_turn.assert_awaited_once_with(
         TurnRecord.create([unauthorized_event.event_id]),

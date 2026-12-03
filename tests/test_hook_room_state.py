@@ -30,7 +30,7 @@ from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
 from mindroom.logging_config import get_logger
 from mindroom.reactive_triggers.service import ReactiveTriggerService
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, MALFORMED_TURN_RESTRICTIONS, TurnRestrictions
 from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
@@ -445,7 +445,7 @@ async def test_restricted_hook_tag_and_schedule_writes(tmp_path: Path, surface: 
     content = {"set_by": "@person:localhost", TURN_RESTRICTIONS_KEY: None}
     assert await put(room_id, THREAD_TAGS_EVENT_TYPE, state_key, content)
     assert client.room_put_state.await_args.args[2][TURN_RESTRICTIONS_KEY] == {
-        "denied": [AUTOMATION_WRITE_CAPABILITY, "plugin:write", SLACK_WRITE_CAPABILITY],
+        "denied": sorted(MALFORMED_TURN_RESTRICTIONS.denied | {"plugin:write"}),
     }
     assert content[TURN_RESTRICTIONS_KEY] is None
 

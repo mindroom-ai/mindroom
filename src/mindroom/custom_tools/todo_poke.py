@@ -649,13 +649,13 @@ def _item_matches_scope(
     scope: _TodoPokeScope,
     classify_requester: Callable[[str, str, str], TodoPokeRequesterKind],
 ) -> bool:
+    requester = item.requester_id
     kind = TodoPokeRequesterKind.INTERNAL if scope.requester_id is None else TodoPokeRequesterKind.HUMAN
-    return any(
-        agent == scope.assigned_agent
+    return (
+        item.assigned_agent == scope.assigned_agent
         and requester is not None
         and (scope.requester_id is None or requester == scope.requester_id)
-        and classify_requester(requester, agent, scope.room_id) is kind
-        for agent, requester in ((item.assigned_agent, item.requester_id), *item.former_scopes)
+        and classify_requester(requester, item.assigned_agent, scope.room_id) is kind
     )
 
 
@@ -679,7 +679,7 @@ def _poke_delivery_scope(
     try:
         restrictions = TurnRestrictions.combine(chain((scope.turn_restrictions,), changed_policies))
     except TodoPokeDeliveryUnavailableError:
-        # Retry once historical requesters can be classified, rather than guessing which denials apply.
+        # Retry once requesters can be classified, rather than guessing which denials apply.
         return None
     return replace(scope, turn_restrictions=restrictions)
 

@@ -38,7 +38,12 @@ from mindroom.contacts.store import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import ensure_managed_room_power_levels, get_room_membership, invite_to_room
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    UNATTENDED_TURN_RESTRICTIONS,
+    TurnRestrictions,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -50,7 +55,9 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 # The invite carries no remote turn policy. Apply local ingress denials to the reason it brings here.
-_INBOUND_REQUEST_RESTRICTIONS = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
+_INBOUND_REQUEST_RESTRICTIONS = TurnRestrictions.combine(
+    (TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY})), UNATTENDED_TURN_RESTRICTIONS),
+)
 
 
 def is_contact_invite(config: Config, runtime_paths: RuntimePaths, agent_name: str, inviter: str) -> bool:

@@ -53,6 +53,7 @@ from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
     MALFORMED_TURN_RESTRICTIONS,
     SCRIPT_CHECK_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
 )
@@ -280,7 +281,14 @@ def test_retired_bot_ingress_keeps_denials_but_not_requester_authority(tmp_path:
     event = _text(sender, "restricted", **content)
     current = validator.classify(event, room_id=room_id)
     assert current.run_requester_id == requester
-    assert current.restrictions == restrictions
+    if source_kind == REACTIVE_TRIGGER_SOURCE_KIND:
+        assert current.automation_origin == source_kind
+        assert current.restrictions == replace(
+            restrictions,
+            denied=restrictions.denied | {SCRIPT_CHECK_WRITE_CAPABILITY},
+        )
+    else:
+        assert current.restrictions == restrictions
 
     del validator.deps.runtime.config.agents["research"]
     retired = validator.classify(event, room_id=room_id)

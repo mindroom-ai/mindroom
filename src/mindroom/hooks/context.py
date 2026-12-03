@@ -463,6 +463,8 @@ class HookContext:
 
     def __post_init__(self) -> None:
         """Bind authorization to the exposed callables as well as the convenience methods."""
+        if self.message_sender is None and self.room_state_putter is None and self.matrix_admin is None:
+            return
         restrictions = _turn_restrictions_for_hook_send(self)
         if restrictions.is_restricted:
             self.message_sender, self.room_state_putter, self.matrix_admin = _bind_hook_capabilities(

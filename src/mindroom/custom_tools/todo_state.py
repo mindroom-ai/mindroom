@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
-from mindroom.turn_restrictions import UNRESTRICTED, parse_present_turn_restrictions
+from mindroom.turn_restrictions import UNRESTRICTED, parse_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -52,24 +52,13 @@ class TodoItemSnapshot:
     requester_id: str | None
     updated_at: datetime
     turn_restrictions: TurnRestrictions = UNRESTRICTED
-    former_scopes: tuple[tuple[str, str], ...] = ()
-
-
-def read_todo_former_scopes(item: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
-    """Read valid historical assignee/requester pairs used only for denial inheritance."""
-    scopes: list[tuple[str, str]] = []
-    raw = item.get("former_scopes")
-    if isinstance(raw, list):
-        for entry in raw:
-            match entry:
-                case [str(agent), str(requester)] if agent and requester:
-                    scopes.append((agent, requester))
-    return tuple(scopes)
 
 
 def read_todo_turn_restrictions(item: Mapping[str, object]) -> TurnRestrictions:
     """Read stored todo denials without granting a turn-scoped exception."""
-    return parse_present_turn_restrictions(item, "turn_restrictions", derived=True)
+    if "turn_restrictions" not in item:
+        return UNRESTRICTED
+    return parse_turn_restrictions(item["turn_restrictions"]).derived()
 
 
 def todo_turn_restrictions_fields(restrictions: TurnRestrictions) -> dict[str, object]:
@@ -171,7 +160,6 @@ def parse_todo_item(raw_item: object) -> TodoItemSnapshot:
         requester_id=requester_id,
         updated_at=_parse_updated_at(require_string(item_data, "updated_at")),
         turn_restrictions=read_todo_turn_restrictions(item_data),
-        former_scopes=read_todo_former_scopes(item_data),
     )
 
 

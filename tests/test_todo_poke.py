@@ -32,6 +32,7 @@ from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
+    MALFORMED_TURN_RESTRICTIONS,
     SLACK_WRITE_CAPABILITY,
     UNRESTRICTED,
     GitHubPRScope,
@@ -1135,12 +1136,12 @@ async def test_a_recent_change_to_another_scope_does_not_restrict_our_poke(
         pytest.param({"requester_id": "@bob:localhost"}, id="requester-changed"),
     ],
 )
-async def test_todo_leaving_scope_repokes_with_derived_denials_without_new_human_message(
+async def test_todo_repoke_inherits_recent_denials_only_within_its_current_scope(
     tmp_path: Path,
     transition: dict[str, str],
     requester_id: str,
 ) -> None:
-    """Recent changes in the current or former scope add denials to follow-up pokes."""
+    """Status changes carry denials to follow-up pokes, while handoffs do not taint the old scope."""
     a_restrictions = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
     b_restrictions = TurnRestrictions(
         frozenset({AUTOMATION_WRITE_CAPABILITY}),
@@ -1163,13 +1164,11 @@ async def test_todo_leaving_scope_repokes_with_derived_denials_without_new_human
 
     # A change at the same instant as the successful poke is inside the historical window.
     b.update(transition, updated_at=now.isoformat())
-    if "status" not in transition:
-        b["former_scopes"] = [["code", requester_id]]
     _write_thread(tmp_path, "scope", items=[a, b])
     now += timedelta(seconds=policy.cooldown_seconds)
     assert await scan_todo_pokes(policy, deps) == 1
     assert [item["id"] for item in sender.await_args.args[-2]["items"]] == ["a"]
-    assert sender.await_args.args[-1] == expected
+    assert sender.await_args.args[-1] == (expected if "status" in transition else a_restrictions)
 
     # Keep B inside the new delivery window so only the human reply clears B's added denials.
     b["updated_at"] = (now + timedelta(seconds=1)).isoformat()
@@ -1205,7 +1204,7 @@ async def test_reblocking_then_unblocking_repokes_each_actionable_set(tmp_path: 
 def test_present_null_todo_restrictions_fail_closed() -> None:
     """A populated but null restrictions field is not legacy unrestricted work."""
     item = parse_todo_item({**_item("bad-policy"), "turn_restrictions": None})
-    assert item.turn_restrictions == TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
+    assert item.turn_restrictions == MALFORMED_TURN_RESTRICTIONS
 
 
 @pytest.mark.asyncio

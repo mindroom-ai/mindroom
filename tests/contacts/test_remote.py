@@ -31,7 +31,12 @@ from mindroom.custom_tools.contacts import ContactsTools
 from mindroom.entity_resolution import current_entity_id
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SCRIPT_CHECK_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    TurnRestrictions,
+)
 from tests.conftest import test_runtime_paths
 from tests.contacts.test_accept import _account, _portal, _room_lifecycle
 from tests.contacts.test_tools import (
@@ -399,7 +404,9 @@ async def test_an_invite_from_another_deployment_asks_the_owner_in_their_persona
     assert record.target == ContactParty(kind="agent", id="mind_bob", owner=CO_OWNER)
     assert (record.room_id, record.origin_room_id, record.notice_event_id) == (REMOTE_ROOM, None, "$notice")
     assert record.reason == "Find a slot"
-    assert record.turn_restrictions == {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]}
+    assert record.turn_restrictions == {
+        "denied": [AUTOMATION_WRITE_CAPABILITY, SCRIPT_CHECK_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY],
+    }
     assert send.await_args.args[1] == BOB_ROOM
     content = send.await_args.args[2]
     assert content[TURN_RESTRICTIONS_KEY] == record.turn_restrictions

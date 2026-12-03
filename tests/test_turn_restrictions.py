@@ -24,13 +24,11 @@ from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
     MALFORMED_TURN_RESTRICTIONS,
     SLACK_WRITE_CAPABILITY,
-    UNRESTRICTED,
     GitHubPRScope,
     TurnRestrictions,
     default_capability_denial_message,
     from_legacy_hook_source,
     github_allowed_repos_digest,
-    parse_present_turn_restrictions,
     parse_turn_restrictions,
     turn_restrictions_extra_content,
     turn_restrictions_from_trusted_content,
@@ -110,10 +108,6 @@ def test_legacy_is_read_only_without_typed_metadata() -> None:
         )
         == explicit
     )
-    assert parse_turn_restrictions(None) == UNRESTRICTED
-    assert parse_present_turn_restrictions({}) == UNRESTRICTED
-    assert parse_present_turn_restrictions({"turn_restrictions": None}, "turn_restrictions", derived=True) == _CLOSED
-    assert turn_restrictions_from_trusted_content({TURN_RESTRICTIONS_KEY: None}) == _CLOSED
 
 
 @pytest.mark.parametrize("required", ["plugin:charge", (AUTOMATION_WRITE_CAPABILITY, "plugin:charge")])

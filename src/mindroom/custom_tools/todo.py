@@ -26,7 +26,6 @@ from mindroom.custom_tools.todo_state import (
     locked_update_json,
     no_write,
     read_json,
-    read_todo_former_scopes,
     read_todo_turn_restrictions,
     state_root,
     todo_item,
@@ -280,30 +279,6 @@ def _terminal_transition_message(
         if is_actionable(item, items_by_id):
             unblocked.append(f"`{item['id']}` {item['title']}")
     return "\nNow unblocked: " + ", ".join(unblocked) if unblocked else ""
-
-
-def _apply_todo_fields(
-    item: dict[str, Any],
-    fields: Mapping[str, Any],
-    requester_id: str,
-    restrictions: TurnRestrictions,
-    now: str,
-) -> None:
-    """Update the item while retaining its previous scope when the change carries denials."""
-    old_agent, old_requester = item.get("assigned_agent", ""), item.get("requester_id")
-    old_scope = (old_agent, old_requester)
-    if (
-        restrictions.is_restricted
-        and old_agent
-        and old_requester
-        and old_scope != (fields.get("assigned_agent", old_agent), requester_id)
-    ):
-        former_scopes = read_todo_former_scopes(item)
-        if old_scope not in former_scopes:
-            item["former_scopes"] = [list(scope) for scope in (*former_scopes, old_scope)]
-    # The assignee works on the item as whoever last changed it.
-    item.update(fields, requester_id=requester_id, updated_at=now)
-    item.update(todo_turn_restrictions_fields(restrictions))
 
 
 def _templates_dir() -> Path:
@@ -1146,9 +1121,11 @@ class TodoTools(Toolkit):
             ):
                 return no_write("No changes.")
 
+            # The assignee works on the item as whoever last changed it.
             now = _now_iso()
             status_changed = bool(status) and item["status"] != status
-            _apply_todo_fields(item, fields, requester_id, next_restrictions, now)
+            item.update(fields, requester_id=requester_id, updated_at=now)
+            item.update(todo_turn_restrictions_fields(next_restrictions))
             if status_changed:
                 item["completed_at"] = now if status == "done" else None
             data["updated_at"] = now

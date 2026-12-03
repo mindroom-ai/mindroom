@@ -12,7 +12,7 @@ from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
     UNRESTRICTED,
     TurnRestrictions,
-    parse_present_turn_restrictions,
+    parse_turn_restrictions,
     turn_restrictions_extra_content,
 )
 
@@ -62,7 +62,9 @@ class BoundHookRoomStatePutter:
             logger.warning("Restricted hook cannot write scheduled task state", room_id=room_id)
             return False
         if event_type == THREAD_TAGS_EVENT_TYPE and content:
-            supplied = parse_present_turn_restrictions(content, derived=True)
+            supplied = (
+                parse_turn_restrictions(content[TURN_RESTRICTIONS_KEY]) if TURN_RESTRICTIONS_KEY in content else None
+            )
             content = dict(content)
             content.pop(TURN_RESTRICTIONS_KEY, None)
             content.update(

@@ -14,7 +14,13 @@ import pytest
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import HOOK_SOURCE_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
+from mindroom.constants import (
+    HOOK_SOURCE_KEY,
+    ORIGINAL_SENDER_KEY,
+    ROUTER_AGENT_NAME,
+    SOURCE_KIND_KEY,
+    TURN_RESTRICTIONS_KEY,
+)
 from mindroom.hooks import EVENT_CONFIG_RELOADED, ConfigReloadedContext, HookContextSupport, HookRegistry, hook
 from mindroom.hooks.registry import HookRegistryState
 from mindroom.logging_config import get_logger
@@ -22,6 +28,7 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.orchestration.config_updates import ConfigUpdatePlan
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from tests.bot_helpers import _hook_plugin, make_test_agent_bot
 from tests.conftest import (
     TEST_PASSWORD,
@@ -161,6 +168,37 @@ async def test_sender_falls_back_to_room_poster(config: Config) -> None:
         assert await send(poster) is None
 
     assert [sent.args[0] for sent in transport.await_args_list] == [poster.client, poster.client]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_room_poster", [False, True], ids=["bot", "room-poster"])
+async def test_hook_binding_sender_normalizes_replacement_policy(config: Config, *, use_room_poster: bool) -> None:
+    """Unrestricted live hook bindings stamp both edit views without forwarding a PR exception."""
+    support = (
+        _hook_support(config, "code", poster=_peer(config, "general"))
+        if use_room_poster
+        else _hook_support(config, "code", client=_client())
+    )
+    sender = support.bindings().message_sender
+    assert sender is not None
+    room_id = "!room:localhost"
+    scope = GitHubPRScope("watch", "@person:localhost", "code", room_id, None, "1" * 64)
+    policy = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    inner = {"body": "changed", "msgtype": "m.text"}
+    extra = {
+        TURN_RESTRICTIONS_KEY: policy.to_dict(),
+        "m.new_content": inner,
+        "m.relates_to": {"rel_type": "m.replace", "event_id": "$source"},
+    }
+    transport = AsyncMock(side_effect=delivered_matrix_side_effect("$edit"))
+    with patch("mindroom.hooks.sender.send_matrix_message", new=transport):
+        assert await sender(room_id, "* changed", None, "plugin:event", extra) == "$edit"
+
+    content = transport.await_args.args[2]
+    assert content[TURN_RESTRICTIONS_KEY] == policy.derived().to_dict()
+    assert content["m.new_content"] == {**inner, TURN_RESTRICTIONS_KEY: policy.derived().to_dict()}
+    assert TURN_RESTRICTIONS_KEY not in inner
+    assert extra[TURN_RESTRICTIONS_KEY] == policy.to_dict()
 
 
 @pytest.mark.asyncio

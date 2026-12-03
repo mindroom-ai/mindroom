@@ -61,6 +61,7 @@ from mindroom.turn_policy import DispatchPlan, PreparedDispatch, ResponseAction
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
+    MALFORMED_TURN_RESTRICTIONS,
     SLACK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
@@ -195,13 +196,7 @@ async def test_unrestricted_hook_sender_normalizes_edit_denials(tmp_path: Path, 
         assert await sender(room_id, "* changed", "$thread", "test", extra) == "$edit"
 
     content = send.await_args.args[2]
-    expected = (
-        scoped.derived().to_dict()
-        if policy == "scoped"
-        else {
-            "denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY],
-        }
-    )
+    expected = (scoped.derived() if policy == "scoped" else MALFORMED_TURN_RESTRICTIONS).to_dict()
     assert content[TURN_RESTRICTIONS_KEY] == expected
     assert content["m.new_content"] == {**inner, TURN_RESTRICTIONS_KEY: expected}
     assert TURN_RESTRICTIONS_KEY not in inner
@@ -427,11 +422,12 @@ async def test_hook_send_combines_restrictions_and_drops_caller_or_envelope_scop
     )
     extra: dict[str, object] = {"custom": True}
     expected = {AUTOMATION_WRITE_CAPABILITY, "example:write"}
-    if caller != "absent":
+    if caller == "null":
+        expected.update(MALFORMED_TURN_RESTRICTIONS.denied)
+        extra[TURN_RESTRICTIONS_KEY] = None
+    elif caller == "scoped":
         expected.add(SLACK_WRITE_CAPABILITY)
-        extra[TURN_RESTRICTIONS_KEY] = (
-            None if caller == "null" else TurnRestrictions(frozenset(expected), scope).to_dict()
-        )
+        extra[TURN_RESTRICTIONS_KEY] = TurnRestrictions(frozenset(expected), scope).to_dict()
     original = extra.copy()
 
     assert await context.send_message(envelope.room_id, "follow-up", extra_content=extra) == "$sent"
@@ -457,9 +453,7 @@ async def test_hook_edit_stamps_outer_and_inner_denials(tmp_path: Path, inner_ra
 
     sent = sender.await_args.args[4]
     expected = (
-        {AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, "plugin:write"}
-        if inner_raw is None
-        else {"other:write", "plugin:write"}
+        MALFORMED_TURN_RESTRICTIONS.denied | {"plugin:write"} if inner_raw is None else {"other:write", "plugin:write"}
     )
     assert sent[TURN_RESTRICTIONS_KEY] == {"denied": sorted(expected)}
     assert sent["m.new_content"] == {"body": "changed", TURN_RESTRICTIONS_KEY: sent[TURN_RESTRICTIONS_KEY]}

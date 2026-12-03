@@ -109,7 +109,7 @@ class ContactRecord(BaseModel):
 
     def resolved_turn_restrictions(self) -> TurnRestrictions:
         """Read the recorded denials without carrying a turn-bound exception."""
-        return parse_turn_restrictions(self.turn_restrictions).derived()
+        return parse_turn_restrictions(self.turn_restrictions, allow_none=True).derived()
 
     def party(self, side: SideName) -> ContactParty:
         """Return the party on one side."""

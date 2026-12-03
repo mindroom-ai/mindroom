@@ -1501,46 +1501,6 @@ def test_todo_reassignment_records_the_requester_who_reassigned(tmp_path: Path) 
         "secret",
         "@user:localhost",
     )
-    assert "former_scopes" not in item
-
-
-@pytest.mark.parametrize(
-    ("next_agent", "next_requester"),
-    [("reviewer", "@user:localhost"), ("code", "@bob:localhost"), (" ", "@user:localhost")],
-    ids=["new-agent", "new-requester", "unassigned"],
-)
-def test_restricted_todo_handoff_records_deduplicated_former_scopes(
-    tmp_path: Path,
-    next_agent: str,
-    next_requester: str,
-) -> None:
-    """Only moves add historical scope pairs, without changing the current owner or adding duplicates."""
-    config = _config(tmp_path)
-    config.agents["reviewer"] = AgentConfig(display_name="Reviewer", rooms=["!room:localhost"])
-    tool = _todo(config)
-    restricted = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
-    owner = _tool_context(config)
-    new_owner = replace(owner, requester_id=next_requester, turn_restrictions=restricted)
-    with tool_runtime_context(owner):
-        tool.todo(action="add", title="Review")
-    item_id = _read_todos(config)["items"][0]["id"]
-    assert "former_scopes" not in _read_todos(config)["items"][0]
-
-    with tool_runtime_context(new_owner):
-        tool.todo(action="update", todo_id=item_id, assigned_agent=next_agent)
-        tool.todo(action="update", todo_id=item_id, status="waiting")
-    item = _read_todos(config)["items"][0]
-    assert (item["assigned_agent"], item["requester_id"]) == (next_agent.strip(), next_requester)
-    assert item["former_scopes"] == [["code", "@user:localhost"]]
-
-    with tool_runtime_context(owner):
-        tool.todo(action="update", todo_id=item_id, assigned_agent="code")
-    with tool_runtime_context(new_owner):
-        tool.todo(action="update", todo_id=item_id, assigned_agent=next_agent)
-    former = [["code", "@user:localhost"]]
-    if next_agent.strip():
-        former.append([next_agent, next_requester])
-    assert _read_todos(config)["items"][0]["former_scopes"] == former
 
 
 @pytest.mark.parametrize("planted", ["link", "fifo"])

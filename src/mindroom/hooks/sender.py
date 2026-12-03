@@ -17,7 +17,7 @@ from mindroom.hooks.types import HookMessageSender  # noqa: TC001
 from mindroom.turn_restrictions import (
     UNRESTRICTED,
     TurnRestrictions,
-    parse_present_turn_restrictions,
+    parse_turn_restrictions,
     turn_restrictions_extra_content,
 )
 
@@ -37,13 +37,12 @@ def _hook_message_content(
     """Stamp both views of an edit without modifying either caller-owned mapping."""
     content = dict(extra_content or {})
     inner = content.get("m.new_content")
-    restrictions = TurnRestrictions.combine(
-        (
-            restrictions,
-            parse_present_turn_restrictions(content, derived=True),
-            parse_present_turn_restrictions(inner, derived=True) if isinstance(inner, dict) else None,
-        ),
+    supplied = (
+        parse_turn_restrictions(part[TURN_RESTRICTIONS_KEY])
+        for part in (content, inner)
+        if isinstance(part, dict) and TURN_RESTRICTIONS_KEY in part
     )
+    restrictions = TurnRestrictions.combine((restrictions, *supplied))
     stamp = turn_restrictions_extra_content(restrictions, derived=True)
     content.pop(TURN_RESTRICTIONS_KEY, None)
     content.update(stamp)
@@ -133,7 +132,7 @@ async def send_hook_message(
     # why-lazy: mentions imports config during hooks facade startup.
     from mindroom.matrix.mentions import room_message_formatter  # noqa: PLC0415
 
-    content_extra = dict(extra_content or {})
+    content_extra = _hook_message_content(extra_content, UNRESTRICTED) or {}
     content_extra[SOURCE_KIND_KEY] = HOOK_DISPATCH_SOURCE_KIND if trigger_dispatch else HOOK_SOURCE_KIND
     content_extra[HOOK_SOURCE_KEY] = source_hook
 
@@ -188,7 +187,7 @@ def build_hook_message_sender(
             body,
             thread_id,
             source_hook,
-            _hook_message_content(extra_content, UNRESTRICTED),
+            extra_content,
             trigger_dispatch=trigger_dispatch,
             mentions=mentions,
             wake_mentioned=wake_mentioned,
