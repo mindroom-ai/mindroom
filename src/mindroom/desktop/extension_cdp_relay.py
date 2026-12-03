@@ -615,19 +615,18 @@ class ExtensionCDPRelay:
             res = await self._rpc("tabs.getWindow", {"tabId": tab_id})
             return res if isinstance(res, dict) else {}
         if tab_id is not None:
-            async with self._attach_gate:
-                self._require_current()
-                if (session := self._tab_sessions.get(tab_id)) is not None and session.target_id == target_id:
-                    if parent_session_id is None:
-                        self._emit_attached(session)
-                        return {"sessionId": session.session_id}
-                    vsid = self._attach_virtual_session(
-                        tab_id,
-                        session.target_id,
-                        session.target_info,
-                        parent_session_id=parent_session_id,
-                    )
-                    return {"sessionId": vsid}
+            self._require_current()
+            if (session := self._tab_sessions.get(tab_id)) is not None and session.target_id == target_id:
+                if parent_session_id is None:
+                    self._emit_attached(session)
+                    return {"sessionId": session.session_id}
+                vsid = self._attach_virtual_session(
+                    tab_id,
+                    session.target_id,
+                    session.target_info,
+                    parent_session_id=parent_session_id,
+                )
+                return {"sessionId": vsid}
         if parent_session_id is not None and (child := self._child_for_target(target_id)) is not None:
             vsid = self._attach_virtual_session(
                 child.chrome_tab_id,

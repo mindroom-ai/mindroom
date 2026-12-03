@@ -840,6 +840,53 @@ async def test_extension_cdp_relay_root_attach_preserves_primary_and_browser_ses
 
 
 @pytest.mark.asyncio
+async def test_extension_cdp_relay_proves_primary_while_other_attach_is_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A registered tab's virtual proof does not wait for another tab's physical attachment."""
+    relay, peer, primary, rpc_calls = _make_fake_relay_with_announced_tab()
+    await relay._handle_root_command("Target.setAutoAttach", {"autoAttach": True})
+    browser_sid = (await relay._handle_root_command("Target.attachToBrowserTarget", {}))["sessionId"]
+    submitted, release, proving = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def pending_attach(
+        method: str,
+        params: dict[str, object],
+        *,
+        before_send: Callable[[], None],
+        on_response: Callable[[dict[str, object], None], None],
+        **_kwargs: object,
+    ) -> dict[str, object]:
+        assert (method, params) == ("tabs.attach", {"tabId": 8})
+        before_send()
+        rpc_calls.append((method, params))
+        submitted.set()
+        await release.wait()
+        result: dict[str, object] = {"tabId": 8, "targetInfo": {"targetId": "t-8", "type": "page"}}
+        on_response(result, None)
+        return result
+
+    async def prove_primary() -> None:
+        proving.set()
+        params = {"targetId": primary.target_id, "flatten": True}
+        vsid = (await relay._handle_session_command(browser_sid, "Target.attachToTarget", params))["sessionId"]
+        assert vsid != primary.session_id
+        info = await relay._handle_session_command(vsid, "Target.getTargetInfo", {})
+        assert info["targetInfo"]["targetId"] == primary.target_id
+
+    monkeypatch.setattr(peer, "request", pending_attach)
+    async with asyncio.TaskGroup() as group:
+        attaching = group.create_task(relay.attach_tab(8, before_send=lambda: None))
+        await submitted.wait()
+        proof = group.create_task(prove_primary())
+        await proving.wait()
+        proved_while_pending = proof.done() and not attaching.done()
+        release.set()
+    assert proved_while_pending, "Virtual Page proof waited for the other tab's attachment."
+    assert rpc_calls == [("tabs.attach", {"tabId": 8})]
+
+
+@pytest.mark.asyncio
 async def test_extension_cdp_relay_oopif_virtual_sessions_and_browser_session_detach() -> None:
     """OOPIF virtual sessions route to real Chrome child sessionIds and browser-session detach cleans up its children."""
     relay, _peer, _session, rpc_calls = _make_fake_relay_with_announced_tab()
