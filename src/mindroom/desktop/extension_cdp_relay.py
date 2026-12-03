@@ -158,6 +158,11 @@ class ExtensionCDPRelay:
         self._stopped = True
         self._clear_unsubs()
         try:
+            # Release the listener before peer retirement or transport drain can suspend teardown.
+            if self._runner is not None:
+                for site in self._runner.sites:
+                    with suppress(Exception):
+                        await site.stop()
             if self._peer.connected:
                 async with self._peer.relay_retirement:
                     await self._detach_all(close_agent_tabs=close_agent_tabs)

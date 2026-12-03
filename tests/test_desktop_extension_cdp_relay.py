@@ -1925,6 +1925,45 @@ async def test_extension_relay_stop_flags() -> None:
 
 
 @pytest.mark.asyncio
+async def test_relay_releases_accepting_site_before_slow_teardown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Close the accepting site before peer or WebSocket shutdown can delay release."""
+    relay, peer, _, _ = _make_fake_relay_with_announced_tab()
+    events: list[str] = []
+    entered = asyncio.Event()
+
+    async def stop_site() -> None:
+        events.append("site")
+        runner.sites = runner.sites - {site}  # aiohttp's sites property returns a snapshot.
+
+    async def cleanup_runner() -> None:
+        for registered in tuple(runner.sites):
+            await registered.stop()
+
+    async def detach(*_args: object, **_kwargs: object) -> None:
+        events.append("peer")
+
+    async def close_ws() -> None:
+        events.append("ws")
+        entered.set()
+        await asyncio.Future()
+
+    site = Mock(stop=stop_site)
+    runner = Mock(sites={site}, cleanup=cleanup_runner, closed=False)
+    relay._runner = runner
+    relay._ws = Mock(close=close_ws, closed=False)
+    monkeypatch.setattr(peer, "request", detach)
+    stop = asyncio.create_task(relay.stop())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        assert events == ["site", "peer", "ws"]
+    finally:
+        stop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stop
+    assert not runner.sites
+
+
+@pytest.mark.asyncio
 async def test_cancelled_extension_detach_drains_the_relay_listener(monkeypatch: pytest.MonkeyPatch) -> None:
     """One shutdown cancellation must not strand the relay after it marks itself stopped."""
     _, peer, _, _ = _make_fake_relay_with_announced_tab()
