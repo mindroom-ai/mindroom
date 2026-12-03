@@ -391,15 +391,17 @@ def _desktop_browser_failure(result: Mapping[str, object], *, is_act_batch: bool
     if outcome == "not_sent" and progress.get("completedSteps") != 0:
         outcome = None
     warning = BROWSER_OUTCOME_UNKNOWN_WARNING
-    if outcome != "unknown":
+    if is_act_batch:
         detail = (
             "The failed batch step's requested input was not sent."
             if outcome == "not_sent"
+            else "The batch outcome is unknown; actions may already have taken effect."
+            if outcome == "unknown"
             else "The desktop browser batch stopped at a failed step; actions may already have taken effect."
         )
         warning = (
-            f"{detail} Do not retry the batch automatically. "
-            "Take a fresh desktop browser snapshot before deciding what to do next."
+            "Do not retry the batch automatically. Read a desktop snapshot(diff=False) with the original targetId. "
+            f"If omitted or uncertain, list tabs or stop. The new read shows later state, not failure-time evidence. {detail}"
         )
     payload = {"action_outcome": outcome} if outcome in ("not_sent", "partial", "unknown") else {}
     return ToolOutcome(

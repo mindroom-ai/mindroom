@@ -228,7 +228,7 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
         )
         assert still_there.payload["result"] is True
 
-        # A partial batch must send the recovery snapshot it used to update the diff baseline.
+        # The helper receipt retains its observation, but the caller's separate read needs a visible baseline.
         refreshed = await provider.execute("snapshot", {"targetId": target_id})
         snap_text = str(refreshed.payload["snapshot"])
         vanish_ref = _ref_for_name(snap_text, "Vanish Soon")
@@ -262,16 +262,16 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
         assert (failed_step["index"], failed_step["kind"]) == (1, "click")
         assert "obscured by <div#cover>" in failed_step["error"]
         assert "Replacement Action" in str(partial.payload["snapshot"])
-        delta = await provider.execute("snapshot", {"targetId": target_id, "diff": True})
-        assert delta.payload["diff"] is True
-        assert "no changes" in str(delta.payload["snapshot"])
+        recovery = await provider.execute("snapshot", {"targetId": target_id, "diff": True})
+        assert recovery.payload["diff"] is False
+        assert "Replacement Action" in str(recovery.payload["snapshot"])
 
         # An earlier completed click doesn't resolve uncertainty about a failed multi-field fill.
         fields = [
             {"selector": "#name", "value": "Grace Hopper"},
             {"selector": "#locked", "value": "cannot fill"},
         ]
-        replacement_ref = _ref_for_name(str(partial.payload["snapshot"]), "Replacement Action")
+        replacement_ref = _ref_for_name(str(recovery.payload["snapshot"]), "Replacement Action")
         _set_tab_timeout(provider, target_id, 3_000)
         unknown = await provider.execute(
             "act",

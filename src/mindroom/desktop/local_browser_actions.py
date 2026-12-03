@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -577,6 +578,9 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
             raise PlaywrightBrowserError(truncate_result_text(detail, max_chars=MAX_RESULT_CHARS)) from (cause or exc)
         raise
 
+    if kind == "batch" and extra.get("status") == "error" and "snapshot" in extra and tab.snapshot_baseline:
+        # The caller cannot use the recovery snapshot hidden by the failed tool result as a diff base.
+        tab.snapshot_baseline = replace(tab.snapshot_baseline, truncated=True)
     if kind != "close" and not tab.page.is_closed():
         host.registry.active_target_id = resolved_id
     return BrowserProviderResult(_build_act_payload(host, kind=kind, target_id=resolved_id, extra=extra))

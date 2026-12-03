@@ -1477,6 +1477,7 @@ async def test_batch_marks_unsuccessful_desktop_browser_call_failed(
     if is_batch:
         result_payload.update(
             kind="batch",
+            targetId="helper-private-id",
             completedSteps=True if case == "bool-count" else completed,
             totalSteps=3,
             failedStep={
@@ -1502,8 +1503,10 @@ async def test_batch_marks_unsuccessful_desktop_browser_call_failed(
     args = (
         "{'action': 'start'}"
         if not is_batch
-        else "{'action': 'act', 'targetId': 'tab', 'request': {'kind': 'batch', "
-        "'steps': [{'kind': 'click', 'ref': '#first'}, {'kind': 'click', 'ref': '#target'}, {'kind': 'wait'}]}}"
+        else "{'action': 'act', "
+        + ("'targetId': 'tab', " if case != "legacy" else "")
+        + "'request': {'kind': 'batch', 'steps': "
+        "[{'kind': 'click', 'ref': '#first'}, {'kind': 'click', 'ref': '#target'}, {'kind': 'wait'}]}}"
     )
     with tool_runtime_context(runtime):
         result = await _script_result(
@@ -1519,11 +1522,16 @@ async def test_batch_marks_unsuccessful_desktop_browser_call_failed(
             assert "action_outcome" not in result
         else:
             assert f'"action_outcome": "{outcome}"' in result
-        assert (
-            "do not repeat the action automatically" if outcome == "unknown" else "Do not retry the batch"
-        ) in result
-        assert "snapshot" in result
-        assert "private fixture" not in result
+        assert ("Do not retry the batch" if is_batch else "do not repeat the action automatically") in result
+        assert all(
+            term in result
+            for term in (
+                ("snapshot(diff=False)", "original targetId", "list tabs or stop", "not failure-time evidence")
+                if is_batch
+                else ("snapshot",)
+            )
+        ), result
+        assert not any(private in result for private in ("private fixture", "helper-private-id"))
         if case == "dry":
             assert "requested input was not sent" in result
         if case in {"partial", "legacy"}:

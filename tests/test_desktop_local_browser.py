@@ -954,6 +954,49 @@ async def test_full_action_parity_act_dialog_console_snapshot_screenshot_pdf_nav
 
 
 @pytest.mark.asyncio
+async def test_failed_batch_requires_next_full_snapshot_on_its_tab(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The failed batch's hidden capture cannot serve as the caller's next diff baseline."""
+    page, other = _FakePage(), _FakePage()
+    provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    monkeypatch.setattr(provider, "_context", _FakeContext([page, other]))
+    await provider.sync_contexts()
+    target_id, other_id = provider.registry.tabs
+    await provider.execute("snapshot", {"targetId": target_id})
+    await provider.execute("snapshot", {"targetId": other_id})
+
+    async def replace_button(_locator: _FakeLocator, **_kwargs: object) -> None:
+        page.snapshot_rows[0].update(selector="#replacement", name="Replacement")
+
+    monkeypatch.setattr(_FakeLocator, "click", replace_button)
+    monkeypatch.setattr(page, "wait_for_selector", AsyncMock(side_effect=TimeoutError("fixture wait")))
+    failed = await provider.execute(
+        "act",
+        {
+            "targetId": target_id,
+            "request": {"kind": "batch", "steps": [{"kind": "click", "ref": "e1"}, {"kind": "wait", "text": "Ready"}]},
+        },
+    )
+    assert (failed.payload["action_outcome"], failed.payload["completedSteps"], failed.payload["totalSteps"]) == (
+        "partial",
+        1,
+        2,
+    )
+    assert "Replacement" in str(failed.payload["snapshot"])
+    assert (await provider.execute("snapshot", {"targetId": other_id, "diff": True})).payload["diff"] is True
+    read = {"targetId": target_id, "diff": True}
+    full = (await provider.execute("snapshot", read)).payload
+    assert full["diff"] is False
+    assert "[e1] button: Replacement" in str(full["snapshot"])
+    assert provider.registry.tabs[target_id].refs["e1"] == "#replacement"
+    assert full["revision"] == int(str(failed.payload["revision"])) + 1
+    assert (await provider.execute("snapshot", read)).payload["diff"] is True
+    await provider.close()
+
+
+@pytest.mark.asyncio
 async def test_url_and_private_network_security_policy(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
