@@ -22,10 +22,10 @@ from mindroom.llm.provider import (
     ReportedUsage,
     StructuredOutput,
     TurnCompleted,
+    commits_attempt,
     json_output_prompt,
 )
 from mindroom.logging_config import get_logger
-from mindroom.providers.pipeline.wrapped import commits_attempt
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 

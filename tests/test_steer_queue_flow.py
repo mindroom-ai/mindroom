@@ -7,6 +7,7 @@ once the reply ends. Both replies answer in one room conversation, so one stored
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock
@@ -15,6 +16,7 @@ import nio
 import pytest
 
 from mindroom import reply_lifecycle as rl
+from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
@@ -25,18 +27,20 @@ from mindroom.constants import REASONING_CONTENT_KEY, STREAM_STATUS_KEY
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND
 from mindroom.event_journal import EventClass, EventKind, InboundEvent
-from mindroom.llm.provider import ReasoningDelta
+from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
 from mindroom.llm.runs import RunStatus, run_tool_executions
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.mid_turn import MID_TURN_MODE_KEY, MidTurnMode
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE, _steered_follow_up_prompt
+from mindroom.teams.presentation import NO_TEAM_RESPONSE
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_record import TurnRecord
+from mindroom.usage.storage import run_usage_snapshot
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     handle_card_response_for_test,
@@ -45,7 +49,7 @@ from tests.conftest import (
     message_origin,
     unwrap_extracted_collaborator,
 )
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import SYNTHETIC, Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.response_runner_helpers import _envelope, _plain_request, _target
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.streaming_metadata_helpers import ai_run
@@ -145,8 +149,13 @@ async def _flow(
     return turn
 
 
-def _arrival(turn: _Turn, *, mode: MidTurnMode) -> tuple[list[QueuedHumanNoticeReservation], Callable[[], None]]:
-    """Return a callback that reserves the requester's ``$steer`` once, as its ingress does, and its reservations."""
+def _arrival(
+    turn: _Turn,
+    *,
+    mode: MidTurnMode,
+    sender: str = _REQUESTER,
+) -> tuple[list[QueuedHumanNoticeReservation], Callable[[], None]]:
+    """Return a callback that reserves ``$steer`` once, as its ingress does, and its reservations."""
     notices: list[QueuedHumanNoticeReservation] = []
 
     def arrive() -> None:
@@ -156,7 +165,7 @@ def _arrival(turn: _Turn, *, mode: MidTurnMode) -> tuple[list[QueuedHumanNoticeR
         envelope = replace(
             _envelope(target, source_event_id=_STEER),
             body=_STEER_TEXT,
-            origin=message_origin(sender_id=_REQUESTER, requester_id=_REQUESTER),
+            origin=message_origin(sender_id=sender, requester_id=sender),
         )
         notice = turn.runner.lifecycle_coordinator.reserve_waiting_human_message(
             target=target,
@@ -319,6 +328,141 @@ async def _reply(turn: _Turn, source_event_id: str) -> rl.Reply:
 
 def _contents(request: ModelRequest) -> list[str]:
     return [str(message.content) for message in request.messages]
+
+
+@pytest.mark.parametrize("post_tool", [False, True], ids=["first request", "after tool"])
+@pytest.mark.usefixtures("tools")
+async def test_requester_steer_aborts_uncommitted_request_and_replays_only_its_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    post_tool: bool,
+) -> None:
+    """Abort a stalled request with usage, preserving the prompt and any accepted tool batch, but no aborted message."""
+    batch = calls(tool_call("echo", "call-1", text="hi"), metrics=usage(5, 2))
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": []}, show_tool_calls=False)
+    model = turn.models["default"]
+    notices, arrive = _arrival(turn, mode=MidTurnMode.STEER)
+    closed = asyncio.Event()
+
+    async def stall() -> None:
+        arrive()
+        try:
+            await asyncio.Future[None]()
+        finally:
+            closed.set()
+
+    stalled = [
+        StreamProgress(),
+        ModelSelected(SYNTHETIC, "default", Capabilities()),
+        UsageReported(usage(41, 3), final=False),
+        TextDelta(""),
+        ReasoningDelta(""),
+        Await(stall),
+    ]
+    model.turns.extend([*([batch] if post_tool else []), stalled, answer("Carried on.")])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+
+    assert closed.is_set()
+    [notice] = notices
+    assert notice.stopped_reply
+    assert len(model.requests) == 1 + post_tool
+    aborted = model.requests[-1]
+    [run] = turn.agent_runs()
+    assert run.status is RunStatus.completed
+    assert _wire(run.messages) == _wire([m for m in aborted.messages if m.role != "system"])
+    assert [tool.result for tool in run_tool_executions(run)] == (["echoed hi"] if post_tool else [])
+    assert run.metrics is not None
+    assert (run.metrics.tokens.input_tokens, run.metrics.tokens.output_tokens) == (
+        41 + 5 * post_tool,
+        3 + 2 * post_tool,
+    )
+    requests = run_usage_snapshot(run)["requests"]
+    assert isinstance(requests, list)
+    assert [entry["metrics"]["input_tokens"] for entry in requests] == ([41, 5] if post_tool else [41])
+    reply = await _reply(turn, _SOURCE)
+    assert reply.state is rl.ReplyState.GONE
+    assert reply.event_id in [call.args[1] for call in turn.bot.client.room_redact.await_args_list]
+    assert all(EMPTY_RESPONSE_NOTICE not in body for body in turn.homeserver.bodies)
+    assert "error" not in turn.homeserver.statuses
+    await _assert_settled(turn, _SOURCE)
+
+    await _dispatch(turn, notice)
+
+    assert len(model.requests) == 2 + post_tool
+    follow_up = _wire(model.requests[-1].messages)
+    assert follow_up[: len(aborted.messages)] == _wire(aborted.messages)
+    marked_prompt = (
+        f'Current message:\n<msg event_id="{_STEER}" from="{_REQUESTER}" display_name="User" '
+        f'ts="1970-01-01 00:00 UTC"><![CDATA[{_steered_follow_up_prompt(_STEER_TEXT)}]]></msg>'
+    )
+    assert follow_up[len(aborted.messages) :] == [("user", marked_prompt, None, None)]
+    assert _answered_sources(turn) == [_SOURCE, _STEER]
+    assert (await _reply(turn, _STEER)).state is rl.ReplyState.COMPLETED
+    await _assert_settled(turn, _STEER)
+
+
+@pytest.mark.parametrize(
+    ("mode", "sender"),
+    [(MidTurnMode.QUEUE, _REQUESTER), (MidTurnMode.AUTO, _REQUESTER), (MidTurnMode.STEER, "@other:example.org")],
+)
+async def test_other_waiting_messages_do_not_interrupt_uncommitted_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: MidTurnMode,
+    sender: str,
+) -> None:
+    """Queue, Auto and another person's Steer do not invoke the judge or abort a pre-output request."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": [answer(_CANNOT_WAIT)]}, judge=True)
+    notices, arrive = _arrival(turn, mode=mode, sender=sender)
+    arrived, release = asyncio.Event(), asyncio.Event()
+
+    async def stall() -> None:
+        arrive()
+        arrived.set()
+        await release.wait()
+
+    turn.models["default"].turns.append([Await(stall), *answer("Finished normally.")])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as group:
+        pending = group.create_task(turn.runner.generate_response(_first_request()))
+        await arrived.wait()
+        done, _ = await asyncio.wait({pending}, timeout=0.05)
+        assert not done
+        release.set()
+
+    [notice] = notices
+    assert not notice.stopped_reply
+    notice.release()
+    assert turn.models["judge"].requests == []
+    assert turn.homeserver.bodies[-1] == "Finished normally."
+    await _assert_settled(turn, _SOURCE)
+
+
+async def test_team_leader_steered_before_output_has_no_empty_document(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The team stores its prompt but shows no team header or fallback on a pre-output steer."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "writer-model": [], "checker-model": []})
+    notices, arrive = _arrival(turn, mode=MidTurnMode.STEER)
+
+    async def stall() -> None:
+        arrive()
+        await asyncio.Future[None]()
+
+    turn.models["default"].turns.append([Await(stall)])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await _team_reply(turn, _first_request())
+
+    [notice] = notices
+    assert notice.stopped_reply
+    notice.release()
+    [run] = turn.team_runs()
+    assert run.status is RunStatus.completed
+    assert [m.role for m in run.messages] == ["user"]
+    assert (await _reply(turn, _SOURCE)).state is rl.ReplyState.GONE
+    assert set(turn.homeserver.bodies) == {"🤝 Team Response: Thinking..."}
+    assert all(NO_TEAM_RESPONSE not in body for body in turn.homeserver.bodies)
 
 
 @pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "whole"])
@@ -731,6 +875,56 @@ async def test_hidden_tool_only_steer_of_a_person_approved_resume_ends_with_its_
     assert "error" not in turn.homeserver.statuses
     assert len(turn.agent_runs()) == 2
     await _assert_settled(turn, _STEER)
+
+
+@pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize("show_tool_calls", [False, True], ids=["empty document", "visible trace"])
+async def test_steer_of_stalled_team_approval_resume_completes_without_empty_team_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    show_tool_calls: bool,
+) -> None:
+    """An approved member's batch finishes, then Steer ends the resumed leader's stalled request before any prose."""
+    turn = await _flow(
+        tmp_path,
+        monkeypatch,
+        scripts={
+            "default": [calls(tool_call("delegate_task_to_members", "call-all", task="Check the marker"))],
+            "writer-model": [calls(tool_call("echo", "call-1", text="hi")), answer("")],
+            "checker-model": [answer("")],
+        },
+        show_tool_calls=show_tool_calls,
+    )
+    turn.bot.config.agents["writer"].tools = [_TOOL]
+    notices, arrive = _arrival(turn, mode=MidTurnMode.STEER)
+
+    async def stall() -> None:
+        arrive()
+        await asyncio.Future[None]()
+
+    leader = turn.models["default"]
+    leader.turns.append([Await(stall)])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await _respond_auto_approved(turn, _first_request(), team=True)
+
+    [notice] = notices
+    assert notice.stopped_reply
+    notice.release()
+    assert len(leader.requests) == 2
+    old_reply = await _reply(turn, _SOURCE)
+    assert old_reply.state is rl.ReplyState.COMPLETED
+    assert old_reply.event_id is not None
+    final = _last_edit(turn, old_reply.event_id)
+    _assert_steered(final)
+    assert all(NO_TEAM_RESPONSE not in body for body in turn.homeserver.bodies)
+    if show_tool_calls:
+        assert _APPROVAL_FALLBACK not in turn.homeserver.bodies[-1]
+        assert "🔧 `echo`" in turn.homeserver.bodies[-1]
+        assert {entry["tool_name"] for entry in _trace_events(final)} == {"echo", "delegate_task_to_members"}
+    else:
+        assert turn.homeserver.bodies[-1] == _APPROVAL_FALLBACK
+    assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None
+    await _assert_settled(turn, _SOURCE)
 
 
 @pytest.mark.parametrize(

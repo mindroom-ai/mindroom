@@ -387,6 +387,9 @@ class _QueuedState:
     def requester_steer_snapshot(self) -> tuple[object, ...]:
         return ()
 
+    async def wait_for_requester_steer(self) -> None:
+        await asyncio.Event().wait()
+
 
 @pytest.mark.asyncio
 async def test_a_streamed_reply_runs_its_tool_calls_and_stores_one_completed_run(

@@ -1094,7 +1094,8 @@ def replays_as_turn(ctx: ResponseTurnContext, record: AnyRunRecord, *, is_empty:
     its resolution reads the same. A team's member run is stored with its team run. A run the turn's participation
     gate has not approved, declined or failed before the decision, answered nothing; a cancelled one is stored, and the
     turn records what it showed. An empty reply outside a quiet turn would teach the model that ending a turn
-    immediately is the expected continuation. A turn no requester asked for (``usage_kind``) stores none.
+    immediately is the expected continuation, unless it yielded for a follow-up that needs its prompt. A turn no
+    requester asked for (``usage_kind``) stores none.
     """
     if ctx.usage_kind is not None:
         return False
@@ -1102,7 +1103,7 @@ def replays_as_turn(ctx: ResponseTurnContext, record: AnyRunRecord, *, is_empty:
         return True
     if ctx.participation is not None and not ctx.participation.approved:
         return record.status is RunStatus.cancelled
-    return ctx.allow_no_report_response or not is_empty
+    return ctx.allow_no_report_response or not is_empty or ai_runtime.reply_ended_for_follow_up()
 
 
 def _publish_run_metadata(sinks: TurnSinks, build: Callable[[], dict[str, Any]] | None) -> None:
@@ -1161,9 +1162,9 @@ def _settle_completed_attempt(
     if resolution.owner_run is not None:
         continuation = replace(continuation, owner_run=resolution.owner_run)
         run.run_metadata = owner_run_metadata(run.run_metadata, resolution.owner_run)
-    if resolution.is_empty and ctx.allow_no_report_response:
-        return _CompletionSettle(keep_going=False, continuation=continuation)
     if resolution.is_empty:
+        if ctx.allow_no_report_response or ai_runtime.reply_ended_for_follow_up():
+            return _CompletionSettle(keep_going=False, continuation=continuation)
         if _settle_empty_run(ctx, run, resolution, continuation_count=continuation_count):
             return _CompletionSettle(keep_going=True, continuation=continuation.next_attempt())
         # The notice falls through: run metadata and recorder completion

@@ -153,6 +153,10 @@ class NewerMessageWaits:
         """Hold no Steer of the reply's requester."""
         return ()
 
+    async def wait_for_requester_steer(self) -> None:
+        """Never signal a requester Steer."""
+        await asyncio.Event().wait()
+
 
 def tool_job_journal(storage_root: Path) -> EventJournalStore:
     """Open the event journal of one storage root, as one process does; another open is another process."""

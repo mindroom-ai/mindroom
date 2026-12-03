@@ -29,13 +29,10 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.errors import ProviderError, incomplete_stream_error
 from mindroom.llm.provider import (
-    ReasoningDelta,
     ReportedUsage,
-    StreamProgress,
-    TextDelta,
-    ToolCallReady,
     TurnCompleted,
     UsageReported,
+    commits_attempt,
 )
 from mindroom.llm.request_identity import v2_digest
 from mindroom.llm.usage import add_usage
@@ -55,7 +52,7 @@ if TYPE_CHECKING:
     )
     from mindroom.llm.usage import MessageMetrics
 
-__all__ = ["RequestProjection", "Retry", "WrappedProvider", "attempts", "commits_attempt", "with_carried_usage"]
+__all__ = ["RequestProjection", "Retry", "WrappedProvider", "attempts", "with_carried_usage"]
 
 type _Stage = Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]]
 
@@ -220,18 +217,6 @@ async def attempts(
         request = (
             replace(reissue.request, strip_encrypted_replay=True, retry_budget=budget) if stripped else reissue.request
         )
-
-
-def commits_attempt(event: StreamEvent) -> bool:
-    """Return whether a retry after this event could repeat work: output the caller received, or a hosted tool's run.
-
-    It decides for a failure the adapter raised and for a stage's own stall alike.
-    """
-    if isinstance(event, TextDelta | ReasoningDelta):
-        return bool(event.text)
-    if isinstance(event, StreamProgress):
-        return event.commits
-    return isinstance(event, ToolCallReady)
 
 
 def with_carried_usage(event: StreamEvent, carried: MessageMetrics | None) -> StreamEvent:

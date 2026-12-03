@@ -442,6 +442,9 @@ class _StaticQueuedState:
     def requester_steer_snapshot(self) -> tuple[QueuedMessage, ...]:
         return ()
 
+    async def wait_for_requester_steer(self) -> None:
+        await asyncio.Event().wait()
+
 
 def test_queued_message_state_tracks_source_event_ids_idempotently() -> None:
     """Queued-message state should track distinct source events, not anonymous increments."""

@@ -618,8 +618,8 @@ def _agent_loop_hooks(
         ),
         participation=ctx.participation,
         skill_review_capture=ctx.skill_review_capture,
-        # A delegated child leaves its owner's reply to the owner to end.
-        steering=ctx.delegation_depth == 0,
+        # Delegated children and silent helper turns do not own their own reply.
+        steering=ctx.delegation_depth == 0 and ctx.usage_kind is None,
     )
 
 
@@ -1775,7 +1775,10 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             shown = state.assistant_text
             state.assistant_text = append_stream_text(shown, stopped, separate=True)
             yield TextDelta(state.assistant_text[len(shown) :])
-        completed_without_output = _stream_completed_without_visible_output(state, record)
+        completed_without_output = not reply_ended_for_follow_up() and _stream_completed_without_visible_output(
+            state,
+            record,
+        )
         final_status = RunStatus.error if completed_without_output else RunStatus.completed
         empty_error_info = (
             empty_reply_error_info(model_name=prepared_run.runtime_model_name, record=record)
