@@ -1127,7 +1127,6 @@ def _make_escape_bridge(
         escape_monitor_factory=lambda cb: (captured_callback.append(cb), _FakeMonitor(cb))[1],
     )
     bridge_ref.append(bridge)
-    bridge.grant_local_control(computer=True)
     return bridge, provider, monitor_events, captured_callback, armed_during_click
 
 
@@ -1138,6 +1137,7 @@ async def test_bridge_escape_kill_switch_never_arms_idle_and_reports_unarmed_hon
     """Idle Full Control never arms Esc monitoring, ignores idle Esc, and reports unarmed when tap creation fails."""
     transport = _stub_bridge_transport(monkeypatch)
     bridge, _provider, monitor_events, captured_callback, armed_during_click = _make_escape_bridge(start_succeeds=False)
+    bridge.grant_local_control(computer=True)
 
     assert monitor_events == []
     assert bridge.local_status()["escape_kill_switch_armed"] is False
@@ -1172,15 +1172,21 @@ async def test_bridge_escape_kill_switch_never_arms_idle_and_reports_unarmed_hon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["computer", "saved_apps"])
 async def test_bridge_escape_kill_switch_aborts_in_flight_batch_and_resumes_after_requery(
     monkeypatch: pytest.MonkeyPatch,
+    scope: str,
 ) -> None:
-    """Physical Esc during an active batch aborts remaining steps, preserves Full Control lease, and clears on re-observe."""
+    """Physical Esc aborts remaining steps without revoking the grant or changing the saved-apps allowlist."""
     transport = _stub_bridge_transport(monkeypatch)
     bridge, provider, monitor_events, _cb, armed_during_click = _make_escape_bridge(
         start_succeeds=True,
         interrupt_on_click=True,
     )
+    if scope == "saved_apps":
+        bridge.grant_local_control(60)
+    else:
+        bridge.grant_local_control(computer=True)
 
     await _handle(bridge, _event(_command("get_app_state", request_id="r1", sequence=1)))
     state_id = _response(transport).result["state"]["state_id"]
@@ -1216,7 +1222,7 @@ async def test_bridge_escape_kill_switch_aborts_in_flight_batch_and_resumes_afte
     assert len([call for call in provider.calls if call[0] == "click_element"]) == 1
     assert bridge.user_interrupted is True
     assert bridge.local_status()["control_available"] is True
-    assert bridge.local_status()["control_scope"] == "computer"
+    assert bridge.local_status()["control_scope"] == scope
     assert bridge.local_status()["escape_kill_switch_armed"] is False
     assert bridge.local_status()["interrupted_by_user"] is True
 
@@ -1229,15 +1235,22 @@ async def test_bridge_escape_kill_switch_aborts_in_flight_batch_and_resumes_afte
     assert next_resp.result["interrupted_by_user"] is True
     assert next_resp.result["requires_requery"] is True
 
+    if scope == "saved_apps":
+        unsaved = _command("get_app_state", request_id="unsaved", sequence=4, parameters={"app": "com.example.Other"})
+        await _handle(bridge, _event(unsaved))
+        refused = _response(transport)
+        assert refused.error == "Desktop command must target an application in the local allowlist."
+        assert "requires_requery" not in refused.result
+
     # Re-observing satisfies requires_requery and clears user_interrupted cleanly.
     transport.reset_mock()
-    await _handle(bridge, _event(_command("get_app_state", request_id="r4", sequence=4)))
+    await _handle(bridge, _event(_command("get_app_state", request_id="r5", sequence=5)))
     assert _response(transport).ok is True
     assert bridge.user_interrupted is False
 
-    # Control resumes without needing to re-toggle Full Control.
+    # Control resumes with the existing grant.
     transport.reset_mock()
-    await _handle(bridge, _event(_command("launch_app", request_id="r5", sequence=5)))
+    await _handle(bridge, _event(_command("launch_app", request_id="r6", sequence=6)))
     assert _response(transport).ok is True
     assert bridge.local_status()["escape_kill_switch_armed"] is False
     bridge.close()

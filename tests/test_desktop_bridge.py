@@ -64,7 +64,7 @@ from mindroom.desktop.command_journal import (
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media
-from mindroom.desktop.os_safety import DisplaySleepAssertion, EscapeInterruptMonitor
+from mindroom.desktop.os_safety import DisplaySleepAssertion, EscapeInterruptMonitor, protected_security_app_error
 from mindroom.desktop.protocol import (
     DESKTOP_COMMAND_EVENT_TYPE,
     DESKTOP_SHELL_PROTOCOL_VERSION,
@@ -3170,7 +3170,7 @@ async def test_computer_control_never_expires_and_a_timed_lease_keeps_to_the_sav
     assert await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 2) is None
     assert await _app_error(bridge, transport, "click", OTHER_APP_ID, 3) is None
     assert bridge.revoke_local_control()["gui_mode"] == "observe_only"
-    assert "allowlist" in (await _app_error(bridge, transport, "click", OTHER_APP_ID, 4) or "")
+    assert "no longer active" in (await _app_error(bridge, transport, "click", OTHER_APP_ID, 4) or "")
     assert "observe-only" in (await _app_error(bridge, transport, "click", APP_ID, 5) or "")
 
 
@@ -3270,11 +3270,99 @@ async def test_computer_scope_ends_with_its_grant(transport: AsyncMock, ending: 
     assert bridge.local_status()["control_scope"] == "saved_apps"
     if ending == "stop":
         return
-    assert "allowlist" in (await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 2) or "")
+    expected = "no longer active" if ending == "revoke" else "allowlist"
+    assert expected in (await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 2) or "")
     assert provider.calls == calls
     await _handle(bridge, _event(_command("list_apps", request_id="r3", sequence=3)))
     assert _response(transport).result["apps"] == [DesktopApp(APP_ID, "Editor", True).to_result()]
     assert provider.all_apps is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["get_app_state", "keypress"])
+@pytest.mark.parametrize("queued", [False, True], ids=["admission", "execution"])
+async def test_revoked_computer_scope_asks_user_to_resume(transport: AsyncMock, action: str, queued: bool) -> None:
+    """The HUD's unscoped revoke denies new and queued commands without asking for an allowlist edit."""
+    provider = FakeProvider()
+    bridge = _granting_bridge(provider, [NOW_SECONDS])
+    bridge.grant_local_control(computer=True)
+    assert await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 1) is None
+    calls = list(provider.calls)
+    parameters: dict[str, object] = {"app": OTHER_APP_ID}
+    if action == "keypress":
+        parameters |= {"state_id": _response(transport).result["state"]["state_id"], "keys": ["enter"]}
+    event = _event(_command(action, request_id="r2", sequence=2, parameters=parameters))
+    if queued:
+        await bridge.on_to_device_event(event)
+
+    status = bridge.revoke_local_control()
+    assert status["control_available"] is False
+    assert "interrupted_by_user" not in status
+    if not queued:
+        await bridge.on_to_device_event(event)
+    await _execute(bridge)
+    await bridge.deliver_pending()
+
+    response = _response(transport)
+    assert response.error == "Whole-computer control is no longer active. Ask the user to resume control."
+    assert "requires_requery" not in response.result
+    assert provider.calls == calls
+    bridge.grant_local_control(computer=True, controller_key=controller_journal_key(CONTROLLER))
+    assert await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 3) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paused_first", [False, True])
+async def test_controller_scoped_revoke_keeps_the_allowlist_error(transport: AsyncMock, paused_first: bool) -> None:
+    """Edit limits revokes Full Access, including any previous HUD pause for that controller."""
+    provider = FakeProvider()
+    bridge = _granting_bridge(provider, [NOW_SECONDS])
+    bridge.grant_local_control(computer=True)
+    if paused_first:
+        bridge.revoke_local_control()
+        assert "no longer active" in (await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 1) or "")
+
+    bridge.revoke_local_control(controller_key=controller_journal_key(CONTROLLER))
+    assert await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 2) == (
+        "Desktop command must target an application in the local allowlist."
+    )
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_expired_saved_apps_lease_keeps_allowlist_after_computer_scope(transport: AsyncMock) -> None:
+    """A bounded saved-apps grant replaces the previous computer scope, even after the lease expires."""
+    now = [NOW_SECONDS]
+    provider = FakeProvider()
+    bridge = _granting_bridge(provider, now)
+    bridge.grant_local_control(computer=True)
+    bridge.revoke_local_control()
+    bridge.grant_local_control(60)
+    assert await _app_error(bridge, transport, "get_app_state", APP_ID, 1) is None
+
+    calls = list(provider.calls)
+    now[0] += 61
+    assert await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 2) == (
+        "Desktop command must target an application in the local allowlist."
+    )
+    assert await _app_error(bridge, transport, "click", APP_ID, 3) == "Local desktop control lease has expired."
+    assert provider.calls == calls
+
+
+@pytest.mark.asyncio
+async def test_revoked_computer_scope_keeps_hard_block_errors(transport: AsyncMock) -> None:
+    """A revoke does not change the errors for apps that computer scope cannot reach."""
+    bridge = _granting_bridge(FakeProvider(), [NOW_SECONDS])
+    bridge.grant_local_control(computer=True)
+    bridge.revoke_local_control()
+
+    assert await _app_error(bridge, transport, "get_app_state", "chat.mindroom.menubar", 1) == (
+        "Desktop command must target an application in the local allowlist."
+    )
+    protected_app = "com.apple.SecurityAgent"
+    assert await _app_error(bridge, transport, "get_app_state", protected_app, 2) == protected_security_app_error(
+        protected_app,
+    )
 
 
 def test_control_can_never_be_granted_remotely() -> None:
@@ -3969,6 +4057,21 @@ async def test_omitted_controller_key_grants_only_primary_while_revoke_clears_al
         assert revoked["controllers"][key_b]["control_available"] is False
         assert revoked["controllers"][key_a]["shell"]["auto_approve_until_revoked"] is False
         assert revoked["controllers"][key_b]["shell"]["auto_approve_remaining_seconds"] == 0
+
+        for controller, requester, agent, error in (
+            (ctrl_a, ALICE, "agent_a", "Whole-computer control is no longer active. Ask the user to resume control."),
+            (ctrl_b, BOB, "agent_b", "Desktop command must target an application in the local allowlist."),
+        ):
+            command = _command(
+                "get_app_state",
+                request_id=f"read-after-revoke-{agent}",
+                sequence=2,
+                requester_id=requester,
+                agent_name=agent,
+                parameters={"app": OTHER_APP_ID},
+            )
+            await _handle(bridge, _controller_event(controller, command))
+            assert _response(transport).error == error
     finally:
         await bridge.stop()
         bridge.close()
