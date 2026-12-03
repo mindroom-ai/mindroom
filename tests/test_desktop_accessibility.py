@@ -3516,25 +3516,16 @@ def test_mac_perform_menu_shortcut_matches_enabled_items_and_fails_closed(
         backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "z"), target=target)
 
 
-def test_mac_menu_rechecks_enabled_and_pinned_responder_before_press(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A menu item can become disabled after lookup, or the responder can move during the delivery guard."""
+def test_mac_menu_rechecks_enabled_and_pinned_responder_before_press() -> None:
+    """Neither a disabled item nor a moved responder may be pressed after the delivery guard."""
     backend, services, _ = _fake_mac_backend()
     services.attributes[("app", 42)] = {"AXMenuBar": "menu"}
     services.attributes["menu"] = {"children": ["save"]}
     services.attributes["save"] = {"role": "AXMenuItem", "AXMenuItemCmdChar": "S", "enabled": True}
     state = backend.get_app_state("com.example.Editor")
-    copy_attribute = services.AXUIElementCopyAttributeValue
-
-    def disable_after_lookup(ref: object, attr: str, unused: object) -> tuple[int, object | None]:
-        result = copy_attribute(ref, attr, unused)
-        if ref == "save" and attr == services.kAXEnabledAttribute:
-            services.attributes["save"]["enabled"] = False
-        return result
-
-    with monkeypatch.context() as patch:
-        patch.setattr(services, "AXUIElementCopyAttributeValue", disable_after_lookup)
-        with pytest.raises(AccessibilityError, match="No enabled accessibility menu item"):
-            backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "s"))
+    target = KeyboardTarget(guard=lambda: services.attributes["save"].update(enabled=False))
+    with pytest.raises(AccessibilityError, match="No enabled accessibility menu item"):
+        backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "s"), target=target)
     services.attributes["save"]["enabled"] = True
     target = KeyboardTarget(guard=lambda: setattr(services, "window", "window-2"))
     with pytest.raises(AccessibilityError, match="not the accessibility shortcut responder"):

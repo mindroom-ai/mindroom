@@ -1578,11 +1578,21 @@ def test_inactive_editor_markdown_paste_and_undo(
     assert services.frontmost_calls == []
 
 
-def test_cmd_a_without_menu_binding_selects_the_focused_editor_via_ax(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Select All still uses the native range for an ordinary window without that menu binding."""
-    backend, services, _ = _batched_backend()
+@pytest.mark.parametrize(("disabled_binding", "range_settable"), [(False, True), (True, True), (True, False)])
+def test_cmd_a_uses_native_selection_without_an_enabled_menu_binding(
+    monkeypatch: pytest.MonkeyPatch,
+    disabled_binding: bool,
+    range_settable: bool,
+) -> None:
+    """Use the native range without pressing a disabled item or posting keys for it."""
+    backend, services, workspace = _batched_backend()
+    workspace.applications[0].active = False
+    if disabled_binding:
+        services.attributes[("app", 42)] = {"AXMenuBar": "menu"}
+        services.attributes["menu"] = {"children": ["select-all"]}
+        services.attributes["select-all"] = {"role": "AXMenuItem", "AXMenuItemCmdChar": "A", "enabled": False}
     services.attributes["button"].update(role="AXTextArea", AXNumberOfCharacters=5)
-    services.settable_attributes["button"] = {"AXSelectedTextRange"}
+    services.settable_attributes["button"] = {"AXSelectedTextRange"} if range_settable else set()
     services.focused_element = "button"
     state = backend.get_app_state(APP_ID)
     monkeypatch.setattr(sys, "platform", "darwin")
@@ -1591,12 +1601,16 @@ def test_cmd_a_without_menu_binding_selects_the_focused_editor_via_ax(monkeypatc
     monkeypatch.setattr(macos_input, "keypress_background", lambda *_a, **_kw: pytest.fail("Select All should use AX"))
     provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
 
-    provider.keypress(app_id=APP_ID, state_id=state.state_id, keys=["cmd", "a"])
+    if range_settable:
+        provider.keypress(app_id=APP_ID, state_id=state.state_id, keys=["cmd", "a"])
+    else:
+        with pytest.raises(AccessibilityError, match="No enabled accessibility menu item"):
+            provider.keypress(app_id=APP_ID, state_id=state.state_id, keys=["cmd", "a"])
 
     ax_range = services.AXValueCreate(4, services.CFRange(0, 5))
-    assert [call for call in services.set_attribute_calls if call[0] == "button"] == [
-        ("button", "AXSelectedTextRange", ax_range),
-    ]
+    assert [call for call in services.set_attribute_calls if call[0] == "button"] == (
+        [("button", "AXSelectedTextRange", ax_range)] if range_settable else []
+    )
     assert services.performed_actions == []
 
 

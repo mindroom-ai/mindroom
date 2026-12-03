@@ -1805,6 +1805,7 @@ class MacAccessibilityBackend:
         app_reference = self._services.AXUIElementCreateApplication(int(application.processIdentifier()))
         skip_host_menu = is_xpc_panel or stored.allow_xpc_panel or (target is not None and target.allow_xpc_panel)
         focused_attr = self._services.kAXFocusedWindowAttribute
+        select_all = shortcut == ("A", 0)
         if not skip_host_menu:
             item, matched = self._find_menu_shortcut_item(app_reference, shortcut)
             if matched and self._copy_attribute(app_reference, focused_attr) != window:
@@ -1812,28 +1813,37 @@ class MacAccessibilityBackend:
                 self._require_shortcut_window(app_reference, window)
                 item, matched = self._find_menu_shortcut_item(app_reference, shortcut)
             if matched:
-                return self._press_pinned_menu_item(item, app_reference, window, target=target)
-        # A missing binding permits native Select All or guarded PID input, unlike a disabled binding.
+                return self._invoke_pinned_menu_shortcut(
+                    item,
+                    app_reference,
+                    window,
+                    target=target,
+                    select_all=select_all,
+                )
+        # Only a missing binding can fall back to guarded PID input.
         return (
-            shortcut == ("A", 0)
+            select_all
             and (skip_host_menu or self._copy_attribute(app_reference, focused_attr) == window)
             and self._select_all_focused_text_via_ax(app_reference, target=target)
         )
 
-    def _press_pinned_menu_item(
+    def _invoke_pinned_menu_shortcut(
         self,
         item: object | None,
         app_reference: object,
         window: object,
         *,
         target: KeyboardTarget | None,
+        select_all: bool,
     ) -> bool:
-        if item is None or self._copy_attribute(item, self._services.kAXEnabledAttribute) != 1:
-            msg = "No enabled accessibility menu item matches the shortcut; no shortcut was invoked."
-            raise AccessibilityError(msg)
         if target is not None:
             target()
         self._require_shortcut_window(app_reference, window)
+        if item is None or self._copy_attribute(item, self._services.kAXEnabledAttribute) != 1:
+            if select_all and self._select_all_focused_text_via_ax(app_reference, target=target):
+                return True
+            msg = "No enabled accessibility menu item matches the shortcut; no shortcut was invoked."
+            raise AccessibilityError(msg)
         error = self._services.AXUIElementPerformAction(item, self._services.kAXPressAction)
         if error == self._services.kAXErrorSuccess:
             return True
