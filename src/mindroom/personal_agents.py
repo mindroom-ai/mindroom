@@ -33,14 +33,19 @@ from mindroom.config.yaml_includes import load_yaml_config_source
 from mindroom.constants import RESERVED_ENTITY_NAMES, runtime_matrix_homeserver
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
+from mindroom.logging_config import get_logger
 from mindroom.managed_avatars import normalized_avatar_png
 from mindroom.matrix.avatar import set_user_avatar_from_png
+from mindroom.matrix.client_room_admin import create_room, invite_to_room
 from mindroom.matrix.identity import MatrixID, managed_account_key, matrix_account_user_id
+from mindroom.matrix.invited_rooms_store import invited_rooms_path, remember_invited_room
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.matrix.users import (
+    AgentMatrixUser,
     ManagedAccountProvisioningRequest,
     create_agent_user,
     preflight_managed_account_provisioning,
+    throwaway_agent_session,
 )
 from mindroom.matrix_identifiers import agent_username_localpart, namespaced_username_localpart
 from mindroom.requester_identity import resolve_human_requester_alias, runtime_matrix_domain
@@ -56,6 +61,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.state import MatrixAccount
 
 type _RosterEntry = PersonalAgentRosterEntry | CreatedAgentEntry
+
+logger = get_logger(__name__)
 
 _EDIT_FIELDS = tuple(GeneratedAgentEdits.model_fields)
 _TOOL_DELTA_FIELDS = ("add_tools", "remove_tools")
@@ -535,6 +542,43 @@ def _reserve_created_agent(config: Config, runtime_paths: RuntimePaths, entry: C
         _REGISTERING.add(name)
 
 
+async def _open_owner_room(
+    homeserver: str,
+    user: AgentMatrixUser,
+    owner: str,
+    runtime_paths: RuntimePaths,
+) -> str | None:
+    """Open a private room as the new agent and invite its owner, returning None when the owner must invite it instead."""
+    try:
+        async with throwaway_agent_session(homeserver, user, runtime_paths) as client:
+            room_id = await create_room(
+                client,
+                name=user.display_name,
+                admin_users=[owner],
+                initial_state=[
+                    {"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": "invite"}},
+                    {
+                        "type": "m.room.history_visibility",
+                        "state_key": "",
+                        "content": {"history_visibility": "invited"},
+                    },
+                ],
+            )
+            if room_id is None or not await invite_to_room(client, room_id, owner):
+                # The agent's bot leaves a room it does not keep when it starts.
+                return None
+            # Kept before the reload that starts the agent's bot, which would otherwise leave the room.
+            await run_blocking_until_complete(
+                remember_invited_room,
+                invited_rooms_path(runtime_paths, user.agent_name),
+                room_id,
+            )
+            return room_id
+    except Exception:
+        logger.warning("created_agent_room_failed", agent_name=user.agent_name, exc_info=True)
+        return None
+
+
 async def provision_created_agent(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -546,8 +590,11 @@ async def provision_created_agent(
     role: str,
     instructions: list[str] | None,
     tools: list[str] | None,
-) -> str:
-    """Create an agent from `creator` for the requester and return its Matrix ID, registering it as personal agents are."""
+) -> tuple[str, str | None]:
+    """Create an agent from `creator` for the requester, registering it as personal agents are.
+
+    Return its Matrix ID and the private room it invited its owner to, or None when that room could not be opened.
+    """
     slug = re.sub(r"[^a-z0-9_]", "_", name.lower()).strip("_")[:30]
     if not slug:
         msg = f"{name!r} has no letters or digits to name the agent by; choose another name"
@@ -569,6 +616,11 @@ async def provision_created_agent(
             msg = f"Registering {entry.agent_name} failed: {exc}"
             raise _GeneratedAgentError(msg) from exc
         raise
-    active = entry.model_copy(update={"pending": False})
-    await run_blocking_until_complete(_settle_roster_entry, runtime_paths, entry, active)
-    return user.user_id
+    # The entry stays pending until the room is kept, so no reload starts the bot before then and it leaves the room.
+    room_id = None
+    try:
+        room_id = await _open_owner_room(homeserver, user, owner, runtime_paths)
+    finally:
+        active = entry.model_copy(update={"pending": False})
+        await run_blocking_until_complete(_settle_roster_entry, runtime_paths, entry, active)
+    return user.user_id, room_id

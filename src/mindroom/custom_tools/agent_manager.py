@@ -169,7 +169,7 @@ class AgentManagerTools(Toolkit):
             return f"Updated {self.agent_name}: {', '.join(summary)}."
         try:
             if action == "create" and name is not None and display_name is not None and role is not None:
-                user_id = await self._run(
+                user_id, room_id = await self._run(
                     provision_created_agent,
                     creator=self.agent_name,
                     name=name,
@@ -179,7 +179,9 @@ class AgentManagerTools(Toolkit):
                     tools=tools,
                 )
                 message = (
-                    f"Created {user_id}. Invite {user_id} to a room to talk to it; it accepts invites from its owners."
+                    f"Created {user_id} and invited you to its private room {room_id}."
+                    if room_id is not None
+                    else f"Created {user_id}. Invite {user_id} to a room to talk to it; it accepts invites from its owners."
                 )
             elif action == "set_avatar" and attachment_id is not None:
                 context = require_tool_runtime_context()

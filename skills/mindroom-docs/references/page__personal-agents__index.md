@@ -217,7 +217,7 @@ agents:
 The person asks `mind` for a helper, and `mind` calls `agent_manager_write(action="create", ...)` with a `name`, a `display_name`, a `role`, and optionally `instructions` and `tools`.
 
 - The new agent's ID is the creator's name, an underscore, and the `name` lowercased with other characters turned into underscores, trimmed of leading and trailing underscores, and cut to 30 characters, so `Research Helper` from `mind` gives `mind_research_helper`.
-  The tool replies with its Matrix ID.
+  The tool replies with its Matrix ID and the private room it invited the person to.
 - `tools` come from the creator's tools, with the creator's settings for each, and omitting `tools` gives the new agent all of them.
   Asking for a tool the creator lacks is refused with the list of names it may use.
 - `instructions` replace the creator's, and omitting them keeps the creator's.
@@ -228,8 +228,10 @@ The person asks `mind` for a helper, and `mind` calls `agent_manager_write(actio
 - If the creator lists itself in `delegate_to`, the created agent can run fresh copies of itself as [subagents](https://docs.mindroom.chat/tools/agent-orchestration/#agent-delegation), even if its tool list was narrowed.
   It never inherits the creator's other delegation targets, and its subagents can use dedicated workers only if the creator also has `dedicated_subagent_workers` enabled.
 
-The new agent joins no room by itself.
-The owner invites its Matrix ID to a room to talk to it, and the agent accepts because the invitation comes from an owner.
+Right after it is created, the new agent opens a private, invite-only room named after its `display_name`, makes the person who asked a room admin, and invites them.
+It signs in for this on a temporary Matrix device that it signs out right after, so its own device is created when it first starts.
+If that room cannot be opened, the agent is still created, and the tool reply asks the owner to invite it.
+Owners can also invite its Matrix ID to any other room, and the agent accepts because the invitation comes from an owner.
 Authored config cannot reference a created agent, so a `delegate_to` list or a team that names one fails to load.
 A change to a created agent through `self_config` or `config_manager` is refused with `agents.<name> was created by another agent; its owners change it with agent_manager_write(action="update", ...)`, because saving it to `config.yaml` would lose it.
 
