@@ -20,6 +20,7 @@ from mindroom.orchestration.entity_fleet import _FleetShutdown
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
+from mindroom.scheduling.run_telemetry import get_schedule_telemetry
 from mindroom.scheduling.tasks import (
     ScheduledTaskRecord,
     ScheduledWorkflow,
@@ -720,6 +721,10 @@ async def test_a_cancel_during_an_edit_leaves_the_task_cancelled(tmp_path: Path,
     assert cancelled.result().startswith("✅ Cancelled")
     assert room.task()["content"]["status"] == "cancelled"
     assert ScheduledWorkflow.model_validate_json(room.task()["content"]["workflow"]).message == "Water the plants twice"
+    run = get_schedule_telemetry(runtime_paths, ROOM_ID, TASK_ID)
+    assert run is not None
+    assert run.next_run_at is None
+    assert run.run_count == 0
 
 
 @pytest.mark.asyncio
@@ -1043,6 +1048,11 @@ async def test_unnamed_scheduled_prompt_is_routed_in_process(tmp_path: Path) -> 
     assert (client, room_id) == (agent.client, ROOM_ID)
     assert trigger.get("m.mentions", {}).get("user_ids", []) == []
     assert trigger["com.mindroom.source_kind"] == "scheduled"
+    telemetry = get_schedule_telemetry(runtime_paths, ROOM_ID, TASK_ID)
+    assert telemetry is not None
+    assert (telemetry.run_count, telemetry.last_outcome) == (1, "delivered")
+    assert telemetry.next_run_at is None
+    assert room.task()["content"]["status"] == "completed"
     # The owner account, the room's steward here, only stored the task's state.
     assert room.task()["sender"] == ids["router"]
     assert room.task()["content"]["owner"] == ids["general"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Annotated, Literal
@@ -21,6 +22,7 @@ from mindroom.scheduling.errors import (
     ScheduledTaskStorageError,
     SchedulingError,
 )
+from mindroom.scheduling.run_telemetry import get_room_schedule_telemetry, get_schedule_telemetry
 from mindroom.scheduling.tasks import (
     build_edited_scheduled_workflow,
     cancel_scheduled_task,
@@ -34,6 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from mindroom.constants import RuntimePaths
+    from mindroom.scheduling.run_telemetry import ScheduleRunTelemetry
     from mindroom.scheduling.tasks import ScheduledTaskRecord
 
 router = APIRouter(prefix="/api/schedules", tags=["schedules"])
@@ -61,6 +64,11 @@ class ScheduledTaskResponse(BaseModel):
     silent: bool
     created_by: str | None = None
     created_at: datetime | None = None
+    run_count: int = 0
+    last_fired_at: datetime | None = None
+    last_completed_at: datetime | None = None
+    last_outcome: str | None = None
+    last_error: str | None = None
 
 
 class UnreadableScheduleRoom(BaseModel):
@@ -173,9 +181,13 @@ def _task_response(
     timezone: str,
     runtime_paths: RuntimePaths,
     current_time: datetime | None = None,
+    telemetry: ScheduleRunTelemetry | None = None,
 ) -> ScheduledTaskResponse:
     """Build the API response payload for a stored scheduled task."""
     workflow = task.workflow
+    next_run_at = workflow.next_run_at(current_time) if telemetry is None else None
+    if telemetry is not None and task.status == "pending":
+        next_run_at = telemetry.next_run_at or workflow.next_run_at(current_time)
     return ScheduledTaskResponse(
         task_id=task.task_id,
         room_id=task.room_id,
@@ -183,7 +195,7 @@ def _task_response(
         status=task.status,
         schedule_type=workflow.schedule_type,
         execute_at=workflow.execute_at,
-        next_run_at=workflow.next_run_at(current_time),
+        next_run_at=next_run_at,
         cron_expression=workflow.cron_schedule.to_cron_string() if workflow.cron_schedule else None,
         cron_description=workflow.cron_description(timezone, current_time),
         timezone=timezone,
@@ -196,6 +208,11 @@ def _task_response(
         silent=workflow.silent,
         created_by=workflow.created_by,
         created_at=task.created_at,
+        run_count=telemetry.run_count if telemetry else 0,
+        last_fired_at=telemetry.last_fired_at if telemetry else None,
+        last_completed_at=telemetry.last_completed_at if telemetry else None,
+        last_outcome=telemetry.last_outcome if telemetry else None,
+        last_error=telemetry.last_error if telemetry else None,
     )
 
 
@@ -238,11 +255,13 @@ async def list_schedules(
                 ),
             )
         else:
+            telemetry = await asyncio.to_thread(get_room_schedule_telemetry, runtime_paths, resolved_room_id)
             tasks.extend(
                 _task_response(
                     task,
                     timezone=scheduled_task_timezone(task.workflow, runtime_config),
                     runtime_paths=runtime_paths,
+                    telemetry=telemetry.get(task.task_id),
                 )
                 for task in room_tasks
             )
@@ -289,10 +308,12 @@ async def update_schedule(
     except SchedulingError as e:
         raise _http_error(e) from e
 
+    telemetry = await asyncio.to_thread(get_schedule_telemetry, runtime_paths, resolved_room_id, task_id)
     return _task_response(
         updated_task,
         timezone=scheduled_task_timezone(updated_task.workflow, runtime_config),
         runtime_paths=runtime_paths,
+        telemetry=telemetry,
     )
 
 

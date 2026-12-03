@@ -36,6 +36,7 @@ from mindroom.scheduling.recurring_schedule import (
     complete_recurring_occurrence,
     plan_recurring_occurrence,
 )
+from mindroom.scheduling.run_telemetry import set_schedule_next_run
 from mindroom.scheduling.tasks import (
     SCHEDULE_CANCELLED_REASON,
     get_scheduled_task,
@@ -430,6 +431,7 @@ class _TaskRunner:
                         runtime_paths=runtime.runtime_paths,
                     )
                     if task is None:
+                        set_schedule_next_run(runtime.runtime_paths, self.room_id, self.task_id, None)
                         return None
                     if departed_task != task:
                         membership_config = runtime.config_provider()
@@ -612,6 +614,12 @@ class _TaskRunner:
                     except RecurringCheckpointUnavailableError:
                         await asyncio.sleep(_TASK_STATE_POLL_INTERVAL_SECONDS)
                         continue
+                    set_schedule_next_run(
+                        self.runtime.runtime_paths,
+                        self.room_id,
+                        task_id,
+                        occurrence.checkpoint.next_run_at,
+                    )
                     delay = (occurrence.checkpoint.next_run_at - datetime.now(UTC)).total_seconds()
                     if delay > 0:
                         await asyncio.sleep(min(delay, _TASK_STATE_POLL_INTERVAL_SECONDS))
@@ -621,12 +629,13 @@ class _TaskRunner:
                     if outcome.status in {"retry", "held"}:
                         await asyncio.sleep(_TASK_STATE_POLL_INTERVAL_SECONDS)
                         continue
-                    await complete_recurring_occurrence(
+                    next_run = await complete_recurring_occurrence(
                         occurrence,
                         cron_string,
                         datetime.now(UTC),
                         cron_timezone=scheduled_cron_timezone(workflow),
                     )
+                    set_schedule_next_run(self.runtime.runtime_paths, self.room_id, task_id, next_run)
         except asyncio.CancelledError:
             with bound_log_context(**current_target.log_context):
                 logger.info("cron_task_cancelled", task_id=task_id)
@@ -663,6 +672,7 @@ class _TaskRunner:
                             logger.error("No execution time provided for one-time task", task_id=task_id)
                             return
 
+                        set_schedule_next_run(self.runtime.runtime_paths, self.room_id, task_id, execute_at)
                         delay = (execute_at - datetime.now(UTC)).total_seconds()
                         if delay <= 0:
                             break
@@ -782,6 +792,7 @@ async def _save_task_status(
         created_at=task.created_at,
         writers=writers,
     )
+    set_schedule_next_run(writers.runtime_paths, task.room_id, task.task_id, None)
 
 
 async def _withdraw_unsent_scheduled_call(task_id: str) -> None:

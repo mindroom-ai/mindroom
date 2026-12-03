@@ -134,6 +134,7 @@ from mindroom.room_activity.note import room_activity_context_message
 from mindroom.room_tree.note import with_room_tree
 from mindroom.run_telemetry import TurnTelemetry, prior_provider_calls
 from mindroom.runtime_resolution import resolve_agent_storage
+from mindroom.scheduling.run_telemetry import record_schedule_outcome, record_schedule_run_started
 from mindroom.scheduling.scheduled_run_records import record_silent_schedule_started_if_needed
 from mindroom.skill_learning.capture import SkillReviewCapture
 from mindroom.streaming import (
@@ -728,6 +729,17 @@ class ResponseRunner:
             handle = current_span()
             await self._exit_unended_span(handle, error, target=target, contact_turn=request.contact is not None)
             if isinstance(error, _PostLockRequestPreparationError) and handle is not None and handle.exited:
+                envelope = request.response_envelope
+                if envelope.scheduled_task_id is not None and not current_task_is_process_shutdown():
+                    await asyncio.to_thread(
+                        record_schedule_outcome,
+                        self.deps.runtime_paths,
+                        envelope.room_id,
+                        envelope.scheduled_task_id,
+                        outcome="failed",
+                        source_event_id=envelope.scheduled_source_event_id or envelope.source_event_id,
+                        error=str(error.__cause__ or error),
+                    )
                 return Owned()
             raise
 
@@ -1425,6 +1437,15 @@ class ResponseRunner:
             return claimed
         if claimed.on_reply_claimed is not None:
             await claimed.on_reply_claimed()
+        envelope = claimed.response_envelope
+        if envelope.scheduled_task_id is not None:
+            await asyncio.to_thread(
+                record_schedule_run_started,
+                self.deps.runtime_paths,
+                envelope.room_id,
+                envelope.scheduled_task_id,
+                source_event_id=envelope.scheduled_source_event_id or envelope.source_event_id,
+            )
         await record_silent_schedule_started_if_needed(
             entity_name=self.deps.agent_name,
             agent_names=claimed.participating_agent_names or (self.deps.agent_name,),

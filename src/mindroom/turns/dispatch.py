@@ -29,6 +29,7 @@ from mindroom.constants import (
     ROUTER_AGENT_NAME,
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
+    SCHEDULED_TASK_ID_KEY,
     VOICE_PREFIX,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_TRANSCRIPT_KEY,
@@ -307,6 +308,8 @@ def _attachment_parts(prepared: _PreparedTextDispatch) -> tuple[list[str], list[
         extra_content[SCHEDULED_HISTORY_LIMIT_KEY] = prepared.dispatch.scheduled_history_budget.limit
     if prepared.dispatch.scheduled_model is not None:
         extra_content[SCHEDULED_MODEL_KEY] = prepared.dispatch.scheduled_model
+    if prepared.dispatch.envelope.scheduled_task_id is not None:
+        extra_content[SCHEDULED_TASK_ID_KEY] = prepared.dispatch.envelope.scheduled_task_id
     return message_attachment_ids, trusted_attachment_ids, extra_content
 
 

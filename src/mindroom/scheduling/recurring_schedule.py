@@ -221,8 +221,8 @@ async def complete_recurring_occurrence(
     now: datetime,
     *,
     cron_timezone: str = "UTC",
-) -> None:
-    """Advance after delivery, hook suppression, or a terminal preparation failure."""
+) -> datetime:
+    """Return the next fire time after persisting the completed occurrence."""
     completed_at = max(now.astimezone(UTC), occurrence.checkpoint.next_run_at.astimezone(UTC))
     latest = _prev_cron_run_utc(cron, completed_at + timedelta(microseconds=1), cron_timezone)
     checkpoint = replace(
@@ -245,3 +245,4 @@ async def complete_recurring_occurrence(
             skipped_through=checkpoint.last_skipped_at.isoformat(),
             reason=checkpoint.skip_reason,
         )
+    return checkpoint.next_run_at

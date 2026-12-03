@@ -1,0 +1,143 @@
+"""Local schedule telemetry reduces all observations of one trigger to a durable status."""
+
+from __future__ import annotations
+
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import UTC, datetime, timedelta, timezone
+from stat import S_IMODE
+from typing import TYPE_CHECKING
+
+from structlog.testing import capture_logs
+
+from mindroom.scheduling.run_telemetry import (
+    get_room_schedule_telemetry,
+    get_schedule_telemetry,
+    record_schedule_fired,
+    record_schedule_outcome,
+    record_schedule_run_started,
+    set_schedule_next_run,
+)
+from tests.conftest import test_runtime_paths
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+_ROOM, _TASK = "!room:localhost", "daily"
+_NOW = datetime(2026, 12, 3, 12, tzinfo=UTC)
+_LATER = _NOW + timedelta(hours=1)
+
+
+def test_next_run_is_durable_room_scoped_and_unchanged_by_duplicate_plans(tmp_path: Path) -> None:
+    """An absent store stays absent on reads; the first ETA creates a WAL DB with room-scoped rows."""
+    paths = test_runtime_paths(tmp_path)
+    tracking = paths.storage_root / "tracking"
+    assert get_room_schedule_telemetry(paths, _ROOM) == {}
+    assert get_schedule_telemetry(paths, _ROOM, _TASK) is None
+    set_schedule_next_run(paths, _ROOM, _TASK, None)
+    assert not tracking.exists()
+
+    set_schedule_next_run(paths, _ROOM, _TASK, _LATER.astimezone(timezone(timedelta(hours=-8))))
+    set_schedule_next_run(paths, "!other:localhost", _TASK, _NOW)
+    [run] = get_room_schedule_telemetry(test_runtime_paths(tmp_path), _ROOM).values()
+    assert run.next_run_at == _LATER
+    assert run.next_run_at.tzinfo is UTC
+    assert run.run_count == 0
+    set_schedule_next_run(paths, _ROOM, _TASK, _LATER)
+    assert get_schedule_telemetry(paths, _ROOM, _TASK) == run
+    assert S_IMODE(tracking.stat().st_mode) == 0o700
+    with closing(sqlite3.connect(tracking / "schedule_telemetry.db")) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+    set_schedule_next_run(paths, _ROOM, _TASK, None)
+    cleared = get_schedule_telemetry(paths, _ROOM, _TASK)
+    assert cleared is not None
+    assert cleared.next_run_at is None
+    set_schedule_next_run(paths, _ROOM, _TASK, None)
+    assert get_schedule_telemetry(paths, _ROOM, _TASK) == cleared
+
+
+def test_concurrent_responders_and_late_ack_count_once_and_keep_strongest_result(tmp_path: Path) -> None:
+    """A trigger can start before delivery is acknowledged; failed outranks all other responders' endings."""
+    paths = test_runtime_paths(tmp_path)
+    event = "$trigger"
+    set_schedule_next_run(paths, _ROOM, _TASK, _LATER)
+    record_schedule_run_started(paths, _ROOM, _TASK, source_event_id=event, started_at=_NOW)
+    running = get_schedule_telemetry(paths, _ROOM, _TASK)
+    assert running is not None
+    assert running.last_outcome == "running"
+    assert running.last_completed_at is None
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        writes = [
+            pool.submit(record_schedule_outcome, paths, _ROOM, _TASK, source_event_id=event, outcome=outcome)
+            for outcome in ("reported", "suppressed", "no_report", "cancelled", "failed")
+        ]
+        for write in writes:
+            write.result()
+    run = get_schedule_telemetry(paths, _ROOM, _TASK)
+    assert run is not None
+    assert (run.run_count, run.last_outcome) == (1, "failed")
+    assert run.last_fired_at == _NOW
+    assert run.next_run_at == _LATER
+    record_schedule_fired(paths, _ROOM, _TASK, source_event_id=event, fired_at=_NOW - timedelta(seconds=1))
+    assert get_schedule_telemetry(paths, _ROOM, _TASK) == run
+
+
+def test_equal_rank_refreshes_error_and_new_occurrences_reset_ending(tmp_path: Path) -> None:
+    """Sanitize failures; the next dated or eventless fire must not inherit the prior completion."""
+    paths = test_runtime_paths(tmp_path)
+    record_schedule_outcome(paths, _ROOM, _TASK, outcome="failed", source_event_id="$one", completed_at=_NOW)
+    record_schedule_outcome(
+        paths,
+        _ROOM,
+        _TASK,
+        outcome="failed",
+        source_event_id="$one",
+        completed_at=_LATER,
+        error="Authorization: Bearer example-secret-token\nNetwork\x00failure " + "x" * 300,
+    )
+    failed = get_schedule_telemetry(paths, _ROOM, _TASK)
+    assert failed is not None
+    assert failed.run_count == 1
+    assert (failed.last_fired_at, failed.last_completed_at) == (_NOW, _LATER)
+    assert failed.last_error is not None
+    assert len(failed.last_error) <= 240
+    assert "example-secret-token" not in failed.last_error
+    assert "Network failure" in failed.last_error
+    assert failed.last_error.isprintable()
+
+    record_schedule_fired(paths, _ROOM, _TASK, source_event_id="$two", fired_at=_LATER)
+    delivered = get_schedule_telemetry(paths, _ROOM, _TASK)
+    assert delivered is not None
+    assert delivered.run_count == 2
+    assert (delivered.last_source_event_id, delivered.last_outcome) == ("$two", "delivered")
+    assert delivered.last_completed_at is delivered.last_error is None
+    record_schedule_outcome(paths, _ROOM, _TASK, outcome="failed", error="offline")
+    record_schedule_outcome(paths, _ROOM, _TASK, outcome="suppressed", completed_at=_LATER)
+    suppressed = get_schedule_telemetry(paths, _ROOM, _TASK)
+    assert suppressed is not None
+    assert suppressed.run_count == 4
+    assert suppressed.last_source_event_id is suppressed.last_error is None
+    assert (suppressed.last_fired_at, suppressed.last_completed_at, suppressed.last_outcome) == (
+        _LATER,
+        _LATER,
+        "suppressed",
+    )
+
+
+def test_sqlite_errors_are_fail_open_with_warnings(tmp_path: Path) -> None:
+    """A damaged DB neither looks like a completed run nor breaks the caller trying to record it."""
+    paths = test_runtime_paths(tmp_path)
+    tracking = paths.storage_root / "tracking"
+    tracking.mkdir(parents=True)
+    (tracking / "schedule_telemetry.db").write_bytes(b"not an SQLite database")
+    with capture_logs() as logs:
+        assert get_room_schedule_telemetry(paths, _ROOM) == {}
+        assert get_schedule_telemetry(paths, _ROOM, _TASK) is None
+        record_schedule_fired(paths, _ROOM, _TASK, source_event_id="$trigger")
+        set_schedule_next_run(paths, _ROOM, _TASK, _LATER)
+    assert {(entry["log_level"], entry["event"]) for entry in logs} == {
+        ("warning", "schedule_telemetry_read_failed"),
+        ("warning", "schedule_telemetry_write_failed"),
+    }

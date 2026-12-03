@@ -17,13 +17,14 @@ from structlog.testing import capture_logs
 
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.constants import ROUTER_AGENT_NAME, SCHEDULED_TASK_ID_KEY
 from mindroom.hooks import EVENT_SCHEDULE_FIRED, HookRegistry, HookRegistryState, ScheduleFiredContext, hook
 from mindroom.matrix import client_delivery
 from mindroom.matrix.large_messages import MatrixEventTooLargeError
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling import recurring_schedule
 from mindroom.scheduling import runtime as scheduling
+from mindroom.scheduling.run_telemetry import get_schedule_telemetry
 from mindroom.scheduling.tasks import CronSchedule, ScheduledWorkflow, scheduled_cron_timezone
 from tests.conftest import delivered_matrix_event, delivered_matrix_side_effect
 from tests.conftest import test_runtime_paths as runtime_paths
@@ -167,12 +168,21 @@ async def test_restart_catches_recent_daily_run_once(tmp_path: Path, monkeypatch
     client = client_for(task)
 
     await run_until_wait(task, client, tmp_path)
+    assert task.room_id is not None
+    run = get_schedule_telemetry(runtime_paths(tmp_path), task.room_id, "daily")
+    assert run is not None
+    assert run.run_count == 0
+    assert run.next_run_at == datetime(2026, 1, 15, 7, tzinfo=UTC)
     clock.now = datetime(2026, 1, 15, 7, 1, tzinfo=UTC)
     await run_until_wait(task, client, tmp_path)
     assert sent.await_count == 1
 
     await run_until_wait(task, client, tmp_path)
     assert sent.await_count == 1
+    run = get_schedule_telemetry(runtime_paths(tmp_path), task.room_id, "daily")
+    assert run is not None
+    assert (run.run_count, run.last_source_event_id) == (1, "$trigger")
+    assert run.next_run_at == datetime(2026, 1, 16, 7, tzinfo=UTC)
 
 
 @pytest.mark.asyncio
@@ -294,6 +304,7 @@ async def test_crash_retry_reuses_frozen_trigger(
     assert len(accepted) == 1
     assert len(attempts) == 2
     assert attempts[0] == attempts[1]
+    assert accepted[attempts[0]][SCHEDULED_TASK_ID_KEY] == "daily"
 
 
 @pytest.mark.asyncio
@@ -318,6 +329,10 @@ async def test_crash_after_send_before_checkpoint_does_not_duplicate(
     assert sent.await_count == 2
     assert sent.await_args_list[0].kwargs["transaction_id"] == sent.await_args_list[1].kwargs["transaction_id"]
     assert sent.await_args_list[0].args[2] == sent.await_args_list[1].args[2]
+    assert task.room_id is not None
+    run = get_schedule_telemetry(runtime_paths(tmp_path), task.room_id, "daily")
+    assert run is not None
+    assert (run.run_count, run.last_source_event_id) == (1, "$trigger")
 
 
 @pytest.mark.asyncio
@@ -338,6 +353,10 @@ async def test_device_change_holds_ambiguous_delivery(
     client.device_id = "REPLACEMENT_DEVICE"
     await run_until_wait(task, client, tmp_path)
     assert sent.await_count == 1
+    assert task.room_id is not None
+    run = get_schedule_telemetry(runtime_paths(tmp_path), task.room_id, "daily")
+    assert run is not None
+    assert run.run_count == 0
 
 
 @pytest.mark.asyncio
@@ -380,6 +399,10 @@ async def test_cancelled_task_never_replays_pending_trigger(
     )
     await run_until_wait(task, client, tmp_path)
     assert sent.await_count == 1
+    assert task.room_id is not None
+    run = get_schedule_telemetry(runtime_paths(tmp_path), task.room_id, "daily")
+    assert run is not None
+    assert run.next_run_at is None
 
 
 @pytest.mark.asyncio

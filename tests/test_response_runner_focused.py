@@ -156,6 +156,7 @@ from mindroom.runtime_shutdown import (
     ResponseShutdownTimeoutError,
     RuntimeShutdownIntent,
 )
+from mindroom.scheduling.run_telemetry import get_schedule_telemetry
 from mindroom.session_storage.summary_rows import Fold, append_summary
 from mindroom.stop import SpanRegistry
 from mindroom.streaming import (
@@ -2588,8 +2589,10 @@ async def test_lifecycle_identity_uses_canonical_requester_before_lock_wait(
 
 @pytest.mark.asyncio
 async def test_preparation_failure_note_describes_the_proximate_error_not_its_cause(tmp_path: Path) -> None:
-    """Only the preparation wrapper is unwrapped when linking an early placeholder failure."""
+    """An early placeholder failure reports the proximate error in the reply and the schedule's history."""
     runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
+    request = _plain_request(_target())
+    envelope = replace(request.response_envelope, scheduled_task_id="daily")
     underlying_error = ValueError("underlying failure")
     proximate_error = RuntimeError("proximate setup failure")
     proximate_error.__cause__ = underlying_error
@@ -2607,10 +2610,13 @@ async def test_preparation_failure_note_describes_the_proximate_error_not_its_ca
         patch("mindroom.response_runner.log_reply_error", new=friendly_error),
     ):
         # The reply's dispatch-failure note answers the turn.
-        assert await runner.generate_response(_plain_request(_target())) == Owned()
+        assert await runner.generate_response(replace(request, response_envelope=envelope)) == Owned()
 
     assert friendly_error.call_args.args[0] is proximate_error
     assert proximate_error.__cause__ is underlying_error
+    run = get_schedule_telemetry(runner.deps.runtime_paths, envelope.room_id, "daily")
+    assert run is not None
+    assert (run.run_count, run.last_outcome, run.last_error) == (1, "failed", "proximate setup failure")
 
 
 @pytest.mark.asyncio

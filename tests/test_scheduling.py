@@ -24,6 +24,7 @@ from mindroom.scheduling import tasks as scheduling
 from mindroom.scheduling.errors import ScheduledTaskStateReadError, ScheduledTaskStateRefusedError, SchedulingError
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.recurring_schedule import RecurringOccurrence, _RecurringCheckpoint
+from mindroom.scheduling.run_telemetry import get_schedule_telemetry, record_schedule_outcome, set_schedule_next_run
 from mindroom.scheduling.runtime import ScheduledTaskRuntime, _TaskRunner
 from mindroom.scheduling.tasks import (
     CronSchedule,
@@ -508,6 +509,17 @@ async def test_list_scheduled_tasks_real_implementation(tmp_path: Path) -> None:
         ],
     )
 
+    paths = schedule_runtime_paths(tmp_path)
+    set_schedule_next_run(paths, "!test:server", "task1", datetime(2026, 12, 4, 10, tzinfo=UTC))
+    record_schedule_outcome(
+        paths,
+        "!test:server",
+        "task1",
+        outcome="failed",
+        error="Matrix unavailable",
+        fired_at=datetime(2026, 12, 3, 10, tzinfo=UTC),
+    )
+
     # Test listing tasks for thread123
     result = await list_scheduled_tasks(
         client=client,
@@ -524,6 +536,8 @@ async def test_list_scheduled_tasks_real_implementation(tmp_path: Path) -> None:
     assert "task1" in current_section
     assert "Test task 1" in current_section
     assert "Test message 1" in current_section
+    for field in ("Next run:", "Last run:", "Runs: 1", "Last outcome: failed", "Last error: Matrix unavailable"):
+        assert field in current_section
     assert "task3" in current_section
     assert "Test task 3" in current_section
     assert "Test message 3" in current_section
@@ -553,6 +567,8 @@ async def test_list_scheduled_tasks_real_implementation(tmp_path: Path) -> None:
     assert "task4" in current_section2
     assert "task1" not in current_section2
     assert "task3" not in current_section2
+    assert "Last run:" not in result2
+    assert "Runs:" not in result2
     assert "task5" in new_thread_section2
 
 
@@ -1952,6 +1968,10 @@ async def test_schedule_task_persists_through_the_room_steward(tmp_path: Path) -
     assert persisted.workflow.thread_id == "$thread"
     assert persisted.workflow.new_thread is False
     assert persisted.workflow.description == "check logs"
+    run = get_schedule_telemetry(runtime_paths, "!test:server", "task1234")
+    assert run is not None
+    assert run.next_run_at == persisted.workflow.execute_at
+    assert run.run_count == 0
     assert persisted.owner_id == client.user_id
     assert start.call_args.kwargs["owner_id"] == client.user_id
     listed = await list_scheduled_tasks(

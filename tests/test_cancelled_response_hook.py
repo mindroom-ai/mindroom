@@ -27,6 +27,7 @@ from mindroom.delivery_gateway import (
 from mindroom.dispatch_source import EDIT_SOURCE_KIND, MESSAGE_SOURCE_KIND
 from mindroom.final_delivery import (
     AwaitingApproval,
+    Cancelled,
     Completed,
     Failed,
     FailureCause,
@@ -60,6 +61,7 @@ from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutc
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_lifecycle import ResponseHookService, ResponseLifecycle, ResponseLifecycleDeps
 from mindroom.response_sources import Owned, ResponseSources
+from mindroom.scheduling.run_telemetry import get_schedule_telemetry, record_schedule_run_started
 from mindroom.turn_record import TurnRecord
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import _hook_plugin as _plugin
@@ -895,6 +897,45 @@ async def test_process_shutdown_escapes_real_best_effort_final_response_transfor
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("process_shutdown", [False, True], ids=["stop", "shutdown"])
+async def test_schedule_cancellation_is_terminal_only_for_a_turn_stop(tmp_path: Path, process_shutdown: bool) -> None:
+    """Shutdown leaves the running observation intact for replay; a stopped turn gets a completion."""
+    config, hooks = _response_hook_service(tmp_path, HookRegistry.empty())
+    paths = runtime_paths_for(config)
+    envelope = replace(_envelope(), scheduled_task_id="daily", scheduled_source_event_id="$trigger")
+    record_schedule_run_started(paths, envelope.room_id, "daily", source_event_id="$trigger")
+    lifecycle = _response_lifecycle(hooks, response_envelope=envelope, correlation_id="corr-stop")
+    lifecycle.deps = replace(lifecycle.deps, process_shutdown_requested=current_task_is_process_shutdown)
+    ready = asyncio.Event()
+
+    async def finalize_after_cancel() -> None:
+        ready.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await lifecycle.finalize(
+                FinalDeliveryOutcome(ending=Cancelled("user_stop")),
+                build_post_response_outcome=lambda _: ResponseOutcome(),
+                post_response_deps=_no_effects,
+            )
+
+    task = asyncio.create_task(finalize_after_cancel())
+    await asyncio.wait_for(ready.wait(), timeout=1)
+    request_task_cancel(task, process_shutdown=process_shutdown)
+    if process_shutdown:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        await task
+
+    run = get_schedule_telemetry(paths, envelope.room_id, "daily")
+    assert run is not None
+    assert run.run_count == 1
+    assert run.last_outcome == ("running" if process_shutdown else "cancelled")
+    assert (run.last_completed_at is None) is process_shutdown
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("existing_event_id", "expected_visible_event_id"), [(None, None), ("$existing", "$existing")])
 async def test_deliver_final_delivery_failure_emits_cancelled_hook(
     tmp_path: Path,
@@ -943,7 +984,7 @@ async def test_deliver_final_delivery_failure_emits_cancelled_hook(
 
     lifecycle = _response_lifecycle(
         response_hooks,
-        response_envelope=_envelope(),
+        response_envelope=replace(_envelope(), scheduled_task_id="failure"),
         correlation_id="corr-delivery-failure",
     )
     finalized = await lifecycle.finalize(
@@ -958,6 +999,10 @@ async def test_deliver_final_delivery_failure_emits_cancelled_hook(
     assert len(cancelled_seen) == 1
     assert cancelled_seen[0].failure_reason == "delivery_failed"
     assert cancelled_seen[0].visible_response_event_id == expected_visible_event_id
+    run = get_schedule_telemetry(runtime_paths_for(config), "!room:localhost", "failure")
+    assert run is not None
+    assert run.run_count == 1
+    assert (run.last_outcome, run.last_error) == ("failed", "delivery_failed")
 
 
 @pytest.mark.asyncio

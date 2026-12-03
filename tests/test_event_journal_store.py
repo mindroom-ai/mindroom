@@ -6573,6 +6573,8 @@ class TestApprovalContinuations:
         continuation = replace(
             original,
             continuation_count=2,
+            scheduled_task_id="daily",
+            scheduled_source_event_id="$scheduled-trigger",
             calls=tuple(replace(call, toolkit_name="shell") for call in original.calls),
         )
         await paused_for_approval(first, continuation)
@@ -6580,6 +6582,7 @@ class TestApprovalContinuations:
         loaded = await reopened.approvals.approval_continuation("approval-1")
         assert loaded is not None
         assert loaded.continuation_count == 2
+        assert (loaded.scheduled_task_id, loaded.scheduled_source_event_id) == ("daily", "$scheduled-trigger")
         assert loaded.state == "ready", loaded.failure
         claimed = await claim_continuation(reopened, "approval-1", runtime_generation="runtime-a")
         assert claimed is not None

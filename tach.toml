@@ -3196,6 +3196,7 @@ expose = ["bind_workflow_engine", "router"]
 [[modules]]
 path = "mindroom.api.main"
 depends_on = [
+    "mindroom.api.room_schedules",
     "mindroom.api.agent_profiles",
     "mindroom.api.room_triggers",
     "mindroom.api.agent_terminals",
@@ -3287,6 +3288,11 @@ visibility = [
     "mindroom.api.room_triggers",
     "mindroom.orchestration.plugin_http_runtime",
 ]
+
+[[modules]]
+path = "mindroom.api.room_schedules"
+depends_on = ["mindroom.api.config_lifecycle", "mindroom.plugin_http", "mindroom.scheduling.run_telemetry"]
+visibility = ["mindroom.api.main"]
 
 [[modules]]
 path = "mindroom.api.room_triggers"
@@ -4184,6 +4190,7 @@ expose = ["WorkflowPeerTools", "workflow_peer_engine_scope"]
 [[modules]]
 path = "mindroom.api.schedules"
 depends_on = [
+    "mindroom.scheduling.run_telemetry",
     "mindroom.api.config_lifecycle",
     "mindroom.matrix.client_room_admin",
     "mindroom.matrix.state",
@@ -5827,6 +5834,7 @@ expose = ["InboxResponses"]
 [[modules]]
 path = "mindroom.response_runner"
 depends_on = [
+    "mindroom.scheduling.run_telemetry",
     "mindroom.matrix.provenance",
     "mindroom.teams.formation",
     "mindroom.ai_policy",
@@ -5948,6 +5956,7 @@ visibility = [
 [[modules]]
 path = "mindroom.response_lifecycle"
 depends_on = [
+    "mindroom.scheduling.run_telemetry",
     "mindroom.bot_runtime_view",
     "mindroom.response_admission",
     "mindroom.cancellation",
@@ -8093,6 +8102,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.conversation_resolver"
 depends_on = [
+    "mindroom.constants",
     "mindroom.entity_resolution",
     "mindroom.hooks",
     "mindroom.matrix.thread_history_result",
@@ -8719,6 +8729,19 @@ path = "mindroom.scheduling.errors"
 depends_on = []
 
 [[modules]]
+path = "mindroom.scheduling.run_telemetry"
+depends_on = ["mindroom.durable_write", "mindroom.logging_config", "mindroom.redaction"]
+visibility = [
+    "mindroom.api.room_schedules",
+    "mindroom.api.schedules",
+    "mindroom.response_lifecycle",
+    "mindroom.response_runner",
+    "mindroom.scheduling.executor",
+    "mindroom.scheduling.runtime",
+    "mindroom.scheduling.tasks",
+]
+
+[[modules]]
 path = "mindroom.scheduling.scheduled_run_records"
 depends_on = [
     "mindroom.path_confinement",
@@ -8749,6 +8772,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.scheduling.tasks"
 depends_on = [
+    "mindroom.scheduling.run_telemetry",
     "mindroom.config.models",
     "mindroom.constants",
     "mindroom.entity_resolution",
@@ -8770,6 +8794,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.scheduling.runtime"
 depends_on = [
+    "mindroom.scheduling.run_telemetry",
     "mindroom.approval.manager",
     "mindroom.constants",
     "mindroom.entity_resolution",
@@ -8795,6 +8820,7 @@ visibility = ["mindroom.scheduling.runtime"]
 [[modules]]
 path = "mindroom.scheduling.executor"
 depends_on = [
+    "mindroom.scheduling.run_telemetry",
     "mindroom.matrix.client_delivery",
     "mindroom.constants",
     "mindroom.hooks",

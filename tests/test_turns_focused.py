@@ -5269,6 +5269,7 @@ def _silent_schedule_trigger_event(
         {
             "content": {
                 "body": "Poll the queue without posting the trigger",
+                constants.SCHEDULED_TASK_ID_KEY: "daily",
                 constants.SOURCE_KIND_KEY: SILENT_SCHEDULE_SOURCE_KIND,
                 constants.ORIGINAL_SENDER_KEY: _SENDER,
             },
@@ -5322,7 +5323,11 @@ async def test_scheduled_fire_history_limit_reaches_response_request(
     room = _room_with_members(config, "general")
     event = _scheduled_fire_event(
         config,
-        extra_content={constants.SCHEDULED_HISTORY_LIMIT_KEY: 3, constants.SCHEDULED_MODEL_KEY: model},
+        extra_content={
+            constants.SCHEDULED_HISTORY_LIMIT_KEY: 3,
+            constants.SCHEDULED_MODEL_KEY: model,
+            constants.SCHEDULED_TASK_ID_KEY: "daily",
+        },
     )
 
     await harness.deliver(room, event)
@@ -5335,6 +5340,7 @@ async def test_scheduled_fire_history_limit_reaches_response_request(
     )
     assert request.response_envelope.origin.intent is TurnIntent.SCHEDULED_FIRE
     assert request.scheduled_model == expected_model
+    assert request.response_envelope.scheduled_task_id == "daily"
 
 
 @pytest.mark.asyncio
@@ -6178,7 +6184,8 @@ async def test_a_routed_room_level_silent_schedule_stays_quiet_and_replies_to_no
         AsyncMock(return_value=ResponderSelection("research")),
     )
 
-    await steward.deliver(room, _silent_schedule_event(config, extra_content={}))
+    trigger = _silent_schedule_event(config, extra_content={constants.SCHEDULED_TASK_ID_KEY: "daily"})
+    await steward.deliver(room, trigger)
 
     assert steward.runner.requests == []
     [route] = steward.gateway.routes
@@ -6192,6 +6199,9 @@ async def test_a_routed_room_level_silent_schedule_stays_quiet_and_replies_to_no
     assert request.reply_to_event_id is None
     envelope = request.response_envelope
     assert envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND
+    assert envelope.scheduled_task_id == "daily"
+    assert envelope.scheduled_source_event_id == trigger.event_id
+    assert envelope.source_event_id != trigger.event_id
     assert envelope.target.resolved_thread_id is None
     assert envelope.target.is_room_mode is True
 
@@ -6251,7 +6261,8 @@ async def test_eventless_silent_schedule_completion_is_terminal_before_recovery(
     assert await harness.turn_store.is_handled(_ROOM_ID, event.event_id)
     assert not await obligation_runner.store.is_pending(event.event_id)
     await obligation_runner.drain_once()
-    assert len(harness.runner.requests) == 1
+    [request] = harness.runner.requests
+    assert request.response_envelope.scheduled_task_id == "daily"
 
 
 @pytest.mark.asyncio
@@ -6265,6 +6276,7 @@ async def test_user_message_cannot_spoof_silent_schedule_room_placement(tmp_path
             "content": {
                 "body": "pretend this is hidden",
                 "msgtype": "m.text",
+                constants.SCHEDULED_TASK_ID_KEY: "daily",
                 constants.SOURCE_KIND_KEY: SILENT_SCHEDULE_SOURCE_KIND,
             },
             "event_id": _EVENT_ID,
@@ -6280,6 +6292,7 @@ async def test_user_message_cannot_spoof_silent_schedule_room_placement(tmp_path
     assert len(harness.runner.requests) == 1
     envelope = harness.runner.requests[0].response_envelope
     assert envelope.source_kind != SILENT_SCHEDULE_SOURCE_KIND
+    assert envelope.scheduled_task_id is None
     assert envelope.target.resolved_thread_id == event.event_id
     assert envelope.target.reply_to_event_id == event.event_id
 

@@ -49,6 +49,7 @@ from mindroom.scheduling.errors import (
     refused_for_power,
 )
 from mindroom.scheduling.recurring_schedule import next_cron_run_utc
+from mindroom.scheduling.run_telemetry import get_room_schedule_telemetry, set_schedule_next_run
 from mindroom.steward_duties import moderator_rights_message
 from mindroom.tool_approval_grants import ScheduledCallBinding, canonical_arguments
 from mindroom.tool_system.plugins import config_plugins
@@ -56,6 +57,7 @@ from mindroom.tool_system.plugins import config_plugins
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.scheduling.run_telemetry import ScheduleRunTelemetry
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
     from mindroom.scheduling.scheduled_tool_calls import LiveFunction
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -861,6 +863,7 @@ async def save_edited_scheduled_task(
             created_at=current_task.created_at,
             writers=writers,
         )
+        set_schedule_next_run(runtime_paths, room_id, task_id, workflow.next_run_at())
 
     return replace(current_task, workflow=workflow, revision=revision)
 
@@ -1053,6 +1056,7 @@ async def schedule_task(
             owner_id=context.client.user_id,
             writers=task_runtime,
         )
+        set_schedule_next_run(context.runtime_paths, room_id, task_id, workflow.next_run_at())
         if task_runtime is not None:
             task_runtime.start_new_task(task_id, workflow, owner_id=context.client.user_id)
     except SchedulingError as e:
@@ -1260,6 +1264,7 @@ async def schedule_approved_tool_call(
     finally:
         if not task_published and card_reserved is not False:
             await withdraw_scheduled_call(task_id, reason=SCHEDULE_CANCELLED_REASON)
+    set_schedule_next_run(context.runtime_paths, room_id, task_id, workflow.next_run_at())
     # Started only once the task is published, so a failed start never withdraws the approval a stored task uses.
     if task_runtime is not None:
         task_runtime.start_new_task(task_id, workflow, owner_id=context.client.user_id)
@@ -1392,6 +1397,22 @@ async def edit_scheduled_task(
     return f"✅ Updated task `{task_id}`.\n\n{_scheduled_task_response_text(updated_workflow, task_id=task_id, config=config)}"
 
 
+def _schedule_run_lines(run: ScheduleRunTelemetry | None, timezone: str) -> str:
+    if run is None or not run.run_count:
+        return ""
+    lines = ""
+    if run.next_run_at is not None:
+        lines += f"\n  Next run: {_format_scheduled_time(run.next_run_at, timezone)}"
+    if run.last_fired_at is not None:
+        lines += f"\n  Last run: {_format_scheduled_time(run.last_fired_at, timezone)}"
+    lines += f"\n  Runs: {run.run_count}"
+    if run.last_outcome is not None:
+        lines += f"\n  Last outcome: {run.last_outcome.replace('_', ' ')}"
+    if run.last_error is not None:
+        lines += f"\n  Last error: {run.last_error}"
+    return lines
+
+
 async def list_scheduled_tasks(  # noqa: C901
     client: nio.AsyncClient,
     room_id: str,
@@ -1432,6 +1453,7 @@ async def list_scheduled_tasks(  # noqa: C901
 
     tasks.sort(key=_sort_key)
     new_thread_tasks.sort(key=_sort_key)
+    telemetry = await asyncio.to_thread(get_room_schedule_telemetry, runtime_paths, room_id)
 
     def _append_task_lines(lines: list[str], records: list[ScheduledTaskRecord]) -> None:
         for record in records:
@@ -1451,7 +1473,7 @@ async def list_scheduled_tasks(  # noqa: C901
             if workflow.history_limit is not None:
                 task_line += f"\n  History: {_history_limit_display(workflow.history_limit)}"
             task_line += f"\n  Mode: {'Silent' if workflow.silent else 'Visible'}"
-            lines.append(task_line)
+            lines.append(task_line + _schedule_run_lines(telemetry.get(record.task_id), timezone))
 
     if tasks:
         lines = ["**Scheduled Tasks:**"]
@@ -1478,6 +1500,7 @@ async def _cancel_stored_task(
     room_id: str,
     task_id: str,
     content: dict[str, object],
+    runtime_paths: RuntimePaths,
     task_runtime: ScheduledTaskRuntime | None,
 ) -> None:
     """Publish one stored task's cancellation and end its runner; the caller holds the task's state lock.
@@ -1496,6 +1519,7 @@ async def _cancel_stored_task(
     )
     if task_runtime is not None:
         task_runtime.cancel_runner(task_id)
+    set_schedule_next_run(runtime_paths, room_id, task_id, None)
 
 
 async def cancel_scheduled_task(
@@ -1520,7 +1544,7 @@ async def cancel_scheduled_task(
             msg = f"Task `{task_id}` cannot be cancelled because it is `{status}`."
             raise SchedulingError(msg)
         try:
-            await _cancel_stored_task(client, room_id, task_id, existing_content, task_runtime)
+            await _cancel_stored_task(client, room_id, task_id, existing_content, runtime_paths, task_runtime)
         except ScheduledTaskStorageError as e:
             msg = f"Failed to cancel task `{task_id}`: {e}"
             raise ScheduledTaskStorageError(msg) from e
@@ -1562,7 +1586,7 @@ async def cancel_all_scheduled_tasks(
                 current_content = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths)
                 if current_content is None or _stored_task_status(current_content) != "pending":
                     continue
-                await _cancel_stored_task(client, room_id, task_id, current_content, task_runtime)
+                await _cancel_stored_task(client, room_id, task_id, current_content, runtime_paths, task_runtime)
             cancelled_count += 1
             logger.info("scheduled_task_cancelled", task_id=task_id)
         except Exception as error:

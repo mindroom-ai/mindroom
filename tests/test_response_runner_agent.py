@@ -106,6 +106,7 @@ from mindroom.response_payload_preparation import (
 from mindroom.response_runner import ResponseRunner
 from mindroom.response_sources import Owned, ResponseSources, Unclaimed, UnclaimedReason
 from mindroom.response_turn import PausedAttempt, ResponsePausedForApproval
+from mindroom.scheduling.run_telemetry import get_schedule_telemetry, record_schedule_fired
 from mindroom.session_storage.types import ConversationSession
 from mindroom.streaming import PausePresentationError, StreamingDeliveryError
 from mindroom.timing import DispatchPipelineTiming
@@ -2324,6 +2325,7 @@ class TestAgentBot(AgentBotTestBase):
         bot.client = _make_matrix_client_mock()
         _set_knowledge_for_agent(bot, MagicMock(return_value=None))
         mock_ai_response = AsyncMock(return_value=response_text)
+        record_schedule_fired(runtime_paths_for(config), "!test:localhost", "daily", source_event_id="$event")
 
         with (
             patch_response_runner_module(
@@ -2354,13 +2356,16 @@ class TestAgentBot(AgentBotTestBase):
                     prompt="Check for updates",
                     thread_history=[],
                     user_id="@alice:localhost",
-                    response_envelope=request_envelope(
-                        room_id="!test:localhost",
-                        reply_to_event_id="$event",
-                        prompt="Check for updates",
-                        user_id="@alice:localhost",
-                        agent_name=bot.agent_name,
-                        source_kind=SILENT_SCHEDULE_SOURCE_KIND,
+                    response_envelope=replace(
+                        request_envelope(
+                            room_id="!test:localhost",
+                            reply_to_event_id="$event",
+                            prompt="Check for updates",
+                            user_id="@alice:localhost",
+                            agent_name=bot.agent_name,
+                            source_kind=SILENT_SCHEDULE_SOURCE_KIND,
+                        ),
+                        scheduled_task_id="daily",
                     ),
                     correlation_id="corr-silent-agent-defaults",
                 ),
@@ -2391,7 +2396,12 @@ class TestAgentBot(AgentBotTestBase):
         )
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         assert receipt["status"] == "completed"
-        assert receipt["result"] == ("reported" if expected_event_id is not None else "no_report")
+        expected_result = "reported" if expected_event_id is not None else "no_report"
+        assert receipt["result"] == expected_result
+        run = get_schedule_telemetry(runtime_paths_for(config), "!test:localhost", "daily")
+        assert run is not None
+        assert (run.run_count, run.last_outcome) == (1, expected_result)
+        assert run.last_completed_at is not None
         assert receipt["response_text"] == response_text
         assert receipt["started_at"] <= receipt["completed_at"]
 

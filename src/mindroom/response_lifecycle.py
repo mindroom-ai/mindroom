@@ -55,6 +55,7 @@ from mindroom.message_target import ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnMode, MidTurnOutcome, QueuedMessage, message_text_for_judgment
 from mindroom.post_response_effects import apply_post_response_effects
 from mindroom.response_admission import ResponseAdmissionRefusedError
+from mindroom.scheduling.run_telemetry import record_schedule_outcome
 from mindroom.scheduling.scheduled_run_records import record_silent_schedule_result_if_needed
 from mindroom.streaming import strip_matching_visible_tool_markers
 from mindroom.tool_jobs.control import ReplyToolCalls, pending_human_messages_context
@@ -75,6 +76,7 @@ if TYPE_CHECKING:
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
     from mindroom.run_telemetry import RunTelemetry, TurnTelemetry
+    from mindroom.scheduling.run_telemetry import ScheduleRunOutcome
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_system.events import ToolTraceEntry
 
@@ -1248,6 +1250,7 @@ class ResponseLifecycle:
         self._raise_if_process_shutdown()
         response_event_id = final_delivery_outcome.final_visible_event_id
         with self._tolerated_after_visible_delivery(response_event_id):
+            await self._record_scheduled_ending(final_delivery_outcome)
             if final_delivery_outcome.completed:
                 if (
                     response_event_id is not None
@@ -1277,6 +1280,40 @@ class ResponseLifecycle:
         if self.pipeline_timing is not None:
             self.pipeline_timing.emit_summary(self.deps.logger, outcome=outcome_label(final_delivery_outcome))
         return final_delivery_outcome
+
+    async def _record_scheduled_ending(self, delivery: FinalDeliveryOutcome) -> None:
+        envelope = self.identity.response_envelope
+        if envelope.scheduled_task_id is None:
+            return
+        ending = delivery.ending
+        outcome: ScheduleRunOutcome
+        error = None
+        match ending:
+            case Cancelled():
+                outcome = "cancelled"
+            case Failed(cause=cause, detail=detail):
+                outcome, error = "failed", detail or cause.value
+            case Suppressed(reason=Suppression.PARTICIPATION_FAILED):
+                outcome, error = "failed", Suppression.PARTICIPATION_FAILED.value
+            case Suppressed(reason=Suppression.SILENT_NO_REPORT):
+                outcome = "no_report"
+            case Suppressed():
+                outcome = "suppressed"
+            case Completed() if self._turn_end is TurnOutcome.FAILED and self.identity.response_kind in {"ai", "team"}:
+                outcome, error = "failed", delivery.final_visible_body
+            case Completed() if delivery.final_visible_event_id is not None:
+                outcome = "reported"
+            case _:
+                return
+        await asyncio.to_thread(
+            record_schedule_outcome,
+            self.deps.response_hooks.hook_context.runtime_paths,
+            envelope.room_id,
+            envelope.scheduled_task_id,
+            outcome=outcome,
+            source_event_id=envelope.scheduled_source_event_id or envelope.source_event_id,
+            error=error,
+        )
 
     async def _finalize_suspended(
         self,

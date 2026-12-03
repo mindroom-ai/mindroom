@@ -25,6 +25,7 @@ from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
     ROUTE_EVENT_TYPE,
+    SCHEDULED_TASK_ID_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
     STREAM_STATUS_KEY,
@@ -1960,12 +1961,14 @@ async def test_prepare_large_message_trusted_metadata_round_trips_through_sideca
         PER_FIRE_THREAD_ROOT_KEY: True,
         PER_FIRE_THREAD_ROOT_EVENT_ID_KEY: "$fire-root:localhost",
         VOICE_RAW_AUDIO_FALLBACK_KEY: True,
+        **({SCHEDULED_TASK_ID_KEY: "daily"} if source_kind == "scheduled" else {}),
     }
 
     preview = await prepare_large_message(client, "!room:server", content, room_encrypted=False)
     assert client.uploaded_data is not None
     assert preview[PER_FIRE_THREAD_ROOT_KEY] is True
     assert preview[PER_FIRE_THREAD_ROOT_EVENT_ID_KEY] == "$fire-root:localhost"
+    assert preview.get(SCHEDULED_TASK_ID_KEY) == content.get(SCHEDULED_TASK_ID_KEY)
     event = nio.RoomMessageText.from_dict(
         {
             "content": preview,
@@ -1989,6 +1992,7 @@ async def test_prepare_large_message_trusted_metadata_round_trips_through_sideca
     assert resolved["content"][ORIGINAL_SENDER_KEY] == "@user:localhost"
     assert resolved["content"][PER_FIRE_THREAD_ROOT_KEY] is True
     assert resolved["content"][PER_FIRE_THREAD_ROOT_EVENT_ID_KEY] == "$fire-root:localhost"
+    assert resolved["content"].get(SCHEDULED_TASK_ID_KEY) == content.get(SCHEDULED_TASK_ID_KEY)
     assert resolved["content"][VOICE_RAW_AUDIO_FALLBACK_KEY] is True
 
 

@@ -20,6 +20,7 @@ from mindroom.api import config_lifecycle, main
 from mindroom.api.schedules import _task_response, _task_response_sort_key
 from mindroom.config.main import Config
 from mindroom.matrix.state import update_matrix_state
+from mindroom.scheduling.run_telemetry import record_schedule_outcome, set_schedule_next_run
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
 from mindroom.scheduling.tasks import CronSchedule, ScheduledTaskRecord, ScheduledWorkflow
 from tests.conftest import make_matrix_client_mock, test_runtime_paths
@@ -120,8 +121,20 @@ def _configure_agent_rooms(temp_config_file: Path, rooms: list[str]) -> None:
 
 
 def test_list_schedules_success(test_client: TestClient) -> None:
-    """List schedules should return serialized pending tasks."""
+    """List schedules returns pending tasks with durable history when present."""
     _record_test_room()
+    paths = main._app_runtime_paths(main.app)
+    set_schedule_next_run(paths, "!test_room:localhost", "cron1234", datetime(2026, 2, 11, 9, tzinfo=UTC))
+    record_schedule_outcome(
+        paths,
+        "!test_room:localhost",
+        "cron1234",
+        outcome="failed",
+        error="Model unavailable",
+        source_event_id="$trigger",
+        fired_at=datetime(2026, 2, 10, 9, tzinfo=UTC),
+        completed_at=datetime(2026, 2, 10, 9, 1, tzinfo=UTC),
+    )
     tasks = [
         _task(
             "once1234",
@@ -161,6 +174,14 @@ def test_list_schedules_success(test_client: TestClient) -> None:
     assert tasks_by_id["cron1234"]["thread_id"] is None
     assert tasks_by_id["cron1234"]["history_limit"] == 5
     assert tasks_by_id["cron1234"]["silent"] is True
+    assert tasks_by_id["once1234"]["run_count"] == 0
+    assert tasks_by_id["once1234"]["last_outcome"] is None
+    assert tasks_by_id["cron1234"]["run_count"] == 1
+    assert tasks_by_id["cron1234"]["last_fired_at"] == "2026-02-10T09:00:00Z"
+    assert tasks_by_id["cron1234"]["last_completed_at"] == "2026-02-10T09:01:00Z"
+    assert tasks_by_id["cron1234"]["last_outcome"] == "failed"
+    assert tasks_by_id["cron1234"]["last_error"] == "Model unavailable"
+    assert tasks_by_id["cron1234"]["next_run_at"] == "2026-02-11T09:00:00Z"
 
 
 @pytest.mark.parametrize(
@@ -833,6 +854,22 @@ def test_edit_of_a_cancelled_task_is_a_bad_request(test_client: TestClient) -> N
 
     assert response.status_code == 400
     assert response.json()["detail"] == "Task `abc12345` cannot be edited because it is `cancelled`."
+
+
+def test_edit_retains_run_history_and_updates_next_run(test_client: TestClient) -> None:
+    """Editing a stored schedule preserves its observations and publishes the new ETA."""
+    paths = main._app_runtime_paths(main.app)
+    record_schedule_outcome(paths, "test_room", "abc12345", outcome="no_report", source_event_id="$trigger")
+    response = _send_with(
+        test_client,
+        _matrix_client_storing(_stored()),
+        "PUT",
+        json={"room_id": "test_room", "execute_at": "2099-12-05T14:00:00Z"},
+    )
+    assert response.status_code == 200
+    assert response.json()["run_count"] == 1
+    assert response.json()["last_outcome"] == "no_report"
+    assert response.json()["next_run_at"] == "2099-12-05T14:00:00Z"
 
 
 def test_edit_whose_state_write_is_refused_is_a_server_error(test_client: TestClient) -> None:

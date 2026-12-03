@@ -274,6 +274,7 @@ def _router_handoff_extra_content(
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
 ) -> dict[str, Any]:
     """Return router relay metadata normalized through the handoff origin policy."""
+    # Dispatch supplies validated per-run schedule metadata in extra_content, including the task ID.
     routed_extra_content = dict(extra_content) if extra_content is not None else {}
     routed_extra_content.pop(PER_FIRE_THREAD_ROOT_EVENT_ID_KEY, None)
     routed_extra_content.pop(PER_FIRE_THREAD_ROOT_KEY, None)

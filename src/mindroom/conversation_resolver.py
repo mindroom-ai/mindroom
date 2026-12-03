@@ -8,8 +8,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
+from mindroom.constants import SCHEDULED_TASK_ID_KEY
 from mindroom.dispatch_source import (
     ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND,
+    SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
     content_owns_per_fire_thread_root,
     per_fire_thread_root_event_id_from_content,
@@ -299,6 +301,16 @@ class ConversationResolver:
         """Build the normalized inbound envelope consumed by message hooks from one turn's classified provenance."""
         from mindroom.hooks import MessageEnvelope  # noqa: PLC0415
 
+        content = event.source.get("content")
+        task_id = None
+        if (
+            facts.sender_is_managed
+            and isinstance(content, dict)
+            and (facts.source_kind in {SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND} or facts.routed_event_id)
+        ):
+            value = content.get(SCHEDULED_TASK_ID_KEY)
+            if isinstance(value, str) and value:
+                task_id = value
         return MessageEnvelope(
             source_event_id=event.event_id,
             target=target,
@@ -312,6 +324,8 @@ class ConversationResolver:
             message_received_depth=facts.message_received_depth,
             dispatch_policy_source_kind=ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND if active_follow_up else None,
             origin=facts.origin,
+            scheduled_task_id=task_id,
+            scheduled_source_event_id=facts.routed_event_id if task_id is not None else None,
         )
 
     async def coalescing_thread_id(

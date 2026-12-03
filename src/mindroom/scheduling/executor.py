@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import typing
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_KEY,
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
+    SCHEDULED_TASK_ID_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
@@ -40,6 +42,7 @@ from mindroom.scheduling.recurring_schedule import (
     prepare_recurring_delivery,
     recurring_delivery_content,
 )
+from mindroom.scheduling.run_telemetry import record_schedule_fired, record_schedule_outcome
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -62,6 +65,7 @@ class ScheduledWorkflowOutcome:
 
     status: Literal["delivered", "suppressed", "failed", "retry", "held"]
     failure_reason: str | None = None
+    event_id: str | None = None
 
 
 class _InvalidScheduledTriggerError(ValueError):
@@ -217,6 +221,7 @@ async def _prepare_scheduled_trigger(
     if workflow.created_by:
         content[ORIGINAL_SENDER_KEY] = workflow.created_by
     content[SOURCE_KIND_KEY] = SILENT_SCHEDULE_SOURCE_KIND if workflow.silent else SCHEDULED_SOURCE_KIND
+    content[SCHEDULED_TASK_ID_KEY] = task_id
     if workflow.new_thread and not workflow.silent:
         content[PER_FIRE_THREAD_ROOT_KEY] = True
     if workflow.history_limit is not None:
@@ -293,7 +298,7 @@ async def _deliver_scheduled_trigger(
         new_thread=workflow.new_thread,
         event_id=delivered.event_id,
     )
-    return ScheduledWorkflowOutcome(status="delivered")
+    return ScheduledWorkflowOutcome(status="delivered", event_id=delivered.event_id)
 
 
 async def execute_scheduled_workflow(
@@ -335,16 +340,18 @@ async def execute_scheduled_workflow(
                     target,
                     f"{EVENT_SCHEDULE_FIRED}:{occurrence.transaction_id if occurrence is not None else task_id}",
                 )
-                if content is None:
-                    return ScheduledWorkflowOutcome(status="suppressed", failure_reason="suppressed by hook")
-            outcome = await _deliver_scheduled_trigger(
-                client,
-                workflow,
-                target,
-                content,
-                occurrence,
-                owner_stopped,
-                task_id,
+            outcome = (
+                ScheduledWorkflowOutcome(status="suppressed", failure_reason="suppressed by hook")
+                if content is None
+                else await _deliver_scheduled_trigger(
+                    client,
+                    workflow,
+                    target,
+                    content,
+                    occurrence,
+                    owner_stopped,
+                    task_id,
+                )
             )
         except _InvalidScheduledTriggerError as error:
             outcome = ScheduledWorkflowOutcome(status="failed", failure_reason=str(error))
@@ -362,6 +369,23 @@ async def execute_scheduled_workflow(
                 task_id=task_id,
                 status=outcome.status,
                 reason=outcome.failure_reason,
+            )
+        if outcome.status == "delivered":
+            await asyncio.to_thread(
+                record_schedule_fired,
+                runtime_paths,
+                target.room_id,
+                task_id,
+                source_event_id=outcome.event_id,
+            )
+        elif outcome.status in {"suppressed", "failed"}:
+            await asyncio.to_thread(
+                record_schedule_outcome,
+                runtime_paths,
+                target.room_id,
+                task_id,
+                outcome=outcome.status,
+                error=outcome.failure_reason,
             )
         if outcome.status == "failed":
             assert outcome.failure_reason is not None

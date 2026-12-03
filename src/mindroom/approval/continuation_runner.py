@@ -430,6 +430,8 @@ class ApprovalContinuationRunner:
                 turn_id=request.turn_id,
                 history_scope=history_scope,
                 scheduled_history_budget=request.scheduled_history_budget,
+                scheduled_task_id=request.response_envelope.scheduled_task_id,
+                scheduled_source_event_id=request.response_envelope.scheduled_source_event_id,
                 origin=request.response_envelope.origin,
                 memory_prompt=request.prompt,
                 memory_thread_history=tuple(
@@ -1222,6 +1224,8 @@ class ApprovalContinuationRunner:
             hook_source=continuation.hook_source,
             message_received_depth=continuation.message_received_depth,
             dispatch_policy_source_kind=continuation.dispatch_policy_source_kind,
+            scheduled_task_id=continuation.scheduled_task_id,
+            scheduled_source_event_id=continuation.scheduled_source_event_id,
         )
         return ResponseRequest(
             thread_history=self._approval_memory_history(continuation),

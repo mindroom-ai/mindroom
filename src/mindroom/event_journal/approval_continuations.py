@@ -282,6 +282,8 @@ class ApprovalContinuation:
     turn_id: str = field(kw_only=True)
     history_scope: HistoryScope | None = None
     scheduled_history_budget: ScheduledHistoryBudget | None = None
+    scheduled_task_id: str | None = None
+    scheduled_source_event_id: str | None = None
     # Who sent and who requested the paused turn, restored for the resumed hooks.
     origin: TurnOrigin = field(kw_only=True)
     memory_prompt: str | None = None
@@ -349,6 +351,8 @@ def _context(continuation: ApprovalContinuation) -> dict[str, object]:
         "scheduled_history_budget": (
             asdict(continuation.scheduled_history_budget) if continuation.scheduled_history_budget is not None else None
         ),
+        "scheduled_task_id": continuation.scheduled_task_id,
+        "scheduled_source_event_id": continuation.scheduled_source_event_id,
         "origin": _origin_to_dict(continuation.origin),
         "memory_prompt": continuation.memory_prompt,
         "memory_thread_history": [
@@ -509,6 +513,8 @@ def _from_rows(
         turn_id=cast("str | None", stored.get("turn_id")) or str(row["approval_id"]),
         history_scope=HistoryScope.from_metadata(stored["history_scope"]),
         scheduled_history_budget=budget,
+        scheduled_task_id=cast("str | None", stored.get("scheduled_task_id")),
+        scheduled_source_event_id=cast("str | None", stored.get("scheduled_source_event_id")),
         origin=origin,
         memory_prompt=cast("str | None", stored["memory_prompt"]),
         memory_thread_history=tuple(
