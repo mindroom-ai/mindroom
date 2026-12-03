@@ -1209,6 +1209,8 @@ def test_untargeted_keyboard_guard_works_in_background_and_tracks_window_validit
     assert workspace.applications[0].activation_options == []
     assert target.process_id == 42
     target()
+    assert target.mark_input_started is not None
+    target.mark_input_started()
     services.attributes["window-1"]["size"] = SimpleNamespace(width=900, height=600)
     with pytest.raises(AccessibilityActionOutcomeUnknownError, match="outcome may be partial"):
         target()
@@ -1243,6 +1245,36 @@ def test_untargeted_keyboard_rechecks_secure_focus(monkeypatch: pytest.MonkeyPat
         services.attributes["password"].update(role="AXSecureTextField", subrole=None)
     with pytest.raises(AccessibilityError, match="Secure text fields"):
         target()
+
+
+def test_macos_type_text_reports_partial_if_secure_focus_changes_between_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The provider marks input as started only at first delivery and refuses all later chunks on secure focus."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
+    monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_args, **_kwargs: 101)
+    chunks: list[str] = []
+
+    def post_key(
+        _pid: int,
+        _keycode: int,
+        *,
+        before_deliver: Callable[[], None],
+        unicode_chunk: str,
+        **_kw: object,
+    ) -> None:
+        before_deliver()
+        chunks.append(unicode_chunk)
+        services.focused_element = "password"
+
+    monkeypatch.setattr("mindroom.desktop.macos_input._post_pid_key", post_key)
+    provider = object.__new__(PyAutoGuiDesktopProvider)
+    provider._accessibility = backend
+    state = backend.get_app_state("com.example.Editor")
+    with pytest.raises(AccessibilityActionOutcomeUnknownError, match=r"secure text field took focus.*may be partial"):
+        provider.type_text(app_id=state.app_id, state_id=state.state_id, text="a" * 32)
+    assert chunks == ["a" * 16]
 
 
 def test_prepare_keyboard_rejects_app_state_without_window_reference(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1808,6 +1840,8 @@ def test_mac_window_title_exposure_and_fallback_drift_guard(monkeypatch: pytest.
     state_edit = backend.get_app_state("com.example.Editor", include_elements=False)
     kb_edit = backend.prepare_keyboard(state_edit.app_id, state_edit.state_id, allow_window_fallback=True)
     kb_edit()
+    assert kb_edit.mark_input_started is not None
+    kb_edit.mark_input_started()
     services.attributes["window-1"]["title"] = "Draft.txt — Edited"
     kb_edit()
 
@@ -3607,10 +3641,14 @@ def test_mac_missing_menu_shortcut_falls_back_to_pinned_sibling(
         lambda _pid, _rect, *, expected_window_id: expected_window_id,
     )
     sent: list[tuple[int, int, tuple[str, ...]]] = []
-    monkeypatch.setattr(
-        "mindroom.desktop.macos_input.keypress_background",
-        lambda pid, window_id, keys: sent.append((pid, window_id, tuple(keys))),
-    )
+
+    def send_key(pid: int, window_id: int, keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
+        if sent:
+            services.focused_element = "password"  # The pinned window takes focus before delivery.
+        before_deliver()
+        sent.append((pid, window_id, tuple(keys)))
+
+    monkeypatch.setattr("mindroom.desktop.macos_input.keypress_background", send_key)
     provider = object.__new__(PyAutoGuiDesktopProvider)
     provider._accessibility = backend
     pinned = backend.get_app_state("com.example.Editor", window_id=202)
@@ -3623,6 +3661,11 @@ def test_mac_missing_menu_shortcut_falls_back_to_pinned_sibling(
     assert services.performed_actions == ([("window-2", "AXRaise")] if key == "v" else [])
     assert services.window == "window-1"
     assert workspace.frontmostApplication() is previous
+
+    with pytest.raises(AccessibilityError, match="no keyboard input was sent") as refused:
+        provider.keypress(app_id=pinned.app_id, state_id=pinned.state_id, keys=["command", key])
+    assert type(refused.value) is AccessibilityError
+    assert sent == [(42, 202, ("command", key))]
 
 
 def test_mac_menu_shortcut_prioritizes_edit_menu_depth_first_past_large_menus(

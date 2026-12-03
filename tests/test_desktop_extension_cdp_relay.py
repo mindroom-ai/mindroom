@@ -141,9 +141,61 @@ async def _assert_unattached_close(
         with pytest.raises(PlaywrightBrowserError, match="refused to close"):
             await provider.execute("close", {"targetId": second_id})
     assert second_id not in provider.registry.retired_target_ids
+    assert provider._playwright is not None
+    await provider._playwright.stop()
+    await wait_for_condition(lambda: not provider.running)
+    list_calls = sim.list_tabs_calls
+    # Closing is the first action after reset: rebuild the catalog, but never attach to the tab.
     assert (await provider.execute("act", {"request": close_request})).payload["targetId"] == second_id
+    assert sim.list_tabs_calls == list_calls + 1
     assert sim.attach_calls == 0
     assert second_id in provider.registry.retired_target_ids
+
+
+@pytest.mark.asyncio
+async def test_extension_attached_close_retries_tabs_api_on_the_same_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused close is reported immediately and does not discard the active tab or its ownership."""
+    async with extension_e2e_harness(tmp_path) as (_hub, sim, provider):
+        await provider.execute("start", {})
+        with pytest.raises(PlaywrightBrowserError, match="No live desktop browser tab is currently active"):
+            await provider.execute("close", {})
+        page = await (await provider.primary_context()).new_page()
+        provider.owned_pages.add(page)
+        target_id = provider.registry.register(page)
+        await provider.execute("focus", {"targetId": target_id})
+        tab = provider.registry.tabs[target_id]
+        page_close = AsyncMock(side_effect=AssertionError("Extension close must not call Page.close()"))
+        monkeypatch.setattr(tab.page, "close", page_close)
+        dispatch = sim._dispatch_tab_rpc
+        removes: list[int] = []
+
+        async def refuse_first_remove(method: str, tab_id: int) -> dict[str, Any]:
+            if method == "tabs.remove":
+                removes.append(tab_id)
+                if len(removes) == 1:
+                    msg = "Browser refused to close the tab."
+                    raise RuntimeError(msg)
+            return await dispatch(method, tab_id)
+
+        monkeypatch.setattr(sim, "_dispatch_tab_rpc", refuse_first_remove)
+        with pytest.raises(PlaywrightBrowserError, match="refused to close"):
+            await asyncio.wait_for(provider.execute("close", {}), timeout=3)
+        assert provider.registry.tabs[target_id] is tab
+        assert tab.page in provider.owned_pages
+        assert target_id not in provider.registry.retired_target_ids
+        closed = await provider.execute("act", {"request": {"kind": "close", "targetId": target_id}})
+        assert closed.payload["targetId"] == target_id
+        assert target_id in provider.registry.retired_target_ids
+        assert tab.page not in provider.owned_pages
+        assert len(removes) == 2
+        assert removes[0] == removes[1]
+        page_close.assert_not_called()
+        with pytest.raises(PlaywrightBrowserError, match="not found or is already closed"):
+            await provider.execute("close", {"targetId": target_id})
+        assert len(removes) == 2
 
 
 @pytest.mark.asyncio
@@ -315,15 +367,54 @@ async def test_extension_e2e_dialog_protection_oopif_child_sessions_and_private_
         await child_runner.cleanup()
 
 
+async def _stop_with_unclosable_tab(
+    provider: LocalPlaywrightDesktopBrowser,
+    sim: SimulatedChromeExtension,
+    target_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Simulate a failed removal during Stop and confirm that reconnect doesn't lose ownership."""
+    assert provider._extension is not None
+    chrome_id = provider._extension._target_id_to_chrome_tab[target_id]
+    group = sim.tab_group_id(chrome_id)
+    dispatch = sim._dispatch_tab_rpc
+    refused = []
+
+    async def refuse_remove(method: str, tab_id: int) -> dict[str, Any]:
+        if method == "tabs.remove" and tab_id == chrome_id:
+            refused.append(tab_id)
+            msg = "Browser refused to close the tab."
+            raise RuntimeError(msg)
+        return await dispatch(method, tab_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sim, "_dispatch_tab_rpc", refuse_remove)
+        await provider.execute("stop", {})
+    assert refused == [chrome_id]
+    assert target_id not in provider.registry.retired_target_ids
+    assert sim.tab_group_id(chrome_id) == group
+    with pytest.raises(PlaywrightBrowserError, match="not running"):
+        await provider.execute("close", {"targetId": target_id})
+    started = await provider.execute("start", {})
+    tab = next(tab for tab in started.payload["tabs"] if tab["targetId"] == target_id)
+    assert (tab["owned"], tab["attached"]) == (True, False)
+
+
 @pytest.mark.asyncio
-async def test_extension_e2e_restores_owned_tab_guards_after_driver_restart(tmp_path: Path) -> None:
+@pytest.mark.parametrize("explicit_stop", [False, True], ids=["driver-exit", "close-refused-on-stop"])
+async def test_extension_e2e_restores_owned_tab_guards_after_reconnect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    explicit_stop: bool,
+) -> None:
     """Reattaching the same agent-created tab restores ownership and both network guards."""
     server_hits: list[bytes] = []
     server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     probe_url = f"http://127.0.0.1:{port}/probe"
     try:
-        async with extension_e2e_harness(tmp_path, allow_private_networks=False) as (_hub, _sim, provider):
+        async with extension_e2e_harness(tmp_path, allow_private_networks=False) as (_hub, sim, provider):
             assert provider.capabilities()["allow_loopback"] is False
             started = await provider.execute("start", {})
             user_id = started.payload["tabs"][0]["targetId"]
@@ -341,9 +432,12 @@ async def test_extension_e2e_restores_owned_tab_guards_after_driver_restart(tmp_
             assert (await _probe_page_fetch(page, probe_url)).startswith("blocked:")
             assert server_hits == []
 
-            assert provider._playwright is not None
-            await provider._playwright.stop()
-            await wait_for_condition(lambda: not provider.running)
+            if explicit_stop:
+                await _stop_with_unclosable_tab(provider, sim, target_id, monkeypatch)
+            else:
+                assert provider._playwright is not None
+                await provider._playwright.stop()
+                await wait_for_condition(lambda: not provider.running)
             assert not provider.owned_pages
 
             probe = await provider.execute(
@@ -1162,7 +1256,7 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
     sandbox,
   );
   const popupMsg = (msg) => new Promise((resolve) => listeners.msg[0](msg, {}, resolve));
-  return { api: sandbox.__api, tabs, groups, listeners, calls, popupMsg };
+  return { api: sandbox.__api, chrome, tabs, groups, listeners, calls, popupMsg };
 }
 """
 
@@ -1575,6 +1669,41 @@ async def test_extension_cross_window_drag_and_popup_detach_promote_agent_tabs()
 
 
 @pytest.mark.asyncio
+async def test_extension_service_worker_only_clears_ownership_for_confirmed_removals() -> None:
+    """The detach RPC returns removed or absent IDs but persists ownership for a rejected Chrome removal."""
+    await _run_extension_js_harness(
+        _BG_CREATE_ENV_JS
+        + r"""
+(async () => {
+  const sessionStore = new Map();
+  const e = createEnv({ sessionStore });
+  const refused = (await e.api.handleRpc("tabs.create", { url: "https://refused.example" })).tabId;
+  const removed = (await e.api.handleRpc("tabs.create", { url: "https://removed.example" })).tabId;
+  const absent = (await e.api.handleRpc("tabs.create", { url: "https://absent.example" })).tabId;
+  const remove = e.chrome.tabs.remove;
+  e.chrome.tabs.remove = async (id) => {
+    assert(e.calls.detach.includes(id));
+    if (id === refused) throw new Error("Tabs cannot be edited right now.");
+    if (id === absent) throw new Error(`No tab with id: ${id}.`);
+    return remove(id);
+  };
+  e.tabs.delete(absent);
+  const result = await e.api.handleRpc("tabs.detachAll", { closeAgentTabs: true });
+  assert.deepEqual(Array.from(result.removedTabIds).sort(), [removed, absent]);
+  assert(e.tabs.has(refused));
+  assert(!e.tabs.has(removed));
+  const stored = JSON.parse(sessionStore.get("mindroomTabOwnership"));
+  assert.deepEqual(stored.agentCreatedTabs, [refused]);
+  assert.deepEqual(stored.agentTabGroupIds.map(([id]) => id), [refused]);
+  const tabs = await e.api.handleRpc("tabs.list", {});
+  assert(tabs.find((tab) => tab.tabId === refused).agentCreated);
+  console.log(JSON.stringify({ ok: true }));
+})().catch((err) => { console.error(err); process.exit(1); });
+""",
+    )
+
+
+@pytest.mark.asyncio
 async def test_extension_service_worker_restart_preserves_tab_ownership() -> None:
     """Persisted chrome.storage.session ownership survives MV3 service-worker restarts, prunes stale tabs, and respects Keep."""
     out = await _run_extension_js_harness(_BG_SW_RESTART_HARNESS)
@@ -1855,6 +1984,7 @@ async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path
                 lambda: not any("/agent-temp" in str(i.get("url")) for i in sim._target_infos.values()),
             )
             assert temp_id in provider.registry.retired_target_ids
+            assert temp_cid not in sim._agent_created_tabs
             assert not {user_id, kept_id} & provider.registry.retired_target_ids
             started = await provider.execute("start", {})
             by_id = {str(t["targetId"]): t for t in started.payload["tabs"]}

@@ -893,7 +893,7 @@ def test_macos_keypress_routes_app_to_background_and_primary_screen_to_pyautogui
     )
     monkeypatch.setattr(
         "mindroom.desktop.macos_input.keypress_background",
-        lambda pid, wid, keys: bg_keys.append((pid, wid, tuple(keys))),
+        lambda pid, wid, keys, *, before_deliver: before_deliver() or bg_keys.append((pid, wid, tuple(keys))),
     )
 
     provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["command", "a"])
@@ -973,10 +973,10 @@ def test_element_targeted_typing_checks_focus_before_keyboard_input(monkeypatch:
     provider, pointer, accessibility = _provider()
     guarded = []
 
-    def prepare(app: str, state: str, index: int, *, allow_value_change: bool) -> object:
+    def prepare(app: str, state: str, index: int, *, allow_value_change: bool) -> KeyboardTarget:
         assert not allow_value_change
         assert (app, state, index) == ("com.example.Editor", "state-1", 4)
-        return lambda: guarded.append("focus")
+        return KeyboardTarget(lambda: guarded.append("focus"))
 
     monkeypatch.setattr(accessibility, "prepare_typing", prepare, raising=False)
     provider.type_text(app_id="com.example.Editor", state_id="state-1", text="hello", element_index=4)
@@ -1070,7 +1070,7 @@ def test_element_targeted_typing_may_contain_line_breaks(monkeypatch: pytest.Mon
     monkeypatch.setattr(
         accessibility,
         "prepare_typing",
-        lambda _app, _state, _index, **_kw: lambda: None,
+        lambda _app, _state, _index, **_kw: KeyboardTarget(lambda: None),
         raising=False,
     )
 
@@ -1630,7 +1630,7 @@ def test_macos_keypress_dispatches_command_shortcuts_via_menu_bar_and_falls_back
     )
     monkeypatch.setattr(
         "mindroom.desktop.macos_input.keypress_background",
-        lambda pid, wid, keys: bg_keys.append((pid, wid, tuple(keys))),
+        lambda pid, wid, keys, *, before_deliver: before_deliver() or bg_keys.append((pid, wid, tuple(keys))),
     )
 
     accessibility.menu_shortcut_result = True
@@ -1719,7 +1719,7 @@ def _install_recording_macos_background_inputs(
     )
     monkeypatch.setattr(
         "mindroom.desktop.macos_input.keypress_background",
-        lambda pid, wid, _keys: events.append(("key", pid, wid)),
+        lambda pid, wid, _keys, *, before_deliver: before_deliver() or events.append(("key", pid, wid)),
     )
     monkeypatch.setattr("mindroom.desktop.macos_input.click_background", record_pointer("click"))
     monkeypatch.setattr("mindroom.desktop.macos_input.move_background", record_pointer("hover"))

@@ -150,15 +150,16 @@ class ExtensionCDPRelay:
         ]
         return self.ws_url
 
-    async def stop(self, *, close_agent_tabs: bool = False) -> None:
-        """Detach attached tabs best-effort (optionally closing unmarked agent tabs), close WS, and stop HTTP."""
+    async def stop(self, *, close_agent_tabs: bool = False) -> frozenset[int]:
+        """Detach tabs, close WS and HTTP, and return agent tab IDs Chrome confirmed closing."""
         if self._stopped:
-            return
+            return frozenset()
         self._stopped = True
         self._clear_unsubs()
+        result: object = None
         if self._peer.connected:
             with suppress(Exception):
-                await self._peer.request(
+                result = await self._peer.request(
                     "tabs.detachAll",
                     {"closeAgentTabs": close_agent_tabs},
                     timeout_seconds=_DETACH_ALL_STOP_TIMEOUT_SECONDS,
@@ -184,6 +185,10 @@ class ExtensionCDPRelay:
         ):
             mapping.clear()
         self._browser_sessions.clear()
+        removed_tab_ids = result.get("removedTabIds") if close_agent_tabs and isinstance(result, dict) else None
+        if isinstance(removed_tab_ids, list):
+            return frozenset(tab_id for tab_id in removed_tab_ids if type(tab_id) is int)
+        return frozenset()
 
     async def _rpc(self, method: str, params: dict[str, Any]) -> Any:  # noqa: ANN401
         return await self._peer.request(method, params, timeout_seconds=self._rpc_timeout_seconds)

@@ -766,7 +766,7 @@ class PyAutoGuiDesktopProvider:
             target_pid,
             resolved_window_id,
             text,
-            before_chunk=_interruptible_chunk_guard(chunk_guard, is_interrupted),
+            before_chunk=_interruptible_chunk_guard(chunk_guard, is_interrupted, target.mark_input_started),
         )
 
     def type_text(
@@ -809,18 +809,14 @@ class PyAutoGuiDesktopProvider:
                 element_index,
                 allow_value_change=allow_value_change,
             )
+        if sys.platform == "darwin" and target.process_id is not None:
+            self._type_text_background(target, process_id=target.process_id, text=text, is_interrupted=is_interrupted)
+            return
+        chunk_guard = _interruptible_chunk_guard(target, is_interrupted, target.mark_input_started)
         if sys.platform == "darwin":
-            if isinstance(target, KeyboardTarget) and target.process_id is not None:
-                self._type_text_background(
-                    target,
-                    process_id=target.process_id,
-                    text=text,
-                    is_interrupted=is_interrupted,
-                )
-            else:
-                _type_macos_unicode(text, before_chunk=_interruptible_chunk_guard(target, is_interrupted))
+            _type_macos_unicode(text, before_chunk=chunk_guard)
         else:
-            _interruptible_chunk_guard(target, is_interrupted)()
+            chunk_guard()
             self._pyautogui.write(text, interval=0.01)
 
     def scroll(
@@ -938,8 +934,7 @@ class PyAutoGuiDesktopProvider:
                     allow_activation=allow_activation,
                 ):
                     return
-                target()
-                macos_input.keypress_background(target_pid, resolved_window_id, ("command", "v"))
+                macos_input.keypress_background(target_pid, resolved_window_id, ("command", "v"), before_deliver=target)
 
             return None, send_paste
 
@@ -1036,7 +1031,6 @@ class PyAutoGuiDesktopProvider:
                 raise DesktopProviderError(msg)
             target = self._accessibility.prepare_element_keypress(app_id, state_id, element_index)
         target = _interruptible_keyboard_target(target, is_interrupted)
-        target()
         if sys.platform == "darwin" and target.process_id is not None:
             if target.window is None:
                 raise DesktopProviderError(_WINDOW_BINDING_ERROR)
@@ -1055,10 +1049,10 @@ class PyAutoGuiDesktopProvider:
                 is_xpc_panel=target_pid != target.process_id,
             ):
                 return
-            if is_interrupted is not None and is_interrupted():
-                raise UserInterruptedError(input_sent=False)
-            macos_input.keypress_background(target_pid, resolved_window_id, normalized)
-        elif len(normalized) == 1:
+            macos_input.keypress_background(target_pid, resolved_window_id, normalized, before_deliver=target)
+            return
+        target()
+        if len(normalized) == 1:
             self._pyautogui.press(normalized[0])
         else:
             self._pyautogui.hotkey(*normalized)
@@ -1748,18 +1742,21 @@ def _pillow_image_from_macos_capture(cg_image: object) -> PillowImage:
 def _interruptible_chunk_guard(
     guard: Callable[[], None],
     is_interrupted: Callable[[], bool] | None,
+    mark_input_started: Callable[[], None] | None,
 ) -> Callable[[], None]:
-    if is_interrupted is None:
+    if is_interrupted is None and mark_input_started is None:
         return guard
     chunks_started = 0
 
     def checked() -> None:
         nonlocal chunks_started
-        if is_interrupted():
+        if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(input_sent=chunks_started > 0)
         guard()
-        if is_interrupted():
+        if is_interrupted is not None and is_interrupted():
             raise UserInterruptedError(input_sent=chunks_started > 0)
+        if mark_input_started is not None:
+            mark_input_started()
         chunks_started += 1
 
     return checked
@@ -1815,7 +1812,6 @@ def _type_macos_unicode(text: str, *, before_chunk: Callable[[], None]) -> None:
     import Quartz  # noqa: PLC0415
 
     for offset in range(0, len(text), _MACOS_UNICODE_CHUNK_LENGTH):
-        before_chunk()
         chunk = text[offset : offset + _MACOS_UNICODE_CHUNK_LENGTH]
         utf16_length = len(chunk.encode("utf-16-le")) // 2
         key_down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)  # ty: ignore[missing-attribute]
@@ -1827,6 +1823,7 @@ def _type_macos_unicode(text: str, *, before_chunk: Callable[[], None]) -> None:
         tag_macos_synthetic_event(Quartz, key_up)
         Quartz.CGEventKeyboardSetUnicodeString(key_down, utf16_length, chunk)  # ty: ignore[missing-attribute]
         Quartz.CGEventKeyboardSetUnicodeString(key_up, utf16_length, chunk)  # ty: ignore[missing-attribute]
+        before_chunk()
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, key_down)  # ty: ignore[missing-attribute]
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, key_up)  # ty: ignore[missing-attribute]
 

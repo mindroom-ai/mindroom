@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from mindroom.desktop.accessibility import DesktopRect
+from mindroom.desktop.accessibility import AccessibilityError, DesktopRect
 from mindroom.desktop.macos_input import (
     click,
     click_background,
@@ -316,15 +316,30 @@ def test_drag_background_uses_subtype_zero_and_releases_on_mid_drag_failure(
 
 
 @pytest.mark.usefixtures("quartz")
-def test_type_text_background_chunks_utf16_as_unicode_only_and_guards_before_activate(
+@pytest.mark.parametrize("action", ["type_text", "keypress"])
+def test_background_keyboard_checks_focus_after_activation_before_delivery(
     skylight: SimpleNamespace,
+    action: str,
 ) -> None:
-    """Typing runs before_chunk first, activates once, keeps CR/LF/Tab as Unicode on keycode 0, and attaches auth."""
-    with pytest.raises(RuntimeError, match="refused"):
-        type_text_background(42, 99, "abc", before_chunk=lambda: (_ for _ in ()).throw(RuntimeError("refused")))
-    assert skylight.activations == []
+    """If the pinned window focuses a password field, no key events (even modifiers) are posted."""
+
+    def require_nonsecure_focus() -> None:
+        assert skylight.activations == [(42, 99)]
+        msg = "Secure text field took focus; no keyboard input was sent."
+        raise AccessibilityError(msg)
+
+    if action == "type_text":
+        with pytest.raises(AccessibilityError, match="no keyboard input was sent"):
+            type_text_background(42, 99, "abc", before_chunk=require_nonsecure_focus)
+    else:
+        with pytest.raises(AccessibilityError, match="no keyboard input was sent"):
+            keypress_background(42, 99, ("command", "a"), before_deliver=require_nonsecure_focus)
     assert skylight.posts == []
 
+
+@pytest.mark.usefixtures("quartz")
+def test_type_text_background_chunks_utf16_as_unicode_only(skylight: SimpleNamespace) -> None:
+    """Typing activates once, guards each chunk, keeps CR/LF/Tab as Unicode on keycode 0, and attaches auth."""
     # 15 ASCII chars + emoji (2 UTF-16 units) splits before the emoji; CR/LF/Tab stay Unicode (never Return/Tab).
     text = ("a" * 15) + "🙂\r\nx\ty" + ("b" * 12)
     checks = 0

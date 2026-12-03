@@ -442,9 +442,10 @@ class KeyboardTarget:
     input_window_id: int | None = None
     allow_xpc_panel: bool = False
     element_reference: object | None = None
+    mark_input_started: Callable[[], None] | None = None
 
     def __call__(self) -> None:
-        """Run the pre-input target guard."""
+        """Check the input target without marking any input as sent."""
         self.guard()
 
 
@@ -1146,10 +1147,19 @@ class MacAccessibilityBackend:
         """Revalidate a target without activating and return a guard to run before each keyboard input."""
         revalidate = self._current_window_state if allow_window_fallback else self._fresh_state
         stored = revalidate(app_id, state_id)
+        input_posted = False
+
+        def mark_input_started() -> None:
+            nonlocal input_posted
+            input_posted = True
+
         application = stored.application
         if application is None:
             _require_no_visible_protected_security_app()
-            return KeyboardTarget(self._primary_screen_keyboard_guard)
+            return KeyboardTarget(
+                lambda: self._primary_screen_keyboard_guard(input_posted=input_posted),
+                mark_input_started=mark_input_started,
+            )
         if stored.window_reference is None:
             msg = "Accessibility target window is missing; request get_app_state again before typing."
             raise AccessibilityError(msg)
@@ -1161,10 +1171,8 @@ class MacAccessibilityBackend:
         expected_sheets = _attached_sheet_signature(stored.attached_sheets)
         app_reference = self._services.AXUIElementCreateApplication(expected_pid)
         input_window_id = self._keyboard_input_window_id(app_reference, stored)
-        input_posted = False
 
         def guard() -> None:
-            nonlocal input_posted
             try:
                 resolved = self._resolve_window(
                     app_id,
@@ -1204,8 +1212,7 @@ class MacAccessibilityBackend:
                     raise AccessibilityError(msg) from cause
                 msg = "The allowed application window changed; input stopped and its outcome may be partial."
                 raise AccessibilityActionOutcomeUnknownError(msg) from cause
-            self._require_nonsecure_keyboard_focus(app_reference)
-            input_posted = True
+            self._require_nonsecure_keyboard_focus(app_reference, input_posted=input_posted)
 
         return KeyboardTarget(
             guard=guard,
@@ -1214,6 +1221,7 @@ class MacAccessibilityBackend:
             window=expected_rect,
             input_window_id=input_window_id,
             allow_xpc_panel=stored.allow_xpc_panel,
+            mark_input_started=mark_input_started,
         )
 
     def prepare_capture(self, app_id: str, state_id: str) -> AccessibilityCapture:
@@ -2997,18 +3005,21 @@ class MacAccessibilityBackend:
             return None
         return pid
 
-    def _primary_screen_keyboard_guard(self) -> None:
+    def _primary_screen_keyboard_guard(self, *, input_posted: bool) -> None:
         _require_no_visible_protected_security_app()
         if callable(create_system_wide := getattr(self._services, "AXUIElementCreateSystemWide", None)):
-            self._require_nonsecure_keyboard_focus(create_system_wide())
+            self._require_nonsecure_keyboard_focus(create_system_wide(), input_posted=input_posted)
 
-    def _require_nonsecure_keyboard_focus(self, focus_root: object) -> None:
+    def _require_nonsecure_keyboard_focus(self, focus_root: object, *, input_posted: bool) -> None:
         focused = self._copy_attribute(focus_root, self._services.kAXFocusedUIElementAttribute)
         if focused is not None:
             role = self._copy_attribute(focused, self._services.kAXRoleAttribute)
             subrole = self._copy_attribute(focused, self._services.kAXSubroleAttribute)
             if "AXSecureTextField" in (role, subrole):
-                msg = "Secure text fields cannot be read or changed through the desktop bridge."
+                if input_posted:
+                    msg = "A secure text field took focus; input stopped and its outcome may be partial."
+                    raise AccessibilityActionOutcomeUnknownError(msg)
+                msg = "Secure text fields cannot be changed through the desktop bridge; no keyboard input was sent."
                 raise AccessibilityError(msg)
 
     def _keyboard_input_window_id(self, app_element: object, stored: _StoredMacState) -> int | None:

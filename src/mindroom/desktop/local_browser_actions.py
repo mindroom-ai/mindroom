@@ -99,8 +99,8 @@ class LocalBrowserActionHost(Protocol):
         """Explicitly bring ``page`` (and its extension tab/window when applicable) to the front."""
         ...
 
-    async def close_unattached_tab(self, target_id: str | None) -> str | None:
-        """Close an unattached extension tab without attaching the debugger, returning its targetId if closed."""
+    async def close_extension_tab(self, target_id: str | None, *, action: str) -> str | None:
+        """Close through the extension and return its targetId, or return None in non-extension modes."""
         ...
 
     async def primary_context(self) -> BrowserContext:
@@ -214,8 +214,8 @@ async def _run_close(host: LocalBrowserActionHost, parameters: dict[str, object]
 
 async def _close_target(host: LocalBrowserActionHost, requested_id: str | None, *, action: str) -> str:
     async def do_close() -> str:
-        if (closed_unattached := await host.close_unattached_tab(requested_id)) is not None:
-            return closed_unattached
+        if (closed_id := await host.close_extension_tab(requested_id, action=action)) is not None:
+            return closed_id
         resolved_id, tab = await host.require_bound_tab(requested_id, action=action)
         await pc.close_tab_page(tab)
         host.owned_pages.discard(tab.page)
@@ -580,21 +580,15 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
     except ValueError as exc:
         raise PlaywrightBrowserError(str(exc)) from exc
 
-    def _on_close() -> None:
-        host.owned_pages.discard(tab.page)
-        host.registry.remove(resolved_id)
-
     async def do_act() -> tuple[str, dict[str, Any]]:
         kind, extra = await pc.execute_act(
             tab,
             request,
-            on_close=_on_close,
             observation=observation,
             settle_ms=settle_ms,
             snapshot_max_chars=MAX_RESULT_CHARS,
         )
-        if kind != "close":
-            host.registry.active_target_id = resolved_id
+        host.registry.active_target_id = resolved_id
         return kind, extra
 
     try:

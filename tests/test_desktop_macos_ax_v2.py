@@ -1629,7 +1629,7 @@ def test_provider_paste_enforces_focus_guard_and_sends_background_cmd_v(
     monkeypatch.setattr(
         macos_input,
         "keypress_background",
-        lambda pid, wid, keys: posted_chords.append((pid, wid, tuple(keys))),
+        lambda pid, wid, keys, *, before_deliver: before_deliver() or posted_chords.append((pid, wid, tuple(keys))),
     )
 
     # (a) When Edit -> Paste menu shortcut is available, paste uses perform_menu_shortcut and skips keypress_background.
