@@ -19,6 +19,7 @@ import pytest
 from pydantic import ValidationError
 
 from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.config.models import lazy_loading_prohibited_reason
 from mindroom.config.personal_agents import (
     PersonalAgentRoster,
@@ -3363,11 +3364,17 @@ async def test_shared_room_refuses_cross_room_and_agent_authoring_before_probes(
     ("case", "scoped", "reads"),
     [
         ("shared worker", True, 0),
-        ("single human plus bot", False, 1),
+        ("single human plus managed accounts", False, 1),
+        ("unowned generated username", True, 1),
+        ("unpersisted internal username", True, 1),
+        ("configured bot account", True, 1),
         ("joined", True, 1),
         ("invited", True, 1),
         ("world readable", True, 1),
         ("public", True, 1),
+        ("restricted", True, 1),
+        ("knock_restricted", True, 1),
+        ("no join rules", False, 1),
         ("state unavailable", True, 1),
         ("no state method", True, 0),
         ("no room", True, 0),
@@ -3381,13 +3388,28 @@ async def test_room_scope_uses_authoritative_state(tmp_path: Path, case: str, sc
         config.agents["watcher"].worker_scope = "shared"
     room = "!lobby:example.org"
     requester = "@owner:example.org"
-    domain = runtime_matrix_domain(_runtime_paths(tmp_path))
+    paths = _runtime_paths(tmp_path)
+    domain = runtime_matrix_domain(paths)
+    config.agents["watcher"].matrix_username = "watcher_bot"
+    config.mindroom_user = MindRoomUserConfig(username="internal_user")
+    state = MatrixState.load(paths)
+    state.add_account("agent_watcher", "watcher_bot", None)
+    if case != "unpersisted internal username":
+        state.add_account("agent_user", "internal_user", None)
+    save_matrix_state(state, paths)
+    bot_id = f"@watcher_bot:{domain}"
     events = [
         {"type": "m.room.member", "state_key": requester, "content": {"membership": "join"}},
-        {"type": "m.room.member", "state_key": f"@mindroom_watcher:{domain}", "content": {"membership": "join"}},
+        {"type": "m.room.member", "state_key": bot_id, "content": {"membership": "join"}},
+        {"type": "m.room.member", "state_key": f"@internal_user:{domain}", "content": {"membership": "join"}},
         {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": "shared"}},
-        {"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": "invite"}},
     ]
+    if case == "configured bot account":
+        config.bot_accounts = [bot_id]  # An explicit bot account still counts as another reader.
+    if case == "unowned generated username":
+        events.append(
+            {"type": "m.room.member", "state_key": f"@mindroom_watcher:{domain}", "content": {"membership": "join"}},
+        )
     if case in {"joined", "invited"}:
         events.append(
             {
@@ -3397,9 +3419,10 @@ async def test_room_scope_uses_authoritative_state(tmp_path: Path, case: str, sc
             },
         )
     if case == "world readable":
-        events[2]["content"] = {"history_visibility": "world_readable"}
-    if case == "public":
-        events[3]["content"] = {"join_rule": "public"}
+        events[3]["content"] = {"history_visibility": "world_readable"}
+    if case != "no join rules":
+        join_rule = case if case in {"public", "restricted", "knock_restricted"} else "invite"
+        events.append({"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": join_rule}})
     if case == "requester invited":
         events[0]["content"] = {"membership": "invite"}
     get_state = AsyncMock(return_value=None if case == "state unavailable" else nio.RoomGetStateResponse(events, room))

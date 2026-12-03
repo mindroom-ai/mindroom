@@ -1332,6 +1332,7 @@ def _seam_env(tmp_path: Path, *, connected_users: set[str] | None = None) -> _Se
     matrix_state = MatrixState.load(runtime_paths)
     matrix_state.add_room("priv", _PRIVATE_ROOM, "#priv:localhost", "Private")
     matrix_state.add_room("shared", _SHARED_ROOM, "#shared:localhost", "Shared")
+    matrix_state.add_account("agent_research", "mindroom_research", None)
     save_matrix_state(matrix_state, runtime_paths)
 
     registry = EventSourceRegistry(lambda: config, AsyncMock(return_value=0))
@@ -2067,6 +2068,10 @@ async def test_shared_room_hides_rule_after_descriptor_only_plugin_reload(tmp_pa
     assert created["status"] == "ok", created
     trigger_id = created["trigger"]["trigger_id"]
     assert [row["trigger_id"] for row in (await shared_call("list"))["reactive_triggers"]] == [trigger_id]
+    with patch.object(source, "describe_for_user", wraps=source.describe_for_user) as describe:
+        updated = await shared_call("update", trigger_id=trigger_id, match={"label": "example"})
+        assert updated["status"] == "ok", updated
+        describe.assert_awaited_once()
     before = env.store.get_trigger(trigger_id)
     assert before is not None
     assert isinstance(before.source, ExternalEventSourceSpec)

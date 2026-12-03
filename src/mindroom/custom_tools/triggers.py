@@ -112,8 +112,9 @@ from mindroom.reactive_triggers.store import (
 from mindroom.reactive_triggers.triage import evaluate_triage
 from mindroom.requester_identity import (
     equivalent_requester_ids,
-    is_access_checked_requester_id,
+    is_persisted_managed_entity_id,
     managed_entity_user_ids,
+    mindroom_user_id,
 )
 from mindroom.thread_tags import ThreadTagsError, normalize_tag_name
 from mindroom.tool_system.authoring import Toolkit, tool
@@ -278,6 +279,14 @@ class _TriggerCall:
         default_factory=dict,
     )
 
+    @property
+    def scoped(self) -> bool:
+        return self.in_scope is not None
+
+    @property
+    def store_authorizer(self) -> Callable[[TriggerRecord], None] | None:
+        return self.authorize if self.scoped else None
+
     async def allows(self, record: TriggerRecord) -> bool:
         if self.in_scope is None:
             return True
@@ -306,33 +315,32 @@ class _TriggerCall:
         return self._allows_checked(record)
 
     def _allows_checked(self, record: TriggerRecord) -> bool:
-        if self.in_scope is None:
-            return True
-        if not self.in_scope(record):
-            return False
+        # Containment has already been checked. The cached descriptor must still match the current registration.
         if (
             isinstance(record, ReactiveTriggerRecord)
             and isinstance(record.source, ExternalEventSourceSpec)
             and record.source.is_registered
         ):
-            cached = self.source_descriptors.get((record.owner_user_id, record.source.source_id))
-            # Store authorization cannot await plugin hooks. Require the current registration to
-            # match the one checked in this call; a concurrent reload invalidates the check.
+            registered = _registered_source_for_rule(self.context, record)
             return (
-                cached is not None
-                and cached[1] is not None
-                and cached[0] is _registered_source_for_rule(self.context, record)
+                registered is not None and self.cached_source_descriptor(record.owner_user_id, registered) is not None
             )
         return True
 
+    def cached_source_descriptor(self, owner_user_id: str, registered: EventSource) -> EventSourceDescriptor | None:
+        cached = self.source_descriptors.get((owner_user_id, registered.source_id))
+        if cached is None or cached[0] is not registered or _private_room_only(registered=registered):
+            return None
+        return cached[1]
+
     async def load(self, trigger_id: str, *, reactive_lookup: bool = False) -> TriggerRecord | None:
         record = await run_blocking_until_complete(get_trigger_record, self.context.runtime_paths, trigger_id)
-        if self.in_scope is not None and (record is None or not await self.allows(record)):
+        if self.scoped and (record is None or not await self.allows(record)):
             raise _trigger_not_found(trigger_id, reactive_lookup=reactive_lookup)
         return record
 
     def authorize(self, record: TriggerRecord, *, reactive_lookup: bool = False) -> None:
-        if not self._allows_checked(record):
+        if self.in_scope is not None and (not self.in_scope(record) or not self._allows_checked(record)):
             raise _trigger_not_found(record.trigger_id, reactive_lookup=reactive_lookup)
 
 
@@ -355,6 +363,7 @@ async def _cached_room_state(
 
 async def _is_room_scoped(context: ToolRuntimeContext, *, room_state_cache: _RoomStateCache) -> bool:
     config, paths = context.config, context.runtime_paths
+    # A shared worker is always scoped, regardless of the room's current membership.
     if (
         context.agent_name in config.agents
         and agent_policy(config, context.agent_name).effective_execution_scope == "shared"
@@ -368,11 +377,19 @@ async def _is_room_scoped(context: ToolRuntimeContext, *, room_state_cache: _Roo
     if state is None:
         return True
     owner_ids = equivalent_requester_ids(context.requester_id, config, paths)
-    return (
+    if (
         not _owner_joined(state, owner_ids)
-        or any(is_access_checked_requester_id(uid, config, paths) for uid in state.present_user_ids() - owner_ids)
         or state.events.get(("m.room.history_visibility", ""), {}).get("history_visibility") == "world_readable"
-        or state.events.get(("m.room.join_rules", ""), {}).get("join_rule") == "public"
+        or state.events.get(("m.room.join_rules", ""), {}).get("join_rule") not in (None, "invite", "knock", "private")
+    ):
+        return True
+    other_users = state.present_user_ids() - owner_ids
+    if not other_users:
+        return False
+    internal_id = mindroom_user_id(config, paths)
+    return any(
+        uid in config.bot_accounts or (uid != internal_id and not is_persisted_managed_entity_id(uid, config, paths))
+        for uid in other_users
     )
 
 
@@ -1423,7 +1440,7 @@ class TriggersTools(Toolkit):
             verify_before_create()
         fallback_hint = None
         if wh_id is None:
-            if call.in_scope is None:
+            if not call.scoped:
                 fallback_hint = ghpr.missing_github_webhook_coverage_hint(*webhook_lookup)
             if not pol.github_pr_polling_enabled:
                 msg = f"GitHub PR polling is disabled and no webhook source covers {src.repo}."
@@ -1531,7 +1548,7 @@ class TriggersTools(Toolkit):
         now = time.time()
         current_room_id = resolve_room_id(context.room_id, context.runtime_paths)
         match = dict(args["match"]) if args["match"] is not None else {}
-        room_scoped = call.in_scope is not None
+        room_scoped = call.scoped
         source_config, registered = _resolve_event_source(context, resolved_source_id, room_scoped=room_scoped)
         descriptor = (
             await _describe_subscription_source(
@@ -1638,9 +1655,7 @@ class TriggersTools(Toolkit):
         return self._payload("ok", action="subscribe_event", trigger=self._reactive_record_payload(created, now=now))
 
     async def _create_trigger(self, context: ToolRuntimeContext, args: _TriggerParams, call: _TriggerCall) -> str:
-        requested_id = (
-            _require_non_empty_arg(args["trigger_id"], "trigger_id", "create") if call.in_scope is None else None
-        )
+        requested_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "create") if not call.scoped else None
         resolved_public_key = _require_non_empty_arg(args["public_key"], "public_key", "create")
         resolved_key_id = "default" if args["key_id"] is None else args["key_id"]
         interval = _validate_heartbeat_interval(args["heartbeat_interval_seconds"])
@@ -1688,7 +1703,7 @@ class TriggersTools(Toolkit):
         now = time.time()
         include_disabled = True if args["include_disabled"] is None else args["include_disabled"]
         owner_ids = equivalent_requester_ids(context.requester_id, context.config, context.runtime_paths)
-        is_admin = call.in_scope is None and self._is_admin(context)
+        is_admin = not call.scoped and self._is_admin(context)
         visible = call.in_scope or (lambda record: is_admin or record.owner_user_id in owner_ids)
 
         def _load_records() -> tuple[
@@ -1715,7 +1730,7 @@ class TriggersTools(Toolkit):
                     if cp is not None:
                         checkpoints[r.trigger_id] = cp
             unreadable_ids = (
-                reactive_store.list_unreadable_trigger_ids(owner_user_ids=owner_ids) if call.in_scope is None else []
+                reactive_store.list_unreadable_trigger_ids(owner_user_ids=owner_ids) if not call.scoped else []
             )
             return ext, reactive, checkpoints, unreadable_ids
 
@@ -1754,7 +1769,7 @@ class TriggersTools(Toolkit):
             triggers=[*external_payloads, *reactive_payloads],
             external_triggers=external_payloads,
             reactive_triggers=reactive_payloads,
-            event_sources=[] if call.in_scope is not None else await _visible_event_sources_payload(context),
+            event_sources=[] if call.scoped else await _visible_event_sources_payload(context),
             **({"unreadable_trigger_ids": unreadable_ids} if unreadable_ids else {}),
         )
 
@@ -1776,7 +1791,7 @@ class TriggersTools(Toolkit):
                     heartbeat_interval_seconds=None if interval == 0 else interval,
                     actor_user_id=context.requester_id,
                     config=context.config,
-                    authorize=call.authorize if call.in_scope is not None else None,
+                    authorize=call.store_authorizer,
                 ),
             )
             return self._payload("ok", action="update", trigger=self._record_payload(updated_direct))
@@ -1809,7 +1824,7 @@ class TriggersTools(Toolkit):
             updated = reactive_store.update_trigger(
                 validated,
                 expected_rule_uid=existing.rule_uid,
-                authorize=(partial(call.authorize, reactive_lookup=True) if call.in_scope is not None else None),
+                authorize=(partial(call.authorize, reactive_lookup=True) if call.scoped else None),
                 update_enabled=args["enabled"] is not None,
                 max_per_owner=pol.max_reactive_triggers_per_owner,
                 max_github_pr_per_owner=pol.max_github_pr_watches_per_owner,
@@ -1828,7 +1843,7 @@ class TriggersTools(Toolkit):
         resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "set_enabled")
         target_enabled = False if args["enabled"] is None else args["enabled"]
         refreshed_tag_present: bool | None = None
-        if target_enabled or call.in_scope is not None:
+        if target_enabled or call.scoped:
             record = await call.load(resolved_trigger_id)
             if target_enabled and isinstance(record, ReactiveTriggerRecord):
                 self._require_reactive_owner_or_admin(context, record)
@@ -1847,12 +1862,8 @@ class TriggersTools(Toolkit):
                 enabled=target_enabled,
                 actor_user_id=context.requester_id,
                 refreshed_tag_present=refreshed_tag_present,
-                authorize_reactive=(
-                    call.authorize
-                    if call.in_scope is not None
-                    else partial(self._require_reactive_owner_or_admin, context)
-                ),
-                authorize_external=call.authorize if call.in_scope is not None else None,
+                authorize_reactive=call.store_authorizer or partial(self._require_reactive_owner_or_admin, context),
+                authorize_external=call.store_authorizer,
             ),
         )
         if isinstance(updated, ExternalTriggerRecord):
@@ -1867,7 +1878,7 @@ class TriggersTools(Toolkit):
 
     async def _delete_trigger(self, context: ToolRuntimeContext, args: _TriggerParams, call: _TriggerCall) -> str:
         resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "delete")
-        if call.in_scope is not None:
+        if call.scoped:
             await call.load(resolved_trigger_id)
 
         def _authorize_unreadable_owner(owner_user_id: str) -> None:
@@ -1888,13 +1899,9 @@ class TriggersTools(Toolkit):
                 context.config,
                 resolved_trigger_id,
                 actor_user_id=context.requester_id,
-                authorize_reactive=(
-                    call.authorize
-                    if call.in_scope is not None
-                    else partial(self._require_reactive_owner_or_admin, context)
-                ),
-                authorize_external=call.authorize if call.in_scope is not None else None,
-                authorize_unreadable_owner=_authorize_unreadable_owner if call.in_scope is None else None,
+                authorize_reactive=call.store_authorizer or partial(self._require_reactive_owner_or_admin, context),
+                authorize_external=call.store_authorizer,
+                authorize_unreadable_owner=_authorize_unreadable_owner if not call.scoped else None,
             ),
         )
         return self._payload("ok", action="delete", trigger_id=resolved_trigger_id)
@@ -1920,7 +1927,7 @@ class TriggersTools(Toolkit):
                 key_id=resolved_key_id,
                 actor_user_id=context.requester_id,
                 config=context.config,
-                authorize=call.authorize if call.in_scope is not None else None,
+                authorize=call.store_authorizer,
             )
             return self._payload(
                 "ok",
@@ -1943,7 +1950,7 @@ class TriggersTools(Toolkit):
 
         reactive_store = await run_blocking_until_complete(ReactiveTriggerStore, context.runtime_paths)
         owner_ids = equivalent_requester_ids(context.requester_id, context.config, context.runtime_paths)
-        is_admin = call.in_scope is None and self._is_admin(context)
+        is_admin = not call.scoped and self._is_admin(context)
         room_access_cache: dict[str, bool] = {}
         room_state_cache = call.room_state_cache
 
@@ -2397,9 +2404,8 @@ async def _describe_subscription_source(
     ctx: EventSourceContext,
     *,
     room_scoped: bool,
-    saved: ExternalEventSourceSpec | None = None,
 ) -> EventSourceDescriptor | None:
-    if room_scoped and _private_room_only(saved=saved, registered=registered):
+    if room_scoped and _private_room_only(registered=registered):
         return None
     descriptor = await safe_describe_event_source(registered, ctx)
     return None if room_scoped and _private_room_only(descriptor=descriptor) else descriptor
@@ -2669,30 +2675,33 @@ async def _resolve_updated_source(
             context,
             source_id,
             expect_registered=existing.source.is_registered,
-            room_scoped=call.in_scope is not None,
+            room_scoped=call.scoped,
         )
         if existing.source.is_registered:
-            call.authorize(existing, reactive_lookup=True)
+            unavailable_error = (
+                _trigger_not_found(existing.trigger_id, reactive_lookup=True)
+                if call.scoped
+                else ValueError(unavailable)
+            )
             if registered is None:
-                raise ValueError(unavailable)
+                raise unavailable_error
             ctx = await _build_event_source_context(
                 context,
                 owner_user_id=existing.owner_user_id,
                 target_room_id=existing.target.room_id,
                 target_agent=existing.target.agent,
-                read_calling_state=call.in_scope is not None,
+                read_calling_state=call.scoped,
                 room_state_cache=call.room_state_cache,
             )
-            descriptor = await _describe_subscription_source(
-                registered,
-                ctx,
-                room_scoped=call.in_scope is not None,
-                saved=existing.source,
+            if call.scoped:
+                call.authorize(existing, reactive_lookup=True)
+            descriptor = (
+                call.cached_source_descriptor(existing.owner_user_id, registered)
+                if call.scoped
+                else await safe_describe_event_source(registered, ctx)
             )
             if descriptor is None:
-                if call.in_scope is not None:
-                    raise _trigger_not_found(existing.trigger_id, reactive_lookup=True)
-                raise ValueError(unavailable)
+                raise unavailable_error
             validated = await registered.validate_subscription(
                 ctx,
                 kind=existing.source.kind,
