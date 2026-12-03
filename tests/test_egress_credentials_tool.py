@@ -1776,7 +1776,7 @@ async def _settle_edit(approvals: ApprovalManager, card: ApprovalCardView, decis
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("decision", ["approved", "denied", "expired", "stale", "stop"])
+@pytest.mark.parametrize("decision", ["approved", "denied", "expired", "stale", "scope-changed", "stop"])
 async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: PLR0915 - full review-to-routing flow
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1840,9 +1840,12 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: PL
                 assert content["background_call_id"] == "edit-1"
                 assert content["explicit_confirmation"]
                 assert "auto_approve_options" not in content
-                assert not await approvals.pending_card_event_ids(
-                    room_id=_ROOM, thread_id="$thread", approver_user_id=_ALICE
+                sweep = await approvals.pending_card_event_ids(
+                    room_id=_ROOM,
+                    thread_id="$thread",
+                    approver_user_id=_ALICE,
                 )
+                assert not sweep
                 assert content["arguments"] == {
                     "target": "github-acme",
                     "changes": 'restrict_to_rules: "on" → "off"',
@@ -1852,6 +1855,12 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: PL
                 if decision == "stale":
                     before = {**before, "description": "Changed on Agent Keys"}
                     _save_mine(manager, "github-acme", before, {})
+                if decision == "scope-changed":
+                    context.config.agents["code"] = AgentConfig(
+                        display_name="Code",
+                        worker_scope="shared",
+                        tools=["shell", "egress_credentials"],
+                    )
                 if decision == "stop":
                     await runtime.cancel(job.job_id, owner=owner, depth=0)
                     await asyncio.wait_for(asyncio.gather(reply, return_exceptions=True), JOB_TEST_TIMEOUT)
@@ -1861,6 +1870,8 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: PL
                     assert result["status"] == ("saved" if decision == "approved" else "error")
                     if decision == "stale":
                         assert "changed" in str(result["message"])
+                    if decision == "scope-changed":
+                        assert "personal" in str(result["message"])
     finally:
         await runtime.shutdown()
         await approvals.shutdown()
@@ -1899,6 +1910,7 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: PL
         ("restrict_only", _EDIT, "API-key"),
         ("shared", _EDIT, "personal"),
         ("unknown", _EDIT, "Unknown"),
+        ("foreign", _EDIT, "Unknown"),
         ("inline", _EDIT, "managed conversation job"),
     ],
 )
@@ -1927,6 +1939,15 @@ async def test_refused_service_edits_never_ask_or_write(
     target = worker_target()
     if case in {"own", "inline", "shadowed"}:
         _save_mine(manager, "github-acme", _GITHUB_ACME, {})
+    if case == "foreign":
+        save_user_service(
+            manager,
+            worker_target(_BOB),
+            "github-acme",
+            EgressService.model_validate(_GITHUB_ACME),
+            config_services={},
+            oauth_providers=(),
+        )
     if case == "oauth":
         save_user_service(
             manager,

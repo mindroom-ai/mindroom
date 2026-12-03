@@ -372,10 +372,8 @@ class EgressCredentialsTools(Toolkit):
         context = get_tool_runtime_context()
         if context is None:
             return error("This edit needs a managed conversation job.")
-        if not isinstance(service, str):
-            return error("Give the service ID as a string.")
-        if not isinstance(edit_service, dict) or edit_service.keys() - set(_EDITABLE):
-            return error(f"This tool edits only {', '.join(_EDITABLE)}; it cannot change rules or credentials.")
+        if not isinstance(service, str) or not isinstance(edit_service, dict) or edit_service.keys() - set(_EDITABLE):
+            return error(f"Give a service ID and edit only {', '.join(_EDITABLE)}.")
         if not isinstance(edit_service.get("restrict_to_rules", False), bool):
             return error("`restrict_to_rules` must be a boolean.")
         approver = resolve_tool_approval_approver(context.current_config, context.runtime_paths, context.requester_id)
