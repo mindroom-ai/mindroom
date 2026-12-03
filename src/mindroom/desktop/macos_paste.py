@@ -188,14 +188,15 @@ def _write_paste_payload(
     write_objects = getattr(pasteboard, "writeObjects_", None)
     if item_cls is not None and callable(write_objects):
         item = item_cls.alloc().init()
-        item.setString_forType_(plain_text, string_type)
         if html_text is not None:
-            item.setString_forType_(html_text, html_type)
+            # Publish HTML as data, ahead of the string fallback for consumers that choose in pasteboard order.
+            item.setData_forType_(_ns_data(appkit, html_text.encode("utf-8")), html_type)
+        item.setString_forType_(plain_text, string_type)
         write_objects([item])
         return
-    pasteboard.setString_forType_(plain_text, string_type)
     if html_text is not None:
-        pasteboard.setString_forType_(html_text, html_type)
+        pasteboard.setData_forType_(_ns_data(appkit, html_text.encode("utf-8")), html_type)
+    pasteboard.setString_forType_(plain_text, string_type)
 
 
 def _ns_data(appkit: Any, raw_bytes: bytes) -> object:

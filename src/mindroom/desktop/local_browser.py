@@ -211,7 +211,10 @@ class LocalPlaywrightDesktopBrowser:
             return await self._execute_lifecycle(action)
         if action == "open" and self._extension is not None:
             self._extension.user_disconnected = False
-        return await ACTION_HANDLERS[action](self, parameters)
+        try:
+            return await ACTION_HANDLERS[action](self, parameters)
+        except pc.BrowserDialogOpenError as exc:
+            return BrowserProviderResult({**self.base_payload(action), "status": "error", "error": str(exc)})
 
     async def _execute_lifecycle(self, action: str) -> BrowserProviderResult:
         if action == "profiles":
@@ -255,7 +258,7 @@ class LocalPlaywrightDesktopBrowser:
         requires_control = browser_action_requires_control(action)
         try:
             return await pc.within_seconds(self._call_timeout_seconds, call)
-        except PlaywrightBrowserError:
+        except (PlaywrightBrowserError, pc.BrowserDialogOpenError):
             raise
         except TimeoutError as exc:
             detail = (

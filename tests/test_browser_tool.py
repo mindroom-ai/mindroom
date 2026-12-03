@@ -1554,6 +1554,7 @@ async def test_desktop_target_first_call_probes_status_and_respects_false_ttl(
         ("browser_read", "status", {"profile": "chrome"}, "does not support: profile"),
         ("browser_read", "tabs", {"frame": "main"}, "does not support: frame"),
         ("browser_read", "tabs", {"targetId": "1"}, "does not support targetId for action=tabs"),
+        ("browser_read", "snapshot", {"maxChars": -1}, "maxChars must be a non-negative integer"),
         ("browser_control", "open", {"timeoutMs": 1000}, "does not support: timeoutMs"),
         ("browser_control", "open", {}, "targetUrl required for action=open"),
         ("browser_control", "navigate", {"targetUrl": "file:///etc/passwd"}, "URL|scheme|http"),

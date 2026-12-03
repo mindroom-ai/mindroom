@@ -43,7 +43,7 @@ from tests.test_desktop_local_browser import (
 )
 
 if TYPE_CHECKING:
-    from playwright.async_api import Page
+    from playwright.async_api import CDPSession, Frame, Page
 
 _FIXTURE_HTML = """<!doctype html>
 <html>
@@ -765,6 +765,15 @@ async def test_extension_cdp_relay_oopif_virtual_sessions_and_browser_session_de
             "targetInfo": {"targetId": "oopif-1", "type": "iframe", "url": "https://b.test"},
         },
     )
+    # The renderer can replace the session before the old one detaches.
+    relay._handle_debugger_event(
+        {"tabId": 7},
+        "Target.attachedToTarget",
+        {
+            "sessionId": "real-child-2",
+            "targetInfo": {"targetId": "oopif-1", "type": "iframe", "url": "https://b.test"},
+        },
+    )
     relay._pending_events.clear()
     vsid_oopif = (
         await relay._handle_session_command(
@@ -773,11 +782,11 @@ async def test_extension_cdp_relay_oopif_virtual_sessions_and_browser_session_de
             {"targetId": "oopif-1", "flatten": True},
         )
     )["sessionId"]
-    assert vsid_oopif != "real-child-1"
+    relay._handle_debugger_event({"tabId": 7}, "Target.detachedFromTarget", {"sessionId": "real-child-1"})
     await relay._handle_session_command(vsid_oopif, "DOM.getBoxModel", {"backendNodeId": 5})
     assert rpc_calls[-1] == (
         "debugger.sendCommand",
-        {"tabId": 7, "method": "DOM.getBoxModel", "params": {"backendNodeId": 5}, "sessionId": "real-child-1"},
+        {"tabId": 7, "method": "DOM.getBoxModel", "params": {"backendNodeId": 5}, "sessionId": "real-child-2"},
     )
 
     # Detaching the OOPIF virtual session preserves the real Chrome child session.
@@ -788,7 +797,7 @@ async def test_extension_cdp_relay_oopif_virtual_sessions_and_browser_session_de
         "params": {"sessionId": vsid_oopif, "targetId": "oopif-1"},
         "sessionId": browser_sid,
     }
-    assert "real-child-1" in relay._child_sessions
+    assert "real-child-2" in relay._child_sessions
 
     # Detaching browser_sid from root cleans up any still-attached virtual sessions under it.
     vsid_tab = (
@@ -804,7 +813,10 @@ async def test_extension_cdp_relay_oopif_virtual_sessions_and_browser_session_de
 
 
 @pytest.mark.asyncio
-async def test_extension_e2e_cdp_ax_snapshot_shadow_dom_and_oopif_targeting(tmp_path: Path) -> None:
+async def test_extension_e2e_cdp_ax_snapshot_shadow_dom_and_oopif_targeting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Extension mode uses full CDP AX snapshots (not DOM fallback) and targets Shadow DOM + cross-origin OOPIFs."""
     child_runner, child_port = await start_fixture_http_server(
         {
@@ -818,10 +830,14 @@ async def test_extension_e2e_cdp_ax_snapshot_shadow_dom_and_oopif_targeting(tmp_
     parent_html = f"""<!doctype html><html><head><title>Extension CDP AX</title></head><body>
       <button id="main-btn">Main Action</button>
       <div id="sh-host"></div>
-      <iframe id="xorigin" src="http://localhost:{child_port}/child" width="320" height="120"></iframe>
       <script>
         const sh = document.getElementById("sh-host").attachShadow({{ mode: "open" }});
         sh.innerHTML = '<button id="sh-btn" onclick="window.__shClicks=(window.__shClicks||0)+1">Shadow Action</button>';
+        const frames = document.createElement('div');
+        sh.append(frames);
+        for (let i = 0; i < 5; i++) {{
+          frames.insertAdjacentHTML('beforeend', `<iframe src="http://localhost:{child_port}/child?i=${{i}}" width="180" height="65"></iframe>`);
+        }}
       </script>
     </body></html>"""
     parent_runner, parent_port = await start_fixture_http_server({"/parent": parent_html})
@@ -836,16 +852,38 @@ async def test_extension_e2e_cdp_ax_snapshot_shadow_dom_and_oopif_targeting(tmp_
             snap = await provider.execute("snapshot", {"targetId": target_id})
             assert snap.payload["status"] == "ok"
             tab = provider.registry.tabs[target_id]
-            assert any(ref.backend_dom_node_id is not None for ref in tab.ref_targets.values())
+            for index in range(5):
+                await tab.page.frame_locator("iframe").nth(index).locator("#oopif-btn").wait_for(timeout=5_000)
+            children = [frame for frame in tab.page.frames if "/child" in frame.url]
+
+            # Model slow sibling attaches deterministically; all must be in flight within one capture budget.
+            acquire = tab.page.context.new_cdp_session
+            started = asyncio.Event()
+            frames: set[Page | Frame] = set()
+
+            async def attach(target: Page | Frame) -> CDPSession:
+                if target in children:
+                    frames.add(target)
+                    if len(frames) == 5:
+                        started.set()
+                    await started.wait()
+                return await acquire(target)
+
+            monkeypatch.setattr(tab.page.context, "new_cdp_session", attach)
+            scoped = await provider.execute("snapshot", {"targetId": target_id, "selector": "#sh-host"})
+            assert str(scoped.payload["snapshot"]).count("OOPIF Action") == 5
+            assert "Main Action" not in str(scoped.payload["snapshot"])
 
             sh_ref = next(ref for ref, target in tab.ref_targets.items() if target.in_shadow_dom)
             oopif_ref = next(ref for ref, target in tab.ref_targets.items() if target.is_oopif)
-            await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": sh_ref}})
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "request": {"kind": "click", "ref": sh_ref}, "observation": "none"},
+            )
             await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": oopif_ref}})
-
             assert await tab.page.evaluate("() => window.__shClicks") == 1
-            child_frame = next(frame for frame in tab.page.frames if "/child" in frame.url)
-            assert await child_frame.evaluate("() => window.__oopifClicks") == 1
+            clicks = await asyncio.gather(*(frame.evaluate("() => window.__oopifClicks || 0") for frame in children))
+            assert sum(clicks) == 1
             assert await tab.page.title() == "Extension CDP AX"
     finally:
         await parent_runner.cleanup()

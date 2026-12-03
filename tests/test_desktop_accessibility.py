@@ -3349,6 +3349,7 @@ def test_mac_menu_shortcut_activates_only_for_disabled_match_and_restores_foregr
     expected_press: bool,
 ) -> None:
     """Model an inactive native menu whose enabled state is not validated until activation."""
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     backend, services, workspace = _fake_mac_backend()
     application = workspace.applications[0]
     application.active = mode == "already-active"
@@ -3394,7 +3395,7 @@ def test_mac_menu_shortcut_activates_only_for_disabled_match_and_restores_foregr
 
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", on_settle)
     target = KeyboardTarget(guard=check, process_id=42, window=state.window)
-    key = {"no-matching-item": "z", "select-all": "a"}.get(mode, "s")
+    key = {"no-matching-item": "f", "select-all": "a"}.get(mode, "s")
 
     def press() -> bool:
         return backend.perform_menu_shortcut(
@@ -3461,6 +3462,8 @@ def _check_live_menu_press(
     ("mode", "expected_activations", "expected_item"),
     [
         ("lazy-save", [42, 7], "save"),
+        ("enabled-paste", [42, 7], "save"),
+        ("dynamic-undo", [42, 7], "save"),
         ("prefer-enabled", [42, 7], "save-enabled"),
         ("user-switched", [42], "save"),
         ("ax-fallback", [42, 7], "save"),
@@ -3473,7 +3476,7 @@ def _check_live_menu_press(
         ("wrong-window", [42, 7], None),
     ],
 )
-def test_mac_menu_shortcut_uses_live_focus_with_stale_appkit(
+def test_mac_menu_shortcut_uses_live_focus_with_stale_appkit(  # noqa: C901, PLR0915
     monkeypatch: pytest.MonkeyPatch,
     stale_appkit_menu: tuple[MacAccessibilityBackend, FakeMacServices, FakeWorkspace],
     mode: str,
@@ -3499,6 +3502,15 @@ def test_mac_menu_shortcut_uses_live_focus_with_stale_appkit(
         "missing-live-focus": None,
     }.get(mode, 7)
     move_focus(initial_pid)
+    if mode in {"enabled-paste", "dynamic-undo"}:
+        # Simulate stale local AXFrontmost after typing into a background app.
+        services.attributes[("app", 42)]["frontmost"] = 1
+        services.attributes["file-bar"]["enabled"] = True
+        services.attributes["save"].update(
+            AXMenuItemCmdChar="V" if mode == "enabled-paste" else "Z",
+            title="Paste" if mode == "enabled-paste" else "Undo Typing",
+            enabled=mode == "enabled-paste",
+        )
     monkeypatch.setattr(services, "AXUIElementCreateSystemWide", lambda: "system-wide", raising=False)
     monkeypatch.setattr(services, "AXUIElementGetPid", lambda ref, _: (0, ref[1]), raising=False)
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: mode == "locked")
@@ -3532,7 +3544,8 @@ def test_mac_menu_shortcut_uses_live_focus_with_stale_appkit(
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", on_settle)
 
     def press() -> bool:
-        return backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "s"), target=target)
+        key = {"enabled-paste": "v", "dynamic-undo": "z"}.get(mode, "s")
+        return backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", key), target=target)
 
     if mode == "wrong-window":
         with pytest.raises(AccessibilityWindowChangedError, match="target window changed"):
@@ -3935,11 +3948,20 @@ def test_mac_xpc_sheet_propagates_input_window_id_and_allow_xpc_panel_across_tar
     )
 
 
+@pytest.mark.parametrize("active", [True, False])
 def test_mac_prepare_keyboard_ignores_sibling_window_focus_and_keeps_attached_sheet_focus(
     monkeypatch: pytest.MonkeyPatch,
+    active: bool,
 ) -> None:
     """prepare_keyboard does not leak a sibling host window's focused element window_id, while keeping attached sheet focus."""
-    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
+    backend, services, workspace = _fake_mac_backend()
+    app = workspace.applications[0]
+    app.active = active
+    previous = FakeRunningApplication(pid=7, active=not active, bundle_id="com.example.Previous")
+    workspace.applications.append(previous)
+    app.activation_hook = lambda: (setattr(app, "active", True), setattr(previous, "active", False))
+    previous.activation_hook = lambda: (setattr(app, "active", False), setattr(previous, "active", True))
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     window_ids = {"window-1": 101, "window-2": 202, "field-1": 101, "save-sheet": 81440, "filename": 81441}
     monkeypatch.setattr("mindroom.desktop.accessibility.macos_skylight.ax_window_id", lambda ref: window_ids.get(ref))
@@ -3967,8 +3989,21 @@ def test_mac_prepare_keyboard_ignores_sibling_window_focus_and_keeps_attached_sh
     state_2 = backend.get_app_state("com.example.Editor", window_id=202)
     kb_2 = backend.prepare_keyboard(state_2.app_id, state_2.state_id)
     assert (kb_2.window_id, kb_2.input_window_id, kb_2.allow_xpc_panel) == (202, None, False)
+    perform_action = services.AXUIElementPerformAction
+
+    def press_save_on_key_window(ref: object, action: str) -> int:
+        if action == "AXRaise":
+            assert isinstance(ref, str)
+            services.window = ref
+        if action == "AXPress":
+            assert workspace.frontmostApplication() is app
+            assert services.window == "window-2"
+        return perform_action(ref, action)
+
+    monkeypatch.setattr(services, "AXUIElementPerformAction", press_save_on_key_window)
     assert backend.perform_menu_shortcut(state_2.app_id, state_2.state_id, ("command", "s"), target=kb_2) is True
-    assert services.performed_actions[-1] == ("save-item", "AXPress")
+    assert services.performed_actions == [("window-2", "AXRaise"), ("save-item", "AXPress"), ("window-1", "AXRaise")]
+    assert workspace.frontmostApplication() is (app if active else previous)
 
     # Same-window focus keeps input_window_id.
     state_1 = backend.get_app_state("com.example.Editor", window_id=101)

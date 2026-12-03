@@ -287,24 +287,36 @@ async def _run_snapshot(host: LocalBrowserActionHost, parameters: dict[str, obje
     reject_unexpected_browser_params(parameters, _SNAPSHOT_ALLOWED_PARAMS)
     max_chars = optional_browser_nonnegative_int(parameters, "maxChars")
     snapshot_mode = optional_browser_str(parameters, "mode")
-    _, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="snapshot")
-    effective_max_chars = min(max_chars, MAX_RESULT_CHARS) if max_chars and max_chars > 0 else MAX_RESULT_CHARS
-    snapshot_payload = await host.run_dispatched(
-        "snapshot",
-        pc.capture_snapshot(
-            tab,
-            snapshot_format=optional_browser_str(parameters, "snapshotFormat"),
-            limit=optional_browser_positive_int(parameters, "limit"),
-            max_chars=effective_max_chars,
-            mode=snapshot_mode,
-            refs_mode=optional_browser_str(parameters, "refs"),
-            interactive=optional_browser_bool(parameters, "interactive"),
-            compact=optional_browser_bool(parameters, "compact"),
-            depth=optional_browser_positive_int(parameters, "depth"),
-            selector=optional_browser_str(parameters, "selector"),
-            diff=bool(optional_browser_bool(parameters, "diff")),
-        ),
-    )
+    target_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="snapshot")
+    # Zero is an explicit request for no caller limit, but the desktop transport still has a ceiling.
+    effective_max_chars = min(max_chars or MAX_RESULT_CHARS, MAX_RESULT_CHARS)
+
+    async def capture(bound_tab: pc.BrowserTabState) -> dict[str, Any]:
+        return await host.run_dispatched(
+            "snapshot",
+            pc.capture_snapshot(
+                bound_tab,
+                snapshot_format=optional_browser_str(parameters, "snapshotFormat"),
+                limit=optional_browser_positive_int(parameters, "limit"),
+                max_chars=effective_max_chars,
+                mode=snapshot_mode,
+                refs_mode=optional_browser_str(parameters, "refs"),
+                interactive=optional_browser_bool(parameters, "interactive"),
+                compact=optional_browser_bool(parameters, "compact"),
+                depth=optional_browser_positive_int(parameters, "depth"),
+                selector=optional_browser_str(parameters, "selector"),
+                diff=bool(optional_browser_bool(parameters, "diff")),
+            ),
+        )
+
+    try:
+        snapshot_payload = await capture(tab)
+    except PlaywrightBrowserError as exc:
+        if not pc.is_session_detach_error(exc):
+            raise
+        # A stale debugger handle is not a closed tab. Rebind exactly this ID once, never the active tab.
+        _, tab = await host.require_bound_tab(target_id, action="snapshot")
+        snapshot_payload = await capture(tab)
     if "snapshot" in snapshot_payload and isinstance(snapshot_payload["snapshot"], str):
         snapshot_payload["snapshot"] = truncate_result_text(
             snapshot_payload["snapshot"],

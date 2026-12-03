@@ -449,11 +449,14 @@ async def test_snapshot_diff_defaults_opt_in_and_resets_on_limit_depth_and_trunc
     # Truncated baseline must force full snapshot on subsequent diff=True
     s3 = await capture_snapshot(tab, max_chars=80)
     assert str(s3["snapshot"]).endswith("…")
+    assert len(s3["snapshot"]) == 80
     assert tab.snapshot_baseline is not None
     assert tab.snapshot_baseline.truncated is True
     s4 = await capture_snapshot(tab, diff=True)
     assert s4["diff"] is False
     assert "[e6] button: Long Button Label 6" in str(s4["snapshot"])
+    assert (await capture_snapshot(tab, max_chars=1))["snapshot"] == "…"
+    assert (await capture_snapshot(tab, max_chars=0))["snapshot"] == s1["snapshot"]
 
 
 # ---------------------------------------------------------------------------

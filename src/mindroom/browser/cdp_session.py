@@ -156,11 +156,13 @@ class WarmCDPSession:
             try:
                 return await operation(session)
             except TimeoutError:
-                await self.invalidate(fast=True)
+                if self._clear_session(expected=session) is not None:
+                    await detach_cdp_session(session, fast=True)
                 raise
             except Exception as exc:
                 if is_session_detach_error(exc):
-                    await self.invalidate(fast=True)
+                    if self._clear_session(expected=session) is not None:
+                        await detach_cdp_session(session, fast=True)
                     if retry_on_detach and reused and attempt == 0 and (can_retry is None or can_retry()):
                         continue
                 raise

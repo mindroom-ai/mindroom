@@ -973,6 +973,7 @@ def test_rich_paste_markdown_html_text_and_clipboard_save_restore(
     assert sleeps == [macos_paste.DEFAULT_RESTORE_DELAY_SECONDS]
     assert len(seen_during_paste) == 1
     pasted = seen_during_paste[0]
+    assert list(pasted) == ["public.html", "public.utf8-plain-text"]
     assert pasted["public.utf8-plain-text"].decode() == md_text
     rendered_html = pasted["public.html"].decode()
     assert "<h1>Title</h1>" in rendered_html
@@ -1653,8 +1654,10 @@ def test_provider_paste_enforces_focus_guard_and_sends_background_cmd_v(
 @pytest.mark.asyncio
 async def test_bridge_executes_batch_with_wait_for_paste_and_select_text_and_reports_partial_timeout(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """DesktopBridge runs click_element + wait_for + select_text + paste in one batch and reports partial wait_for timeouts."""
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     poll_calls = 0
     now = [100.0]
 
