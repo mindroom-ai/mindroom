@@ -89,6 +89,7 @@ def _response(send: AsyncMock) -> DesktopResponse:
 
 def _stub_bridge_transport(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     monkeypatch.setattr("mindroom.desktop.bridge.missing_macos_desktop_permissions", lambda: ())
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     monkeypatch.setattr("mindroom.desktop.bridge.authenticated_sender_matches", lambda *_args: True)
     monkeypatch.setattr("mindroom.desktop.bridge.resolve_pinned_device", AsyncMock())
     monkeypatch.setattr("mindroom.desktop.bridge.upload_encrypted_media", AsyncMock(return_value=MEDIA))
@@ -241,6 +242,23 @@ def test_find_visible_protected_security_app_checks_frontmost_windows_and_fail_c
     failed = find_visible_protected_security_app(appkit_loader=_boom, quartz_loader=lambda: _fake_window_quartz([]))
     assert failed is not None
     assert "could not verify" in protected_security_app_error(failed, via_primary_screen=True)
+
+
+@pytest.mark.asyncio
+async def test_protected_app_check_off_main_thread_uses_running_application_activity() -> None:
+    """The worker-thread check sees a frontmost protected app without asking AppKit for frontmostApplication."""
+    app = _fake_app("com.apple.Passwords", 42)
+    app.isActive = lambda: True
+    workspace = SimpleNamespace(runningApplications=lambda: [app])
+    appkit = SimpleNamespace(NSWorkspace=SimpleNamespace(sharedWorkspace=lambda: workspace))
+    assert (
+        await asyncio.to_thread(
+            find_visible_protected_security_app,
+            appkit_loader=lambda: appkit,
+            quartz_loader=lambda: _fake_window_quartz([]),
+        )
+        == "com.apple.Passwords"
+    )
 
 
 def test_find_visible_protected_security_app_handles_non_dict_mapping_bounds() -> None:
@@ -479,14 +497,14 @@ def test_is_macos_screen_locked_non_macos_and_darwin_states(monkeypatch: pytest.
         "Quartz",
         SimpleNamespace(CGSessionCopyCurrentDictionary=lambda: None),
     )
-    assert is_macos_screen_locked() is False
+    assert is_macos_screen_locked() is True
 
     def _boom() -> dict[str, object]:
         msg = "quartz unavailable"
         raise RuntimeError(msg)
 
     monkeypatch.setitem(sys.modules, "Quartz", SimpleNamespace(CGSessionCopyCurrentDictionary=_boom))
-    assert is_macos_screen_locked() is False
+    assert is_macos_screen_locked() is True
 
 
 @pytest.mark.asyncio

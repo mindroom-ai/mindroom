@@ -93,8 +93,8 @@ class LocalBrowserActionHost(Protocol):
         """Explicitly bring ``page`` (and its extension tab/window when applicable) to the front."""
         ...
 
-    async def close_unattached_tab(self, target_id: str | None) -> str | None:
-        """Close an unattached extension tab without attaching the debugger, returning its targetId if closed."""
+    async def close_extension_tab(self, target_id: str | None, *, action: str) -> str | None:
+        """Close through the extension and return its targetId, or return None in non-extension modes."""
         ...
 
     async def open_tab(self, *, focus: bool) -> pc.BrowserTabState:
@@ -189,18 +189,21 @@ async def _run_focus(host: LocalBrowserActionHost, parameters: dict[str, object]
 async def _run_close(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
     """Close one bound live tab and retire its target ID."""
     reject_unexpected_browser_params(parameters, frozenset({"targetId"}))
-    requested_id = optional_browser_str(parameters, "targetId")
-    if (closed_unattached := await host.close_unattached_tab(requested_id)) is not None:
-        return BrowserProviderResult({**host.base_payload("close", running=True), "targetId": closed_unattached})
-    resolved_id, tab = await host.require_bound_tab(requested_id, action="close")
+    resolved_id = await _close_target(host, optional_browser_str(parameters, "targetId"), action="close")
+    return BrowserProviderResult({**host.base_payload("close", running=True), "targetId": resolved_id})
 
-    async def do_close() -> None:
+
+async def _close_target(host: LocalBrowserActionHost, requested_id: str | None, *, action: str) -> str:
+    async def do_close() -> str:
+        if (closed_id := await host.close_extension_tab(requested_id, action=action)) is not None:
+            return closed_id
+        resolved_id, tab = await host.require_bound_tab(requested_id, action=action)
         await pc.close_tab_page(tab)
         host.owned_pages.discard(tab.page)
         host.registry.remove(resolved_id)
+        return resolved_id
 
-    await host.run_dispatched("close", do_close())
-    return BrowserProviderResult({**host.base_payload("close", running=True), "targetId": resolved_id})
+    return await host.run_dispatched(action, do_close())
 
 
 def _optional_observation(parameters: dict[str, object]) -> str | None:
@@ -414,7 +417,13 @@ async def _run_dialog(host: LocalBrowserActionHost, parameters: dict[str, object
         return BrowserProviderResult(payload)
     check_browser_input()
     guard = BROWSER_INPUT_GUARD.get()
-    pc.arm_dialog(tab, accept=accept, prompt_text=prompt_text, may_answer=guard.may_answer_dialog if guard else None)
+    pc.arm_dialog(
+        tab,
+        accept=accept,
+        prompt_text=prompt_text,
+        timeout_ms=timeout_ms,
+        may_answer=guard.may_answer_dialog if guard else None,
+    )
     return BrowserProviderResult(payload)
 
 
@@ -554,29 +563,24 @@ def _hide_failed_batch_snapshot(tab: pc.BrowserTabState, observation: dict[str, 
 async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
     """Validate and execute one ``act`` request (or ``batch``) on a bound live tab."""
     request, requested_target_id, observation, settle_ms = _parse_act_parameters(parameters)
-    if (
-        pc.clean_str(request.get("kind")) == "close"
-        and (closed_unattached := await host.close_unattached_tab(requested_target_id)) is not None
-    ):
-        return BrowserProviderResult(
-            {**host.base_payload("act", running=True), "kind": "close", "targetId": closed_unattached},
-        )
-    resolved_id, tab = await host.require_bound_tab(requested_target_id, action="act")
     try:
-        requested_kind = pc.validate_act_request(tab, request)
         pc.resolve_act_options(request, observation=observation, settle_ms=settle_ms)
     except ValueError as exc:
         raise PlaywrightBrowserError(str(exc)) from exc
-
-    def _on_close() -> None:
-        host.owned_pages.discard(tab.page)
-        host.registry.remove(resolved_id)
+    # Close only needs request-level validation; it doesn't resolve refs or need a debugger on an unattached tab.
+    if pc.clean_str(request.get("kind")) == "close":
+        closed_id = await _close_target(host, requested_target_id, action="act")
+        return BrowserProviderResult(_build_act_payload(host, kind="close", target_id=closed_id, extra={}))
+    resolved_id, tab = await host.require_bound_tab(requested_target_id, action="act")
+    try:
+        requested_kind = pc.validate_act_request(tab, request)
+    except ValueError as exc:
+        raise PlaywrightBrowserError(str(exc)) from exc
 
     async def do_act() -> tuple[str, dict[str, Any]]:
         return await pc.execute_act(
             tab,
             request,
-            on_close=_on_close,
             observation=observation,
             settle_ms=settle_ms,
             snapshot_max_chars=MAX_RESULT_CHARS,

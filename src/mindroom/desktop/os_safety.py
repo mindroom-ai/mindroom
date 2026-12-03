@@ -277,15 +277,21 @@ def find_visible_protected_security_app(
         try:
             appkit = (appkit_loader or _load_appkit)()
             workspace = appkit.NSWorkspace.sharedWorkspace()
-            frontmost = workspace.frontmostApplication()
-            if (
-                frontmost is not None
-                and isinstance(bid := frontmost.bundleIdentifier(), str)
-                and is_protected_system_app(bid)
-            ):
-                return bid
+            on_main_thread = threading.current_thread() is threading.main_thread()
+            if on_main_thread:
+                frontmost = workspace.frontmostApplication()
+                if (
+                    frontmost is not None
+                    and isinstance(bid := frontmost.bundleIdentifier(), str)
+                    and is_protected_system_app(bid)
+                ):
+                    return bid
+            # Apple documents runningApplications and NSRunningApplication reads as thread-safe.
+            # Their cached state refreshes on the main run loop, which the bridge pumps.
             for app in workspace.runningApplications() or ():
                 if isinstance(bid := app.bundleIdentifier(), str):
+                    if not on_main_thread and is_protected_system_app(bid) and app.isActive():
+                        return bid
                     pid_to_bundle[int(app.processIdentifier())] = bid
         except Exception:
             logger.warning("desktop_protected_app_frontmost_check_failed", exc_info=True)
@@ -296,15 +302,16 @@ def find_visible_protected_security_app(
 
 
 def is_macos_screen_locked() -> bool:
-    """Return whether the current macOS graphical session is locked (always ``False`` off macOS)."""
+    """Treat an unavailable session as locked on macOS (always ``False`` off macOS)."""
     if sys.platform != "darwin":
         return False
     try:
         info = _load_quartz().CGSessionCopyCurrentDictionary()
+        # An unlocked graphical session normally omits the lock key.
+        return not info or bool(info.get("CGSSessionScreenIsLocked", False))
     except Exception:
         logger.warning("desktop_screen_lock_check_failed", exc_info=True)
-        return False
-    return bool(info.get("CGSSessionScreenIsLocked", False)) if info else False
+        return True
 
 
 def _create_macos_display_sleep_assertion(reason: str) -> int | None:

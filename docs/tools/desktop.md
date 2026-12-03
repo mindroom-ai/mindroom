@@ -291,7 +291,7 @@ A pre-armed JavaScript dialog answer only runs under the same live control grant
 - **Ending or interrupting control**: **Revoke** in the macOS app or its menu, **Stop Access**, or stopping the terminal bridge ends a control lease; the pointer position never does.
   On macOS, when Accessibility event-tap monitoring is available, pressing physical `Esc` during an active desktop control action or batch immediately aborts in-flight control and returns `interrupted_by_user` with `requires_requery` so the agent stops and re-observes before resuming, without revoking idle leases or triggering on MindRoom's own synthetic `Esc` keypresses.
 - **Local audit log**: The bridge logs each completed or rejected command without its parameters, values, or typed text.
-- **One bridge per session**: While a shell command waits for local approval, the bridge refuses every control action except `launch_app`, so its own agents cannot click or type into the approval.
+- **One bridge per session**: While a shell command waits for local approval, the bridge refuses GUI input, app launches, and browser control so its own agents cannot interfere with the approval.
   Another bridge's agents could, so run at most one bridge in each logged-in graphical session.
 - **Not exposed**: The bridge offers no clipboard, microphone, webcam, unlock, privilege elevation, or arbitrary local RPC, and it cannot bypass operating-system permission prompts.
 
@@ -311,7 +311,7 @@ Mutating browser actions (`browser_control`) require an active local control lea
 **Disconnect** in the desktop app begins browser-session teardown, but pending browser work can delay detachment.
 A timeout in the desktop app does not confirm that detachment has completed.
 
-MindRoom validates the URLs explicitly passed to `open` and `navigate` regardless of tab ownership. The default policy blocks private-network and loopback destinations.
+MindRoom validates the URLs explicitly passed to `open` and `navigate` regardless of tab ownership. The default policy blocks private-network and loopback destinations. Allowing private networks on the bridge does not enable loopback; `browser.allow_loopback` governs that separately.
 In **Browser extension** and **Local CDP** modes, MindRoom also applies that policy to intercepted HTTP requests and WebSocket connections in agent-owned tabs.
 Existing user tabs do not get those request guards and keep the profile's normal network access.
 These checks do not cover all browser traffic and are not a network sandbox.

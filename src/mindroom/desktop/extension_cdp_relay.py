@@ -16,6 +16,7 @@ from uuid import uuid4
 from aiohttp import WSMsgType, web
 
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub, ExtensionPeer, ExtensionRPCError
+from mindroom.desktop.browser_extension_install import is_extension_version_outdated
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
@@ -24,6 +25,7 @@ _CHROME_VERSION_RE = re.compile(r"Chrome/(\d+\.\d+\.\d+\.\d+)")
 _DEFAULT_CHROME_PRODUCT = "Chrome/135.0.0.0"
 _MAX_WS_MSG_BYTES = 64 * 1024 * 1024
 _DETACH_ALL_STOP_TIMEOUT_SECONDS = 2.0
+_MIN_CONFIRMED_TAB_REMOVAL_VERSION = "1.2.1"
 _BROWSER_TARGET_INFO: dict[str, Any] = {
     "targetId": "mindroom-browser",
     "type": "browser",
@@ -150,10 +152,10 @@ class ExtensionCDPRelay:
         ]
         return self.ws_url
 
-    async def stop(self, *, close_agent_tabs: bool = False) -> None:
-        """Detach attached tabs best-effort (optionally closing unmarked agent tabs), close WS, and stop HTTP."""
+    async def stop(self, *, close_agent_tabs: bool = False) -> frozenset[int]:
+        """Detach tabs, close WS and HTTP, and return agent tab IDs Chrome confirmed closing."""
         if self._stopped:
-            return
+            return frozenset()
         self._stopped = True
         self._clear_unsubs()
         try:
@@ -164,22 +166,33 @@ class ExtensionCDPRelay:
                         await site.stop()
             if self._peer.connected:
                 async with self._peer.relay_retirement:
-                    await self._detach_all(close_agent_tabs=close_agent_tabs)
+                    return await self._detach_all(close_agent_tabs=close_agent_tabs)
+            return frozenset()
         finally:
             await self._close_transport()
 
-    async def _detach_all(self, *, close_agent_tabs: bool) -> None:
+    async def _detach_all(self, *, close_agent_tabs: bool) -> frozenset[int]:
         # Old workers snapshot only completed attachments. Settle admitted setup before detaching.
         if self._peer.connected and (setup := self._submitted_attachment) is not None:
             await asyncio.wait((setup,))
-        if self._peer.connected:
-            with suppress(Exception):
-                async with asyncio.timeout(_DETACH_ALL_STOP_TIMEOUT_SECONDS):
-                    await self._peer.request(
-                        "tabs.detachAll",
-                        {"closeAgentTabs": close_agent_tabs},
-                        timeout_seconds=_DETACH_ALL_STOP_TIMEOUT_SECONDS,
-                    )
+        if not self._peer.connected:
+            return frozenset()
+        # Older workers drop ownership before Chrome confirms removal. Detach only on those peers.
+        close_agent_tabs = close_agent_tabs and not is_extension_version_outdated(
+            self._peer.extension_version,
+            _MIN_CONFIRMED_TAB_REMOVAL_VERSION,
+        )
+        with suppress(Exception):
+            async with asyncio.timeout(_DETACH_ALL_STOP_TIMEOUT_SECONDS):
+                result = await self._peer.request(
+                    "tabs.detachAll",
+                    {"closeAgentTabs": close_agent_tabs},
+                    timeout_seconds=_DETACH_ALL_STOP_TIMEOUT_SECONDS,
+                )
+            removed_tab_ids = result.get("removedTabIds") if close_agent_tabs and isinstance(result, dict) else None
+            if isinstance(removed_tab_ids, list):
+                return frozenset(tab_id for tab_id in removed_tab_ids if type(tab_id) is int)
+        return frozenset()
 
     async def _close_transport(self) -> None:
         self._pending_events.clear()
@@ -310,7 +323,12 @@ class ExtensionCDPRelay:
     async def remove_tab(self, chrome_tab_id: int, *, before_send: Callable[[], None]) -> None:
         """Close ``chrome_tab_id`` directly via Chrome Tabs API without attaching the debugger."""
         session = self._tab_sessions.get(chrome_tab_id)
-        await self._rpc("tabs.remove", {"tabId": chrome_tab_id}, before_send=before_send)
+        try:
+            await self._rpc("tabs.remove", {"tabId": chrome_tab_id}, before_send=before_send)
+        except ExtensionRPCError as exc:
+            # Chrome may report the tab missing if the user just closed it on an older extension.
+            if exc.rpc_message != f"No tab with id: {chrome_tab_id}.":
+                raise
         if self._tab_sessions.get(chrome_tab_id) is session:
             self._cleanup_and_detach_tab(chrome_tab_id)
 

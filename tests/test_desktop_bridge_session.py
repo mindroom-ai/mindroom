@@ -541,7 +541,14 @@ async def test_shell_first_start_succeeds_without_gui_permissions(
     """Shell-first startup succeeds with primary-screen + shell even when macOS GUI permissions are missing."""
     monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
     monkeypatch.setitem(sys.modules, "ApplicationServices", SimpleNamespace(AXIsProcessTrusted=lambda: False))
-    monkeypatch.setitem(sys.modules, "Quartz", SimpleNamespace(CGPreflightScreenCaptureAccess=lambda: False))
+    monkeypatch.setitem(
+        sys.modules,
+        "Quartz",
+        SimpleNamespace(
+            CGPreflightScreenCaptureAccess=lambda: False,
+            CGSessionCopyCurrentDictionary=lambda: {"CGSSessionScreenIsLocked": False},
+        ),
+    )
     monkeypatch.setattr("mindroom.desktop.bridge_session.PyAutoGuiDesktopProvider", lambda **_kw: FakeProvider())
     monkeypatch.setattr("mindroom.desktop.bridge._run_macos_application_events", asyncio.Event().wait)
     monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", ManualBridge)

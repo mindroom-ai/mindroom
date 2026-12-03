@@ -1115,7 +1115,7 @@
             },
             "timeoutMs": {
               "type": "integer",
-              "description": "Upload/dialog timeout in ms."
+              "description": "Upload timeout or next-dialog arm lifetime in ms."
             },
             "accept": {
               "type": "boolean",

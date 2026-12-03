@@ -204,12 +204,13 @@ async def _execute_single_act(
     kind: str,
     request: Mapping[str, Any],
     *,
-    on_close: Callable[[], None],
+    on_close: Callable[[], None] | None,
     snapshot_max_chars: int | None = None,
 ) -> dict[str, Any]:
     if kind == "close":
         await close_tab_page(tab)
-        on_close()
+        if on_close is not None:
+            on_close()
         return {}
     if tab.active_dialog is not None:
         return await _dispatch_active_dialog_act(tab, kind, request, snapshot_max_chars=snapshot_max_chars)
@@ -362,7 +363,6 @@ async def _execute_batch(
     tab: BrowserTabState,
     steps: list[dict[str, Any]],
     *,
-    on_close: Callable[[], None],
     settle_ms: int,
     snapshot_max_chars: int | None,
 ) -> tuple[bool, dict[str, Any]]:
@@ -383,7 +383,7 @@ async def _execute_batch(
                     tab,
                     step_kind,
                     step,
-                    on_close=on_close,
+                    on_close=None,
                     snapshot_max_chars=snapshot_max_chars,
                 )
             except BrowserInputDeniedError:
@@ -430,7 +430,7 @@ async def execute_act(
     tab: BrowserTabState,
     request: Mapping[str, Any],
     *,
-    on_close: Callable[[], None],
+    on_close: Callable[[], None] | None = None,
     observation: str | None = None,
     settle_ms: int | None = None,
     snapshot_max_chars: int | None = None,
@@ -448,7 +448,6 @@ async def execute_act(
         ok, extra = await _execute_batch(
             tab,
             cast("list[dict[str, Any]]", request["steps"]),
-            on_close=on_close,
             settle_ms=resolved_settle,
             snapshot_max_chars=snapshot_max_chars,
         )

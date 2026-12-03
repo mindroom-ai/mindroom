@@ -7,6 +7,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -49,6 +51,37 @@ def bundle_inits(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict[str
     return {name: _init_container(deployment, f"content-bundle-{name}") for name in ("sync", "keep", "seeded")}
 
 
+@cache
+def _busybox_ignores_path(busybox: str) -> bool:
+    """Detect applets that resolve internally even when PATH has no executables."""
+    with tempfile.TemporaryDirectory() as empty_dir:
+        probes = (
+            [busybox, "sh", "-c", "command -v find"],
+            [busybox, "find", empty_dir, "-prune", "-exec", "stat", "{}", "+"],
+        )
+        return any(
+            subprocess.run(probe, env={"PATH": empty_dir}, capture_output=True, check=False).returncode == 0
+            for probe in probes
+        )
+
+
+@pytest.mark.parametrize("ignores_path", ["sh", "find", None], ids=["shell", "find-exec", "respects-path"])
+def test_busybox_ignores_path(tmp_path: Path, ignores_path: str | None) -> None:
+    """Either applet bypassing PATH makes BusyBox unsuitable for the isolated tool fixture."""
+    busybox = tmp_path / "busybox"
+    busybox.write_text(
+        "#!/bin/sh\n"
+        f'[ "$1" != "{ignores_path}" ] || exit 0\n'
+        'case "$1" in\n'
+        '    sh) shift; exec /bin/sh "$@" ;;\n'
+        '    find) exec stat "$2" ;;\n'
+        "esac\n",
+    )
+    busybox.chmod(0o755)
+
+    assert _busybox_ignores_path(str(busybox)) is (ignores_path is not None)
+
+
 @pytest.fixture(params=["gnu", "busybox"])
 def tool_dir(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Return a PATH directory holding only _TOOLS, linked to the system's tools or to BusyBox applets."""
@@ -59,6 +92,11 @@ def tool_dir(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFa
             if os.environ.get("CI"):
                 pytest.fail("busybox must be installed in CI, where the pytest workflow installs it")
             pytest.skip("busybox is not installed")
+        if _busybox_ignores_path(busybox):
+            message = "BusyBox ignores PATH overrides; replace busybox-static with the non-static busybox package."
+            if os.environ.get("CI"):
+                pytest.fail(message, pytrace=False)
+            pytest.skip(message)
         tools = dict.fromkeys(_TOOLS, busybox)
     else:
         if not sys.platform.startswith("linux"):

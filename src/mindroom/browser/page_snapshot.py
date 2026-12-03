@@ -86,6 +86,7 @@ class PendingDialog:
 
     accept: bool
     prompt_text: str | None
+    deadline: float | None
     may_answer: Callable[[], bool] | None = None
 
 
@@ -325,7 +326,7 @@ async def close_tabs_for_teardown(tabs: Iterable[BrowserTabState]) -> None:
     async def _teardown_one(tab: BrowserTabState) -> None:
         active = clear_active_dialog(tab, cancel_interrupted=True)
         if active is not None and not tab.owns_tab:
-            # User tab with open dialog: never auto-dismiss and never block waiting on cdp.detach().
+            # Leave the dialog open and do not block waiting on cdp.detach().
             tab.cdp_session.schedule_close(fast=True)
             return
         if active is not None and not _page_closed(tab.page):

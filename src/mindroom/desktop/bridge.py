@@ -1048,11 +1048,15 @@ class DesktopBridge:
         policy_error = self._policy_error(command, controller_key)
         if policy_error is not None:
             return self._error_response(command, policy_error)
+        pin_error: str | None = None
         try:
             await resolve_pinned_device(self.client, self._controllers[controller_key].controller)
         except OlmToDeviceError as exc:
-            return self._error_response(command, str(exc))
-        policy_error = self._policy_error(command, controller_key)
+            pin_error = str(exc)
+        # The other lane can cancel this start while pin verification yields.
+        if command.action == "run_shell" and not self._shell_start_queued(command, controller_key):
+            return None
+        policy_error = pin_error if pin_error is not None else self._policy_error(command, controller_key)
         if policy_error is not None:
             return self._error_response(command, policy_error)
         try:
@@ -1080,6 +1084,10 @@ class DesktopBridge:
             settle_ms=prepared.settle_ms,
             settle_ms_supplied=prepared.settle_ms_supplied,
         )
+
+    def _shell_start_queued(self, command: DesktopCommand, controller_key: str) -> bool:
+        entry = self._journal.get(command.request_id, controller_key)
+        return entry is not None and entry.state == "queued"
 
     def _prepare_command(self, command: DesktopCommand, controller_key: str) -> _PreparedCommand:
         if command.action in DESKTOP_FILE_ACTIONS | DESKTOP_SHELL_ACTIONS:
@@ -1761,11 +1769,35 @@ class DesktopBridge:
         if command.action in DESKTOP_FILE_ACTIONS:
             return _Execution(await execute_file(self.filesystem, command))
         if command.action in DESKTOP_SHELL_ACTIONS:
-            return _Execution(await execute_shell(self.client, self.shell, command, controller_key=controller_key))
-        if command.action in DESKTOP_BROWSER_ACTIONS:
-            return await self._execute_browser(command, controller_key)
-        self._live_scope(controller_key)
-        return await self._execute_desktop(prepared, controller_key)
+            result = await execute_shell(self.client, self.shell, command, controller_key=controller_key)
+            if (
+                command.action == "kill_shell"
+                and result.get("state") == "not_found"
+                and isinstance(request_id := result.get("request_id"), str)
+                and self._cancel_queued_shell_start(command, controller_key, request_id)
+            ):
+                result["state"] = "cancelled"
+            return _Execution(result)
+        with self._agent_input() if command.action in DESKTOP_CONTROL_ACTIONS else nullcontext():
+            if command.action in DESKTOP_BROWSER_ACTIONS:
+                return await self._execute_browser(command, controller_key)
+            self._live_scope(controller_key)
+            return await self._execute_desktop(prepared, controller_key)
+
+    def _cancel_queued_shell_start(self, kill: DesktopCommand, controller_key: str, request_id: str) -> bool:
+        entry = self._journal.get(request_id, controller_key)
+        if (
+            entry is None
+            or entry.state != "queued"
+            or (start := entry.command) is None
+            or start.action != "run_shell"
+            or (start.requester_id, start.agent_name) != (kill.requester_id, kill.agent_name)
+        ):
+            return False
+        response = self._error_response(start, "The queued local shell request was cancelled; the command did not run.")
+        self._journal.remember_response(start, entry.command_fingerprint, response, controller_key)
+        self._response_available.set()
+        return True
 
     async def _execute_browser(self, command: DesktopCommand, controller_key: str) -> _Execution | DesktopResponse:
         browser = self.browser_provider
@@ -2007,7 +2039,7 @@ class DesktopBridge:
         state_id = required_str_parameter(parameters, "state_id")
         if self._is_controller_interrupted(controller_key):
             return self._user_interrupted_response(command)
-        with self._active_control_scope(controller_key), self._agent_input():
+        with self._active_control_scope(controller_key):
             try:
                 if command.action in {"click_element", "set_value", "scroll_element", "perform_action", "select_text"}:
                     await execute_semantic_control(provider, command, app_id=app_id, state_id=state_id)
@@ -2128,7 +2160,7 @@ class DesktopBridge:
                 total_steps=total_steps,
                 action_outcome="not_sent",
             )
-        with self._active_control_scope(controller_key), self._agent_input():
+        with self._active_control_scope(controller_key):
             for index, step in enumerate(batch_steps):
                 pre_error = self._batch_step_precheck_error(
                     command,

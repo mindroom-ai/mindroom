@@ -733,21 +733,22 @@ class PyAutoGuiDesktopProvider:
         text: str,
         is_interrupted: Callable[[], bool] | None,
     ) -> None:
-        if target.window is None:
+        if (window := target.window) is None:
             raise DesktopProviderError(_WINDOW_BINDING_ERROR)
         resolved_target = _macos_input_target(
             process_id,
-            target.window,
+            window,
             expected_window_id=target.window_id,
             input_window_id=target.input_window_id,
             allow_xpc_panel=target.allow_xpc_panel,
         )
         target_pid, resolved_window_id, _ = resolved_target
+        target = target.for_recipient(target_pid)
         chunk_guard: Callable[[], None] = target
         if target_pid != process_id:
             verify = self._pinned_input_target_guard(
                 process_id,
-                target.window,
+                window,
                 window_id=target.window_id,
                 input_window_id=target.input_window_id,
                 allow_xpc_panel=target.allow_xpc_panel,
@@ -755,7 +756,7 @@ class PyAutoGuiDesktopProvider:
                 nothing_sent_message=(
                     "The allowed application window changed before any input was sent; nothing was typed."
                 ),
-                is_interrupted=is_interrupted,
+                keyboard_target=target,
             )
 
             def chunk_guard() -> None:
@@ -766,7 +767,7 @@ class PyAutoGuiDesktopProvider:
             target_pid,
             resolved_window_id,
             text,
-            before_chunk=_interruptible_chunk_guard(chunk_guard, is_interrupted),
+            before_chunk=_interruptible_chunk_guard(target, is_interrupted, guard=chunk_guard),
         )
 
     def type_text(
@@ -809,18 +810,14 @@ class PyAutoGuiDesktopProvider:
                 element_index,
                 allow_value_change=allow_value_change,
             )
+        if sys.platform == "darwin" and target.process_id is not None:
+            self._type_text_background(target, process_id=target.process_id, text=text, is_interrupted=is_interrupted)
+            return
+        chunk_guard = _interruptible_chunk_guard(target, is_interrupted)
         if sys.platform == "darwin":
-            if isinstance(target, KeyboardTarget) and target.process_id is not None:
-                self._type_text_background(
-                    target,
-                    process_id=target.process_id,
-                    text=text,
-                    is_interrupted=is_interrupted,
-                )
-            else:
-                _type_macos_unicode(text, before_chunk=_interruptible_chunk_guard(target, is_interrupted))
+            _type_macos_unicode(text, before_chunk=chunk_guard)
         else:
-            _interruptible_chunk_guard(target, is_interrupted)()
+            chunk_guard()
             self._pyautogui.write(text, interval=0.01)
 
     def scroll(
@@ -915,6 +912,7 @@ class PyAutoGuiDesktopProvider:
         state_id: str,
         target: KeyboardTarget,
         allow_activation: bool,
+        is_interrupted: Callable[[], bool] | None,
     ) -> tuple[Callable[[], None] | None, Callable[[], None]]:
         if target.process_id is not None:
             if target.window is None:
@@ -928,6 +926,8 @@ class PyAutoGuiDesktopProvider:
                 allow_xpc_panel=target.allow_xpc_panel,
             )
 
+            target = _interruptible_keyboard_target(target.for_recipient(target_pid), is_interrupted)
+
             def send_paste() -> None:
                 if self._accessibility.perform_menu_shortcut(
                     app_id,
@@ -938,8 +938,7 @@ class PyAutoGuiDesktopProvider:
                     allow_activation=allow_activation,
                 ):
                     return
-                target()
-                macos_input.keypress_background(target_pid, resolved_window_id, ("command", "v"))
+                macos_input.keypress_background(target_pid, resolved_window_id, ("command", "v"), before_deliver=target)
 
             return None, send_paste
 
@@ -981,7 +980,6 @@ class PyAutoGuiDesktopProvider:
                 allow_value_change=allow_value_change,
             )
         )
-        target = _interruptible_keyboard_target(target, is_interrupted)
         if (
             fmt == "text"
             and target.process_id is not None
@@ -989,7 +987,7 @@ class PyAutoGuiDesktopProvider:
                 app_id,
                 state_id,
                 text,
-                target=target,
+                target=_interruptible_keyboard_target(target, is_interrupted),
                 is_interrupted=is_interrupted,
             )
         ):
@@ -999,6 +997,7 @@ class PyAutoGuiDesktopProvider:
             state_id=state_id,
             target=target,
             allow_activation=fmt != "text",
+            is_interrupted=is_interrupted,
         )
         macos_paste.paste_with_clipboard(
             text=text,
@@ -1035,8 +1034,6 @@ class PyAutoGuiDesktopProvider:
                 msg = "element_index must be a nonnegative integer."
                 raise DesktopProviderError(msg)
             target = self._accessibility.prepare_element_keypress(app_id, state_id, element_index)
-        target = _interruptible_keyboard_target(target, is_interrupted)
-        target()
         if sys.platform == "darwin" and target.process_id is not None:
             if target.window is None:
                 raise DesktopProviderError(_WINDOW_BINDING_ERROR)
@@ -1047,6 +1044,7 @@ class PyAutoGuiDesktopProvider:
                 input_window_id=target.input_window_id,
                 allow_xpc_panel=target.allow_xpc_panel,
             )
+            target = _interruptible_keyboard_target(target.for_recipient(target_pid), is_interrupted)
             if "command" in normalized and self._accessibility.perform_menu_shortcut(
                 app_id,
                 state_id,
@@ -1055,10 +1053,10 @@ class PyAutoGuiDesktopProvider:
                 is_xpc_panel=target_pid != target.process_id,
             ):
                 return
-            if is_interrupted is not None and is_interrupted():
-                raise UserInterruptedError(input_sent=False)
-            macos_input.keypress_background(target_pid, resolved_window_id, normalized)
-        elif len(normalized) == 1:
+            macos_input.keypress_background(target_pid, resolved_window_id, normalized, before_deliver=target)
+            return
+        _interruptible_keyboard_target(target, is_interrupted)()
+        if len(normalized) == 1:
             self._pyautogui.press(normalized[0])
         else:
             self._pyautogui.hotkey(*normalized)
@@ -1229,12 +1227,14 @@ class PyAutoGuiDesktopProvider:
         resolved_target: tuple[int, int, DesktopRect],
         nothing_sent_message: str,
         is_interrupted: Callable[[], bool] | None = None,
+        keyboard_target: KeyboardTarget | None = None,
     ) -> Callable[[], None]:
         """Verify the background target window still exists with the same PID/window_id/bounds, ignoring occlusion."""
-        posted = False
+        pointer_posted = False
 
         def verify() -> None:
-            nonlocal posted
+            nonlocal pointer_posted
+            posted = keyboard_target.input_started if keyboard_target is not None else pointer_posted
             if is_interrupted is not None and is_interrupted():
                 raise UserInterruptedError(input_sent=posted)
             cause: DesktopProviderError | None = None
@@ -1255,7 +1255,8 @@ class PyAutoGuiDesktopProvider:
                 raise AccessibilityActionOutcomeUnknownError(msg) from cause
             if is_interrupted is not None and is_interrupted():
                 raise UserInterruptedError(input_sent=posted)
-            posted = True
+            if keyboard_target is None:
+                pointer_posted = True
 
         return verify
 
@@ -1646,6 +1647,8 @@ def _match_input_window(
     base_target: tuple[int, int],
     region: DesktopRect,
     input_window_id: int,
+    *,
+    allow_xpc_panel: bool,
 ) -> tuple[int, int, DesktopRect]:
     base_owner_pid, base_window_id = base_target
     matches: list[tuple[int, int, DesktopRect]] = []
@@ -1657,7 +1660,7 @@ def _match_input_window(
         if owner_pid == host_process_id:
             matches.append((base_owner_pid, base_window_id, region))
             continue
-        if not _is_xpc_panel_pid(owner_pid):
+        if not allow_xpc_panel or not _is_xpc_panel_pid(owner_pid):
             continue
         bounds = _macos_window_bounds(quartz, info)
         if bounds is not None and rect_inside(bounds, region):
@@ -1721,6 +1724,7 @@ def _macos_input_target(
             (base_owner_pid, base_window_id),
             region,
             input_window_id,
+            allow_xpc_panel=allow_xpc_panel,
         )
     return base_owner_pid, base_window_id, region
 
@@ -1743,21 +1747,20 @@ def _pillow_image_from_macos_capture(cg_image: object) -> PillowImage:
 
 
 def _interruptible_chunk_guard(
-    guard: Callable[[], None],
+    target: KeyboardTarget,
     is_interrupted: Callable[[], bool] | None,
+    *,
+    guard: Callable[[], None] | None = None,
 ) -> Callable[[], None]:
-    if is_interrupted is None:
-        return guard
-    chunks_started = 0
+    check = target if guard is None else guard
 
     def checked() -> None:
-        nonlocal chunks_started
-        if is_interrupted():
-            raise UserInterruptedError(input_sent=chunks_started > 0)
-        guard()
-        if is_interrupted():
-            raise UserInterruptedError(input_sent=chunks_started > 0)
-        chunks_started += 1
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=target.input_started)
+        check()
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=target.input_started)
+        target.mark_input_started()
 
     return checked
 
@@ -1770,7 +1773,11 @@ def _interruptible_keyboard_target(
         return target
     guard = _interruptible_input_guard(target, is_interrupted)
     assert guard is not None
-    return replace(target, guard=guard)
+    return replace(
+        target,
+        guard=guard,
+        preflight_guard=_interruptible_input_guard(target.preflight, is_interrupted),
+    )
 
 
 def _interruptible_input_guard(
@@ -1812,7 +1819,6 @@ def _type_macos_unicode(text: str, *, before_chunk: Callable[[], None]) -> None:
     import Quartz  # noqa: PLC0415
 
     for offset in range(0, len(text), _MACOS_UNICODE_CHUNK_LENGTH):
-        before_chunk()
         chunk = text[offset : offset + _MACOS_UNICODE_CHUNK_LENGTH]
         utf16_length = len(chunk.encode("utf-16-le")) // 2
         key_down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)  # ty: ignore[missing-attribute]
@@ -1824,6 +1830,7 @@ def _type_macos_unicode(text: str, *, before_chunk: Callable[[], None]) -> None:
         tag_macos_synthetic_event(Quartz, key_up)
         Quartz.CGEventKeyboardSetUnicodeString(key_down, utf16_length, chunk)  # ty: ignore[missing-attribute]
         Quartz.CGEventKeyboardSetUnicodeString(key_up, utf16_length, chunk)  # ty: ignore[missing-attribute]
+        before_chunk()
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, key_down)  # ty: ignore[missing-attribute]
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, key_up)  # ty: ignore[missing-attribute]
 

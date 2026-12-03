@@ -197,6 +197,7 @@ def _post_pid_key(
     modifiers: Sequence[str] = (),
     focus_window: bool = False,
     unicode_chunk: str | None = None,
+    before_deliver: Callable[[], None] | None = None,
 ) -> None:
     api = _quartz()
     flags = 0
@@ -232,9 +233,11 @@ def _post_pid_key(
         events.append(event)
     if focus_window:
         _activate_window(pid, window_id)
-    for index, event in enumerate(events):
-        if index:
-            time.sleep(0.008)
+    if before_deliver is not None:
+        before_deliver()
+    _deliver_pid_event(api, pid, events[0], attach_auth_message=True)
+    for event in events[1:]:
+        time.sleep(0.008)
         _deliver_pid_event(api, pid, event, attach_auth_message=True)
 
 
@@ -493,16 +496,35 @@ def type_text_background(
 ) -> None:
     """Post bounded UTF-16 Unicode chunks directly to one background PID on keycode 0."""
     for index, chunk in enumerate(_chunk_background_utf16(text)):
-        before_chunk()
-        _post_pid_key(pid, 0, window_id=window_id, unicode_chunk=chunk, focus_window=index == 0)
+        _post_pid_key(
+            pid,
+            0,
+            window_id=window_id,
+            unicode_chunk=chunk,
+            focus_window=index == 0,
+            before_deliver=before_chunk,
+        )
 
 
-def keypress_background(pid: int, window_id: int | None, keys: Sequence[str]) -> None:
+def keypress_background(
+    pid: int,
+    window_id: int | None,
+    keys: Sequence[str],
+    *,
+    before_deliver: Callable[[], None] | None = None,
+) -> None:
     """Post one normalized macOS key chord directly to one background PID."""
     if not keys or keys[-1] not in _MACOS_KEYCODES:
         msg = f"Unsupported macOS background key chord: {list(keys)!r}."
         raise ValueError(msg)
-    _post_pid_key(pid, _MACOS_KEYCODES[keys[-1]], window_id=window_id, modifiers=keys[:-1], focus_window=True)
+    _post_pid_key(
+        pid,
+        _MACOS_KEYCODES[keys[-1]],
+        window_id=window_id,
+        modifiers=keys[:-1],
+        focus_window=True,
+        before_deliver=before_deliver,
+    )
 
 
 __all__ = [

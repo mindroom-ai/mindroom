@@ -1101,7 +1101,7 @@ async def test_url_and_private_network_security_policy(
     public_route.continue_.assert_awaited_once()
     await strict.close()
 
-    # With allow_private_networks=True, loopback is permitted while file:// and metadata stay blocked.
+    # Explicit private and loopback opt-ins still block file:// and metadata.
     private_ctx = _FakeContext([_FakePage(url="about:blank")])
     monkeypatch.setattr(
         "mindroom.desktop.local_browser._async_playwright",
@@ -1111,6 +1111,7 @@ async def test_url_and_private_network_security_policy(
         mode="profile",
         output_dir=tmp_path / "private",
         allow_private_networks=True,
+        allow_loopback=True,
         headless=True,
     )
     opened_local = await permissive.execute("open", {"targetUrl": "http://127.0.0.1:3000/dashboard"})
@@ -1122,6 +1123,38 @@ async def test_url_and_private_network_security_policy(
     with pytest.raises(PlaywrightBrowserError):
         await permissive.execute("navigate", {"targetUrl": "http://169.254.169.254/latest/meta-data"})
     await permissive.close()
+
+
+@pytest.mark.asyncio
+async def test_desktop_dialog_arm_expires_before_page_event(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An expired desktop dialog arm leaves a later page dialog open for an explicit decision."""
+    page = _FakePage()
+    manager = _FakePlaywrightManager(profile_context=_FakeContext([page]))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+    clock = Mock(return_value=20.0)
+    monkeypatch.setattr(pc, "time", SimpleNamespace(monotonic=clock), raising=False)
+    provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path, headless=True)
+    started = await provider.execute("start", {})
+    target_id = started.payload["tabs"][0]["targetId"]
+    armed = await provider.execute("dialog", {"targetId": target_id, "accept": True, "timeoutMs": 500})
+    assert armed.payload["armed"]
+    clock.return_value = 20.5
+    dialog = SimpleNamespace(
+        type="confirm",
+        message="Continue?",
+        default_value="",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
+    page.emit("dialog", dialog)
+    active = provider.registry.tabs[target_id].active_dialog
+    assert active is not None
+    assert active.dialog is dialog
+    dialog.accept.assert_not_awaited()
+    await provider.close()
 
 
 @pytest.mark.asyncio
@@ -1560,8 +1593,6 @@ def test_target_id_generation_is_collision_safe_and_never_reuses_retired_ids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Closed target IDs are retired so a new tab can never inherit a stale closed target ID."""
-    from mindroom.browser import page_controller as pc  # noqa: PLC0415
-
     ids = iter(["aaaaaaaaaaaa", "aaaaaaaaaaaa", "bbbbbbbbbbbb"])
     monkeypatch.setattr(pc, "uuid4", lambda: SimpleNamespace(hex=next(ids)))
 
@@ -1819,13 +1850,13 @@ async def test_fetch_guard_permissive_mode_blocks_metadata_and_link_local(
         cdp_url="http://127.0.0.1:9222",
         allow_private_networks=True,
     )
-    await permissive_cdp.execute("open", {"targetUrl": "http://127.0.0.1:3000/local"})
+    await permissive_cdp.execute("open", {"targetUrl": "http://private-lan.example.test/api"})
     permissive_page = cdp_context.pages[-1]
     assert len(permissive_page.routes) == 1
     assert len(permissive_page.ws_routes) == 1
 
     permissive_http_ok = SimpleNamespace(
-        request=SimpleNamespace(url="http://127.0.0.1:3000/local"),
+        request=SimpleNamespace(url="http://private-lan.example.test/api"),
         abort=AsyncMock(),
         continue_=AsyncMock(),
     )
@@ -1833,21 +1864,35 @@ async def test_fetch_guard_permissive_mode_blocks_metadata_and_link_local(
     permissive_http_ok.continue_.assert_awaited_once()
     permissive_http_ok.abort.assert_not_awaited()
 
-    permissive_http_metadata = SimpleNamespace(
-        request=SimpleNamespace(url="http://metadata-alias.example.test/latest"),
-        abort=AsyncMock(),
-        continue_=AsyncMock(),
-    )
-    await permissive_page.routes[0][1](permissive_http_metadata)
-    permissive_http_metadata.abort.assert_awaited_once_with("blockedbyclient")
-    permissive_http_metadata.continue_.assert_not_awaited()
+    for blocked_http_url in (
+        "http://[::1]:3000/local",
+        "http://private-loopback.example.test/local",
+        "http://metadata-alias.example.test/latest",
+    ):
+        blocked_http = SimpleNamespace(
+            request=SimpleNamespace(url=blocked_http_url),
+            abort=AsyncMock(),
+            continue_=AsyncMock(),
+        )
+        await permissive_page.routes[0][1](blocked_http)
+        blocked_http.abort.assert_awaited_once_with("blockedbyclient")
+        blocked_http.continue_.assert_not_awaited()
 
-    permissive_ws_ok = SimpleNamespace(url="ws://127.0.0.1:9000/dev", close=AsyncMock(), connect_to_server=Mock())
+    permissive_ws_ok = SimpleNamespace(
+        url="ws://private-lan.example.test/dev",
+        close=AsyncMock(),
+        connect_to_server=Mock(),
+    )
     await permissive_page.ws_routes[0][1](permissive_ws_ok)
     permissive_ws_ok.connect_to_server.assert_called_once_with()
     permissive_ws_ok.close.assert_not_awaited()
 
-    for blocked_ws_url in ("ws://169.254.169.254/latest", "ws://metadata-alias.example.test/latest"):
+    for blocked_ws_url in (
+        "ws://localhost:9000/dev",
+        "ws://private-loopback.example.test/dev",
+        "ws://169.254.169.254/latest",
+        "ws://metadata-alias.example.test/latest",
+    ):
         permissive_ws_metadata = SimpleNamespace(url=blocked_ws_url, close=AsyncMock(), connect_to_server=Mock())
         await permissive_page.ws_routes[0][1](permissive_ws_metadata)
         permissive_ws_metadata.close.assert_awaited_once_with(code=1008, reason="Destination blocked")
@@ -2083,6 +2128,7 @@ async def test_cdp_bridge_owned_tab_blocks_loopback_websocket_and_private_dns_in
             output_dir=tmp_path / "cdp-real-permissive-out",
             cdp_url=f"http://127.0.0.1:{cdp_port}",
             allow_private_networks=True,
+            allow_loopback=True,
         )
 
         # 1. Strict mode blocks loopback WS, private-DNS WS, and private-DNS HTTP with zero loopback hits.
@@ -2332,7 +2378,7 @@ async def _real_cdp_chromium(
             mode="cdp",
             output_dir=tmp_path / f"{name}-cdp-out",
             cdp_url=f"http://127.0.0.1:{cdp_port}",
-            allow_private_networks=True,
+            allow_loopback=True,
         )
         await provider.execute("start", {})
         yield provider
@@ -2403,8 +2449,10 @@ async def _bg_oopif_fixture_servers() -> AsyncIterator[int]:
         const btn = document.getElementById("inner-btn");
         btn.addEventListener("click", (e) => {
           if (e.isTrusted) window.__innerClicks += 1;
+        });
+        btn.addEventListener("pointerdown", (e) => {
           window.__events.push({
-            type: "click", trusted: e.isTrusted, detail: e.detail,
+            type: "pointerdown", trusted: e.isTrusted,
             alt: e.altKey, ctrl: e.ctrlKey, meta: e.metaKey, shift: e.shiftKey,
           });
         });
@@ -2513,8 +2561,9 @@ async def test_real_chromium_cdp_background_tab_scrolled_oopif_first_click_and_m
         events = await oopif_frame.evaluate("() => window.__events")
         assert any(ev.get("type") == "dblclick" and ev.get("trusted") is True for ev in events)
         assert any(ev.get("type") == "contextmenu" and ev.get("trusted") and ev.get("button") == 2 for ev in events)
+        # macOS may turn Control-click into a context menu; inspect modifiers at pointer-down.
         assert any(
-            ev.get("type") == "click"
+            ev.get("type") == "pointerdown"
             and ev.get("trusted")
             and ev.get("alt")
             and ev.get("ctrl")
@@ -2553,11 +2602,14 @@ async def test_real_chromium_cdp_background_tab_scrolled_oopif_first_click_and_m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("allow_private_networks", [False, True])
 async def test_local_browser_loopback_blocked_guidance_and_profile_opt_in(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    *,
+    allow_private_networks: bool,
 ) -> None:
-    """Fail-closed default gives actionable guidance on loopback URLs; allow_loopback opens loopback without LAN."""
+    """The bridge blocks loopback independently of the LAN opt-in; loopback-only mode leaves LAN blocked."""
     _patch_fake_dns(
         monkeypatch,
         {"localhost": "127.0.0.1", "app.localhost": "127.0.0.1", "rebind.example.test": "127.0.0.1"},
@@ -2568,13 +2620,19 @@ async def test_local_browser_loopback_blocked_guidance_and_profile_opt_in(
         "mindroom.desktop.local_browser._async_playwright",
         lambda: _FakePlaywrightManager(profile_context=strict_ctx),
     )
-    strict = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path / "strict-loopback", headless=True)
+    strict = LocalPlaywrightDesktopBrowser(
+        mode="profile",
+        output_dir=tmp_path / "strict-loopback",
+        headless=True,
+        allow_private_networks=allow_private_networks,
+    )
     assert browser_provider_capabilities(strict)["allow_loopback"] is False
     for loopback_url in (
         "http://localhost:3000/app",
         "http://app.localhost:5173/",
         "http://127.0.0.1:8080/admin",
         "http://[::1]:3000/",
+        "http://[::ffff:127.0.0.1]:3000/",
     ):
         with pytest.raises(PlaywrightBrowserError) as loopback_err:
             await strict.execute("open", {"targetUrl": loopback_url})
@@ -2584,13 +2642,22 @@ async def test_local_browser_loopback_blocked_guidance_and_profile_opt_in(
         assert "restart the desktop bridge" in str(loopback_err.value)
     for non_loopback_blocked in (
         "file:///etc/passwd",
-        "http://10.0.0.1/internal",
         "http://169.254.169.254/latest/meta-data",
         "http://rebind.example.test/steal",
     ):
         with pytest.raises(PlaywrightBrowserError) as non_loopback_err:
             await strict.execute("open", {"targetUrl": non_loopback_blocked})
         assert "browser.allow_loopback" not in str(non_loopback_err.value)
+    await strict.execute("start", {})
+    assert strict._destination_proxy is not None
+    if allow_private_networks:
+        assert await strict.validate_url("http://10.0.0.1/lan") == "http://10.0.0.1/lan"
+    else:
+        with pytest.raises(PlaywrightBrowserError):
+            await strict.validate_url("http://10.0.0.1/lan")
+    for host in ("127.0.0.1", "::1", "localhost", "rebind.example.test"):
+        with pytest.raises(ServerFetchUrlError):
+            await strict._destination_proxy._resolve(host, 3000)
     await strict.close()
 
     loopback_ctx = _FakeContext([_FakePage(url="about:blank")])
@@ -3010,7 +3077,7 @@ async def test_extension_replacement_waits_only_for_same_peer_detach(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("disconnect", [False, True])
-async def test_extension_detach_does_not_answer_kept_tab_dialog(  # noqa: PLR0915 - verify ordering and final teardown
+async def test_extension_detach_does_not_answer_kept_tab_dialog(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     *,
@@ -3026,10 +3093,13 @@ async def test_extension_detach_does_not_answer_kept_tab_dialog(  # noqa: PLR091
     assert extension is not None
     unkept: list[_FakePage] = []
 
-    async def stop_relay(*, close_agent_tabs: bool) -> None:
+    async def stop_relay(*, close_agent_tabs: bool) -> frozenset[int]:
+        assert parked.cancelling()
         if close_agent_tabs:
             for page in unkept:
                 await page.close()
+            return frozenset({2})
+        return frozenset()
 
     relay = SimpleNamespace(peer=SimpleNamespace(connected=True), stop=AsyncMock(side_effect=stop_relay))
 
@@ -3063,23 +3133,13 @@ async def test_extension_detach_does_not_answer_kept_tab_dialog(  # noqa: PLR091
         assert kept.active_dialog is not None  # No simulated human dismissal before teardown.
         parked = asyncio.create_task(asyncio.Event().wait())
         kept.active_dialog.interrupted_task = parked
-        cancelled_on_inventory: list[bool] = []
-
-        async def inventory() -> list[dict[str, object]]:
-            cancelled_on_inventory.append(bool(parked.cancelling()))
-            kept_page.emit("dialog", dialog)
-            late_page = _FakePage()
-            provider.registry.register(late_page)  # Local Page binding can complete during the RPC.
-            late_page.emit("dialog", dialog)
-            return relay.list_tabs.return_value
 
         if disconnect:
             browser.emit("disconnected")
         else:
-            relay.list_tabs.side_effect = inventory
             pc.arm_dialog(kept, accept=True, prompt_text="fixture-answer")
         await provider.close()
-        assert cancelled_on_inventory == ([] if disconnect else [True])
+        assert kept.pending_dialog is None
         assert parked.cancelling()
         with pytest.raises(asyncio.CancelledError):
             await parked

@@ -98,7 +98,7 @@ async def _local_browser(tmp_path: Path) -> AsyncIterator[LocalPlaywrightDesktop
         mode="profile",
         output_dir=tmp_path / "browser-out",
         executable_path=_chromium_executable(),
-        allow_private_networks=True,
+        allow_loopback=True,
         headless=True,
     )
     try:

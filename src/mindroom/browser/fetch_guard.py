@@ -46,7 +46,7 @@ def validate_browser_fetch_url(
     url: str,
     *,
     allow_private_networks: bool = False,
-    allow_loopback: bool = False,
+    allow_loopback: bool | None = None,
     resolve_hostnames: bool = True,
 ) -> str:
     """Validate a browser request URL while allowing non-network browser internals."""
@@ -68,7 +68,7 @@ def validate_browser_websocket_url(
     url: str,
     *,
     allow_private_networks: bool = False,
-    allow_loopback: bool = False,
+    allow_loopback: bool | None = None,
     resolve_hostnames: bool = True,
 ) -> str:
     """Validate a browser WebSocket URL against server-side destination rules."""
@@ -94,7 +94,7 @@ async def continue_or_abort_browser_fetch(
     route: Route,
     *,
     allow_private_networks: bool = False,
-    allow_loopback: bool = False,
+    allow_loopback: bool | None = None,
     resolve_hostnames: bool = False,
 ) -> None:
     """Continue public browser fetches and abort unsafe server-side destinations.
@@ -130,7 +130,7 @@ async def continue_or_abort_browser_websocket(
     ws_route: WebSocketRoute,
     *,
     allow_private_networks: bool = False,
-    allow_loopback: bool = False,
+    allow_loopback: bool | None = None,
     resolve_hostnames: bool = True,
 ) -> None:
     """Close blocked browser WebSocket routes and connect allowed ones to their upstream server."""
