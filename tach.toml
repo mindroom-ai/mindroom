@@ -3198,6 +3198,7 @@ expose = ["bind_workflow_engine", "router"]
 [[modules]]
 path = "mindroom.api.main"
 depends_on = [
+    "mindroom.voice_calls",
     "mindroom.api.agent_profiles",
     "mindroom.api.room_triggers",
     "mindroom.api.agent_terminals",
@@ -3307,6 +3308,21 @@ depends_on = [
     "mindroom.external_triggers.store",
     "mindroom.requester_identity",
 ]
+
+[[modules]]
+path = "mindroom.voice_calls"
+depends_on = [
+    "mindroom.agent_reply_membership",
+    "mindroom.api.agent_streams",
+    "mindroom.api.app_state",
+    "mindroom.api.config_lifecycle",
+    "mindroom.logging_config",
+    "mindroom.matrix_rtc.call_manager",
+    "mindroom.matrix_rtc.ws_bridge",
+    "mindroom.plugin_http",
+    "mindroom.room_agent_access",
+]
+visibility = ["mindroom.api.main"]
 
 [[modules]]
 path = "mindroom.api.agent_streams"
@@ -7889,6 +7905,9 @@ depends_on = []
 [[modules]]
 path = "mindroom.matrix_rtc.call_manager"
 depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.contacts.store",
+    "mindroom.matrix.joined_members",
     "mindroom.matrix.provenance",
     "mindroom.matrix_rtc.audio_process",
     "mindroom.matrix_rtc.call_backends",
@@ -8071,6 +8090,24 @@ depends_on = [
 [[modules]]
 path = "mindroom.matrix_rtc.spoken_turns"
 depends_on = []
+
+[[modules]]
+path = "mindroom.matrix_rtc.ws_bridge"
+depends_on = [
+    "mindroom.matrix_rtc.live_voice_agent",
+    "mindroom.matrix_rtc.voice_agent",
+]
+
+[[interfaces]]
+from = ["mindroom.matrix_rtc.ws_bridge"]
+expose = [
+    "WS_AUDIO_CHANNELS",
+    "WS_AUDIO_FRAME_MS",
+    "WS_AUDIO_SAMPLE_RATE",
+    "WS_MAX_INPUT_AUDIO_BYTES",
+    "WS_MAX_OUTPUT_AHEAD_FRAMES",
+    "WebSocketVoiceBridge",
+]
 
 [[modules]]
 path = "mindroom.matrix_rtc.audio_protocol"
@@ -13648,6 +13685,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.entity_directory",
     "mindroom.hooks.types",
+    "mindroom.logging_config",
     "mindroom.matrix.history_visibility",
     "mindroom.matrix.reserved_content",
     "mindroom.matrix.room_power",

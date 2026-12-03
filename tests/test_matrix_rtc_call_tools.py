@@ -61,6 +61,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.store import ConversationStore
 from mindroom.shell.background_scope import ShellBackgroundScope
+from mindroom.thread_models import set_thread_model_override
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import register_background_runtime
@@ -1316,21 +1317,23 @@ async def test_call_responder_uses_normal_agent_turn_and_refuses_unsafe_function
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("active_model_name", "expected_model_name", "expected_model_id", "expected_context_window"),
+    ("active_model_name", "thread_id", "expected_model_name", "expected_model_id", "expected_context_window"),
     [
-        ("call_fast", "call_fast", "fast-model", 16_000),
-        (None, "large", "large-model", 48_000),
+        ("call_fast", "$thread", "call_fast", "fast-model", 16_000),
+        (None, "$thread", "thread", "thread-model", 24_000),
+        (None, None, "large", "large-model", 48_000),
     ],
 )
 async def test_cascaded_responder_records_effective_selected_model_metadata(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     active_model_name: str | None,
+    thread_id: str | None,
     expected_model_name: str,
     expected_model_id: str,
     expected_context_window: int,
 ) -> None:
-    """Call and room model selection drive both the call's build and the turn's metadata."""
+    """A validated thread owns delegated turns and overrides the room model, but not the call profile."""
     runtime_paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(
         Config(
@@ -1340,10 +1343,19 @@ async def test_cascaded_responder_records_effective_selected_model_metadata(
                 "default": ModelConfig(provider="openai", id="default-model"),
                 "large": ModelConfig(provider="openai", id="large-model", context_window=48_000),
                 "call_fast": ModelConfig(provider="openai", id="fast-model", context_window=16_000),
+                "thread": ModelConfig(provider="openai", id="thread-model", context_window=24_000),
             },
         ),
         runtime_paths,
     )
+    if thread_id is not None:
+        set_thread_model_override(
+            runtime_paths,
+            thread_id=thread_id,
+            model_name="thread",
+            entity_names=[AGENT],
+            config=config,
+        )
     persisted_interruptions: list[dict[str, object]] = []
 
     class StrictToolSupport:
@@ -1399,6 +1411,7 @@ async def test_cascaded_responder_records_effective_selected_model_metadata(
         requester_id=REQUESTER,
         authorize_operation=_authorized_call_operation,
         session_id="!room:example.org:call:metadata",
+        thread_id=thread_id,
         enable_responder=True,
         active_model_name=active_model_name,
     )
@@ -1415,6 +1428,7 @@ async def test_cascaded_responder_records_effective_selected_model_metadata(
     assert create_agent_mock.call_args.kwargs["model"].model_name == expected_model_name
     run_metadata = persisted_interruptions[0]["run_metadata"]
     assert isinstance(run_metadata, dict)
+    assert run_metadata.get("thread_id") == thread_id
     payload = run_metadata[AI_RUN_METADATA_KEY]
     assert payload["model"]["config"] == expected_model_name
     assert payload["model"]["id"] == expected_model_id

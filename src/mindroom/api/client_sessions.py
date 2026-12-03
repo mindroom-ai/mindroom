@@ -121,19 +121,37 @@ def client_session_store(app: FastAPI) -> ClientSessionStore:
 
 def presented_session(request: Request) -> ClientSession:
     """Return the live session ``Authorization: Bearer <session_token>`` presents, or answer 401."""
-    header = request.headers.get("Authorization", "")
+    return _bearer_session(request)
+
+
+def presented_ws_session(websocket: WebSocket) -> ClientSession:
+    """Return the native websocket's live bearer session after the route checks its transport policy."""
+    return _bearer_session(websocket)
+
+
+def _bearer_session(connection: Request | WebSocket) -> ClientSession:
+    header = connection.headers.get("Authorization", "")
     return _live_session(
-        request.app,
+        connection.app,
         header[len(_BEARER_PREFIX) :].strip() if header.lower().startswith(_BEARER_PREFIX) else "",
     )
 
 
 def offered_credential(websocket: WebSocket, protocol: str, prefix: str) -> str | None:
     """Return the one ``<prefix><credential>`` subprotocol a websocket offers beside ``protocol``, else None."""
-    # Uvicorn SansIO can expose comma-separated header values instead of tokens.
-    offered = [offer.strip() for value in websocket.scope.get("subprotocols", []) for offer in value.split(",")]
+    offered = _offered_protocols(websocket)
     credentials = [offer.removeprefix(prefix) for offer in offered if offer.startswith(prefix)]
     return credentials[0] if protocol in offered and len(credentials) == 1 else None
+
+
+def _offered_protocols(websocket: WebSocket) -> list[str]:
+    # Uvicorn SansIO can expose comma-separated header values instead of tokens.
+    return [offer.strip() for value in websocket.scope.get("subprotocols", []) for offer in value.split(",")]
+
+
+def has_any_session_subprotocol(websocket: WebSocket) -> bool:
+    """Detect even a partial browser credential offer on a native handshake."""
+    return any(offer.startswith(_SESSION_TOKEN_PREFIX) for offer in _offered_protocols(websocket))
 
 
 def offered_session(websocket: WebSocket) -> ClientSession:

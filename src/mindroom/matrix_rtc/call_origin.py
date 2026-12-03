@@ -128,7 +128,7 @@ async def _read_origin_history(origin: CallOrigin, context: ToolRuntimeContext) 
     return projected_thread_history(page, complete=False)
 
 
-async def resolve_call_origin_context(  # noqa: PLR0911
+async def resolve_call_origin_context(
     origin: CallOrigin,
     *,
     context: ToolRuntimeContext,
@@ -152,6 +152,22 @@ async def resolve_call_origin_context(  # noqa: PLR0911
     if not access_allowed:
         _reject(origin, "caller_cannot_access_origin")
         return None
+    return await _snapshot_origin_context(origin, context)
+
+
+async def resolve_direct_call_origin_context(
+    origin: CallOrigin,
+    *,
+    context: ToolRuntimeContext,
+) -> CallOriginContext | None:
+    """Snapshot a direct call's own room or a real thread in it, after the caller has been admitted."""
+    if origin.room_id != context.room_id:
+        _reject(origin, "origin_is_not_direct_call_room")
+        return None
+    return await _snapshot_origin_context(origin, context)
+
+
+async def _snapshot_origin_context(origin: CallOrigin, context: ToolRuntimeContext) -> CallOriginContext | None:
     room = context.client.rooms.get(origin.room_id)
     if room is None:
         _reject(origin, "agent_not_in_origin")
@@ -159,7 +175,7 @@ async def resolve_call_origin_context(  # noqa: PLR0911
     try:
         history = await _read_origin_history(origin, context)
     except Exception as error:
-        _reject(origin, "origin_read_failed", error=str(error))
+        _reject(origin, "origin_read_failed", error_type=type(error).__name__)
         return None
     if history is None:
         _reject(origin, "not_a_thread_root")
@@ -289,8 +305,8 @@ def build_call_brief(origin_context: CallOriginContext, *, token_budget: int, co
     return render(low)
 
 
-def build_call_handoff_note(origin: CallOrigin | None, *, agent_name: str) -> str:
-    """Tell a call agent with matrix_message where to start longer work: the origin, never the call room."""
+def build_call_handoff_note(origin: CallOrigin | None, *, agent_name: str, direct: bool = False) -> str:
+    """Direct longer work to the conversation origin, not a separate RTC room."""
     if origin is None:
         target = "the room the caller chooses; ask which one, then pass its name or ID as room_id"
     elif origin.thread_id is None:
@@ -302,5 +318,5 @@ def build_call_handoff_note(origin: CallOrigin | None, *, agent_name: str) -> st
         f"For work that needs more than a quick spoken answer, send a self-contained task with matrix_message to {target}. "
         f'Set recipient="{agent_name}" to do it yourself there, or another agent\'s name to hand it over; '
         "without a recipient nobody acts on it. It runs in the background, so tell the caller once it is sent. "
-        "Never post in this call room."
+        + ("" if direct else "Never post in this call room.")
     )
