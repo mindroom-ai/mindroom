@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import threading
 from contextlib import nullcontext
 from dataclasses import replace
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
 
     import httpx
 
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import MessageMetrics
     from mindroom.teams.runtime import TeamRunEvent
 
@@ -294,6 +296,38 @@ async def test_a_failing_member_reaches_the_leader_as_its_error_text_and_stores_
     assert store.statuses == [("checker", "ERROR"), ("squad", "COMPLETED")]
     failures = [log for log in logs if log["event"] == "team_member_run_failed"]
     assert [(log["team_id"], log["member_id"]) for log in failures] == [("squad", "checker")]
+
+
+@pytest.mark.parametrize("paused", [False, True])
+async def test_member_terminal_save_failure_still_hands_an_outcome_to_the_leader(paused: bool) -> None:
+    leader = scripted("leader-model", calls(_delegation("delegate", "checker", "Calculate")), answer("Leader done"))
+    step = calls(tool_call("multiply", "c1", a=6, b=7)) if paused else answer("Full member answer.")
+    checker = scripted("checker-model", step)
+    writes: list[RunStatus] = []
+
+    async def persist(record: AnyRunRecord) -> None:
+        if isinstance(record, RunRecord):
+            writes.append(record.status)
+            msg = "database is locked"
+            raise sqlite3.OperationalError(msg)
+
+    _, record = await collect(
+        start_team(
+            squad(leader, scripted("writer-model"), checker),
+            prompt("Go"),
+            ctx=run_context("team-save-failure", SQUAD),
+            persist=persist,
+        ),
+    )
+
+    [member] = record.ended_member_runs
+    assert writes == [RunStatus.paused if paused else RunStatus.completed]
+    assert member.status is (RunStatus.error if paused else RunStatus.completed)
+    assert member.persist_failed
+    assert not member.requirements
+    assert record.status is RunStatus.completed
+    assert not record.requirements
+    assert leader.requests[-1].messages[-1].content == ("database is locked" if paused else "Full member answer.")
 
 
 async def test_a_member_approval_pauses_the_team_with_the_member_run_embedded() -> None:

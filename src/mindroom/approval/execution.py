@@ -304,6 +304,7 @@ async def _continue_persisted_agent(
         attempt_run_id=response.run_id,
         usage=response.metrics,
         status=response.status,
+        persist_failed=response.persist_failed,
         tool_executions=collected.tool_executions,
         owner_run=restore_owner_run(response),
         completed_tools=tuple(presentation.tool_trace),

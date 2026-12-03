@@ -79,7 +79,7 @@ from tests.delegation_helpers import (
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids, persist_entity_accounts
-from tests.scripted_agent_helpers import registered_toolkit
+from tests.scripted_agent_helpers import lock_completed_run_save, registered_toolkit
 from tests.tool_job_helpers import (
     DELEGATING_REQUESTER,
     JOB_TEST_TIMEOUT,
@@ -1673,6 +1673,39 @@ async def test_only_a_build_whose_subagent_calls_become_jobs_offers_background_w
         assert (offered_wait, instructed) == (offered, offered)
     finally:
         await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_background_child_keeps_its_answer_when_the_terminal_save_is_locked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The job and audit retain the answer; only the parent receipt warns that history is missing it."""
+    lock_completed_run_save(monkeypatch, "code")
+    text = "Full report.\n\nAll findings retained."
+    parent = await _drive_background_child(
+        tmp_path,
+        monkeypatch,
+        await tool_job_runtime(tmp_path),
+        ai.run_delegated_child_response,
+        child_model=ScriptedModel([answer(text)]),
+    )
+
+    [job] = (await saved_jobs(tmp_path)).values()
+    child = await load_retained_subagent_turn(delegation_child(job), _runtime_paths(tmp_path))
+    assert child is not None
+    assert (job.status, child.status, child.result) == ("completed", "completed", text)
+    result = answer_of(parent, "waiting").content
+    assert isinstance(result, str)
+    assert result.startswith(text)
+    assert (
+        "could not be saved to session history; follow-ups with continue_subagent may not include this turn." in result
+    )
+    [audit] = tmp_path.glob("agents/*/workspace/.mindroom/delegations/*/*/events.jsonl")
+    [finished] = [
+        event for event in map(json.loads, audit.read_text().splitlines()) if event["kind"] == "delegation_finished"
+    ]
+    assert (finished["data"]["status"], finished["data"]["output"]) == ("completed", text)
 
 
 @pytest.mark.asyncio

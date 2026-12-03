@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -76,34 +77,25 @@ class _Store:
 # --- fresh runs ------------------------------------------------------------------------------------------------------
 
 
-class _FailingFirstStore(_Store):
-    """A persist callback whose first store fails, as a full disk fails it, and whose later stores succeed."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.failed = False
-
-    async def __call__(self, record: RunRecord) -> None:
-        if not self.failed:
-            self.failed = True
-            msg = "disk full"
-            raise OSError(msg)
-        await super().__call__(record)
-
-
-@pytest.mark.parametrize("carried", [None, 5.0])
+@pytest.mark.parametrize("ending", ["completed", "resumed", "paused"])
 @pytest.mark.asyncio
 async def test_a_run_whose_terminal_store_fails_counts_its_time_once(
     monkeypatch: pytest.MonkeyPatch,
-    carried: float | None,
+    ending: str,
 ) -> None:
-    """A run whose completed record fails to store is stored as failed, its duration still counting its leg once."""
-    readings = iter([100.0])
-    monkeypatch.setattr("mindroom.agent_loop.run.time", SimpleNamespace(monotonic=lambda: next(readings, 103.0)))
-    store = _FailingFirstStore()
-    paused = _paused_record(_gated_add()) if carried is not None else None
-    if paused is not None:
-        paused.metrics = RunMetrics(duration=carried)
+    """A failed terminal save preserves a completed answer but never exposes an unsaved pause."""
+    readings = iter([100.0, 103.0, 133.0])
+    monkeypatch.setattr("mindroom.agent_loop.run.time", SimpleNamespace(monotonic=lambda: next(readings)))
+    attempted: list[RunStatus] = []
+
+    async def persist(record: RunRecord) -> None:
+        attempted.append(record.status)
+        msg = "disk full"
+        raise OSError(msg)
+
+    if ending == "resumed":
+        paused = _paused_record(_gated_add())
+        paused.metrics = RunMetrics(duration=5.0)
         events = resume_agent(
             spec(ScriptedModel([answer("Three.")]), gated(add)),
             paused,
@@ -113,24 +105,44 @@ async def test_a_run_whose_terminal_store_fails_counts_its_time_once(
             external_results={},
             context=lambda run_id: context(run_id=run_id, session_id="session-1"),
             hooks=NO_HOOKS,
-            persist=store,
+            persist=persist,
             request_template=EMPTY_REQUEST,
         )
     else:
+        model = ScriptedModel(
+            [calls(tool_call("add", "c1", a=1, b=2), content="Done.")] if ending == "paused" else [answer("Done.")],
+        )
         events = run_agent(
-            spec(ScriptedModel([answer("Done.")])),
+            spec(model, gated(add)),
             _prompt(),
             ctx=context(),
-            persist=store,
+            persist=persist,
             request_template=EMPTY_REQUEST,
         )
 
-    with pytest.raises(OSError, match="disk full"):
-        await collect(events)
+    finished = None
+    with pytest.raises(OSError, match="disk full") if ending == "paused" else nullcontext():
+        async for event in events:
+            if isinstance(event, RunFinished):
+                assert finished is None
+                finished = event
 
-    [stored] = store.saved
-    assert stored["status"] == "ERROR"
-    assert stored["metrics"]["duration"] == (carried or 0.0) + 3.0
+    assert finished is not None
+    record = finished.record
+    assert isinstance(record, RunRecord)
+    assert record.persist_failed
+    assert not record.requirements
+    assert record.metrics is not None
+    assert record.metrics.duration == (8.0 if ending == "resumed" else 3.0)
+    assert record.content == ("Three." if ending == "resumed" else "Done.")
+    if ending == "paused":
+        assert attempted == [RunStatus.paused]
+        assert (record.status, record.error) == (RunStatus.error, "disk full")
+    else:
+        assert attempted == [RunStatus.completed]
+        assert (record.status, record.error) == (RunStatus.completed, None)
+    assert "persist_failed" not in record.to_dict()
+    assert not RunRecord.from_dict(record.to_dict()).persist_failed
 
 
 @pytest.mark.asyncio
@@ -492,7 +504,7 @@ async def test_closing_the_run_while_handling_an_event_stores_a_cancelled_record
 
 
 @pytest.mark.asyncio
-async def test_a_stop_while_the_paused_record_is_being_saved_leaves_a_cancelled_record() -> None:
+async def test_a_stop_while_the_paused_record_is_being_saved_does_not_attempt_another_save() -> None:
     model = ScriptedModel([calls(tool_call("add", "c1", a=6, b=7), metrics=usage(1, 1))])
     saved: list[dict[str, Any]] = []
     task: asyncio.Task[None] | None = None
@@ -518,13 +530,7 @@ async def test_a_stop_while_the_paused_record_is_being_saved_leaves_a_cancelled_
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    assert [record["status"] for record in saved] == ["PAUSED", "CANCELLED"]
-    cancelled = saved[-1]
-    # Cancellation wins over the pause: the tool entry stops waiting.
-    assert "requirements" not in cancelled
-    tool = ToolExecution.from_dict(cancelled["tools"][0])
-    assert (tool.requires_confirmation, tool.confirmed) == (False, None)
-    assert "content" not in cancelled
+    assert [record["status"] for record in saved] == ["PAUSED"]
 
 
 @pytest.mark.asyncio
@@ -608,22 +614,13 @@ async def test_a_stop_while_a_parallel_call_runs_keeps_its_finished_sibling_reco
 
 
 @pytest.mark.asyncio
-async def test_a_failing_store_fails_a_completed_run_but_not_an_interrupted_one() -> None:
+async def test_a_failing_store_does_not_hide_the_original_run_error() -> None:
+    attempted: list[RunRecord] = []
+
     async def broken(record: RunRecord) -> None:
-        del record
+        attempted.append(record)
         msg = "disk full"
         raise OSError(msg)
-
-    with pytest.raises(OSError, match="disk full"):
-        await collect(
-            run_agent(
-                spec(ScriptedModel([answer("ok")])),
-                _prompt(),
-                ctx=context(),
-                persist=broken,
-                request_template=EMPTY_REQUEST,
-            ),
-        )
 
     async def fail() -> None:
         msg = "boom"
@@ -638,6 +635,10 @@ async def test_a_failing_store_fails_a_completed_run_but_not_an_interrupted_one(
             request_template=EMPTY_REQUEST,
         ):
             pass
+
+    [record] = attempted
+    assert record.persist_failed
+    assert (record.status, record.error) == (RunStatus.error, "boom")
 
 
 @pytest.mark.asyncio

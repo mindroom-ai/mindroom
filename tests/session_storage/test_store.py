@@ -1320,6 +1320,25 @@ async def test_persist_to_saves_the_record_with_its_usage_and_the_session_state_
 
 
 @pytest.mark.asyncio
+async def test_persist_to_keeps_a_committed_pause_when_on_saved_raises(store: ConversationStore) -> None:
+    """A post-commit hook failure is not a storage failure."""
+    seen: list[RunStatus] = []
+
+    async def on_saved(record: AnyRunRecord) -> None:
+        stored = store.get_run(record.run_id)
+        if stored is not None:
+            seen.append(stored.status)
+        msg = "job acknowledgement failed"
+        raise OSError(msg)
+
+    paused = _run("r1", RunStatus.paused)
+    await persist_to(store, _session(), on_saved=on_saved)(paused)
+
+    assert seen == [RunStatus.paused]
+    assert not paused.persist_failed
+
+
+@pytest.mark.asyncio
 async def test_persist_to_writes_back_a_session_state_restored_after_an_earlier_save(store: ConversationStore) -> None:
     """A state changed and saved with one record, then restored before the next, is stored restored."""
     _save(store, _run("r1"))

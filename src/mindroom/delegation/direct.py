@@ -102,12 +102,14 @@ async def run_direct_child_turn(
             )
             text, completed = f"Delegation to '{child.child_agent_name}' failed: {reason}", False
         else:
+            record = observation.current_record()
             receipt = await finish_child_turn(
                 child,
                 config=config,
                 runtime_paths=runtime_paths,
                 status="failed",
                 reason="Delegated run ended without a retained terminal outcome.",
+                persist_failed=record is not None and record.persist_failed,
             )
             text, completed = (
                 response or "Agent completed the task but returned no content.",

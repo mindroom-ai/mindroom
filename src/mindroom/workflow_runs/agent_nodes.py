@@ -726,8 +726,12 @@ async def _job_outcome(
             usage.append((f"sub:{child.delegation_id}:unpriced", attempt, {"cost_usd": None, "cost_unknown": True}))
     stopped = reload_stopped_child_result(child, record) if record is not None else None
     if job.status == "completed" and not stopped:
-        # A turn that completed without a record to read its answer from did what nobody can say.
-        outcome = ("indeterminate", _NO_ANSWER) if record is None else ("completed", record.handover_content or "")
+        # A checkpoint cannot attest to a completed answer.
+        outcome = (
+            ("indeterminate", _NO_ANSWER)
+            if record is None or record.status is not RunStatus.completed
+            else ("completed", record.handover_content or "")
+        )
         return outcome, usage
     # An unread run may have written; a call still waiting for approval has not started.
     made = any(

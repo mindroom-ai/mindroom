@@ -310,6 +310,8 @@ class _RunRecordCommon:
     # The content a resumed run carried from its pause, set by the resume (``resumed_record``); the loop joins what the
     # model writes since to it. Never stored, so a loaded record has none.
     carried_content: str | None = field(default=None, compare=False, repr=False)
+    # Whether this live record's terminal save failed. Never stored.
+    persist_failed: bool = field(default=False, compare=False, repr=False)
 
     @property
     def counted_tool_calls(self) -> int:

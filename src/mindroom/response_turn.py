@@ -613,6 +613,7 @@ class CompletedAttempt:
     # attempts' (``TurnRunState.prior_usage``). Building prices the usage, so only a reader of it calls this.
     build_run_metadata: Callable[[], dict[str, Any]] | None = None
     status: RunStatus = RunStatus.completed
+    persist_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -1178,7 +1179,7 @@ def _settle_completed_attempt(
         original_prompt="" if run.record.prompt_folded else continuation.original_prompt,
         continuation_count=continuation_count,
     )
-    if decision.continuation is not None:
+    if decision.continuation is not None and not resolution.persist_failed:
         _drop_spent_attempt(ctx, run, resolution)
         return _CompletionSettle(
             keep_going=True,
@@ -1189,10 +1190,19 @@ def _settle_completed_attempt(
         )
     recorded_text = resolution.replayable_text
     response_text = resolution.response_text
-    if decision.limit_message is not None:
+    notice = decision.limit_message
+    if decision.continuation is not None:
+        logger.warning(
+            "continuation_skipped_after_persist_failure",
+            entity=ctx.entity_label,
+            session_id=ctx.session_id,
+            run_id=resolution.run_id,
+        )
+        notice = "Could not continue with the new model because this turn could not be saved to session history."
+    if notice is not None:
         if not resolution.has_visible_content:
-            recorded_text = decision.limit_message
-            response_text = decision.limit_message
+            recorded_text = notice
+            response_text = notice
     elif ctx.allow_no_report_response and not resolution.replayable_text.strip():
         # An approval resume hands its final text over here, where a live attempt
         # already streamed it. Tool presentation and fallback text are not

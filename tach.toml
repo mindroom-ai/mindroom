@@ -1386,6 +1386,7 @@ depends_on = [
     "mindroom.delegation.cost",
     "mindroom.history.types",
     "mindroom.llm",
+    "mindroom.logging_config",
     "mindroom.session_storage.codec",
     "mindroom.session_storage.lanes",
     "mindroom.session_storage.schema",

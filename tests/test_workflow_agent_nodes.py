@@ -26,13 +26,16 @@ from mindroom.config.models import ModelPricing
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
 from mindroom.event_journal import BackgroundApprovalDecision
+from mindroom.history import run_checkpoint
 from mindroom.llm.errors import ProviderError
+from mindroom.llm.runs import RunStatus
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
 from mindroom.script_runs import manager as script_manager
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED
+from mindroom.session_storage.store import write_with_session_state
 from mindroom.tool_jobs import runtime as tool_job_runtime
 from mindroom.tool_jobs.client_cancel import conversation_jobs
 from mindroom.tool_jobs.conversation_key import ConversationKey
@@ -56,7 +59,7 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     shell_cli_owner,
 )
 from tests.providers.golden_support import pipeline_provider
-from tests.scripted_agent_helpers import raising
+from tests.scripted_agent_helpers import lock_completed_run_save, raising
 from tests.tool_job_helpers import JobApprovalCards, wait_for_status
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
 
@@ -64,6 +67,9 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.llm.runs import AnyRunRecord
+    from mindroom.session_storage.store import ConversationStore, SaveOutcome
+    from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
     from mindroom.workflow_runs.models import WorkflowNode
 
@@ -1772,6 +1778,44 @@ async def test_agent_output_path_writes_exact_raw_answer(stack: WorkflowStack) -
 
     (output,) = list(stack.tmp_path.rglob("object.json"))
     assert output.read_text() == result == text
+
+
+@pytest.mark.asyncio
+async def test_agent_output_path_uses_the_live_answer_but_the_node_requires_a_terminal_row(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The output file is written even when the only readable session row is a non-terminal checkpoint."""
+    lock_completed_run_save(monkeypatch, "watcher")
+
+    async def running_checkpoint(
+        store: ConversationStore,
+        session: ConversationSession,
+        run: AnyRunRecord,
+    ) -> SaveOutcome:
+        run.content = "Stale checkpoint text"
+        return await write_with_session_state(
+            store,
+            session,
+            lambda opened, state: opened.save_run(session, run, record_usage=False, state=state),
+        )
+
+    monkeypatch.setattr(run_checkpoint, "save_run_checkpoint", running_checkpoint)
+    text = "Full answer.\n\nNot the checkpoint."
+    stack.child_script(calls(tool_call("append", "c1", line="a")), answer(text))
+
+    with pytest.raises(NodeFailed) as failed:
+        await stack.result("@0", "agent", {"prompt": "Write the answer.", "output_path": "answer.txt"})
+
+    assert failed.value.kind == "indeterminate"
+    assert str(failed.value).startswith(agent_nodes._NO_ANSWER)
+    job = stack.node_job("@0")
+    assert job.status == "completed"
+    stored = await read_child_run(delegation_child(job), stack.context.config, stack.context.runtime_paths)
+    assert stored is not None
+    assert stored.status is RunStatus.running
+    [output] = stack.tmp_path.rglob("answer.txt")
+    assert output.read_text() == text
 
 
 @pytest.mark.asyncio

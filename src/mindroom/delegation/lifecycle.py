@@ -379,6 +379,7 @@ async def finish_child_turn(
     runtime_paths: RuntimePaths,
     status: DelegationTerminalStatus | None = None,
     reason: str | None = None,
+    persist_failed: bool = False,
 ) -> str:
     """Settle an interruption without overwriting an already retained terminal outcome.
 
@@ -393,9 +394,15 @@ async def finish_child_turn(
         raise ValueError(msg)
     _publish(child.delegation_id, lambda feed: feed.status(child.status, result=child.result))
     await update_subagent_turn(child, runtime_paths)
-    if not child.record_locator:
-        return ""
-    return await finish_child_record(child, config=config, runtime_paths=runtime_paths)
+    receipt = (
+        await finish_child_record(child, config=config, runtime_paths=runtime_paths) if child.record_locator else ""
+    )
+    if persist_failed and child.status == "completed":
+        receipt += (
+            "\n\nNote: This child's final turn could not be saved to session history; "
+            "follow-ups with continue_subagent may not include this turn."
+        )
+    return receipt
 
 
 async def price_child(

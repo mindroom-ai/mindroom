@@ -43,6 +43,7 @@ from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_sta
 from mindroom.llm.messages import Message, ModelProvenance
 from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution, provider_calls_from_dicts
 from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
+from mindroom.logging_config import get_logger
 from mindroom.session_storage.codec import RunColumns, decode_json, run_columns, run_kind, run_record
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.schema import (
@@ -65,6 +66,8 @@ if TYPE_CHECKING:
     from mindroom.llm.usage import MessageMetrics, ProviderCall
     from mindroom.session_storage.types import SessionKind
     from mindroom.usage.storage import IndependentUsageKind
+
+logger = get_logger(__name__)
 
 # How long an operation waits for another connection's write lock on the database, its conversion included.
 BUSY_TIMEOUT_SECONDS = 30.0
@@ -810,7 +813,7 @@ def persist_to(
     the field records, so a turn whose runs or checkpoints change the state and restore it stores it restored.
     The save mirrors itself in ``session.runs`` in the lane, where the session's saves run one at a time; it completes
     even when the caller is cancelled, as the lane's operations do. ``on_saved``, when given, runs after each record
-    whose turn row is written.
+    whose turn row is written; a hook failure is logged but does not undo the save.
     """
 
     async def persist(record: AnyRunRecord) -> None:
@@ -825,7 +828,10 @@ def persist_to(
 
         outcome = await write_with_session_state(store, session, save)
         if outcome == "written" and on_saved is not None:
-            await on_saved(record)
+            try:
+                await on_saved(record)
+            except Exception:
+                logger.exception("run_on_saved_failed", run_id=record.run_id, session_id=session.session_id)
 
     return persist
 

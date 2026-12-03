@@ -109,10 +109,10 @@ def run_agent(
     ``metadata`` is stored on the run's record; the run's tool calls read ``ctx.metadata``, which a team's member runs
     share with the team run while their records store none of it.
     The returned stream yields the loop's events and finally ``RunFinished`` with the ``COMPLETED`` or ``PAUSED``
-    record, after ``persist`` stored it. Cancellation stores a ``CANCELLED`` record and re-raises; closing the stream
-    before it finished stores one before ``aclose`` returns; any other exception stores an ``ERROR`` record, ends the
-    stream with it as ``RunFinished``, then re-raises. The ``ERROR`` record's ``content`` keeps what the model wrote,
-    and its ``error`` holds the exception's text with credentials redacted.
+    record, after attempting its terminal save. A failed save preserves a completed answer but fails a pause closed.
+    Cancellation or stream closure during the loop stores a ``CANCELLED`` record and propagates; any other loop
+    exception stores an ``ERROR`` record, yields it as ``RunFinished``, then re-raises. The ``ERROR`` record's
+    ``content`` keeps what the model wrote, and its ``error`` holds the exception's text with credentials redacted.
     """
     record = RunRecord(
         **started_run_fields(ctx, spec.model, metadata=metadata),
@@ -331,8 +331,7 @@ async def drive_run[R: AnyRunRecord](
     ``resumed`` holds a resume's decided requirements, which the loop answers before its first request. The spec's
     toolkits connect and run-bound tools bind before ``entry``. Both close after ``RunFinished`` or cancellation.
     """
-    # The clock reading the run's duration counts from: a resume continues the paused run's duration, and however this
-    # leg ends, once or again after a terminal store fails, its duration is the time since then.
+    # A resume continues the paused run's duration; the terminal save is not part of the run's time.
     carried = record.metrics.duration if record.metrics is not None else None
     started = time.monotonic() - (carried or 0.0)
     paused = False
@@ -342,46 +341,56 @@ async def drive_run[R: AnyRunRecord](
     functions, limit = spec.model_functions, spec.max_tool_calls_per_turn
     nested_host = None
     try:
-        await connect_toolkits(spec.toolkits, closes)
-        if binders := {name: fn.bind_run for name, fn in functions.items() if fn.bind_run is not None}:
-            nested_host = NestedToolHost(ctx, spec.toolkits, hooks.tool_middleware, record, limit)
-            run_closes.callback(nested_host.clear)
-            functions = _bind_run_tools(functions, binders, nested_host, run_closes)
-        if entry is not None:
-            await entry()
-        loop = run_model_loop(
-            spec.model,
-            messages,
-            PreparedTools(functions=functions),
-            record=record,
-            run=ctx,
-            hooks=hooks,
-            max_tool_calls_per_turn=limit,
-            request_template=template,
-            resumed=resumed,
-            nested_host=nested_host,
-        )
-        async with closing_async_stream(loop):
-            async for event in loop:
-                if isinstance(event, LoopEnded):
-                    paused = event.paused
-                else:
-                    yield event
+        try:
+            await connect_toolkits(spec.toolkits, closes)
+            if binders := {name: fn.bind_run for name, fn in functions.items() if fn.bind_run is not None}:
+                nested_host = NestedToolHost(ctx, spec.toolkits, hooks.tool_middleware, record, limit)
+                run_closes.callback(nested_host.clear)
+                functions = _bind_run_tools(functions, binders, nested_host, run_closes)
+            if entry is not None:
+                await entry()
+            loop = run_model_loop(
+                spec.model,
+                messages,
+                PreparedTools(functions=functions),
+                record=record,
+                run=ctx,
+                hooks=hooks,
+                max_tool_calls_per_turn=limit,
+                request_template=template,
+                resumed=resumed,
+                nested_host=nested_host,
+            )
+            async with closing_async_stream(loop):
+                async for event in loop:
+                    if isinstance(event, LoopEnded):
+                        paused = event.paused
+                    else:
+                        yield event
+        except (asyncio.CancelledError, GeneratorExit):
+            # GeneratorExit is the consumer closing the run while it handles an event, where a stop lands when a reply
+            # is being sent; the usage the loop settled must reach the stored run before the caller writes its own record.
+            await _store_interrupted(record, messages, started, persist, error=None)
+            raise
+        except Exception as error:
+            await _store_interrupted(record, messages, started, persist, error=error)
+            # A reader such as a delegated child's observer takes the record before the failure follows on the next read.
+            yield RunFinished(record)
+            raise
         _end(record, messages, started, RunStatus.paused if paused else RunStatus.completed)
         if persist is not None:
-            await persist(record)
-    except (asyncio.CancelledError, GeneratorExit):
-        # GeneratorExit is the consumer closing the run while it handles an event, where a stop lands when a reply
-        # is being sent; the usage the loop settled must reach the stored run before the caller writes its own record.
-        await _store_interrupted(record, messages, started, persist, error=None)
-        raise
-    except Exception as error:
-        await _store_interrupted(record, messages, started, persist, error=error)
-        # A failed run's record ends its stream as a finished run's does, so a reader such as a delegated child's
-        # observer takes every record it can report from the stream; the failure follows on the next read.
-        yield RunFinished(record)
-        raise
-    else:
+            try:
+                await persist(record)
+            except Exception as error:
+                record.persist_failed = True
+                if paused:
+                    logger.exception("paused_run_persist_failed", run_id=record.run_id, session_id=record.session_id)
+                    record.status = RunStatus.error
+                    record.error = redact_sensitive_text(failure_text(error))
+                    _clear_paused_tools(record)
+                    yield RunFinished(record)
+                    raise
+                logger.exception("completed_run_persist_failed", run_id=record.run_id, session_id=record.session_id)
         # Reported before the toolkits close, so a consumer handles the finished run before a slow close, such as a
         # stdio MCP server's exit, begins; one that reads the end of the stream, such as a delegation's, still waits
         # through it.
@@ -422,10 +431,7 @@ async def _store_interrupted[R: AnyRunRecord](
     """
     if error is None:
         _end(record, messages, started, RunStatus.cancelled)
-        for tool in record.tools or ():
-            if tool.is_paused:
-                tool.requires_confirmation = False
-                tool.external_execution_required = False
+        _clear_paused_tools(record)
     else:
         _end(record, messages, started, RunStatus.error)
         record.error = redact_sensitive_text(failure_text(error))
@@ -434,6 +440,12 @@ async def _store_interrupted[R: AnyRunRecord](
     # waiting for approval, and approving it again would rerun a call this record shows already ran.
     if persist is not None:
         await run_coroutine_until_complete(_persist_quietly(persist, record))
+
+
+def _clear_paused_tools(record: AnyRunRecord) -> None:
+    for requirement in record.requirements:
+        requirement.tool_execution.requires_confirmation = False
+        requirement.tool_execution.external_execution_required = False
 
 
 def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, status: RunStatus) -> None:
@@ -463,6 +475,7 @@ async def _persist_quietly[R: AnyRunRecord](persist: Persist[R], record: R) -> N
     try:
         await persist(record)
     except Exception:
+        record.persist_failed = True
         logger.exception("terminal_run_persist_failed", run_id=record.run_id, status=record.status.value)
 
 

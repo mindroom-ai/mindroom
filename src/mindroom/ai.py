@@ -1786,6 +1786,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         yield AttemptResolved(
             CompletedAttempt(
                 status=final_status,
+                persist_failed=record.persist_failed,
                 replayable_text=state.assistant_text or final_text,
                 has_visible_content=bool(state.assistant_text or final_text),
                 is_empty=_is_empty_reply(state, record),

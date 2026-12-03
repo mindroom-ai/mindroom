@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sqlite3
 import threading
 from collections import defaultdict
 from copy import deepcopy
@@ -92,6 +93,7 @@ from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer,
 from tests.fakes.summary_model import summary_model
 from tests.identity_helpers import entity_ids
 from tests.providers.golden_support import pipeline_provider
+from tests.scripted_agent_helpers import lock_completed_run_save
 from tests.test_delegation_direct_audit import _identity
 from tests.tool_approval_helpers import gated_functions
 from tests.tool_job_helpers import NewerMessageWaits, job_child
@@ -1696,11 +1698,16 @@ async def test_a_child_paused_for_approval_waits_when_its_parent_is_driven_witho
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("approved", [True, False], ids=["approved", "denied"])
+@pytest.mark.parametrize(
+    ("approved", "save_failed"),
+    [(True, False), (False, False), (True, True)],
+    ids=["approved", "denied", "approved-without-terminal-row"],
+)
 async def test_a_child_confirmation_completion_ignores_a_later_ungated_call_with_the_same_id(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     approved: bool,
+    save_failed: bool,
 ) -> None:
     """The parent receives the decided confirmation's outcome, not the ungated call's result."""
     paths = _runtime_paths(tmp_path)
@@ -1735,6 +1742,8 @@ async def test_a_child_confirmation_completion_ignores_a_later_ungated_call_with
         paused = await drive(parent.record)
         state = DelegationState.from_metadata(paused.metadata)
         [card] = _saved_approval_calls(state)
+        if save_failed:
+            lock_completed_run_save(monkeypatch, "code")
         completed = await drive(
             paused,
             approval_calls=decided_calls(
@@ -1747,11 +1756,14 @@ async def test_a_child_confirmation_completion_ignores_a_later_ungated_call_with
 
     assert completed.status is RunStatus.completed
     [child] = state.children
-    tools = _child_record(child, config, paths).tools or ()
-    assert [(tool.tool_call_id, tool.pause_id, tool.confirmed) for tool in tools] == [
-        ("same-id", None, approved),
-        ("same-id", None, None),
-    ]
+    stored = _child_record(child, config, paths)
+    if save_failed:
+        assert stored.status is RunStatus.paused
+    else:
+        assert [(tool.tool_call_id, tool.pause_id, tool.confirmed) for tool in stored.tools or ()] == [
+            ("same-id", None, approved),
+            ("same-id", None, None),
+        ]
     [call] = [
         event.call
         for event in events
@@ -1829,9 +1841,11 @@ def test_reprojecting_a_nested_pause_matches_the_grandchild_attempt(same_attempt
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("save_failure", [None, "terminal", "metadata"])
 async def test_a_blocking_turn_continues_after_its_delegation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    save_failure: str | None,
 ) -> None:
     """A blocking turn's parent continues with its delegation's result after the request it paused on, unchanged.
 
@@ -1845,6 +1859,25 @@ async def test_a_blocking_turn_continues_after_its_delegation(
         [calls(tool_call("run_subagent", "fresh", agent_name="code", task="Write report")), answer("Parent done")],
     )
     ScriptedAgents({"leader": leader, "code": ScriptedModel([answer("Report written")])}).install(monkeypatch)
+    persist_state = execution._persist_delegation_state
+    completed_patches: list[str] = []
+
+    async def persist(
+        store: ConversationStore | None,
+        session: ConversationSession,
+        run: AnyRunRecord,
+        state: DelegationState,
+    ) -> None:
+        if run.status is RunStatus.completed:
+            completed_patches.append(run.run_id)
+            if save_failure == "metadata":
+                msg = "database is locked"
+                raise sqlite3.OperationalError(msg)
+        await persist_state(store, session, run, state)
+
+    monkeypatch.setattr(execution, "_persist_delegation_state", persist)
+    if save_failure == "terminal":
+        lock_completed_run_save(monkeypatch, "leader")
 
     text = await respond(
         "leader",
@@ -1856,6 +1889,7 @@ async def test_a_blocking_turn_continues_after_its_delegation(
     )
 
     assert "Parent done" in text
+    assert completed_patches == ([] if save_failure == "terminal" else ["parent-run"])
     paused, continued = leader.requests
     assert RECALLED_MEMORY in str(paused.messages[-1].content)
     assert repeats_each_request(leader.requests)
@@ -2459,9 +2493,11 @@ async def test_an_approval_resume_can_recall_its_live_fold_across_delegation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("save_failed", [False, True])
 async def test_an_approved_child_s_switch_for_the_current_response_continues_it_on_the_new_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    save_failed: bool,
 ) -> None:
     """The replacement child attempt uses the new model without reopening folded disk output."""
     paths = _runtime_paths(tmp_path)
@@ -2503,9 +2539,20 @@ async def test_an_approved_child_s_switch_for_the_current_response_continues_it_
         [child] = DelegationState.from_metadata(parent.metadata).children
         store = create_session_storage("code", config, paths, _child_identity(child))
         _seed_folded_lookup(store, child.session_id)
+        if save_failed:
+            lock_completed_run_save(monkeypatch, "code")
         result = await _approve_the_child_s_pending_call(config, paths, paused, "card-0")
 
     assert isinstance(result, CompletedApprovalRun)
+    if save_failed:
+        assert result.response_text.endswith("Parent done")
+        assert len(code.requests) == 3
+        assert "alternate" not in agents.built_models
+        parent = _parent_record(config, paths, _leader_identity(), "parent-run")
+        receipt = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
+        assert isinstance(receipt, str)
+        assert "could not be saved to session history" in receipt
+        return
     assert len(code.requests) == 5
     assert agents.built_models[-1] == "alternate"
     assert _lookup_result(code.requests[2], "read-before").startswith("No retained tool output")

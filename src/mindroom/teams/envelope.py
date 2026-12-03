@@ -754,6 +754,7 @@ class _TeamTurn:
             replayable_text=replayable_text,
             has_visible_content=has_visible_output,
             is_empty=is_empty,
+            persist_failed=record.persist_failed or any(member.persist_failed for member in record.ended_member_runs),
             run_id=record.run_id,
             attempt_run_id=attempt.run_id,
             usage=team_usage(record),

@@ -475,6 +475,13 @@ async def _execute_child(
             continuation_count=0,
         )
         if decision.continuation is not None:
+            if response.persist_failed:
+                logger.warning(
+                    "child_continuation_skipped_after_persist_failure",
+                    run_id=response.run_id,
+                    session_id=child.session_id,
+                )
+                return _ChildOutcome(response, toolkit_owners)
             note_child_run_id(child, uuid4().hex, runtime_paths, model_name=decision.continuation.model_name)
             spent = {} if response.metrics is None else {response.run_id: response.metrics}
             return await _start_child_envelope(
@@ -640,6 +647,7 @@ async def _complete_approved_child_tools(
     tool_sources: Mapping[str, DelegationPendingTool],
     on_event: ResumeEvents,
     *,
+    response: RunRecord,
     config: Config,
     runtime_paths: RuntimePaths,
 ) -> None:
@@ -648,11 +656,13 @@ async def _complete_approved_child_tools(
         pending_exec = ToolExecution.from_dict(pending_tool)
         call_id = pending_exec.tool_call_id
         source = tool_sources[call_id]
-        response = await read_child_run(source.child, config, runtime_paths)
-        if response is None:
+        record = response
+        if (record.run_id, record.session_id) != (source.child.run_id, source.child.session_id):
+            record = await read_child_run(source.child, config, runtime_paths)
+        if record is None:
             continue
         # Provider call IDs can recur; use the latest completion of this exact pause or decided confirmation.
-        for tool in reversed(response.tools or ()):
+        for tool in reversed(record.tools or ()):
             if tool.tool_call_id != source.tool_call_id or tool.is_paused:
                 continue
             if pending_exec.pause_id is not None:
@@ -781,14 +791,14 @@ async def _run_job_child(  # noqa: C901
     prompt: str | None,
     paused: _ChildOutcome | None = None,
     carried_cost: SubagentCost | None = None,
-) -> tuple[DelegationTerminalStatus, str]:
-    """Start, run, and settle a child inside its job, which asks for its approvals; return its status and text.
+) -> tuple[DelegationTerminalStatus, str, str | None]:
+    """Run and settle the child in its job; return status, parent-facing text, and the observed raw answer.
 
     With ``paused``, the turn of a workflow run's agent that waited for approvals when a restart came, nothing
     starts: the job asks about that turn's calls again, on the cards they have, and resumes it.
     """
 
-    def failed_unsettled(primary_error: str, stage: str, error: Exception) -> tuple[DelegationTerminalStatus, str]:
+    def failed_unsettled(cause: str, stage: str, error: Exception) -> tuple[DelegationTerminalStatus, str, None]:
         logger.warning(
             f"Subagent job {stage} failed after execution failure",
             delegation_id=child.delegation_id,
@@ -797,8 +807,9 @@ async def _run_job_child(  # noqa: C901
         )
         return (
             "failed",
-            f"{primary_error}\n\nDelegation {stage} did not complete; recovery may still be required: "
+            f"{cause}\n\nDelegation {stage} did not complete; recovery may still be required: "
             f"{redact_sensitive_text(failure_text(error))}",
+            None,
         )
 
     run = partial(
@@ -812,6 +823,7 @@ async def _run_job_child(  # noqa: C901
     async with subagent_liveness(child, runtime_paths), AsyncExitStack() as stack:
         steering: SteeringChannel | None = None
         primary_error: str | None = None
+        response: RunRecord | None = None
 
         async def audit_unread_steering() -> None:
             if steering is not None:
@@ -880,6 +892,7 @@ async def _run_job_child(  # noqa: C901
                     fresh=False,
                     steering=steering,
                 )
+            response = outcome.response
         except asyncio.CancelledError:
             try:
                 await audit_unread_steering()
@@ -901,7 +914,12 @@ async def _run_job_child(  # noqa: C901
             except Exception as cleanup_error:
                 return failed_unsettled(primary_error, "cleanup", cleanup_error)
         try:
-            receipt = await finish_child_turn(child, config=config, runtime_paths=runtime_paths)
+            receipt = await finish_child_turn(
+                child,
+                config=config,
+                runtime_paths=runtime_paths,
+                persist_failed=response is not None and response.persist_failed,
+            )
         except Exception as settlement_error:
             if primary_error is None:
                 raise
@@ -909,10 +927,11 @@ async def _run_job_child(  # noqa: C901
         status = child.status
         assert status != "running"
         assert status != "paused"
-        return status, _child_result_text(child, receipt)
+        raw_output = (response.handover_content or "") if response is not None else None
+        return status, _child_result_text(child, receipt), raw_output
 
 
-def delegation_call_job(
+def delegation_call_job(  # noqa: C901
     child: DelegationChild,
     *,
     job_id: str,
@@ -970,7 +989,7 @@ def delegation_call_job(
             await after_delegation(hook_state, config=config, runtime_paths=runtime_paths, result=None)
             return delegation_outcome("failed", hook_state.blocked_result)
         try:
-            status, text = await _run_job_child(
+            status, text, raw_output = await _run_job_child(
                 child,
                 job_id=job_id,
                 owner=owner,
@@ -1000,20 +1019,19 @@ def delegation_call_job(
                 runtime.retained_job(job_id),
                 failed=status != "completed",
             )
-        elif (
-            status == "completed"
-            and output_request is not None
-            and (record := await read_child_run(child, config, runtime_paths)) is not None
-        ):
-            formatted = finalize_tool_output_file(output_request, record.handover_content or "")
-            receipt = formatted.get("mindroom_tool_output") if isinstance(formatted, dict) else None
-            if isinstance(receipt, dict) and receipt.get("status") == "error":
-                status = "failed"
-                result = str(receipt.get("error") or json.dumps(formatted))
-            else:
-                result = formatted if isinstance(formatted, str) else json.dumps(formatted)
         else:
             result = text
+            if status == "completed" and output_request is not None:
+                if raw_output is None and (record := await read_child_run(child, config, runtime_paths)) is not None:
+                    raw_output = record.handover_content or ""
+                if raw_output is not None:
+                    formatted = finalize_tool_output_file(output_request, raw_output)
+                    receipt = formatted.get("mindroom_tool_output") if isinstance(formatted, dict) else None
+                    if isinstance(receipt, dict) and receipt.get("status") == "error":
+                        status = "failed"
+                        result = str(receipt.get("error") or json.dumps(formatted))
+                    else:
+                        result = formatted if isinstance(formatted, str) else json.dumps(formatted)
         await after_delegation(hook_state, config=config, runtime_paths=runtime_paths, result=result)
         return delegation_outcome(status, result)
 
@@ -1291,6 +1309,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         )
         state.children.append(child)
     channel = ParentChannelState()
+    persist_failed = False
     # The liveness claim spans the child's run and its settlement, so recovery never takes the child mid-failure.
     async with subagent_liveness(child, runtime_paths):
         if child.result is None:
@@ -1318,11 +1337,13 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     fresh=fresh,
                 )
                 channel = child_outcome.parent_channel
+                persist_failed = child_outcome.response.persist_failed
                 if child_calls is not None and on_event is not None:
                     await _complete_approved_child_tools(
                         previous.pending_tools,
                         previous.pending_tool_sources,
                         on_event,
+                        response=child_outcome.response,
                         config=config,
                         runtime_paths=runtime_paths,
                     )
@@ -1361,7 +1382,12 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             await persist(state)
 
         # Completed and failed children both close the parent call and its after hook.
-        receipt = await finish_child_turn(child, config=config, runtime_paths=runtime_paths)
+        receipt = await finish_child_turn(
+            child,
+            config=config,
+            runtime_paths=runtime_paths,
+            persist_failed=persist_failed,
+        )
     # The turn the parent call's answer reaches receives what the child cost.
     receive_subagent_cost(child.delegation_id, child.cost_usd, unknown=child.cost_unknown)
     failed = child.status != "completed"
@@ -1462,7 +1488,7 @@ async def advance_hidden_delegation_call(
     return result
 
 
-async def _drive_delegations[R: AnyRunRecord](
+async def _drive_delegations[R: AnyRunRecord](  # noqa: C901
     response: R,
     *,
     continue_parent: ContinueRun[R],
@@ -1558,7 +1584,17 @@ async def _drive_delegations[R: AnyRunRecord](
         state.clear_pending()
         # Hidden CLI pauses resume through continue_cli_approval, not this native loop.
         state.gates.clear()
-        await _persist_delegation_state(storage.store, storage.session, response, state)
+        if response.status is RunStatus.paused:
+            await _persist_delegation_state(storage.store, storage.session, response, state)
+        elif not response.persist_failed:
+            try:
+                await _persist_delegation_state(storage.store, storage.session, response, state)
+            except Exception:
+                logger.exception(
+                    "completed_parent_delegation_state_persist_failed",
+                    run_id=response.run_id,
+                    session_id=response.session_id,
+                )
     return response
 
 

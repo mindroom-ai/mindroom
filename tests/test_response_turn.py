@@ -1088,6 +1088,33 @@ def test_continuation_advances_and_resets_turn_state(wake_folded: bool) -> None:
     assert recorder.completed_calls[-1]["completed_tools"] == [first_trace, _trace("sleep")]
 
 
+@pytest.mark.parametrize("text", ["Partial answer.", ""])
+def test_model_switch_does_not_continue_after_the_attempts_save_fails(text: str) -> None:
+    """A model switch cannot replay its input and calls if the spent turn never landed in history."""
+    recorder = _FakeTurnRecorder()
+    attempts: list[TurnRunState] = []
+    original_input = TurnInput(context=(Message(role="user", content="Original context"),))
+
+    async def attempt(run: TurnRunState, _continuation: TurnContinuationRunState) -> CompletedAttempt:
+        attempts.append(run)
+        run.turn_input = original_input
+        return CompletedAttempt(
+            response_text=text,
+            replayable_text=text,
+            has_visible_content=bool(text),
+            persist_failed=True,
+            tool_executions=(_model_switch_execution("after-toolcall"),),
+        )
+
+    chunks = _run_turn(_streamed(attempt), sinks=TurnSinks(turn_recorder=recorder))
+
+    [run] = attempts
+    assert run.turn_input is original_input
+    expected = text or "Could not continue with the new model because this turn could not be saved to session history."
+    assert chunks == [f"notice:{expected}"]
+    assert recorder.completed_calls[-1]["assistant_text"] == expected
+
+
 def test_a_stop_between_continuation_attempts_records_the_turn_under_the_attempt_it_was_starting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

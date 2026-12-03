@@ -6,6 +6,7 @@ A test can also end the process right after a run's terminal record is stored (`
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -14,6 +15,7 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.llm.events import TextDelta
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess
 from mindroom.tool_system.events import FailedReply
@@ -32,6 +34,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.llm.runs import AnyRunRecord
+    from mindroom.session_storage.store import SaveOutcome
+    from mindroom.session_storage.types import ConversationSession, SessionKind
 
 
 def stored_runs(
@@ -207,6 +211,25 @@ class ProcessCrash(BaseException):
     """The process dying, which no handler of the turn catches."""
 
 
+def lock_completed_run_save(monkeypatch: pytest.MonkeyPatch, agent_name: str) -> None:
+    """Fail only the chosen agent's completed row write, as if SQLite exhausted its busy timeout."""
+    save = ConversationStore._save
+
+    def save_unless_locked(
+        store: ConversationStore,
+        session: ConversationSession,
+        data: dict[str, Any],
+        kind: SessionKind,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> SaveOutcome:
+        if data.get("agent_id") == agent_name and data["status"] == "COMPLETED":
+            msg = "database is locked"
+            raise sqlite3.OperationalError(msg)
+        return save(store, session, data, kind, **kwargs)
+
+    monkeypatch.setattr(ConversationStore, "_save", save_unless_locked)
+
+
 def crash_after_first_terminal_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """End the process with ``ProcessCrash`` right after the first terminal record a run hands over is stored."""
     store_persist = run_storage.persist_to
@@ -232,6 +255,7 @@ __all__ = [
     "ProbeTools",
     "ProcessCrash",
     "crash_after_first_terminal_store",
+    "lock_completed_run_save",
     "raising",
     "registered_probe_tools",
     "registered_toolkit",
