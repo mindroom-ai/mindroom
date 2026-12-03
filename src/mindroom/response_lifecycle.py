@@ -61,7 +61,7 @@ from mindroom.streaming import is_error_ai_run, strip_matching_visible_tool_mark
 from mindroom.tool_jobs.control import ReplyToolCalls, pending_human_messages_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 
     from structlog.stdlib import BoundLogger
 
@@ -76,7 +76,7 @@ if TYPE_CHECKING:
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
     from mindroom.run_telemetry import RunTelemetry, TurnTelemetry
-    from mindroom.scheduling.run_telemetry import ScheduleRunOutcome
+    from mindroom.scheduling.run_telemetry import ScheduleReplyOutcome, ScheduleRunOutcome
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_system.events import ToolTraceEntry
 
@@ -1100,6 +1100,18 @@ def _turn_end_for(ending: TurnEnding, *, run_succeeded: bool) -> TurnOutcome | L
             return TurnOutcome.COMPLETED
 
 
+def classify_schedule_reply(
+    content: Mapping[str, Any] | None,
+    *,
+    no_report: bool,
+    run_failed: bool = False,
+) -> ScheduleReplyOutcome:
+    """Classify a finished answer identically in the live turn and its frozen delivery."""
+    if run_failed or is_error_ai_run(content):
+        return "failed"
+    return "no_report" if no_report else "reported"
+
+
 async def answer_suppression(
     draft: ResponseDraft,
     identity: ResponseIdentity,
@@ -1299,12 +1311,13 @@ class ResponseLifecycle:
                 outcome = "no_report"
             case Suppressed():
                 outcome = "suppressed"
-            case Completed() if is_error_ai_run(delivery.extra_content) or (
-                self._turn_end is TurnOutcome.FAILED and self.identity.response_kind in {"ai", "team"}
-            ):
-                outcome, error = "failed", MODEL_RUN_FAILED
             case Completed():
-                outcome = "no_report" if delivery.silent_no_report or not delivery.is_visible_response else "reported"
+                outcome = classify_schedule_reply(
+                    delivery.extra_content,
+                    no_report=delivery.silent_no_report or not delivery.is_visible_response,
+                    run_failed=self._turn_end is TurnOutcome.FAILED and self.identity.response_kind in {"ai", "team"},
+                )
+                error = MODEL_RUN_FAILED if outcome == "failed" else None
             case _:
                 return
         await asyncio.to_thread(

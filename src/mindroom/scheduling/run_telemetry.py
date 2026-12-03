@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Literal
 from weakref import WeakValueDictionary
 
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 type ScheduleRunOutcome = Literal["delivered", "running", "cancelled", "no_report", "suppressed", "reported", "failed"]
+type ScheduleReplyOutcome = Literal["reported", "no_report", "failed"]
 _PRECEDENCE = {
     "delivered": 1,
     "running": 2,
@@ -77,6 +79,32 @@ class ScheduleRunTelemetry:
     last_error: str | None
     next_run_at: datetime | None
     updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduledReplyEnded:
+    """A journal-owned reply ending with no live turn left to record it."""
+
+    room_id: str
+    task_id: str
+    source_event_id: str
+    outcome: Literal["cancelled", "reported", "failed"]
+    error: str | None = None
+
+    async def record(self, runtime_paths: RuntimePaths) -> None:
+        """Project the committed ending onto an already tracked run, never counting a new fire."""
+        await run_blocking_until_complete(
+            partial(
+                record_schedule_outcome,
+                runtime_paths,
+                self.room_id,
+                self.task_id,
+                source_event_id=self.source_event_id,
+                outcome=self.outcome,
+                error=self.error,
+                only_if_latest=True,
+            ),
+        )
 
 
 def _path(runtime_paths: RuntimePaths) -> Path:
@@ -218,6 +246,7 @@ def record_schedule_outcome(
     completed_at: datetime | None = None,
     fired_at: datetime | None = None,
     error: str | None = None,
+    only_if_latest: bool = False,
 ) -> None:
     """Merge an observation atomically, counting each new trigger or eventless occurrence once."""
     now = datetime.now(UTC)
@@ -225,7 +254,10 @@ def record_schedule_outcome(
     completed = None if outcome in _UNFINISHED else _iso(completed_at or now)
     safe_error = _safe_error(error) if outcome == "failed" else None
     try:
-        with _database(_path(runtime_paths), write=True) as db:
+        path = _path(runtime_paths)
+        if only_if_latest and not path.exists():
+            return
+        with _database(path, write=True) as db:
             db.execute("BEGIN IMMEDIATE")
             last = db.execute(
                 """SELECT run_count, last_source_event_id, last_fired_at, last_completed_at, last_outcome, last_error
@@ -235,6 +267,8 @@ def record_schedule_outcome(
             count = last["run_count"] if last is not None else 0
             previous_event = last["last_source_event_id"] if last is not None else None
             same_run = source_event_id is not None and source_event_id == previous_event
+            if only_if_latest and not same_run:
+                return
             if source_event_id is not None and not same_run:
                 if not _remember_event(db, room_id, task_id, source_event_id, count + 1):
                     return  # A responder for an earlier run must not replace the latest one.

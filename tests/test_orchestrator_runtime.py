@@ -395,7 +395,8 @@ async def test_entity_removal_recovers_original_final_before_bot_cleanup(tmp_pat
 
     # With no bot left to finish them, the removed entity's replies end last.
     assert order == ["quiesce", "recover", "cleanup", "cancel_sync", "stop", "end_replies"]
-    ((ends,), _kwargs) = journal.end_entity_replies.call_args
+    ((ends,), kwargs) = journal.end_entity_replies.call_args
+    assert kwargs["runtime_paths"] == runtime_paths
     assert ends("removed")
     assert not ends("kept")
     assert "removed" not in orchestrator.agent_bots
@@ -693,7 +694,8 @@ async def test_startup_ends_the_replies_of_entities_no_longer_configured(tmp_pat
     with patch.object(orchestrator, "event_journal_store", return_value=journal):
         await orchestrator._end_unconfigured_entity_replies(config)
 
-    ((ends,), _kwargs) = journal.end_entity_replies.call_args
+    ((ends,), kwargs) = journal.end_entity_replies.call_args
+    assert kwargs["runtime_paths"] == runtime_paths
     assert ends("removed")
     assert not any(ends(name) for name in ("general", "crew", ROUTER_AGENT_NAME))
 

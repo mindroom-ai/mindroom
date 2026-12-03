@@ -536,8 +536,10 @@ async def test_list_scheduled_tasks_real_implementation(tmp_path: Path) -> None:
     assert "task1" in current_section
     assert "Test task 1" in current_section
     assert "Test message 1" in current_section
-    for field in ("Next run:", "Last run:", "Runs: 1", "Last outcome: failed", "Last error: Matrix unavailable"):
+    for field in ("Next run:", "Last run:", "Runs: 1", "Last outcome: failed"):
         assert field in current_section
+    assert "Last error:" not in result
+    assert "Matrix unavailable" not in result
     assert "task3" in current_section
     assert "Test task 3" in current_section
     assert "Test message 3" in current_section

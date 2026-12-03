@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from datetime import datetime
     from pathlib import Path
 
+    from mindroom.constants import RuntimePaths
     from mindroom.interactive_models import InteractivePrompt
     from mindroom.turn_record import TurnRecord
     from mindroom.turn_restrictions import TurnRestrictions
@@ -281,11 +282,21 @@ class EventJournalStore:
         """Check whether this reply can still reclaim the named delivery."""
         return await self.backend.read(lambda t: replies.has_open_delivery(t, entity_name, reply_id, delivery_id))
 
-    async def end_entity_replies(self, ends: Callable[[str], bool], *, now_ns: int) -> int:
+    async def end_entity_replies(
+        self,
+        ends: Callable[[str], bool],
+        *,
+        now_ns: int,
+        runtime_paths: RuntimePaths | None = None,
+    ) -> int:
         """End the open replies of the entities ``ends`` names, settling their runtime sources; return how many ended."""
-        return await self.backend.write(
+        ended, scheduled = await self.backend.write(
             lambda transaction: replies.end_entity_replies(transaction, ends, now_ns=now_ns),
         )
+        if runtime_paths is not None:
+            for ending in scheduled:
+                await ending.record(runtime_paths)
+        return ended
 
     async def claim_room_event(self, room_id: str, event_id: str, purpose: str, owner: str) -> str:
         """Save ``owner`` for one room event's purpose unless one is saved; return the saved owner (first writer wins).

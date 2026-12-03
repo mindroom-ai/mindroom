@@ -182,6 +182,7 @@ def _task_response(
     runtime_paths: RuntimePaths,
     current_time: datetime | None = None,
     telemetry: ScheduleRunTelemetry | None = None,
+    include_last_error: bool = False,
 ) -> ScheduledTaskResponse:
     """Build the API response payload for a stored scheduled task."""
     workflow = task.workflow
@@ -212,7 +213,7 @@ def _task_response(
         last_fired_at=telemetry.last_fired_at if telemetry else None,
         last_completed_at=telemetry.last_completed_at if telemetry else None,
         last_outcome=telemetry.last_outcome if telemetry else None,
-        last_error=telemetry.last_error if telemetry else None,
+        last_error=telemetry.last_error if telemetry is not None and include_last_error else None,
     )
 
 
@@ -262,6 +263,7 @@ async def list_schedules(
                     timezone=scheduled_task_timezone(task.workflow, runtime_config),
                     runtime_paths=runtime_paths,
                     telemetry=telemetry.get(task.task_id),
+                    include_last_error=True,
                 )
                 for task in room_tasks
             )

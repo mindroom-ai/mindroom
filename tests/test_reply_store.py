@@ -13,6 +13,8 @@ import pytest
 
 from mindroom import reply_lifecycle as rl
 from mindroom import reply_scope, turn_store
+from mindroom.constants import SCHEDULED_TASK_ID_KEY, SOURCE_KIND_KEY
+from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND
 from mindroom.event_journal import (
     RUNTIME_SOURCE_KINDS,
     ApprovalFailure,
@@ -52,10 +54,12 @@ from mindroom.reply_lifecycle import (
 )
 from mindroom.reply_presentation import Presentation, encode_presentation
 from mindroom.response_sources import ResponseSources
+from mindroom.scheduling.run_telemetry import get_schedule_telemetry, record_schedule_run_started
 from mindroom.stop import SpanRegistry
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.turn_record import SourceEventMetadata, TurnRecord
 from tests import test_event_journal_store as journal_tests
+from tests.conftest import test_runtime_paths
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import no_reply_jobs, paused_for_approval, reply_shown_for_approval
 from tests.test_event_journal_store import ROOM, admit, text
@@ -2029,11 +2033,28 @@ async def test_a_coalesced_turn_s_replay_is_superseded_only_once_its_other_messa
     assert not await principal.is_pending("$source")
 
 
-async def test_a_removed_entitys_open_replies_end_without_writing(journal_store: EventJournalStore) -> None:
+async def test_a_removed_entitys_open_replies_end_without_writing(
+    journal_store: EventJournalStore,
+    tmp_path: Path,
+) -> None:
     """The removed entity's running reply fails with its span lost, owing nothing; other entities are untouched."""
     principal = journal_store.principal(PRINCIPAL)
+    paths = test_runtime_paths(tmp_path)
+    await principal.admit(
+        InboundEvent(
+            event_id="$source",
+            room_id=ROOM,
+            thread_id="$thread",
+            kind=EventKind.MESSAGE,
+            event_class=EventClass.ACTIONABLE,
+            sender="@mindroom_router:localhost",
+            origin_server_ts=1,
+            source={"content": {SCHEDULED_TASK_ID_KEY: "daily", SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND}},
+        ),
+    )
     await _pending_turn(journal_store, "$source")
     await _claimed(principal)
+    record_schedule_run_started(paths, ROOM, "daily", source_event_id="$source")
     other = journal_store.principal("other@alice")
     others = rl.claim(
         replace(_request("span-other", reply_id="reply-other"), entity_name="other"),
@@ -2048,7 +2069,7 @@ async def test_a_removed_entitys_open_replies_end_without_writing(journal_store:
     )
     await journal_store.backend.write(lambda tx: replies.apply(tx, "other@alice", others))
 
-    assert await journal_store.end_entity_replies(lambda name: name == "agent", now_ns=50) == 1
+    assert await journal_store.end_entity_replies(lambda name: name == "agent", now_ns=50, runtime_paths=paths) == 1
 
     ended = await principal.replies.load("reply-1")
     assert ended is not None
@@ -2066,6 +2087,10 @@ async def test_a_removed_entitys_open_replies_end_without_writing(journal_store:
     # No bot answers the source any more; it settles unanswered instead of waiting for a replay forever.
     assert not await principal.is_pending("$source")
     assert not await _answered(journal_store, "$source")
+    run = get_schedule_telemetry(paths, ROOM, "daily")
+    assert run is not None
+    assert (run.run_count, run.last_outcome, run.last_error) == (1, "failed", "Scheduled responder removed")
+    assert run.last_completed_at is not None
 
 
 async def test_lock_and_state_queries(journal_store: EventJournalStore) -> None:

@@ -23,7 +23,10 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import (
     COMPACTIONS_CONTENT_KEY,
+    ROUTE_EVENT_TYPE,
+    SCHEDULED_TASK_ID_KEY,
     SKIP_MENTIONS_KEY,
+    SOURCE_KIND_KEY,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_ERROR,
     STREAM_STATUS_KEY,
@@ -58,6 +61,7 @@ from mindroom.response_runner import ResponseRunner, _mid_turn_for_request
 from mindroom.response_sources import Owned, ResponseSources, SourceFate, Unclaimed, UnclaimedReason
 from mindroom.response_turn import skip_unapproved_attempt
 from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, SYNC_RESTART_SHUTDOWN, RuntimeShutdownIntent
+from mindroom.scheduling.run_telemetry import get_schedule_telemetry
 from mindroom.streaming import (
     CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
     RESTART_INTERRUPTED_RESPONSE_NOTE,
@@ -95,7 +99,7 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.asyncio
 
 
-async def _streaming_bot(tmp_path: Path) -> AgentBot:
+async def _streaming_bot(tmp_path: Path, *, scheduled_route: bool = False) -> AgentBot:
     bot = _bot(tmp_path)
     # Startup makes this bot instance the owner of its replies, so a Stop finds its spans live.
     await bot._take_over_replies()
@@ -105,11 +109,19 @@ async def _streaming_bot(tmp_path: Path) -> AgentBot:
             event_id="$event",
             room_id="!room:localhost",
             thread_id=None,
-            kind=EventKind.MESSAGE,
+            kind=EventKind.ROUTE if scheduled_route else EventKind.MESSAGE,
             event_class=EventClass.ACTIONABLE,
-            sender="@user:localhost",
+            sender="@mindroom_router:localhost" if scheduled_route else "@user:localhost",
             origin_server_ts=1,
-            source={},
+            source={
+                "content": {
+                    SCHEDULED_TASK_ID_KEY: "daily",
+                    SOURCE_KIND_KEY: SILENT_SCHEDULE_SOURCE_KIND,
+                    ROUTE_EVENT_TYPE: {"event_ids": ["$fire"]},
+                },
+            }
+            if scheduled_route
+            else {},
         ),
     )
     assert await bot._reply_runtime.store.is_pending("$event")
@@ -1963,13 +1975,21 @@ async def test_a_stop_after_the_answer_was_written_changes_nothing(tmp_path: Pat
 
 
 async def test_a_stop_after_a_restart_cancels_the_reply_the_old_instance_left(tmp_path: Path) -> None:
-    """An owed Stop note after restart keeps the partial reply and its denials for a bot-inclusive watch."""
-    old = await _streaming_bot(tmp_path)
+    """Stop after restart settles the original scheduled trigger and keeps the partial reply's denials."""
+    old = await _streaming_bot(tmp_path, scheduled_route=True)
     restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
     request = _plain_request(_target())
     envelope = request.response_envelope
     origin = replace(envelope.origin, restrictions=restrictions)
-    request = replace(request, response_envelope=replace(envelope, origin=origin))
+    request = replace(
+        request,
+        response_envelope=replace(
+            envelope,
+            origin=origin,
+            scheduled_task_id="daily",
+            scheduled_source_event_id="$fire",
+        ),
+    )
 
     async def shown_with_button() -> rl.Reply:
         while (reply := await _reply(old)).stop_button_event_id is None or "Partial" not in _sent_bodies(old):  # noqa: ASYNC110
@@ -1989,8 +2009,10 @@ async def test_a_stop_after_a_restart_cancels_the_reply_the_old_instance_left(tm
         waiting = await _reply(restarted)
         assert waiting.state is rl.ReplyState.ACTIVE
         assert waiting.current_span_id is None
+        _assert_scheduled_outcome(restarted, "running")
         stop = await _stop(restarted, left.event_id, 7)
         assert await asyncio.wait_for(stop, timeout=5)
+        _assert_scheduled_outcome(restarted, "cancelled")
         assert (await restarted._delivery_gateway.recover_deliveries()).complete
 
         reply = await _reply(restarted)
@@ -2025,6 +2047,13 @@ async def test_a_stop_after_a_restart_cancels_the_reply_the_old_instance_left(tm
         response.cancel()
         with suppress(asyncio.CancelledError):
             await response
+
+
+def _assert_scheduled_outcome(bot: AgentBot, outcome: str) -> None:
+    run = get_schedule_telemetry(bot.runtime_paths, _target().room_id, "daily")
+    assert run is not None
+    assert (run.run_count, run.last_outcome) == (1, outcome)
+    assert (run.last_completed_at is None) == (outcome == "running")
 
 
 async def _restarted_after_partial(

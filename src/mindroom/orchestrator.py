@@ -954,7 +954,11 @@ class _MultiAgentOrchestrator:
 
     async def _end_entity_replies(self, entity_names: set[str]) -> None:
         """End the journal replies of removed entities; no bot remains to finish them."""
-        await self.event_journal_store().end_entity_replies(entity_names.__contains__, now_ns=time.time_ns())
+        await self.event_journal_store().end_entity_replies(
+            entity_names.__contains__,
+            now_ns=time.time_ns(),
+            runtime_paths=self.runtime_paths,
+        )
 
     def _commit_plugins(
         self,
@@ -1217,6 +1221,7 @@ class _MultiAgentOrchestrator:
         await self.event_journal_store().end_entity_replies(
             lambda entity_name: entity_name not in configured,
             now_ns=time.time_ns(),
+            runtime_paths=self.runtime_paths,
         )
 
     async def _start_runtime(self) -> None:  # noqa: PLR0915 - one ordered startup sequence

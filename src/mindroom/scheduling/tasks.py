@@ -1056,9 +1056,9 @@ async def schedule_task(
             owner_id=context.client.user_id,
             writers=task_runtime,
         )
-        await publish_schedule_next_run(context.runtime_paths, room_id, task_id, workflow.next_run_at())
         if task_runtime is not None:
             task_runtime.start_new_task(task_id, workflow, owner_id=context.client.user_id)
+        await publish_schedule_next_run(context.runtime_paths, room_id, task_id, workflow.next_run_at())
     except SchedulingError as e:
         msg = f"Failed to schedule: {e}"
         raise SchedulingError(msg) from e
@@ -1264,10 +1264,10 @@ async def schedule_approved_tool_call(
     finally:
         if not task_published and card_reserved is not False:
             await withdraw_scheduled_call(task_id, reason=SCHEDULE_CANCELLED_REASON)
-    await publish_schedule_next_run(context.runtime_paths, room_id, task_id, workflow.next_run_at())
     # Started only once the task is published, so a failed start never withdraws the approval a stored task uses.
     if task_runtime is not None:
         task_runtime.start_new_task(task_id, workflow, owner_id=context.client.user_id)
+    await publish_schedule_next_run(context.runtime_paths, room_id, task_id, workflow.next_run_at())
     scheduled_for = _format_scheduled_time(send_at, timezone)
     return (
         f"✅ Scheduled `{tool_name}` for {scheduled_for} (task `{task_id}`).\n"
@@ -1408,8 +1408,6 @@ def _schedule_run_lines(run: ScheduleRunTelemetry | None, timezone: str) -> str:
     lines += f"\n  Runs: {run.run_count}"
     if run.last_outcome is not None:
         lines += f"\n  Last outcome: {run.last_outcome.replace('_', ' ')}"
-    if run.last_error is not None:
-        lines += f"\n  Last error: {run.last_error}"
     return lines
 
 

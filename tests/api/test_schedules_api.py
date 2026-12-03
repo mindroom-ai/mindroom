@@ -857,9 +857,16 @@ def test_edit_of_a_cancelled_task_is_a_bad_request(test_client: TestClient) -> N
 
 
 def test_edit_retains_run_history_and_updates_next_run(test_client: TestClient) -> None:
-    """Editing a stored schedule preserves its observations and publishes the new ETA."""
+    """Editing preserves history and publishes the new ETA; diagnostics are only returned by GET."""
     paths = main._app_runtime_paths(main.app)
-    record_schedule_outcome(paths, "test_room", "abc12345", outcome="no_report", source_event_id="$trigger")
+    record_schedule_outcome(
+        paths,
+        "test_room",
+        "abc12345",
+        outcome="failed",
+        source_event_id="$trigger",
+        error="Stored diagnostic",
+    )
     response = _send_with(
         test_client,
         _matrix_client_storing(_stored()),
@@ -868,7 +875,8 @@ def test_edit_retains_run_history_and_updates_next_run(test_client: TestClient) 
     )
     assert response.status_code == 200
     assert response.json()["run_count"] == 1
-    assert response.json()["last_outcome"] == "no_report"
+    assert response.json()["last_outcome"] == "failed"
+    assert response.json()["last_error"] is None
     assert response.json()["next_run_at"] == "2099-12-05T14:00:00Z"
 
 

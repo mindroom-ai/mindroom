@@ -15,6 +15,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.scheduling.run_telemetry import (
+    ScheduledReplyEnded,
     get_room_schedule_telemetry,
     get_schedule_telemetry,
     publish_schedule_next_run,
@@ -146,6 +147,19 @@ def test_late_outcomes_from_an_overlapping_occurrence_do_not_replace_the_latest(
     record_schedule_outcome(reopened, _ROOM, _TASK, source_event_id="$a", outcome="failed", error="earlier run failed")
     record_schedule_fired(reopened, _ROOM, _TASK, source_event_id="$a")
     assert get_schedule_telemetry(reopened, _ROOM, _TASK) == latest
+
+
+@pytest.mark.asyncio
+async def test_journal_recovery_cannot_count_an_untracked_trigger(tmp_path: Path) -> None:
+    """A journal message can claim a task ID, but cannot create a run or change another trigger's status."""
+    paths = test_runtime_paths(tmp_path)
+    ending = ScheduledReplyEnded(_ROOM, _TASK, "$untracked", "cancelled")
+    await ending.record(paths)
+    assert not (paths.storage_root / "tracking").exists()
+    record_schedule_run_started(paths, _ROOM, _TASK, source_event_id="$real-trigger")
+    expected = get_schedule_telemetry(paths, _ROOM, _TASK)
+    await ending.record(paths)
+    assert get_schedule_telemetry(paths, _ROOM, _TASK) == expected
 
 
 def test_sqlite_errors_are_fail_open_with_warnings(tmp_path: Path) -> None:

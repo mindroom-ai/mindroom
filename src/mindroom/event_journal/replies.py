@@ -13,6 +13,8 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from mindroom import reply_lifecycle as rl
+from mindroom.constants import ROUTE_EVENT_TYPE, SCHEDULED_TASK_ID_KEY, SOURCE_KIND_KEY
+from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.logging_config import get_logger
 from mindroom.reply_lifecycle import (
     CancelSpan,
@@ -23,6 +25,7 @@ from mindroom.reply_lifecycle import (
     Span,
     Transition,
 )
+from mindroom.scheduling.run_telemetry import ScheduledReplyEnded
 
 from . import approval_continuations, journal, outbox, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
@@ -36,7 +39,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from .backend import Transaction
-    from .models import MatrixDelivery
+    from .models import JournalEvent, MatrixDelivery
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +75,7 @@ class SourcesSettled:
 
 
 # Effects the caller runs after the transaction commits.
-type PostCommitEffect = CancelSpan | WakeApproval | ApprovalEnded | ReplyStopped | SourcesSettled
+type PostCommitEffect = CancelSpan | WakeApproval | ApprovalEnded | ReplyStopped | SourcesSettled | ScheduledReplyEnded
 
 
 type Decide = Callable[[Reply, Span], Transition]
@@ -105,6 +108,47 @@ def settled_event_ids(transaction: Transaction, principal_id: str, transition: T
         if isinstance(effect, SettleSources):
             settled.extend(_span_for(transaction, principal_id, transition, effect.span_id).sources.pending_event_ids)
     return tuple(dict.fromkeys(settled))
+
+
+def _schedule_identity(event: JournalEvent) -> tuple[str, str] | None:
+    if not isinstance(content := event.source.get("content"), dict):
+        return None
+    if not isinstance(task_id := content.get(SCHEDULED_TASK_ID_KEY), str) or not task_id:
+        return None
+    if event.kind is EventKind.ROUTE:
+        # Ingress only admits hidden routes from managed senders. Recovery uses the original trigger ID.
+        route = content.get(ROUTE_EVENT_TYPE)
+        ids = route.get("event_ids") if isinstance(route, dict) else None
+        if isinstance(ids, list) and ids and isinstance(ids[-1], str):
+            return task_id, ids[-1]
+    elif content.get(SOURCE_KIND_KEY) in (SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND):
+        return task_id, event.event_id
+    return None
+
+
+def _scheduled_reply_ending(
+    transaction: Transaction,
+    principal_id: str,
+    reply: Reply,
+    transition: Transition,
+) -> tuple[ScheduledReplyEnded, ...]:
+    """Capture the driving event before its terminal reply transition clears the journal payload."""
+    if reply.terminal or transition.reply is None:
+        return ()
+    match transition.reply.state:
+        case rl.ReplyState.CANCELLED:
+            outcome, error = "cancelled", None
+        case rl.ReplyState.COMPLETED:
+            outcome, error = "reported", None
+        case rl.ReplyState.FAILED:
+            outcome, error = "failed", "Scheduled responder removed"
+        case _:
+            return ()  # A live Stop or an approval hold still owns its own ending.
+    sources = settled_event_ids(transaction, principal_id, transition)
+    event = journal.load(transaction, principal_id, sources[0]) if sources else None
+    if event is None or event.room_id != reply.room_id or (identity := _schedule_identity(event)) is None:
+        return ()
+    return (ScheduledReplyEnded(reply.room_id, *identity, outcome, error),)
 
 
 def apply(transaction: Transaction, principal_id: str, transition: Transition) -> AppliedTransition:
@@ -477,10 +521,12 @@ def _apply_stop(
     """Apply a Stop to a reply, cancelling its span when this bot instance runs it and its jobs that await approval."""
     span_live = _runs_here(transaction, principal_id, reply, span)
     facts = rl.StopFacts(receipt_order=receipt_order, span_live=span_live)
-    applied = apply(transaction, principal_id, rl.stop(reply, span, facts, now_ns=now_ns))
+    transition = rl.stop(reply, span, facts, now_ns=now_ns)
+    scheduled = _scheduled_reply_ending(transaction, principal_id, reply, transition)
+    applied = apply(transaction, principal_id, transition)
     if not applied.transition.applied:
         return applied
-    return replace(applied, post_commit=(ReplyStopped(reply.reply_id), *applied.post_commit))
+    return replace(applied, post_commit=(*scheduled, ReplyStopped(reply.reply_id), *applied.post_commit))
 
 
 def _runs_here(transaction: Transaction, principal_id: str, reply: Reply, span: Span | None) -> bool:
@@ -563,10 +609,15 @@ def has_open_delivery(transaction: Transaction, entity_name: str, reply_id: str,
     return reply_messages.has_open_delivery(transaction, entity_name, reply_id, delivery_id)
 
 
-def end_entity_replies(transaction: Transaction, ends: Callable[[str], bool], *, now_ns: int) -> int:
+def end_entity_replies(
+    transaction: Transaction,
+    ends: Callable[[str], bool],
+    *,
+    now_ns: int,
+) -> tuple[int, tuple[ScheduledReplyEnded, ...]]:
     """End the open replies and settle the runtime sources of entities with no bot any more; nothing goes to Matrix."""
-    journal.settle_runtime_sources_of(transaction, ends)
     ended = 0
+    scheduled: list[ScheduledReplyEnded] = []
     for principal_id, found in reply_messages.open_replies(transaction):
         if not ends(found.entity_name):
             continue
@@ -574,9 +625,12 @@ def end_entity_replies(transaction: Transaction, ends: Callable[[str], bool], *,
         assert reply is not None
         span = reply_spans.load(transaction, principal_id, reply.current_span_id or reply.last_span_id)
         assert span is not None, "a reply's last span exists"
-        if apply(transaction, principal_id, rl.removed_entity(reply, span, now_ns=now_ns)).transition.applied:
+        transition = rl.removed_entity(reply, span, now_ns=now_ns)
+        scheduled.extend(_scheduled_reply_ending(transaction, principal_id, reply, transition))
+        if apply(transaction, principal_id, transition).transition.applied:
             ended += 1
-    return ended
+    journal.settle_runtime_sources_of(transaction, ends)
+    return ended, tuple(scheduled)
 
 
 def _owner_lost(

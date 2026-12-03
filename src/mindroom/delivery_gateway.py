@@ -122,10 +122,15 @@ from mindroom.reply_scope import (
     terminal_write,
 )
 from mindroom.requester_identity import is_access_checked_requester_id
-from mindroom.response_lifecycle import answer_suppression
+from mindroom.response_lifecycle import answer_suppression, classify_schedule_reply
 from mindroom.response_shutdown_diagnostics import ResponseShutdownPhase, response_shutdown_phase
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
-from mindroom.scheduling.run_telemetry import MODEL_RUN_FAILED, record_schedule_outcome
+from mindroom.scheduling.run_telemetry import (
+    MODEL_RUN_FAILED,
+    ScheduledReplyEnded,
+    ScheduleReplyOutcome,
+    record_schedule_outcome,
+)
 from mindroom.stop import send_stop_button
 from mindroom.streaming import (
     USER_STOP_CANCEL_MSG,
@@ -181,7 +186,6 @@ logger = get_logger(__name__)
 _BEFORE_RESPONSE_HOOK_FAILURE_TEXT = "Response failed. Please retry."
 _SEGMENT_PAYLOADS_RESULT_KEY = "io.mindroom.matrix_segment_payloads"
 _SCHEDULE_RUN_RESULT_KEY = "scheduled_run"
-type _DeliveredScheduleOutcome = Literal["reported", "no_report", "failed"]
 
 
 def _scheduled_reply_result(
@@ -193,7 +197,7 @@ def _scheduled_reply_result(
     envelope = identity.response_envelope
     if envelope.scheduled_task_id is None:
         return None
-    outcome = "failed" if is_error_ai_run(content) else "no_report" if no_report else "reported"
+    outcome = classify_schedule_reply(content, no_report=no_report)
     return {
         _SCHEDULE_RUN_RESULT_KEY: [
             envelope.scheduled_task_id,
@@ -205,11 +209,11 @@ def _scheduled_reply_result(
 
 def scheduled_reply_result(
     delivery: MatrixDelivery,
-) -> tuple[str, str, _DeliveredScheduleOutcome] | None:
+) -> tuple[str, str, ScheduleReplyOutcome] | None:
     """Read schedule identity and semantic outcome from a frozen answer (not its Matrix body)."""
     match (delivery.result or {}).get(_SCHEDULE_RUN_RESULT_KEY):
         case [str(task_id), str(source_event_id), "reported" | "no_report" | "failed" as outcome]:
-            return task_id, source_event_id, cast("_DeliveredScheduleOutcome", outcome)
+            return task_id, source_event_id, cast("ScheduleReplyOutcome", outcome)
     return None
 
 
@@ -1273,6 +1277,9 @@ class DeliveryGateway:
 
     async def _run_reply_effects(self, effects: tuple[PostCommitEffect, ...]) -> None:
         """Run the work a committed reply transition left for after its commit."""
+        for effect in effects:
+            if isinstance(effect, ScheduledReplyEnded):
+                await effect.record(self.deps.runtime_paths)
         if effects and self.deps.reply_effects is not None:
             await self.deps.reply_effects(effects)
 
