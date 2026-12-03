@@ -1686,6 +1686,27 @@ def reactive_trigger_db_path(control_state_root: Path) -> Path:
     return control_state_root / _DB_FILENAME
 
 
+def list_active_reactive_triggers_readonly(runtime_paths: RuntimePaths, *, now: float) -> list[ReactiveTriggerRecord]:
+    """Read active rules without creating or migrating the database."""
+    if runtime_paths.control_state_root is None:
+        return []
+    path = reactive_trigger_db_path(runtime_paths.control_state_root)
+    try:
+        if not path.is_file():
+            return []
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT * FROM reactive_triggers "
+                "WHERE enabled = 1 AND disabled_reason IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+                (now,),
+            ).fetchall()
+    except (sqlite3.Error, OSError) as exc:
+        msg = "Could not read active reactive triggers"
+        raise ReactiveTriggerStoreError(msg) from exc
+    return [record for row in rows if (record := _try_record_from_row(row)) is not None]
+
+
 def active_triage_judgments(control_state_root: Path) -> dict[str, tuple[str | None, str | None]] | None:
     """Read active triage aliases and target agents without creating or migrating a database; None means unreadable."""
     path = reactive_trigger_db_path(control_state_root)

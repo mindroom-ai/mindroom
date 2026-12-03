@@ -285,6 +285,17 @@ class _SerializedTriggerRecords(BaseModel):
         return bool(expired)
 
 
+def _read_trigger_records(path: Path) -> _SerializedTriggerRecords:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return _SerializedTriggerRecords.model_validate(raw)
+    except FileNotFoundError:
+        return _SerializedTriggerRecords()
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        msg = "invalid external trigger store"
+        raise ExternalTriggerStoreError(msg) from exc
+
+
 class ExternalTriggerStore:
     """JSON-backed trigger record store under primary control state."""
 
@@ -703,14 +714,7 @@ class ExternalTriggerStore:
         _validate_target(record, config, self._runtime_paths)
 
     def _read_records(self) -> _SerializedTriggerRecords:
-        try:
-            if not self._store_path.exists():
-                return _SerializedTriggerRecords()
-            raw = json.loads(self._store_path.read_text(encoding="utf-8"))
-            return _SerializedTriggerRecords.model_validate(raw)
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
-            msg = "invalid external trigger store"
-            raise ExternalTriggerStoreError(msg) from exc
+        return _read_trigger_records(self._store_path)
 
     def _write_records(self, records: _SerializedTriggerRecords, *, retained_scope: str | None = None) -> None:
         """Publish ``records``, then drop the replay records of every scope but theirs and ``retained_scope``."""
@@ -729,6 +733,16 @@ class ExternalTriggerStore:
         except OSError as exc:
             msg = "external trigger store is unavailable"
             raise ExternalTriggerStoreError(msg) from exc
+
+
+def list_active_external_triggers_readonly(runtime_paths: RuntimePaths, *, now: int) -> list[ExternalTriggerRecord]:
+    """Read active triggers from the atomically published snapshot, without taking a lock or pruning records."""
+    root = runtime_paths.control_state_root
+    if root is None:
+        return []
+    store_path = root / _EXTERNAL_TRIGGER_STATE_DIR / _TRIGGER_RECORDS_FILENAME
+    records = _read_trigger_records(store_path).triggers.values()
+    return [record for record in records if record.enabled and not _is_external_trigger_expired(record, now=now)]
 
 
 def external_trigger_replay_store(control_state_root: Path) -> DeliveryReplayStore:

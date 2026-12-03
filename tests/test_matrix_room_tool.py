@@ -27,13 +27,16 @@ from mindroom.config.main import Config
 from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
+from mindroom.custom_tools.matrix_room_threads import _check_questions, _extra_page_budgets, _RoomWorkflow
 from mindroom.event_journal import approval_signals
 from mindroom.event_journal.approval_signals import PausedReply
+from mindroom.event_sources import EventSourceAccessDenial, EventSourceRegistry
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.matrix import room_thread_reads
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse, ResolvedVisibleMessage, latest_visible_sources
 from mindroom.matrix.room_history_reads import RoomThreadsPageError
 from mindroom.message_target import MessageTarget
+from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
@@ -52,8 +55,15 @@ from tests.conftest import (
     serve_media_from_download,
     test_runtime_paths,
 )
+from tests.event_source_fakes import FakeEventSource
 from tests.response_runner_helpers import _bot
 from tests.scheduling_helpers import persist_schedule_writer
+from tests.trigger_store_helpers import (
+    external_room_trigger,
+    reactive_room_trigger,
+    registered_room_trigger,
+    save_external_triggers,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -571,11 +581,11 @@ async def test_threads_precompute_trusted_sender_ids_once_for_previews() -> None
         tool_runtime_context(ctx),
         patch(_MOCK_TARGET, return_value=(events, None)),
         patch(
-            "mindroom.custom_tools.matrix_room.trusted_visible_sender_ids",
+            "mindroom.custom_tools.matrix_room_threads.trusted_visible_sender_ids",
             return_value=trusted_sender_ids,
         ) as mock_trusted_sender_ids,
         patch(
-            "mindroom.custom_tools.matrix_room.thread_root_body_preview",
+            "mindroom.custom_tools.matrix_room_threads.thread_root_body_preview",
             new=AsyncMock(side_effect=_preview),
         ) as mock_preview,
     ):
@@ -1280,7 +1290,7 @@ async def test_threads_includes_latest_activity_ts() -> None:
             new=AsyncMock(return_value=([thread_root], None)),
         ),
         patch(
-            "mindroom.custom_tools.matrix_room.thread_root_body_preview",
+            "mindroom.custom_tools.matrix_room_threads.thread_root_body_preview",
             new=AsyncMock(return_value="Resolved root message body"),
         ) as mock_preview,
         tool_runtime_context(ctx),
@@ -1384,10 +1394,10 @@ async def test_threads_skips_malformed_roots() -> None:
             new=AsyncMock(return_value=([MalformedThreadRoot(), thread_root], None)),
         ),
         patch(
-            "mindroom.custom_tools.matrix_room.thread_root_body_preview",
+            "mindroom.custom_tools.matrix_room_threads.thread_root_body_preview",
             new=AsyncMock(return_value="Resolved root message body"),
         ) as mock_preview,
-        patch("mindroom.custom_tools.matrix_room.logger.warning") as mock_warning,
+        patch("mindroom.custom_tools.matrix_room_threads.logger.warning") as mock_warning,
         tool_runtime_context(ctx),
     ):
         payload = json.loads(await tool.matrix_room(action="threads"))
@@ -1679,7 +1689,11 @@ def _workflow_context(events: list[dict[str, object]]) -> ToolRuntimeContext:
     return replace(ctx, orchestrator=MagicMock(agent_bots={"general": bot}))
 
 
-_ROOM_MODE_STATE = {"type": ROOM_THREAD_MODE_EVENT_TYPE, "state_key": "", "content": {"mode": "room"}}
+_ROOM_MODE_STATE: dict[str, object] = {
+    "type": ROOM_THREAD_MODE_EVENT_TYPE,
+    "state_key": "",
+    "content": {"mode": "room"},
+}
 _SNOOZE = {"until": "2999-01-01T00:00:00Z"}
 
 
@@ -1760,7 +1774,7 @@ async def test_threads_workflow_filter_keeps_only_the_asked_group(workflow: str,
     with (
         tool_runtime_context(ctx),
         patch(
-            "mindroom.custom_tools.matrix_room.thread_root_body_preview",
+            "mindroom.custom_tools.matrix_room_threads.thread_root_body_preview",
             new=AsyncMock(return_value="preview"),
         ) as mock_preview,
     ):
@@ -1866,7 +1880,7 @@ async def test_threads_resting_schedule_checks_questions_before_filling_page(wor
         tool_runtime_context(ctx),
         patch(_APPROVAL_STORE, return_value=None),
         patch(
-            "mindroom.custom_tools.matrix_room.room_thread_facts",
+            "mindroom.custom_tools.matrix_room_threads.room_thread_facts",
             return_value={
                 "$resting": {"scheduled_task_count": 1},
                 "$asking": {"scheduled_task_count": 1},
@@ -1878,6 +1892,99 @@ async def test_threads_resting_schedule_checks_questions_before_filling_page(wor
     assert row["thread_id"] == f"${expected}"
     assert row.get("why") == ("question" if workflow == "needs_you" else None)
     assert counts == {ctx.room_id: 2}
+
+
+@pytest.mark.asyncio
+async def test_threads_workflow_uses_persisted_reactive_and_external_triggers() -> None:
+    """Active triggers wait in Later unless a question or approval needs the requester."""
+    ctx = _workflow_context([_ROOM_MODE_STATE])
+    persist_schedule_writer(ctx.runtime_paths, _AGENT_ID, entity_name="general")
+    store = ReactiveTriggerStore(ctx.runtime_paths)
+    for record in (
+        reactive_room_trigger("idle", ctx.room_id, "$reactive"),
+        reactive_room_trigger("asking", ctx.room_id, "$asking"),
+        reactive_room_trigger("disabled", ctx.room_id, "$disabled", enabled=False),
+    ):
+        store.create_trigger(record)
+    save_external_triggers(
+        ctx.runtime_paths,
+        external_room_trigger("idle", ctx.room_id, "$external"),
+        external_room_trigger("approval", ctx.room_id, "$approval"),
+        external_room_trigger("expired", ctx.room_id, "$expired", expires_at=1),
+    )
+    reply = {"sender": _AGENT_ID, "origin_server_ts": int(time.time() * 1000), "content": _question_prompt()}
+    roots = [_thread_event(tid) for tid in ("$reactive", "$external", "$approval", "$disabled", "$expired")]
+    roots.append(_thread_event("$asking", sender=ctx.requester_id, latest_reply=reply))
+    _serve_workflow_pages(ctx, {(ctx.room_id, None): (roots, None)})
+    manager = MagicMock(pending_approval_threads=AsyncMock(return_value={"$approval": 5000}))
+
+    with tool_runtime_context(ctx), patch(_APPROVAL_STORE, return_value=manager):
+        later = json.loads(await MatrixRoomTools().matrix_room(action="threads", workflow="later"))["threads"]
+        needs_you = json.loads(await MatrixRoomTools().matrix_room(action="threads", workflow="needs_you"))["threads"]
+
+    assert {row["thread_id"] for row in later} == {"$reactive", "$external"}
+    assert all(row["workflow"] == "later" and "back_at" not in row for row in later)
+    assert {row["thread_id"]: (row["workflow"], row["why"]) for row in needs_you} == {
+        "$asking": ("needs_you", "question"),
+        "$approval": ("needs_you", "approval"),
+        "$disabled": ("needs_you", "your_turn"),
+        "$expired": ("needs_you", "your_turn"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_threads_workflow_respects_registered_trigger_visibility_and_pauses() -> None:
+    """Private triggers affect only the owner, and a pause affects only viewers allowed to see it."""
+    owner, other = "@user:localhost", "@other:localhost"
+    members = [
+        {"type": "m.room.member", "state_key": user, "sender": user, "content": {"membership": "join"}}
+        for user in (owner, other)
+    ]
+    ctx = _workflow_context([_ROOM_MODE_STATE, *members])
+    registry = EventSourceRegistry(lambda: ctx.config, AsyncMock())
+    private = FakeEventSource("private", private_room_only=True)
+    paused = FakeEventSource("paused", delivery_decision=EventSourceAccessDenial(reason="account changed"))
+    store = ReactiveTriggerStore(ctx.runtime_paths)
+    for source in (private, paused):
+        registry.register(source)
+        name = source.source_id
+        store.create_trigger(registered_room_trigger(name, name, ctx.room_id, f"${name}", owner_user_id=owner))
+    assert ctx.orchestrator is not None
+    ctx.orchestrator.reactive_triggers.event_sources = registry
+    roots = [_thread_event("$private"), _thread_event("$paused")]
+    _serve_workflow_pages(ctx, {(ctx.room_id, None): (roots, None)})
+
+    async def labels(requester_id: str) -> dict[str, tuple[str, str | None]]:
+        with tool_runtime_context(replace(ctx, requester_id=requester_id)):
+            payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", workflow="all"))
+        return {row["thread_id"]: (row["workflow"], row.get("why")) for row in payload["threads"]}
+
+    assert await labels(owner) == {"$private": ("later", None), "$paused": ("needs_you", "your_turn")}
+    assert await labels(other) == {"$private": ("needs_you", "your_turn"), "$paused": ("later", None)}
+    assert [call.owner_user_id for call in private.delivery_contexts + paused.delivery_contexts] == [owner, owner]
+    assert ctx.client.room_get_state.await_count == 2
+    ctx.client.room_get_state_event.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_workflow_question_probe_does_not_repeat_during_row_hydration() -> None:
+    """A root probed during filtering keeps its label during hydration without probing again."""
+    ctx = _make_context()
+    snapshot = _RoomWorkflow(
+        ctx.room_id,
+        (1000, frozenset({_AGENT_ID}), {ctx.requester_id}),
+        {"$asking": {"workflow": "later"}},
+        {"$asking"},
+        False,
+        lambda _tid, ts: {"workflow": "needs_you", "why": "question"} if ts else {"workflow": "later"},
+    )
+    root = _thread_event("$asking", sender=ctx.requester_id, latest_reply={"content": _question_prompt()})
+    with patch("mindroom.custom_tools.matrix_room_threads.latest_reply_question_ts", return_value=999) as probe:
+        await _check_questions(ctx.client, [root], snapshot)
+        await _check_questions(ctx.client, [root], snapshot, include_idle=True)
+
+    assert snapshot.label("$asking") == {"workflow": "needs_you", "why": "question"}
+    probe.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -1901,7 +2008,7 @@ async def test_threads_state_read_failure_is_an_error(state_read: dict[str, obje
     assert "threads" not in payload
 
 
-_APPROVAL_STORE = "mindroom.custom_tools.matrix_room.get_approval_store"
+_APPROVAL_STORE = "mindroom.custom_tools.matrix_room_threads.get_approval_store"
 
 
 @pytest.mark.asyncio
@@ -2507,7 +2614,10 @@ async def test_threads_all_rooms_reads_summaries_only_for_returned_rows() -> Non
     with (
         tool_runtime_context(ctx),
         _mock_room_pages(pages),
-        patch("mindroom.custom_tools.matrix_room.current_thread_summary", new=AsyncMock(return_value=None)) as summary,
+        patch(
+            "mindroom.custom_tools.matrix_room_threads.current_thread_summary",
+            new=AsyncMock(return_value=None),
+        ) as summary,
     ):
         await MatrixRoomTools().matrix_room(action="threads", room_id="all", limit=2, include_summaries=True)
 
@@ -2533,7 +2643,7 @@ async def test_all_is_a_room_only_for_threads() -> None:
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_membership")
 async def test_threads_all_rooms_counts_one_rate_limited_action() -> None:
-    """An `all` call counts as one action against the current room's rate limit."""
+    """An `all` call counts once, with the rate limit checked before page-token validation."""
     ctx = _all_rooms_context()
 
     with (
@@ -2543,11 +2653,21 @@ async def test_threads_all_rooms_counts_one_rate_limited_action() -> None:
         _mock_room_pages(_pages(_ONE_ROOT_EACH)),
     ):
         first = json.loads(await MatrixRoomTools().matrix_room(action="threads", room_id="all"))
-        second = json.loads(await MatrixRoomTools().matrix_room(action="threads", room_id="all"))
+        second = json.loads(
+            await MatrixRoomTools().matrix_room(action="threads", room_id="all", page_token=_THREAD_PAGE_TOKEN),
+        )
 
     assert first["status"] == "ok"
     assert second["status"] == "error"
     assert "Rate limit exceeded" in second["message"]
+
+
+def test_all_rooms_extra_page_budgets() -> None:
+    """Extra pages are capped per room and shared evenly, favoring earlier rooms on ties."""
+    assert _extra_page_budgets(0) == []
+    assert _extra_page_budgets(1) == [9]
+    assert _extra_page_budgets(3) == [7, 7, 6]
+    assert _extra_page_budgets(21) == [1] * 20
 
 
 @pytest.mark.asyncio
@@ -2656,7 +2776,7 @@ async def test_threads_all_rooms_reads_previews_only_for_returned_rows() -> None
         tool_runtime_context(ctx),
         _mock_room_pages(pages),
         patch(
-            "mindroom.custom_tools.matrix_room.thread_root_body_preview",
+            "mindroom.custom_tools.matrix_room_threads.thread_root_body_preview",
             new=AsyncMock(return_value="preview"),
         ) as mock_preview,
     ):
@@ -2691,7 +2811,7 @@ async def test_threads_without_workflow_lets_a_preview_transport_error_through()
         tool_runtime_context(ctx),
         patch(_MOCK_TARGET, return_value=([_thread_event("$a")], None)),
         patch(
-            "mindroom.custom_tools.matrix_room.thread_root_body_preview",
+            "mindroom.custom_tools.matrix_room_threads.thread_root_body_preview",
             new=AsyncMock(side_effect=ClientError("down")),
         ),
         pytest.raises(ClientError),
@@ -2718,8 +2838,8 @@ async def test_threads_all_rooms_keeps_rows_when_one_rows_preview_or_summary_fai
     with (
         tool_runtime_context(ctx),
         _mock_room_pages(_pages(_ONE_ROOT_EACH)),
-        patch("mindroom.custom_tools.matrix_room.thread_root_body_preview", new=AsyncMock(side_effect=preview)),
-        patch("mindroom.custom_tools.matrix_room.current_thread_summary", new=AsyncMock(side_effect=summary)),
+        patch("mindroom.custom_tools.matrix_room_threads.thread_root_body_preview", new=AsyncMock(side_effect=preview)),
+        patch("mindroom.custom_tools.matrix_room_threads.current_thread_summary", new=AsyncMock(side_effect=summary)),
     ):
         payload = json.loads(
             await MatrixRoomTools().matrix_room(action="threads", room_id="all", include_summaries=True),

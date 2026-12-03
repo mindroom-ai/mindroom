@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 import nio
 
 from mindroom.logging_config import get_logger
 from mindroom.matrix.room_power import create_content_room_version, has_privileged_creators, privileged_creators
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 logger = get_logger(__name__)
 
@@ -42,16 +46,26 @@ async def read_room_state(client: nio.AsyncClient, room_id: str) -> RoomStateSna
     if not isinstance(response, nio.RoomGetStateResponse) or response.room_id != room_id:
         logger.warning("room_reconciliation_state_unavailable", room_id=room_id, error=str(response))
         return None
-    # Nio validates the state envelope, but not the content field.
-    if any(not isinstance(event.get("content"), dict) for event in response.events):
-        logger.warning("room_reconciliation_state_content_invalid", room_id=room_id)
-        return None
-    create_event = next((event for event in response.events if event["type"] == "m.room.create"), {})
-    return RoomStateSnapshot(
-        room_id,
-        {(event["type"], event["state_key"]): dict(event["content"]) for event in response.events},
-        privileged_creators(create_event),
-    )
+    return room_state_snapshot_from_events(room_id, response.events)
+
+
+def room_state_snapshot_from_events(room_id: str, events: Sequence[Mapping[str, Any]]) -> RoomStateSnapshot | None:
+    """Build a snapshot from a complete state response, rejecting malformed events."""
+    state: dict[tuple[str, str], dict[str, Any]] = {}
+    create_event: Mapping[str, Any] = {}
+    for event in events:
+        if (
+            not isinstance(event, Mapping)
+            or not isinstance(event_type := event.get("type"), str)
+            or not isinstance(state_key := event.get("state_key"), str)
+            or not isinstance(content := event.get("content"), dict)
+        ):
+            logger.warning("room_reconciliation_state_content_invalid", room_id=room_id)
+            return None
+        state[event_type, state_key] = dict(content)
+        if event_type == "m.room.create" and not create_event:
+            create_event = event
+    return RoomStateSnapshot(room_id, state, privileged_creators(create_event))
 
 
 async def read_room_creators(
