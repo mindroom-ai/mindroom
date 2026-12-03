@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import urlsplit
 
 import httpx
@@ -19,7 +20,7 @@ import pytest
 from PIL import Image
 
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
-from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
+from mindroom.desktop.browser_extension_hub import BrowserExtensionHub, ExtensionPeer, ExtensionRPCError
 from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
@@ -532,10 +533,38 @@ def _make_fake_relay_with_announced_tab() -> tuple[Any, Any, Any, list[tuple[str
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replies", [True, False], ids=["responsive", "timeout"])
+async def test_extension_relay_waits_for_cancelled_attach_before_legacy_detach_all(*, replies: bool) -> None:
+    """A healthy legacy worker only detaches its completed list; keep the sent RPC owned until it replies."""
+    writer = Mock(is_closing=lambda: False, drain=AsyncMock())
+    peer = ExtensionPeer("peer", writer)
+    calls: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    writer.write.side_effect = lambda framed: calls.put_nowait(json.loads(framed[4:]))
+    relay = ExtensionCDPRelay(BrowserExtensionHub(), peer, rpc_timeout_seconds=1 if replies else 0.2)
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        waiter = group.create_task(relay.attach_tab(7, before_send=lambda: None))
+        sent = await calls.get()
+        assert sent["method"] == "tabs.attach"
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        stop = group.create_task(relay.stop())
+        await asyncio.sleep(0)
+        assert calls.empty()
+        with pytest.raises(ExtensionRPCError, match="no longer current"):
+            await relay.attach_tab(8, before_send=lambda: None)
+        if replies:
+            peer.resolve_response(sent["id"], {"result": {"tabId": 7, "targetInfo": {"targetId": "late"}}})
+        detach = await calls.get()
+        assert detach["method"] == "tabs.detachAll"
+        assert not relay._tab_sessions
+        peer.resolve_response(detach["id"], {"result": {}})
+        await stop
+
+
+@pytest.mark.asyncio
 async def test_extension_cdp_relay_root_attach_preserves_primary_and_browser_session_mints_virtual() -> None:
     """Root attachToTarget keeps primary sessionId; browser-session attachToTarget mints virtual sessions with clean detach/cleanup."""
-    from mindroom.desktop.browser_extension_hub import ExtensionRPCError  # noqa: PLC0415
-
     relay, peer, session, rpc_calls = _make_fake_relay_with_announced_tab()
     await relay._handle_root_command("Target.setAutoAttach", {"autoAttach": True, "flatten": True})
     assert session.announced is True
@@ -929,9 +958,43 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
     sandbox,
   );
   const popupMsg = (msg) => new Promise((resolve) => listeners.msg[0](msg, {}, resolve));
-  return { api: sandbox.__api, tabs, groups, listeners, calls, popupMsg };
+  return { api: sandbox.__api, tabs, groups, listeners, calls, popupMsg, debugger: chrome.debugger };
 }
 """
+
+_BG_ATTACHMENT_TEARDOWN_HARNESS = (
+    _BG_CREATE_ENV_JS
+    + r"""
+(async () => {
+  const env = createEnv();
+  const { api, calls, debugger: driver } = env;
+  const attach = () => api.handleRpc("tabs.attach", { tabId: 1 });
+  let release, releaseDetach;
+  const pending = new Promise(resolve => { release = resolve; });
+  const detaching = new Promise(resolve => { releaseDetach = resolve; });
+  let attaches = 0;
+  let pageWork = 0;
+  driver.attach = async () => { if (++attaches === 1) await pending; };
+  const detach = driver.detach;
+  driver.detach = async (debuggee) => { await detach(debuggee); await detaching; };
+  const send = driver.sendCommand;
+  driver.sendCommand = (...args) => { pageWork += 1; return send(...args); };
+  const retired = attach().then(() => false, () => true);
+  await new Promise(resolve => setImmediate(resolve));
+  await env.popupMsg({ action: "detachAll" });
+  const later = attach();
+  await new Promise(resolve => setImmediate(resolve));
+  const submittedBeforeCleanup = attaches;
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  const submittedWhileDetaching = attaches;
+  releaseDetach();
+  const rejected = await retired;
+  await later;
+  console.log(JSON.stringify({ submittedBeforeCleanup, submittedWhileDetaching, rejected, attaches, pageWork, detached: calls.detach }));
+})();
+"""
+)
 
 _BG_TAB_GROUPS_HARNESS = (
     _BG_CREATE_ENV_JS
@@ -1232,6 +1295,19 @@ async def _run_extension_js_harness(script: str) -> dict[str, Any]:
     )
     result: dict[str, Any] = json.loads(proc.stdout)
     return result
+
+
+@pytest.mark.asyncio
+async def test_extension_worker_retires_pending_attachment_without_touching_next_one() -> None:
+    """The late fake driver's result is dropped and drained before a new attachment on the same tab."""
+    assert await _run_extension_js_harness(_BG_ATTACHMENT_TEARDOWN_HARNESS) == {
+        "submittedBeforeCleanup": 1,
+        "submittedWhileDetaching": 1,
+        "rejected": True,
+        "attaches": 2,
+        "pageWork": 2,
+        "detached": [1],
+    }
 
 
 @pytest.mark.asyncio

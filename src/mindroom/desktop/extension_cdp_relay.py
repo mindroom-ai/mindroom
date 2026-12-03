@@ -88,6 +88,7 @@ class ExtensionCDPRelay:
         self._port: int | None = None
         self._ws: web.WebSocketResponse | None = None
         self._attach_gate, self._auto_attach, self._stopped = asyncio.Lock(), False, False
+        self._submitted_attachment: asyncio.Task[_TabSession] | None = None
         self._invalidated = False
         self._tab_sessions: dict[int, _TabSession] = {}
         self._session_to_tab: dict[str, int] = {}
@@ -152,6 +153,10 @@ class ExtensionCDPRelay:
         self._stopped = True
         self._clear_unsubs()
         try:
+            # Old workers snapshot only completed attachments for detachAll. Wait for the
+            # admitted setup's own timeout/reply, not for cancelled waiters or unsent work.
+            if (setup := self._submitted_attachment) is not None:
+                await asyncio.wait((setup,))
             if self._peer.connected:
                 with suppress(Exception):
                     async with asyncio.timeout(_DETACH_ALL_STOP_TIMEOUT_SECONDS):
@@ -224,33 +229,61 @@ class ExtensionCDPRelay:
         *,
         before_send: Callable[[], None] | None = None,
     ) -> _TabSession:
+        self._require_current()
         attached: _TabSession | None = None
 
         def register(result: object, error: ExtensionRPCError | None) -> None:
             nonlocal attached
             if (
-                error is None
+                not (self._stopped or self._invalidated)
+                and error is None
                 and isinstance(result, dict)
                 and (method != "tabs.attach" or result.get("tabId") == params["tabId"])
             ):
                 attached = self._attach_from_payload(result, announce=method == "tabs.create")
 
-        # Install the route in wire order, before a subsequent detach can be read from the socket.
-        await self._rpc(method, params, before_send=before_send, on_response=register)
-        self._require_current()
-        if attached is None or self._tab_sessions.get(attached.chrome_tab_id) is not attached:
-            msg = "Browser extension tab attachment has no current CDP target."
-            raise ExtensionRPCError(msg)
-        return attached
+        def admit() -> None:
+            if before_send is not None:
+                before_send()
+            self._submitted_attachment = asyncio.current_task()  # Under the peer's write lock.
+
+        async def setup() -> _TabSession:
+            async with self._attach_gate:
+                self._require_current()
+                if method == "tabs.attach" and (existing := self._tab_sessions.get(params["tabId"])) is not None:
+                    if self._auto_attach:
+                        self._emit_attached(existing)
+                    return existing
+                # Register in wire order; include transport drain in the existing setup budget.
+                async with asyncio.timeout(self._rpc_timeout_seconds):
+                    await self._rpc(method, params, before_send=admit, on_response=register)
+                self._require_current()
+                if attached is None or self._tab_sessions.get(attached.chrome_tab_id) is not attached:
+                    msg = "Browser extension tab attachment has no current CDP target."
+                    raise ExtensionRPCError(msg)
+                return attached
+
+        return await self._await_attachment(setup())
+
+    async def _await_attachment(self, setup: Coroutine[Any, Any, _TabSession]) -> _TabSession:
+        def settled(done: asyncio.Task[_TabSession]) -> None:
+            if self._submitted_attachment is done:
+                self._submitted_attachment = None
+            if not done.cancelled():
+                done.exception()  # The waiter may have cancelled after submission.
+
+        task = asyncio.create_task(setup, name="extension_attachment")
+        task.add_done_callback(settled)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if self._submitted_attachment is not task:
+                task.cancel()
+            raise
 
     async def attach_tab(self, chrome_tab_id: int, *, before_send: Callable[[], None]) -> None:
         """Serialize debugger attachment for ``chrome_tab_id`` and announce it to Playwright."""
-        async with self._attach_gate:
-            self._require_current()
-            if (existing := self._tab_sessions.get(chrome_tab_id)) is None:
-                await self._attach_via_rpc("tabs.attach", {"tabId": chrome_tab_id}, before_send=before_send)
-            elif self._auto_attach:
-                self._emit_attached(existing)
+        await self._attach_via_rpc("tabs.attach", {"tabId": chrome_tab_id}, before_send=before_send)
 
     async def activate_tab(self, chrome_tab_id: int, *, before_send: Callable[[], None]) -> None:
         """Bring ``chrome_tab_id`` and its browser window to the foreground."""
@@ -513,13 +546,9 @@ class ExtensionCDPRelay:
         return await self._handle_root_target_command(method, params, parent_session_id=parent_session_id)
 
     async def _cdp_create_target(self, params: dict[str, Any]) -> dict[str, Any]:
-        async with self._attach_gate:
-            rpc_params = {
-                "url": params.get("url") or "about:blank",
-                "active": params.get("background") is False,
-            }
-            session = await self._attach_via_rpc("tabs.create", rpc_params)
-            return {"targetId": session.target_id}
+        rpc_params = {"url": params.get("url") or "about:blank", "active": params.get("background") is False}
+        session = await self._attach_via_rpc("tabs.create", rpc_params)
+        return {"targetId": session.target_id}
 
     async def _cdp_detach_target(
         self,
@@ -565,6 +594,7 @@ class ExtensionCDPRelay:
             return res if isinstance(res, dict) else {}
         if tab_id is not None:
             async with self._attach_gate:
+                self._require_current()
                 if (session := self._tab_sessions.get(tab_id)) is not None and session.target_id == target_id:
                     if parent_session_id is None:
                         self._emit_attached(session)

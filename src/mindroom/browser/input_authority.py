@@ -24,19 +24,30 @@ class BrowserInputGuard:
     park: Callable[[asyncio.Task[object]], None]
     dispatches: int = 0
     target_is_current: Callable[[], bool] | None = None
+    check_deadline: Callable[[], None] | None = None
+
+    def check_fresh(self) -> None:
+        """Check authority and the original command deadline for fresh work."""
+        self.check()
+        if self.check_deadline is not None:
+            self.check_deadline()
 
     def mark_dispatch(self) -> None:
         """Check the owner's permission in the task about to send input."""
-        self.check()
+        self.check_fresh()
+        self._record_dispatch()
+
+    def _record_dispatch(self) -> None:
         if self.target_is_current is not None and not self.target_is_current():
             msg = "Browser extension target detached before dispatch. Refresh the tab list before continuing."
             raise BrowserInputDeniedError(msg)
         self.dispatches += 1
 
     def may_answer_dialog(self) -> bool:
-        """Use the arming command's authority, not the event callback's context."""
+        """A one-shot answer outlives its arming command, but not its original grant or target."""
         try:
-            self.mark_dispatch()
+            self.check()
+            self._record_dispatch()
         except (BrowserInputDeniedError, asyncio.CancelledError):
             return False
         return True
@@ -48,7 +59,7 @@ BROWSER_INPUT_GUARD: ContextVar[BrowserInputGuard | None] = ContextVar("desktop_
 def check_browser_input() -> None:
     """Check before starting additional preparation without recording that input was sent."""
     if (guard := BROWSER_INPUT_GUARD.get()) is not None:
-        guard.check()
+        guard.check_fresh()
 
 
 def mark_browser_dispatch() -> None:

@@ -97,7 +97,7 @@ async def test_router_allows_same_tab_reads_but_keeps_same_tab_input_and_global_
     router = DesktopResponseRouter(client)
     entered = asyncio.Event()
     monkeypatch.setattr("mindroom.desktop.client.authenticated_sender_matches", lambda *_args: True)
-    router.capabilities.set(TARGET, DeviceCapabilities(parallel_explicit_targets=True))
+    router.capabilities.record_browser_parallel(TARGET, True)
 
     async def send(_client: object, _target: object, *, event_type: str, content: dict[str, object]) -> None:
         del event_type
@@ -147,7 +147,7 @@ async def test_router_allows_same_tab_reads_but_keeps_same_tab_input_and_global_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answer", ["legacy_browser", "legacy_desktop", "stopped"])
-async def test_authoritative_rollback_disables_parallel_work_and_keeps_tabless_reads_exclusive(
+async def test_authoritative_rollback_restores_legacy_browser_admission(
     monkeypatch: pytest.MonkeyPatch,
     answer: str,
 ) -> None:
@@ -196,8 +196,9 @@ async def test_authoritative_rollback_disables_parallel_work_and_keeps_tabless_r
     async with asyncio.timeout(3), asyncio.TaskGroup() as group:
         group.create_task(router.request(TARGET, browser("held", "tabs"), timeout_seconds=2))
         await entered.wait()
+        assert (await router.request(TARGET, browser("other", "snapshot"), timeout_seconds=1)).ok
         with pytest.raises(DesktopRequestError, match="already in progress"):
-            await router.request(TARGET, browser("other", "snapshot"), timeout_seconds=1)
+            await router.request(TARGET, browser("other-stop", "stop"), timeout_seconds=1)
         assert (await router.request(TARGET, _command(action="request_status"), timeout_seconds=1)).ok
         assert (await router.request(TARGET, _command(action="status"), timeout_seconds=1)).ok
         assert (await router.request(TARGET, _command(action="check_shell"), timeout_seconds=1)).ok
@@ -712,6 +713,33 @@ def test_capabilities_cache_ttl_lru_status_parsing_and_unsupported_merging() -> 
     now[0] = 161.0
     assert cache.get(d1) is None
     assert cache.get(d3) is None
+
+
+def test_browser_and_native_capability_evidence_age_independently() -> None:
+    """Fresh browser evidence must not keep native downgrades alive, and vice versa."""
+    now = 0.0
+    client = FakeClient()
+    router = DesktopResponseRouter(client)
+    router.capabilities = cache = DeviceCapabilitiesCache(ttl_seconds=10.0, clock=lambda: now)
+    cache.record_unsupported(TARGET, max_settle_ms=0, unsupported_parameters=frozenset({"include_bounds"}))
+    now = 8.0
+    command = replace(_command(action="browser_observe"), parameters={"browser_action": "tabs"})
+    response = DesktopResponse(command.request_id, command.session_id, True, result={"parallel_explicit_targets": True})
+    router._learn_browser_reply(TARGET, command, response)
+    now = 11.0
+    caps = cache.get(TARGET)
+    assert caps is not None
+    assert caps.parallel_explicit_targets
+    assert caps.max_settle_ms is None
+    assert not caps.unsupported_parameters
+    cache.record_unsupported(TARGET, max_settle_ms=5)
+    router._learn_browser_reply(TARGET, command, replace(response, result={"action_outcome": "unknown"}))
+    assert cache.get(TARGET) == replace(caps, max_settle_ms=5, recorded_at=now)
+    now = 19.0
+    caps = cache.get(TARGET)
+    assert caps is not None
+    assert not caps.parallel_explicit_targets
+    assert caps.max_settle_ms == 5
 
 
 @pytest.mark.asyncio

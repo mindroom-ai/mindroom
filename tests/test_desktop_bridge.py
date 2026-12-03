@@ -2097,8 +2097,8 @@ async def test_browser_esc_recovers_from_empty_tabs_but_requires_snapshot_if_a_t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fence", ["stop", "escape", "regrant"])
-async def test_prearmed_browser_dialog_uses_live_control_at_dispatch(
+@pytest.mark.parametrize("fence", ["stop", "escape", "regrant", "expired-command"])
+async def test_prearmed_browser_dialog_uses_live_control_at_dispatch(  # noqa: PLR0915
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -2123,6 +2123,7 @@ async def test_prearmed_browser_dialog_uses_live_control_at_dispatch(
     peer = PinnedMatrixDevice("@peer:example.org", "PEER", "peer-fingerprint")
     policy = _policy(allow_control=True, browser_enabled=True)
     browser = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    now = NOW_SECONDS
     bridge = DesktopBridge(
         object(),
         FakeProvider(),
@@ -2133,7 +2134,7 @@ async def test_prearmed_browser_dialog_uses_live_control_at_dispatch(
             ),
         ),
         browser,
-        clock=lambda: NOW_SECONDS,
+        clock=lambda: now,
         escape_monitor_factory=Monitor,
         display_sleep_assertion=DisplaySleepAssertion(create_assertion=lambda _reason: None),
     )
@@ -2179,11 +2180,17 @@ async def test_prearmed_browser_dialog_uses_live_control_at_dispatch(
                 await _handle(bridge, _event(_browser_command("snapshot", 3, target)))
                 assert _response(transport).ok
                 page.emit("dialog", dialog)  # Re-observation must not resurrect old consent.
-            else:
+            elif fence == "regrant":
                 key = controller_journal_key(peer)
                 bridge.revoke_local_control(key)
                 bridge.grant_local_control(60, controller_key=key)
+            else:
+                now += 1  # Only the command has expired, not the grant that armed the one-shot answer.
             await asyncio.sleep(0)
+            if fence == "expired-command":
+                dialog.accept.assert_awaited_once_with("fixture-answer")
+                page.emit("dialogclosed", dialog)
+                continue
             dialog.accept.assert_not_awaited()
             dialog.dismiss.assert_not_awaited()
             tab = browser.registry.tabs[target]
@@ -2415,15 +2422,16 @@ async def test_stop_access_does_not_launch_profile_after_proxy_setup(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("prior_dispatch", [False, True])
-async def test_replaced_browser_grant_denies_deferred_click_but_not_other_bridge(
+@pytest.mark.parametrize(("prior_dispatch", "expired"), [(False, False), (True, False), (False, True), (True, True)])
+async def test_browser_dispatch_requires_original_live_authority_but_not_other_bridge(  # noqa: PLR0915
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     *,
     prior_dispatch: bool,
+    expired: bool,
 ) -> None:
-    """A read-only locator probe can finish, but the actual dispatch needs the original live grant."""
+    """A probe can finish, but input needs the original live command and grant."""
     probing, release = asyncio.Event(), asyncio.Event()
     pages = [_FakePage(), _FakePage()]
     managers = iter(_FakePlaywrightManager(cdp_browser=_FakeBrowser([_FakeContext([page])])) for page in pages)
@@ -2442,13 +2450,14 @@ async def test_replaced_browser_grant_denies_deferred_click_but_not_other_bridge
         LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path / str(i), cdp_url="ws://127.0.0.1:9222")
         for i in range(2)
     ]
+    now = NOW_SECONDS
     bridges = [
         DesktopBridge(
             object(),
             FakeProvider(),
             _policy(allow_control=True, browser_enabled=True),
             browser,
-            clock=lambda: NOW_SECONDS,
+            clock=lambda: now,
         )
         for browser in browsers
     ]
@@ -2459,14 +2468,23 @@ async def test_replaced_browser_grant_denies_deferred_click_but_not_other_bridge
                 str((await browser.execute("start", {})).payload["tabs"][0]["targetId"]) for browser in browsers
             ]
             steps = [{"kind": "press", "key": "Tab"}] if prior_dispatch else []
-            command = _event(_browser_command("act", 1, first, steps=[*steps, {"kind": "click", "ref": "#ok"}]))
+            act = _browser_command("act", 1, first, steps=[*steps, {"kind": "click", "ref": "#ok"}])
+            command = _event(replace(act, expires_at_ms=round((now + 1) * 1000)))
             active = asyncio.create_task(_handle(bridges[0], command))
             await probing.wait()
-            bridges[0].revoke_local_control()
-            bridges[0].grant_local_control(60)
+            if expired:
+                now += 1  # Exact expiry; lease and other command remain live.
+            else:
+                bridges[0].revoke_local_control()
+                bridges[0].grant_local_control(60)
             await _handle(
                 bridges[1],
-                _event(_browser_command("act", 1, second, steps=[{"kind": "click", "ref": "#ok"}])),
+                _event(
+                    replace(
+                        _browser_command("act", 1, second, steps=[{"kind": "click", "ref": "#ok"}]),
+                        expires_at_ms=round((now + 1) * 1000),
+                    ),
+                ),
             )
             assert _response(transport).ok
             assert any(event[:2] == ("click", "#ok") for event in pages[1].actions)
@@ -2475,8 +2493,9 @@ async def test_replaced_browser_grant_denies_deferred_click_but_not_other_bridge
             denied = _response(transport)
             assert denied.ok is prior_dispatch  # Exact wire compatibility does not imply a successful tool call.
             assert denied.result.get("action_outcome") == ("unknown" if prior_dispatch else None)
+            reason = "expired before local execution" if expired else "grant ended or was replaced"
+            assert reason in str(denied.result.get("warning") if prior_dispatch else denied.error)
             if prior_dispatch:
-                assert "grant ended or was replaced" in str(denied.result["warning"])
                 assert "do not repeat" in str(denied.result["warning"])
             await _handle(bridges[0], command)
             assert _response(transport) == denied
@@ -2484,7 +2503,12 @@ async def test_replaced_browser_grant_denies_deferred_click_but_not_other_bridge
             locator.click.assert_not_awaited()
             await _handle(
                 bridges[0],
-                _event(_browser_command("act", 2, first, steps=[{"kind": "click", "ref": "#ok"}])),
+                _event(
+                    replace(
+                        _browser_command("act", 2, first, steps=[{"kind": "click", "ref": "#ok"}]),
+                        expires_at_ms=round((now + 1) * 1000),
+                    ),
+                ),
             )
             assert _response(transport).ok
             locator.click.assert_awaited_once()
@@ -2499,16 +2523,18 @@ async def test_replaced_browser_grant_denies_deferred_click_but_not_other_bridge
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("path", "stopping"), [("locator", True), ("cdp", True), ("locator", False)])
-async def test_stop_access_fences_input_parked_at_a_dialog(  # noqa: PLR0915
+@pytest.mark.parametrize(
+    ("path", "fence"),
+    [("locator", "stop"), ("cdp", "stop"), ("locator", "none"), ("locator", "ttl")],
+)
+async def test_parked_browser_input_still_needs_live_authority(  # noqa: PLR0915
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     path: str,
-    *,
-    stopping: bool,
+    fence: str,
 ) -> None:
-    """A returned dialog receipt does not let its parked fill submit after Stop Access."""
+    """A returned dialog receipt doesn't let parked input submit after Stop Access or expiry."""
     resume, draining, finish_stop = asyncio.Event(), asyncio.Event(), asyncio.Event()
     page = _FakePage()
     dialog = SimpleNamespace(
@@ -2521,12 +2547,13 @@ async def test_stop_access_fences_input_parked_at_a_dialog(  # noqa: PLR0915
     manager = _FakePlaywrightManager(cdp_browser=_FakeBrowser([_FakeContext([page])]))
     monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
     browser = LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path, cdp_url="ws://127.0.0.1:9222")
+    now = NOW_SECONDS
     bridge = DesktopBridge(
         object(),
         FakeProvider(),
         _policy(allow_control=True, browser_enabled=True),
         browser,
-        clock=lambda: NOW_SECONDS,
+        clock=lambda: now,
     )
 
     async def fill_and_open_dialog(*_args: object, **_kwargs: object) -> None:
@@ -2570,15 +2597,17 @@ async def test_stop_access_fences_input_parked_at_a_dialog(  # noqa: PLR0915
             parked = tab.active_dialog.interrupted_task
             assert parked is not None
             assert page.actions == [("fill",)]
-            if stopping:
+            if fence == "stop":
                 monkeypatch.setattr(bridge, "deliver_pending", drain_reply)
                 stop = asyncio.create_task(bridge.stop())
                 await draining.wait()
                 assert not stop.done()
+            elif fence == "ttl":
+                now = command.expires_at_ms / 1000
             page.emit("dialogclosed", dialog)
             resume.set()
             await asyncio.gather(parked, return_exceptions=True)
-            assert page.actions == ([("fill",)] if stopping else [("fill",), submit])
+            assert page.actions == ([("fill",), submit] if fence == "none" else [("fill",)])
             dialog.accept.assert_not_awaited()
             dialog.dismiss.assert_not_awaited()
     finally:

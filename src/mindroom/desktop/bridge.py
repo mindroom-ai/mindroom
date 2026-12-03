@@ -1771,10 +1771,17 @@ class DesktopBridge:
     ) -> BrowserProviderResult | DesktopResponse:
         stopped = "Desktop access stopped while browser action was running."
         control = command.action == "browser_control"
+
+        def check_deadline() -> None:
+            if command.expires_at_ms <= round(self.clock() * 1000):
+                msg = "Desktop command expired before local execution."
+                raise BrowserInputDeniedError(msg)
+
         guard = BrowserInputGuard(
             self._browser_input_check(command, controller_key),
             lambda: not self._accepting,
             self._park_browser_input,
+            check_deadline=check_deadline,
         )
 
         async def run() -> BrowserProviderResult:

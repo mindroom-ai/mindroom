@@ -106,8 +106,9 @@ class DeviceCapabilities:
     max_settle_ms: int | None = None
     unsupported_parameters: frozenset[str] = frozenset()
     version: str | None = None
-    recorded_at: float = 0.0
+    recorded_at: float | None = None
     parallel_explicit_targets: bool = False
+    parallel_recorded_at: float | None = None
 
 
 class DeviceCapabilitiesCache:
@@ -130,24 +131,47 @@ class DeviceCapabilitiesCache:
         entry = self._entries.get(target)
         if entry is None:
             return None
-        if self._clock() - entry.recorded_at > self._ttl_seconds:
+        now = self._clock()
+        if self._expired(entry.recorded_at, now):
+            entry = DeviceCapabilities(
+                parallel_explicit_targets=entry.parallel_explicit_targets,
+                parallel_recorded_at=entry.parallel_recorded_at,
+            )
+        if self._expired(entry.parallel_recorded_at, now):
+            entry = replace(entry, parallel_explicit_targets=False, parallel_recorded_at=None)
+        if entry.recorded_at is None and entry.parallel_recorded_at is None:
             self._entries.pop(target, None)
             return None
+        self._entries[target] = entry
         self._entries.move_to_end(target)
         return entry
 
+    def _expired(self, stamp: float | None, now: float) -> bool:
+        return stamp is None or now - stamp > self._ttl_seconds
+
     def set(self, target: PinnedMatrixDevice, capabilities: DeviceCapabilities) -> DeviceCapabilities:
-        """Store ``capabilities`` for ``target`` with a fresh timestamp, evicting oldest on overflow."""
+        """Store native capabilities with a fresh native timestamp."""
+        return self._store(target, replace(capabilities, recorded_at=self._clock()))
+
+    def record_browser_parallel(self, target: PinnedMatrixDevice, parallel: bool) -> None:
+        """Record a browser observation without making any native observation fresher."""
+        existing = self.get(target) or DeviceCapabilities()
+        self._store(target, replace(existing, parallel_explicit_targets=parallel, parallel_recorded_at=self._clock()))
+
+    def _store(self, target: PinnedMatrixDevice, entry: DeviceCapabilities) -> DeviceCapabilities:
         now = self._clock()
-        stamped = replace(capabilities, recorded_at=now)
         if target not in self._entries:
-            for key in [k for k, v in self._entries.items() if now - v.recorded_at > self._ttl_seconds]:
+            for key in [
+                k
+                for k, v in self._entries.items()
+                if self._expired(v.recorded_at, now) and self._expired(v.parallel_recorded_at, now)
+            ]:
                 self._entries.pop(key, None)
             while len(self._entries) >= self._max_entries:
                 self._entries.popitem(last=False)
-        self._entries[target] = stamped
+        self._entries[target] = entry
         self._entries.move_to_end(target)
-        return stamped
+        return entry
 
     def update_from_status(
         self,
@@ -159,12 +183,13 @@ class DeviceCapabilitiesCache:
         if not isinstance(bridge, dict):
             existing = self.get(target)
             if existing is not None and existing.parallel_explicit_targets:
-                self._entries[target] = replace(existing, parallel_explicit_targets=False)
+                self.record_browser_parallel(target, False)
             return None
         raw_modes = bridge.get("observation_modes")
         raw_settle = bridge.get("max_settle_ms")
         raw_version = bridge.get("version")
         browser = bridge.get("browser")
+        parallel = isinstance(browser, dict) and browser.get(PARALLEL_EXPLICIT_TARGETS) is True
         return self.set(
             target,
             DeviceCapabilities(
@@ -179,7 +204,8 @@ class DeviceCapabilitiesCache:
                     else 0
                 ),
                 version=raw_version if isinstance(raw_version, str) and raw_version else None,
-                parallel_explicit_targets=isinstance(browser, dict) and browser.get(PARALLEL_EXPLICIT_TARGETS) is True,
+                parallel_explicit_targets=parallel,
+                parallel_recorded_at=self._clock() if parallel else None,
             ),
         )
 
@@ -214,6 +240,7 @@ class DeviceCapabilitiesCache:
                 ),
                 version=existing.version if existing is not None else None,
                 parallel_explicit_targets=existing is not None and existing.parallel_explicit_targets,
+                parallel_recorded_at=existing.parallel_recorded_at if existing is not None else None,
             ),
         )
 
@@ -229,20 +256,12 @@ class _PendingDesktopResponse:
 
     def conflicts(self, action: str, handle: str | None, browser_target: str | None, *, parallel: bool) -> bool:
         actions = {self.action, action}
-        if actions & DESKTOP_BROWSER_ACTIONS:
+        if parallel and actions & DESKTOP_BROWSER_ACTIONS:
             if "request_status" in actions:
                 return False
             if not actions & _HANDLE_ACTIONS:
-                if (
-                    not parallel
-                    and self.browser_target is None
-                    and browser_target is None
-                    and actions == {"status", "browser_observe"}
-                ):
-                    return False  # Legacy desktop status can accompany a tabless read.
                 return not (
-                    parallel
-                    and self.browser_target is not None
+                    self.browser_target is not None
                     and browser_target is not None
                     and (self.browser_target != browser_target or actions == {"browser_observe"})
                 )
@@ -301,7 +320,7 @@ class DesktopResponseRouter:
             return  # A journal receipt is not a capability observation.
         previous = self.capabilities.get(target) or DeviceCapabilities()
         parallel = action != "stop" and response.result.get(PARALLEL_EXPLICIT_TARGETS) is True
-        self.capabilities.set(target, replace(previous, parallel_explicit_targets=parallel))
+        self.capabilities.record_browser_parallel(target, parallel)
         if action == "stop" or (previous.parallel_explicit_targets and not parallel):
             self._forget_browser_stability(target)
         if action == "stop":
