@@ -1220,7 +1220,7 @@ _CONFIG_EDITS: dict[str, tuple[Callable[[Config], object], bool]] = {
     ),
     "triggers": (
         lambda config: setattr(config.triggers, "enabled", not config.triggers.enabled),
-        False,
+        True,
     ),
     "mcp_server": (
         lambda config: config.mcp_servers.__setitem__("demo", MCPServerConfig(transport="stdio", command="npx")),
