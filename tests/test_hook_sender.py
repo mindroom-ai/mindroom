@@ -20,6 +20,7 @@ from mindroom.constants import (
     MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY,
     ORIGINAL_SENDER_KEY,
     SOURCE_KIND_KEY,
+    TURN_RESTRICTIONS_KEY,
 )
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -48,15 +49,17 @@ from mindroom.hooks import (
 )
 from mindroom.hooks.execution import emit
 from mindroom.hooks.sender import HookMessageSender as SenderAlias
-from mindroom.hooks.sender import send_hook_message
+from mindroom.hooks.sender import build_hook_message_sender, send_hook_message
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.logging_config import get_logger
+from mindroom.matrix.provenance import stamped
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.response_payload_preparation import DispatchPayloadInputs
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, ResponseAction
 from mindroom.turn_record import TurnRecord
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from mindroom.turns.dispatch import TurnDispatcher
 from tests.access_schema_support import (
     refresh_memberships,
@@ -428,6 +431,28 @@ async def test_downstream_hook_dispatch_sends_one_hop_past_the_envelopes_message
             HOOK_MESSAGE_RECEIVED_DEPTH_KEY: expected_depth,
         },
     ]
+
+
+@pytest.mark.asyncio
+async def test_envelope_hook_sends_derived_denials_without_extending_sender_signature(tmp_path: Path) -> None:
+    """A real bound sender turns the envelope's denials into outbound provenance without forwarding PR scope."""
+    context = _message_received_context(tmp_path)
+    envelope = context.envelope
+    scope = GitHubPRScope("source", envelope.requester_id, "code", envelope.room_id, None, "1" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    context.envelope = replace(envelope, origin=replace(envelope.origin, restrictions=restrictions))
+    context.message_sender = build_hook_message_sender(
+        make_matrix_client_mock(),
+        context.config,
+        context.runtime_paths,
+        conversation_reader=make_conversation_reader_mock(),
+    )
+    send = AsyncMock(return_value=delivered_matrix_event("$hook"))
+    with patch("mindroom.hooks.sender.send_matrix_message", send):
+        assert await context.send_message(envelope.room_id, "continue", trigger_dispatch=True) == "$hook"
+    wire = stamped(send.await_args.args[2], send.await_args.kwargs["provenance"])
+    assert wire[TURN_RESTRICTIONS_KEY] == restrictions.derived().to_dict()
+    assert wire[ORIGINAL_SENDER_KEY] == envelope.requester_id
 
 
 @pytest.mark.asyncio

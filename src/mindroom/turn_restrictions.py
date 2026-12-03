@@ -11,12 +11,13 @@ from typing import TYPE_CHECKING
 from mindroom.constants import HOOK_SOURCE_KEY, TURN_RESTRICTIONS_KEY
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
     from sqlite3 import Row
 
 __all__ = [
     "ALL_CAPABILITIES",
     "AUTOMATION_WRITE_CAPABILITY",
+    "DENY_ALL",
     "MALFORMED_TURN_RESTRICTIONS",
     "SCRIPT_CHECK_WRITE_CAPABILITY",
     "SLACK_WRITE_CAPABILITY",
@@ -24,12 +25,15 @@ __all__ = [
     "UNRESTRICTED",
     "GitHubPRScope",
     "TurnRestrictions",
+    "authenticated_content_denials",
     "decode_stored_turn_restrictions",
     "default_capability_denial_message",
     "encode_stored_turn_restrictions",
+    "extract_derived_turn_restrictions",
     "from_legacy_hook_source",
     "github_allowed_repos_digest",
     "parse_turn_restrictions",
+    "restamp_derived_turn_restrictions",
     "turn_restrictions_from_trusted_content",
 ]
 
@@ -119,6 +123,7 @@ class TurnRestrictions:
 
 
 UNRESTRICTED = TurnRestrictions()
+DENY_ALL = TurnRestrictions(frozenset({ALL_CAPABILITIES}))
 UNATTENDED_TURN_RESTRICTIONS = TurnRestrictions(frozenset({SCRIPT_CHECK_WRITE_CAPABILITY}))
 MALFORMED_TURN_RESTRICTIONS = TurnRestrictions(
     frozenset({ALL_CAPABILITIES, AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
@@ -211,3 +216,28 @@ def turn_restrictions_from_trusted_content(trusted_content: Mapping[str, object]
     if TURN_RESTRICTIONS_KEY in trusted_content:
         return parse_turn_restrictions(trusted_content[TURN_RESTRICTIONS_KEY])
     return from_legacy_hook_source(trusted_content.get(HOOK_SOURCE_KEY))
+
+
+def authenticated_content_denials(
+    sender_id: str,
+    content: Mapping[str, object],
+    is_managed: Callable[[str], bool],
+) -> TurnRestrictions:
+    """Read only denials vouched for by the physical sender."""
+    return turn_restrictions_from_trusted_content(content).derived() if is_managed(sender_id) else UNRESTRICTED
+
+
+def extract_derived_turn_restrictions(content: Mapping[str, object]) -> TurnRestrictions:
+    """Read an explicit denials stamp passed between the hook context and sender."""
+    return (
+        parse_turn_restrictions(content[TURN_RESTRICTIONS_KEY]).derived()
+        if TURN_RESTRICTIONS_KEY in content
+        else UNRESTRICTED
+    )
+
+
+def restamp_derived_turn_restrictions(content: dict[str, object], restrictions: TurnRestrictions) -> None:
+    """Add denials to the hook context's private copy of the outgoing content."""
+    combined = TurnRestrictions.combine((restrictions.derived(), extract_derived_turn_restrictions(content)))
+    if (payload := combined.to_dict()) is not None:
+        content[TURN_RESTRICTIONS_KEY] = payload

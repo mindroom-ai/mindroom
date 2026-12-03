@@ -53,6 +53,7 @@ triggers:
         - issue_comment
         - check_run
         - check_suite
+        - workflow_run
         - release
         - issues
         - push
@@ -362,6 +363,7 @@ triggers:
         - issue_comment
         - check_run
         - check_suite
+        - workflow_run
         - release
         - issues
         - push
@@ -377,7 +379,7 @@ Subscribe to the same events in GitHub's webhook delivery settings; `allowed_eve
 | `kind` | `"github"` | `"github"` | Selects GitHub HMAC-SHA256 webhook verification and normalization. |
 | `secret_env` | required | `^[A-Z_][A-Z0-9_]*$` | Environment variable name holding the GitHub webhook secret. |
 | `allowed_repos` | required | Non-empty list of `owner/repo` | Fail-closed allowlist of repositories accepted by this source. |
-| `allowed_events` | `["pull_request", "pull_request_review", "pull_request_review_comment", "issue_comment", "check_run", "check_suite", "release", "issues", "push"]` | Non-empty GitHub `X-GitHub-Event` names | Allowlisted GitHub webhook event types. |
+| `allowed_events` | `["pull_request", "pull_request_review", "pull_request_review_comment", "issue_comment", "check_run", "check_suite", "workflow_run", "release", "issues", "push"]` | Non-empty GitHub `X-GitHub-Event` names | Allowlisted GitHub webhook event types. |
 | `subscribers` | `[]` | Matrix user IDs | Non-admin users allowed to subscribe rules to this source. |
 | `max_body_bytes` | `262144` | 1024 to 1048576 | Maximum accepted webhook body size in bytes. |
 
@@ -387,6 +389,7 @@ Normalized GitHub events:
 
 - **`pull_request`**: `kind = "pull_request.merged"` when `action == "closed"` and `pull_request.merged` is `true`, otherwise `pull_request.<action>`. Structured `data`: `repo`, `number`, `action`, `merged`, `branch`, `base_branch`, `author`, `sha`, `url`.
 - **`pull_request_review`**, **`issues`**, **`release`**, **`check_suite`**: `kind = "<event>.<action>"` with structured `repo`, identifiers (`number`/`tag`/`id`), `action`, `author`, `state`/`conclusion`, and `url`.
+- **`workflow_run`**: `kind = "workflow_run.<action>"` with structured `repo`, `id`, `action`, `workflow` (the workflow file path, such as `.github/workflows/deploy.yml`), `event` (what started the run, such as `workflow_dispatch` or `push`), `status`, `conclusion`, `branch`, `sha`, `run_number`, `actor`, and `url`. The run name is free text that a commit message or PR title can set, so it is the event's `title`; to wake only on some runs of one workflow by their name, such as one service's deploys, put that condition in `triage_instructions`.
 - **`push`**: `kind = "push"` with structured `repo`, `ref`, `branch`, `after`, `pusher`, `url`.
 
 Attacker-controlled free text (such as PR titles and bodies) is isolated in `title` and `summary` as untrusted data and is never placed into structured `match` keys.

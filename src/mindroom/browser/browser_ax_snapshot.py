@@ -43,6 +43,7 @@ DEFAULT_AX_MAIN_FRAME_TIMEOUT_SECONDS = 1.5
 DEFAULT_AX_FRAME_TIMEOUT_SECONDS = 0.5
 DEFAULT_AX_TOTAL_TIMEOUT_SECONDS = 2.5
 _MAX_CDP_AX_DOM_NODES = 40_000
+_OOPIF_BATCH_SIZE = 6
 
 _DOM_SNAPSHOT_PARAMS: dict[str, Any] = {
     "computedStyles": ["opacity", "visibility", "display"],
@@ -491,24 +492,28 @@ async def _collect_one_oopif(
 
 
 async def _collect_child_oopifs(parent_pw: Frame, parent: _ParentSession, state: _CollectState) -> None:
-    for child_pw in state.pw_children.get(id(parent_pw), ()):
-        if (rem := state.cfg.deadline - time.monotonic()) <= 0:
-            break
-        child_cdp: CDPSession | None = None
+    # Sibling renderers are independent. A slow attach/detach must not spend the entire snapshot budget for them.
+    children = state.pw_children.get(id(parent_pw), ())
+    for start in range(0, len(children), _OOPIF_BATCH_SIZE):
+        if time.monotonic() >= state.cfg.deadline:
+            return
+        batch = children[start : start + _OOPIF_BATCH_SIZE]
+        await asyncio.gather(*(_collect_child_branch(child, parent, state) for child in batch))
+
+
+async def _collect_child_branch(child: Frame, parent: _ParentSession, state: _CollectState) -> None:
+    try:
+        cdp: CDPSession = await asyncio.wait_for(state.new_cdp_session(child), timeout=state.cfg.budget())
+    except Exception:
+        # A same-process frame has no separate session, but it can own OOPIFs of its own.
+        await _collect_child_oopifs(child, parent, state)
+        return
+    status = _SessionStatus()
+    try:
         with suppress(Exception):
-            child_cdp = await asyncio.wait_for(
-                state.new_cdp_session(child_pw),
-                timeout=min(state.cfg.per_frame_timeout_s, rem),
-            )
-        if child_cdp is None:
-            await _collect_child_oopifs(child_pw, parent, state)
-            continue
-        child_status = _SessionStatus()
-        try:
-            with suppress(Exception):
-                await _collect_one_oopif(child_pw, child_cdp, parent, state, child_status)
-        finally:
-            await detach_cdp_session(child_cdp, fast=child_status.timed_out)
+            await _collect_one_oopif(child, cdp, parent, state, status)
+    finally:
+        await detach_cdp_session(cdp, fast=True)
 
 
 def _group_children(state: _CollectState) -> tuple[dict[str, dict[int, list[str]]], dict[str, list[str]]]:
@@ -603,6 +608,7 @@ async def _collect_root_oopifs(
     resolve_owner: Callable[[str], Awaitable[int | None]],
 ) -> None:
     main_pw = getattr(page, "main_frame", None)
+    state.pw_children = _pw_children_by_parent(page)
     if callable(state.new_cdp_session) and state.main_fid is not None and main_pw is not None and state.pw_children:
         parent = _ParentSession(root_fid=state.main_fid, dom=main_dom, resolve_owner=resolve_owner)
         await _collect_child_oopifs(main_pw, parent, state)
@@ -619,7 +625,7 @@ async def _collect_all_frames(
 
     async def _run_main(cdp: CDPSession) -> tuple[_CollectState, dict[str, dict[int, DomNodeInfo]]]:
         main_status.timed_out = False
-        state = _CollectState(cfg=cfg, new_cdp_session=new_cdp_session, pw_children=_pw_children_by_parent(page))
+        state = _CollectState(cfg=cfg, new_cdp_session=new_cdp_session, pw_children={})
         _, main_dom = await _collect_session_frames(
             cdp,
             state,

@@ -1806,6 +1806,7 @@ async def test_desktop_target_first_call_probes_status_and_respects_false_ttl(
         ("browser_read", "status", {"profile": "chrome"}, "does not support: profile"),
         ("browser_read", "tabs", {"frame": "main"}, "does not support: frame"),
         ("browser_read", "tabs", {"targetId": "1"}, "does not support targetId for action=tabs"),
+        ("browser_read", "snapshot", {"maxChars": -1}, "maxChars must be a non-negative integer"),
         ("browser_control", "open", {"timeoutMs": 1000}, "does not support: timeoutMs"),
         ("browser_control", "open", {}, "targetUrl required for action=open"),
         ("browser_control", "navigate", {"targetUrl": "file:///etc/passwd"}, "URL|scheme|http"),
@@ -2186,6 +2187,24 @@ async def test_dialog_action_resolves_open_dialog_immediately(monkeypatch: pytes
     assert payload["armed"] is False
     assert payload["dialogType"] == "prompt"
     assert "snapshot" in payload
+
+
+@pytest.mark.asyncio
+async def test_host_pdf_during_prompt_fails_the_tool_call(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Host PDF must raise the known refusal instead of returning a successful tool result with no file."""
+    tool = BrowserTools(TEST_RUNTIME_PATHS, output_dir=tmp_path)
+    page = SimpleNamespace(pdf=AsyncMock())
+    tab = _BrowserTabState(target_id="tab-1", page=page)
+    pc.record_active_dialog(tab, SimpleNamespace(type="prompt", message="Continue?", default_value=""))
+    monkeypatch.setattr(tool, "_ensure_profile", AsyncMock(return_value=object()))
+    monkeypatch.setattr(tool, "_resolve_tab", AsyncMock(return_value=(tab.target_id, tab)))
+
+    with pytest.raises(ValueError, match="active JavaScript prompt dialog") as failure:
+        await tool.browser_control(action="pdf", target="host", targetId=tab.target_id)
+
+    assert "may have completed" not in str(failure.value)
+    page.pdf.assert_not_awaited()
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.asyncio

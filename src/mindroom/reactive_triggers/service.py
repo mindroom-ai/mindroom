@@ -35,6 +35,7 @@ from mindroom.reactive_triggers.dispatch import (
 )
 from mindroom.reactive_triggers.github_pr import GitHubPRPoller
 from mindroom.reactive_triggers.matching import (
+    is_human_room_trigger_actor,
     is_reactive_trigger_event_content,
     matches_room_message,
     observed_room_message_denials,
@@ -54,7 +55,9 @@ from mindroom.reactive_triggers.store import ReactiveTriggerStore, ReactiveTrigg
 from mindroom.reactive_triggers.triage import evaluate_triage
 from mindroom.requester_identity import (
     equivalent_requester_ids,
+    is_historical_managed_entity_id,
     is_human_requester_id,
+    is_managed_entity_id,
     is_persisted_managed_entity_id,
     managed_entity_user_ids,
 )
@@ -63,7 +66,7 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     parse_thread_tag_state_key,
 )
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY
+from mindroom.turn_restrictions import ALL_CAPABILITIES, AUTOMATION_WRITE_CAPABILITY
 
 if TYPE_CHECKING:
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -635,6 +638,7 @@ class ReactiveTriggerService:
                 tag_present=tag_present,
                 state_event_id=state_event_id,
                 actor=actor,
+                config=config,
                 now=now,
                 allow_enqueue=is_human_requester_id(rule.owner_user_id, config, self.runtime_paths),
             )
@@ -650,6 +654,7 @@ class ReactiveTriggerService:
         tag_present: bool,
         state_event_id: str | None,
         actor: str | None,
+        config: Config,
         now: float,
         allow_enqueue: bool = True,
     ) -> bool:
@@ -675,7 +680,7 @@ class ReactiveTriggerService:
             )
         )
         event: TriggerEvent | None = None
-        if matches_transition:
+        if matches_transition and actor is not None:
             event = TriggerEvent(
                 source_type="thread_tag",
                 source_id=room_id,
@@ -686,6 +691,12 @@ class ReactiveTriggerService:
                 room_id=room_id,
                 thread_id=thread_root_id,
                 actor=actor,
+                denied_capabilities=(ALL_CAPABILITIES,)
+                if (
+                    is_managed_entity_id(actor, config, self.runtime_paths)
+                    or is_historical_managed_entity_id(actor, config, self.runtime_paths)
+                )
+                else (),
                 data={
                     "room_id": room_id,
                     "thread_id": thread_root_id,
@@ -799,6 +810,7 @@ class ReactiveTriggerService:
                 tag_present=tag_present,
                 state_event_id=state_event_id,
                 actor=actor,
+                config=config,
                 now=reconcile_now,
                 allow_enqueue=allow_enqueue,
             )
@@ -1148,6 +1160,7 @@ class ReactiveTriggerService:
                 msg.content,
                 config=config,
                 runtime_paths=self.runtime_paths,
+                room_id=source_room_id,
             )
             if rule.source.include_bots
             else (),
@@ -1193,7 +1206,7 @@ class ReactiveTriggerService:
         assert isinstance(rule.source, RoomMessageSourceSpec)
         assert bot.client is not None
 
-        sender_is_human = is_human_requester_id(msg.sender, config, self.runtime_paths)
+        sender_is_human = is_human_room_trigger_actor(msg.sender, config, self.runtime_paths, room_id=source_room_id)
         if (
             is_reactive_trigger_event_content(msg.content)
             or not is_human_requester_id(rule.owner_user_id, config, self.runtime_paths)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,9 +15,10 @@ import pytest
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import EXACT_MENTIONS_KEY
-from mindroom.hooks.sender import build_hook_message_sender
+from mindroom.constants import EXACT_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.hooks.sender import send_hook_message
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.provenance import OutboundProvenance, TurnOutput, stamped
 from mindroom.orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.thread_snooze import Snooze, SnoozeUnavailableError
@@ -28,6 +30,7 @@ from mindroom.thread_tags import (
     ThreadTagsState,
 )
 from mindroom.thread_utils import history_mentioned_user_ids
+from mindroom.turn_restrictions import ALL_CAPABILITIES, TurnRestrictions
 from tests.conftest import (
     bind_runtime_paths,
     make_conversation_reader_mock,
@@ -671,6 +674,7 @@ async def test_send_ended_mentions_only_the_snoozer_and_wakes_no_agent(tmp_path:
         trigger_dispatch=False,
         mentions=[PERSON],
         wake_mentioned=False,
+        provenance=TurnOutput(TurnRestrictions(frozenset({ALL_CAPABILITIES}))),
     )
     code.hook_context.send_message.assert_not_awaited()
 
@@ -685,6 +689,7 @@ async def test_send_ended_mentions_only_the_snoozer_and_wakes_no_agent(tmp_path:
         trigger_dispatch=False,
         mentions=[],
         wake_mentioned=False,
+        provenance=TurnOutput(TurnRestrictions(frozenset({ALL_CAPABILITIES}))),
     )
 
 
@@ -754,15 +759,19 @@ async def test_wake_message_is_an_ordinary_text_message(tmp_path: Path) -> None:
         _client: object,
         _room_id: str,
         content: dict[str, Any],
+        *,
+        provenance: OutboundProvenance,
         **_kwargs: object,
     ) -> DeliveredMatrixEvent:
-        sent.append(content)
-        return DeliveredMatrixEvent(event_id="$wake", content_sent=content)
+        wire = stamped(content, provenance)
+        sent.append(wire)
+        return DeliveredMatrixEvent(event_id="$wake", content_sent=wire)
 
     conversation_reader = make_conversation_reader_mock()
     conversation_reader.latest_thread_event_id = AsyncMock(return_value="$latest")
     router = _bot(ROOM)
-    router.hook_context.send_message = build_hook_message_sender(
+    router.hook_context.send_message = partial(
+        send_hook_message,
         MagicMock(),
         config,
         runtime_paths,
@@ -779,6 +788,7 @@ async def test_wake_message_is_an_ordinary_text_message(tmp_path: Path) -> None:
     assert content["m.relates_to"]["rel_type"] == "m.thread"
     assert content["m.relates_to"]["event_id"] == ROOT
     assert content["io.mindroom.wake_mentioned"] is False
+    assert content[TURN_RESTRICTIONS_KEY] == {"denied": [ALL_CAPABILITIES]}
 
 
 @pytest.mark.asyncio
@@ -793,15 +803,19 @@ async def test_wake_message_note_cannot_mention_the_room_or_an_agent(tmp_path: P
         _client: object,
         _room_id: str,
         content: dict[str, Any],
+        *,
+        provenance: OutboundProvenance,
         **_kwargs: object,
     ) -> DeliveredMatrixEvent:
-        sent.append(content)
-        return DeliveredMatrixEvent(event_id="$wake", content_sent=content)
+        wire = stamped(content, provenance)
+        sent.append(wire)
+        return DeliveredMatrixEvent(event_id="$wake", content_sent=wire)
 
     conversation_reader = make_conversation_reader_mock()
     conversation_reader.latest_thread_event_id = AsyncMock(return_value="$latest")
     router = _bot(ROOM)
-    router.hook_context.send_message = build_hook_message_sender(
+    router.hook_context.send_message = partial(
+        send_hook_message,
         MagicMock(),
         config,
         runtime_paths,

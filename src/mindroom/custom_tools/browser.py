@@ -999,6 +999,9 @@ class BrowserTools(Toolkit):
             hint = f" Use browser_control(action={action!r}) instead." if action in _CONTROL_ACTIONS else ""
             msg = f"Unsupported browser_read action: {action}.{hint}"
             raise ValueError(msg)
+        if maxChars is not None and (isinstance(maxChars, bool) or not isinstance(maxChars, int) or maxChars < 0):
+            msg = "Browser parameter maxChars must be a non-negative integer."
+            raise ValueError(msg)
         return await self._dispatch(
             action=action,
             target=target,

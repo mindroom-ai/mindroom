@@ -966,15 +966,18 @@ def test_rich_paste_markdown_html_text_and_clipboard_save_restore(
     def send_paste() -> None:
         seen_during_paste.append(dict(pb.items[0]._data))
 
-    md_text = "# Title\n\nHello **bold** & <script>alert(1)</script> [docs](https://example.org) [bad](javascript:x)\n\n- item 1\n- `code`"
+    md_text = "# Title\n\ncafé — “x” **bold** & <script>alert(1)</script> [docs](https://example.org) [bad](javascript:x)\n\n- item 1\n- `code`"
     macos_paste.paste_with_clipboard(text=md_text, fmt="md", before_paste=guard, send_paste=send_paste)
 
     assert guard_calls == 1
     assert sleeps == [macos_paste.DEFAULT_RESTORE_DELAY_SECONDS]
     assert len(seen_during_paste) == 1
     pasted = seen_during_paste[0]
+    assert list(pasted) == ["public.html", "public.utf8-plain-text"]
     assert pasted["public.utf8-plain-text"].decode() == md_text
     rendered_html = pasted["public.html"].decode()
+    assert rendered_html.startswith('<meta charset="utf-8">')
+    assert "café — “x”" in rendered_html
     assert "<h1>Title</h1>" in rendered_html
     assert "<strong>bold</strong>" in rendered_html
     assert "&lt;script&gt;" in rendered_html
@@ -988,14 +991,15 @@ def test_rich_paste_markdown_html_text_and_clipboard_save_restore(
 
     # HTML format produces clean plain fallback with <script> stripped.
     seen_during_paste.clear()
+    html_text = "<p>Line 1<br>café — “x”</p><script>evil()</script>"
     macos_paste.paste_with_clipboard(
-        text="<p>Line 1<br>Line 2</p><script>evil()</script>",
+        text=html_text,
         fmt="html",
         before_paste=guard,
         send_paste=send_paste,
     )
-    assert seen_during_paste[0]["public.utf8-plain-text"].decode() == "Line 1\nLine 2"
-    assert seen_during_paste[0]["public.html"].decode() == "<p>Line 1<br>Line 2</p><script>evil()</script>"
+    assert seen_during_paste[0]["public.utf8-plain-text"].decode() == "Line 1\ncafé — “x”"
+    assert seen_during_paste[0]["public.html"].decode() == f'<meta charset="utf-8">{html_text}'
 
     # User-modified changeCount safety: if user copies something new during wait, we do NOT overwrite it!
     def user_copies_during_paste() -> None:
@@ -1511,7 +1515,10 @@ def test_clipboard_paste_restores_focus_and_clipboard_around_activation(
     monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_a, **_kw: 7)
     monkeypatch.setattr("mindroom.desktop.accessibility.os_safety.is_macos_screen_locked", lambda: False)
     saved = {"public.utf8-plain-text": b"original clipboard"}
-    payload = {"public.utf8-plain-text": b"**body**", "public.html": b"<p><strong>body</strong></p>"}
+    payload = {
+        "public.utf8-plain-text": b"**body**",
+        "public.html": b'<meta charset="utf-8"><p><strong>body</strong></p>',
+    }
     pb = _FakePasteboard([_FakePasteboardItem(saved)])
     _install_fake_pasteboard(monkeypatch, pb)
     active_during_settle: list[bool] = []
@@ -1653,8 +1660,10 @@ def test_provider_paste_enforces_focus_guard_and_sends_background_cmd_v(
 @pytest.mark.asyncio
 async def test_bridge_executes_batch_with_wait_for_paste_and_select_text_and_reports_partial_timeout(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """DesktopBridge runs click_element + wait_for + select_text + paste in one batch and reports partial wait_for timeouts."""
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     poll_calls = 0
     now = [100.0]
 

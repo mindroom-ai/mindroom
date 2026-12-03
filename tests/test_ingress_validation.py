@@ -46,6 +46,7 @@ from mindroom.dispatch_source import (
 from mindroom.entity_resolution import mindroom_user_id
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.journal_dispatch import _route_as_message
+from mindroom.matrix.state import MatrixState
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
@@ -58,6 +59,7 @@ from mindroom.turns.facts import command_for, is_voice_echo
 from tests.access_schema_support import with_current_room_member_access
 from tests.conftest import bind_runtime_paths, parsed_route, runtime_paths_for, test_runtime_paths
 from tests.identity_helpers import entity_ids
+from tests.matrix_state_helpers import save_matrix_state
 from tests.runtime_fakes import ready_runtime
 
 if TYPE_CHECKING:
@@ -226,6 +228,35 @@ def _validator(tmp_path: Path) -> tuple[IngressValidator, dict[str, MatrixID]]:
         ),
     )
     return validator, ids
+
+
+def test_retired_sender_authenticates_denials_but_not_identity(tmp_path: Path) -> None:
+    """Persisted bots are not trusted relays once removed, but their old policy stamps still apply."""
+    validator, _ = _validator(tmp_path)
+    paths = validator.deps.runtime_paths
+    state = MatrixState.load(paths)
+    state.add_account("agent_retired", "renamed_retired", None, domain="localhost")
+    save_matrix_state(state, paths)
+    room_id = "!room:localhost"
+    sender = "@renamed_retired:localhost"
+    scope = GitHubPRScope("github", "@user:localhost", "general", room_id, "$thread", "1" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    facts = validator.classify_source(
+        sender,
+        {
+            "content": {
+                TURN_RESTRICTIONS_KEY: restrictions.to_dict(),
+                SOURCE_KIND_KEY: HOOK_DISPATCH_SOURCE_KIND,
+                ORIGINAL_SENDER_KEY: scope.requester_id,
+                ACTING_REQUESTER_KEY: scope.requester_id,
+            },
+        },
+        room_id=room_id,
+    )
+    assert facts.origin.restrictions == restrictions.derived()
+    assert facts.run_requester_id == sender
+    assert (facts.sender_entity_name, facts.original_sender, facts.acting_requester_id) == (None, None, None)
+    assert facts.source_kind == "message"
 
 
 def test_only_trusted_ingress_reads_policy_and_binds_a_per_fire_scope_once(tmp_path: Path) -> None:

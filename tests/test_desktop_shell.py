@@ -765,6 +765,7 @@ async def test_cancelling_execute_stops_process_before_delayed_write(tmp_path: P
         "echo ok" + "\u00a0" * 65 + "touch marker",
         "echo ok" + "\u3000" * 65 + "touch marker",
         "echo ok #" + "\u2800" * 65 + "\ntouch marker",
+        "echo ok #" + " " * 64 + "\u200b\ntouch marker",
         "echo ok #" + "\u3164 " * 33 + "\ntouch marker",
         "echo ok" + "\n\u034f" * 3_000 + "\ntouch marker",
         "echo ok #" + "\ufe0f" * 65 + "\ntouch marker",
@@ -781,6 +782,7 @@ async def test_cancelling_execute_stops_process_before_delayed_write(tmp_path: P
         "no-break-spaces",
         "wide-spaces",
         "braille-blanks",
+        "zero-width-space",
         "hangul-fillers",
         "grapheme-joiner-lines",
         "variation-selectors",
@@ -809,9 +811,10 @@ async def test_whitespace_padding_that_could_hide_part_of_a_command_is_refused_b
         "printf one\n\n\nprintf two",
         "python3 - <<'EOF'\nif True:\n" + " " * 63 + "print('deep')\nEOF",
         "printf a" + " " * 64 + "; printf b",
+        "printf a #" + " " * 63 + "\u200b",
         "echo caf\u00e9 \u2764\ufe0f \u0928\u092e\u0938\u094d\u0924\u0947 e" + "\u0301" * 8,
     ],
-    ids=["two-blank-lines", "indentation", "space-run", "accents-emoji-and-devanagari"],
+    ids=["two-blank-lines", "indentation", "space-run", "zero-width-space", "accents-emoji-and-devanagari"],
 )
 @pytest.mark.asyncio
 async def test_ordinary_blank_lines_and_indentation_still_reach_approval(tmp_path: Path, command: str) -> None:
@@ -830,13 +833,15 @@ async def test_ordinary_blank_lines_and_indentation_still_reach_approval(tmp_pat
 async def test_working_directory_existence_is_checked_only_after_approval(tmp_path: Path) -> None:
     """Before local consent the remote caller learns nothing about which directories exist."""
     shell = local_shell()
-    missing = tmp_path / "missing"
-    task = asyncio.create_task(shell.execute(request("pwd", missing)))
-    approval_id = await wait_pending(shell)
-    assert shell.status()["pending"]["cwd"] == str(missing)
-    shell.decide(approval_id, approved=True)
-    with pytest.raises(DesktopShellError, match="existing"):
-        await task
+    prefix = f"{tmp_path}/"
+    for index, missing in enumerate((tmp_path / "missing", Path(prefix + "x" * (4096 - len(prefix))))):
+        task = asyncio.create_task(shell.execute(request("touch marker", missing, request_id=f"missing-{index}")))
+        approval_id = await wait_pending(shell)
+        assert shell.status()["pending"]["cwd"] == str(missing)
+        shell.decide(approval_id, approved=True)
+        with pytest.raises(DesktopShellError, match="existing directory; the command did not run"):
+            await task
+    assert not (tmp_path / "marker").exists()
     for cwd, request_id, error in (
         ("relative/dir", "r2", "absolute"),
         (f"{tmp_path}\x00/x", "r3", "absolute"),

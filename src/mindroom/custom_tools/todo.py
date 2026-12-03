@@ -28,6 +28,7 @@ from mindroom.custom_tools.todo_state import (
     read_json,
     state_root,
     todo_item,
+    todo_turn_restrictions,
     todos_path,
 )
 from mindroom.custom_tools.todo_template_render import render_trusted_template, render_workspace_template
@@ -40,6 +41,7 @@ from mindroom.path_confinement import (
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.skills import workspace_entry_names
+from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -236,6 +238,15 @@ def _ensure_thread_state(data: dict[str, Any], room_id: str, thread_id: str) -> 
         data["created_at"] = now
         data["updated_at"] = now
         data["items"] = []
+
+
+def _record_mutation(data: dict[str, Any], now: str) -> None:
+    data["updated_at"] = now
+    restrictions = _runtime_context().turn_restrictions
+    if restrictions.is_restricted:
+        data["turn_restrictions"] = TurnRestrictions.combine(
+            (todo_turn_restrictions(data), restrictions.derived()),
+        ).to_dict()
 
 
 def _dependency_ids(depends_on: str) -> list[str]:
@@ -890,7 +901,7 @@ class TodoTools(Toolkit):
                 )
                 data["items"].append(item)
                 created.append(item)
-            data["updated_at"] = now
+            _record_mutation(data, now)
             return created
 
         created = locked_update_json(path, create_plan)
@@ -957,7 +968,7 @@ class TodoTools(Toolkit):
                 status=status,
             )
             data["items"].append(item)
-            data["updated_at"] = now
+            _record_mutation(data, now)
             return item
 
         if dep_ids and not path.exists():
@@ -1105,7 +1116,7 @@ class TodoTools(Toolkit):
             item.update(fields, requester_id=requester_id, updated_at=now)
             if status_changed:
                 item["completed_at"] = now if status == "done" else None
-            data["updated_at"] = now
+            _record_mutation(data, now)
             unblocked_message = ""
             if status_changed and status in TERMINAL_STATUSES:
                 unblocked = _newly_unblocked(data["items"], todo_id)
@@ -1181,7 +1192,7 @@ class TodoTools(Toolkit):
                 for new_id, template_todo, assignee in zip(new_ids, rendered_template["todos"], assignees, strict=True)
             ]
             data["items"].extend(created)
-            data["updated_at"] = now
+            _record_mutation(data, now)
             return created
 
         created_items = locked_update_json(path, apply_template)

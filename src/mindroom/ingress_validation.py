@@ -38,6 +38,7 @@ from mindroom.matrix.guarded_rooms import guarded_room
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.requester_identity import (
     is_access_checked_requester_id,
+    is_historical_managed_entity_id,
     is_human_requester_id,
     resolve_human_requester_alias,
 )
@@ -47,6 +48,7 @@ from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import (
     UNATTENDED_TURN_RESTRICTIONS,
     TurnRestrictions,
+    authenticated_content_denials,
     turn_restrictions_from_trusted_content,
 )
 from mindroom.turns.facts import IngressFacts
@@ -205,7 +207,17 @@ class IngressValidator:
             if is_automation_source_kind(resolved_source_kind)
             else automation_origin_from_content(trusted_content)
         )
-        restrictions = _trusted_turn_restrictions(trusted_content, source_dict, event_id=event_id)
+        if sender_entity_name is not None:
+            restrictions = _trusted_turn_restrictions(trusted_content, source_dict, event_id=event_id)
+        else:
+            restrictions = authenticated_content_denials(
+                sender,
+                content,
+                lambda user_id: (
+                    (contact is not None and contact.remote_agent_id == user_id)
+                    or is_historical_managed_entity_id(user_id, self.deps.runtime.config, self.deps.runtime_paths)
+                ),
+            )
         if automation_origin is not None:
             restrictions = TurnRestrictions.combine((restrictions, UNATTENDED_TURN_RESTRICTIONS))
         return IngressFacts(

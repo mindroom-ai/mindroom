@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime  # noqa: TC003 - pydantic resolves the field type at runtime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, model_validator
 
 from mindroom.constants import tracking_dir
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
+from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, parse_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -90,6 +91,13 @@ class ContactRecord(BaseModel):
     # Coverage: tests/contacts/test_store.py::test_a_record_written_before_dates_reads_them_unset
     requested_at: datetime | None = None
     decided_at: datetime | None = None
+    turn_restrictions: Annotated[
+        TurnRestrictions,
+        BeforeValidator(
+            lambda raw: (raw if isinstance(raw, TurnRestrictions) else parse_turn_restrictions(raw)).derived(),
+        ),
+        PlainSerializer(TurnRestrictions.to_dict),
+    ] = Field(default=UNRESTRICTED, exclude_if=lambda policy: not policy.is_restricted)
 
     @model_validator(mode="after")
     def asked_here_unless_remote(self) -> ContactRecord:
