@@ -66,7 +66,7 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     parse_thread_tag_state_key,
 )
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.reactive_triggers.models import TriggerHealthNoticeRecord
     from mindroom.thread_tags import TagRemovalCallback
+    from mindroom.turn_restrictions import TurnRestrictions
 
 logger = get_logger(__name__)
 
@@ -94,7 +95,6 @@ _ROOM_MEMBER_CACHE_TTL_SECONDS = 30.0
 _MAX_MESSAGES_PER_POLL = 50
 _MAX_FIRINGS_PER_DRAIN = 50
 _MAX_OBSERVED_STATE_EVENTS = 2048
-_UNKNOWN_TAG_REMOVAL_DENIALS = (AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY)
 _STORE_PERSIST_ERRORS = (ReactiveTriggerStoreError, sqlite3.Error)
 
 _MessageDecision = Literal["allow", "skip", "hold"]
@@ -663,7 +663,7 @@ class ReactiveTriggerService:
         restrictions: TurnRestrictions,
     ) -> AsyncIterator[TagRemovalCallback | None]:
         """Keep sync and restore from processing a tombstone before its receipt is persisted."""
-        if self._store is None:
+        if self._store is None or not self.config_provider().triggers.is_reactive_active:
             yield None
             return
         async with self._tag_observe_lock(room_id):
@@ -675,10 +675,10 @@ class ReactiveTriggerService:
         actor: str | None,
         config: Config,
     ) -> tuple[str, ...] | None:
-        """Return denials, or None when an unreceipted managed removal must only reconcile state."""
-        # During offline restore the tag may be absent without a tombstone. Do not assume a human removed it.
+        """Return removal denials, or None when the observation may only reconcile state."""
+        # A snapshot can omit the tombstone, leaving no sender to authenticate.
         if actor is None:
-            return _UNKNOWN_TAG_REMOVAL_DENIALS
+            return None
         if not is_historical_managed_entity_id(actor, config, self.runtime_paths):
             return ()
         assert self._store is not None

@@ -21,10 +21,11 @@ from mindroom.hooks import (
     HookContext,
     HookRoomStatePutter,
     HookRoomStateQuerier,
+    build_hook_matrix_admin,
     build_hook_room_state_putter,
     build_hook_room_state_querier,
 )
-from mindroom.hooks.state import _put_hook_room_state, _query_hook_room_state
+from mindroom.hooks.state import _put_hook_room_state, _query_hook_room_state, chain_hook_room_state_putters
 from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
 from mindroom.logging_config import get_logger
 from mindroom.reactive_triggers.service import ReactiveTriggerService
@@ -402,9 +403,11 @@ async def test_hook_context_put_room_state_delegates_to_putter(tmp_path: object)
 
 
 @pytest.mark.asyncio
-async def test_restricted_hook_tag_and_schedule_writes(tmp_path: Path) -> None:
-    """Tag additions and removals retain custom denials; the hook cannot write schedule state."""
+@pytest.mark.parametrize("surface", ["method", "putter", "admin"])
+async def test_restricted_hook_tag_and_schedule_writes(tmp_path: Path, surface: str) -> None:
+    """Direct hook capabilities and the method enforce the same policy, including on fallback."""
     config = _config(tmp_path)
+    config.triggers.reactive_enabled = True
     paths = runtime_paths_for(config)
     store = ReactiveTriggerStore(paths)
     service = ReactiveTriggerService(
@@ -418,20 +421,34 @@ async def test_restricted_hook_tag_and_schedule_writes(tmp_path: Path) -> None:
     state_key = json.dumps([thread_id, "resolved"])
     client = AsyncMock(spec=nio.AsyncClient)
     client.room_put_state.return_value = nio.RoomPutStateResponse("$removed", room_id)
+    fallback = build_hook_room_state_putter(client, tag_removal_tracker=service)
+    primary_client = AsyncMock(spec=nio.AsyncClient)
+    primary_client.room_put_state.return_value = nio.RoomPutStateError(message="not joined")
+    primary = build_hook_room_state_putter(primary_client, tag_removal_tracker=service)
     ctx = replace(
-        _hook_context(tmp_path, room_state_putter=build_hook_room_state_putter(client, tag_removal_tracker=service)),
+        _hook_context(tmp_path, room_state_putter=chain_hook_room_state_putters(primary, fallback)),
+        matrix_admin=build_hook_matrix_admin(client, paths, config=config, tag_removal_tracker=service),
         _turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, "plugin:write"})),
     )
-    assert not await ctx.put_room_state(room_id, SCHEDULED_TASK_EVENT_TYPE, "task", {"enabled": True})
+    if surface == "admin":
+        assert ctx.matrix_admin is not None
+        put = ctx.matrix_admin.put_room_state
+    elif surface == "putter":
+        assert ctx.room_state_putter is not None
+        put = ctx.room_state_putter
+    else:
+        put = ctx.put_room_state
+    assert not await put(room_id, SCHEDULED_TASK_EVENT_TYPE, "task", {"enabled": True})
     client.room_put_state.assert_not_awaited()
+    primary_client.room_put_state.assert_not_awaited()
 
     content = {"set_by": "@person:localhost", TURN_RESTRICTIONS_KEY: None}
-    assert await ctx.put_room_state(room_id, THREAD_TAGS_EVENT_TYPE, state_key, content)
+    assert await put(room_id, THREAD_TAGS_EVENT_TYPE, state_key, content)
     assert client.room_put_state.await_args.args[2][TURN_RESTRICTIONS_KEY] == {
         "denied": [AUTOMATION_WRITE_CAPABILITY, "plugin:write", SLACK_WRITE_CAPABILITY],
     }
     assert content[TURN_RESTRICTIONS_KEY] is None
 
-    assert await ctx.put_room_state(room_id, THREAD_TAGS_EVENT_TYPE, state_key, {})
+    assert await put(room_id, THREAD_TAGS_EVENT_TYPE, state_key, {})
     assert client.room_put_state.await_args.kwargs["content"] == {}
     assert store.get_tag_removal_denials("$removed") == (AUTOMATION_WRITE_CAPABILITY, "plugin:write")

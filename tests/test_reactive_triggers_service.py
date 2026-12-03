@@ -691,11 +691,18 @@ async def test_watch_thread_relay_keeps_authenticated_denials(
                 bots=lambda: {"research": bot},
                 memberships=AgentReplyMembershipIndex(),
             )
-        events = [_member_state_source()]
-        if present or authorship != "unknown":
-            events.append(source)
-        bot.client.room_get_state = AsyncMock(return_value=nio.RoomGetStateResponse(events, _ROOM_A))
+        bot.client.room_get_state = AsyncMock(
+            return_value=nio.RoomGetStateResponse([_member_state_source(), source], _ROOM_A),
+        )
         await service.restore_room(bot, _ROOM_A)
+
+    if not present and authorship == "unknown":
+        checkpoint = store.get_thread_checkpoint(rule.trigger_id)
+        assert checkpoint is not None
+        assert checkpoint.tag_present is False
+        assert checkpoint.state_event_id == "$changed"
+        assert not store.list_firings(trigger_id=rule.trigger_id)
+        return
 
     expected: tuple[str, ...] = ()
     if (present and authorship in {"managed", "retired"}) or (mode, authorship) in {
@@ -704,8 +711,6 @@ async def test_watch_thread_relay_keeps_authenticated_denials(
         ("restore", "retired"),
     }:
         expected = (AUTOMATION_WRITE_CAPABILITY,)
-    elif not present and authorship == "unknown":
-        expected = (AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY)
     [firing] = store.list_due_firings()
     assert firing.event.denied_capabilities == expected
     sent = _build_dispatch_content(
@@ -765,6 +770,32 @@ async def test_unreceipted_managed_removal_reconciles_without_firing(
     assert not checkpoint.tag_present
     assert checkpoint.state_event_id == ("$removed" if has_event_id else None)
     assert not store.list_firings(trigger_id=rule.trigger_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("enabled", "reactive_enabled"),
+    [(False, True), (True, False)],
+    ids=["triggers-disabled", "reactive-disabled"],
+)
+async def test_track_tag_removal_skips_inactive_reactive_triggers(
+    tmp_path: Path,
+    *,
+    enabled: bool,
+    reactive_enabled: bool,
+) -> None:
+    """A configured store does not enable tag removal receipts when reactive triggers are inactive."""
+    config, paths = _make_config(tmp_path, enabled=enabled, reactive_enabled=reactive_enabled)
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: config,
+        bots=dict,
+        memberships=AgentReplyMembershipIndex(),
+        store=ReactiveTriggerStore(paths),
+    )
+
+    async with service.track_tag_removal(_ROOM_A, TurnRestrictions()) as on_removed:
+        assert on_removed is None
 
 
 @pytest.mark.asyncio
@@ -1874,7 +1905,7 @@ async def test_orchestrator_bot_and_external_trigger_runtime_wiring(tmp_path: Pa
 
 @pytest.mark.asyncio
 async def test_restore_room_reconciles_offline_removal_and_retries_unreadable_state(tmp_path: Path) -> None:
-    """restore_room catches offline removals (absent state) and schedules retry when room_get_state fails."""
+    """Restore fires on a human tombstone and schedules retry when room state is unreadable."""
     config, runtime_paths = _make_config(tmp_path)
     store = ReactiveTriggerStore(runtime_paths)
     bot = _make_fake_bot()
@@ -1899,18 +1930,52 @@ async def test_restore_room_reconciles_offline_removal_and_retries_unreadable_st
     await service.stop()
     assert service._restore_retries == {}
 
-    # Next call succeeds with empty state (tag removed offline) -> fires once
+    # Next call sees the human-authored tombstone for the offline removal.
+    tombstone = _tag_state_source(present=False, sender=_OWNER, event_id="$removed")
     bot.client.room_get_state = AsyncMock(
-        return_value=nio.RoomGetStateResponse([_member_state_source(_OWNER)], _ROOM_A),
+        return_value=nio.RoomGetStateResponse([_member_state_source(_OWNER), tombstone], _ROOM_A),
     )
     await service.restore_room(bot, _ROOM_A)
     due = store.list_due_firings()
     assert len(due) == 1
     assert due[0].trigger_id == "tr_offline_rem"
+    assert due[0].dedupe_key == "$removed"
     assert due[0].event.kind == "thread_tag.removed"
+    assert due[0].event.actor == _OWNER
+    assert due[0].event.denied_capabilities == ()
     cp = store.get_thread_checkpoint("tr_offline_rem")
     assert cp is not None
     assert cp.tag_present is False
+    assert cp.state_event_id == "$removed"
+
+
+@pytest.mark.asyncio
+async def test_restore_room_reconciles_absent_tag_without_firing(tmp_path: Path) -> None:
+    """A missing tag state key clears the checkpoint without attributing or firing a removal."""
+    config, paths = _make_config(tmp_path)
+    store = ReactiveTriggerStore(paths)
+    bot = _make_fake_bot()
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": bot},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    rule = _thread_tag_rule(transition="removed")
+    store.create_trigger(
+        rule,
+        initial_checkpoint=ThreadCheckpoint(tag_present=True, state_event_id="$was_present", updated_at=time.time()),
+    )
+    bot.client.room_get_state = AsyncMock(return_value=nio.RoomGetStateResponse([_member_state_source()], _ROOM_A))
+
+    await service.restore_room(bot, _ROOM_A)
+
+    checkpoint = store.get_thread_checkpoint(rule.trigger_id)
+    assert checkpoint is not None
+    assert checkpoint.tag_present is False
+    assert checkpoint.state_event_id is None
+    assert not store.list_firings(trigger_id=rule.trigger_id)
 
 
 @pytest.mark.asyncio

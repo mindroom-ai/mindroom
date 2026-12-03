@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
-from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.constants import THREAD_TAGS_EVENT_TYPE
-from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions
+from mindroom.constants import SCHEDULED_TASK_EVENT_TYPE, THREAD_TAGS_EVENT_TYPE, TURN_RESTRICTIONS_KEY
+from mindroom.logging_config import get_logger
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    UNRESTRICTED,
+    TurnRestrictions,
+    parse_present_turn_restrictions,
+    turn_restrictions_extra_content,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+    from typing import Protocol
+
     import nio
 
     from mindroom.thread_tags import TagRemovalTracker
@@ -17,10 +27,75 @@ if TYPE_CHECKING:
     from .types import HookRoomStatePutter, HookRoomStateQuerier
 
 
-_hook_tag_removal_restrictions: ContextVar[TurnRestrictions] = ContextVar(
-    "hook_tag_removal_restrictions",
-    default=UNRESTRICTED,
-)
+logger = get_logger(__name__)
+
+
+if TYPE_CHECKING:
+
+    class HookRoomStateTransport(Protocol):
+        """Internal state writer that receives the policy for an empty tag tombstone separately."""
+
+        def __call__(
+            self,
+            room_id: str,
+            event_type: str,
+            state_key: str,
+            content: dict[str, Any],
+            /,
+            *,
+            turn_restrictions: TurnRestrictions,
+        ) -> Awaitable[bool]:
+            """Write authorized state, receipting any managed removal."""
+            ...
+
+
+@dataclass(frozen=True, slots=True)
+class BoundHookRoomStatePutter:
+    """Expose the plugin putter signature over a policy-aware room state transport."""
+
+    transport: HookRoomStateTransport
+    restrictions: TurnRestrictions = UNRESTRICTED
+
+    async def __call__(self, room_id: str, event_type: str, state_key: str, content: dict[str, Any]) -> bool:
+        """Write one state event without widening the authority of the calling turn."""
+        if event_type == SCHEDULED_TASK_EVENT_TYPE and self.restrictions.denies(AUTOMATION_WRITE_CAPABILITY):
+            logger.warning("Restricted hook cannot write scheduled task state", room_id=room_id)
+            return False
+        if event_type == THREAD_TAGS_EVENT_TYPE and content:
+            supplied = parse_present_turn_restrictions(content, derived=True)
+            content = dict(content)
+            content.pop(TURN_RESTRICTIONS_KEY, None)
+            content.update(
+                turn_restrictions_extra_content(
+                    TurnRestrictions.combine((self.restrictions, supplied)),
+                    derived=True,
+                ),
+            )
+        return await self.transport(room_id, event_type, state_key, content, turn_restrictions=self.restrictions)
+
+
+def bind_hook_room_state_putter(
+    putter: HookRoomStatePutter,
+    restrictions: TurnRestrictions,
+) -> BoundHookRoomStatePutter:
+    """Bind derived denials without relaxing any restrictions already held by the putter."""
+    restrictions = restrictions.derived()
+    if isinstance(putter, BoundHookRoomStatePutter):
+        combined = TurnRestrictions.combine((putter.restrictions, restrictions))
+        return putter if combined == putter.restrictions else replace(putter, restrictions=combined)
+
+    async def write(
+        room_id: str,
+        event_type: str,
+        state_key: str,
+        content: dict[str, Any],
+        *,
+        turn_restrictions: TurnRestrictions,  # noqa: ARG001
+    ) -> bool:
+        # Only MindRoom's Matrix adapters can associate a receipt with an actual Matrix event ID.
+        return await putter(room_id, event_type, state_key, content)
+
+    return BoundHookRoomStatePutter(write, restrictions)
 
 
 async def _query_hook_room_state(
@@ -69,6 +144,8 @@ async def _put_hook_room_state(
     content: dict[str, Any],
     *,
     tag_removal_tracker: TagRemovalTracker | None = None,
+    turn_restrictions: TurnRestrictions = UNRESTRICTED,
+    require_success_response: bool = False,
 ) -> bool:
     """Write Matrix room state with hook adapter semantics."""
     import nio  # noqa: PLC0415
@@ -81,18 +158,24 @@ async def _put_hook_room_state(
             room_id,
             state_key,
             tag_removal_tracker=tag_removal_tracker,
-            turn_restrictions=_hook_tag_removal_restrictions.get(),
+            turn_restrictions=turn_restrictions,
         )
     else:
         resp = await client.room_put_state(room_id, event_type, content, state_key=state_key)
-    return not isinstance(resp, nio.RoomPutStateError)
+    return (
+        isinstance(resp, nio.RoomPutStateResponse)
+        if require_success_response
+        else not isinstance(resp, nio.RoomPutStateError)
+    )
 
 
 def build_hook_room_state_putter(
     client: nio.AsyncClient,
     *,
     tag_removal_tracker: TagRemovalTracker | None = None,
-) -> HookRoomStatePutter:
+    turn_restrictions: TurnRestrictions = UNRESTRICTED,
+    require_success_response: bool = False,
+) -> BoundHookRoomStatePutter:
     """Return a putter bound to one Matrix client.
 
     The returned adapter writes a single room state event via the Matrix
@@ -100,7 +183,15 @@ def build_hook_room_state_putter(
     response. Transport exceptions from the client propagate to the
     caller.
     """
-    return cast("HookRoomStatePutter", partial(_put_hook_room_state, client, tag_removal_tracker=tag_removal_tracker))
+    return BoundHookRoomStatePutter(
+        partial(
+            _put_hook_room_state,
+            client,
+            tag_removal_tracker=tag_removal_tracker,
+            require_success_response=require_success_response,
+        ),
+        turn_restrictions.derived(),
+    )
 
 
 def chain_hook_room_state_queriers(
@@ -136,9 +227,16 @@ def chain_hook_room_state_putters(
     if primary is None:
         return fallback
 
-    async def _put(room_id: str, event_type: str, state_key: str, content: dict[str, Any]) -> bool:
-        if await primary(room_id, event_type, state_key, content):
+    async def _put(
+        room_id: str,
+        event_type: str,
+        state_key: str,
+        content: dict[str, Any],
+        *,
+        turn_restrictions: TurnRestrictions,
+    ) -> bool:
+        if await bind_hook_room_state_putter(primary, turn_restrictions)(room_id, event_type, state_key, content):
             return True
-        return await fallback(room_id, event_type, state_key, content)
+        return await bind_hook_room_state_putter(fallback, turn_restrictions)(room_id, event_type, state_key, content)
 
-    return _put
+    return BoundHookRoomStatePutter(_put)

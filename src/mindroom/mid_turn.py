@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, TypeGuard
 from mindroom.attachments.storage import mentions_attachments
 from mindroom.constants import MID_TURN_MODE_KEY
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
+from mindroom.judgment.observation import bind_judgment_input_restrictions
 from mindroom.judgment.state import (
     MAX_REQUEST_BYTES,
     JudgmentMessage,
@@ -22,7 +23,7 @@ from mindroom.judgment.state import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.events import body_with_tool_tags
-from mindroom.turn_restrictions import UNRESTRICTED
+from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -30,7 +31,6 @@ if TYPE_CHECKING:
     from mindroom.hooks import MessageEnvelope
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.tool_system.events import ToolTraceEntry
-    from mindroom.turn_restrictions import TurnRestrictions
 
 logger = get_logger(__name__)
 
@@ -166,6 +166,8 @@ class MidTurnGate:
     on_defer: Callable[[str, TurnRestrictions], Awaitable[None]] | None = None
     # Receives the messages, as the judge read them, the reply wraps up for.
     on_stop: Callable[[tuple[QueuedMessage, ...]], None] | None = None
+    # The active reply may acquire a retained span after its gate is created.
+    active_turn_restrictions: Callable[[], TurnRestrictions] | None = field(default=None, kw_only=True)
     _acknowledged: set[str] = field(default_factory=set)
     _checked: tuple[QueuedMessage, ...] | None = None
     _outcome: MidTurnOutcome = MidTurnOutcome.PAUSE
@@ -239,8 +241,14 @@ class MidTurnGate:
             else:
                 reason = request.incomplete_reason
                 if request.complete:
+                    active = self.active_turn_restrictions() if self.active_turn_restrictions is not None else None
+                    # A complete request reads this whole snapshot, not later arrivals or messages set to Queue.
+                    restrictions = TurnRestrictions.combine(
+                        (active, *(message.turn_restrictions.derived() for message in pending)),
+                    )
                     try:
-                        verdict = await self.evaluate(request)
+                        with bind_judgment_input_restrictions(restrictions):
+                            verdict = await self.evaluate(request)
                     except Exception:
                         # Logged without the exception, whose SDK message can contain private inputs.
                         reason = "judge_error"

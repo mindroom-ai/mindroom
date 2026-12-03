@@ -142,6 +142,12 @@ class ToolRuntimeContext:
     # while remaining an init field so ``replace(...)`` views (e.g. ``tool_runtime_model_context``) share the same set.
     _resolved_thread_ids: set[str] = field(default_factory=set, kw_only=True, repr=False, compare=False)
 
+    def __post_init__(self) -> None:
+        """Bind Matrix hook capabilities on new contexts and when a turn tightens policy via replace()."""
+        hooks = self.hooks.with_turn_restrictions(self.turn_restrictions)
+        if hooks is not self.hooks:
+            object.__setattr__(self, "hooks", hooks)
+
     @property
     def current_config(self) -> Config:
         """Return the managed runtime's current config or this detached snapshot."""

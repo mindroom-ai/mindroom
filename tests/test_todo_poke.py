@@ -33,6 +33,7 @@ from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
     SLACK_WRITE_CAPABILITY,
+    UNRESTRICTED,
     GitHubPRScope,
     TurnRestrictions,
 )
@@ -1014,10 +1015,11 @@ async def test_fingerprint_includes_hidden_items_and_cooldown_precedes_repoke(tm
 @pytest.mark.asyncio
 async def test_existing_poke_fingerprint_still_matches_until_actionable_denials_change(tmp_path: Path) -> None:
     """Policy-only changes to actionable items repoke, preserving pre-policy dedup for unrestricted work."""
+    waiting = _item("waiting", status="waiting", updated_at=_NOW - timedelta(hours=2))
     items = [
         _item("first"),
         _item("second"),
-        {**_item("waiting", status="waiting"), "turn_restrictions": {"denied": ["unrelated:write"]}},
+        {**waiting, "turn_restrictions": {"denied": ["unrelated:write"]}},
     ]
     _write_thread(tmp_path, "scope", items=items)
     old_hash = "2317b80a9b36dc60ce25fa5495142560998745ec98686420847438ababb6be03"
@@ -1057,6 +1059,105 @@ async def test_existing_poke_fingerprint_still_matches_until_actionable_denials_
     _write_thread(tmp_path, "scope", items=items)
     assert await scan_todo_pokes(policy, deps) == 1
     assert sender.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_finishing_one_todo_repokes_remaining_unrestricted_work(tmp_path: Path) -> None:
+    """Removing A changes the actionable fingerprint; old unrelated denials do not apply to B."""
+    a = _item("a")
+    finished = _item("finished", status="done")
+    finished["turn_restrictions"] = {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+    items = [a, _item("b"), finished]
+    _write_thread(tmp_path, "scope", items=items)
+    now = _NOW
+    deps, _, _ = _deps(tmp_path, clock=lambda: now)
+    sender = AsyncMock(side_effect=["$first", "$second"])
+    deps = replace(deps, sender=sender)
+    policy = TodoPokePolicy(quiet_seconds=0)
+
+    assert await scan_todo_pokes(policy, deps) == 1
+    assert {item["id"] for item in sender.await_args.args[-2]["items"]} == {"a", "b"}
+    assert sender.await_args.args[-1] == UNRESTRICTED
+
+    now += timedelta(seconds=policy.cooldown_seconds)
+    a.update(status="done", updated_at=now.isoformat())
+    _write_thread(tmp_path, "scope", items=items)
+    assert await scan_todo_pokes(policy, deps) == 1
+    assert [item["id"] for item in sender.await_args.args[-2]["items"]] == ["b"]
+    assert sender.await_args.args[-1] == UNRESTRICTED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "transition",
+    [
+        pytest.param({"status": "done"}, id="done"),
+        pytest.param({"status": "waiting"}, id="waiting"),
+        pytest.param({"assigned_agent": "reviewer"}, id="reassigned"),
+    ],
+)
+async def test_todo_leaving_scope_repokes_with_derived_denials_without_new_human_message(
+    tmp_path: Path,
+    transition: dict[str, str],
+) -> None:
+    """Recent thread changes add denials for automatic follow-ups without replacing scope denials."""
+    a_restrictions = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    b_restrictions = TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        GitHubPRScope("watch", _AGENT_REQUESTER, "code", "!room:localhost", "$thread", "0" * 64),
+    )
+    a = {**_item("a"), "turn_restrictions": a_restrictions.to_dict()}
+    b = {**_item("b"), "turn_restrictions": b_restrictions.to_dict()}
+    _write_thread(tmp_path, "scope", items=[a, b])
+    now = _NOW
+    deps, _, _ = _deps(tmp_path, clock=lambda: now, idle_check=lambda agent: agent == "code")
+    sender = AsyncMock(side_effect=["$first", "$second", "$third"])
+    activity = AsyncMock(return_value=ThreadHumanActivity(None))
+    deps = replace(deps, sender=sender, thread_activity_query=activity)
+    policy = TodoPokePolicy(quiet_seconds=0)
+    expected = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
+
+    assert await scan_todo_pokes(policy, deps) == 1
+    assert {item["id"] for item in sender.await_args.args[-2]["items"]} == {"a", "b"}
+    assert sender.await_args.args[-1] == expected
+
+    # A change at the same instant as the successful poke is inside the historical window.
+    b.update(transition, updated_at=now.isoformat())
+    _write_thread(tmp_path, "scope", items=[a, b])
+    now += timedelta(seconds=policy.cooldown_seconds)
+    assert await scan_todo_pokes(policy, deps) == 1
+    assert [item["id"] for item in sender.await_args.args[-2]["items"]] == ["a"]
+    assert sender.await_args.args[-1] == expected
+
+    # Keep B inside the new delivery window so only the human reply clears B's added denials.
+    b["updated_at"] = (now + timedelta(seconds=1)).isoformat()
+    _write_thread(tmp_path, "scope", items=[a, b])
+    human_cursor = (int((now + timedelta(seconds=2)).timestamp() * 1000), "$human")
+    activity.return_value = ThreadHumanActivity(human_cursor)
+    now += timedelta(seconds=policy.cooldown_seconds)
+    assert await scan_todo_pokes(policy, deps) == 1
+    assert [item["id"] for item in sender.await_args.args[-2]["items"]] == ["a"]
+    assert sender.await_args.args[-1] == a_restrictions
+
+
+@pytest.mark.asyncio
+async def test_reblocking_then_unblocking_repokes_each_actionable_set(tmp_path: Path) -> None:
+    """A dependency can change the actionable set twice without editing either assigned todo."""
+    prerequisite = _item("prerequisite", assigned_agent="")
+    items = [_item("a"), _item("b", depends_on=["prerequisite"]), prerequisite]
+    now = _NOW
+    metadata: list[dict[str, Any]] = []
+    deps, _, _ = _deps(tmp_path, clock=lambda: now, sent_metadata=metadata)
+    policy = TodoPokePolicy(quiet_seconds=0)
+
+    for status, actionable in [("done", {"a", "b"}), ("open", {"a"}), ("done", {"a", "b"})]:
+        prerequisite.update(status=status, updated_at=now.isoformat())
+        _write_thread(tmp_path, "scope", items=items)
+        assert await scan_todo_pokes(policy, deps) == 1
+        assert {item["id"] for item in metadata[-1]["items"]} == actionable
+        now += timedelta(seconds=policy.cooldown_seconds)
+
+    assert await scan_todo_pokes(policy, deps) == 0
 
 
 def test_present_null_todo_restrictions_fail_closed() -> None:
@@ -1253,8 +1354,6 @@ async def test_cursor_ignores_hydrated_history_and_redacted_messages(tmp_path: P
         pytest.param("last_poked_at", float("inf"), id="timestamp-infinity"),
         pytest.param("last_poked_at", True, id="timestamp-bool"),
         pytest.param("last_fingerprint", True, id="fingerprint-bool"),
-        pytest.param("last_actionable_fingerprints", "bad", id="item-fingerprints-shape"),
-        pytest.param("last_actionable_fingerprints", [True], id="item-fingerprint-bool"),
         pytest.param("last_delivered_at", False, id="delivery-time-bool"),
         pytest.param("last_poke_event_id", 123, id="poke-id-integer"),
         pytest.param("last_human_cursor", "bad", id="cursor-shape"),
@@ -1387,7 +1486,6 @@ async def test_first_failed_send_retries_after_cooldown(tmp_path: Path) -> None:
     assert len(sent) == 1
     record = next(iter(json.loads(poke_state_path.read_text(encoding="utf-8"))["scopes"].values()))
     assert record["last_fingerprint"] == ""
-    assert record["last_actionable_fingerprints"] == []
 
     assert await scan_todo_pokes(policy, deps) == 0
     assert len(sent) == 1
@@ -1415,7 +1513,6 @@ async def test_failed_attempt_preserves_delivered_fingerprint_lineage(tmp_path: 
     assert await scan_todo_pokes(policy, deps) == 1
     delivered = next(iter(json.loads(state_path.read_bytes())["scopes"].values()))
     assert delivered["last_human_cursor"] == list(first_human)
-    assert len(delivered["last_actionable_fingerprints"]) == 1
     now += timedelta(hours=1)
     new_human = (int(now.timestamp() * 1000), "$human-2")
     activity_query.return_value = ThreadHumanActivity(new_human)
@@ -1835,9 +1932,7 @@ async def test_legacy_poke_adopts_current_work_and_keeps_delivery_boundary(
     assert await scan_todo_pokes(policy, deps) == 1
     scopes = json.loads(state_path.read_bytes())["scopes"]
     assert list(scopes) == [key]
-    delivered = scopes[key]
-    assert len(delivered.pop("last_actionable_fingerprints")) == 1
-    assert delivered == {
+    assert scopes[key] == {
         "last_poked_at": deps.clock().timestamp(),
         "last_delivered_at": deps.clock().timestamp(),
         "last_fingerprint": upgraded["last_fingerprint"],
@@ -1912,7 +2007,6 @@ async def test_legacy_poke_leaves_newer_actionable_work_eligible(tmp_path: Path)
     assert failed["last_poked_at"] == now.timestamp()
     assert failed["last_delivered_at"] == legacy["last_poked_at"]
     assert failed["last_fingerprint"] == legacy["last_fingerprint"]
-    assert "last_actionable_fingerprints" not in failed
     assert not remembered_pokes[key].is_legacy
 
     assert await scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 0
@@ -1929,7 +2023,7 @@ async def test_legacy_poke_leaves_newer_actionable_work_eligible(tmp_path: Path)
 
 @pytest.mark.asyncio
 async def test_legacy_poke_leaves_newly_unblocked_work_eligible(tmp_path: Path) -> None:
-    """Finishing the work in the old poke exposes its dependent even if the dependent itself was not edited."""
+    """Finishing an old poke's prerequisite exposes its dependent and carries the prerequisite's denials."""
     prerequisite = _item("prerequisite")
     dependent = _item("dependent", depends_on=["prerequisite"])
     _write_thread(tmp_path, "scope", items=[prerequisite, dependent])
@@ -1940,10 +2034,13 @@ async def test_legacy_poke_leaves_newly_unblocked_work_eligible(tmp_path: Path) 
         encoding="utf-8",
     )
     now = _NOW + timedelta(minutes=5)
-    prerequisite.update(status="done", updated_at=now.isoformat())
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    prerequisite.update(status="done", updated_at=now.isoformat(), turn_restrictions=restrictions.to_dict())
     _write_thread(tmp_path, "scope", items=[prerequisite, dependent])
     deps, _, sent = _deps(tmp_path, clock=lambda: now)
+    sender = AsyncMock(wraps=deps.sender)
 
-    assert await scan_todo_pokes(TodoPokePolicy(), deps) == 1
+    assert await scan_todo_pokes(TodoPokePolicy(), replace(deps, sender=sender)) == 1
     assert "`dependent`" in sent[0][1]
     assert "`prerequisite`" not in sent[0][1]
+    assert sender.await_args.args[-1] == restrictions

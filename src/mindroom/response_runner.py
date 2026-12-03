@@ -297,6 +297,7 @@ def _mid_turn_for_request(
     runtime_paths: RuntimePaths,
     *,
     on_defer: Callable[[str, str, TurnRestrictions], Awaitable[None]] | None,
+    active_turn_restrictions: Callable[[], TurnRestrictions] | None = None,
 ) -> MidTurnGate | None:
     """Treat deferred attachment registration as incomplete judgment context too."""
     has_media = request.has_media
@@ -307,6 +308,7 @@ def _mid_turn_for_request(
         prompt=request.prompt,
         has_media=has_media,
         on_defer=on_defer,
+        active_turn_restrictions=active_turn_restrictions,
     )
     if gate is None:
         return None
@@ -609,22 +611,24 @@ class ResponseRunner:
         """Bind this reply's judge and acknowledgement to the request it actually answers."""
         slot = current_slot()
 
-        async def acknowledge_deferred(key: str, event_id: str, queued_restrictions: TurnRestrictions) -> None:
+        def active_restrictions() -> TurnRestrictions:
+            # The span may retain denials from earlier attempts that are not on this source envelope.
             handle = slot.handle if slot is not None else None
-            restrictions = TurnRestrictions.combine(
+            return TurnRestrictions.combine(
                 (
                     request.response_envelope.origin.restrictions,
                     handle.base.turn_restrictions if handle is not None else None,
-                    queued_restrictions,
                 ),
             )
+
+        async def acknowledge_deferred(key: str, event_id: str, queued_restrictions: TurnRestrictions) -> None:
             await self.deps.delivery_gateway.send_judgment_reaction(
                 turn_id=request.response_envelope.source_event_id,
                 room_id=request.room_id,
                 event_id=event_id,
                 key=key,
                 kind="mid_turn_defer",
-                turn_restrictions=restrictions,
+                turn_restrictions=TurnRestrictions.combine((active_restrictions(), queued_restrictions)),
             )
 
         return _mid_turn_for_request(
@@ -633,6 +637,7 @@ class ResponseRunner:
             self.deps.runtime_paths,
             # A contact turn shows only its 👀, never a deferral's reaction on the other side's message.
             on_defer=None if request.contact is not None else acknowledge_deferred,
+            active_turn_restrictions=active_restrictions,
         )
 
     async def _run_locked_response_lifecycle(

@@ -32,6 +32,7 @@ def create_mid_turn_gate(
     prompt: str,
     has_media: bool,
     on_defer: Callable[[str, str, TurnRestrictions], Awaitable[None]] | None = None,
+    active_turn_restrictions: Callable[[], TurnRestrictions] | None = None,
 ) -> MidTurnGate | None:
     """Bind one response's decision owner without performing inference."""
     settings = mid_turn(config, envelope.agent_name)
@@ -75,6 +76,9 @@ def create_mid_turn_gate(
         evaluate=may_finish,
         requester_id=envelope.origin.active_human_requester_id,
         instructions=settings.instructions,
+        active_turn_restrictions=(
+            active_turn_restrictions if active_turn_restrictions is not None else lambda: envelope.origin.restrictions
+        ),
         on_defer=(
             partial(on_defer, settings.defer_reaction)
             if on_defer is not None and settings.defer_reaction is not None

@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from mindroom.constants import EXACT_MENTIONS_KEY, HOOK_SOURCE_KEY, SOURCE_KIND_KEY, WAKE_MENTIONED_KEY
+from mindroom.constants import (
+    EXACT_MENTIONS_KEY,
+    HOOK_SOURCE_KEY,
+    SOURCE_KIND_KEY,
+    TURN_RESTRICTIONS_KEY,
+    WAKE_MENTIONED_KEY,
+)
 from mindroom.dispatch_source import HOOK_DISPATCH_SOURCE_KIND, HOOK_SOURCE_KIND
 from mindroom.hooks.types import HookMessageSender  # noqa: TC001
+from mindroom.turn_restrictions import (
+    TurnRestrictions,
+    parse_present_turn_restrictions,
+    turn_restrictions_extra_content,
+)
 
 if TYPE_CHECKING:
     import nio
@@ -15,6 +27,69 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_delivery import DeliveredMatrixEvent
     from mindroom.matrix.conversation_reads import ConversationReader
+
+
+def _hook_message_content(
+    extra_content: dict[str, Any] | None,
+    restrictions: TurnRestrictions,
+) -> dict[str, Any] | None:
+    """Stamp both views of an edit without modifying either caller-owned mapping."""
+    content = dict(extra_content or {})
+    inner = content.get("m.new_content")
+    restrictions = TurnRestrictions.combine(
+        (
+            restrictions,
+            parse_present_turn_restrictions(content, derived=True),
+            parse_present_turn_restrictions(inner, derived=True) if isinstance(inner, dict) else None,
+        ),
+    )
+    stamp = turn_restrictions_extra_content(restrictions, derived=True)
+    content.pop(TURN_RESTRICTIONS_KEY, None)
+    content.update(stamp)
+    if isinstance(inner, dict):
+        copied = dict(inner)
+        copied.pop(TURN_RESTRICTIONS_KEY, None)
+        copied.update(stamp)
+        content["m.new_content"] = copied
+    return None if extra_content is None and not content else content
+
+
+@dataclass(frozen=True, slots=True)
+class _BoundHookMessageSender:
+    _sender: HookMessageSender
+    _restrictions: TurnRestrictions
+
+    async def __call__(
+        self,
+        room_id: str,
+        body: str,
+        thread_id: str | None,
+        source_hook: str,
+        extra_content: dict[str, Any] | None,
+        *,
+        trigger_dispatch: bool = False,
+        mentions: list[str] | None = None,
+        wake_mentioned: bool = True,
+    ) -> str | None:
+        return await self._sender(
+            room_id,
+            body,
+            thread_id,
+            source_hook,
+            _hook_message_content(extra_content, self._restrictions),
+            trigger_dispatch=trigger_dispatch,
+            mentions=mentions,
+            wake_mentioned=wake_mentioned,
+        )
+
+
+def bind_hook_message_sender(sender: HookMessageSender, restrictions: TurnRestrictions) -> HookMessageSender:
+    """Carry the hook's derived restrictions on every send, including use of the callable directly."""
+    restrictions = restrictions.derived()
+    if isinstance(sender, _BoundHookMessageSender):
+        combined = TurnRestrictions.combine((sender._restrictions, restrictions))
+        return sender if combined == sender._restrictions else _BoundHookMessageSender(sender._sender, combined)
+    return _BoundHookMessageSender(sender, restrictions)
 
 
 async def send_matrix_message(

@@ -16,7 +16,7 @@ from uuid import uuid4
 from mindroom.background_tasks import create_background_task
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import owner_matrix_id
-from mindroom.judgment.observation import bind_judgment_observer
+from mindroom.judgment.observation import bind_judgment_observer, current_judgment_input_restrictions
 from mindroom.logging_config import get_logger
 from mindroom.matrix.guarded_rooms import detached_room_guard_context
 from mindroom.script_runs.launch_contract import MAX_SCRIPT_TOOL_REQUEST_BYTES
@@ -468,7 +468,9 @@ def judgment_observation(
             thread_id=thread_id,
             turn_id=turn_id,
             parent_turn_id=parent_turn_id,
-            _turn_restrictions=turn_restrictions.derived(),
+            _turn_restrictions=TurnRestrictions.combine(
+                (turn_restrictions, current_judgment_input_restrictions()),
+            ).derived(),
         )
         # Keep the room guards in the detached task. emit owns the depth increment and cap.
         detached = detached_room_guard_context()

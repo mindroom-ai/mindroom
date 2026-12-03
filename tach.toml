@@ -5278,7 +5278,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.hooks.state"
-depends_on = ["mindroom.constants", "mindroom.thread_tags", "mindroom.turn_restrictions"]
+depends_on = ["mindroom.constants", "mindroom.thread_tags", "mindroom.turn_restrictions", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.hooks.types"
@@ -5292,6 +5292,8 @@ depends_on = [
     "mindroom.matrix.state_failures",
     "mindroom.matrix.identity",
     "mindroom.matrix.invited_rooms_store",
+    "mindroom.hooks.state",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -9793,6 +9795,7 @@ depends_on = [
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.mentions",
     "mindroom.dispatch_source",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -15023,6 +15026,7 @@ depends_on = [
     "mindroom.dispatch_source",
     "mindroom.logging_config",
     "mindroom.turn_restrictions",
+    "mindroom.judgment.observation",
 ]
 visibility = [
     "mindroom.ai_runtime",
@@ -19658,7 +19662,7 @@ depends_on = ["mindroom.llm"]
 
 [[modules]]
 path = "mindroom.judgment.observation"
-depends_on = []
+depends_on = ["mindroom.turn_restrictions"]
 
 [[modules]]
 path = "mindroom.run_telemetry"

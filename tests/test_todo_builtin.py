@@ -533,8 +533,13 @@ def test_terminal_todo_propagates_denials_to_all_direct_dependents(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_waiting_todo_stays_quiet_until_it_unblocks_restricted_work(tmp_path: Path) -> None:
-    """Going from {A, B} to {A} stays quiet; B's completion wakes {A, C} with the inherited denials."""
+async def test_waiting_todo_carries_denials_when_it_leaves_scope_and_unblocks_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When B goes waiting, A is poked with B's denials; finishing B wakes A and C with those denials."""
+    now = datetime(2026, 7, 18, 12, tzinfo=UTC)
+    monkeypatch.setattr(todo_module, "_now_iso", lambda: now.isoformat())
     config = _config(tmp_path)
     tool = _todo(config)
     ctx = _tool_context(config)
@@ -544,8 +549,7 @@ async def test_waiting_todo_stays_quiet_until_it_unblocks_restricted_work(tmp_pa
         b_id = _read_todos(config)["items"][1]["id"]
         tool.todo(action="add", title="C", depends_on=b_id)
 
-    now = datetime.now(UTC)
-    sender = AsyncMock(side_effect=["$first-poke", "$second-poke"])
+    sender = AsyncMock(side_effect=["$first-poke", "$second-poke", "$third-poke"])
     deps = TodoPokeDeps(
         state_root=state_root(runtime_paths_for(config)),
         suppressed_threads_query=AsyncMock(return_value=frozenset()),
@@ -560,13 +564,15 @@ async def test_waiting_todo_stays_quiet_until_it_unblocks_restricted_work(tmp_pa
     assert {item["title"] for item in sender.await_args.args[-2]["items"]} == {"A", "B"}
     assert sender.await_args.args[-1] == UNRESTRICTED
 
+    now += timedelta(seconds=policy.cooldown_seconds)
     restricted = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
     with tool_runtime_context(replace(ctx, turn_restrictions=restricted)):
         assert tool.todo(action="update", todo_id=b_id, status="waiting").endswith("status=waiting")
-    now += timedelta(seconds=policy.cooldown_seconds)
-    assert await scan_todo_pokes(policy, deps) == 0
-    sender.assert_awaited_once()
+    assert await scan_todo_pokes(policy, deps) == 1
+    assert [item["title"] for item in sender.await_args.args[-2]["items"]] == ["A"]
+    assert sender.await_args.args[-1] == restricted
 
+    now += timedelta(seconds=policy.cooldown_seconds)
     with tool_runtime_context(ctx):
         assert "Now unblocked:" in tool.todo(action="update", todo_id=b_id, status="done")
     assert await scan_todo_pokes(policy, deps) == 1

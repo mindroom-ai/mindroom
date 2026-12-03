@@ -11,15 +11,19 @@ from unittest.mock import AsyncMock
 from uuid import UUID
 
 import httpx
+import nio
 import pytest
 from structlog.testing import capture_logs
 
 from mindroom.background_tasks import drain_tasks
+from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.judgment import LLMJudgmentConfig, OpenAIDecisionsJudgmentConfig
 from mindroom.config.main import Config
+from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import TURN_RESTRICTIONS_KEY
+from mindroom.constants import SOURCE_KIND_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.dispatch_source import HOOK_DISPATCH_SOURCE_KIND
 from mindroom.hooks import execution
 from mindroom.hooks.context import HookBindings, JudgmentCompletedContext
 from mindroom.hooks.execution import judgment_observation
@@ -41,19 +45,28 @@ from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, JudgmentQue
 from mindroom.llm.provider import ModelIdentity
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.message_target import MessageTarget
-from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
+from mindroom.mid_turn import MID_TURN_QUESTION, MidTurnGate, MidTurnMode, MidTurnOutcome, QueuedMessage
+from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
+from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
-from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     install_model_providers,
     make_conversation_reader_mock,
     make_matrix_client_mock,
     make_relation_lookup,
+    request_envelope,
     test_runtime_paths,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, usage
+from tests.identity_helpers import persist_entity_accounts
 from tests.providers.golden_support import pipeline_provider
 
 if TYPE_CHECKING:
@@ -425,6 +438,102 @@ async def test_detached_judgment_hook_send_inherits_tool_turn_denials(
     completed = await asyncio.wait_for(events.get(), 1)
     assert await completed.send_message(_ROOM, "Audit") == "$audit"
     assert sender.await_args.args[4][TURN_RESTRICTIONS_KEY] == {"denied": [SLACK_WRITE_CAPABILITY]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "active_denials",
+    [frozenset(), frozenset({"active:write"})],
+    ids=["unrestricted", "restricted"],
+)
+async def test_mid_turn_judgment_hook_dispatch_inherits_only_judged_queue_denials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    active_denials: frozenset[str],
+) -> None:
+    """The detached hook stamps every judged message's denials, but not messages the judge did not read."""
+    settings = LLMJudgmentConfig(provider="llm", model="default")
+    config = Config(
+        agents={"agent": AgentConfig(display_name="Agent", mid_turn=MidTurnConfig())},
+        models={"default": ModelConfig(provider="synthetic", id="judge")},
+        judgments={"default": settings},
+    )
+    paths = test_runtime_paths(tmp_path)
+    persist_entity_accounts(config, paths)
+    scripted = ScriptedModel([answer('{"decision": false}'), answer('{"decision": false}')])
+    install_model_providers(monkeypatch, {"default": scripted})
+    active = request_envelope(room_id=_ROOM, thread_id="$thread", agent_name="agent", prompt="Do the task")
+    active_policy = TurnRestrictions(active_denials)
+    active = replace(active, origin=replace(active.origin, restrictions=active_policy))
+    gate = create_mid_turn_gate(config, paths, active, prompt=active.body, has_media=False)
+    assert gate is not None
+    lifecycle = ResponseLifecycleCoordinator()
+    scope = GitHubPRScope("watch", active.requester_id, "agent", _ROOM, "$thread", "0" * 64)
+
+    async def judge_queue() -> None:
+        for event_id, text, policy, mode in (
+            ("$first", "Thanks", TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope), MidTurnMode.AUTO),
+            ("$second", "Keep going", TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})), MidTurnMode.AUTO),
+            ("$later", "Check this later", TurnRestrictions(frozenset({"unread:write"})), MidTurnMode.QUEUE),
+        ):
+            queued = request_envelope(target=active.target, reply_to_event_id=event_id, prompt=text, agent_name="agent")
+            queued = replace(queued, origin=replace(queued.origin, restrictions=policy))
+            assert lifecycle.reserve_waiting_human_message(target=active.target, response_envelope=queued, mode=mode)
+        assert not await lifecycle._conversation_for(active.target)._interrupts()
+
+    sends: asyncio.Queue[tuple[str, str | None]] = asyncio.Queue()
+
+    async def dispatch(context: object) -> None:
+        assert isinstance(context, JudgmentCompletedContext)
+        sent = await context.send_message(_ROOM, "Audit", trigger_dispatch=True)
+        sends.put_nowait((context.summary.question_id, sent))
+
+    client = make_matrix_client_mock()
+    client.room_send.return_value = nio.RoomSendResponse(event_id="$audit", room_id=_ROOM)
+    sender = build_hook_message_sender(client, config, paths, conversation_reader=make_conversation_reader_mock())
+    bindings = replace(_bindings(dispatch), message_sender=sender)
+    with judgment_observation(
+        bindings,
+        config,
+        paths,
+        agent_name="agent",
+        room_id=_ROOM,
+        turn_restrictions=active_policy,
+    ):
+        await lifecycle.run_locked_response(
+            target=active.target,
+            response_envelope=active,
+            pipeline_timing=None,
+            locked_operation=judge_queue,
+            mid_turn_gate=gate,
+        )
+        assert len(scripted.requests) == 1
+        assert await asyncio.wait_for(sends.get(), 1) == (MID_TURN_QUESTION.id, "$audit")
+        content = client.room_send.await_args.kwargs["content"]
+        assert content[SOURCE_KIND_KEY] == HOOK_DISPATCH_SOURCE_KIND
+        denied = active_denials | {AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}
+        assert content[TURN_RESTRICTIONS_KEY] == {"denied": sorted(denied)}
+        evidence = scripted.requests[0].messages[1].get_content_string()
+        assert "Thanks" in evidence
+        assert "Keep going" in evidence
+        assert "Check this later" not in evidence
+        assert all(capability not in evidence for capability in denied)
+
+        # A different judgment under the same observer must not inherit the ended queue evaluation's policy.
+        evaluate = create_judgment_evaluator(
+            settings,
+            config,
+            paths,
+            owner="agent",
+            question_id=_QUESTION.id,
+            threshold=0.8,
+        )
+        assert evaluate is not None
+        await evaluate(build_judgment_request(_QUESTION, _MESSAGES, instructions=""))
+        assert await asyncio.wait_for(sends.get(), 1) == (_QUESTION.id, "$audit")
+        later_content = client.room_send.await_args.kwargs["content"]
+        assert (TURN_RESTRICTIONS_KEY in later_content) is bool(active_denials)
+        assert later_content.get(TURN_RESTRICTIONS_KEY) == active_policy.to_dict()
 
 
 @pytest.mark.asyncio

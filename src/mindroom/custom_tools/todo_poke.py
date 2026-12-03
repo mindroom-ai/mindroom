@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from functools import cache
+from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.constants import AGENT_NAME_PATTERN
@@ -142,7 +143,6 @@ class _TodoPokeScope:
     turn_restrictions: TurnRestrictions
     latest_actionable_update: datetime
     fingerprint: str
-    actionable_fingerprints: frozenset[str]
     snapshot: _TodoThreadSnapshot
 
     @property
@@ -157,7 +157,6 @@ class _PokeRecord:
 
     last_poked_at: float
     last_fingerprint: str
-    last_actionable_fingerprints: frozenset[str] | None = None
     last_delivered_at: float | None = None
     last_poke_event_id: str | None = None
     last_human_cursor: MessageCursor | None = None
@@ -413,7 +412,6 @@ def _poke_scopes(
 
         for assigned_agent, requester_id in sorted(items_by_owner, key=lambda owner: (owner[0], owner[1] or "")):
             actionable_items = tuple(items_by_owner[assigned_agent, requester_id])
-            serialized_items = _serialized_items(actionable_items)
             scopes.append(
                 _TodoPokeScope(
                     assigned_agent=assigned_agent,
@@ -423,8 +421,7 @@ def _poke_scopes(
                     actionable_items=actionable_items,
                     turn_restrictions=TurnRestrictions.combine(item.turn_restrictions for item in actionable_items),
                     latest_actionable_update=max(item.updated_at for item in actionable_items),
-                    fingerprint=_hash_fingerprint({"items": serialized_items}),
-                    actionable_fingerprints=frozenset(_hash_fingerprint(item) for item in serialized_items),
+                    fingerprint=_hash_fingerprint({"items": _serialized_items(actionable_items)}),
                     snapshot=snapshot,
                 ),
             )
@@ -462,24 +459,11 @@ def _poke_record(state: Mapping[str, Any], scope: _TodoPokeScope) -> _PokeRecord
     if "last_delivered_at" not in raw_record and last_fingerprint:
         return _PokeRecord(last_poked_at, last_fingerprint, last_delivered_at=last_poked_at, is_legacy=True)
 
-    # LEGACY_COMPAT: Todo poke records with no per-item fingerprint list.
-    # Legacy format: A poke_state.json record without last_actionable_fingerprints.
-    # Last legacy release: v2026.12.99 (latest tagged at implementation); replacement: unreleased per-item hashes.
-    # Handling: Use the overall hash alone until the next successful delivery records the individual items.
-    # Coverage: tests/test_todo_poke.py::test_existing_poke_fingerprint_still_matches_until_actionable_denials_change.
-    raw_actionable_fingerprints = raw_record.get("last_actionable_fingerprints")
-    invalid_fingerprints = "last_actionable_fingerprints" in raw_record and not (
-        isinstance(raw_actionable_fingerprints, list)
-        and all(isinstance(value, str) for value in raw_actionable_fingerprints)
-    )
-
     raw_delivered_at = raw_record.get("last_delivered_at")
     last_delivered_at = _record_timestamp(raw_delivered_at)
     event_id = raw_record.get("last_poke_event_id")
-    if (
-        invalid_fingerprints
-        or (raw_delivered_at is not None and last_delivered_at is None)
-        or (event_id is not None and (not isinstance(event_id, str) or not event_id))
+    if (raw_delivered_at is not None and last_delivered_at is None) or (
+        event_id is not None and (not isinstance(event_id, str) or not event_id)
     ):
         return None
     raw_cursor = raw_record.get("last_human_cursor")
@@ -497,9 +481,6 @@ def _poke_record(state: Mapping[str, Any], scope: _TodoPokeScope) -> _PokeRecord
     return _PokeRecord(
         last_poked_at=last_poked_at,
         last_fingerprint=last_fingerprint,
-        last_actionable_fingerprints=(
-            frozenset(raw_actionable_fingerprints) if isinstance(raw_actionable_fingerprints, list) else None
-        ),
         last_delivered_at=last_delivered_at,
         last_poke_event_id=event_id,
         last_human_cursor=cursor,
@@ -547,16 +528,13 @@ def _persist_poke(todo_root: Path, scope: _TodoPokeScope, record: _PokeRecord) -
         if not isinstance(scopes, dict):
             msg = "todo poke scopes state must be an object"
             raise TypeError(msg)
-        payload: dict[str, object] = {
+        scopes[_scope_key(scope)] = {
             "last_poked_at": record.last_poked_at,
             "last_fingerprint": record.last_fingerprint,
             "last_delivered_at": record.last_delivered_at,
             "last_poke_event_id": record.last_poke_event_id,
             "last_human_cursor": list(record.last_human_cursor) if record.last_human_cursor is not None else None,
         }
-        if record.last_actionable_fingerprints is not None:
-            payload["last_actionable_fingerprints"] = sorted(record.last_actionable_fingerprints)
-        scopes[_scope_key(scope)] = payload
 
     locked_update_json(path, update, recover_invalid=True)
 
@@ -709,20 +687,23 @@ async def _eligible_pokes(
         latest = activity.latest_human_cursor
         if latest is not None and not _period_elapsed(now, latest[0] / 1000, policy.quiet_seconds):
             continue
-        # Removing work from a scope is not a new wake-up, even if it changes the poke's aggregate denials.
-        if (
-            previous is not None
-            and (
-                previous.last_fingerprint == scope.fingerprint
-                or (
-                    previous.last_actionable_fingerprints is not None
-                    and scope.actionable_fingerprints <= previous.last_actionable_fingerprints
-                )
-            )
-            and not _has_new_human_message(previous, activity)
-        ):
+        new_human_message = previous is not None and _has_new_human_message(previous, activity)
+        if previous is not None and previous.last_fingerprint == scope.fingerprint and not new_human_message:
             continue
-        candidates.append((scope, previous, activity))
+
+        delivery_scope = scope
+        if previous is not None and (delivered_at := previous.last_delivered_at) is not None and not new_human_message:
+            # A change can wake this scope even if the changed item is no longer actionable here.
+            changed_policies = (
+                item.turn_restrictions.derived()
+                for item in scope.snapshot.items
+                if item.updated_at.timestamp() >= delivered_at
+            )
+            delivery_scope = replace(
+                scope,
+                turn_restrictions=TurnRestrictions.combine(chain((scope.turn_restrictions,), changed_policies)),
+            )
+        candidates.append((delivery_scope, previous, activity))
     return candidates
 
 
@@ -789,7 +770,7 @@ async def _deliver_pokes(
         if event_id is None:
             # Failure advances the cooldown without consuming the change that allowed this attempt.
             record = replace(
-                previous or _PokeRecord(outcome_timestamp, "", last_actionable_fingerprints=frozenset()),
+                previous or _PokeRecord(outcome_timestamp, ""),
                 last_poked_at=outcome_timestamp,
                 is_legacy=False,
             )
@@ -797,7 +778,6 @@ async def _deliver_pokes(
             record = _PokeRecord(
                 last_poked_at=outcome_timestamp,
                 last_fingerprint=scope.fingerprint,
-                last_actionable_fingerprints=scope.actionable_fingerprints,
                 last_delivered_at=outcome_timestamp,
                 last_poke_event_id=event_id,
                 last_human_cursor=activity.latest_human_cursor,
