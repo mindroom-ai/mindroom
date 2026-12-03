@@ -183,10 +183,12 @@ Every call that creates, changes, or deletes an agent waits for the person askin
 Ask the agent to change itself, for example to answer more briefly or to drop a tool.
 It calls `agent_settings` to read its current values and the tool names it may choose from, then `agent_manager_write(action="update", changes=...)` with only the fields to change.
 
-- Each value replaces the whole field, so send a changed `instructions` list in full.
-- `null` restores the template's value, or for a created agent its creator's value.
-- `tools` are toolkit names such as `calculator`, never function names, chosen from the `allowed_tools` that `agent_settings` returns, which are the tools of the template or creator.
-  A chosen tool keeps the settings it has there, and so does each tool it brings along, such as `attachments` with `matrix_message`; any other tool that was not chosen is left out, even one from `defaults.tools`.
+- Send a changed `instructions` list in full.
+- Change the current tool list with `add_tools` and `remove_tools` in `changes`, not a full `tools` list.
+  Use toolkit names such as `calculator`, never function names, and choose additions from the `allowed_tools` returned by `agent_settings`.
+  The update rejects adding a tool already present, removing one that is absent, or doing both to the same tool.
+  An added tool keeps its settings from the template or creator, as do tools it brings along, such as `attachments` with `matrix_message`.
+- `null` restores the base value for a field, including `tools: null` to restore the template's or creator's tool list instead of applying a delta.
 - A change that the next config load would reject is refused with `The agent would not load with this change, so nothing was stored: <reason>`, and so is a new agent from `agent_manager_write(action="create", ...)`.
 - A field with no edit follows its template or creator, so a later change to either reaches it.
 

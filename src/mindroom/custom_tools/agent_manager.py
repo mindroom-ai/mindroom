@@ -86,7 +86,7 @@ class AgentManagerTools(Toolkit):
         return result
 
     async def agent_settings(self) -> str:
-        """Show this agent's editable settings and the toolkit names `tools` may use (`allowed_tools`).
+        """Show editable settings, current tools, and `allowed_tools` for tool additions.
 
         Takes no arguments. Call it before `agent_manager_write(action="update", ...)`. Only this agent's owners may ask.
         """
@@ -113,7 +113,7 @@ class AgentManagerTools(Toolkit):
 
         Actions:
         - `create`: Create an agent for the person asking with `name`, `display_name`, `role`, and optional `instructions` and `tools` (toolkit names you have, such as `calculator`, never function names; omit to inherit yours).
-        - `update`: Change this agent's `display_name`, `role`, `instructions`, or `tools` (plus `co_owners` for a created agent) via `changes`; call `agent_settings` first, send only changed fields, and pass null to restore the base value.
+        - `update`: Change `display_name`, `role`, `instructions`, or `co_owners` (created agents only) via `changes`. Use `add_tools` and `remove_tools` lists for tool changes; `tools: null` restores base tools instead. Call `agent_settings` first; null restores any edited field.
         - `set_avatar`: Set this agent's Matrix profile picture from an attached PNG, JPEG, GIF, or WebP image (`attachment_id`, such as `att_...`), cropped to its center square.
         - `delete`: Delete this created agent (only its owner may do this; its Matrix account stays, so the name stays taken).
         """
@@ -163,10 +163,10 @@ class AgentManagerTools(Toolkit):
             if not changes:
                 return "Error: no changes given"
             try:
-                await self._run(update_generated_agent, agent_name=self.agent_name, changes=changes)
+                summary = await self._run(update_generated_agent, agent_name=self.agent_name, changes=changes)
             except ValueError as exc:
                 return f"Error: {config_validation_summary(exc)}"
-            return f"Updated {self.agent_name}: {', '.join(changes)}."
+            return f"Updated {self.agent_name}: {', '.join(summary)}."
         try:
             if action == "create" and name is not None and display_name is not None and role is not None:
                 user_id = await self._run(

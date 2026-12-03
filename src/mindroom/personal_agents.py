@@ -26,7 +26,6 @@ from mindroom.config.personal_agents import (
     read_personal_agent_roster,
     read_personal_agent_roster_file,
 )
-from mindroom.config.resolution import authored_tool_entries
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.tool_aliases import canonical_tool_names
 from mindroom.config.yaml_includes import load_yaml_config_source
@@ -58,6 +57,7 @@ if TYPE_CHECKING:
 type _RosterEntry = PersonalAgentRosterEntry | CreatedAgentEntry
 
 _EDIT_FIELDS = tuple(GeneratedAgentEdits.model_fields)
+_TOOL_DELTA_FIELDS = ("add_tools", "remove_tools")
 # Created agents this runtime is registering, changed only under the roster lock.
 # The primary runtime is the roster's only writer, so any other pending created entry was left by a crash.
 _REGISTERING: set[str] = set()
@@ -360,6 +360,39 @@ def _owned_entry(
     return entry, requester
 
 
+def _current_tool_names(entry: _RosterEntry, allowed: tuple[str, ...]) -> list[str]:
+    # The roster may be newer than the active config. Its null edit falls back to the pass-one tool ceiling.
+    if entry.edits is not None and entry.edits.tools is not None:
+        return canonical_tool_names(entry.edits.tools)
+    return list(allowed)
+
+
+def _tool_delta_names(changes: Mapping[str, object], field: str) -> list[str]:
+    value = changes.get(field, [])
+    if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
+        msg = f"{field} must be a list of tool names"
+        raise _GeneratedAgentError(msg)
+    return canonical_tool_names(value)
+
+
+def _apply_tool_delta(current: list[str], changes: Mapping[str, object]) -> tuple[list[str], str]:
+    added = _tool_delta_names(changes, "add_tools")
+    removed = _tool_delta_names(changes, "remove_tools")
+    if not (added or removed):
+        msg = "no tool names given in add_tools or remove_tools"
+        raise _GeneratedAgentError(msg)
+    for names, reason in (
+        ([name for name in added if name in removed], "Cannot both add and remove"),
+        ([name for name in added if name in current], "Tools already present"),
+        ([name for name in removed if name not in current], "Tools not present"),
+    ):
+        if names:
+            msg = f"{reason}: {', '.join(names)}"
+            raise _GeneratedAgentError(msg)
+    summary = " ".join(["tools", *(f"+{name}" for name in added), *(f"-{name}" for name in removed)])
+    return [*(name for name in current if name not in removed), *added], summary
+
+
 def generated_agent_settings(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -370,8 +403,9 @@ def generated_agent_settings(
     """Return the current values an owner may edit, the tools they may choose from and, if created, the owners."""
     entry, _ = _owned_entry(config, runtime_paths, agent_name, requester_id)
     current = config.agents[agent_name].model_dump(include={"display_name", "role", "instructions"})
-    current["tools"] = [tool.name for tool in authored_tool_entries(config, agent_name)]
-    settings = {"agent_name": agent_name, "edits": current, "allowed_tools": list(config.tool_ceiling(agent_name))}
+    allowed = config.tool_ceiling(agent_name)
+    current["tools"] = _current_tool_names(entry, allowed)
+    settings = {"agent_name": agent_name, "edits": current, "allowed_tools": list(allowed)}
     if isinstance(entry, CreatedAgentEntry):
         settings |= {"owner": entry.owner, "co_owners": entry.co_owners}
     return settings
@@ -384,33 +418,45 @@ def update_generated_agent(
     agent_name: str,
     requester_id: str,
     changes: Mapping[str, object],
-) -> None:
-    """Store an owner's changes to a generated agent, None restoring the base's value; blocking, under the lock."""
+) -> list[str]:
+    """Store and describe the owner's changes under the roster lock, with None restoring the base's value."""
     with advisory_file_lock(personal_agent_roster_lock_path(runtime_paths)):
         entry, requester = _owned_entry(config, runtime_paths, agent_name, requester_id)
-        editable = [*_EDIT_FIELDS, "co_owners"] if isinstance(entry, CreatedAgentEntry) else list(_EDIT_FIELDS)
+        editable = [*_EDIT_FIELDS, *_TOOL_DELTA_FIELDS]
+        if isinstance(entry, CreatedAgentEntry):
+            editable.append("co_owners")
         if unknown := [field for field in changes if field not in editable]:
             msg = f"{', '.join(unknown)} cannot be changed; allowed: {', '.join(editable)}"
             raise _GeneratedAgentError(msg)
         if isinstance(entry, CreatedAgentEntry) and "co_owners" in changes and requester != entry.owner:
             msg = f"Only {entry.owner} may change co_owners of {agent_name}"
             raise _GeneratedAgentError(msg)
+        if changes.get("tools") is not None:
+            msg = "tools only accepts null to restore the base; use add_tools or remove_tools to change tools"
+            raise _GeneratedAgentError(msg)
+        summary = [field for field in changes if field not in _TOOL_DELTA_FIELDS]
+        allowed = config.tool_ceiling(agent_name)
+        if any(field in changes for field in _TOOL_DELTA_FIELDS):
+            if "tools" in changes:
+                msg = "tools: null cannot be combined with add_tools or remove_tools"
+                raise _GeneratedAgentError(msg)
+            tools, tool_summary = _apply_tool_delta(_current_tool_names(entry, allowed), changes)
+            changes = {**changes, "tools": tools}
+            summary.append(tool_summary)
         data = entry.model_dump()
-        if isinstance(tools := changes.get("tools"), list):
-            # Only the tools this change names may say file or coding; a saved edit is read as written.
-            changes = {**changes, "tools": canonical_tool_names(tools)}
         data["edits"] = (data["edits"] or {}) | {field: changes[field] for field in _EDIT_FIELDS if field in changes}
         if "co_owners" in changes:
             data["co_owners"] = changes["co_owners"] or []
         updated = type(entry).model_validate(data)
         if updated.edits is not None and "tools" in changes:
-            _refuse_tools(updated.edits.tools, config.tool_ceiling(agent_name))
+            _refuse_tools(updated.edits.tools, allowed)
         if isinstance(updated, CreatedAgentEntry):
             # A bridge alias is stored as its person, so it matches the resolved requester.
             co_owners = [resolve_human_requester_alias(user_id, config, runtime_paths) for user_id in updated.co_owners]
             updated = updated.model_copy(update={"co_owners": co_owners})
             _refuse_owners(updated.owners, runtime_paths)
         _replace_roster_entry(runtime_paths, entry, updated, config)
+        return summary
 
 
 async def set_generated_agent_avatar(

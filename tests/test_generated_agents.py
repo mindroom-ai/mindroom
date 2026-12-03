@@ -732,8 +732,8 @@ def test_only_owners_may_change_a_created_agent(tmp_path: Path) -> None:
     assert read_personal_agent_roster_file(paths).created == [_created()]
 
 
-def test_a_new_tool_choice_takes_filesystem_by_an_old_name_and_a_saved_one_is_kept(tmp_path: Path) -> None:
-    """An owner's change may say coding or file; an unrelated change leaves a saved old name as it was written."""
+def test_a_tool_delta_canonicalizes_a_saved_alias(tmp_path: Path) -> None:
+    """A delta canonicalizes a saved alias; unrelated changes leave it as written."""
     data = deepcopy(BASE)
     data["agents"]["creator"]["tools"].append("coding")
     saved = _created(edits=GeneratedAgentEdits(display_name="Research", tools=["coding"]))
@@ -742,8 +742,53 @@ def test_a_new_tool_choice_takes_filesystem_by_an_old_name_and_a_saved_one_is_ke
 
     _update(config, paths, {"role": "Scout"})
     assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["coding"]
-    _update(config, paths, {"tools": ["coding", "shell", "file"]})
+    _update(config, paths, {"add_tools": ["shell"]})
     assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["filesystem", "shell"]
+
+
+def test_tool_deltas_compose_without_reloading_and_null_restores_base(tmp_path: Path) -> None:
+    """Two writes against one config use the roster, including an empty edit and a reset."""
+    data = deepcopy(BASE)
+    data["agents"]["creator"]["tools"].append("filesystem")
+    config = _load(tmp_path, data, created=[_created(edits=GeneratedAgentEdits(tools=[]))])
+    paths = test_runtime_paths(tmp_path)
+
+    _update(config, paths, {"add_tools": ["file"]})
+    _update(config, paths, {"add_tools": ["shell"]})
+    settings = generated_agent_settings(config, paths, "creator_research", requester_id=OWNER)
+    assert settings["edits"]["tools"] == ["filesystem", "shell"]
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["filesystem", "shell"]
+    _update(config, paths, {"tools": None})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools is None
+    _update(config, paths, {"remove_tools": ["coding"]})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["calculator", "shell"]
+
+
+@pytest.mark.parametrize(
+    ("changes", "error"),
+    [
+        ({"tools": ["calculator"]}, "use add_tools or remove_tools"),
+        ({"tools": None, "add_tools": ["shell"]}, "cannot be combined"),
+        ({"add_tools": ["coding"], "remove_tools": ["file"]}, "both add and remove: filesystem"),
+        ({"add_tools": ["calculator"]}, "already present: calculator"),
+        ({"remove_tools": ["browser"]}, "not present: browser"),
+        ({"add_tools": "shell"}, "add_tools must be a list of tool names"),
+        ({"remove_tools": [1]}, "remove_tools must be a list of tool names"),
+        ({"add_tools": []}, "no tool names given"),
+    ],
+)
+def test_invalid_tool_deltas_leave_the_roster_unchanged(
+    tmp_path: Path,
+    changes: dict[str, object],
+    error: str,
+) -> None:
+    """Refuse invalid or contradictory requests before storing any edits."""
+    saved = _created()
+    config = _load(tmp_path, created=[saved])
+    paths = test_runtime_paths(tmp_path)
+    with pytest.raises(ValueError, match=error):
+        _update(config, paths, changes | {"role": "Scout"})
+    assert read_personal_agent_roster_file(paths).created == [saved]
 
 
 def test_co_owners_cannot_change_co_owners(tmp_path: Path) -> None:
@@ -786,8 +831,8 @@ def test_update_refuses_tools_outside_the_ceiling_with_the_allowed_names(tmp_pat
     config = _load(tmp_path, created=[_created()])
     paths = test_runtime_paths(tmp_path)
     with pytest.raises(_GeneratedAgentError, match=ALLOWED):
-        _update(config, paths, {"tools": ["calculator", "browser"]})
-    _update(config, paths, {"tools": ["calculator"]})
+        _update(config, paths, {"add_tools": ["browser"]})
+    _update(config, paths, {"remove_tools": ["shell"]})
     assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["calculator"]
 
 
@@ -799,7 +844,7 @@ async def test_a_tool_that_cannot_be_deferred_can_be_chosen(tmp_path: Path, tool
     data["agents"]["creator"]["tools"] = ["calculator", tool]
     config = _load(tmp_path, data, created=[_created()])
     paths = test_runtime_paths(tmp_path)
-    _update(config, paths, {"tools": ["calculator", tool]})
+    _update(config, paths, {"remove_tools": ["calculator"]})
     await _create(config, paths, _register(), name="writer", tools=[tool])
     with capture_logs() as logs:
         reloaded = validate_config_with_runtime(deepcopy(data), paths)
@@ -843,7 +888,7 @@ def test_update_refuses_fields_that_are_not_editable(tmp_path: Path) -> None:
     paths = test_runtime_paths(tmp_path)
     with pytest.raises(
         _GeneratedAgentError,
-        match="model cannot be changed; allowed: display_name, role, instructions, tools, co_owners",
+        match="model cannot be changed; allowed: display_name, role, instructions, tools, add_tools, remove_tools, co_owners",
     ):
         _update(config, paths, {"model": "opus"})
     with pytest.raises(_GeneratedAgentError, match="co_owners cannot be changed"):
@@ -888,7 +933,7 @@ def test_personal_agent_owner_may_update_but_not_delete(tmp_path: Path) -> None:
     """The owner of a personal agent edits it within its template, and nobody else does."""
     config = _load(tmp_path, _with_template(), entries=[_personal()])
     paths = test_runtime_paths(tmp_path)
-    _update(config, paths, {"display_name": "Scout", "tools": ["shell"]}, agent_name="mind_alice")
+    _update(config, paths, {"display_name": "Scout", "remove_tools": ["calculator"]}, agent_name="mind_alice")
     with pytest.raises(_GeneratedAgentError, match=re.escape(OWNER)):
         _update(config, paths, {"role": "Spy"}, requester=CO_OWNER, agent_name="mind_alice")
     with pytest.raises(_GeneratedAgentError, match="mind_alice is a personal agent and cannot be deleted"):
