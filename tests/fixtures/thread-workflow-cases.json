@@ -46,15 +46,14 @@
       }
     },
     {
-      "name": "approval asked after the resolve",
+      "name": "resolved hides a foreground approval",
       "now": 1000,
       "status": {
         "is_resolved": true,
         "pending_approval": true
       },
       "expected": {
-        "workflow": "needs_you",
-        "why": "approval"
+        "workflow": "done"
       }
     },
     {
@@ -117,27 +116,39 @@
       }
     },
     {
-      "name": "background approval beats snooze",
+      "name": "snooze beats background approval",
       "now": 1000,
       "status": {
         "snoozed_until_ts": 2000,
         "has_background_approval": true
       },
       "expected": {
-        "workflow": "needs_you",
-        "why": "approval"
+        "workflow": "later",
+        "back_at": 2000
       }
     },
     {
-      "name": "question beats snooze",
+      "name": "snooze beats foreground approval",
+      "now": 1000,
+      "status": {
+        "snoozed_until_ts": 2000,
+        "pending_approval": true
+      },
+      "expected": {
+        "workflow": "later",
+        "back_at": 2000
+      }
+    },
+    {
+      "name": "snooze beats question",
       "now": 1000,
       "status": {
         "snoozed_until_ts": 2000,
         "pending_question": true
       },
       "expected": {
-        "workflow": "needs_you",
-        "why": "question"
+        "workflow": "later",
+        "back_at": 2000
       }
     },
     {
@@ -153,15 +164,14 @@
       }
     },
     {
-      "name": "approval beats work",
+      "name": "work beats foreground approval",
       "now": 1000,
       "status": {
         "pending_approval": true,
         "is_streaming": true
       },
       "expected": {
-        "workflow": "needs_you",
-        "why": "approval"
+        "workflow": "working"
       }
     },
     {
@@ -179,15 +189,14 @@
       }
     },
     {
-      "name": "question beats work",
+      "name": "work beats question",
       "now": 1000,
       "status": {
         "pending_question": true,
         "has_background_job": true
       },
       "expected": {
-        "workflow": "needs_you",
-        "why": "question"
+        "workflow": "working"
       }
     },
     {
@@ -255,6 +264,67 @@
       "expected": {
         "workflow": "later",
         "back_at": 5000
+      }
+    },
+    {
+      "name": "active trigger",
+      "now": 1000,
+      "status": {
+        "active_trigger_count": 1
+      },
+      "expected": {
+        "workflow": "later"
+      }
+    },
+    {
+      "name": "pending approval keeps scheduled thread in needs_you",
+      "now": 1000,
+      "status": {
+        "scheduled_task_count": 1,
+        "next_scheduled_ts": 5000,
+        "pending_approval": true
+      },
+      "expected": {
+        "workflow": "needs_you",
+        "why": "approval"
+      }
+    },
+    {
+      "name": "pending question keeps scheduled thread in needs_you",
+      "now": 1000,
+      "status": {
+        "scheduled_task_count": 1,
+        "next_scheduled_ts": 5000,
+        "pending_question": true
+      },
+      "expected": {
+        "workflow": "needs_you",
+        "why": "question"
+      }
+    },
+    {
+      "name": "unread keeps scheduled thread in needs_you",
+      "now": 1000,
+      "status": {
+        "scheduled_task_count": 1,
+        "next_scheduled_ts": 5000,
+        "is_unread": true
+      },
+      "expected": {
+        "workflow": "needs_you",
+        "why": "your_turn"
+      }
+    },
+    {
+      "name": "pending question keeps triggered thread in needs_you",
+      "now": 1000,
+      "status": {
+        "active_trigger_count": 1,
+        "pending_question": true
+      },
+      "expected": {
+        "workflow": "needs_you",
+        "why": "question"
       }
     }
   ]

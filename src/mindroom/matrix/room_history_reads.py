@@ -17,7 +17,11 @@ from mindroom.matrix.room_thread_pages import (
     room_thread_mode_from_state_events,
 )
 from mindroom.matrix.room_thread_reads import (
+    MAX_FILTERED_THREADS_PAGES,
+    FilteredThreadPage,
     enumerate_room_thread_root_ids,
+    fetch_room_thread_state,
+    get_filtered_room_threads_page,
     get_room_threads_page,
     get_room_threads_page_with_state,
     recent_thread_reply_sources,
@@ -344,13 +348,17 @@ async def missing_outbox_delivery_copy_indices_via_room_messages(
 
 
 __all__ = [
+    "MAX_FILTERED_THREADS_PAGES",
+    "FilteredThreadPage",
     "RoomThreadsPageError",
     "ThreadRootEvent",
     "UnresolvedOpaqueRoomHistoryError",
     "enumerate_room_thread_root_ids",
+    "fetch_room_thread_state",
     "find_outbox_delivery_event_id_via_room_messages",
     "find_response_event_ids_via_room_messages",
     "find_route_event_id_via_room_messages",
+    "get_filtered_room_threads_page",
     "get_room_threads_page",
     "get_room_threads_page_with_state",
     "missing_outbox_delivery_copy_indices_via_room_messages",

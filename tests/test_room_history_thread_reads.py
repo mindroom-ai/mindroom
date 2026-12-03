@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -20,6 +20,10 @@ from mindroom.matrix.room_history_reads import (
     enumerate_room_thread_root_ids,
     get_room_threads_page,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
 
 pytestmark = pytest.mark.asyncio
 
@@ -604,6 +608,88 @@ async def test_buffered_cursor_is_scoped_to_room_and_account_or_client(user_id: 
     assert ([root.event_id for root in roots], token) == (["$old"], None)
     assert client._send.await_count == (2 if user_id else 3)
     assert other._send.await_count == (1 if user_id else 0)
+
+
+async def test_filtered_native_scan_advances_past_skips_and_replays_boundary_page() -> None:
+    """Skip-only pages advance the native cursor; a partially consumed page must replay without duplicates."""
+    boundary = "past-resolved"
+    native = {
+        None: {"chunk": [_native("resolved", 5)], "next_batch": boundary},
+        boundary: {"chunk": [_native("a", 4), _native("question", 3), _native("b", 2)]},
+    }
+    client = _matrix(native, {}, mode="room")
+
+    async def accept(events: Sequence[reads.ThreadRootEvent]) -> set[str]:
+        return {event.event_id for event in events if event.event_id not in {"$resolved", "$question"}}
+
+    options = {
+        "workflow": "needs_you",
+        "include_standalone_roots": False,
+        "accept_events": accept,
+    }
+    empty = await reads.get_filtered_room_threads_page(client, _ROOM, limit=1, max_threads_pages=1, **options)
+    assert empty.roots == []
+    assert empty.next_token is not None
+    assert empty.continuation is not None
+    assert not empty.continuation.emitted_ids
+    assert empty.continuation.threads_token == boundary
+    first = await reads.get_filtered_room_threads_page(client, _ROOM, limit=1, page_token=empty.next_token, **options)
+    assert [event.event_id for event in first.roots] == ["$a"]
+    assert first.next_token is not None
+    assert first.continuation is not None
+    assert first.continuation.emitted_ids == {"$a"}
+    assert first.continuation.threads_token == boundary
+    second = await reads.get_filtered_room_threads_page(client, _ROOM, limit=1, page_token=first.next_token, **options)
+    assert [event.event_id for event in second.roots] == ["$b"]
+    assert second.next_token is None
+    assert client._send.await_count == 3
+    assert all("limit=100" in call.args[2] for call in client._send.await_args_list)
+
+
+@pytest.mark.parametrize("workflow", [None, "all", "later", "working"])
+async def test_filtered_cursor_cannot_resume_different_workflow(workflow: str | None) -> None:
+    """Even an empty closed bucket must fail on a cursor of a different workflow."""
+    client = _matrix({None: {"chunk": [_native("a", 2), _native("b", 1)]}}, {}, mode="room")
+    page = await reads.get_filtered_room_threads_page(
+        client,
+        _ROOM,
+        limit=1,
+        workflow="needs_you",
+        include_standalone_roots=False,
+    )
+    if workflow in (None, "all"):
+        request = get_room_threads_page(client, _ROOM, limit=1, workflow=workflow, page_token=page.next_token)
+    else:
+        request = reads.get_filtered_room_threads_page(
+            client,
+            _ROOM,
+            limit=1,
+            workflow=workflow,
+            page_token=page.next_token,
+            include_standalone_roots=False,
+            match_ids=set(),
+        )
+    with pytest.raises(RoomThreadsPageError, match="Invalid or expired threads page_token") as exc:
+        await request
+    assert exc.value.errcode == "M_INVALID_PARAM"
+    assert client._send.await_count == 1
+
+
+async def test_filtered_closed_bucket_stops_when_all_matches_seen_including_rejection() -> None:
+    """Seeing all candidate IDs stops both top-ups, even if some candidates failed the richer predicate."""
+    client = _matrix({None: {"chunk": [_native("scheduled", 3), _native("question", 2)], "next_batch": "older"}}, {})
+    page = await reads.get_filtered_room_threads_page(
+        client,
+        _ROOM,
+        limit=20,
+        workflow="later",
+        include_standalone_roots=True,
+        match_ids={"$scheduled", "$question"},
+        accept_events=AsyncMock(return_value={"$scheduled"}),
+    )
+    assert [event.event_id for event in page.roots] == ["$scheduled"]
+    assert page.next_token is page.continuation is None
+    assert client._send.await_count == 1
 
 
 async def test_buffered_cursor_expires_and_evicts_oldest_at_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
