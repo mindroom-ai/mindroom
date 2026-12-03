@@ -128,11 +128,11 @@ The dashboard session is separate from Chat and ends when the app quits.
 ## Computer Access
 
 Computer access uses the Desktop Helper bundled with the app and does not need the local-agent runtime or service.
-To pair from the MindRoom Mac app, click the **Give Mac Access** (screen-share) button in the agent room header or send `/desktop` with no subcommand. Follow the prompts in the sheet that opens.
+To pair from the MindRoom Mac app, click the **Mac Access** (screen-share) button in the agent room header or send `/desktop` with no subcommand. Follow the prompts in the sheet that opens.
 
 ### Manual Setup
 
-If you're starting from a browser or another client, use the manual flow below.
+Use the manual flow if you start from a browser or another client, or prefer the CLI.
 The **Computer access** section has a summary and four steps: **Connect**, **Access**, **Permissions**, and **Start**.
 The summary shows **Not connected**, **Connection saved · Access off**, or **Connected**, and always names the next required action.
 

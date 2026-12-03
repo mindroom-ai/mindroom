@@ -60,7 +60,7 @@ To drive the user's signed-in browser, also configure the [`browser`](web-scrapi
 
 ## 2. Pair the Computer
 
-**In the MindRoom Mac app**, click the **Give Mac Access** (screen-share) button in the room header, or send `/desktop` with no subcommand. Follow the prompts in the sheet that opens.
+**In the MindRoom Mac app**, click the **Mac Access** (screen-share) button in the room header, or send `/desktop` with no subcommand. Follow the prompts in the sheet that opens.
 
 **In a browser or another client**, use the manual pairing flow:
 
@@ -506,6 +506,7 @@ Run these commands in a private Matrix room containing only you and one Desktop-
 `!desktop setup` starts manual pairing, and `!desktop confirm` completes it with the exact command that local setup prints.
 `!desktop rotate` starts the same flow while leaving the current pairing active until confirmation.
 `!desktop status`, or `!desktop` alone, reports whether a Desktop target is configured for you and this agent.
+In the MindRoom Mac app, bare `/desktop` opens the **Mac Access** sheet instead of reporting status. Subcommands such as `/desktop status` still go to the agent.
 `!desktop disconnect` asks for confirmation, and `!desktop disconnect confirm` removes your pairing for this agent, so its `desktop` calls need setup again.
 The agent can report setup status, but it cannot start, confirm, rotate, or disconnect pairing on your behalf.
 
