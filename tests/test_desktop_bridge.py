@@ -26,6 +26,7 @@ from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 
 from mindroom import __version__
 from mindroom.browser import page_controller as pc
+from mindroom.browser.input_authority import mark_browser_dispatch
 from mindroom.desktop import bridge as desktop_bridge_module
 from mindroom.desktop.accessibility import (
     AccessibilityActionOutcomeUnknownError,
@@ -1877,6 +1878,60 @@ def _fake_playwright_browser(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "dispatched"),
+    [("tabs", False), ("start", False), ("start", True)],
+    ids=["observe", "before-handoff", "after-handoff"],
+)
+async def test_provider_owned_browser_cancellation_settles_and_executor_keeps_serving(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    action: str,
+    *,
+    dispatched: bool,
+) -> None:
+    """A provider cancelling its own work must not cancel the global command executor."""
+    replies: asyncio.Queue[DesktopResponse] = asyncio.Queue()
+    transport.side_effect = lambda *_, content, **_kw: replies.put_nowait(DesktopResponse.from_content(content))
+
+    class Browser(FakeBrowserProvider):
+        guarded_dispatch = True
+
+        async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
+            result = await super().execute(action, parameters)
+            if len(self.calls) == 1:
+                if dispatched:
+                    mark_browser_dispatch()
+                work = asyncio.create_task(asyncio.sleep(0))
+                work.cancel()
+                await work
+            return result
+
+    browser = Browser()
+    bridge = browser_bridge(browser)
+    worker = asyncio.create_task(bridge.run())
+    cancelled = _event(_browser_action(action))
+    try:
+        async with asyncio.timeout(3):
+            await bridge.on_to_device_event(cancelled)
+            reply = await replies.get()
+            reason = "Desktop browser operation was cancelled."
+            assert reply.request_id == "request-1"
+            assert reply.ok is dispatched  # Unknown controls use a wire-OK safety warning.
+            assert reply.result.get("action_outcome") == ("unknown" if dispatched else None)
+            assert str(reply.result.get("warning") if dispatched else reply.error).startswith(reason)
+            await bridge.on_to_device_event(cancelled)
+            assert await replies.get() == reply  # Replay the settled receipt, not the provider call.
+            await bridge.on_to_device_event(_event(_browser_action("tabs", 2)))
+            following = await replies.get()
+            assert (following.request_id, following.ok) == ("request-2", True)
+            assert browser.calls == [(action, {}), ("tabs", {})]
+    finally:
+        await bridge.stop()
+        await asyncio.wait_for(worker, 3)
+
+
+@pytest.mark.asyncio
 async def test_browser_executor_admits_staggered_tabs_but_never_crosses_a_global_barrier(
     transport: AsyncMock,
     browser_bridge: partial[DesktopBridge],
@@ -2106,14 +2161,16 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rotate", [False, True], ids=["unpair", "rotate"])
+@pytest.mark.parametrize("unpair_before_escape", [False, True], ids=["already-interrupted", "later-escape"])
 async def test_interrupted_pairing_retires_its_latch_only_after_settlement(
     transport: AsyncMock,
     browser_bridge: partial[DesktopBridge],
     monkeypatch: pytest.MonkeyPatch,
     *,
     rotate: bool,
+    unpair_before_escape: bool,
 ) -> None:
-    """Unpairing during Esc unwind must not reopen work or leave an orphaned interruption."""
+    """Unpairing before Esc or during unwind must not reopen work or leave an orphaned interruption."""
     monkeypatch.setattr(
         desktop_bridge_module,
         "authenticated_sender_matches",
@@ -2146,14 +2203,22 @@ async def test_interrupted_pairing_retires_its_latch_only_after_settlement(
         group.create_task(_handle(bridge, event))
         await entered.wait()
         await bridge.on_to_device_event(_event(command, second.controller))  # Queued in the same tab lane.
+        if unpair_before_escape:
+            bridge.update_controllers(next_pairings)
+            assert not bridge.user_interrupted
+            if rotate:
+                with pytest.raises(ValueError, match="Wait for interrupted desktop control"):
+                    bridge.grant_local_control(60, controller_key=controller_journal_key(first.controller))
         await asyncio.to_thread(bridge._on_physical_escape)
         await unwinding.wait()
-        assert bridge.update_controllers(next_pairings)["interrupted_by_user"] is True
+        if not unpair_before_escape:
+            assert bridge.update_controllers(next_pairings)["interrupted_by_user"] is True
         assert bridge._is_controller_interrupted(controller_journal_key(first.controller), "browser")
         assert bridge.local_status()["active_action"] == "browser_control"
         release.set()
     assert bridge.local_status()["controllers"][second_key]["interrupted_by_user"] is True
     assert "interrupted_by_user" not in bridge.grant_local_control(60, controller_key=second_key)
+    assert not bridge.user_interrupted
     if not rotate:
         bridge.update_controllers((second, first))
     await _handle(bridge, event)
@@ -2171,13 +2236,16 @@ async def _escape_during_browser_start(bridge: DesktopBridge, entered: asyncio.E
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("connected", [True, False], ids=["failed-relay", "offline-extension"])
 async def test_failed_browser_tab_inventory_does_not_clear_escape_gate(
     transport: AsyncMock,
     browser_bridge: partial[DesktopBridge],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    *,
+    connected: bool,
 ) -> None:
-    """A connected extension with a failing relay has not proved Chrome has zero tabs."""
+    """An offline extension or a failing relay hasn't proved Chrome has zero tabs."""
     entered, release = asyncio.Event(), asyncio.Event()
     browser = LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path)
     extension = browser._extension
@@ -2191,7 +2259,7 @@ async def test_failed_browser_tab_inventory_does_not_clear_escape_gate(
 
     start_relay = AsyncMock(side_effect=fail_relay)
     monkeypatch.setattr(extension, "start_relay", start_relay)
-    monkeypatch.setattr(extension, "has_connected_peer", lambda: True)
+    monkeypatch.setattr(extension, "has_connected_peer", lambda: connected)
     bridge = browser_bridge(browser)
 
     await _escape_during_browser_start(bridge, entered, release)
@@ -2200,9 +2268,15 @@ async def test_failed_browser_tab_inventory_does_not_clear_escape_gate(
     inventory = _response(transport)
     await _handle(bridge, _event(_browser_action("start", 3)))
     assert _response(transport).result.get("requires_requery") is True
-    assert not inventory.ok
-    assert inventory.error == "Chrome extension relay failed."
-    assert start_relay.await_count == 2
+    if connected:
+        assert not inventory.ok
+        assert inventory.error == "Chrome extension relay failed."
+    else:
+        assert inventory.ok
+        assert inventory.result["provider"] == "local_playwright_extension"
+        assert inventory.result["running"] is False
+        assert inventory.result["tabs"] == []
+    assert start_relay.await_count == 1 + int(connected)
 
 
 @pytest.mark.asyncio
@@ -2225,7 +2299,10 @@ async def test_browser_esc_recovers_from_empty_tabs_but_requires_snapshot_if_a_t
                 msg = "Snapshot did not complete."
                 raise PlaywrightBrowserError(msg)
             tabs = [{"targetId": "a"}] if inventory == "populated" else []
-            return BrowserProviderResult({"status": "ok", "running": inventory != "stopped", "tabs": tabs})
+            provider = "local_playwright_profile" if inventory == "stopped" else "local_playwright_extension"
+            return BrowserProviderResult(
+                {"status": "ok", "provider": provider, "running": inventory != "stopped", "tabs": tabs},
+            )
 
     bridge = browser_bridge(Browser())
     await _escape_during_browser_start(bridge, entered, release)

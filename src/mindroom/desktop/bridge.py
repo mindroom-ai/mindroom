@@ -456,13 +456,18 @@ class DesktopBridge:
 
     def _clear_interruption(self, controller_key: str, domain: _ControlDomain | None = None) -> bool:
         needed = self._interrupted_controllers.get(controller_key)
-        if needed is None or (domain is not None and domain not in needed):
+        if needed is not None and domain is not None and domain not in needed:
             return True
-        if controller_key in self._active_controls.values() or any(
-            key == controller_key and _interruption_domain(command) is not None
-            for (key, _), command in self._in_flight.items()
+        if (needed is not None or controller_key in self._retired_interruptions) and (
+            controller_key in self._active_controls.values()
+            or any(
+                key == controller_key and _interruption_domain(command) is not None
+                for (key, _), command in self._in_flight.items()
+            )
         ):
             return False
+        if needed is None:
+            return True
         if domain is not None:
             needed.discard(domain)
         if domain is None or not needed:
@@ -964,9 +969,10 @@ class DesktopBridge:
         with self._interruption_boundary():
             for key in invalidated_keys:
                 self._control_grants.pop(key, None)
-                if not self._clear_interruption(key):
-                    # Keep the old pairing's Esc fence until its interrupted work has settled.
-                    self._retired_interruptions.add(key)
+                # Retire this pairing's Esc latch after settlement, even if Esc hasn't fired yet.
+                self._retired_interruptions.add(key)
+                if self._clear_interruption(key):
+                    self._retired_interruptions.remove(key)
         if self.shell is not None:
             for key in invalidated_keys:
                 self.shell.revoke(controller_key=key)
@@ -1782,16 +1788,17 @@ class DesktopBridge:
         )
         if isinstance(result, DesktopResponse):
             return result
-        if (
-            reobserve
-            and result.payload.get("status") == "ok"
-            and (action == "snapshot" or result.payload.get("tabs") == [])
-        ):
+        payload = result.payload
+        # An offline extension's empty placeholder says nothing about Chrome's tabs.
+        empty_inventory = payload.get("tabs") == [] and (
+            payload.get("running") is True or payload.get("provider") != "local_playwright_extension"
+        )
+        if reobserve and payload.get("status") == "ok" and (action == "snapshot" or empty_inventory):
             with self._interruption_boundary():
                 if not self._clear_interruption(controller_key, "browser"):
                     return self._user_interrupted_response(command)
         return _Execution(
-            {**result.payload, PARALLEL_EXPLICIT_TARGETS: self._parallel_browser_enabled()},
+            {**payload, PARALLEL_EXPLICIT_TARGETS: self._parallel_browser_enabled()},
             browser_image=result.image,
         )
 
@@ -1885,10 +1892,9 @@ class DesktopBridge:
             if exc.args == (_BROWSER_ESCAPE,):
                 extra = {"action_outcome": "unknown"} if guard.dispatches else {}
                 return self._user_interrupted_response(command, extra={"action": command.action, **extra})
-            if not self._accepting:
-                err = PlaywrightActionOutcomeUnknownError if guard.dispatches else PlaywrightBrowserError
-                raise err(stopped) from exc
-            raise
+            err = PlaywrightActionOutcomeUnknownError if control and guard.dispatches else PlaywrightBrowserError
+            detail = stopped if not self._accepting else "Desktop browser operation was cancelled."
+            raise err(detail) from exc
         finally:
             BROWSER_INPUT_GUARD.reset(token)
 
