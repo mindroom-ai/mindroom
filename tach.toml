@@ -2660,6 +2660,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.desktop_shell"
 depends_on = [
+    "mindroom.desktop",
     "mindroom.desktop.client",
     "mindroom.desktop.configuration",
     "mindroom.desktop.media",
@@ -8558,6 +8559,7 @@ path = "mindroom.commands.desktop_commands"
 depends_on = [
     "mindroom.constants",
     "mindroom.credentials.manager",
+    "mindroom.desktop",
     "mindroom.desktop.configuration",
     "mindroom.desktop.credentials",
     "mindroom.desktop.identity",
@@ -16797,6 +16799,7 @@ depends_on = ["mindroom.delegation.state", "mindroom.tool_system.declarations", 
 path = "mindroom.tools.desktop"
 depends_on = [
     "mindroom.custom_tools.desktop",
+    "mindroom.desktop",
     "mindroom.shell.policy",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
@@ -17814,6 +17817,7 @@ depends_on = [
     "mindroom.custom_tools.attachments",
     "mindroom.custom_tools.desktop",
     "mindroom.custom_tools.desktop_attachment",
+    "mindroom.desktop",
     "mindroom.desktop.client",
     "mindroom.desktop.configuration",
     "mindroom.desktop.media",

@@ -23,6 +23,7 @@ from mindroom.credentials.manager import (
 )
 from mindroom.custom_tools.desktop import DesktopTools, _AppArguments, _LocalArguments, desktop_configuration_for_scope
 from mindroom.delegation.state import SubagentPersona
+from mindroom.desktop import DESKTOP_REQUESTER_REPAIR_GUIDANCE
 from mindroom.desktop.client import DesktopRequestError, DeviceCapabilitiesCache
 from mindroom.desktop.configuration import DesktopConfigurationStatus, desktop_configuration_state
 from mindroom.desktop.credentials import (
@@ -165,7 +166,10 @@ async def test_unconfigured_normal_desktop_tool_advertises_chat_pairing(tmp_path
 
     payload = json.loads(result.content)
     assert payload["status"] == "setup_required"
-    assert "/desktop setup" in payload["message"]
+    message = payload["message"]
+    assert "Ask the requester to pair. To pair, click Give Mac Access (screen-share icon)" in message
+    assert "MindRoom Chat for macOS" in message
+    assert message.index("send a bare `/desktop`") < message.index("Otherwise, send `/desktop setup`")
 
 
 @pytest.mark.asyncio
@@ -1655,6 +1659,7 @@ async def test_unreadable_scoped_desktop_credentials_fail_closed(
     assert payload["status"] == "setup_required"
     assert "Desktop configuration is invalid" in payload["message"]
     assert "could not be read" in payload["message"]
+    assert DESKTOP_REQUESTER_REPAIR_GUIDANCE in payload["message"]
     request.assert_not_awaited()
 
 

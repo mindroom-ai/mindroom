@@ -29,6 +29,8 @@ This page lists every command and covers `/help`, `/hi`, `/config`, and the `/go
 | `/config <operation>` | View and modify configuration (disabled by default, platform administrators only) | [`/config`](#config) |
 | `/reload-plugins` | Force-reload all configured plugins (platform administrators only) | [Plugins](https://docs.mindroom.chat/plugins/#reload-plugins) |
 
+In MindRoom Chat for macOS, bare `/desktop` opens the access sheet instead of reporting status, just like the **Give Mac Access** button (shown as **Mac Access** once connected). Subcommands such as `/desktop status` still go to the agent.
+
 Command names are case-insensitive.
 Other messages starting with `!` (apart from `!goal`) get ``❌ Unknown command. Try `/help` (or `!help`) for available commands.``
 A message starting with `/` that is not a command, such as a file path like `/home/me/notes.txt`, is an ordinary message.
