@@ -5062,6 +5062,7 @@ visibility = ["mindroom.providers.anthropic.messages", "mindroom.providers.claud
 path = "mindroom.providers.cache_ladder"
 depends_on = ["mindroom.hooks.enrichment", "mindroom.providers.claude_wire_blocks"]
 visibility = [
+    "mindroom.providers.anthropic.messages",
     "mindroom.providers.anthropic.prompt_cache",
     "mindroom.providers.openai.openrouter_cache",
 ]
@@ -5100,6 +5101,7 @@ depends_on = [
     "mindroom.providers.anthropic.settings",
     "mindroom.providers.anthropic.wire",
     "mindroom.providers.assistant_turn",
+    "mindroom.providers.cache_ladder",
     "mindroom.providers.claude_wire_blocks",
     "mindroom.providers.credentials",
     "mindroom.providers.errors",
@@ -6010,6 +6012,7 @@ visibility = [
 [[modules]]
 path = "mindroom.routing"
 depends_on = [
+    "mindroom.llm",
     "mindroom.ai_policy",
     "mindroom.config.judgment_resolution",
     "mindroom.helper_usage",
@@ -6113,6 +6116,7 @@ visibility = [
 [[modules]]
 path = "mindroom.teams.formation"
 depends_on = [
+    "mindroom.llm",
     "mindroom.ai_policy",
     "mindroom.config.judgment_resolution",
     "mindroom.judgment.evaluator",
@@ -6633,6 +6637,7 @@ visibility = [
 [[modules]]
 path = "mindroom.topic_generator"
 depends_on = [
+    "mindroom.llm",
     "mindroom.ai_policy",
     "mindroom.helper_usage",
     "mindroom.matrix.room_reconciliation",
@@ -7756,6 +7761,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.thread_tags"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.matrix.joined_members",
     "mindroom.matrix.room_history_reads",
     "mindroom.matrix.room_power",
@@ -10648,7 +10654,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.knowledge.chunk_context"
-depends_on = ["mindroom.agent_loop.helper", "mindroom.helper_usage", "mindroom.providers.registry"]
+depends_on = ["mindroom.llm", "mindroom.agent_loop.helper", "mindroom.helper_usage", "mindroom.providers.registry"]
 visibility = ["mindroom.knowledge.file_indexer"]
 
 [[modules]]
@@ -15561,6 +15567,7 @@ visibility = ["mindroom.knowledge_graph.store"]
 [[modules]]
 path = "mindroom.knowledge_graph.clients"
 depends_on = [
+    "mindroom.llm",
     "mindroom.embeddings.errors",
     "mindroom.helper_usage",
     "mindroom.knowledge_graph.async_support",
@@ -16078,6 +16085,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.call_transcripts"
 depends_on = [
+    "mindroom.llm",
     "mindroom.ai_policy",
     "mindroom.agent_loop.helper",
     "mindroom.api.app_state",

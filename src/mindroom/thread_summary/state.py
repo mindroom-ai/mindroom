@@ -139,11 +139,14 @@ class SummaryState:
                 newest_decision = order
                 pinned = recorded
         turn_restrictions = UNRESTRICTED
-        if winning_notice is not None and is_historical_managed is not None:
+        if winning_notice is not None:
             turn_restrictions = authenticated_content_denials(
                 winning_notice.sender,
                 winning_notice.content,
-                is_historical_managed,
+                lambda sender: (
+                    sender in trusted_sender_ids
+                    or (is_historical_managed is not None and is_historical_managed(sender))
+                ),
             )
         return cls(
             ordinary_messages=tuple(ordinary),

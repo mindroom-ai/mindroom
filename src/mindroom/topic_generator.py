@@ -11,6 +11,7 @@ from mindroom.agent_loop.helper import complete_prompt
 from mindroom.ai_policy import AIPolicyError
 from mindroom.entity_resolution import configured_routable_entity_names_for_room
 from mindroom.helper_usage import record_system_usage
+from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
 from mindroom.matrix import state as matrix_state
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_state_event
@@ -104,6 +105,7 @@ Generate the topic:"""
             prompt,
             instructions=["Generate contextual room topics"],
             schema=_RoomTopic,
+            overrides=RequestOverrides(prompt_cache=False),
         )
     except Exception:
         logger.exception("room_topic_generation_failed", room_key=room_key)

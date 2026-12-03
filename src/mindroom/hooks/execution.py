@@ -440,7 +440,7 @@ def judgment_observation(
     thread_id: str | None = None,
     turn_id: str | None = None,
     parent_turn_id: str | None = None,
-    turn_restrictions: TurnRestrictions = UNRESTRICTED,
+    turn_restrictions: TurnRestrictions | Callable[[], TurnRestrictions] = UNRESTRICTED,
 ) -> AbstractContextManager[None]:
     """Observe judgments in this scope without waiting for plugin hooks or sharing request authority."""
     event = EVENT_JUDGMENT_COMPLETED
@@ -460,6 +460,7 @@ def judgment_observation(
             if dropped & (dropped - 1) == 0:
                 logger.warning("Dropping judgment observations at capacity", dropped=dropped)
             return
+        restrictions = turn_restrictions if isinstance(turn_restrictions, TurnRestrictions) else turn_restrictions()
         context = JudgmentCompletedContext(
             **base,
             summary=summary,
@@ -469,7 +470,7 @@ def judgment_observation(
             turn_id=turn_id,
             parent_turn_id=parent_turn_id,
             _turn_restrictions=TurnRestrictions.combine(
-                (turn_restrictions, current_judgment_input_restrictions()),
+                (restrictions, current_judgment_input_restrictions()),
             ).derived(),
         )
         # Keep the room guards in the detached task. emit owns the depth increment and cap.
@@ -494,7 +495,7 @@ def bot_judgment_observation(
     room_id: str,
     thread_id: str | None,
     turn_id: str | None = None,
-    turn_restrictions: TurnRestrictions = UNRESTRICTED,
+    turn_restrictions: TurnRestrictions | Callable[[], TurnRestrictions] = UNRESTRICTED,
 ) -> AbstractContextManager[None]:
     """Observe a bot's judgments before it has installed a tool runtime context."""
     if not support.registry.has_hooks(EVENT_JUDGMENT_COMPLETED):

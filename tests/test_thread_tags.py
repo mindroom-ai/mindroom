@@ -379,6 +379,45 @@ async def test_set_thread_tag_writes_state_and_returns_state() -> None:
 
 
 @pytest.mark.asyncio
+async def test_cancelled_tag_removal_persists_receipt_before_unlocking_observation() -> None:
+    """A Matrix-accepted tombstone cannot be observed before its receipt, even on cancellation."""
+    room_id, thread_id, tag = "!room:localhost", "$thread-root:localhost", "resolved"
+    state_key = _thread_tag_state_key(thread_id, tag)
+    current_events = {state_key: _tag_record_content()}
+    client = _tag_writer_client("@alice:localhost", current_events)
+    observation_lock = asyncio.Lock()
+    receipt_started = asyncio.Event()
+    finish_receipt = asyncio.Event()
+    receipts: list[tuple[str, str, str]] = []
+
+    async def persist(event_id: str, thread_root_id: str, removed_tag: str) -> None:
+        receipt_started.set()
+        await finish_receipt.wait()
+        assert observation_lock.locked()
+        receipts.append((event_id, thread_root_id, removed_tag))
+
+    @asynccontextmanager
+    async def track(_room_id: str, _restrictions: TurnRestrictions) -> AsyncIterator[TagRemovalCallback]:
+        async with observation_lock:
+            yield persist
+
+    tracker = Mock(spec=TagRemovalTracker)
+    tracker.track_tag_removal.side_effect = track
+    task = asyncio.create_task(remove_thread_tag(client, room_id, thread_id, tag, tag_removal_tracker=tracker))
+    try:
+        await asyncio.wait_for(receipt_started.wait(), 1)
+        assert current_events[state_key] == {}
+    finally:
+        task.cancel()
+        finish_receipt.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert receipts == [("$state", thread_id, tag)]
+    assert not observation_lock.locked()
+
+
+@pytest.mark.asyncio
 async def test_manual_tag_started_first_prevents_automatic_tag_batch() -> None:
     """A manual write holding the shared lock should win before the automatic empty check."""
     current_events: dict[str, dict[str, object]] = {}

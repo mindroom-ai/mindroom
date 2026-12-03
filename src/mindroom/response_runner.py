@@ -681,7 +681,12 @@ class ResponseRunner:
                         room_id=request.room_id,
                         thread_id=request.thread_id,
                         turn_id=request.turn_id,
-                        turn_restrictions=request.response_envelope.origin.restrictions,
+                        turn_restrictions=lambda: TurnRestrictions.combine(
+                            (
+                                request.response_envelope.origin.restrictions,
+                                handle.base.turn_restrictions if (handle := current_span()) is not None else None,
+                            ),
+                        ),
                     ),
                     guarded_room(request.room_id) if request.contact is not None else nullcontext(),
                 ):

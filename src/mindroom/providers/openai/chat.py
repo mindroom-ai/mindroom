@@ -197,6 +197,8 @@ class ChatAdapter:
         """Identify the tool definitions and settings the body ``stream`` sends for ``request``."""
         if self.settings.has_body_overrides(("messages",)):
             return None
+        # Claude upstreams can read the same prefix across write TTLs, including the marked tools.
+        request = replace(request, overrides=replace(request.overrides, prompt_cache_ttl=None))
         body = sdk_request_body(self._request_kwargs(replace(request, messages=())), SDK_OPTION_KEYS)
         # Wrapping changes the tokens Gemini sees compared with unwrapped requests.
         wrapping = (
@@ -234,10 +236,11 @@ class ChatAdapter:
         if self.wire.route != "openrouter":
             return None
         # OpenRouter forwards Claude cache breakpoints to Anthropic upstreams.
+        ttl = request.overrides.prompt_cache_ttl
         return openrouter_prompt_cache_control(
             self.identity.id,
             cache_system_prompt=self.settings.cache_system_prompt and request.overrides.prompt_cache,
-            extended_cache_time=self.settings.extended_cache_time,
+            extended_cache_time=self.settings.extended_cache_time if ttl is None else ttl == "1h",
         )
 
     def _chat_kwargs(self, request: ModelRequest) -> dict[str, Any]:

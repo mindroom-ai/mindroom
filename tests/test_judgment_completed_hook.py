@@ -441,6 +441,39 @@ async def test_detached_judgment_hook_send_inherits_tool_turn_denials(
 
 
 @pytest.mark.asyncio
+async def test_judgment_hook_resolves_turn_denials_when_the_judgment_completes(
+    tmp_path: Path,
+    observations: tuple[HookBindings, asyncio.Queue[JudgmentCompletedContext]],
+) -> None:
+    """A detached hook inherits restrictions added while the judgment was in flight."""
+    bindings, events = observations
+    sender = AsyncMock(return_value="$audit")
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    tightened = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
+
+    def respond(_: httpx.Request) -> httpx.Response:
+        nonlocal restrictions
+        restrictions = tightened
+        return _reply({"type": "predicate", "probability": 0.9})
+
+    client = JudgmentClient(api_key="fake", wire=OPENAI_DECISIONS, transport=httpx.MockTransport(respond))
+    with judgment_observation(
+        replace(bindings, message_sender=sender),
+        Config(),
+        test_runtime_paths(tmp_path),
+        agent_name="agent",
+        room_id=_ROOM,
+        turn_restrictions=lambda: restrictions,
+    ):
+        await _boolean_evaluator(client)(build_judgment_request(_QUESTION, _MESSAGES, instructions=""))
+    restrictions = TurnRestrictions()
+
+    completed = await asyncio.wait_for(events.get(), 1)
+    assert await completed.send_message(_ROOM, "Audit") == "$audit"
+    assert sender.await_args.args[4][TURN_RESTRICTIONS_KEY] == tightened.to_dict()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "active_denials",
     [frozenset(), frozenset({"active:write"})],

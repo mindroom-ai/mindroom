@@ -13,6 +13,7 @@ The Claude adapter (``providers/anthropic/prompt_cache.py``) and the OpenRouter 
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from mindroom.hooks.enrichment import is_transient_context
@@ -21,6 +22,7 @@ from mindroom.providers.claude_wire_blocks import TOOL_SEARCH_TOOL_TYPE, Rebuilt
 __all__ = [
     "MAX_CACHE_MARKERS",
     "MESSAGE_RUNG_COUNT",
+    "contains_cache_marker",
     "has_cache_marker",
     "mark_last_tool",
     "mark_message_cache_rungs",
@@ -46,6 +48,15 @@ def has_cache_marker(block: object) -> bool:
     """Return whether a wire-format block or tool already carries a ``cache_control`` marker."""
     block_dict = as_dict(block)
     return block_dict is not None and block_dict.get("cache_control") is not None
+
+
+def contains_cache_marker(value: object) -> bool:
+    """Check recursively for an explicitly authored ``cache_control`` field."""
+    if isinstance(value, Mapping):
+        return "cache_control" in value or any(contains_cache_marker(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(contains_cache_marker(item) for item in value)
+    return False
 
 
 def _is_markable_block(block: object) -> bool:

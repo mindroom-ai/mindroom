@@ -16,6 +16,7 @@ from weakref import WeakValueDictionary
 import nio
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator
 
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import THREAD_TAGS_EVENT_TYPE
 from mindroom.logging_config import get_logger
 from mindroom.matrix.joined_members import read_joined_members
@@ -602,7 +603,11 @@ async def track_thread_tag_removal(
                 and isinstance(response, nio.RoomPutStateResponse)
                 and response.event_id
             ):
-                await on_removed(response.event_id, *tag_key)
+
+                async def persist() -> None:
+                    await on_removed(response.event_id, *tag_key)
+
+                await run_coroutine_until_complete(persist())
 
         yield receipt
 
