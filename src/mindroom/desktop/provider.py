@@ -756,7 +756,7 @@ class PyAutoGuiDesktopProvider:
                 nothing_sent_message=(
                     "The allowed application window changed before any input was sent; nothing was typed."
                 ),
-                is_interrupted=is_interrupted,
+                keyboard_target=target,
             )
 
             def chunk_guard() -> None:
@@ -767,7 +767,7 @@ class PyAutoGuiDesktopProvider:
             target_pid,
             resolved_window_id,
             text,
-            before_chunk=_interruptible_chunk_guard(chunk_guard, is_interrupted, target.mark_input_started),
+            before_chunk=_interruptible_chunk_guard(target, is_interrupted, guard=chunk_guard),
         )
 
     def type_text(
@@ -813,7 +813,7 @@ class PyAutoGuiDesktopProvider:
         if sys.platform == "darwin" and target.process_id is not None:
             self._type_text_background(target, process_id=target.process_id, text=text, is_interrupted=is_interrupted)
             return
-        chunk_guard = _interruptible_chunk_guard(target, is_interrupted, target.mark_input_started)
+        chunk_guard = _interruptible_chunk_guard(target, is_interrupted)
         if sys.platform == "darwin":
             _type_macos_unicode(text, before_chunk=chunk_guard)
         else:
@@ -1227,12 +1227,14 @@ class PyAutoGuiDesktopProvider:
         resolved_target: tuple[int, int, DesktopRect],
         nothing_sent_message: str,
         is_interrupted: Callable[[], bool] | None = None,
+        keyboard_target: KeyboardTarget | None = None,
     ) -> Callable[[], None]:
         """Verify the background target window still exists with the same PID/window_id/bounds, ignoring occlusion."""
-        posted = False
+        pointer_posted = False
 
         def verify() -> None:
-            nonlocal posted
+            nonlocal pointer_posted
+            posted = keyboard_target.input_started if keyboard_target is not None else pointer_posted
             if is_interrupted is not None and is_interrupted():
                 raise UserInterruptedError(input_sent=posted)
             cause: DesktopProviderError | None = None
@@ -1253,7 +1255,8 @@ class PyAutoGuiDesktopProvider:
                 raise AccessibilityActionOutcomeUnknownError(msg) from cause
             if is_interrupted is not None and is_interrupted():
                 raise UserInterruptedError(input_sent=posted)
-            posted = True
+            if keyboard_target is None:
+                pointer_posted = True
 
         return verify
 
@@ -1744,24 +1747,20 @@ def _pillow_image_from_macos_capture(cg_image: object) -> PillowImage:
 
 
 def _interruptible_chunk_guard(
-    guard: Callable[[], None],
+    target: KeyboardTarget,
     is_interrupted: Callable[[], bool] | None,
-    mark_input_started: Callable[[], None] | None,
+    *,
+    guard: Callable[[], None] | None = None,
 ) -> Callable[[], None]:
-    if is_interrupted is None and mark_input_started is None:
-        return guard
-    chunks_started = 0
+    check = target if guard is None else guard
 
     def checked() -> None:
-        nonlocal chunks_started
         if is_interrupted is not None and is_interrupted():
-            raise UserInterruptedError(input_sent=chunks_started > 0)
-        guard()
+            raise UserInterruptedError(input_sent=target.input_started)
+        check()
         if is_interrupted is not None and is_interrupted():
-            raise UserInterruptedError(input_sent=chunks_started > 0)
-        if mark_input_started is not None:
-            mark_input_started()
-        chunks_started += 1
+            raise UserInterruptedError(input_sent=target.input_started)
+        target.mark_input_started()
 
     return checked
 
@@ -1774,7 +1773,11 @@ def _interruptible_keyboard_target(
         return target
     guard = _interruptible_input_guard(target, is_interrupted)
     assert guard is not None
-    return replace(target, guard=guard)
+    return replace(
+        target,
+        guard=guard,
+        preflight_guard=_interruptible_input_guard(target.preflight, is_interrupted),
+    )
 
 
 def _interruptible_input_guard(

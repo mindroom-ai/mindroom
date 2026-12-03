@@ -260,7 +260,7 @@ class FakeMacServices:
             if attribute == self.kAXFocusedUIElementAttribute:
                 return 0, self.attributes.get(reference, {}).get(attribute, self.focused_element)
         value = self.attributes.get(reference, {}).get(attribute)
-        return (0, value) if value is not None else (1, None)
+        return (0, value) if value is not None else (-25212, None)
 
     @staticmethod
     def AXValueGetValue(value: object, _kind: str, _unused: object) -> tuple[bool, object]:
@@ -1209,7 +1209,6 @@ def test_untargeted_keyboard_guard_works_in_background_and_tracks_window_validit
     assert workspace.applications[0].activation_options == []
     assert target.process_id == 42
     target()
-    assert target.mark_input_started is not None
     target.mark_input_started()
     services.attributes["window-1"]["size"] = SimpleNamespace(width=900, height=600)
     with pytest.raises(AccessibilityActionOutcomeUnknownError, match="outcome may be partial"):
@@ -1243,8 +1242,80 @@ def test_untargeted_keyboard_rechecks_secure_focus(monkeypatch: pytest.MonkeyPat
     services.attributes["system-wide"] = {services.kAXFocusedUIElementAttribute: "password"}
     if primary_screen:
         services.attributes["password"].update(role="AXSecureTextField", subrole=None)
-    with pytest.raises(AccessibilityError, match="Secure text fields"):
+    with pytest.raises(AccessibilityError, match="no keyboard input was sent"):
         target()
+
+
+@pytest.mark.parametrize("attribute", ["focused_element", "subrole"])
+@pytest.mark.parametrize("ax_error", [-25212, -25205, -25208])
+def test_macos_keyboard_allows_missing_optional_focus_attributes(
+    monkeypatch: pytest.MonkeyPatch,
+    attribute: str,
+    ax_error: int,
+) -> None:
+    """An app without focus or an ordinary text field without a subrole can still receive keys."""
+    backend, services, _ = _fake_mac_backend()
+    services.focused_element = "field"
+    services.attributes["field"] = {"role": "AXTextField"}
+    copy_attribute = services.AXUIElementCopyAttributeValue
+
+    def read(ref: object, attr: str, out: object) -> tuple[int, object | None]:
+        return (ax_error, None) if attr == attribute else copy_attribute(ref, attr, out)
+
+    monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", read)
+    state = backend.get_app_state("com.example.Editor")
+    backend.prepare_keyboard(state.app_id, state.state_id)()
+
+
+@pytest.mark.parametrize(
+    ("attribute", "ax_error"),
+    [("focused_element", -25204), ("role", -25204), ("subrole", -25204), ("role", -25205)],
+)
+@pytest.mark.parametrize("sent_first_chunk", [False, True], ids=["before-input", "partial-input"])
+def test_macos_type_text_fails_closed_on_ax_focus_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    attribute: str,
+    ax_error: int,
+    *,
+    sent_first_chunk: bool,
+) -> None:
+    """Only verified key deliveries count toward a partial outcome; AX read errors stop further typing."""
+    backend, services, _ = _fake_mac_backend()
+    services.focused_element = "field"
+    services.attributes["field"] = {"role": "AXTextField"}
+    copy_attribute = services.AXUIElementCopyAttributeValue
+    posts: list[str] = []
+
+    def read(ref: object, attr: str, out: object) -> tuple[int, object | None]:
+        if attr == attribute and ref in {("app", 42), "field"} and (posts or not sent_first_chunk):
+            return ax_error, None
+        return copy_attribute(ref, attr, out)
+
+    def post_key(
+        _pid: int,
+        _keycode: int,
+        *,
+        before_deliver: Callable[[], None],
+        unicode_chunk: str,
+        **_kw: object,
+    ) -> None:
+        before_deliver()
+        posts.append(unicode_chunk)
+
+    monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", read)
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
+    monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_args, **_kw: 101)
+    monkeypatch.setattr("mindroom.desktop.macos_input._post_pid_key", post_key)
+    provider = object.__new__(PyAutoGuiDesktopProvider)
+    provider._accessibility = backend
+    state = backend.get_app_state("com.example.Editor")
+    error = AccessibilityActionOutcomeUnknownError if sent_first_chunk else AccessibilityError
+    message = "outcome may be partial" if sent_first_chunk else "no keyboard input was sent"
+    with pytest.raises(error, match=message) as refused:
+        provider.type_text(app_id=state.app_id, state_id=state.state_id, text="a" * 32)
+    assert type(refused.value) is error
+    assert f"error {ax_error}" in str(refused.value)
+    assert posts == ["a" * 16] * sent_first_chunk
 
 
 def test_macos_type_text_reports_partial_if_secure_focus_changes_between_chunks(
@@ -1903,7 +1974,6 @@ def test_mac_window_title_exposure_and_fallback_drift_guard(monkeypatch: pytest.
     state_edit = backend.get_app_state("com.example.Editor", include_elements=False)
     kb_edit = backend.prepare_keyboard(state_edit.app_id, state_edit.state_id, allow_window_fallback=True)
     kb_edit()
-    assert kb_edit.mark_input_started is not None
     kb_edit.mark_input_started()
     services.attributes["window-1"]["title"] = "Draft.txt — Edited"
     kb_edit()
@@ -4119,6 +4189,45 @@ def test_mac_xpc_sheet_propagates_input_window_id_and_allow_xpc_panel_across_tar
     )
 
 
+def _assert_menu_checks_secure_focus_after_raising_sibling(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: MacAccessibilityBackend,
+    services: FakeMacServices,
+    workspace: FakeWorkspace,
+) -> None:
+    services.attributes["password"]["AXWindow"] = "window-1"
+    services.attributes["field-2"] = {"role": "AXTextField", "AXWindow": "window-2"}
+    next_window_focus = "field-2"
+    services.focused_element = "password"
+
+    # Non-focused sibling window-2 must not inherit window-1's input_window_id or skip host AXMenuBar shortcuts.
+    state_2 = backend.get_app_state("com.example.Editor", window_id=202)
+    kb_2 = backend.prepare_keyboard(state_2.app_id, state_2.state_id)
+    assert (kb_2.window_id, kb_2.input_window_id, kb_2.allow_xpc_panel) == (202, None, False)
+    perform_action = services.AXUIElementPerformAction
+
+    def press_save_on_key_window(ref: object, action: str) -> int:
+        if action == "AXRaise":
+            assert isinstance(ref, str)
+            services.window = ref
+            services.focused_element = next_window_focus if ref == "window-2" else "password"
+        if action == "AXPress":
+            assert workspace.frontmostApplication() is workspace.applications[0]
+            assert services.window == "window-2"
+        return perform_action(ref, action)
+
+    monkeypatch.setattr(services, "AXUIElementPerformAction", press_save_on_key_window)
+    assert backend.perform_menu_shortcut(state_2.app_id, state_2.state_id, ("command", "s"), target=kb_2) is True
+    assert services.performed_actions == [("window-2", "AXRaise"), ("save-item", "AXPress"), ("window-1", "AXRaise")]
+
+    # A previously focused sibling password field must not block the shortcut, but one in window-2 must.
+    next_window_focus = "password"
+    services.performed_actions.clear()
+    with pytest.raises(AccessibilityError, match="no keyboard input was sent"):
+        backend.perform_menu_shortcut(state_2.app_id, state_2.state_id, ("command", "s"), target=kb_2)
+    assert services.performed_actions == [("window-2", "AXRaise"), ("window-1", "AXRaise")]
+
+
 @pytest.mark.parametrize("active", [True, False])
 def test_mac_prepare_keyboard_ignores_sibling_window_focus_and_keeps_attached_sheet_focus(
     monkeypatch: pytest.MonkeyPatch,
@@ -4154,29 +4263,12 @@ def test_mac_prepare_keyboard_ignores_sibling_window_focus_and_keeps_attached_sh
             "save-item": {"role": "AXMenuItem", "title": "Save", "AXMenuItemCmdChar": "S", "enabled": True},
         },
     )
-    services.focused_element = "field-1"
-
-    # Non-focused sibling window-2 must not inherit window-1's input_window_id or skip host AXMenuBar shortcuts.
-    state_2 = backend.get_app_state("com.example.Editor", window_id=202)
-    kb_2 = backend.prepare_keyboard(state_2.app_id, state_2.state_id)
-    assert (kb_2.window_id, kb_2.input_window_id, kb_2.allow_xpc_panel) == (202, None, False)
-    perform_action = services.AXUIElementPerformAction
-
-    def press_save_on_key_window(ref: object, action: str) -> int:
-        if action == "AXRaise":
-            assert isinstance(ref, str)
-            services.window = ref
-        if action == "AXPress":
-            assert workspace.frontmostApplication() is app
-            assert services.window == "window-2"
-        return perform_action(ref, action)
-
-    monkeypatch.setattr(services, "AXUIElementPerformAction", press_save_on_key_window)
-    assert backend.perform_menu_shortcut(state_2.app_id, state_2.state_id, ("command", "s"), target=kb_2) is True
-    assert services.performed_actions == [("window-2", "AXRaise"), ("save-item", "AXPress"), ("window-1", "AXRaise")]
+    with monkeypatch.context() as patch:
+        _assert_menu_checks_secure_focus_after_raising_sibling(patch, backend, services, workspace)
     assert workspace.frontmostApplication() is (app if active else previous)
 
     # Same-window focus keeps input_window_id.
+    services.focused_element = "field-1"
     state_1 = backend.get_app_state("com.example.Editor", window_id=101)
     kb_1 = backend.prepare_keyboard(state_1.app_id, state_1.state_id)
     assert (kb_1.window_id, kb_1.input_window_id, kb_1.allow_xpc_panel) == (101, 101, False)

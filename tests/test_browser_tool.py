@@ -1920,6 +1920,18 @@ async def test_dialog_action_answers_only_the_next_dialog(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_timeout", [0, -1, True, 1.5, "500"])
+async def test_host_dialog_rejects_invalid_timeout(monkeypatch: pytest.MonkeyPatch, invalid_timeout: object) -> None:
+    """Invalid arm lifetimes fail before launching a host browser or answering a dialog."""
+    tool = BrowserTools(TEST_RUNTIME_PATHS)
+    ensure_profile = AsyncMock()
+    monkeypatch.setattr(tool, "_ensure_profile", ensure_profile)
+    with pytest.raises(ValueError, match="timeoutMs must be a positive integer"):
+        await tool.browser_control(action="dialog", timeoutMs=cast("int", invalid_timeout))
+    ensure_profile.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_dialog_action_resolves_open_dialog_immediately(monkeypatch: pytest.MonkeyPatch) -> None:
     """Calling action='dialog' while a dialog is already open resolves it immediately instead of only arming."""
     tool = BrowserTools(TEST_RUNTIME_PATHS)

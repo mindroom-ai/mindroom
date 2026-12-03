@@ -20,7 +20,7 @@ import httpx
 import pytest
 from PIL import Image
 
-from mindroom.browser.page_controller import BrowserTabRegistry
+from mindroom.browser.page_controller import BrowserTabRegistry, record_active_dialog
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
 from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
@@ -1949,6 +1949,25 @@ async def test_extension_relay_stop_only_closes_tabs_with_safe_worker(peer_versi
     assert calls == [("tabs.detachAll", {"closeAgentTabs": close_tabs})]
 
 
+async def _keep_tab_with_dialog_and_stop(
+    sim: SimulatedChromeExtension,
+    provider: LocalPlaywrightDesktopBrowser,
+    target_id: str,
+    chrome_tab_id: int,
+) -> None:
+    """A dialog must survive Stop even though Python hasn't seen that the user kept its tab."""
+    sim.simulate_tab_updated(chrome_tab_id, group_id=-1)
+    assert chrome_tab_id in sim.user_kept_tab_ids
+    tab = provider.registry.tabs[target_id]
+    assert tab.owns_tab
+    dialog = Mock(type="confirm", message="Continue?", default_value="", dismiss=AsyncMock())
+    record_active_dialog(tab, dialog)
+
+    await provider.execute("stop", {})
+    dialog.dismiss.assert_not_called()
+    assert tab.active_dialog is None
+
+
 @pytest.mark.asyncio
 async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path: Path) -> None:
     """E2E extension mode surfaces owned tabs, groups agent tabs, preserves user/kept tabs on disconnect, and cleans up on stop/close."""
@@ -1989,11 +2008,7 @@ async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path
             await provider.execute("snapshot", {"targetId": user_id})
             await provider.execute("snapshot", {"targetId": kept_id})
 
-            # The browser can promote a live agent tab without the provider listing tabs before stop.
-            sim.simulate_tab_updated(kept_cid, group_id=-1)
-            assert kept_cid in sim.user_kept_tab_ids
-
-            await provider.execute("stop", {})
+            await _keep_tab_with_dialog_and_stop(sim, provider, kept_id, kept_cid)
             assert sim.detach_all_close_flags[-1] is True
             await wait_for_condition(
                 lambda: not any("/agent-temp" in str(i.get("url")) for i in sim._target_infos.values()),

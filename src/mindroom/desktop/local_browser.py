@@ -447,7 +447,8 @@ class LocalPlaywrightDesktopBrowser:
                 self._stopping = False
 
     async def _teardown_handles(self, *, close_agent_tabs: bool = False) -> None:
-        await pc.close_tabs_for_teardown(self.registry.tabs.values())
+        # Chrome, not the current Python tab state, knows which extension tabs the user kept.
+        await pc.close_tabs_for_teardown(self.registry.tabs.values(), dismiss_owned_dialogs=self._extension is None)
         if close_agent_tabs and self._extension is not None:
             await self._extension.stop(close_agent_tabs=True)
         context, browser, playwright, proxy, relay = self._clear_live_handles()

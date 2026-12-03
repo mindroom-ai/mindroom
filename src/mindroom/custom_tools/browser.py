@@ -395,6 +395,12 @@ def _validate_desktop_browser_url(
     )
 
 
+def _validate_browser_timeout(timeout_ms: int | None) -> None:
+    if timeout_ms is not None and (isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0):
+        msg = "timeoutMs must be a positive integer."
+        raise ValueError(msg)
+
+
 def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
     action: str,
     *,
@@ -462,9 +468,7 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
     if timeout_ms is not None and action not in {"upload", "dialog"}:
         msg = "Browser target=desktop does not support: timeoutMs."
         raise ValueError(msg)
-    if timeout_ms is not None and (isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0):
-        msg = "timeoutMs must be a positive integer."
-        raise ValueError(msg)
+    _validate_browser_timeout(timeout_ms)
 
     if action == "open":
         normalized_url = _clean_str(target_url)
@@ -1872,6 +1876,7 @@ class BrowserTools(Toolkit):
         prompt_text: str | None,
         timeout_ms: int | None,
     ) -> dict[str, Any]:
+        _validate_browser_timeout(timeout_ms)
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
         payload: dict[str, Any] = {
