@@ -496,15 +496,16 @@ async def _open_owner_room(
                     },
                 ],
             )
-            if room_id is None:
+            if room_id is None or not await invite_to_room(client, room_id, owner):
+                # The agent's bot leaves a room it does not keep when it starts.
                 return None
-            # Kept before the invite, so the agent's bot does not leave the room when it starts.
+            # Kept before the reload that starts the agent's bot, which would otherwise leave the room.
             await run_blocking_until_complete(
                 remember_invited_room,
                 invited_rooms_path(runtime_paths, user.agent_name),
                 room_id,
             )
-            return room_id if await invite_to_room(client, room_id, owner) else None
+            return room_id
     except Exception:
         logger.warning("created_agent_room_failed", agent_name=user.agent_name, exc_info=True)
         return None

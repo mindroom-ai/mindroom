@@ -1128,7 +1128,12 @@ async def throwaway_agent_session(
         yield client
     finally:
         try:
-            await client.logout()
+            response = await client.logout()
+            if isinstance(response, nio.LogoutError):
+                logger.warning("throwaway_session_logout_failed", user_id=credentials.user_id, error=str(response))
+        except Exception:
+            # The work is done either way; the device only lingers on the homeserver.
+            logger.warning("throwaway_session_logout_failed", user_id=credentials.user_id, exc_info=True)
         finally:
             await client.close()
 

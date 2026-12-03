@@ -919,17 +919,20 @@ async def test_a_room_that_cannot_be_opened_still_leaves_the_agent_created(
     tmp_path: Path,
     aioresponse: aioresponses,
 ) -> None:
-    """A homeserver refusing the room keeps the agent, reports no room, and still signs the throwaway device out."""
+    """A refused invite keeps the agent, reports no room, keeps none for the bot, and still signs the device out."""
     config = _config(tmp_path)
     paths = test_runtime_paths(tmp_path)
     _login(aioresponse)
-    aioresponse.post(_matrix("createRoom"), status=403, payload={"errcode": "M_FORBIDDEN", "error": "no"})
+    aioresponse.post(_matrix("createRoom"), payload={"room_id": "!agent:localhost"})
+    aioresponse.post(_matrix(r"rooms/!agent:localhost/invite"), status=403, payload={"errcode": "M_FORBIDDEN"})
 
     created = await _create(config, paths, _register_with_password())
 
     assert created == ("@mindroom_creator_research:localhost", None)
     assert [entry.agent_name for entry in read_personal_agent_roster_file(paths).created] == ["creator_research"]
     assert len(_requests(aioresponse, "POST", "logout")) == 1
+    # The bot leaves a room its owner was never invited to when it starts.
+    assert read_invited_rooms(paths, validate_config_with_runtime(deepcopy(BASE), paths), "creator_research") == set()
 
 
 @pytest.mark.asyncio
