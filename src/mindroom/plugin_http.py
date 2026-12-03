@@ -21,8 +21,10 @@ from mindroom.api.client_sessions import (
     SESSION_PROTOCOL,
     allowed_client_origin,
     client_session_store,
+    has_any_session_subprotocol,
     offered_session,
     presented_session,
+    presented_ws_session,
 )
 from mindroom.api.config_lifecycle import (
     bind_current_request_snapshot,
@@ -151,21 +153,27 @@ async def client_stream(
     room_id: str | None = None,
     *,
     admit: Callable[[ClientUser], bool | Awaitable[bool]] | None = None,
+    allow_native_bearer: bool = False,
 ) -> AsyncIterator[ClientUser]:
     """Sign a websocket's caller in with their client session, accept it, and yield their user while it stays signed in.
 
     The client offers the subprotocols ``mindroom-session`` and ``mindroom-session.<session_token>``, from an origin
-    ``MINDROOM_COMPUTER_ALLOWED_ORIGINS`` lists, and given ``room_id`` its user must be joined to that room. Given
+    ``MINDROOM_COMPUTER_ALLOWED_ORIGINS`` lists. Opted-in routes also accept a native bearer header without any
+    Origin, Cookie, or competing session credential. Given ``room_id`` the user must be joined to that room. Given
     ``admit``, the route's own rule, sync or async, is then asked whether to let the user in. Before accepting, a
     refusal raises ``HTTPException``, which the handshake answers: 401 for no live session, 403 for another origin or a
     non-member, 503 when membership is unavailable, ``admit`` returns false, or the user already holds 16 open streams
-    across every route on ``client_stream``. Once accepted with ``mindroom-session``, the block is cancelled where it
+    across every route on ``client_stream``. Once accepted, the block is cancelled where it
     waits and the websocket closed with 4401 when the session expires or is revoked, and given ``room_id``, with 1008
     when a recheck finds the user gone or 1013 when one fails; code after the block runs.
     """
-    if not allowed_client_origin(websocket):
+    native = allow_native_bearer and "authorization" in websocket.headers
+    if native:
+        _require_native_handshake(websocket)
+    elif not allowed_client_origin(websocket):
         raise HTTPException(403, "Origin is not allowed.")
-    session = offered_session(websocket)
+    read_session = presented_ws_session if native else offered_session
+    session = read_session(websocket)
     user = ClientUser(session.user_id)
     if room_id is not None:
         await _require_joined(websocket, session.user_id, room_id)
@@ -176,9 +184,9 @@ async def client_stream(
         if not answer:
             raise HTTPException(503, "The route refused this stream; try again later.")
     # The session may have ended while membership was read or the route's check ran.
-    offered_session(websocket)
+    read_session(websocket)
     with _stream_slot(user.user_id):
-        await websocket.accept(subprotocol=SESSION_PROTOCOL)
+        await websocket.accept(subprotocol=None if native else SESSION_PROTOCOL)
         stream = asyncio.timeout(None)
 
         async def watch() -> tuple[int, str]:
@@ -199,6 +207,16 @@ async def client_stream(
                 await websocket.close(*watcher.result())
         finally:
             watcher.cancel()
+
+
+def _require_native_handshake(websocket: WebSocket) -> None:
+    if (
+        "origin" in websocket.headers
+        or "cookie" in websocket.headers
+        or has_any_session_subprotocol(websocket)
+        or any(key in websocket.query_params for key in ("token", "access_token", "session_token"))
+    ):
+        raise HTTPException(403, "Native bearer authentication cannot be combined with browser or URL credentials.")
 
 
 @contextmanager

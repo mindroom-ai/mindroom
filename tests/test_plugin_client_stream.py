@@ -89,6 +89,13 @@ async def waits(websocket: WebSocket) -> None:
     _probe.after_block.append(user.user_id)
 
 
+@router.websocket("/native/{room_id}")
+async def native(websocket: WebSocket, room_id: str) -> None:
+    async with client_stream(websocket, room_id, allow_native_bearer=True) as user:
+        await websocket.send_text(user.user_id)
+        await asyncio.Event().wait()
+
+
 @router.websocket("/times-out")
 async def times_out(websocket: WebSocket) -> None:
     try:
@@ -262,6 +269,53 @@ def test_an_allowed_handshake_is_accepted_with_the_session_protocol_and_never_ec
         assert websocket.receive_text() == f"{ALICE}: hi"
         assert websocket.accepted_subprotocol == "mindroom-session"
         assert all(token not in value for _, value in websocket.extra_headers)
+
+
+_NATIVE = f"/api/plugins/demo/native/{quote(ROOM, safe='')}"
+
+
+def test_native_opt_in_keeps_browser_auth_and_rechecks_bearer(app: FastAPI, client: TestClient) -> None:
+    """Both transports work on the opted-in route, and native revocation cancels its active block."""
+    token = client_session_store(app).create(ALICE).token
+    with _connect(client, token, _NATIVE) as websocket:
+        assert websocket.receive_text() == ALICE
+        assert websocket.accepted_subprotocol == "mindroom-session"
+        _revoke(client, token)
+        assert websocket.receive()["code"] == 4401
+
+    token = client_session_store(app).create(ALICE).token
+    headers = {"Authorization": f"Bearer {token}"}
+    assert _denial(client, _echo_path(), [], headers).status_code == 403
+    with client.websocket_connect(_NATIVE, headers=headers) as websocket:
+        assert websocket.accepted_subprotocol is None
+        assert websocket.receive_text() == ALICE
+        _revoke(client, token)
+        assert websocket.receive()["code"] == 4401
+
+    store = client_session_store(app)
+    token = store.create(ALICE).token
+    _membership(app).during = lambda: store.revoke(token)
+    assert _denial(client, _NATIVE, [], {"Authorization": f"Bearer {token}"}).status_code == 401
+
+
+@pytest.mark.parametrize("origin", [CLIENT_ORIGIN, "https://wrong.test", "null", ""])
+def test_native_bearer_refuses_any_origin(app: FastAPI, client: TestClient, origin: str) -> None:
+    """Even an allowed browser or an empty Origin cannot opt into bearer auth."""
+    token = client_session_store(app).create(ALICE).token
+    assert (
+        _denial(client, _NATIVE, _offers(token), {"Authorization": f"Bearer {token}", "Origin": origin}).status_code
+        == 403
+    )
+
+
+def test_native_bearer_refuses_ambient_or_mixed_credentials(app: FastAPI, client: TestClient) -> None:
+    """Cookies, credential subprotocols and credential query fields never mix with native bearer."""
+    token = client_session_store(app).create(ALICE).token
+    headers = {"Authorization": f"Bearer {token}"}
+    assert _denial(client, _NATIVE, [], {**headers, "Cookie": ""}).status_code == 403
+    assert _denial(client, _NATIVE, [f"mindroom-session.{token}"], headers).status_code == 403
+    for key in ("token", "access_token", "session_token"):
+        assert _denial(client, f"{_NATIVE}?{key}=", [], headers).status_code == 403
 
 
 @pytest.mark.parametrize(
