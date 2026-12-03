@@ -34,11 +34,13 @@ class ExtensionBrowserController:
         *,
         extension_hub: BrowserExtensionHub | None = None,
         call_timeout_seconds: float = 90.0,
+        is_closing: Callable[[], bool] = lambda: False,
     ) -> None:
         self._registry = registry
         self._hub = extension_hub
         self._owns_hub = False
         self._call_timeout_seconds = call_timeout_seconds
+        self._is_closing = is_closing
         self.relay: ExtensionCDPRelay | None = None
         self.user_disconnected = False
 
@@ -60,7 +62,7 @@ class ExtensionBrowserController:
 
     def is_relay_for_active_peer(self) -> bool:
         """Return whether the running relay is still bound to the hub's active extension peer."""
-        return (
+        return not self._is_closing() and (
             self.relay is not None
             and self.relay.peer.connected
             and (self._hub is None or self._hub.active_peer is self.relay.peer)

@@ -1178,7 +1178,7 @@ async def test_desktop_fresh_toolkits_share_browser_preflight_but_require_explic
             result={"interrupted_by_user": True, "requires_requery": True, "action_outcome": "unknown"}
             if interrupted
             else capability,
-            error="Esc" if interrupted else None,
+            error="Private helper diagnostic" if interrupted else None,
         )
         router.on_to_device_event(
             AuthenticatedToDeviceEvent(
@@ -1223,7 +1223,12 @@ async def test_desktop_fresh_toolkits_share_browser_preflight_but_require_explic
                 "interrupted_by_user": True,
                 "requires_requery": True,
                 "action_outcome": "unknown",
-                "error": "Esc",
+                "warning": (
+                    "Interrupted by Esc. Do not retry the batch automatically. "
+                    "Read a desktop snapshot(diff=False) with the original targetId. "
+                    "If omitted or uncertain, list tabs or stop. The new read shows later state, not failure-time "
+                    "evidence. The batch outcome is unknown; actions may already have taken effect."
+                ),
             }
         else:
             with pytest.raises(DesktopRequestError, match="already in progress"):

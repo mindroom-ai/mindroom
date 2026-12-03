@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
 import httpx
 import pytest
@@ -1469,6 +1469,25 @@ def test_target_id_generation_is_collision_safe_and_never_reuses_retired_ids(
     assert t2 != t1
 
 
+@pytest.mark.asyncio
+async def test_tab_listing_cannot_prune_a_successor_bound_during_title_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An old inventory pass may prune its own closed Page, not a rebound extension target ID."""
+    registry = pc.BrowserTabRegistry(retire_on_page_close=False)
+    stale, listing, successor = _FakePage(), _FakePage(), _FakePage()
+    target_id = registry.register(stale)
+    registry.register(listing)
+    stale._closed = True
+
+    async def replace_session() -> str:
+        registry.clear(retire=False)
+        registry.register(successor, target_id=target_id)
+        return "Listing page"
+
+    monkeypatch.setattr(listing, "title", replace_session)
+    await registry.list_tabs()
+    assert registry.tabs[target_id].page is successor
+
+
 def test_cdp_validation_and_provider_factory(tmp_path: Path) -> None:
     """LocalPlaywrightDesktopBrowser rejects non-local CDP URLs, and factory selects the right provider per mode."""
     with pytest.raises(ValueError, match="localhost"):
@@ -2597,7 +2616,7 @@ def _install_fake_extension_page_identity(
     relay: SimpleNamespace,
     *,
     owned: bool = True,
-) -> None:
+) -> Callable[[_FakePage], Awaitable[SimpleNamespace]]:
     async def new_cdp_session(page: _FakePage) -> SimpleNamespace:
         return SimpleNamespace(
             send=AsyncMock(return_value={"targetInfo": {"targetId": str(context.pages.index(page) + 1)}}),
@@ -2610,6 +2629,59 @@ def _install_fake_extension_page_identity(
     relay.tab_ownership = lambda _tab: owned
     if not hasattr(relay, "list_tabs"):
         relay.list_tabs = AsyncMock(return_value=[])
+    return new_cdp_session
+
+
+@pytest.mark.asyncio
+async def test_warm_open_waiting_for_page_proof_does_not_block_disconnect_or_touch_successor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Disconnect completes before old Page proof, and the late Open cannot publish or retire the new session."""
+    provider = LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path)
+    extension = provider._extension
+    assert extension is not None
+    old_context, new_context = _FakeContext(), _FakeContext()
+    old_relay, new_relay = (SimpleNamespace(peer=SimpleNamespace(connected=True), stop=AsyncMock()) for _ in range(2))
+    provider._browser = old_browser = _FakeBrowser([old_context])
+    extension.relay = old_relay
+    prove = _install_fake_extension_page_identity(monkeypatch, old_context, old_relay)
+    _install_fake_extension_page_identity(monkeypatch, new_context, new_relay)
+    proving, finish_proof = asyncio.Event(), asyncio.Event()
+
+    async def paused_proof(page: _FakePage) -> SimpleNamespace:
+        proving.set()
+        await finish_proof.wait()
+        return await prove(page)
+
+    async def start_relay(**_kwargs: object) -> str:
+        extension.relay = new_relay
+        return "ws://fixture.invalid"
+
+    manager = _FakePlaywrightManager(cdp_browser=_FakeBrowser([new_context]))
+    monkeypatch.setattr(old_context, "new_cdp_session", paused_proof)
+    monkeypatch.setattr(extension, "start_relay", start_relay)
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+
+    async def old_open() -> None:
+        with pytest.raises(PlaywrightActionOutcomeUnknownError):
+            await provider.run_dispatched("open", provider.open_tab(focus=False))
+
+    try:
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            group.create_task(old_open())
+            await proving.wait()
+            await provider.execute("stop", {})
+            assert old_browser.close_calls == 1
+            successor = await provider.open_tab(focus=False)
+            finish_proof.set()
+        assert extension.relay is new_relay
+        assert provider.registry.tabs == {successor.target_id: successor}
+        assert provider.registry.active_target_id == successor.target_id
+        new_relay.stop.assert_not_awaited()
+    finally:
+        finish_proof.set()
+        await provider.close()
 
 
 @pytest.mark.asyncio

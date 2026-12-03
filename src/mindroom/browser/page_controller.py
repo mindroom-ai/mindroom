@@ -382,10 +382,10 @@ async def list_tabs(
 ) -> list[dict[str, Any]]:
     """Return metadata for live tabs while pruning closed ones."""
     payload_tabs: list[dict[str, Any]] = []
-    stale: list[str] = []
+    stale: dict[str, BrowserTabState] = {}
     for target_id, tab in list(state.tabs.items()):
         if tab.page.is_closed():
-            stale.append(target_id)
+            stale[target_id] = tab
             continue
         entry: dict[str, Any] = {
             "active": target_id == state.active_target_id,
@@ -401,8 +401,9 @@ async def list_tabs(
             if title is None:
                 entry["unresponsive"] = True
         payload_tabs.append(entry)
-    for target_id in stale:
-        remove_tab(state, target_id, fallback_active=fallback_active_on_close)
+    for target_id, tab in stale.items():
+        if state.tabs.get(target_id) is tab:
+            remove_tab(state, target_id, fallback_active=fallback_active_on_close)
     return payload_tabs
 
 

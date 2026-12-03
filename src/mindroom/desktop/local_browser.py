@@ -141,6 +141,7 @@ class LocalPlaywrightDesktopBrowser:
                 self.registry,
                 extension_hub=extension_hub,
                 call_timeout_seconds=self._call_timeout_seconds,
+                is_closing=self.is_closing,
             )
             if mode == "extension"
             else None
@@ -446,7 +447,7 @@ class LocalPlaywrightDesktopBrowser:
         """Retire partial handles without sending another browser command to a stalled session."""
         _, _, playwright, proxy, relay = self._clear_live_handles()
 
-        # Begin retiring the captured relay before the lifecycle lock can pass to another caller.
+        # Begin retiring the captured relay before yielding to another caller.
         deadline = asyncio.get_running_loop().time() + self._call_timeout_seconds
         task = self._spawn_background_task(
             self._close_resources(playwright=playwright, relay=relay, proxy=proxy, deadline=deadline),
@@ -544,6 +545,10 @@ class LocalPlaywrightDesktopBrowser:
                 self._guard_tasks.pop(page)
 
     async def _attach_profile_context(self, context: BrowserContext) -> None:
+        def register(page: Page) -> None:
+            if self._context is context and not self.is_closing() and not page.is_closed():
+                self.registry.register(page, attach_dialog_handler=True)
+
         if id(context) not in self._watched_context_ids:
             self._watched_context_ids.add(id(context))
             if callable(route_installer := getattr(context, "route", None)):
@@ -555,15 +560,13 @@ class LocalPlaywrightDesktopBrowser:
                         allow_loopback=self._allow_loopback,
                     ),
                 )
-            context.on("page", self._on_profile_page)
+            context.on("page", register)
         for page in context.pages:
-            if not page.is_closed():
-                self.registry.register(page, attach_dialog_handler=True)
+            register(page)
 
-    def _on_profile_page(self, page: Page) -> None:
-        self.registry.register(page, attach_dialog_handler=True)
-
-    def _handle_cdp_new_page(self, page: Page) -> None:
+    def _handle_cdp_new_page(self, page: Page, browser: Browser | None) -> None:
+        if self._browser is not browser or self.is_closing() or page.is_closed():
+            return
         owned = page in self.owned_pages
         self.registry.register(page, attach_dialog_handler=owned)
         if not owned and self.owned_pages and callable(getattr(page, "opener", None)):
@@ -582,7 +585,7 @@ class LocalPlaywrightDesktopBrowser:
         with suppress(Exception):
             result = opener_fn()
             opener = await result if inspect.isawaitable(result) else result
-            if opener is None or opener not in self.owned_pages or page.is_closed():
+            if self.is_closing() or opener is None or opener not in self.owned_pages or page.is_closed():
                 return
             self.registry.register(page, attach_dialog_handler=True)
             self.owned_pages.add(page)
@@ -594,16 +597,16 @@ class LocalPlaywrightDesktopBrowser:
             self._watched_context_ids.add(id(context))
             context.on("dialog", _preserve_unarmed_dialog)
         if self._extension is None:
+            browser = self._browser
             if first:
-                context.on("page", self._handle_cdp_new_page)
+                context.on("page", lambda page: self._handle_cdp_new_page(page, browser))
             for page in context.pages:
-                if not page.is_closed():
-                    self._handle_cdp_new_page(page)
+                self._handle_cdp_new_page(page, browser)
         elif first and (relay := self._extension.relay) is not None:
             extension = self._extension
 
             def observe(page: Page) -> Coroutine[Any, Any, None]:
-                if extension.relay is relay:
+                if extension.relay is relay and not self.is_closing():
                     self.registry.observe_page(page)
                 return self._handle_extension_page(page, relay)
 
@@ -644,7 +647,7 @@ class LocalPlaywrightDesktopBrowser:
             return bcid if isinstance(bcid, str) and bcid else None
         return None
 
-    async def open_background_page(self, context: BrowserContext) -> Page:
+    async def open_background_page(self, context: BrowserContext, check_session: Callable[[], None]) -> Page:
         """Open a new tab without stealing foreground focus in ``profile``/``cdp`` modes."""
         existing_page = next((p for p in context.pages if not p.is_closed()), None)
         expect_event = getattr(context, "expect_event", None)
@@ -677,6 +680,7 @@ class LocalPlaywrightDesktopBrowser:
             if bcid is not None:
                 params["browserContextId"] = bcid
             async with expect_event("page", timeout=5_000) as page_info:
+                check_session()
                 mark_browser_dispatch()
                 attempted = True
                 created = await cdp.send("Target.createTarget", params)
@@ -688,56 +692,77 @@ class LocalPlaywrightDesktopBrowser:
                     await cdp.send("Target.closeTarget", {"targetId": created_target_id})
             if attempted or isinstance(exc, BrowserInputDeniedError):
                 raise  # Never replay a possible creation or retry an explicit refusal.
+            check_session()
             return await dispatch_browser_input(context.new_page)
         finally:
             if cdp is not None:
                 await detach_cdp_session(cdp, fast=True)
 
-    async def open_tab(self, *, focus: bool) -> pc.BrowserTabState:
+    async def open_tab(self, *, focus: bool) -> pc.BrowserTabState:  # noqa: C901 - one ownership-scoped Open and retirement
         """Create a blank tab, install its guards, then make it available for input."""
-        async with self._lifecycle_lock:
-            await self._ensure_started_locked()
-            guard = BROWSER_INPUT_GUARD.get()
-            dispatches = guard.dispatches if guard is not None else 0
-            try:
+        owner = relay = None
+        extension = self._extension
+        guard = BROWSER_INPUT_GUARD.get()
+        dispatches = 0
+
+        def current() -> bool:
+            if owner is None or self.is_closing():
+                return False
+            return owner is (self._browser or self._context) and (extension is None or extension.relay is relay)
+
+        def check_session() -> None:
+            if not current() or not self.running:
+                msg = "Local desktop browser session ended during open."
+                raise RuntimeError(msg)
+
+        try:
+            async with self._lifecycle_lock:
+                await self._ensure_started_locked()
+                owner, relay = self._browser or self._context, extension.relay if extension is not None else None
+                dispatches = guard.dispatches if guard is not None else 0
                 context = await self.primary_context()
-                relay = self._extension.relay if self._extension is not None else None
-                page = await (dispatch_browser_input(context.new_page) if focus else self.open_background_page(context))
-                if self._extension is not None:
-                    target_id = await self._extension.bind_new_page(page, relay) if relay is not None else None
-                    if target_id is None:
-                        msg = "Could not verify the newly opened browser extension tab."
-                        raise PlaywrightActionOutcomeUnknownError(msg)  # noqa: TRY301 - retire incomplete setup
-                else:
-                    if self._mode == "cdp":
-                        await self.install_page_route(page)
-                    target_id = self.registry.register(page)
-                    self.owned_pages.add(page)
-                tab = self.registry.tabs[target_id]
-                if self._extension is not None:
-                    await self._ensure_bound_tab_guards(tab)
-                    if not self._extension.is_bound(target_id, page):
-                        msg = "New browser extension tab detached before initialization."
-                        raise PlaywrightActionOutcomeUnknownError(msg)  # noqa: TRY301 - retire incomplete setup
-                self.registry.active_target_id = target_id
-            except BaseException:
-                if guard is None or guard.dispatches != dispatches:
-                    # Creation may have happened without returning a handle. Retire incomplete setup, not a dry refusal.
-                    await self._discard_session()
-                raise
-            self._pin_extension_input(tab)
-            return tab
+            check_session()
+            page = await (
+                dispatch_browser_input(context.new_page) if focus else self.open_background_page(context, check_session)
+            )
+            if extension is not None:
+                assert relay is not None  # The session check before creation required a live relay.
+                target_id = await extension.bind_new_page(page, relay)
+                if target_id is None:
+                    msg = "Could not verify the newly opened browser extension tab."
+                    raise PlaywrightActionOutcomeUnknownError(msg)  # noqa: TRY301 - retire incomplete setup
+                await self._ensure_bound_tab_guards(self.registry.tabs[target_id])
+                if not (current() and self.running and extension.is_bound(target_id, page)):
+                    msg = "New browser extension tab detached before initialization."
+                    raise PlaywrightActionOutcomeUnknownError(msg)  # noqa: TRY301 - retire incomplete setup
+            else:
+                if self._mode == "cdp" and current():
+                    await self.install_page_route(page)
+                check_session()
+                target_id = self.registry.register(page)
+                self.owned_pages.add(page)
+            tab = self.registry.tabs[target_id]
+            self.registry.active_target_id = target_id
+        except BaseException:
+            if current() and (guard is None or guard.dispatches != dispatches):
+                # No await between checking ownership and capturing the handles in _discard_session.
+                await self._discard_session()
+            raise
+        if guard is not None:
+            guard.target_is_current = lambda: current() and (extension is None or extension.is_bound(target_id, page))
+        return tab
 
     async def primary_context(self) -> BrowserContext:
         """Return the primary context for opening a new bridge-owned tab."""
         contexts = self._contexts()
         if contexts:
             return contexts[0]
-        if self._mode == "cdp" and self._browser is not None:
-            context = await dispatch_browser_input(self._browser.new_context)
-            self._context = context
-            await self._attach_cdp_context(context)
-            return context
+        if self._mode == "cdp" and (browser := self._browser) is not None:
+            context = await dispatch_browser_input(browser.new_context)
+            if self._browser is browser and not self.is_closing():
+                self._context = context
+                await self._attach_cdp_context(context)
+                return context
         msg = "Local desktop browser context is unavailable."
         raise PlaywrightBrowserError(msg)
 
@@ -750,6 +775,8 @@ class LocalPlaywrightDesktopBrowser:
             # Handling: Read tabs.list before dispatch so agent-created tabs regain network guards.
             # Coverage: tests/test_desktop_extension_cdp_relay.py::test_extension_e2e_guards_popup_reattach_before_listing
             await extension.list_tabs()
+            if not extension.is_bound(tab.target_id, tab.page):
+                return
         if extension is not None and not extension.is_target_owned(tab.target_id):
             self.owned_pages.discard(tab.page)
             tab.owns_tab = False
