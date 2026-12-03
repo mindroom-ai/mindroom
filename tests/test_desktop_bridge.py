@@ -57,6 +57,7 @@ from mindroom.desktop.command_journal import (
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media
+from mindroom.desktop.os_safety import USER_INTERRUPTED_ERROR, protected_security_app_error
 from mindroom.desktop.protocol import (
     DESKTOP_COMMAND_EVENT_TYPE,
     DESKTOP_SHELL_PROTOCOL_VERSION,
@@ -2487,6 +2488,51 @@ async def test_computer_scope_ends_with_its_grant(transport: AsyncMock, ending: 
     await _handle(bridge, _event(_command("list_apps", request_id="r3", sequence=3)))
     assert _response(transport).result["apps"] == [DesktopApp(APP_ID, "Editor", True).to_result()]
     assert provider.all_apps is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["get_app_state", "keypress"])
+@pytest.mark.parametrize("queued", [False, True], ids=["admission", "execution"])
+async def test_paused_computer_scope_reports_interruption(transport: AsyncMock, action: str, queued: bool) -> None:
+    """A pause reports why the unsaved app is no longer reachable, even for admitted commands."""
+    provider = FakeProvider()
+    bridge = _granting_bridge(provider, [NOW_SECONDS])
+    bridge.grant_local_control(computer=True)
+    assert await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 1) is None
+    calls = list(provider.calls)
+    parameters: dict[str, object] = {"app": OTHER_APP_ID}
+    if action == "keypress":
+        parameters |= {"state_id": _response(transport).result["state"]["state_id"], "keys": ["enter"]}
+    event = _event(_command(action, request_id="r2", sequence=2, parameters=parameters))
+    if queued:
+        await bridge.on_to_device_event(event)
+
+    bridge._interrupted_controllers.add(bridge._primary_controller_key())
+    bridge.revoke_local_control()
+    if not queued:
+        await bridge.on_to_device_event(event)
+    await _execute(bridge)
+    await bridge.deliver_pending()
+
+    assert _response(transport).error == USER_INTERRUPTED_ERROR
+    assert provider.calls == calls
+
+
+@pytest.mark.asyncio
+async def test_paused_computer_scope_keeps_hard_block_errors(transport: AsyncMock) -> None:
+    """A pause cannot explain a refusal for an app that computer scope cannot reach."""
+    bridge = _granting_bridge(FakeProvider(), [NOW_SECONDS])
+    bridge.grant_local_control(computer=True)
+    bridge._interrupted_controllers.add(bridge._primary_controller_key())
+    bridge.revoke_local_control()
+
+    assert await _app_error(bridge, transport, "get_app_state", "chat.mindroom.menubar", 1) == (
+        "Desktop command must target an application in the local allowlist."
+    )
+    protected_app = "com.apple.SecurityAgent"
+    assert await _app_error(bridge, transport, "get_app_state", protected_app, 2) == protected_security_app_error(
+        protected_app,
+    )
 
 
 def test_control_can_never_be_granted_remotely() -> None:

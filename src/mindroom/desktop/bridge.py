@@ -1565,7 +1565,15 @@ class DesktopBridge:
             isinstance(app_id, str)
             and app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._computer_scope(controller_key))
         ):
-            error = "Desktop command must target an application in the local allowlist."
+            # A pause can remove computer scope without changing the saved allowlist.
+            if (
+                isinstance(app_id, str)
+                and self._is_controller_interrupted(controller_key)
+                and app_targetable(app_id, self.policy.allowed_app_ids, all_apps=True)
+            ):
+                error = USER_INTERRUPTED_ERROR
+            else:
+                error = "Desktop command must target an application in the local allowlist."
         elif command.action in DESKTOP_CONTROL_ACTIONS:
             error = self._control_policy_error(controller_key)
         else:
