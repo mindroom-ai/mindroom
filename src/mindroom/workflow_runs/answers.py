@@ -18,7 +18,7 @@ from mindroom.matrix.client_delivery import build_edit_event_content, edit_messa
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_REJECTED_EVENT_TYPE, WORKFLOW_QUESTION_CONTENT_KEY
 from mindroom.matrix.large_messages import fits_one_event
 from mindroom.matrix.message_builder import build_message_content
-from mindroom.turn_restrictions import turn_restrictions_extra_content
+from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.workflow_runs.models import WorkflowNodeState, validated_workflow_run_id
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError
 
@@ -93,7 +93,6 @@ def notice(run: WorkflowRun, text: str, key: str, content: dict[str, Any]) -> di
         extra_content={
             "msgtype": "m.notice",
             key: _signable(content),
-            **turn_restrictions_extra_content(run.turn_restrictions, derived=True),
         },
     )
 
@@ -113,7 +112,12 @@ def notice_fits(
         if as_edit
         else message
     )
-    return fits_one_event(client, run.room_id, payload, room_encrypted=room is None or bool(room.encrypted))
+    return fits_one_event(
+        client,
+        run.room_id,
+        stamped(payload, TurnOutput(run.turn_restrictions)),
+        room_encrypted=room is None or bool(room.encrypted),
+    )
 
 
 async def send_notice(
@@ -136,11 +140,19 @@ async def send_notice(
                 client,
                 run.room_id,
                 message,
+                provenance=TurnOutput(run.turn_restrictions),
                 operation="send_workflow_notice",
                 transaction_id=transaction_id,
             )
         else:
-            sent = await edit_message_result(client, run.room_id, event_id, message, message["body"])
+            sent = await edit_message_result(
+                client,
+                run.room_id,
+                event_id,
+                message,
+                message["body"],
+                provenance=TurnOutput(run.turn_restrictions),
+            )
         if sent is not None:
             return event_id or sent.event_id
         if wait is not None:
@@ -343,13 +355,13 @@ async def handle_workflow_answer(
             "run": run.run_id,
             "node": content.get("node"),
             "reason": outcome,
-            **turn_restrictions_extra_content(run.turn_restrictions, derived=True),
             "m.relates_to": {**relation, "m.in_reply_to": {"event_id": event.event_id}},
         }
         await send_message_result(
             client,
             room.room_id,
             rejection,
+            provenance=TurnOutput(run.turn_restrictions),
             message_type=WORKFLOW_ANSWER_REJECTED_EVENT_TYPE,
             operation="reject_answer",
         )

@@ -116,6 +116,7 @@ from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecor
 from mindroom.logging_config import get_logger
 from mindroom.matrix import typing as typing_module
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.media_inputs import MediaInputs
@@ -498,7 +499,7 @@ def _through_the_gateway(runner: ResponseRunner) -> Iterator[tuple[AsyncMock, As
     with (
         patch.object(DeliveryGateway, "edit_text", new=edit_text),
         patch.object(DeliveryGateway, "send_text", new=send_text),
-        patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(side_effect=transport)),
+        patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(side_effect=transport)),
     ):
         yield edit_text, send_text
 
@@ -7137,6 +7138,7 @@ async def test_terminal_send_cancellation_leaves_the_ending_to_the_span_exit(tmp
     target = _target(thread_id="$thread")
     records = FakeReplyRecords(edit=AsyncMock(side_effect=asyncio.CancelledError("sync_restart")))
     streaming = StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=target,
         config=coordinator.deps.runtime.config,
         runtime_paths=coordinator.deps.runtime_paths,

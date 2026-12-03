@@ -41,6 +41,7 @@ from mindroom.matrix.client_delivery import build_edit_event_content, edit_messa
 from mindroom.matrix.large_messages import should_send_oversized_nonterminal_streaming_edit
 from mindroom.matrix.mentions import format_message_with_mentions, visible_markdown
 from mindroom.matrix.message_builder import markdown_to_html
+from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.room_membership import joined_mention_entity_names
 from mindroom.matrix.utf16 import utf16_length
 from mindroom.orchestration.runtime import (
@@ -644,6 +645,7 @@ class StreamingResponse:
     show_tool_calls: bool = True  # When False, omit inline tool call text and tool-trace metadata
     tool_trace: list[ToolTraceEntry] = field(default_factory=list)
     presentation_state: dict[str, object] | None = None
+    provenance: TurnOutput = field(kw_only=True)
     extra_content: Mapping[str, Any] | None = None
     interactive_creator_agent: str | None = None
     interactive_source_event_id: str | None = None
@@ -1393,7 +1395,7 @@ class StreamingResponse:
         return should_send_oversized_nonterminal_streaming_edit(
             room_id=self.room_id,
             original_event_id=self.event_id,
-            edit_content=edit_content,
+            edit_content=stamped(edit_content, self.provenance),
         )
 
     def _joined_mention_names(self, client: nio.AsyncClient | None = None) -> frozenset[str] | None:
@@ -1785,6 +1787,7 @@ class StreamingResponse:
                 self.event_id,
                 content,
                 display_text,
+                provenance=self.provenance,
                 transient_failure_recoverable=True,
             )
             if delivered is not None and self.compactions is not None and not progress.placeholder_only:
@@ -2584,6 +2587,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     existing_event_id: str | None = None,
     adopt_existing_placeholder: bool = False,
     show_tool_calls: bool = True,
+    provenance: TurnOutput,
     extra_content: Mapping[str, Any] | None = None,
     tool_trace_collector: list[ToolTraceEntry] | None = None,
     compactions: ReplyCompactions | None = None,
@@ -2619,6 +2623,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
         runtime_paths=runtime_paths,
         latest_thread_event_id=latest_thread_event_id,
         show_tool_calls=show_tool_calls,
+        provenance=provenance,
         extra_content=extra_content,
         update_interval=sc.update_interval,
         min_update_interval=sc.min_update_interval,
@@ -2776,6 +2781,7 @@ async def stream_progress_edits(
     show_tool_calls: bool,
     progress_write_ahead: ProgressWriteAhead,
     progress_delivered: ProgressDelivered,
+    provenance: TurnOutput,
     extra_content: dict[str, Any] | None = None,
     active_model: Callable[[], Mapping[str, str] | None] | None = None,
     ai_run_progress: ReplyAiRunProgress | None = None,
@@ -2809,6 +2815,7 @@ async def stream_progress_edits(
         interval_ramp_seconds=stream_config.interval_ramp_seconds,
         max_idle=stream_config.max_idle,
         show_tool_calls=show_tool_calls,
+        provenance=provenance,
         extra_content=extra_content,
         active_model=active_model,
         ai_run_progress=ai_run_progress,

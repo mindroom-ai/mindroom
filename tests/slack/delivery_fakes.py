@@ -24,6 +24,7 @@ from mindroom.delivery_replay import DeliveryReplayStore
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.integrations import _SLACK_INTEGRATION
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.provenance import OutboundProvenance, stamped
 from mindroom.matrix.state import MatrixState
 from mindroom.reactive_triggers import dispatch as reactive_dispatch
 from mindroom.reactive_triggers.models import ExternalEventSourceSpec, ReactiveTriggerRecord, TriggerTargetSpec
@@ -153,6 +154,7 @@ class FakeMatrix:
         room_id: str,
         content: dict[str, Any],
         *,
+        provenance: OutboundProvenance,
         transaction_id: str | None = None,
     ) -> DeliveredMatrixEvent | None:
         """Record one Matrix send, or fail it."""
@@ -163,6 +165,7 @@ class FakeMatrix:
         if self.fail:
             self.fail -= 1
             return None
+        content = stamped(content, provenance)
         self.sent.append((room_id, content))
         return DeliveredMatrixEvent(event_id=f"$sent{len(self.sent)}", content_sent=content)
 

@@ -426,7 +426,7 @@ async def test_preformed_team_rejection_edits_existing_message(config_with_team:
     )
 
     with patch(
-        "mindroom.delivery_gateway.send_message_outcome",
+        "mindroom.delivery_gateway.send_frozen_outcome",
         new=AsyncMock(
             return_value=DeliveredMatrixEvent(
                 event_id="$existing_response",

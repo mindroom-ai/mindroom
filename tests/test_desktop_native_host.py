@@ -3372,7 +3372,7 @@ async def test_native_host_browser_extension_state_tracks_session_separately_fro
 
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="mr-peer-") as sock_dir:
         sock_path = Path(sock_dir) / "relay.sock"
-        hub = BrowserExtensionHub(socket_path=sock_path)
+        hub = BrowserExtensionHub(socket_path=sock_path, bundled_extension_version="1.2.0")
         peer_connected, peer_gone_evt = asyncio.Event(), asyncio.Event()
         hub.add_active_peer_listener(lambda peer: peer_connected.set() if peer is not None else peer_gone_evt.set())
         runtime = _BrowserToggleRuntime()
@@ -3413,6 +3413,8 @@ async def test_native_host_browser_extension_state_tracks_session_separately_fro
                 "connected",
                 "Brave",
             )
+            assert disabled_browser["extension_peer"]["bundled_extension_version"] == "1.2.0"
+            assert disabled_browser["extension_peer"]["outdated"] is True
 
             # 2. Browser enabled + stopped: live peer is connected, but session is disconnected.
             await host.handle(

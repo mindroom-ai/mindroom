@@ -29,6 +29,7 @@ from mindroom.contacts.turns import contact_admission
 from mindroom.custom_tools.contacts import ContactsTools
 from mindroom.entity_resolution import current_entity_id
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from tests.conftest import test_runtime_paths
 from tests.contacts.test_accept import _account, _portal, _room_lifecycle
@@ -285,9 +286,9 @@ async def test_only_the_other_deployment_answers_a_request_sent_there(tmp_path: 
     _store(paths, _outgoing())
     actor = flow.tool_actor(flow_context(config, paths, _runtime()), "mind_alice")
     answer = (
-        flow.accept_contact(actor, "out", rules=None, tools=None)
+        flow.accept_contact(actor, "out", rules=None, tools=None, provenance=SYSTEM_OUTPUT)
         if decision == "accept"
-        else flow.decline_contact(actor, "out")
+        else flow.decline_contact(actor, "out", provenance=SYSTEM_OUTPUT)
     )
     refusal = rf"^Only the owner of {re.escape(REMOTE)} on another MindRoom deployment may {decision} this contact$"
     with pytest.raises(ValueError, match=refusal):
@@ -520,7 +521,13 @@ async def test_accepting_another_deployments_request_joins_its_room_and_invites_
     _store(paths, _incoming_with_notice())
     runtime = _runtime()
     with _matrix() as matrix:
-        accepted = await flow.accept_contact(_bob(config, paths, runtime), "in", rules="Only free or busy.", tools=None)
+        accepted = await flow.accept_contact(
+            _bob(config, paths, runtime),
+            "in",
+            rules="Only free or busy.",
+            tools=None,
+            provenance=SYSTEM_OUTPUT,
+        )
     runtime.bots["mind_bob"].change_local_membership.assert_awaited_once_with(REMOTE_ROOM, "join")
     matrix["create"].assert_not_awaited()
     matrix["invite"].assert_awaited_once_with(runtime.clients["mind_bob"], REMOTE_ROOM, CO_OWNER)
@@ -537,7 +544,7 @@ async def test_a_withdrawn_request_cannot_be_joined_and_stays_pending(tmp_path: 
     runtime = _runtime()
     runtime.bots["mind_bob"].change_local_membership = AsyncMock(return_value=False)
     with _matrix() as matrix, pytest.raises(ValueError, match=r"^mind_bob could not join the contact room"):
-        await flow.accept_contact(_bob(config, paths, runtime), "in", rules=None, tools=None)
+        await flow.accept_contact(_bob(config, paths, runtime), "in", rules=None, tools=None, provenance=SYSTEM_OUTPUT)
     matrix["invite"].assert_not_awaited()
     assert [record.status for record in _stored(paths)] == ["pending"]
 
@@ -549,7 +556,7 @@ async def test_declining_another_deployments_request_rejects_its_invite(tmp_path
     _store(paths, _incoming_with_notice())
     runtime = _runtime()
     with _delivered() as send:
-        declined = await flow.decline_contact(_bob(config, paths, runtime), "in")
+        declined = await flow.decline_contact(_bob(config, paths, runtime), "in", provenance=SYSTEM_OUTPUT)
     assert declined.status == "declined"
     assert _rejected(runtime)
     send.assert_not_awaited()
@@ -596,7 +603,7 @@ async def test_a_message_while_the_acceptance_joins_is_admitted(tmp_path: Path) 
 
     runtime.bots["mind_bob"].change_local_membership = AsyncMock(side_effect=join_while_the_other_agent_writes)
     with _matrix(), _delivered():
-        await flow.accept_contact(_bob(config, paths, runtime), "in", rules=None, tools=None)
+        await flow.accept_contact(_bob(config, paths, runtime), "in", rules=None, tools=None, provenance=SYSTEM_OUTPUT)
     assert admitted == [CO_OWNER]
 
 
@@ -620,7 +627,9 @@ async def test_an_acceptance_cancelled_while_it_activates_puts_the_request_back(
 
     monkeypatch.setattr("mindroom.contacts.flow.update_contacts", slow_first_write)
     with _matrix():
-        accepting = asyncio.create_task(flow.accept_contact(_bob(config, paths, runtime), "in", rules=None, tools=None))
+        accepting = asyncio.create_task(
+            flow.accept_contact(_bob(config, paths, runtime), "in", rules=None, tools=None, provenance=SYSTEM_OUTPUT),
+        )
         await asyncio.to_thread(writing.wait, 5)
         accepting.cancel()
         release.set()
@@ -649,7 +658,13 @@ async def test_putting_a_request_back_keeps_a_change_made_while_it_joined(tmp_pa
 
     runtime.bots["mind_bob"].change_local_membership = AsyncMock(side_effect=failed_join_after_an_update)
     with _matrix(), pytest.raises(ValueError, match=r"could not join the contact room"):
-        await flow.accept_contact(_bob(config, paths, runtime), "in", rules="Accepted rules.", tools=None)
+        await flow.accept_contact(
+            _bob(config, paths, runtime),
+            "in",
+            rules="Accepted rules.",
+            tools=None,
+            provenance=SYSTEM_OUTPUT,
+        )
     [stored] = _stored(paths)
     assert stored.status == "pending"
     assert stored.target_side.rules == "Changed meanwhile."
@@ -669,7 +684,13 @@ async def test_a_cancelled_acceptance_puts_the_request_back_and_leaves(tmp_path:
 
     runtime.bots["mind_bob"].change_local_membership = AsyncMock(side_effect=cancelled_join)
     with _matrix() as matrix, pytest.raises(asyncio.CancelledError):
-        await flow.accept_contact(_bob(config, paths, runtime), "in", rules="Only scheduling.", tools=None)
+        await flow.accept_contact(
+            _bob(config, paths, runtime),
+            "in",
+            rules="Only scheduling.",
+            tools=None,
+            provenance=SYSTEM_OUTPUT,
+        )
     [stored] = _stored(paths)
     assert (stored.status, stored.decided_at, stored.target_side) == ("pending", None, ContactSide())
     assert [call.args for call in runtime.bots["mind_bob"].change_local_membership.await_args_list] == [
@@ -686,7 +707,13 @@ async def test_accepting_on_the_page_answers_the_request_thread(tmp_path: Path) 
     _store(paths, _incoming_with_notice())
     runtime = _runtime()
     with _matrix(), _delivered() as send:
-        await flow.accept_contact(_portal(config, paths, runtime), "in", rules=None, tools=None)
+        await flow.accept_contact(
+            _portal(config, paths, runtime),
+            "in",
+            rules=None,
+            tools=None,
+            provenance=SYSTEM_OUTPUT,
+        )
     [post] = [call for call in send.await_args_list if call.args[1] == BOB_ROOM]
     assert post.args[2]["body"] == "Accepted on the Connections page. The contact room is ready."
 
@@ -928,7 +955,13 @@ async def test_two_deployments_ask_accept_talk_and_end_a_contact(tmp_path: Path)
         [incoming] = _stored(bob.paths)
         assert (asked.status, incoming.status, incoming.requester.id) == ("pending", "pending", alice.agent_id)
 
-        await flow.accept_contact(_bob(bob.config, bob.paths, bob.runtime), incoming.id, rules=None, tools=None)
+        await flow.accept_contact(
+            _bob(bob.config, bob.paths, bob.runtime),
+            incoming.id,
+            rules=None,
+            tools=None,
+            provenance=SYSTEM_OUTPUT,
+        )
         assert [record.status for record in _stored(alice.paths) + _stored(bob.paths)] == ["active", "active"]
         assert joined == {alice.agent_id, bob.agent_id}
         assert contact_room_ids(alice.config, alice.paths, "mind_alice") == frozenset({REMOTE_ROOM})
@@ -994,7 +1027,7 @@ async def test_accepting_a_request_whose_requester_left_fails_and_leaves(tmp_pat
         patch("mindroom.contacts.flow.get_room_members", new=AsyncMock(return_value={_account(paths, "mind_bob")})),
         pytest.raises(ValueError, match=r"^mind_bob could not join the contact room; the request may have been"),
     ):
-        await flow.accept_contact(_bob(config, paths, runtime), "in", rules=None, tools=None)
+        await flow.accept_contact(_bob(config, paths, runtime), "in", rules=None, tools=None, provenance=SYSTEM_OUTPUT)
     assert [call.args for call in runtime.bots["mind_bob"].change_local_membership.await_args_list] == [
         (REMOTE_ROOM, "join"),
         (REMOTE_ROOM, "leave"),
@@ -1127,12 +1160,12 @@ async def test_answers_to_one_request_from_elsewhere_run_one_at_a_time(tmp_path:
     runtime.bots["mind_bob"].change_local_membership = AsyncMock(side_effect=slow_join)
     actor = _bob(config, paths, runtime)
     with _matrix(), _delivered():
-        first = asyncio.create_task(flow.accept_contact(actor, "in", rules=None, tools=None))
+        first = asyncio.create_task(flow.accept_contact(actor, "in", rules=None, tools=None, provenance=SYSTEM_OUTPUT))
         await paused.wait()
         answer = (
-            flow.accept_contact(actor, "in", rules=None, tools=None)
+            flow.accept_contact(actor, "in", rules=None, tools=None, provenance=SYSTEM_OUTPUT)
             if second == "accept"
-            else flow.decline_contact(actor, "in")
+            else flow.decline_contact(actor, "in", provenance=SYSTEM_OUTPUT)
         )
         late = asyncio.create_task(answer)
         await asyncio.sleep(0)
@@ -1156,7 +1189,7 @@ async def test_a_request_from_an_agent_no_longer_listed_cannot_be_accepted(tmp_p
     runtime = _runtime()
     refusal = rf"^{re.escape(REMOTE)} is no longer among the agents remote_agents names; decline the request$"
     with _matrix(), pytest.raises(ValueError, match=refusal):
-        await flow.accept_contact(_bob(config, paths, runtime), "in", rules=None, tools=None)
+        await flow.accept_contact(_bob(config, paths, runtime), "in", rules=None, tools=None, provenance=SYSTEM_OUTPUT)
     runtime.bots["mind_bob"].change_local_membership.assert_not_awaited()
     assert _statuses(paths) == ["pending"]
 
@@ -1172,7 +1205,7 @@ async def test_a_decline_whose_rejection_fails_leaves_the_request_pending(tmp_pa
         rf"^The invite from {re.escape(REMOTE)} could not be rejected, so the request still waits; decline again later$"
     )
     with _delivered() as send, pytest.raises(ValueError, match=refusal):
-        await flow.decline_contact(_bob(config, paths, runtime), "in")
+        await flow.decline_contact(_bob(config, paths, runtime), "in", provenance=SYSTEM_OUTPUT)
     assert _statuses(paths) == ["pending"]
     send.assert_not_awaited()
 
@@ -1225,7 +1258,7 @@ async def test_declining_a_request_whose_invite_is_gone_declines_it(tmp_path: Pa
     gone = nio.RoomLeaveError("You are not invited to this room.", status_code="M_FORBIDDEN")
     runtime.clients["mind_bob"].room_leave = AsyncMock(return_value=gone)
     with _delivered():
-        declined = await flow.decline_contact(_bob(config, paths, runtime), "in")
+        declined = await flow.decline_contact(_bob(config, paths, runtime), "in", provenance=SYSTEM_OUTPUT)
     assert declined.status == "declined"
 
 
@@ -1237,7 +1270,7 @@ async def test_a_stopped_agent_cannot_decline_another_deployments_request(tmp_pa
     runtime = _runtime()
     runtime.bots["mind_bob"].running = False
     with _delivered(), pytest.raises(ValueError, match=r"^The invite from .* could not be rejected"):
-        await flow.decline_contact(_bob(config, paths, runtime), "in")
+        await flow.decline_contact(_bob(config, paths, runtime), "in", provenance=SYSTEM_OUTPUT)
     runtime.clients["mind_bob"].room_leave.assert_not_awaited()
     assert _statuses(paths) == ["pending"]
 

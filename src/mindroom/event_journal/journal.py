@@ -1459,7 +1459,7 @@ def record_follow_up_turn_restrictions(
     # Coverage: tests/test_tool_job_follow_ups.py::test_a_follow_up_a_restart_cut_short_answers_again.
     legacy = source.get("hook_source")
     previous = (
-        parse_turn_restrictions(raw)
+        parse_turn_restrictions(raw, allow_none=True)
         if "turn_restrictions" in source
         else from_legacy_hook_source(legacy if isinstance(legacy, str) else None)
     )

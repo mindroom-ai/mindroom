@@ -14,6 +14,7 @@ from structlog.testing import capture_logs
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, PromptCacheKeepWarmConfig, resolve_prompt_cache_keep_warm
+from mindroom.file_locks import touch_file_version
 from mindroom.history import idle_keep_warm
 from mindroom.judgment.cold_cache import idle_seconds_before_turn
 from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
@@ -31,12 +32,10 @@ from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec, Turn
 from mindroom.llm.request_identity import v2_digest
 from mindroom.llm.runs import RunRecord
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.memory import touch_entrypoint_snapshot
 from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT, ANTHROPIC_OPENROUTER_BASE_URL
 from mindroom.providers.identity import model_identity, session_warm_key
 from mindroom.providers.openai.build import build_provider
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
-from mindroom.providers.pipeline.prompt_hold import touch_prompt_hold
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -46,7 +45,7 @@ from tests.providers.golden_support import Wire, hide_provider_environment, pipe
 from tests.providers.openai_family_support import provider_runtime
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Iterator
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -216,22 +215,21 @@ def test_cold_cache_idle_uses_only_a_newer_non_future_touch(tmp_path: Path, touc
     )
 
 
-@pytest.mark.parametrize("touch", [touch_prompt_hold, touch_entrypoint_snapshot])
-def test_guarded_sidecar_touch_never_marks_replacement(tmp_path: Path, touch: Callable[..., None]) -> None:
+def test_guarded_sidecar_touch_never_marks_replacement(tmp_path: Path) -> None:
     """Touch an unchanged sidecar, but never one replaced while the ping was in flight."""
     path = tmp_path / "sidecar.json"
     path.write_text("original")
     os.utime(path, (100, 100))
     version = path.stat()
-    touch(path, version, now=200)
+    touch_file_version(path, version, now=200)
     assert path.stat().st_mtime == 200
-    touch(path, version, now=210)  # Same inode, but a newer mtime.
+    touch_file_version(path, version, now=210)  # Same inode, but a newer mtime.
     assert path.stat().st_mtime == 200
     successor = tmp_path / "successor"
     successor.write_text("next")
     os.utime(successor, (220, 220))
     successor.replace(path)
-    touch(path, version, now=230)
+    touch_file_version(path, version, now=230)
     assert path.stat().st_mtime == 220
     assert path.read_text() == "next"
 

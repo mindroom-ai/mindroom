@@ -25,6 +25,7 @@ from mindroom.hooks import (
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.client_delivery import send_message_result
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.streaming import _queue_delivery_request
 from mindroom.tool_system import tool_hooks as tool_hooks_module
 from mindroom.tool_system.runtime_context import detached_tool_scope
@@ -183,6 +184,7 @@ async def test_send_message_result_marks_prepare_and_send_phases() -> None:
             client,
             "!room:localhost",
             {"body": "hello", "msgtype": "m.text"},
+            provenance=SYSTEM_OUTPUT,
         )
 
     assert result is not None

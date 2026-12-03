@@ -18,6 +18,7 @@ from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
 from mindroom.matrix.guarded_rooms import send_refused
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.mid_turn import mid_turn_mode
 from mindroom.thread_utils import mentions_another_participant
 from mindroom.turns.queued_notice import mark_waiting_for_approval
@@ -244,6 +245,7 @@ class VoiceIngress:
             return
         notice_id = await self.deps.delivery_gateway.send_text(
             SendTextRequest(
+                provenance=UNRESTRICTED_OUTPUT,
                 target=target,
                 response_text=f"Audio wasn't processed because {VOICE_STT_POLICY_BLOCKED_MESSAGE}",
                 skip_mentions=True,

@@ -53,6 +53,7 @@ from mindroom.llm.errors import STREAM_STALLED, ProviderUnavailable
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.providers.identity import model_identity
 from mindroom.reply_presentation import (
@@ -69,7 +70,12 @@ from mindroom.tool_system.events import FailedReply
 from mindroom.turn_model import resolve_turn_model
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import FixedReply
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SCRIPT_CHECK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.budget_helpers import budget_monitor_with_spend
 from tests.conftest import (
@@ -288,6 +294,7 @@ async def test_streaming_initial_send_progress_switch_and_final_settled_metadata
         config,
         runtime_paths_for(config),
         chunks(),
+        provenance=UNRESTRICTED_OUTPUT,
         extra_content=run_metadata_content,
         active_model=lambda: active_model[0],
         **records.hooks(),
@@ -355,6 +362,7 @@ async def test_streaming_final_snapshots_read_only_metadata_and_stamps_terminal_
             config,
             runtime_paths_for(config),
             chunks(),
+            provenance=UNRESTRICTED_OUTPUT,
             extra_content=MappingProxyType(extra_content),
             active_model=lambda: model,
             **records.hooks(),
@@ -1167,8 +1175,11 @@ async def test_approval_pause_propagates_turn_denials(
     turn.bot.config.background_tool_jobs.enabled = False
     request = _plain_request(_target())
     envelope = request.response_envelope
+    denied = {AUTOMATION_WRITE_CAPABILITY}
+    if quiet:
+        denied.add(SCRIPT_CHECK_WRITE_CAPABILITY)
     restrictions = TurnRestrictions(
-        frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        frozenset(denied),
         GitHubPRScope("github", _REQUESTER, "general", _ROOM, None, "1" * 64),
     )
     origin = replace(
@@ -1189,7 +1200,7 @@ async def test_approval_pause_propagates_turn_denials(
         assert reply is not None
         assert decode_presentation(reply.presentation).turn_restrictions == restrictions.derived()
         [pause] = [write for write in turn.homeserver.writes if _stream_status(write) == STREAM_STATUS_APPROVAL_PENDING]
-        assert pause[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+        assert pause[TURN_RESTRICTIONS_KEY] == {"denied": sorted(denied)}
         if quiet:
             assert "m.new_content" not in pause
         else:
@@ -1713,6 +1724,7 @@ async def test_streaming_response_failed_reply_chunk_sets_error_ai_run_status(
         config,
         runtime_paths_for(config),
         chunks(),
+        provenance=UNRESTRICTED_OUTPUT,
         extra_content=run_metadata_content,
         active_model=(lambda: model) if with_model else None,
         **records.hooks(),
@@ -1817,6 +1829,7 @@ async def test_streaming_response_failed_reply_without_extra_content_populates_a
         config,
         runtime_paths_for(config),
         chunks(),
+        provenance=UNRESTRICTED_OUTPUT,
         extra_content=None,
         active_model=lambda: model,
         **records.hooks(),
@@ -1873,6 +1886,7 @@ async def test_streaming_response_empty_failed_reply_omits_error_fallback(tmp_pa
         config,
         runtime_paths_for(config),
         chunks(),
+        provenance=UNRESTRICTED_OUTPUT,
         extra_content=None,
         active_model=lambda: model,
         **records.hooks(),

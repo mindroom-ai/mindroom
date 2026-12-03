@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, NamedTuple, TypeGuard
 from uuid import uuid4
 
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.config.models import resolve_prompt_cache_keep_warm
+from mindroom.file_locks import touch_file_version
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
 from mindroom.history import idle_compaction
 from mindroom.history.runtime import scope_prewarm_request
@@ -21,9 +21,8 @@ from mindroom.llm.prompt_cache import assess_request_prompt_cache, record_prompt
 from mindroom.llm.provider import ProviderCallSink, ReportedUsage, TurnCompleted, answering_identity
 from mindroom.llm.usage import HelperUsage, RunMetrics
 from mindroom.logging_config import get_logger
-from mindroom.memory import touch_entrypoint_snapshot
 from mindroom.providers.identity import session_warm_key
-from mindroom.providers.pipeline.prompt_hold import resolve_pinned_prompt_hold, touch_prompt_hold
+from mindroom.providers.pipeline.prompt_hold import resolve_pinned_prompt_hold
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.usage.storage import request_usage
 
@@ -152,17 +151,16 @@ class _IdleWorkSettings(NamedTuple):
 
 def idle_work_settings(
     config: Config,
-    entity: str,
     model_name: str,
     *,
     idle: IdleCompactionConfig | None,
+    keep_warm: PromptCacheKeepWarmConfig,
     threaded: bool,
 ) -> _IdleWorkSettings:
     """Resolve both idle policies without loading stored history."""
     policy = idle_compaction.resolve_idle_prompt_cache_policy(config, model_name)
     if idle is not None and not idle_compaction.idle_policy_eligible(policy, idle.idle_seconds):
         idle = None
-    keep_warm = resolve_prompt_cache_keep_warm(config, entity)
     cap = (
         _keep_warm_ping_cap(keep_warm, config.models.get(model_name))
         if threaded and keep_warm.enabled and _keep_warm_policy_eligible(policy)
@@ -314,12 +312,9 @@ async def keep_warm_idle_scope(  # noqa: C901, PLR0911, PLR0915
         finished_at=finished_at,
         session_key=session_key,
     )
-    for touch, path, stat in (
-        (touch_prompt_hold, hold_path, hold_stat),
-        (touch_entrypoint_snapshot, snapshot_path, snapshot_stat),
-    ):
+    for path, stat in ((hold_path, hold_stat), (snapshot_path, snapshot_stat)):
         if path is not None and stat is not None and can_touch():
-            await run_blocking_until_complete(partial(touch, path, stat, now=finished_at))
+            await run_blocking_until_complete(partial(touch_file_version, path, stat, now=finished_at))
     return True
 
 

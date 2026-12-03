@@ -238,7 +238,13 @@ class IdleCompactionService:
             if history.idle_compaction_enabled and not candidate.compaction_checked
             else None
         )
-        settings_for = partial(idle_work_settings, config, entity, idle=idle_config, threaded=thread is not None)
+        settings_for = partial(
+            idle_work_settings,
+            config,
+            idle=idle_config,
+            keep_warm=resolve_prompt_cache_keep_warm(config, entity),
+            threaded=thread is not None,
+        )
         turn_model = resolve_turn_model(config, paths, model_scope, None)
         settings = settings_for(turn_model.model_name)
         budgets = config.budgets

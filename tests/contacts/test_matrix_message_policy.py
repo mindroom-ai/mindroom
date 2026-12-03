@@ -22,8 +22,10 @@ from mindroom.entity_resolution import current_entity_id
 from mindroom.hooks import EVENT_CONTACT_BEFORE_SEND, ContactBeforeSendContext, HookBindings, HookRegistry, hook
 from mindroom.matrix.guarded_rooms import guarded_room
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.turn_restrictions import UNRESTRICTED
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     make_conversation_reader_mock,
@@ -467,6 +469,7 @@ async def test_contact_turn_cannot_replay_the_owners_keyed_send_in_their_persona
             recipient_user_id=alice_agent,
             thread_id=None,
             starts_thread=True,
+            provenance=TurnOutput(UNRESTRICTED),
         )
     contact = _context(config, paths)
     personal_room = nio.MatrixRoom(PERSONAL_ROOM, alice_agent)
@@ -682,6 +685,7 @@ async def test_no_send_into_a_contact_room_takes_an_idempotency_key(
             recipient_user_id=None,
             thread_id=THREAD_ID,
             starts_thread=False,
+            provenance=TurnOutput(UNRESTRICTED),
         )
     if status == "removed":
         _remove(paths)

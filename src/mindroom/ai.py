@@ -139,7 +139,6 @@ from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
-    from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import LoopHooks, LoopState, TurnProgressHook
@@ -232,7 +231,7 @@ class _PreparedAgentRun:
     are the stored history the request replays under the resolved plan, and ``turn`` is the new input around the
     prompt.
     ``cli_context`` holds the context documents a minimal turn's Bash reads through `mindroom-agent`.
-    ``memory_copy`` is the file of the MEMORY.md copy the system messages hold, None when they hold none.
+    ``entrypoint_snapshot`` identifies the MEMORY.md copy sent in the system messages, if any.
     """
 
     build: AgentBuild
@@ -247,7 +246,7 @@ class _PreparedAgentRun:
     # store can change mid-run (for example via the thread_model tool).
     runtime_model_name: str
     cli_context: Mapping[str, str]
-    memory_copy: Path | None
+    entrypoint_snapshot: EntrypointSnapshot | None
     media: MediaInputs
 
     @property
@@ -357,7 +356,7 @@ class _AgentRunContext:
     prepared_run: _PreparedAgentRun
     owner_effects: OwnerRunEffects
     metadata: dict[str, Any] | None
-    # The settings of every request of this run: the build's, with the turn's native history filled in.
+    # The build's request settings with the turn's native history and memory snapshot filled in.
     request_template: ModelRequest
     config: Config
     runtime_paths: RuntimePaths
@@ -595,6 +594,7 @@ def _agent_loop_hooks(
     """
     ctx = run_context.turn
     prepared = run_context.prepared_run
+    snapshot = prepared.entrypoint_snapshot
     return agent_loop_hooks(
         prepared.build,
         HookTurn(
@@ -608,7 +608,7 @@ def _agent_loop_hooks(
             turn_recorder=run_context.turn_recorder,
             # A voice call's turn, and a contact's, finishes its calls inside the turn and is never replayed.
             checkpoints=not ctx.inline_tools,
-            memory_copy=prepared.memory_copy,
+            memory_copy=snapshot[0] if snapshot is not None else None,
             history_inputs=prepared.prepared_history.resolved_inputs,
             allow_tool_output_pruning=prepared.prepared_history.allow_tool_output_pruning,
             pruned_tool_output_version=prepared.prepared_history.pruned_tool_output_version,
@@ -1148,7 +1148,7 @@ async def _prepare_agent_and_prompt(
         full_prompt=render_prepared_messages_text(turn.in_request_order()),
     )
     return _PreparedAgentRun(
-        build=replace(build, request_template=replace(build.request_template, entrypoint_snapshot=snapshot)),
+        build=build,
         spec=replace(build.spec, system_messages=system_messages),
         turn=turn,
         history=tuple(history),
@@ -1157,7 +1157,7 @@ async def _prepare_agent_and_prompt(
         prepared_history=prepared_execution.prepared_history,
         runtime_model_name=runtime_model.model_name,
         cli_context=cli_context,
-        memory_copy=snapshot[0] if snapshot is not None else None,
+        entrypoint_snapshot=snapshot,
         media=prepared_execution.media,
     )
 
@@ -1213,8 +1213,10 @@ async def _prepare_agent_run_context(
         pipeline_timing.mark("history_ready", overwrite=True)
         note_prepared_history_timing(pipeline_timing, prepared_run.prepared_history)
 
-    build = prepared_run.build
-    request_template = with_native_history(build.request_template, prepared_run.prepared_history.native_history)
+    request_template = with_native_history(
+        replace(prepared_run.build.request_template, entrypoint_snapshot=prepared_run.entrypoint_snapshot),
+        prepared_run.prepared_history.native_history,
+    )
     run_extra_content = build_prepared_history_metadata_content(prepared_run.prepared_history)
     metadata = build_matrix_run_metadata(
         ctx.reply_to_event_id,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from typing import TYPE_CHECKING, Never
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -13,14 +13,17 @@ from mindroom.agent_loop.tools import plan_tool_batch
 from mindroom.config.main import Config
 from mindroom.constants import HOOK_SOURCE_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.hooks import HookBindings
+from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.tool_system.authoring import tool
 from mindroom.tool_system.invocation import DETACHED_SESSION_ID, ToolCallContext, run_tool_call
 from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_requester_context
-from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
+from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, check_turn_restrictions
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.turn_restrictions import (
+    ALL_CAPABILITIES,
     AUTOMATION_WRITE_CAPABILITY,
+    MALFORMED_TURN_RESTRICTIONS,
     SLACK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
@@ -28,7 +31,6 @@ from mindroom.turn_restrictions import (
     from_legacy_hook_source,
     github_allowed_repos_digest,
     parse_turn_restrictions,
-    turn_restrictions_extra_content,
     turn_restrictions_from_trusted_content,
 )
 from tests.authorization_helpers import isolated_membership_index
@@ -69,16 +71,22 @@ def test_meet_and_bound_scope() -> None:
     assert TurnRestrictions.combine([policy, policy.derived()]) == TurnRestrictions(_AUTOMATION)
     assert TurnRestrictions.combine([policy, replace(policy, github_pr_scope=scope)]) == TurnRestrictions(_AUTOMATION)
     assert parse_turn_restrictions(json.loads(json.dumps(policy.to_dict()))) == policy
-    assert turn_restrictions_extra_content(policy, derived=True) == {TURN_RESTRICTIONS_KEY: policy.derived().to_dict()}
+    assert TurnRestrictions.combine([policy, MALFORMED_TURN_RESTRICTIONS]).github_pr_scope is None
+    for denied in (policy.denied | {ALL_CAPABILITIES}, frozenset()):
+        with pytest.raises(ValueError, match="GitHub PR exception"):
+            replace(policy, denied=denied)
+    malformed = (policy.to_dict() or {}) | {"denied": [ALL_CAPABILITIES, AUTOMATION_WRITE_CAPABILITY]}
+    assert parse_turn_restrictions(malformed) == MALFORMED_TURN_RESTRICTIONS
+    assert stamped({}, TurnOutput(policy)) == {TURN_RESTRICTIONS_KEY: policy.derived().to_dict()}
 
 
 @pytest.mark.parametrize(
     "value",
-    [[], {}, "invalid", {"denied": []}, {"denied": [3]}, {"denied": ["automation:write"], "github_pr_scope": {}}],
+    [None, [], {}, "invalid", {"denied": []}, {"denied": [3]}, {"denied": ["automation:write"], "github_pr_scope": {}}],
 )
 def test_bad_wire_metadata_fails_closed(value: object) -> None:
     """Malformed policies grant neither write capability."""
-    assert parse_turn_restrictions(value) == _CLOSED
+    assert parse_turn_restrictions(value) == MALFORMED_TURN_RESTRICTIONS
 
 
 def test_legacy_is_read_only_without_typed_metadata() -> None:
@@ -96,10 +104,49 @@ def test_legacy_is_read_only_without_typed_metadata() -> None:
     explicit = TurnRestrictions(_SLACK)
     assert (
         turn_restrictions_from_trusted_content(
-            {HOOK_SOURCE_KEY: "event_source:slack", **turn_restrictions_extra_content(explicit)},
+            {HOOK_SOURCE_KEY: "event_source:slack", TURN_RESTRICTIONS_KEY: explicit.to_dict()},
         )
         == explicit
     )
+
+
+@pytest.mark.parametrize("required", ["plugin:charge", (AUTOMATION_WRITE_CAPABILITY, "plugin:charge")])
+def test_trusted_matrix_null_denies_every_capability(required: str | tuple[str, ...]) -> None:
+    """Neither a built-in denial nor a plugin denial can be waived under a malformed policy."""
+    policy = turn_restrictions_from_trusted_content({TURN_RESTRICTIONS_KEY: None})
+    assert policy.denies_all
+    assert all(policy.denies(name) for name in (AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, "plugin:charge"))
+    verifier = Mock(return_value=None)
+
+    @tool(required_capability=required, capability_verifier=verifier)
+    def mutate() -> None:
+        """Use the plugin capability."""
+
+    assert check_turn_restrictions(policy, function=adapt_callable(mutate), arguments={}, runtime_context=Mock()) == (
+        default_capability_denial_message("plugin:charge")
+    )
+    verifier.assert_not_called()
+
+
+def test_capability_verifier_can_waive_only_primary_requirement() -> None:
+    """An action-specific verifier never gets a chance to waive an additional denied capability."""
+    verifier = Mock(return_value=None)
+    primary, additional = "plugin:mutate", "plugin:charge"
+
+    @tool(required_capability=(primary, additional), capability_verifier=verifier)
+    def mutate() -> None:
+        """Require both capabilities."""
+
+    function, context = adapt_callable(mutate), Mock()
+    policy = TurnRestrictions(frozenset({primary}))
+    assert check_turn_restrictions(policy, function=function, arguments={}, runtime_context=context) is None
+    verifier.assert_called_once_with(context, {}, policy)
+    verifier.reset_mock()
+    policy = TurnRestrictions(frozenset({primary, additional}))
+    assert check_turn_restrictions(policy, function=function, arguments={}, runtime_context=context) == (
+        default_capability_denial_message(additional)
+    )
+    verifier.assert_not_called()
 
 
 @pytest.mark.asyncio

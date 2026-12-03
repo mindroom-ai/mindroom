@@ -38,6 +38,7 @@ from mindroom.config.models import (
 )
 from mindroom.constants import AI_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.file_locks import touch_file_version
 from mindroom.history import idle_keep_warm, native_checkpoint
 from mindroom.history.idle_compaction import idle_compaction_window, resolve_idle_prompt_cache_policy
 from mindroom.history.policy import resolve_history_preparation_inputs
@@ -60,7 +61,7 @@ from mindroom.llm.prompt_cache import (
 from mindroom.llm.provider import Capabilities, ModelRequest, TurnCompleted, UsageReported
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.memory import entrypoint_snapshot_path, touch_entrypoint_snapshot
+from mindroom.memory import entrypoint_snapshot_path
 from mindroom.message_target import MessageTarget
 from mindroom.native_compaction import (
     AFTER_CHECKPOINT_KEY,
@@ -1499,9 +1500,9 @@ async def test_stop_drains_an_accepted_sidecar_touch(
     def blocked_touch(path: Path, version: os.stat_result, *, now: float) -> None:
         loop.call_soon_threadsafe(entered.set)
         assert release.wait(timeout=5)
-        touch_entrypoint_snapshot(path, version, now=now)
+        touch_file_version(path, version, now=now)
 
-    monkeypatch.setattr(idle_keep_warm, "touch_entrypoint_snapshot", blocked_touch)
+    monkeypatch.setattr(idle_keep_warm, "touch_file_version", blocked_touch)
     case.note()
     case.now += 3180
     await case.service.sync(case.config)

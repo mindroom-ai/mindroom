@@ -12,6 +12,7 @@ from mindroom.constants import (
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
 )
 from mindroom.delivery_gateway import SendTextRequest
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, TurnOutput
 from mindroom.matrix.room_history_reads import find_response_event_ids_via_room_messages
 from mindroom.model_selection import command_result_content_to_dict
 from mindroom.response_sources import Unclaimed, UnclaimedReason
@@ -217,6 +218,7 @@ class VisibleResponseReconciler:
             return recovered_response_event_id
         response_event_id = await self.deps.delivery_gateway.send_text(
             SendTextRequest(
+                provenance=UNRESTRICTED_OUTPUT,
                 target=target,
                 response_text=response_text,
                 extra_content=command_result_content_to_dict(handled_turn.command_result_extra_content),
@@ -251,6 +253,7 @@ class VisibleResponseReconciler:
         replies = self.deps.replies
         event_id = await self.deps.delivery_gateway.send_text(
             SendTextRequest(
+                provenance=TurnOutput(turn_restrictions),
                 target=target,
                 response_text=response_text,
                 # The answer edits this message, so clients show it working, and on which model, as they do a

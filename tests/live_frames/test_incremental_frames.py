@@ -26,6 +26,7 @@ from mindroom.live_frames.transport import LiveSendOutcome
 from mindroom.llm.events import ReportedCall
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.mentions import visible_markdown
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.streaming import ReplacementStreamingResponse, StreamingResponse
 from mindroom.tool_system.events import StreamingToolTracker, ToolTraceEntry
@@ -65,7 +66,15 @@ def _streaming(
     runtime_paths = runtime_paths_for(config)
     compactions = ReplyCompactions()
     hooks = FakeReplyRecords(send=_noop, edit=_noop).hooks()
-    streaming = cls(target, config, runtime_paths, event_id="$reply", compactions=compactions, **hooks)
+    streaming = cls(
+        target,
+        config,
+        runtime_paths,
+        provenance=UNRESTRICTED_OUTPUT,
+        event_id="$reply",
+        compactions=compactions,
+        **hooks,
+    )
     streaming._shows_stream = True
     streaming.live = LivePublisher(client=_client(encrypted=encrypted), room_id=_ROOM)
     compactions.bind(streaming)

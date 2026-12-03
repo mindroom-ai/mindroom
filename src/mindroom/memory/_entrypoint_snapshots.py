@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from math import isfinite
 from typing import TYPE_CHECKING
 
-from mindroom.file_locks import advisory_file_lock, touch_file_version
+from mindroom.file_locks import advisory_file_lock
 from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE, PromptCachePolicy, assess_idle_prompt_cache
 from mindroom.yaml_io import write_text_atomic
 
@@ -56,11 +56,6 @@ def entrypoint_snapshot_path(database: Path, session_id: str) -> Path:
     """
     name = hashlib.sha256(session_id.encode()).hexdigest()
     return database.parent.parent / "memory_entrypoint_snapshots" / f"{name}.json"
-
-
-def touch_entrypoint_snapshot(path: Path, version: os.stat_result, *, now: float) -> None:
-    """Refresh the copy sent by an idle cache hit only if it has not been replaced."""
-    touch_file_version(path, version, now=now)
 
 
 def stamp_entrypoint_snapshot(path: Path, *, now: float) -> None:

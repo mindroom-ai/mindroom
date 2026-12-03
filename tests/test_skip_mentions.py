@@ -26,6 +26,7 @@ from mindroom.delivery_gateway import (
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.hooks import MessageEnvelope, ResponseDraft
 from mindroom.logging_config import get_logger, setup_logging
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.response_sources import ResponseSources
@@ -139,7 +140,12 @@ async def test_send_response_with_skip_mentions(tmp_path: Path) -> None:
         new=AsyncMock(side_effect=delivered_matrix_side_effect("$response123")),
     ) as mock_send:
         await bot._delivery_gateway.send_text(
-            SendTextRequest(target=target, response_text="✅ Scheduled. Will notify @email_agent", skip_mentions=True),
+            SendTextRequest(
+                target=target,
+                response_text="✅ Scheduled. Will notify @email_agent",
+                skip_mentions=True,
+                provenance=SYSTEM_OUTPUT,
+            ),
         )
 
     mock_send.assert_awaited_once()
@@ -306,6 +312,7 @@ async def test_delivery_gateway_send_text_logs_target_thread_context(
     ):
         event_id = await gateway.send_text(
             SendTextRequest(
+                provenance=SYSTEM_OUTPUT,
                 target=target,
                 response_text="formatted response",
             ),
@@ -340,6 +347,7 @@ async def test_delivery_gateway_send_text_builds_threaded_relation_from_the_reso
     ) as send:
         event_id = await gateway.send_text(
             SendTextRequest(
+                provenance=SYSTEM_OUTPUT,
                 target=target,
                 response_text="formatted response",
             ),
@@ -371,6 +379,7 @@ async def test_delivery_gateway_edit_text_sends_a_relation_free_replacement(tmp_
     ) as edit:
         edited = await gateway.edit_text(
             EditTextRequest(
+                provenance=SYSTEM_OUTPUT,
                 target=target,
                 event_id="$original",
                 new_text="updated response",
@@ -461,6 +470,7 @@ async def test_delivery_gateway_edit_text_skips_dead_room_mode_relation(tmp_path
     ):
         edited = await gateway.edit_text(
             EditTextRequest(
+                provenance=SYSTEM_OUTPUT,
                 target=target,
                 event_id="$original",
                 new_text="updated response",

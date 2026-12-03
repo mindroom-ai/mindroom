@@ -22,6 +22,7 @@ from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import VOICE_SOURCE_KIND
 from mindroom.inbound_turn_normalizer import InboundTurnNormalizer, _VoiceNormalizationResult
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.response_sources import Owned, SourceFate
 from mindroom.routing_judgment import ResponderSelection
 from tests.conftest import approval_manager_for_test, bind_runtime_paths, test_runtime_paths
@@ -156,7 +157,9 @@ def _posts_its_answer(harness: _Harness) -> None:
         fate = await generate(request)
         if isinstance(fate, Owned):
             target = request.response_envelope.target
-            await harness.gateway.send_text(SendTextRequest(target=target, response_text=_ANSWER))
+            await harness.gateway.send_text(
+                SendTextRequest(target=target, response_text=_ANSWER, provenance=SYSTEM_OUTPUT),
+            )
         return fate
 
     harness.runner.generate_response = generate_and_post

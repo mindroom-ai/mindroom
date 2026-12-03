@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.contacts import flow
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
@@ -100,12 +101,14 @@ class ContactsTools(Toolkit):
         party: Literal["agent", "me"] | None,
     ) -> str:
         context = require_tool_runtime_context()
+        provenance = TurnOutput(context.turn_restrictions)
         if action == "request":
             assert target is not None
             assert reason is not None
             actor, record, posted = await flow.request_contact(
                 context,
                 self.agent_name,
+                provenance=provenance,
                 target=target,
                 reason=reason,
                 rules=rules,
@@ -116,10 +119,10 @@ class ContactsTools(Toolkit):
         assert contact_id is not None
         actor = flow.tool_actor(context, self.agent_name)
         if action == "accept":
-            record = await flow.accept_contact(actor, contact_id, rules=rules, tools=tools)
+            record = await flow.accept_contact(actor, contact_id, rules=rules, tools=tools, provenance=provenance)
             return f"Accepted. Contact room: {record.room_id}." + flow.own_side_terms(actor, record)
         if action == "decline":
-            record = await flow.decline_contact(actor, contact_id)
+            record = await flow.decline_contact(actor, contact_id, provenance=provenance)
             return f"Declined contact {record.id}."
         if action == "update":
             record = await flow.update_contact(actor, contact_id, rules=rules, tools=tools)

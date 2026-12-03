@@ -52,6 +52,7 @@ from mindroom.matrix.client_delivery import (
 )
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.message_builder import build_reaction_content
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.room_membership import joined_mention_entity_names, room_membership_is_complete
 
 if TYPE_CHECKING:
@@ -402,6 +403,7 @@ async def _send_into(
             client,
             room_id,
             file.local_path,
+            provenance=TurnOutput(turn.turn_restrictions),
             thread_id=write.thread_id,
             latest_thread_event_id=latest,
             filename=file.filename,
@@ -432,6 +434,7 @@ async def _send_into(
         client,
         room_id,
         content,
+        provenance=TurnOutput(turn.turn_restrictions),
         operation="matrix_user_send",
         sidecar_required=True,
     )
@@ -467,6 +470,7 @@ async def _event_write(
             client,
             room_id,
             {**build_reaction_content(event_id, str(write.emoji).strip()), **marker},
+            provenance=TurnOutput(turn.turn_restrictions),
             message_type="m.reaction",
             operation="matrix_user_react",
         )
@@ -489,6 +493,7 @@ async def _event_write(
             client,
             room_id,
             content,
+            provenance=TurnOutput(turn.turn_restrictions),
             operation="matrix_user_edit",
             sidecar_required=True,
         )

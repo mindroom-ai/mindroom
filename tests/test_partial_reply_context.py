@@ -37,6 +37,7 @@ from mindroom.history.interrupted_replay import (
     _render_interrupted_replay_content,
 )
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage, _stream_status_from_content
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.streaming import (
@@ -843,6 +844,7 @@ class TestStreamingFinalizeStatuses:
         mock_send_message = AsyncMock(return_value=delivered_matrix_event("$event1"))
         mock_edit_message = AsyncMock(return_value=delivered_matrix_event("$edit1"))
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!room:localhost", None, None),
             config=config,
             runtime_paths=runtime_paths,

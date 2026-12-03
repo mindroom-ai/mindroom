@@ -14,6 +14,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.joined_members import read_joined_members
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.mcp_gateway.admission import OnboardingRateLimiter
 from mindroom.requester_identity import is_human_requester_id
@@ -144,7 +145,12 @@ class _Receiver:
             if (room := self.client.rooms.get(invite.room_id)) is not None and room.encrypted:
                 # The claimant joins just after the result; this read outlasts that member change.
                 await read_joined_members(self.client, invite.room_id)
-            delivered = await send_message_result(self.client, invite.room_id, content)
+            delivered = await send_message_result(
+                self.client,
+                invite.room_id,
+                content,
+                provenance=UNRESTRICTED_OUTPUT,
+            )
         except (aiohttp.ClientError, TimeoutError, nio.LocalProtocolError):
             delivered = None
         if delivered is None:

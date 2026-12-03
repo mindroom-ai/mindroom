@@ -116,7 +116,12 @@ from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.turn_origin import TurnIntent
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, github_allowed_repos_digest
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SCRIPT_CHECK_WRITE_CAPABILITY,
+    default_capability_denial_message,
+    github_allowed_repos_digest,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -1003,7 +1008,11 @@ class TriggersTools(Toolkit):
     @tool(
         offer_background_after=False,
         offer_output_path=False,
-        required_capability=AUTOMATION_WRITE_CAPABILITY,
+        required_capability=lambda args: (
+            (AUTOMATION_WRITE_CAPABILITY, SCRIPT_CHECK_WRITE_CAPABILITY)
+            if args.get("action") == "watch_script"
+            else AUTOMATION_WRITE_CAPABILITY
+        ),
         capability_verifier=_verify_watch_pr_restriction,
         capability_error_formatter=lambda message: custom_tool_payload("triggers", "error", message=message),
     )
@@ -3006,11 +3015,12 @@ def _require_script_check_authoring(context: ToolRuntimeContext) -> ScriptRunMan
     ):
         raise ReactiveTriggerStoreError(failure.message)
     if (
-        is_automation_source_kind(context.source_kind)
+        context.turn_restrictions.denies(SCRIPT_CHECK_WRITE_CAPABILITY)
+        or is_automation_source_kind(context.source_kind)
         or is_automation_source_kind(context.automation_origin)
         or context.automation_origin == TurnIntent.JOB_FOLLOW_UP
     ):
-        msg = "script_check authoring is not allowed from unattended automation turns."
+        msg = default_capability_denial_message(SCRIPT_CHECK_WRITE_CAPABILITY)
         raise ReactiveTriggerStoreError(msg)
     if context.tool_function_filter is not None:
         msg = "script_check authoring is not allowed during a tool-filtered turn."

@@ -12,6 +12,7 @@ from structlog.testing import capture_logs
 from mindroom.matrix.client_delivery import edit_message_result, send_message_result, send_room_event_result
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.message_builder import build_reaction_content
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from tests.conftest import make_matrix_client_mock
 
 GUARDED = "!contact:localhost"
@@ -27,7 +28,12 @@ def _client() -> AsyncMock:
 
 
 async def _send(client: AsyncMock, room_id: str) -> str | None:
-    delivered = await send_message_result(client, room_id, {"msgtype": "m.text", "body": "Hi"})
+    delivered = await send_message_result(
+        client,
+        room_id,
+        {"msgtype": "m.text", "body": "Hi"},
+        provenance=SYSTEM_OUTPUT,
+    )
     return delivered.event_id if delivered is not None else None
 
 
@@ -55,8 +61,21 @@ async def test_edits_reactions_and_tasks_started_in_a_guarded_context_are_refuse
     client = _client()
 
     with guarded_room(GUARDED):
-        edited = await edit_message_result(client, GUARDED, "$original", {"msgtype": "m.text", "body": "Hi"}, "Hi")
-        reacted = await send_room_event_result(client, GUARDED, "m.reaction", build_reaction_content("$original", "👍"))
+        edited = await edit_message_result(
+            client,
+            GUARDED,
+            "$original",
+            {"msgtype": "m.text", "body": "Hi"},
+            "Hi",
+            provenance=SYSTEM_OUTPUT,
+        )
+        reacted = await send_room_event_result(
+            client,
+            GUARDED,
+            "m.reaction",
+            build_reaction_content("$original", "👍"),
+            provenance=SYSTEM_OUTPUT,
+        )
         from_task = await asyncio.create_task(_send(client, GUARDED))
 
     assert (edited, reacted, from_task) == (None, None, None)

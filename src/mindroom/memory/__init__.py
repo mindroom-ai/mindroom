@@ -4,7 +4,6 @@ from mindroom.memory._entrypoint_snapshots import (
     ConversationRef,
     entrypoint_snapshot_path,
     stamp_entrypoint_snapshot,
-    touch_entrypoint_snapshot,
 )
 from mindroom.memory._file_backend import (
     read_scope_memory_files,
@@ -51,7 +50,6 @@ __all__ = [
     "stamp_entrypoint_snapshot",
     "store_conversation_memory",
     "strip_user_turn_time_prefix",
-    "touch_entrypoint_snapshot",
     "update_agent_memory",
     "write_scope_markdown_file",
 ]

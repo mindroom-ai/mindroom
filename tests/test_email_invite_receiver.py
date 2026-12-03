@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.matrix.provenance import OutboundProvenance
 
 ROOM = "!project:example.org"
 ALICE = "@alice:example.org"
@@ -81,7 +82,7 @@ class Harness:
             self.rights_hook()
             return self.rights.get(user_id, False)
 
-        async def send_notice(_client: object, room_id: str, content: dict[str, Any]) -> object:
+        async def send_notice(_client: object, room_id: str, content: dict[str, Any], **_kwargs: object) -> object:
             assert room_id == ROOM
             self.events.append("notice")
             self.notices.append(content)
@@ -544,8 +545,14 @@ async def test_notice_in_an_encrypted_room_survives_the_claimants_join(
     _invite, code = harness.sent_invite()
     delivered: list[object] = []
 
-    async def recorded_send(client: nio.AsyncClient, room_id: str, content: dict[str, Any]) -> object:
-        delivered.append(await send_message_result(client, room_id, content))
+    async def recorded_send(
+        client: nio.AsyncClient,
+        room_id: str,
+        content: dict[str, Any],
+        *,
+        provenance: OutboundProvenance,
+    ) -> object:
+        delivered.append(await send_message_result(client, room_id, content, provenance=provenance))
         return delivered[-1]
 
     monkeypatch.setattr(receiver_module, "send_message_result", recorded_send)

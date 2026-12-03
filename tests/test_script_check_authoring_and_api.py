@@ -13,6 +13,7 @@ import nio
 import pytest
 from fastapi.testclient import TestClient
 
+from mindroom.agent_loop.tools import RefusedCall, plan_tool_batch
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agents import apply_tool_approval_capability, create_agent
 from mindroom.api import room_triggers
@@ -65,13 +66,20 @@ from mindroom.tool_system.invocation import DETACHED_SESSION_ID, ToolCallContext
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeSupport, tool_runtime_context
-from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
+from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, check_turn_restrictions
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tools.triggers import _NON_CODE_TRIGGER_ACTIONS
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
-from mindroom.turn_restrictions import TurnRestrictions
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    MALFORMED_TURN_RESTRICTIONS,
+    SCRIPT_CHECK_WRITE_CAPABILITY,
+    TurnRestrictions,
+    default_capability_denial_message,
+)
 from tests.access_schema_support import joined_members_response
+from tests.agent_tool_helpers import toolkit_offers
 from tests.api.test_plugin_room_readers import _bound, _client
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
@@ -244,6 +252,44 @@ async def _call(tool: TriggersTools, ctx: ToolRuntimeContext, **kwargs: object) 
         return json.loads(await fn(**kwargs))  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    "restrictions",
+    [
+        pytest.param(TurnRestrictions(frozenset({SCRIPT_CHECK_WRITE_CAPABILITY})), id="only-script-check"),
+        pytest.param(
+            TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SCRIPT_CHECK_WRITE_CAPABILITY})),
+            id="both",
+        ),
+        pytest.param(MALFORMED_TURN_RESTRICTIONS, id="wildcard"),
+    ],
+)
+def test_watch_script_is_refused_before_approval(tmp_path: Path, restrictions: TurnRestrictions) -> None:
+    """An approval rule cannot turn a forbidden watch_script into a prompt for the user."""
+    context, _ = _make_ctx(tmp_path, turn_restrictions=restrictions)
+    function = replace(toolkit_offers(TriggersTools(), "triggers_write"), gate=ToolGate.POLICY)
+    arguments = {"action": "watch_script", "prompt": "Notify me", "source": _SRC}
+    message = default_capability_denial_message(SCRIPT_CHECK_WRITE_CAPABILITY)
+    assert (
+        check_turn_restrictions(restrictions, function=function, arguments=arguments, runtime_context=context)
+        == message
+    )
+    with tool_runtime_context(context):
+        batch = plan_tool_batch(
+            [{"id": "call", "function": {"name": function.name, "arguments": json.dumps(arguments)}}],
+            {function.name: function},
+            calls_so_far=0,
+            max_tool_calls_per_turn=None,
+            entity=context.agent_name,
+            failing_tools={},
+        )
+    assert not batch.paused
+    (denied,) = batch.calls
+    assert isinstance(denied, RefusedCall)
+    assert denied.execution.is_error
+    payload = json.loads(denied.answer.get_content_string())
+    assert (payload["status"], payload["message"]) == ("error", message)
+
+
 @pytest.mark.asyncio
 async def test_watch_script_create_source_path_team_target_and_authoring_guards(tmp_path: Path) -> None:
     """watch_script supports inline/path source & team targets while enforcing capability, direct-agent, and context guards."""
@@ -374,7 +420,6 @@ async def test_automation_router_relay_and_event_source_watch_turn_guards(tmp_pa
         extra_content={ORIGINAL_SENDER_KEY: _OWNER},
         requester_user_id=_OWNER,
         thread_event_id="$sched_root",
-        restrictions=TurnRestrictions(),
     )
     assert (routed_sched[SOURCE_KIND_KEY], routed_sched[AUTOMATION_ORIGIN_KEY]) == (
         TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
@@ -419,7 +464,6 @@ async def test_automation_router_relay_and_event_source_watch_turn_guards(tmp_pa
         extra_content={AUTOMATION_ORIGIN_KEY: SCHEDULED_SOURCE_KIND},
         requester_user_id=_OWNER,
         thread_event_id="$human_root",
-        restrictions=TurnRestrictions(),
     )
     assert routed_human[SOURCE_KIND_KEY] == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
     assert AUTOMATION_ORIGIN_KEY not in routed_human

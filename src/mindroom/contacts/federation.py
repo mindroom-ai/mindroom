@@ -38,6 +38,7 @@ from mindroom.contacts.store import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import ensure_managed_room_power_levels, get_room_membership, invite_to_room
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -202,7 +203,7 @@ async def answer_contact_invite(
     if answer.notice is None:
         return
     try:
-        await post_request_notice(actor, answer.notice)
+        await post_request_notice(actor, answer.notice, provenance=SYSTEM_OUTPUT)
     except ValueError as exc:
         logger.warning(
             "contact_request_notice_failed",
@@ -316,7 +317,7 @@ async def _accepted(actor: ContactActor, record: ContactRecord, agent_name: str)
         logger.warning("contact_room_power_grant_failed", contact_id=record.id, user_id=accepted.target.id)
     if client is None or not await invite_to_room(client, accepted.room_id, actor.owner):
         logger.warning("contact_room_owner_invite_failed", contact_id=record.id, user_id=actor.owner)
-    await announce_acceptance(actor, accepted, agent_name)
+    await announce_acceptance(actor, accepted, agent_name, provenance=SYSTEM_OUTPUT)
 
 
 async def _declined(actor: ContactActor, record: ContactRecord, agent_name: str) -> None:
@@ -332,6 +333,7 @@ async def _declined(actor: ContactActor, record: ContactRecord, agent_name: str)
         declined.origin_room_id,
         declined.origin_thread_id,
         f'{declined.target.id} declined contact {declined.id}; remove it with contacts_write(action="remove", ...) to ask again.',
+        provenance=SYSTEM_OUTPUT,
     )
     await leave_contact_room(actor, declined, declined.room_id)
 
