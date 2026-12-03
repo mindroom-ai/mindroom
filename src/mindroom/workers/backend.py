@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from mindroom.workers.models import WorkerMaintenanceResult
@@ -109,6 +110,29 @@ class WorkerBackend(WorkerBackendDefaults, Protocol):
 
         ``startup_count`` and ``incarnation`` are those of the handle the failed request used.
         """
+
+
+@runtime_checkable
+class _StartupTimedWorkerBackend(Protocol):
+    """Backend advertising a budget for its cold-start readiness phases."""
+
+    @property
+    def startup_timeout_seconds(self) -> object:
+        """Read the combined readiness timeout for a fresh worker, excluding tool setup."""
+
+
+def worker_startup_timeout_seconds(backend: object) -> float | None:
+    """Return a finite positive startup budget, if the backend exposes one."""
+    if not isinstance(backend, _StartupTimedWorkerBackend):
+        return None
+    timeout = backend.startup_timeout_seconds
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return None
+    try:
+        seconds = float(timeout)
+    except OverflowError:
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
 
 
 @runtime_checkable

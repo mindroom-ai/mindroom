@@ -5528,8 +5528,9 @@ depends_on = [
     "mindroom.script_runs.manager",
     "mindroom.tool_system.runtime_context",
     "mindroom.turn_restrictions",
+    "mindroom.workers.backend",
 ]
-visibility = ["mindroom.orchestrator"]
+visibility = ["mindroom.orchestrator", "mindroom.orchestration.script_runtime"]
 
 [[modules]]
 path = "mindroom.orchestration.script_runtime"
@@ -5537,6 +5538,7 @@ depends_on = [
     "mindroom.approval.manager",
     "mindroom.delegation.lifecycle",
     "mindroom.orchestration.runtime",
+    "mindroom.orchestration.script_checks",
     "mindroom.origins",
     "mindroom.reactive_triggers.script_check",
     "mindroom.response_activity",

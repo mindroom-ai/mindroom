@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -34,7 +34,11 @@ from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration import script_checks as sc_mod
 from mindroom.orchestration.script_checks import build_script_check_tick_runner
-from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle, _LiveScriptRuntimeResolver
+from mindroom.orchestration.script_runtime import (
+    ScriptRuntimeLifecycle,
+    _LiveScriptRuntimeResolver,
+    build_script_runtime,
+)
 from mindroom.reactive_triggers.dispatch import DispatchResult, check_reactive_source_access
 from mindroom.reactive_triggers.models import (
     ReactiveTriggerRecord,
@@ -67,9 +71,11 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_restrictions import SCRIPT_CHECK_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.workers.backend import WorkerStartTimeoutError
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     bind_runtime_paths,
+    bound_worker_launch_config,
     make_conversation_reader_mock,
     make_matrix_client_mock,
     make_relation_lookup,
@@ -80,8 +86,10 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.bot import AgentBot
     from mindroom.reactive_triggers.models import ScriptCheckRuntime
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
+    from mindroom.workers.backend import WorkerBackend
 
 _OWNER = "@alice:example.org"
 _ROOM = "!room:example.org"
@@ -99,10 +107,14 @@ def _script_ctx(
     hook_registry: HookRegistry | None = None,
     allow_local: bool = False,
     worker_tools: list[str] | None = None,
+    worker_backend: str | None = None,
 ) -> ToolRuntimeContext:
     env = {"MATRIX_HOMESERVER": "https://example.org", "MATRIX_SERVER_NAME": "example.org"}
     if allow_local:
         env["MINDROOM_ALLOW_UNSAFE_LOCAL_SCRIPTS"] = "1"
+    if worker_backend is not None:
+        env["MINDROOM_WORKER_BACKEND"] = worker_backend
+        env["MINDROOM_SCRIPT_GATEWAY_URL"] = "http://127.0.0.1:8765"
     paths = resolve_primary_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "data",
@@ -773,6 +785,49 @@ async def test_slow_k8s_worker_retirement_preserves_clean_tick_result_and_state(
             assert outcome.run_id not in {r.run_id for r in h.script_store.list_runs(include_finished=True)}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("worker_options", "readiness_failed", "expected_code"),
+    [
+        pytest.param({}, False, "launch_timeout", id="missing"),
+        pytest.param({"startup_timeout_seconds": None}, False, "launch_timeout", id="unset"),
+        pytest.param({"startup_timeout_seconds": 1.0}, False, None, id="slow-start"),
+        pytest.param({"startup_timeout_seconds": 1.0}, True, "launch_timeout", id="backend-timeout"),
+    ],
+)
+async def test_script_check_launch_honors_worker_readiness_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    worker_options: dict[str, float | None],
+    *,
+    readiness_failed: bool,
+    expected_code: str | None,
+) -> None:
+    """Slow worker starts get their own launch budget; the backend may exhaust it first."""
+    ctx = _script_ctx(tmp_path, tools=["triggers", "script"], worker_backend="docker")
+    store = ScriptRunStore(ctx.runtime_paths)
+    broker = ScriptToolBroker(store=store, runtime_resolver=_SimpleResolver(ctx))
+    backend = cast("WorkerBackend", SimpleNamespace(**worker_options))
+    manager = ScriptRunManager(store, broker, ScriptWorkerClient(), backend, "http://127.0.0.1:8765")
+    runner = sc_mod._ScriptCheckRunner(ctx.runtime_paths, dict, AgentReplyMembershipIndex(), lambda: manager, broker)
+    harness = SimpleNamespace(ctx=ctx, trig_store=ReactiveTriggerStore(ctx.runtime_paths))
+    rule = _create_live_rule(harness, "sc_launch_budget", _SRC)
+
+    async def launch(*_args: object, **_kwargs: object) -> None:
+        if readiness_failed:
+            msg = "Worker did not become ready."
+            raise ScriptRunManagerError(msg) from WorkerStartTimeoutError(msg)
+        await asyncio.sleep(0.02)
+
+    monkeypatch.setattr(ScriptRunManager, "run", launch)
+    monkeypatch.setattr(sc_mod, "_LAUNCH_TIMEOUT_SECONDS", 0.001)
+    try:
+        outcome = await runner._launch_tick(manager, ctx, rule, f"script-{'1' * 32}", timeout_seconds=1)
+        assert (None if outcome is None else outcome.error_code) == expected_code
+    finally:
+        await runner.stop()
+
+
 @_LINUX_ONLY
 @pytest.mark.asyncio
 async def test_cold_launch_timeout_releases_slot_immediately_and_execution_timeout(tmp_path: Path) -> None:
@@ -1148,6 +1203,86 @@ async def test_reconcile_pass_skips_active_runner_owned_script_check_runs(tmp_pa
         await lifecycle._reconcile_pass()
         reconciled_ids = {call.kwargs["run_id"] for call in reconcile_m.await_args_list}
     assert reconciled_ids == {r_orphan.run_id, r_finished.run_id, r_expired.run_id}
+
+
+@pytest.mark.asyncio
+async def test_reconcile_pass_leaves_a_slow_worker_launch_with_the_tick_runner(tmp_path: Path) -> None:
+    """Maintenance leaves a pending start alone after the old launch grace has elapsed."""
+    ctx = _script_ctx(
+        tmp_path,
+        tools=["triggers", "script"],
+        worker_backend="docker",
+        policy={"script_check_timeout_seconds": 30},
+    )
+    memberships = AgentReplyMembershipIndex()
+    bot = _FakeBot(ctx, send_log=[])
+    bot.orchestrator = SimpleNamespace(agent_reply_memberships=memberships)
+    backend = SimpleNamespace(
+        startup_timeout_seconds=120.0,
+        cleanup_locator="script-backend",
+        touch_worker=lambda _key: None,
+        retire_worker=lambda _key: None,
+    )
+    lifecycle = build_script_runtime(
+        ctx.runtime_paths,
+        config_provider=lambda: ctx.config,
+        bot_provider=lambda _name: cast("AgentBot", bot),
+        worker_lease_provider=lambda _locator: SimpleNamespace(manager=backend),
+        api_enabled=False,
+    )
+    lifecycle.manager.worker_backend = cast("WorkerBackend", backend)
+    lifecycle.bind_api("http://127.0.0.1:8765")
+    lifecycle.broker.open_call_admission()
+    runner = build_script_check_tick_runner(
+        runtime_paths=ctx.runtime_paths,
+        bots=lambda: {"coder": cast("AgentBot", bot)},
+        memberships=memberships,
+        manager_provider=lambda: lifecycle.manager,
+        broker=lifecycle.broker,
+    )
+    harness = SimpleNamespace(ctx=ctx, trig_store=ReactiveTriggerStore(ctx.runtime_paths))
+    rule = _create_live_rule(harness, "sc_slow_start", "def check():\n    return {'ok': True}\n")
+    checkpoint = harness.trig_store.get_script_check_checkpoint(rule.trigger_id)
+    assert checkpoint is not None
+
+    async def launch(
+        manager: ScriptRunManager,
+        _context: ToolExecutionContext,
+        *,
+        run: ScriptRunRecord,
+        token: str,
+        **_kwargs: object,
+    ) -> ScriptRunRecord:
+        starting = manager.store.get_run(run.run_id)
+        assert starting.started_at is None
+        manager.clock = lambda: datetime.fromisoformat(starting.created_at) + timedelta(seconds=100)
+        with patch.object(ScriptRunManager, "reconcile_durable", AsyncMock()) as reconcile:
+            await lifecycle._reconcile_pass()
+            reconcile.assert_not_awaited()
+
+        manager.store.transition_run(run.run_id, state=ScriptRunState.RUNNING)
+        await lifecycle.broker.submit_authenticated_check_result(
+            run.run_id,
+            f"Bearer {token}",
+            result={"ok": True},
+            state={},
+            state_changed=False,
+            error=None,
+        )
+        return manager.store.record_process_exit(
+            run.run_id,
+            exit_code=0,
+            error=None,
+            output="",
+            cancellation_reason=PROCESS_EXIT_OBSERVED,
+        )
+
+    with bound_worker_launch_config(ctx.config), patch.object(ScriptRunManager, "_launch_worker", launch):
+        try:
+            outcome = await runner(rule, checkpoint, ctx.config, 1000.0)
+            assert (outcome.status, outcome.result, outcome.error_code) == ("ok", {"ok": True}, None)
+        finally:
+            await runner.stop()
 
 
 @pytest.mark.asyncio
