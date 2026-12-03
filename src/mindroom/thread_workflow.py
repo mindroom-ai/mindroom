@@ -6,13 +6,17 @@ Both repositories run `tests/fixtures/thread-workflow-cases.json` against their 
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.constants import ACTING_REQUESTER_KEY
+from mindroom.external_triggers.store import ExternalTriggerStoreError, list_active_external_triggers_readonly
+from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import bundled_replacement_candidates
 from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
+from mindroom.matrix.state import resolve_room_id
+from mindroom.reactive_triggers.store import ReactiveTriggerStoreError, list_active_reactive_triggers_readonly
 from mindroom.scheduling.tasks import task_records
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
@@ -30,7 +34,11 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.constants import RuntimePaths
+    from mindroom.external_triggers.store import ExternalTriggerRecord
+    from mindroom.reactive_triggers.models import ReactiveTriggerRecord
     from mindroom.thread_tags import ThreadTagRecord
+
+logger = get_logger(__name__)
 
 # The client's QUESTION_WAITS_MS: an unanswered question stops counting after seven days.
 QUESTION_WAITS_MS = 7 * 24 * 60 * 60 * 1000
@@ -119,6 +127,31 @@ def _published_jobs(events: list[dict[str, Any]], bot_ids: Collection[str]) -> l
     ]
 
 
+def _active_trigger_counts(room_id: str, runtime_paths: RuntimePaths, now: int) -> Counter[str]:
+    """Count active delivery targets, not the threads a trigger watches."""
+    # Reactive deadlines can be fractional seconds; external ones are always integers.
+    try:
+        reactive = list_active_reactive_triggers_readonly(runtime_paths, now=now / 1000.0)
+    except (ReactiveTriggerStoreError, OSError):
+        logger.warning("thread_workflow_reactive_triggers_unreadable", room_id=room_id, exc_info=True)
+        reactive = []
+    try:
+        external = list_active_external_triggers_readonly(runtime_paths, now=now // 1000)
+    except (ExternalTriggerStoreError, OSError):
+        logger.warning("thread_workflow_external_triggers_unreadable", room_id=room_id, exc_info=True)
+        external = []
+    records: list[ReactiveTriggerRecord | ExternalTriggerRecord] = [*reactive, *external]
+    return Counter(
+        thread_id
+        for record in records
+        if not (target := record.target).new_thread
+        and isinstance(thread_id := target.thread_id, str)
+        and thread_id
+        and thread_id != "origin"
+        and resolve_room_id(target.room_id, runtime_paths) == room_id
+    )
+
+
 def room_thread_facts(
     room_id: str,
     state: nio.RoomGetStateResponse,
@@ -126,7 +159,7 @@ def room_thread_facts(
     bot_ids: Collection[str],
     now: int,
 ) -> dict[str, dict[str, Any]]:
-    """Read each thread's classifier inputs from one room-state response; bad records are skipped."""
+    """Read classifier inputs from room state and local trigger stores; bad records are skipped."""
     events = [event for event in state.events if isinstance(event, dict)]
     facts: defaultdict[str, dict[str, Any]] = defaultdict(dict)
     # As the client: a pinned root is not resolved, whatever its tag says.
@@ -158,6 +191,8 @@ def room_thread_facts(
         facts[thread_id]["scheduled_task_count"] = len(times)
         if None not in times:
             facts[thread_id]["next_scheduled_ts"] = min(time for time in times if time is not None)
+    for thread_id, count in _active_trigger_counts(room_id, runtime_paths, now).items():
+        facts[thread_id]["active_trigger_count"] = count
     return dict(facts)
 
 

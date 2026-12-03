@@ -1,0 +1,91 @@
+"""Seed persisted trigger records for workflow reads."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING
+
+from mindroom.external_triggers.store import (
+    ExternalTriggerRecord,
+    ExternalTriggerStore,
+    ExternalTriggerTarget,
+    public_key_fingerprint,
+)
+from mindroom.reactive_triggers.models import ReactiveTriggerRecord, RoomMessageSourceSpec, TriggerTargetSpec
+
+if TYPE_CHECKING:
+    from mindroom.constants import RuntimePaths
+    from mindroom.reactive_triggers.models import DisabledReason
+
+_PUBLIC_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+
+def reactive_room_trigger(
+    trigger_id: str,
+    room_id: str,
+    thread_id: str | None,
+    *,
+    watch_thread: str | None = None,
+    new_thread: bool = False,
+    enabled: bool = True,
+    disabled_reason: DisabledReason | None = None,
+    expires_at: float | None = None,
+) -> ReactiveTriggerRecord:
+    """Build a rule watching a room or thread and delivering to its chosen destination."""
+    target = TriggerTargetSpec(
+        room_id=room_id,
+        thread_id=thread_id,
+        agent="general",
+        new_thread=new_thread,
+        prompt="Go",
+    )
+    return ReactiveTriggerRecord(
+        trigger_id=trigger_id,
+        owner_user_id="@user:server",
+        source=RoomMessageSourceSpec(room_id=room_id, thread_id=watch_thread),
+        target=target,
+        enabled=enabled,
+        disabled_reason=disabled_reason,
+        expires_at=expires_at,
+        created_at=1.0,
+        updated_at=1.0,
+    )
+
+
+def external_room_trigger(
+    trigger_id: str,
+    room_id: str,
+    thread_id: str | None,
+    *,
+    enabled: bool = True,
+    expires_at: int | None = None,
+) -> ExternalTriggerRecord:
+    """Build a reusable trigger record for a room or a specific thread."""
+    return ExternalTriggerRecord(
+        trigger_id=trigger_id,
+        uid=trigger_id,
+        version=1,
+        auth_epoch=1,
+        enabled=enabled,
+        owner_user_id="@user:server",
+        created_by_agent_name="general",
+        created_in_room_id="!creation:server",
+        created_in_thread_id="$creation",
+        target=ExternalTriggerTarget(room_id=room_id, agent="general", thread_id=thread_id),
+        key_id="default",
+        public_key=_PUBLIC_KEY,
+        public_key_fingerprint=public_key_fingerprint(_PUBLIC_KEY),
+        replay_window_seconds=30,
+        max_body_bytes=1024,
+        created_at=1,
+        updated_at=1,
+        expires_at=expires_at,
+    )
+
+
+def save_external_triggers(runtime_paths: RuntimePaths, *records: ExternalTriggerRecord) -> None:
+    """Write an exact snapshot, including disabled or expired records a create call would not produce."""
+    path = ExternalTriggerStore(runtime_paths).store_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    triggers = {record.trigger_id: record.model_dump(mode="json") for record in records}
+    path.write_text(json.dumps({"version": 1, "triggers": triggers}), encoding="utf-8")

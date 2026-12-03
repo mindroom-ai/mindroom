@@ -731,6 +731,15 @@ class ExternalTriggerStore:
             raise ExternalTriggerStoreError(msg) from exc
 
 
+def list_active_external_triggers_readonly(runtime_paths: RuntimePaths, *, now: int) -> list[ExternalTriggerRecord]:
+    """Read active triggers without pruning records or locking a missing store."""
+    root = runtime_paths.control_state_root
+    if root is None or not (root / _EXTERNAL_TRIGGER_STATE_DIR / _TRIGGER_RECORDS_FILENAME).is_file():
+        return []
+    records = ExternalTriggerStore(runtime_paths).list_records(now=now)
+    return [record for record in records if record.enabled and not _is_external_trigger_expired(record, now=now)]
+
+
 def external_trigger_replay_store(control_state_root: Path) -> DeliveryReplayStore:
     """Return the replay store for external trigger deliveries, including the shared file older releases wrote."""
     state_dir = control_state_root / _EXTERNAL_TRIGGER_STATE_DIR

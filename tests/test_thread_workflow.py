@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
+from mindroom.external_triggers.store import ExternalTriggerStore
 from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
+from mindroom.matrix.state import MatrixState
+from mindroom.reactive_triggers.store import ReactiveTriggerStore, reactive_trigger_db_path
 from mindroom.scheduling.tasks import CronSchedule, ScheduledWorkflow
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.thread_workflow import (
@@ -19,7 +24,9 @@ from mindroom.thread_workflow import (
     room_thread_facts,
     thread_workflow,
 )
+from tests.matrix_state_helpers import save_matrix_state
 from tests.scheduling_helpers import SCHEDULE_WRITER_ID, schedule_runtime_paths, scheduled_task_state_event
+from tests.trigger_store_helpers import external_room_trigger, reactive_room_trigger, save_external_triggers
 
 _CASES = json.loads(
     (Path(__file__).parent / "fixtures" / "thread-workflow-cases.json").read_text(encoding="utf-8"),
@@ -179,6 +186,92 @@ def test_room_thread_facts_ignores_state_it_cannot_trust(tmp_path: Path) -> None
     bot_ids = {SCHEDULE_WRITER_ID, "@mindroom_gone:server", "@mindroom_other:server"}
     facts = room_thread_facts("!test:server", state, schedule_runtime_paths(tmp_path), bot_ids, _NOW)
     assert facts == {"$healthy": {"scheduled_task_count": 1}, "$job": {"has_background_job": True}}
+
+
+def test_room_thread_facts_counts_active_trigger_destinations(tmp_path: Path) -> None:
+    """Only live fixed thread destinations count, including persisted room keys and aliases."""
+    room_id = "!test:server"
+    paths = schedule_runtime_paths(tmp_path)
+    matrix_state = MatrixState.load(paths)
+    matrix_state.add_room("study", room_id, "#study:server", "Study")
+    save_matrix_state(matrix_state, paths)
+    store = ReactiveTriggerStore(paths)
+    seconds = _NOW / 1000
+    for record in (
+        reactive_room_trigger("direct", room_id, "$both"),
+        reactive_room_trigger("by_key", "study", "$both", expires_at=seconds + 0.001),
+        reactive_room_trigger("expired", room_id, "$expired", expires_at=seconds - 1),
+        reactive_room_trigger("boundary", room_id, "$at_boundary", expires_at=seconds),
+        reactive_room_trigger("disabled", room_id, "$disabled", enabled=False),
+        reactive_room_trigger("disabled_reason", room_id, "$disabled_reason", disabled_reason="pr_closed"),
+        reactive_room_trigger("watch_only", room_id, None, watch_thread="$watched"),
+        reactive_room_trigger("new_thread", room_id, None, new_thread=True),
+        reactive_room_trigger("origin", room_id, "origin"),
+        reactive_room_trigger("other", "!other:server", "$elsewhere"),
+    ):
+        store.create_trigger(record)
+    save_external_triggers(
+        paths,
+        external_room_trigger("by_alias", "#study:server", "$both"),
+        external_room_trigger("soon", room_id, "$callback", expires_at=_NOW // 1000 + 1),
+        external_room_trigger("boundary", room_id, "$at_boundary", expires_at=_NOW // 1000),
+        external_room_trigger("disabled", room_id, "$disabled", enabled=False),
+        external_room_trigger("room_mode", room_id, None),
+        external_room_trigger("other", "!other:server", "$elsewhere"),
+    )
+    state = nio.RoomGetStateResponse(events=[], room_id=room_id)
+    assert room_thread_facts(room_id, state, paths, set(), _NOW) == {
+        "$both": {"active_trigger_count": 3},
+        "$callback": {"active_trigger_count": 1},
+    }
+    # A fractional reactive expiry must not be kept alive by flooring the clock as for external triggers.
+    assert room_thread_facts(room_id, state, paths, set(), _NOW + 1)["$both"] == {"active_trigger_count": 2}
+
+
+def test_room_thread_facts_does_not_create_missing_trigger_stores(tmp_path: Path) -> None:
+    """Neither a primary read nor one without control state initializes any trigger files or locks."""
+    paths = schedule_runtime_paths(tmp_path)
+    root = paths.control_state_root
+    assert root is not None
+    room_id = "!test:server"
+    state = nio.RoomGetStateResponse(events=[], room_id=room_id)
+
+    assert room_thread_facts(room_id, state, paths, set(), _NOW) == {}
+    assert room_thread_facts(room_id, state, replace(paths, control_state_root=None), set(), _NOW) == {}
+    assert not reactive_trigger_db_path(root).exists()
+    assert not (root / "external_triggers").exists()
+
+    # Even an existing directory must not acquire a lock file if records are absent.
+    (root / "external_triggers").mkdir(parents=True)
+    assert room_thread_facts(room_id, state, paths, set(), _NOW) == {}
+    assert list((root / "external_triggers").iterdir()) == []
+
+
+@pytest.mark.parametrize("corrupt_store", ["reactive", "external"])
+def test_room_thread_facts_skips_a_corrupt_trigger_store(tmp_path: Path, corrupt_store: str) -> None:
+    """A broken store logs once without losing state facts or the healthy store's triggers."""
+    paths = schedule_runtime_paths(tmp_path)
+    root = paths.control_state_root
+    assert root is not None
+    room_id = "!test:server"
+    if corrupt_store == "reactive":
+        save_external_triggers(paths, external_room_trigger("healthy", room_id, "$healthy"))
+        file = reactive_trigger_db_path(root)
+    else:
+        ReactiveTriggerStore(paths).create_trigger(reactive_room_trigger("healthy", room_id, "$healthy"))
+        file = ExternalTriggerStore(paths).store_path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text("not a trigger store", encoding="utf-8")
+    state = nio.RoomGetStateResponse(events=[_tag("$done", "resolved")], room_id=room_id)
+
+    with capture_logs() as logs:
+        assert room_thread_facts(room_id, state, paths, set(), _NOW) == {
+            "$done": {"is_resolved": True},
+            "$healthy": {"active_trigger_count": 1},
+        }
+    assert [(log["event"], log["log_level"]) for log in logs] == [
+        (f"thread_workflow_{corrupt_store}_triggers_unreadable", "warning"),
+    ]
 
 
 _QUESTION_WAITS_MS = 7 * 24 * 3600 * 1000
