@@ -3415,7 +3415,7 @@ def test_prepare_focused_element_keyboard_makes_non_main_window_main_and_polls_f
 def test_mac_perform_menu_shortcut_matches_enabled_items_and_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Match the exact modifiers and refuse missing, disabled or unsupported menu items without sending keys."""
+    """Match exact modifiers, distinguish a missing binding, and never press a disabled item."""
     backend, services, _ = _fake_mac_backend()
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     services.attributes[("app", 42)] = {"AXMenuBar": "menubar"}
@@ -3484,12 +3484,10 @@ def test_mac_perform_menu_shortcut_matches_enabled_items_and_fails_closed(
     ]
     assert len(guarded) == 4
 
-    # Menu-backed chords never fall back to raw key events when the item is disabled or missing.
     services.performed_actions.clear()
-    for chord in (("command", "x"), ("command", "a"), ("command", "c")):
-        with pytest.raises(AccessibilityError, match="No enabled accessibility menu item"):
-            backend.perform_menu_shortcut(state.app_id, state.state_id, chord, target=target)
-    for chord in (("enter",), ("shift", "left")):
+    with pytest.raises(AccessibilityError, match="No enabled accessibility menu item"):
+        backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "x"), target=target)
+    for chord in (("command", "a"), ("command", "c"), ("enter",), ("shift", "left")):
         assert backend.perform_menu_shortcut(state.app_id, state.state_id, chord, target=target) is False
     assert services.performed_actions == []
 
@@ -3518,21 +3516,67 @@ def test_mac_perform_menu_shortcut_matches_enabled_items_and_fails_closed(
         backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "z"), target=target)
 
 
-def test_mac_menu_rechecks_enabled_and_pinned_responder_before_press() -> None:
-    """A menu item or window can change during the final delivery guard."""
+def test_mac_menu_rechecks_enabled_and_pinned_responder_before_press(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A menu item can become disabled after lookup, or the responder can move during the delivery guard."""
     backend, services, _ = _fake_mac_backend()
     services.attributes[("app", 42)] = {"AXMenuBar": "menu"}
     services.attributes["menu"] = {"children": ["save"]}
     services.attributes["save"] = {"role": "AXMenuItem", "AXMenuItemCmdChar": "S", "enabled": True}
     state = backend.get_app_state("com.example.Editor")
-    target = KeyboardTarget(guard=lambda: services.attributes["save"].update(enabled=False))
-    with pytest.raises(AccessibilityError, match="No enabled accessibility menu item"):
-        backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "s"), target=target)
+    copy_attribute = services.AXUIElementCopyAttributeValue
+
+    def disable_after_lookup(ref: object, attr: str, unused: object) -> tuple[int, object | None]:
+        result = copy_attribute(ref, attr, unused)
+        if ref == "save" and attr == services.kAXEnabledAttribute:
+            services.attributes["save"]["enabled"] = False
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(services, "AXUIElementCopyAttributeValue", disable_after_lookup)
+        with pytest.raises(AccessibilityError, match="No enabled accessibility menu item"):
+            backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "s"))
     services.attributes["save"]["enabled"] = True
     target = KeyboardTarget(guard=lambda: setattr(services, "window", "window-2"))
     with pytest.raises(AccessibilityError, match="not the accessibility shortcut responder"):
         backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "s"), target=target)
     assert services.performed_actions == []
+
+
+def test_mac_missing_menu_binding_uses_guarded_pinned_pid_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing binding still uses the pinned sibling's guarded keyboard path."""
+    backend, services, workspace = _fake_mac_backend()
+    app = workspace.applications[0]
+    app.active = False
+    frontmost = FakeRunningApplication(pid=7, bundle_id="com.example.Previous")
+    workspace.applications.append(frontmost)
+    services.windows = ["window-1", "window-2"]
+    window_ids = {"window-1": 101, "window-2": 202}
+    monkeypatch.setattr("mindroom.desktop.accessibility.macos_skylight.ax_window_id", lambda ref: window_ids.get(ref))
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
+    monkeypatch.setattr(
+        "mindroom.desktop.provider._macos_window_id",
+        lambda _pid, _rect, *, expected_window_id: expected_window_id,
+    )
+    sent: list[tuple[int, int, tuple[str, ...]]] = []
+
+    def send_key(pid: int, window_id: int, keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
+        before_deliver()
+        sent.append((pid, window_id, keys))
+
+    monkeypatch.setattr("mindroom.desktop.macos_input.keypress_background", send_key)
+    provider = object.__new__(PyAutoGuiDesktopProvider)
+    provider._accessibility = backend
+    state = backend.get_app_state("com.example.Editor", window_id=202)
+    provider.keypress(app_id=state.app_id, state_id=state.state_id, keys=["cmd", "l"])
+    assert sent == [(42, 202, ("command", "l"))]
+    assert services.window == "window-1"
+    services.focused_element = "password"
+    with pytest.raises(AccessibilityError, match="no keyboard input was sent"):
+        provider.keypress(app_id=state.app_id, state_id=state.state_id, keys=["cmd", "l"], allow_window_fallback=True)
+    assert sent == [(42, 202, ("command", "l"))]
+    assert services.performed_actions == []
+    assert workspace.frontmostApplication() is frontmost
+    assert app.activation_options == []
 
 
 def test_mac_menu_shortcut_prioritizes_edit_menu_depth_first_past_large_menus(

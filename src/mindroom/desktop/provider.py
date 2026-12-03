@@ -984,10 +984,10 @@ class PyAutoGuiDesktopProvider:
 
         def record_before_paste() -> None:
             nonlocal before, checked
-            target()
             if not checked and read_value is not None:
                 before = read_value()
                 checked = True
+            target()  # Sampling can race with focus changes; the delivery guard must run after it.
 
         observed_target = replace(target, guard=record_before_paste, preflight_guard=target.preflight)
         if not (

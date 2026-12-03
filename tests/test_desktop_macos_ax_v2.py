@@ -1495,7 +1495,7 @@ def test_plain_paste_stops_if_escape_arrives_during_final_ax_focus_read(monkeypa
     assert not any(attribute == "AXSelectedText" for _, attribute, _ in services.set_attribute_calls)
 
 
-@pytest.mark.parametrize("result", ["inserted", "no-edit", "disabled"])
+@pytest.mark.parametrize("result", ["inserted", "no-edit", "disabled", "focus-drift"])
 def test_inactive_editor_markdown_paste_and_undo(
     monkeypatch: pytest.MonkeyPatch,
     result: str,
@@ -1537,17 +1537,33 @@ def test_inactive_editor_markdown_paste_and_undo(
     state = backend.get_app_state(APP_ID)
     provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
 
+    monkeypatch.setattr(macos_input, "keypress_background", lambda *_a, **_kw: pytest.fail("No raw paste fallback"))
+    if result == "focus-drift":
+        editor_value = backend._editor_value
+
+        def move_focus_during_sample(
+            app_reference: object,
+            *,
+            reference: object | None = None,
+            window: object | None = None,
+        ) -> tuple[object, str] | None:
+            services.focused_element = "password"
+            return editor_value(app_reference, reference=reference, window=window)
+
+        monkeypatch.setattr(backend, "_editor_value", move_focus_during_sample)
+
     def paste() -> None:
         provider.paste(app_id=APP_ID, state_id=state.state_id, text="**body**", fmt="md", element_index=1)
 
-    if result == "disabled":
-        with pytest.raises(AccessibilityError, match="No enabled accessibility menu item"):
+    if result != "inserted":
+        error_type, message = {
+            "disabled": (AccessibilityError, "No enabled accessibility menu item"),
+            "focus-drift": (AccessibilityActionOutcomeUnknownError, "exact text-field focus or target changed"),
+            "no-edit": (AccessibilityActionOutcomeUnknownError, "Could not verify"),
+        }[result]
+        with pytest.raises(error_type, match=message):
             paste()
-        assert services.performed_actions == []
-    elif result == "no-edit":
-        with pytest.raises(AccessibilityActionOutcomeUnknownError, match="Could not verify"):
-            paste()
-        assert services.performed_actions == [("paste", "AXPress")]
+        assert services.performed_actions == ([("paste", "AXPress")] if result == "no-edit" else [])
     else:
         paste()
         assert editor["value"] == "body\n"
@@ -1560,6 +1576,28 @@ def test_inactive_editor_markdown_paste_and_undo(
     assert workspace.frontmostApplication() is previous
     assert app.activation_options == previous.activation_options == []
     assert services.frontmost_calls == []
+
+
+def test_cmd_a_without_menu_binding_selects_the_focused_editor_via_ax(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Select All still uses the native range for an ordinary window without that menu binding."""
+    backend, services, _ = _batched_backend()
+    services.attributes["button"].update(role="AXTextArea", AXNumberOfCharacters=5)
+    services.settable_attributes["button"] = {"AXSelectedTextRange"}
+    services.focused_element = "button"
+    state = backend.get_app_state(APP_ID)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
+    monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_a, **_kw: 7)
+    monkeypatch.setattr(macos_input, "keypress_background", lambda *_a, **_kw: pytest.fail("Select All should use AX"))
+    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+
+    provider.keypress(app_id=APP_ID, state_id=state.state_id, keys=["cmd", "a"])
+
+    ax_range = services.AXValueCreate(4, services.CFRange(0, 5))
+    assert [call for call in services.set_attribute_calls if call[0] == "button"] == [
+        ("button", "AXSelectedTextRange", ax_range),
+    ]
+    assert services.performed_actions == []
 
 
 def test_clipboard_paste_rejects_invalid_payload(monkeypatch: pytest.MonkeyPatch) -> None:

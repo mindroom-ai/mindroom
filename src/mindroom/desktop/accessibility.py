@@ -1799,28 +1799,41 @@ class MacAccessibilityBackend:
         if shortcut is None or app_id == PRIMARY_SCREEN_APP_ID:
             return False
         stored = self._stored_state(app_id, state_id)
-        if is_xpc_panel or stored.allow_xpc_panel or (target is not None and target.allow_xpc_panel):
-            # Sheets do not own a menu bar. Keep the AX Select All path and never invoke the host menu.
-            if shortcut != ("A", 0) or stored.application is None:
-                return False
-            app_reference = self._services.AXUIElementCreateApplication(int(stored.application.processIdentifier()))
-            return self._select_all_focused_text_via_ax(app_reference, target=target)
-        window = stored.window_reference
-        app_reference = self._ensure_window_main_for_focus(
-            stored,
-            before_focus=None if target is None else target.preflight,
+        application, window = stored.application, stored.window_reference
+        if application is None or window is None:
+            return False
+        app_reference = self._services.AXUIElementCreateApplication(int(application.processIdentifier()))
+        skip_host_menu = is_xpc_panel or stored.allow_xpc_panel or (target is not None and target.allow_xpc_panel)
+        focused_attr = self._services.kAXFocusedWindowAttribute
+        if not skip_host_menu:
+            item, matched = self._find_menu_shortcut_item(app_reference, shortcut)
+            if matched and self._copy_attribute(app_reference, focused_attr) != window:
+                self._ensure_window_main_for_focus(stored, before_focus=None if target is None else target.preflight)
+                self._require_shortcut_window(app_reference, window)
+                item, matched = self._find_menu_shortcut_item(app_reference, shortcut)
+            if matched:
+                return self._press_pinned_menu_item(item, app_reference, window, target=target)
+        # A missing binding permits native Select All or guarded PID input, unlike a disabled binding.
+        return (
+            shortcut == ("A", 0)
+            and (skip_host_menu or self._copy_attribute(app_reference, focused_attr) == window)
+            and self._select_all_focused_text_via_ax(app_reference, target=target)
         )
-        if app_reference is None or window is None:
-            msg = "The accessibility target has no pinned menu window; no shortcut was invoked."
-            raise AccessibilityError(msg)
-        self._require_shortcut_window(app_reference, window)
-        item = self._find_menu_shortcut_item(app_reference, shortcut)
-        if target is not None:
-            target()
-        self._require_shortcut_window(app_reference, window)
+
+    def _press_pinned_menu_item(
+        self,
+        item: object | None,
+        app_reference: object,
+        window: object,
+        *,
+        target: KeyboardTarget | None,
+    ) -> bool:
         if item is None or self._copy_attribute(item, self._services.kAXEnabledAttribute) != 1:
             msg = "No enabled accessibility menu item matches the shortcut; no shortcut was invoked."
             raise AccessibilityError(msg)
+        if target is not None:
+            target()
+        self._require_shortcut_window(app_reference, window)
         error = self._services.AXUIElementPerformAction(item, self._services.kAXPressAction)
         if error == self._services.kAXErrorSuccess:
             return True
@@ -1890,6 +1903,9 @@ class MacAccessibilityBackend:
             return False
         if target is not None:
             target()
+        if self._copy_attribute(app_reference, self._services.kAXFocusedUIElementAttribute) != focused:
+            msg = "The focused accessibility target changed before Select All; no shortcut was invoked."
+            raise AccessibilityError(msg)
         error = self._services.AXUIElementSetAttributeValue(focused, selected_range_attr, ax_range)
         return error == self._services.kAXErrorSuccess
 
@@ -1931,14 +1947,16 @@ class MacAccessibilityBackend:
         self,
         app_reference: object,
         shortcut: tuple[str, int],
-    ) -> object | None:
+    ) -> tuple[object | None, bool]:
+        """Return an enabled match and distinguish absence from a blocked binding."""
         menu_bar = self._copy_attribute(app_reference, getattr(self._services, "kAXMenuBarAttribute", "AXMenuBar"))
         if menu_bar is None:
-            return None
+            return None, False
         roots = self._ordered_menu_bar_roots(menu_bar)
         seen: set[object] = {menu_bar, *roots}
         stack = [(root, 1, True) for root in reversed(roots)]
         visited = 0
+        matched = False
         while stack and visited < _MAX_MENU_BAR_ITEMS:
             node, depth, path_enabled = stack.pop()
             visited += 1
@@ -1946,13 +1964,10 @@ class MacAccessibilityBackend:
             if role in {"AXMenuItem", "AXMenuBarItem"}:
                 enabled = self._copy_attribute(node, self._services.kAXEnabledAttribute)
                 path_enabled = path_enabled and (enabled is None or bool(enabled))
-                if (
-                    role == "AXMenuItem"
-                    and path_enabled
-                    and enabled == 1
-                    and self._menu_item_matches_shortcut(node, *shortcut)
-                ):
-                    return node
+                if role == "AXMenuItem" and self._menu_item_matches_shortcut(node, *shortcut):
+                    matched = True
+                    if path_enabled and enabled == 1:
+                        return node, True
             if (
                 depth < _MAX_MENU_BAR_DEPTH
                 and isinstance(children := self._copy_attribute(node, self._services.kAXChildrenAttribute), Sequence)
@@ -1962,7 +1977,7 @@ class MacAccessibilityBackend:
                     if child not in seen:
                         seen.add(child)
                         stack.append((child, depth + 1, path_enabled))
-        return None
+        return None, matched
 
     def _focusable_keyboard_target(self, stored: _StoredMacState, index: int, *, typing: bool) -> object:
         if typing:
