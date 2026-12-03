@@ -151,6 +151,18 @@ def load_user_services(manager: CredentialsManager, target: ResolvedWorkerTarget
     return services
 
 
+def load_authored_user_service(
+    manager: CredentialsManager,
+    target: ResolvedWorkerTarget,
+    name: str,
+) -> tuple[object, EgressService] | None:
+    """Read one exact stored entry and its validated model, without dropping any authored settings."""
+    entries = _stored_services(manager, target)
+    if name not in entries:
+        return None
+    return entries[name], _validated(name, entries[name])
+
+
 def stored_user_service_names(manager: CredentialsManager, target: ResolvedWorkerTarget | None) -> set[str]:
     """Return the name of every entry the scope stores, inactive ones included."""
     return set(_stored_services(manager, target))

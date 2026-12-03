@@ -153,6 +153,7 @@ def approval_can_run_as_job(function: ToolFunction, toolkit: Toolkit) -> bool:
         or isinstance(toolkit, ManagedJobToolkit)
         or function.controls_run
         or function.require_explicit_approval
+        or function.reviews_in_job
     )
 
 

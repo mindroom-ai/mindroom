@@ -25,6 +25,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
+from mindroom.custom_tools.egress_credentials import EgressCredentialsTools
 from mindroom.custom_tools.job import JobTools
 from mindroom.event_journal import (
     JOB_ENDED_REASON,
@@ -1327,6 +1328,17 @@ async def test_a_work_allowance_leaves_out_the_time_the_job_waits_for_approval(t
         decided.set()
         finish.set()
         await runtime.shutdown()
+
+
+def test_service_edit_keeps_separate_operator_policy_approval_in_the_reply(tmp_path: Path) -> None:
+    """The job's exact-call approval belongs to the verified diff, not to the earlier policy gate."""
+    config = Config(tool_approval=ToolApprovalConfig(default="require_approval"))
+    tool = EgressCredentialsTools(runtime_paths=_runtime_paths(tmp_path))
+    offered = gated_functions(tool, config, approvals_as_jobs=True)
+    edit = offered["edit_egress_service"]
+    assert edit.direct_only
+    assert edit.gate is ToolGate.POLICY
+    assert offered["request_secret"].gate is ToolGate.JOB
 
 
 @pytest.mark.asyncio

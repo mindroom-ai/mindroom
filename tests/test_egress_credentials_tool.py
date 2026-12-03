@@ -27,7 +27,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools import egress_credentials as egress_credentials_module
 from mindroom.custom_tools.egress_credentials import EgressCredentialsTools
-from mindroom.egress_broker.rules import EgressRules, route_request
+from mindroom.egress_broker.rules import EgressRules, Route, route_request
 from mindroom.egress_broker.secrets import egress_key_path, save_secret
 from mindroom.egress_broker.user_services import effective_config, load_user_services, save_user_service
 from mindroom.event_journal import DeliveryStage, tool_job_run_id
@@ -39,7 +39,7 @@ from mindroom.oauth.google import google_oauth_provider
 from mindroom.secret_requests import SECRET_REQUEST_CONTENT_KEY, secret_request_registry
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
-from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime
+from mindroom.tool_jobs.runtime import PRE_EXECUTION_APPROVAL_KEY, BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess, ToolManagedInitArg, ToolStatus
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -74,9 +74,10 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
     from pathlib import Path
 
+    from mindroom.approval.manager import ApprovalManager
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
-    from mindroom.event_journal import MatrixDelivery
+    from mindroom.event_journal import ApprovalCardView, MatrixDelivery
     from mindroom.tool_system.worker_routing import WorkerScope
 
 # The responder access checks of a secret request run for real.
@@ -510,14 +511,14 @@ def test_registers_and_builds_via_metadata(tmp_path: Path) -> None:
     metadata = builtin_tool_registry().entries["egress_credentials"]
     assert metadata.display_name == "Egress Credentials"
     assert metadata.description == (
-        "Opt this agent's shell calls into Agent Keys, inspect available keys, and request missing ones"
+        "Opt this agent's shell calls into Agent Keys, inspect and request keys, and propose personal service edits"
     )
     assert metadata.category is ToolCategory.INTEGRATIONS
     assert metadata.status is ToolStatus.AVAILABLE
     assert metadata.file_access is ToolFileAccess.NONE
     assert metadata.requires_primary_runtime is True
     assert metadata.managed_init_args == (ToolManagedInitArg.RUNTIME_PATHS, ToolManagedInitArg.WORKER_TARGET)
-    assert metadata.function_names == ("list_egress_credentials", "request_secret")
+    assert metadata.function_names == ("list_egress_credentials", "request_secret", "edit_egress_service")
 
     tool = get_tool_by_name(
         "egress_credentials",
@@ -1752,16 +1753,31 @@ _EDIT = {"restrict_to_rules": False}
 async def _edit_turn(tool: EgressCredentialsTools, service: str, patch: dict[str, object]) -> dict[str, object]:
     authored = toolkit_job_tools(tool, authored_name="egress_credentials")
     model = ScriptedModel(
-        [calls(tool_call("edit_egress_service", "edit-1", service=service, edit_service=patch)), answer("done")]
+        [calls(tool_call("edit_egress_service", "edit-1", service=service, edit_service=patch)), answer("done")],
     )
     record = await run_job_turn(job_actor(*authored.values()), model)
     [result] = record.tools or []
     return json.loads(str(result.result))
 
 
+async def _settle_edit(approvals: ApprovalManager, card: ApprovalCardView, decision: str) -> None:
+    if decision == "expired":
+        await approvals.expire_cards(lambda *_: True, reason=approval_manager.TIMEOUT_REASON)
+        return
+    resolved = await handle_card_response_for_test(
+        approvals,
+        room_id=_ROOM,
+        sender_id=_ALICE,
+        card_event_id=card.card_event_id,
+        status="denied" if decision == "denied" else "approved",
+        authorize_responder=lambda _: True,
+    )
+    assert resolved.recorded_status == ("denied" if decision == "denied" else "approved")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("decision", ["approved", "denied", "expired", "stale", "stop"])
-async def test_personal_service_edit_requires_an_exact_job_approval(
+async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: PLR0915 - full review-to-routing flow
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     decision: str,
@@ -1777,7 +1793,7 @@ async def test_personal_service_edit_requires_an_exact_job_approval(
     assert key_path is not None
     key_bytes, mtime = key_path.read_bytes(), key_path.stat().st_mtime_ns
 
-    def route(path: str):
+    def route(path: str) -> Route:
         broker = effective_config(context.current_config.egress_broker, manager, target)
         return route_request(EgressRules.from_config(broker), "api.github.com", 443, path)
 
@@ -1800,10 +1816,15 @@ async def test_personal_service_edit_requires_an_exact_job_approval(
         send_approval_delivery=send,
         prepare_approval_event=AsyncMock(side_effect=lambda _room, _thread, content, _sender: content),
         sender_device_id=AsyncMock(return_value="DEVICE"),
+        sender_bot=lambda _entity, _room: object(),
     )
     monkeypatch.setattr(approval_manager, "get_approval_store", lambda: approvals)
     start_auto_approve(
-        context.runtime_paths, room_id=_ROOM, thread_id="$thread", requester_id=_ALICE, duration=timedelta(minutes=5)
+        context.runtime_paths,
+        room_id=_ROOM,
+        thread_id="$thread",
+        requester_id=_ALICE,
+        duration=timedelta(minutes=5),
     )
     owner = context.execution_identity
     try:
@@ -1814,9 +1835,14 @@ async def test_personal_service_edit_requires_an_exact_job_approval(
                 card = await wait_for_pending_card(cards.approvals, room_id=_ROOM, card_event_id="$edit")
                 [job] = await runtime.list_jobs(owner=owner, depth=0)
                 assert (card.owner_kind, job.status) == ("job", "awaiting_approval")
+                assert job.adapter[PRE_EXECUTION_APPROVAL_KEY] is True
                 assert content["background_run_id"] == tool_job_run_id(job.job_id)
                 assert content["background_call_id"] == "edit-1"
-                assert content["explicit_confirmation"] and "auto_approve_options" not in content
+                assert content["explicit_confirmation"]
+                assert "auto_approve_options" not in content
+                assert not await approvals.pending_card_event_ids(
+                    room_id=_ROOM, thread_id="$thread", approver_user_id=_ALICE
+                )
                 assert content["arguments"] == {
                     "target": "github-acme",
                     "changes": 'restrict_to_rules: "on" → "off"',
@@ -1828,23 +1854,9 @@ async def test_personal_service_edit_requires_an_exact_job_approval(
                     _save_mine(manager, "github-acme", before, {})
                 if decision == "stop":
                     await runtime.cancel(job.job_id, owner=owner, depth=0)
-                elif decision == "expired":
-                    await cards.approvals.resolve_approval_call(
-                        card.call, requested_status="expired", reason="Timed out."
-                    )
-                else:
-                    resolved = await handle_card_response_for_test(
-                        approvals,
-                        room_id=_ROOM,
-                        sender_id=_ALICE,
-                        card_event_id="$edit",
-                        status="denied" if decision == "denied" else "approved",
-                        authorize_responder=lambda _: True,
-                    )
-                    assert resolved.consumed
-                if decision == "stop":
                     await asyncio.wait_for(asyncio.gather(reply, return_exceptions=True), JOB_TEST_TIMEOUT)
                 else:
+                    await _settle_edit(approvals, card, decision)
                     result = await asyncio.wait_for(reply, JOB_TEST_TIMEOUT)
                     assert result["status"] == ("saved" if decision == "approved" else "error")
                     if decision == "stale":
@@ -1858,9 +1870,14 @@ async def test_personal_service_edit_requires_an_exact_job_approval(
     assert (key_path.read_bytes(), key_path.stat().st_mtime_ns) == (key_bytes, mtime)
     if decision == "approved":
         public = route("/rate_limit")
-        assert public.refusal is None and public.match is None
+        assert (public.refusal, public.match) == (None, None)
         private = route("/repos/mindroom-ai/app/pulls")
-        assert private.match is not None and private.match.service == "github-acme"
+        assert private.match is not None
+        assert private.match.service == "github-acme"
+        operator = EgressService.model_validate(_GITHUB_ACME)
+        broker = context.config.egress_broker.model_copy(update={"services": {"operator": operator}})
+        rules = EgressRules.from_config(effective_config(broker, manager, target))
+        assert route_request(rules, "api.github.com", 443, "/rate_limit").restricted_by_operator
 
 
 @pytest.mark.asyncio
@@ -1934,7 +1951,8 @@ async def test_refused_service_edits_never_ask_or_write(
                 result = await _edit_turn(tool, "github-acme", patch)
     finally:
         await runtime.shutdown()
-    assert result["status"] == "error" and message in str(result["message"])
+    assert result["status"] == "error"
+    assert message in str(result["message"])
     assert "Agent Keys page" in str(result["message"])
     approvals.request_background_approval.assert_not_called()
     assert load_user_services(manager, target) == before

@@ -17,10 +17,15 @@ from mindroom.approval import manager as approval_manager
 from mindroom.approval.response import plan_approval_calls, timed_grant_operation
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, resolve_tool_approval_approver
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.event_journal import tool_job_run_id
+from mindroom.event_journal import ApprovalCall, tool_job_run_id
 from mindroom.llm.runs import ToolExecution
-from mindroom.tool_jobs.control import job_checkpoint, job_stopped_by_shutdown
-from mindroom.tool_jobs.runtime import PRE_EXECUTION_APPROVAL_KEY, BackgroundOutcome
+from mindroom.reply_scope import current_reply_event_id
+from mindroom.tool_jobs.control import current_job_id, job_checkpoint, job_stopped_by_shutdown
+from mindroom.tool_jobs.execution_authority import current_job_call
+from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_jobs.runtime import PRE_EXECUTION_APPROVAL_KEY, BackgroundOutcome, call_job_id
+from mindroom.tool_system.invocation import current_tool_call
+from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.tool_function import (
     EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
     POLICY_CONFIRMATION_APPROVAL_TYPE,
@@ -31,7 +36,6 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import ApprovalCall
     from mindroom.tool_jobs.execution_authority import JobCall
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -136,6 +140,55 @@ async def ask_tool_call_approval(
         config=config,
         runtime_paths=runtime_paths,
         response_event_id=response_event_id,
+        pre_execution=True,
+    )
+    return decision
+
+
+async def ask_tool_call_review(
+    arguments: dict[str, object],
+    *,
+    approver: str,
+    timeout_seconds: float,
+) -> tuple[bool, str | None]:
+    """Ask once about verified review arguments inside this direct call's own managed job."""
+    context, active, bound = get_tool_runtime_context(), current_tool_call(), current_job_call()
+    if context is None or active is None or bound is None or active.context is not bound.context:
+        return False, "This edit needs a managed conversation job."
+    if active.function.name != bound.tool.function.name:
+        return False, "This edit needs a managed conversation job."
+    owner, call_id, paths = context.execution_identity, active.context.call_id, context.runtime_paths
+    runtime, job_id = get_background_runtime(paths), current_job_id()
+    if runtime is None or not call_id or job_id is None or job_id != call_job_id(owner, active.context.run_id, call_id):
+        return False, "This edit needs a managed conversation job."
+    config = context.current_config
+    if resolve_tool_approval_approver(config, paths, owner.requester_id) != approver:
+        return False, "The person who can approve this edit changed."
+    if not approval_manager.exact_approval_preview(arguments):
+        return False, "The approval card cannot show the full edit for review."
+    job_checkpoint(approval=True)
+    tool = ToolExecution(
+        tool_call_id=call_id,
+        tool_name=active.function.name,
+        tool_args=arguments,
+        approval_type=EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
+    )
+    call = ApprovalCall(
+        tool_call_id=call_id,
+        tool_name=tool.tool_name,
+        toolkit_name=bound.tool.toolkit_name,
+        invoking_agent=owner.agent_name,
+        expires_at_ns=time.time_ns() + round(timeout_seconds * 1_000_000_000),
+    )
+    [decision] = await ask_job_approvals(
+        runtime,
+        job_id,
+        [tool],
+        [call],
+        owner=owner,
+        config=config,
+        runtime_paths=paths,
+        response_event_id=current_reply_event_id(),
         pre_execution=True,
     )
     return decision
