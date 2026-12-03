@@ -12,9 +12,11 @@ fail or refuse it.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from mindroom.matrix.client_delivery import edit_message_result, send_message_result
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.streaming import ProgressPermission
 
 if TYPE_CHECKING:
@@ -30,6 +32,10 @@ type EditTransport = Callable[
     [nio.AsyncClient, str, str, dict[str, Any], str],
     Awaitable[DeliveredMatrixEvent | None],
 ]
+
+
+_SEND: SendTransport = partial(send_message_result, provenance=SYSTEM_OUTPUT)
+_EDIT: EditTransport = partial(edit_message_result, provenance=SYSTEM_OUTPUT)
 
 
 class ProgressHooks(TypedDict):
@@ -68,8 +74,8 @@ class ReplyWrite:
 class FakeReplyRecords:
     """Reply records that keep each write in memory and deliver creates and terminal updates through a transport."""
 
-    send: SendTransport = send_message_result
-    edit: EditTransport = edit_message_result
+    send: SendTransport = _SEND
+    edit: EditTransport = _EDIT
     # Answers to successive progress write-aheads; once used up, every edit may be sent.
     progress_permissions: list[ProgressPermission] = field(default_factory=list)
     writes: list[ReplyWrite] = field(default_factory=list)

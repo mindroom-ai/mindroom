@@ -20,6 +20,7 @@ SPLIT_MATRIX_CLIENT_MODULES = {
     "mindroom.matrix.client_room_admin",
     "mindroom.matrix.client_session",
     "mindroom.matrix.client_visible_messages",
+    "mindroom.matrix.source_provenance",
 }
 RUNTIME_PROTOCOL_MODULE = "mindroom.runtime_protocols"
 BOT_RUNTIME_VIEW_MODULE = "mindroom.bot_runtime_view"
@@ -321,7 +322,8 @@ def test_tach_rejects_forbidden_boundary_imports(tmp_path: Path) -> None:
     attachments_path.write_text(
         original_text.replace(
             "from __future__ import annotations\n\n",
-            f"from __future__ import annotations\n\n{split_client_probe}",
+            f"from __future__ import annotations\n\n{split_client_probe}"
+            "from mindroom.matrix.source_provenance import TurnSource as _tach_probe_source_provenance\n",
         ),
     )
 
@@ -356,6 +358,38 @@ def test_tach_rejects_forbidden_boundary_imports(tmp_path: Path) -> None:
     assert RUNTIME_PROTOCOL_MODULE in output
     assert RUNTIME_PROTOCOL_PRIVATE_SYMBOL in output
     assert BOT_RUNTIME_VIEW_MODULE in output
+
+
+def test_tach_rejects_source_provenance_even_with_a_declared_dependency(tmp_path: Path) -> None:
+    """A derived tool cannot import TurnSource by adding a dependency to its Tach entry."""
+    source_module = "mindroom.matrix.source_provenance"
+    tool_module = "mindroom.custom_tools.attachments"
+    source_visibility = _module_entries_by_path()[source_module]["visibility"]
+    config = (
+        'source_roots = ["src"]\n'
+        f'[[modules]]\npath = "{source_module}"\nvisibility = {source_visibility!r}\n'
+        f'[[modules]]\npath = "{tool_module}"\ndepends_on = ["{source_module}"]\n'
+    )
+    (tmp_path / "tach.toml").write_text(config)
+    tool = tmp_path / "src/mindroom/custom_tools/attachments.py"
+    tool.parent.mkdir(parents=True)
+    tool.write_text(f"from {source_module} import TurnSource\n")
+    source = tmp_path / "src/mindroom/matrix/source_provenance.py"
+    source.parent.mkdir(parents=True)
+    shutil.copy2(SOURCE_ROOT / "matrix/source_provenance.py", source)
+
+    result = subprocess.run(
+        [sys.executable, "-m", "tach", "check", "--dependencies", "--interfaces"],
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert "visibility" in output, output
+    assert tool_module in output, output
+    assert source_module in output, output
 
 
 def test_ty_rejects_runtime_view_missing_structural_member(tmp_path: Path) -> None:

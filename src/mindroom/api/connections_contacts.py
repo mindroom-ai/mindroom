@@ -24,6 +24,7 @@ from mindroom.contacts.store import (
     owner_contacts,
 )
 from mindroom.contacts.turns import contact_tool_choices, contact_turn_tools
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.oauth.service import oauth_provider_service_account_configured
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.tool_system.declarations import ToolFileAccess, unconfined_by_file_access
@@ -278,7 +279,13 @@ async def accept(contact_id: str, terms: ContactTerms, request: Request, viewer:
     return await _change(
         request,
         viewer,
-        lambda actor: flow.accept_contact(actor, contact_id, rules=terms.rules, tools=terms.tools),
+        lambda actor: flow.accept_contact(
+            actor,
+            contact_id,
+            rules=terms.rules,
+            tools=terms.tools,
+            provenance=SYSTEM_OUTPUT,
+        ),
         moves_agents=True,
     )
 
@@ -286,7 +293,12 @@ async def accept(contact_id: str, terms: ContactTerms, request: Request, viewer:
 @router.post("/{contact_id}/decline")
 async def decline(contact_id: str, _body: EmptyMutation, request: Request, viewer: _ViewerContext) -> ContactsPage:
     """Decline a request to the owner; its thread and the thread an asking agent asked from are told."""
-    return await _change(request, viewer, lambda actor: flow.decline_contact(actor, contact_id), moves_agents=True)
+    return await _change(
+        request,
+        viewer,
+        lambda actor: flow.decline_contact(actor, contact_id, provenance=SYSTEM_OUTPUT),
+        moves_agents=True,
+    )
 
 
 @router.post("/{contact_id}/update")

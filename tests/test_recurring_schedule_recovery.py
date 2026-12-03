@@ -162,7 +162,7 @@ async def test_restart_catches_recent_daily_run_once(tmp_path: Path, monkeypatch
     monkeypatch.setattr(scheduling, "datetime", type("Time", (datetime,), {"now": staticmethod(clock.utcnow)}))
     monkeypatch.setattr(scheduling.asyncio, "sleep", clock.sleep)
     sent = AsyncMock(side_effect=delivered_matrix_side_effect("$trigger"))
-    monkeypatch.setattr(client_delivery, "send_message_outcome", sent)
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     task = workflow()
     client = client_for(task)
 
@@ -284,7 +284,7 @@ async def test_crash_retry_reuses_frozen_trigger(
             raise asyncio.CancelledError
         return await delivered_matrix_side_effect("$trigger")(_client, _room, content)
 
-    monkeypatch.setattr(client_delivery, "send_message_outcome", send)
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", send)
     await run_until_wait(task, client, tmp_path)
     controlled_clock.now = datetime(2026, 1, 15, 7, 1, tzinfo=UTC)
     await run_until_wait(task, client, tmp_path)
@@ -306,7 +306,7 @@ async def test_crash_after_send_before_checkpoint_does_not_duplicate(
     task = workflow()
     client = client_for(task)
     sent = AsyncMock(side_effect=delivered_matrix_side_effect("$trigger"))
-    monkeypatch.setattr(client_delivery, "send_message_outcome", sent)
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     await run_until_wait(task, client, tmp_path)
     controlled_clock.now = datetime(2026, 1, 15, 7, 1, tzinfo=UTC)
     complete = scheduling.complete_recurring_occurrence
@@ -330,7 +330,7 @@ async def test_device_change_holds_ambiguous_delivery(
     task = workflow()
     client = client_for(task)
     sent = AsyncMock(side_effect=asyncio.CancelledError)
-    monkeypatch.setattr(client_delivery, "send_message_outcome", sent)
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     await run_until_wait(task, client, tmp_path)
     controlled_clock.now = datetime(2026, 1, 15, 7, 1, tzinfo=UTC)
     await run_until_wait(task, client, tmp_path)
@@ -350,7 +350,7 @@ async def test_edit_during_downtime_does_not_replay_previous_definition(
     task = workflow()
     client = client_for(task)
     sent = AsyncMock(side_effect=delivered_matrix_side_effect("$trigger"))
-    monkeypatch.setattr(client_delivery, "send_message_outcome", sent)
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     await run_until_wait(task, client, tmp_path)
     controlled_clock.now = datetime(2026, 1, 15, 7, 1, tzinfo=UTC)
     task.message = "Summarize a different topic"
@@ -368,7 +368,7 @@ async def test_cancelled_task_never_replays_pending_trigger(
     task = workflow()
     client = client_for(task)
     sent = AsyncMock(side_effect=asyncio.CancelledError)
-    monkeypatch.setattr(client_delivery, "send_message_outcome", sent)
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     await run_until_wait(task, client, tmp_path)
     controlled_clock.now = datetime(2026, 1, 15, 7, 1, tzinfo=UTC)
     await run_until_wait(task, client, tmp_path)
@@ -395,7 +395,7 @@ async def test_live_timer_fires_with_catch_up_disabled(
 
     monkeypatch.setattr(scheduling.asyncio, "sleep", reach_due_time)
     sent = AsyncMock(side_effect=delivered_matrix_side_effect("$trigger"))
-    monkeypatch.setattr(client_delivery, "send_message_outcome", sent)
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     task = workflow()
     await run_until_wait(task, client_for(task), tmp_path, Config(scheduler_catch_up_grace_seconds=0))
     assert sent.await_count == 1
@@ -429,7 +429,7 @@ async def test_an_owner_restart_before_planning_counts_against_the_catch_up_wind
     monkeypatch.setattr(scheduling.asyncio, "sleep", reach_due_time_once)
     monkeypatch.setattr(scheduling._TaskRunner, "_checkpoint_identity", owner_restarts_while_planning)
     sent = AsyncMock(side_effect=delivered_matrix_side_effect("$trigger"))
-    monkeypatch.setattr(client_delivery, "send_message_outcome", sent)
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     task = workflow()
     await run_until_wait(task, client_for(task), tmp_path, Config(scheduler_catch_up_grace_seconds=0))
     sent.assert_not_awaited()
@@ -468,7 +468,7 @@ async def test_failed_checkpoint_write_prevents_network_send(
     task = workflow()
     client = client_for(task)
     sent = AsyncMock(side_effect=delivered_matrix_side_effect("$trigger"))
-    monkeypatch.setattr(client_delivery, "send_message_outcome", sent)
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     await run_until_wait(task, client, tmp_path)
     controlled_clock.now = datetime(2026, 1, 15, 7, 1, tzinfo=UTC)
     with monkeypatch.context() as failure:
@@ -503,7 +503,7 @@ async def test_live_stall_rechecks_grace_before_send(
 
     monkeypatch.setattr(scheduling.asyncio, "sleep", stalled_sleep)
     sent = AsyncMock(side_effect=delivered_matrix_side_effect("$trigger"))
-    monkeypatch.setattr(client_delivery, "send_message_outcome", sent)
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     task = workflow()
     await run_until_wait(task, client_for(task), tmp_path)
     assert sent.await_count == 0
@@ -777,7 +777,7 @@ async def test_checkpoint_io_failure_keeps_runner_alive(
     task = workflow()
     client = client_for(task)
     sent = AsyncMock(side_effect=delivered_matrix_side_effect("$trigger"))
-    monkeypatch.setattr(client_delivery, "send_message_outcome", sent)
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     await run_until_wait(task, client, tmp_path)
     controlled_clock.now = datetime(2026, 1, 15, 7, 1, tzinfo=UTC)
     save = recurring_schedule._save
@@ -840,7 +840,7 @@ async def test_checkpoint_retry_rechecks_time_and_task_state(
     task = workflow()
     client = client_for(task)
     sent = AsyncMock(side_effect=delivered_matrix_side_effect("$trigger"))
-    monkeypatch.setattr(client_delivery, "send_message_outcome", sent)
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     await run_until_wait(task, client, tmp_path)
     controlled_clock.now = datetime(2026, 1, 15, 7, 1, tzinfo=UTC)
     plan = recurring_schedule._plan
@@ -922,7 +922,7 @@ async def test_hook_retry_identity_is_specific_to_the_occurrence(
     sent = AsyncMock(
         side_effect=[asyncio.CancelledError, delivered_matrix_event("$first"), delivered_matrix_event("$next")],
     )
-    monkeypatch.setattr(client_delivery, "send_message_outcome", sent)
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     await run_until_wait(task, client, tmp_path, hooks=hooks)
     controlled_clock.now = datetime(2026, 1, 15, 7, 1, tzinfo=UTC)
     await run_until_wait(task, client, tmp_path, hooks=hooks)
@@ -984,7 +984,7 @@ async def test_delayed_ack_records_intervening_skipped_slots(
     task.cron_schedule = CronSchedule(minute="*/10")
     client = client_for(task)
     sent = AsyncMock(side_effect=[asyncio.CancelledError, delivered_matrix_event("$trigger")])
-    monkeypatch.setattr(client_delivery, "send_message_outcome", sent)
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     await run_until_wait(task, client, tmp_path)
     controlled_clock.now = datetime(2026, 1, 15, 7, 0, tzinfo=UTC)
     await run_until_wait(task, client, tmp_path)
@@ -1111,7 +1111,7 @@ async def test_frozen_delivery_failure_preserves_retry_identity(
     client = client_for(task)
     occurrence = await plan_at(tmp_path, task, datetime(2026, 1, 15, 6, 58, tzinfo=UTC))
     send = AsyncMock(return_value=client_delivery.MatrixDeliveryFailure(kind, "Send failed"))
-    monkeypatch.setattr(client_delivery, "send_message_outcome", send)
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", send)
     outcome = await scheduling_executor.execute_scheduled_workflow(
         client,
         task,
@@ -1244,7 +1244,7 @@ async def test_runtime_run_cron_uses_workflow_cron_timezone(
     monkeypatch.setattr(scheduling, "datetime", type("Time", (datetime,), {"now": staticmethod(clock.utcnow)}))
     monkeypatch.setattr(scheduling.asyncio, "sleep", clock.sleep)
     sent = AsyncMock(side_effect=delivered_matrix_side_effect("$e1"))
-    monkeypatch.setattr(client_delivery, "send_message_outcome", sent)
+    monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
 
     task = ScheduledWorkflow(
         schedule_type="cron",

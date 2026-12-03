@@ -18,6 +18,7 @@ from mindroom.durable_write import load_cached_override_records, write_override_
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_room_event_result
 from mindroom.matrix.message_builder import build_reaction_content
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.room_history_reads import find_response_event_ids_via_room_messages
 from mindroom.requester_identity import is_platform_administrator, resolve_human_requester_alias
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
@@ -238,6 +239,7 @@ async def _add_confirmation_reactions(
             room_id,
             "m.reaction",
             build_reaction_content(event_id, reaction_key),
+            provenance=UNRESTRICTED_OUTPUT,
             transaction_id=transaction_id,
             operation="add_config_confirmation_reaction",
         )
@@ -460,6 +462,7 @@ async def handle_confirmation_reaction(
         )
         response_event_id = await context.delivery_gateway.send_text(
             SendTextRequest(
+                provenance=UNRESTRICTED_OUTPUT,
                 target=target,
                 response_text=response_text,
                 skip_mentions=True,

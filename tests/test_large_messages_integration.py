@@ -30,6 +30,8 @@ from mindroom.matrix.large_messages import (
     should_send_oversized_nonterminal_streaming_edit,
 )
 from mindroom.matrix.message_builder import markdown_to_html
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.streaming import (
     ReplacementStreamingResponse,
@@ -94,6 +96,7 @@ def _runtime_paths() -> RuntimePaths:
 def _streaming_response(target: MessageTarget | None = None) -> StreamingResponse:
     """Build a streaming response with fresh configuration and reply hooks."""
     return StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
         target=target or MessageTarget.resolve("!test:room", None, None),
         config=MockConfig(),
         runtime_paths=_runtime_paths(),
@@ -115,11 +118,11 @@ async def test_regular_message_under_limit() -> None:
     content = {"body": "Hello world", "msgtype": "m.text"}
 
     # Should pass through unchanged
-    await send_message_result(client, "!room:server", content)
+    await send_message_result(client, "!room:server", content, provenance=SYSTEM_OUTPUT)
 
     assert len(client.messages_sent) == 1
     sent_content = client.messages_sent[0][2]
-    assert sent_content is content
+    assert sent_content == content
     assert sent_content["body"] == "Hello world"
     assert "io.mindroom.long_text" not in sent_content
 
@@ -133,7 +136,7 @@ async def test_regular_message_over_limit() -> None:
     large_text = "x" * 100000
     content = {"body": large_text, "msgtype": "m.text"}
 
-    await send_message_result(client, "!room:server", content)
+    await send_message_result(client, "!room:server", content, provenance=SYSTEM_OUTPUT)
 
     assert len(client.messages_sent) == 1
     sent_content = client.messages_sent[0][2]
@@ -165,7 +168,7 @@ async def test_edit_message_with_lower_threshold() -> None:
     text = "y" * 30000
     content = {"body": text, "msgtype": "m.text", "formatted_body": f"<p>{text}</p>"}
 
-    await edit_message_result(client, "!room:server", "$original", content, text)
+    await edit_message_result(client, "!room:server", "$original", content, text, provenance=SYSTEM_OUTPUT)
 
     assert len(client.messages_sent) == 1
     sent_content = client.messages_sent[0][2]
@@ -195,6 +198,7 @@ async def test_large_edit_preserves_mindroom_metadata_in_both_payload_layers() -
         "$original",
         content,
         text,
+        provenance=SYSTEM_OUTPUT,
         extra_content=extra_content,
     )
 
@@ -229,6 +233,7 @@ async def test_long_reasoning_is_cut_to_keep_an_edit_ordinary() -> None:
         "$original",
         content,
         "Working on it",
+        provenance=SYSTEM_OUTPUT,
         extra_content={REASONING_CONTENT_KEY: reasoning},
     )
 
@@ -281,6 +286,7 @@ async def test_an_oversized_progress_edit_uploads_bounded_reasoning() -> None:
         "$original",
         content,
         "a" * 40000,
+        provenance=SYSTEM_OUTPUT,
         extra_content={REASONING_CONTENT_KEY: reasoning},
     )
 
@@ -350,6 +356,7 @@ async def test_threaded_edit_strips_nested_relations_from_replacement_payload() 
         "$original",
         content,
         "Updated reply",
+        provenance=SYSTEM_OUTPUT,
     )
 
     assert len(client.messages_sent) == 1
@@ -672,6 +679,7 @@ async def test_structured_stream_chunk_adds_tool_trace_metadata() -> None:
         yield StructuredStreamChunk(content="🔧 `save_file` [1] ⏳", tool_trace=trace)
 
     outcome = await send_streaming_response(
+        provenance=UNRESTRICTED_OUTPUT,
         client=client,
         target=MessageTarget.resolve("!test:room", None, None),
         config=config,
@@ -702,6 +710,7 @@ async def test_streaming_with_extra_content_metadata() -> None:
         extra_content[AI_RUN_METADATA_KEY] = {"version": 1, "usage": {"total_tokens": 10}}
 
     outcome = await send_streaming_response(
+        provenance=UNRESTRICTED_OUTPUT,
         client=client,
         target=MessageTarget.resolve("!test:room", None, None),
         config=config,
@@ -735,6 +744,7 @@ async def test_structured_stream_chunk_does_not_drop_trace_on_stale_snapshot() -
         yield StructuredStreamChunk(content="🔧 `save_file` [1]", tool_trace=trace_stale)
 
     outcome = await send_streaming_response(
+        provenance=UNRESTRICTED_OUTPUT,
         client=client,
         target=MessageTarget.resolve("!test:room", None, None),
         config=config,
@@ -766,6 +776,7 @@ async def test_replacement_streaming_preserves_text_on_tool_completion() -> None
         yield ToolCompleted(call=tool.call)
 
     outcome = await send_streaming_response(
+        provenance=UNRESTRICTED_OUTPUT,
         client=client,
         target=MessageTarget.resolve("!test:room", None, None),
         config=config,
@@ -797,6 +808,7 @@ async def test_replacement_streaming_tool_start_preserves_prior_visible_text() -
         )
 
     outcome = await send_streaming_response(
+        provenance=UNRESTRICTED_OUTPUT,
         client=client,
         target=MessageTarget.resolve("!test:room", None, None),
         config=config,
@@ -833,6 +845,7 @@ async def test_replacement_streaming_preserves_visible_tool_marker_across_snapsh
         yield ToolCompleted(call=tool.call)
 
     outcome = await send_streaming_response(
+        provenance=UNRESTRICTED_OUTPUT,
         client=client,
         target=MessageTarget.resolve("!test:room", None, None),
         config=config,
@@ -871,6 +884,7 @@ async def test_hidden_tool_calls_coalesce_placeholder_spacing() -> None:
         yield "Done"
 
     outcome = await send_streaming_response(
+        provenance=UNRESTRICTED_OUTPUT,
         client=client,
         target=MessageTarget.resolve("!test:room", None, None),
         config=config,

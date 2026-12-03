@@ -81,7 +81,9 @@ from mindroom.matrix.large_messages import (
     calculate_event_size,
     fit_reasoning_to_ordinary_event,
 )
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.reply_presentation import NoteKind, Presentation, Segment, note_segment
 from mindroom.reply_scope import current_span, initial_write, terminal_write
@@ -363,6 +365,25 @@ async def test_judgment_reaction_preserves_cancellation(tmp_path: Path, kind: st
         )
 
 
+async def test_direct_text_publishes_its_explicit_provenance(tmp_path: Path) -> None:
+    """Non-outbox sends also replace spoofed content with the turn's authority."""
+    gateway = _gateway(tmp_path)
+    gateway.deps.runtime.client.room_send.return_value = nio.RoomSendResponse("$sent", _ROOM_ID)
+    origin = _restrict_reply(_identity()).response_envelope.origin
+    sent = await gateway.send_text(
+        SendTextRequest(
+            MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True),
+            "answer",
+            provenance=TurnOutput(origin.restrictions),
+            extra_content={ACTING_REQUESTER_KEY: "@spoof:localhost", TURN_RESTRICTIONS_KEY: {"denied": []}},
+        ),
+    )
+    assert sent == "$sent"
+    content = gateway.deps.runtime.client.room_send.await_args.kwargs["content"]
+    assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+    assert ACTING_REQUESTER_KEY not in content
+
+
 class TestTurnDeliveryGoesThroughTheOutbox:
     """A send that belongs to a turn is durable before it is attempted."""
 
@@ -423,7 +444,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway = _gateway(tmp_path, alice)
         send = AsyncMock(return_value=DeliveredMatrixEvent("$sent", {"body": text}))
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             outcome = await final_in_span(
                 gateway,
                 alice,
@@ -623,7 +644,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             ],
         )
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             outcome = await final_in_span(gateway, alice, request)
 
         assert outcome.ending == Suppressed(Suppression.SILENT_NO_REPORT)
@@ -651,7 +672,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             ],
         )
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             outcome = await final_in_span(gateway, alice, request)
 
         assert outcome.ending == Suppressed(Suppression.SILENT_NO_REPORT)
@@ -687,7 +708,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             ],
         )
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             outcome = await final_in_span(gateway, alice, request)
 
         assert outcome.ending == (Completed() if shown else Suppressed(Suppression.SILENT_NO_REPORT))
@@ -715,7 +736,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             existing_event_id="$waiting",
         )
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             outcome = await final_in_span(gateway, alice, request)
 
         assert outcome.ending == Completed()
@@ -744,7 +765,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway = _gateway(tmp_path, alice)
         send = AsyncMock(return_value=DeliveredMatrixEvent("$sent", {"body": text}))
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             outcome = await final_in_span(gateway, alice, self._final_request(text, source_kind=source_kind))
 
         assert outcome.ending == Completed()
@@ -760,7 +781,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway = _gateway(tmp_path, alice)
         send = AsyncMock(side_effect=delivered_matrix_side_effect("$note"))
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             outcome = await final_in_span(
                 gateway,
                 alice,
@@ -787,7 +808,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway = _gateway(tmp_path, alice)
         send = AsyncMock(side_effect=delivered_matrix_side_effect("$note"))
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             outcome = await final_in_span(
                 gateway,
                 alice,
@@ -813,7 +834,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         send = AsyncMock(side_effect=delivered_matrix_side_effect("$sent"))
         request = replace(self._final_request("", source_kind=MESSAGE_SOURCE_KIND), existing_event_id="$prior_answer")
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             if not streamed:
                 outcome = await final_in_span(gateway, alice, request, regenerates=True, end_failed_span=True)
             else:
@@ -872,7 +893,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         send = AsyncMock(side_effect=delivered_matrix_side_effect("$note"))
         target = MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True)
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             async with reply_span(
                 alice,
                 source_event_id="$cause",
@@ -924,7 +945,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         ]
         send = AsyncMock(side_effect=delivered_matrix_side_effect("$note"))
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             outcome = await final_in_span(
                 gateway,
                 alice,
@@ -950,7 +971,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway = _gateway(tmp_path, alice)
         send = AsyncMock(side_effect=delivered_matrix_side_effect("$note"))
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             outcome = await final_in_resume_span(
                 gateway,
                 alice,
@@ -984,11 +1005,18 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                 return _failed_delivery()
             return DeliveredMatrixEvent("$edit" if "m.new_content" in content else "$placeholder", content)
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(side_effect=send)):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(side_effect=send)):
             async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
                 placeholder = initial_write(handle, Presentation(), placeholder_only=True)
                 assert (
-                    await gateway.send_text(SendTextRequest(request.target, "Thinking...", reply_write=placeholder))
+                    await gateway.send_text(
+                        SendTextRequest(
+                            request.target,
+                            "Thinking...",
+                            reply_write=placeholder,
+                            provenance=SYSTEM_OUTPUT,
+                        ),
+                    )
                     is None
                 )
                 if ending == "whole_answer":
@@ -1040,7 +1068,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         send = AsyncMock(side_effect=delivered_matrix_side_effect("$note"))
         target = MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True)
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             async with reply_span(
                 alice,
                 source_event_id="$cause",
@@ -1093,7 +1121,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway.deps.response_hooks.apply_before_response = AsyncMock(side_effect=add_finding)
         send = AsyncMock(return_value=DeliveredMatrixEvent("$sent", {"body": "Finding from hook"}))
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             outcome = await final_in_span(
                 gateway,
                 alice,
@@ -1114,10 +1142,13 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         """Agent and team replies preserve the requester and denials but never the PR exception."""
         gateway = _gateway(tmp_path, alice)
         send = AsyncMock(return_value=DeliveredMatrixEvent("$sent", {"body": "answer"}))
-        request = self._final_request("answer")
+        request = replace(
+            self._final_request("answer"),
+            extra_content={ACTING_REQUESTER_KEY: "@spoof:localhost", TURN_RESTRICTIONS_KEY: {"denied": []}},
+        )
         identity = _restrict_reply(replace(request.identity, response_kind=response_kind))
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             await final_in_span(gateway, alice, replace(request, identity=identity))
 
         content = send.await_args.args[2]
@@ -1130,7 +1161,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway.deps.runtime.config.bot_accounts = ["@user:localhost"]
         send = AsyncMock(return_value=DeliveredMatrixEvent("$sent", {"body": "answer"}))
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             await final_in_span(gateway, alice, self._final_request("answer"))
 
         assert send.await_args.args[2][ACTING_REQUESTER_KEY] == "@user:localhost"
@@ -1158,7 +1189,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         )
         send = AsyncMock(return_value=DeliveredMatrixEvent("$sent", {"body": "answer"}))
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             await final_in_span(gateway, alice, request)
 
         assert ACTING_REQUESTER_KEY not in send.await_args.args[2]
@@ -1180,7 +1211,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway.deps.response_hooks.apply_before_response = AsyncMock(side_effect=replace_with_no_reply)
         send = AsyncMock(return_value=DeliveredMatrixEvent("$sent", {"body": "Finding"}))
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             outcome = await final_in_span(
                 gateway,
                 alice,
@@ -1210,7 +1241,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway.deps.response_hooks.apply_before_response = AsyncMock(side_effect=add_suppressed_finding)
         send = AsyncMock(return_value=DeliveredMatrixEvent("$sent", {"body": "Finding from hook"}))
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             outcome = await final_in_span(
                 gateway,
                 alice,
@@ -1249,7 +1280,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         self._suppress_answers(gateway)
         send = AsyncMock(return_value=DeliveredMatrixEvent("$sent", {"body": "unused"}))
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             outcome = await final_in_span(
                 gateway,
                 alice,
@@ -1362,7 +1393,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway.deps.response_hooks.apply_before_response = AsyncMock(side_effect=stop_then_fail)
         send = AsyncMock(return_value=DeliveredMatrixEvent("$note", {"body": "stopped"}))
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", send):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             outcome = await final_in_span(
                 gateway,
                 alice,
@@ -1388,7 +1419,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway = _gateway(tmp_path, alice)
         delivered = DeliveredMatrixEvent("$sent", {"msgtype": "m.text", "body": "answer"})
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=delivered)):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=delivered)):
             outcome = await final_in_span(gateway, alice, self._final_request("answer"))
 
         assert outcome.event_id == "$sent"
@@ -1434,7 +1465,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
 {"question":"Pick","options":[{"emoji":"✅","label":"Yes","value":"yes"}]}
 ```"""
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=delivered)):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=delivered)):
             outcome = await final_in_span(gateway, alice, self._final_request(response))
 
         assert outcome.event_id == "$sent"
@@ -1495,7 +1526,11 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         with patch("nio.client.async_client.asyncio.sleep", sleep):
             if for_recovery:
                 target = MessageTarget.resolve(_ROOM_ID, None, "$cause")
-                intent = await gateway._capture_response_intent(target, {"msgtype": "m.text", "body": body})
+                intent = await gateway._capture_response_intent(
+                    target,
+                    {"msgtype": "m.text", "body": body},
+                    provenance=SYSTEM_OUTPUT,
+                )
                 assert isinstance(intent, dict)
                 assert await alice.enqueue_matrix_delivery(
                     delivery_id="$cause",
@@ -1733,7 +1768,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         delivered = DeliveredMatrixEvent("$sent", {"msgtype": "m.text", "body": "Pick"})
 
         with (
-            patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=delivered)),
+            patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=delivered)),
             pytest.raises(RuntimeError, match="could not read delivered event"),
         ):
             await final_in_span(gateway, alice, self._final_request(response))
@@ -1766,7 +1801,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         """A refusal no resend can change is terminal; any other refusal stays for recovery to retry."""
         gateway = _gateway(tmp_path, alice)
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=failure)):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=failure)):
             await final_in_span(gateway, alice, self._final_request("the answer"))
 
         stored = await _turn_row(alice, DeliveryStage.FINAL)
@@ -1789,7 +1824,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
 ```"""
         delivered = DeliveredMatrixEvent("$sent", {"msgtype": "m.text", "body": "Pick"})
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=delivered)):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=delivered)):
             outcome = await final_in_span(gateway, alice, self._final_request(interactive_text))
 
         assert outcome.event_id == "$sent"
@@ -1811,6 +1846,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=delivered)):
             event_id = await gateway.send_text(
                 SendTextRequest(
+                    provenance=SYSTEM_OUTPUT,
                     target=MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True),
                     response_text="a notice",
                 ),
@@ -1835,7 +1871,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway = _gateway(tmp_path, alice)
         edited = DeliveredMatrixEvent("$placeholder", {"msgtype": "m.text", "body": "the answer"})
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=edited)) as edit:
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=edited)) as edit:
             outcome = await final_in_span(
                 gateway,
                 alice,
@@ -1874,7 +1910,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             '"options":[{"emoji":"✅","label":"Yes","value":"yes"}]}\n```'
         )
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=edited)):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=edited)):
             await final_in_resume_span(
                 gateway,
                 alice,
@@ -2070,6 +2106,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         client.upload.side_effect = nio.LocalProtocolError("local transport detail")
         body = "x" * 70_000
         request = SendTextRequest(
+            provenance=SYSTEM_OUTPUT,
             target=MessageTarget.resolve(_ROOM_ID, None, "$cause"),
             response_text=body,
             delivery_turn_id="$cause",
@@ -2121,7 +2158,12 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         upload_cancelled = asyncio.Event()
         stage = DeliveryStage.INITIAL if reply_row else DeliveryStage.FINAL
         body = "x" * 70_000
-        request = SendTextRequest(MessageTarget.resolve(_ROOM_ID, None, "$cause"), body, delivery_turn_id="$cause")
+        request = SendTextRequest(
+            MessageTarget.resolve(_ROOM_ID, None, "$cause"),
+            body,
+            delivery_turn_id="$cause",
+            provenance=SYSTEM_OUTPUT,
+        )
         content = {"msgtype": "m.text", "body": body}
 
         async def upload(**_kwargs: object) -> None:
@@ -2172,7 +2214,12 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway = _gateway(tmp_path, alice)
         client = gateway.deps.runtime.client
         client.room_send.return_value = nio.RoomSendResponse("$original", _ROOM_ID)
-        request = SendTextRequest(MessageTarget.resolve(_ROOM_ID, None, "$cause"), "first", delivery_turn_id="$cause")
+        request = SendTextRequest(
+            MessageTarget.resolve(_ROOM_ID, None, "$cause"),
+            "first",
+            delivery_turn_id="$cause",
+            provenance=SYSTEM_OUTPUT,
+        )
         first = await gateway._send_content(request, _ROOM_ID, {"msgtype": "m.text", "body": "first"})
         assert isinstance(first, DeliveredMatrixEvent)
         client.rooms = {}
@@ -2202,7 +2249,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                 if stage is DeliveryStage.INITIAL
                 else terminal_write(handle, Presentation(), state=rl.ReplyState.COMPLETED)
             )
-            request = SendTextRequest(target, "first", reply_write=write)
+            request = SendTextRequest(target, "first", reply_write=write, provenance=SYSTEM_OUTPUT)
             assert await gateway.send_text(request) == "$original"
             client.rooms = {}
             client.room_get_state_event.return_value = nio.RoomGetStateEventError("denied", "M_FORBIDDEN")
@@ -2223,6 +2270,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         intent = await gateway._capture_response_intent(
             MessageTarget.resolve(_ROOM_ID, None, "$cause"),
             {"msgtype": "m.text", "body": "x" * 70_000},
+            provenance=SYSTEM_OUTPUT,
         )
         assert isinstance(intent, dict)
         await alice.enqueue_matrix_delivery(
@@ -2251,6 +2299,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         intent = await gateway._capture_response_intent(
             MessageTarget.resolve(_ROOM_ID, None, "$cause"),
             {"msgtype": "m.text", "body": "x" * 70_000},
+            provenance=SYSTEM_OUTPUT,
         )
         assert isinstance(intent, dict)
         await outbox.enqueue_matrix_delivery(
@@ -2277,7 +2326,11 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         """A create's thread-fallback continuations point to the intended reply, not the thread root."""
         gateway = _gateway(tmp_path, alice, large_message_strategy="split")
         target = MessageTarget.resolve(_ROOM_ID, "$thread", "$quoted")
-        intent = await gateway._capture_response_intent(target, {"msgtype": "m.text", "body": "x" * 100_000})
+        intent = await gateway._capture_response_intent(
+            target,
+            {"msgtype": "m.text", "body": "x" * 100_000},
+            provenance=SYSTEM_OUTPUT,
+        )
         assert isinstance(intent, dict)
         await alice.enqueue_matrix_delivery(
             delivery_id="$cause",
@@ -2529,7 +2582,12 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         request = self._final_request("answer")
         async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
             first = initial_write(handle, Presentation(), placeholder_only=True)
-            assert await gateway.send_text(SendTextRequest(request.target, "x" * 70_000, reply_write=first)) is None
+            assert (
+                await gateway.send_text(
+                    SendTextRequest(request.target, "x" * 70_000, reply_write=first, provenance=SYSTEM_OUTPUT),
+                )
+                is None
+            )
             assert (await gateway.deliver_final(request)).ending == Owed()
         final = await _turn_row(alice, DeliveryStage.FINAL)
         assert final.reply_id is not None
@@ -2567,7 +2625,10 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
             placeholder = initial_write(handle, Presentation(), placeholder_only=True)
             assert (
-                await gateway.send_text(SendTextRequest(request.target, "Thinking...", reply_write=placeholder)) is None
+                await gateway.send_text(
+                    SendTextRequest(request.target, "Thinking...", reply_write=placeholder, provenance=SYSTEM_OUTPUT),
+                )
+                is None
             )
             assert (await gateway.deliver_final(request)).ending == Owed()
 
@@ -2633,7 +2694,9 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         request = replace(self._final_request(answer), tool_trace=trace)
         async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
             placeholder = initial_write(handle, Presentation(), placeholder_only=True)
-            delivery = await gateway.send_text(SendTextRequest(request.target, "Thinking...", reply_write=placeholder))
+            delivery = await gateway.send_text(
+                SendTextRequest(request.target, "Thinking...", reply_write=placeholder, provenance=SYSTEM_OUTPUT),
+            )
             assert delivery is None
             assert (await gateway.deliver_final(request)).ending == Owed()
 
@@ -2853,7 +2916,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway = _gateway(tmp_path, alice, large_message_strategy="split")
         answer = "\n\n".join(f"## Part {index}\n\n" + "x" * 500 for index in range(200))
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=_failed_delivery())):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=_failed_delivery())):
             await final_in_span(gateway, alice, self._final_request(answer))
         row = await _turn_row(alice, DeliveryStage.FINAL)
         assert row.acknowledged_event_id is None
@@ -2886,7 +2949,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                 AsyncMock(return_value=missing_indices),
             ),
             patch(
-                "mindroom.delivery_gateway.send_message_outcome",
+                "mindroom.delivery_gateway.send_frozen_outcome",
                 AsyncMock(return_value=delivered),
             ) as send,
         ):
@@ -2952,7 +3015,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway.deps.runtime.client = client
         delivered = DeliveredMatrixEvent("$sent", {"msgtype": "m.text", "body": "preview"})
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=delivered)):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=delivered)):
             outcome = await final_in_span(gateway, alice, self._final_request("x" * 50_000))
 
         assert outcome.event_id == "$sent"
@@ -3125,10 +3188,8 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                 await gateway.deliver_stream(request)
         run_metadata["io.mindroom.ai_run"] = {"model": "late"}
 
-        assert dict(stream.await_args.kwargs["extra_content"]) == {
-            "io.mindroom.ai_run": {"model": "late"},
-            ACTING_REQUESTER_KEY: "@user:localhost",
-        }
+        assert dict(stream.await_args.kwargs["extra_content"]) == {"io.mindroom.ai_run": {"model": "late"}}
+        assert stream.await_args.kwargs["provenance"].acting_requester == "@user:localhost"
         assert ACTING_REQUESTER_KEY not in run_metadata
 
     async def test_streamed_final_edit_stamps_denials_in_both_content_layers(
@@ -3160,7 +3221,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             adopt_existing_placeholder=True,
         )
         with patch(
-            "mindroom.delivery_gateway.send_message_outcome",
+            "mindroom.delivery_gateway.send_frozen_outcome",
             AsyncMock(side_effect=delivered_matrix_side_effect("$edit")),
         ):
             async with reply_span(
@@ -3201,7 +3262,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         edited = DeliveredMatrixEvent("$placeholder", {"body": "the answer"})
 
         # A delivery that reached Matrix but whose acknowledgement was lost.
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=_failed_delivery())):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=_failed_delivery())):
             await final_in_span(
                 gateway,
                 alice,
@@ -3209,7 +3270,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             )
         assert (await _turn_row(alice, DeliveryStage.FINAL)).acknowledged_event_id is None
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=edited)) as send:
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=edited)) as send:
             recovered = await gateway.recover_deliveries()
 
         assert recovered.recovered == 1
@@ -3233,17 +3294,17 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway = _gateway(tmp_path, alice)
         answer = DeliveredMatrixEvent("$answer", {"body": "the answer"})
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=_failed_delivery())):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=_failed_delivery())):
             await final_in_span(gateway, alice, self._final_request("the answer"))
         assert (await _turn_row(alice, DeliveryStage.FINAL)).acknowledged_event_id is None
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=_failed_delivery())):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=_failed_delivery())):
             failed_pass = await gateway.recover_deliveries()
 
         assert failed_pass.failed == 1
         assert not failed_pass.complete
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=answer)):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=answer)):
             retried = await gateway.recover_deliveries()
 
         assert retried.recovered == 1
@@ -3268,7 +3329,7 @@ class TestAnEndedMembershipStopsTheAnswer:
         gateway = _gateway(tmp_path, alice)
         delivered = DeliveredMatrixEvent("$sent", {"msgtype": "m.text", "body": "answer"})
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=delivered)) as send:
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=delivered)) as send:
             async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID):
                 await admit_room_membership(alice, _ROOM_ID, "leave")
                 outcome = await gateway.deliver_final(TestTurnDeliveryGoesThroughTheOutbox._final_request("answer"))
@@ -3338,6 +3399,7 @@ class TestTheTerminalRecordCommitsWithItsAcknowledgement:
         """Send one answer that no reply owns, as a command's or a rejection's answer is sent."""
         return await gateway.send_text(
             SendTextRequest(
+                provenance=SYSTEM_OUTPUT,
                 target=MessageTarget.resolve(_ROOM_ID, None, "$cause", room_mode=True),
                 response_text=text,
                 delivery_turn_id="$cause",
@@ -3361,7 +3423,7 @@ class TestTheTerminalRecordCommitsWithItsAcknowledgement:
         await admit_room_event(alice, _ROOM_ID, "$cause")
         delivered = DeliveredMatrixEvent("$sent", {"msgtype": "m.text", "body": "answer"})
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=delivered)):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=delivered)):
             assert await self._send_final(gateway, "answer", turn_key=pending.record.turn_key) == "$sent"
 
         record = await turn_store.get_turn_record("$cause")
@@ -3402,7 +3464,7 @@ class TestTheTerminalRecordCommitsWithItsAcknowledgement:
         assert await alice.is_pending("$cause")
         delivered = DeliveredMatrixEvent("$sent", {"msgtype": "m.text", "body": "answer"})
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(return_value=delivered)):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=delivered)):
             assert await self._send_final(gateway, "answer") == "$sent"
 
         assert (await _turn_row(alice, DeliveryStage.FINAL)).acknowledged_event_id == "$sent"
@@ -4137,7 +4199,7 @@ class TestGenericDeliveryDeviceChangePolicy:
             msg = "an adopted primary is never resent"
             raise AssertionError(msg)
 
-        with patch("mindroom.delivery_gateway.send_message_outcome", sent):
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", sent):
             outcome = await gateway._response_delivery(never_sends, handoff=None).recover()
 
         stored = await alice.load_matrix_delivery(delivery_id="segmented-turn", stage=DeliveryStage.FINAL)
@@ -4969,7 +5031,7 @@ async def test_a_recovered_answer_keeps_its_event_through_a_concurrent_redaction
         await finish_send.wait()
         return DeliveredMatrixEvent("$answer", {"body": "the answer"})
 
-    with patch("mindroom.delivery_gateway.send_message_outcome", AsyncMock(side_effect=send)):
+    with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(side_effect=send)):
         recovery = asyncio.create_task(gateway.recover_deliveries())
         await send_started.wait()
         redaction = asyncio.create_task(_redact(journal_store, "$source", _ROOM_ID))
@@ -5210,7 +5272,11 @@ async def test_a_route_too_long_for_one_event_is_sent_with_its_file_or_not_at_al
     client.room_send.return_value = nio.RoomSendResponse(event_id="$route", room_id=_ROOM_ID)
     route = {"entity": "@other:localhost", "event_ids": ["$question"]}
 
-    sent = await gateway.send_route(_ROOM_ID, {ROUTE_EVENT_TYPE: route, "body": "Poll the queue. " * 5_000})
+    sent = await gateway.send_route(
+        _ROOM_ID,
+        {ROUTE_EVENT_TYPE: route, "body": "Poll the queue. " * 5_000},
+        provenance=SYSTEM_OUTPUT,
+    )
 
     if not uploads:
         assert sent is None
@@ -5341,7 +5407,12 @@ async def test_durable_send_transient_http_status_logs_deferred_warning(
     target = MessageTarget.resolve(_ROOM_ID, None, "$cause")
     with capture_logs() as logs:
         result = await gateway.send_text(
-            SendTextRequest(target=target, response_text="hello", delivery_turn_id=delivery_turn_id),
+            SendTextRequest(
+                target=target,
+                response_text="hello",
+                delivery_turn_id=delivery_turn_id,
+                provenance=SYSTEM_OUTPUT,
+            ),
         )
     assert result is None
     send_logs = [entry for entry in logs if entry["event"] == "matrix_message_send_failed"]
@@ -5386,9 +5457,9 @@ async def test_text_reply_does_not_expand_absent_aliases_without_a_complete_rost
     text = "@agent can ask @hidden."
     with patch(f"mindroom.delivery_gateway.{operation}_message_outcome", new=outcome):
         if operation == "send":
-            assert await gateway.send_text(SendTextRequest(target, text)) == "$sent"
+            assert await gateway.send_text(SendTextRequest(target, text, provenance=SYSTEM_OUTPUT)) == "$sent"
         else:
-            assert await gateway.edit_text(EditTextRequest(target, "$reply", text))
+            assert await gateway.edit_text(EditTextRequest(target, "$reply", text, provenance=SYSTEM_OUTPUT))
     call = outcome.await_args
     assert call is not None
     content = call.args[2 if operation == "send" else 3]

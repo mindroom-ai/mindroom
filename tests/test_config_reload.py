@@ -38,6 +38,7 @@ from mindroom.file_watcher import _tree_snapshot
 from mindroom.hooks import EVENT_MESSAGE_RECEIVED, ConfigReloadedContext, hook
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.refresh_runner import KnowledgeRefreshResult
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.orchestration.config_updates import (
     _AGENT_LIVE_FIELDS,
@@ -3045,7 +3046,11 @@ async def test_in_flight_response_count_nonzero_during_send_response(
 
     async def run_response() -> SourceFate:
         await bot._delivery_gateway.send_text(
-            SendTextRequest(target=request.response_envelope.target, response_text="the answer"),
+            SendTextRequest(
+                target=request.response_envelope.target,
+                response_text="the answer",
+                provenance=SYSTEM_OUTPUT,
+            ),
         )
         return Owned()
 

@@ -15,6 +15,7 @@ from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.llm.events import ToolStarted
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.streaming import StreamingResponse, send_streaming_response
@@ -155,6 +156,7 @@ async def test_streaming_e2e_worker_warmup_edit_sequence(tmp_path: Path) -> None
 
     with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
         await send_streaming_response(
+            provenance=UNRESTRICTED_OUTPUT,
             client=client,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=runtime_config,

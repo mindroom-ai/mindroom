@@ -20,6 +20,7 @@ from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.client_room_admin import get_joined_rooms, get_room_name
 from mindroom.matrix.client_session import matrix_client
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 
 DEFAULT_INTERNAL_USERNAME = MindRoomUserConfig().username
 pytestmark = pytest.mark.skip(reason="manual script; run this file directly instead of under pytest")
@@ -97,7 +98,7 @@ Features tested:
 
         content = {"body": short_text, "msgtype": "m.text"}
         print(f"📊 Size: {len(short_text):,} bytes")
-        delivered = await send_message_result(client, room_id, content)
+        delivered = await send_message_result(client, room_id, content, provenance=SYSTEM_OUTPUT)
         event_id = delivered.event_id if delivered is not None else None
         if event_id:
             print(f"✅ Sent: {event_id}")
@@ -121,7 +122,7 @@ This represents a typical long AI response that fits within Matrix limits.
 
         content = {"body": medium_text, "msgtype": "m.text"}
         print(f"📊 Size: {len(medium_text):,} bytes")
-        delivered = await send_message_result(client, room_id, content)
+        delivered = await send_message_result(client, room_id, content, provenance=SYSTEM_OUTPUT)
         event_id = delivered.event_id if delivered is not None else None
         if event_id:
             print(f"✅ Sent: {event_id}")
@@ -145,7 +146,7 @@ The attachment contains the full message content.
 
         content = {"body": over_text, "msgtype": "m.text"}
         print(f"📊 Size: {len(over_text):,} bytes")
-        delivered = await send_message_result(client, room_id, content)
+        delivered = await send_message_result(client, room_id, content, provenance=SYSTEM_OUTPUT)
         event_id = delivered.event_id if delivered is not None else None
         if event_id:
             print(f"✅ Sent: {event_id}")
@@ -178,7 +179,7 @@ Key points about large messages:
 
         content = {"body": large_text, "msgtype": "m.text"}
         print(f"📊 Size: {len(large_text):,} bytes")
-        delivered = await send_message_result(client, room_id, content)
+        delivered = await send_message_result(client, room_id, content, provenance=SYSTEM_OUTPUT)
         event_id = delivered.event_id if delivered is not None else None
         if event_id:
             print(f"✅ Sent: {event_id}")

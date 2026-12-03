@@ -195,7 +195,7 @@ async def test_recipient_attachments_keep_order_and_arrive_before_dispatch(
         observed.append((path.read_text(), thread_id))
         return delivered_matrix_event(f"$file{len(observed)}")
 
-    async def send_text(_client: nio.AsyncClient, _room_id: str, content: dict[str, Any]) -> object:
+    async def send_text(_client: nio.AsyncClient, _room_id: str, content: dict[str, Any], **_kwargs: object) -> object:
         observed.append(("dispatch", content["m.relates_to"]["event_id"]))
         return delivered_matrix_event("$task")
 

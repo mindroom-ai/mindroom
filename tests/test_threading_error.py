@@ -13,6 +13,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.router.relay import execute_router_relay
@@ -97,6 +98,7 @@ class TestThreadingBehavior(ThreadingBehaviorTestBase):
         )
         await bot._delivery_gateway.send_text(
             SendTextRequest(
+                provenance=SYSTEM_OUTPUT,
                 target=target,
                 response_text="I can help you with that!",
             ),
@@ -580,6 +582,7 @@ class TestThreadingBehavior(ThreadingBehaviorTestBase):
         )
         await bot._delivery_gateway.send_text(
             SendTextRequest(
+                provenance=SYSTEM_OUTPUT,
                 target=target,
                 response_text="I can help with that complex question!",
             ),

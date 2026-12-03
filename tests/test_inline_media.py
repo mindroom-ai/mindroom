@@ -31,6 +31,7 @@ from mindroom.matrix.client_delivery import (
     build_edit_event_content,
     edit_message_outcome,
     prepare_message_content,
+    send_frozen_outcome,
     send_message_outcome,
 )
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -38,8 +39,10 @@ from mindroom.matrix.encrypted_file import encrypted_file_content_from_values
 from mindroom.matrix.inline_media import _REGISTRY, attach_inline_media, register_inline_media
 from mindroom.matrix.large_messages import prepare_large_message
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.segmented_messages import segment_matrix_content
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
@@ -166,7 +169,7 @@ async def test_inline_image_encrypted_upload_registers_and_attaches_only_referen
         '```html\n<img src="mxc://hs/img2">\n```'
     )
     content = build_message_content(body)
-    outcome = await send_message_outcome(ctx.client, "!enc:localhost", content)
+    outcome = await send_message_outcome(ctx.client, "!enc:localhost", content, provenance=SYSTEM_OUTPUT)
     assert outcome is not None
     sent = ctx.client.room_send.await_args.kwargs["content"]
     assert sent[INLINE_MEDIA_CONTENT_KEY] == {"mxc://hs/img1": file1}
@@ -174,12 +177,22 @@ async def test_inline_image_encrypted_upload_registers_and_attaches_only_referen
 
     # Cross-room isolation: another encrypted room cannot attach !enc:localhost's key.
     other_client = _encrypted_client("!other:localhost", encrypted=True)
-    await send_message_outcome(other_client, "!other:localhost", build_message_content(res1["markdown"]))
+    await send_message_outcome(
+        other_client,
+        "!other:localhost",
+        build_message_content(res1["markdown"]),
+        provenance=SYSTEM_OUTPUT,
+    )
     assert INLINE_MEDIA_CONTENT_KEY not in other_client.room_send.await_args.kwargs["content"]
 
     # Plaintext room: never attaches inline_media, even for the same room_id.
     plain_client = _encrypted_client("!enc:localhost", encrypted=False)
-    await send_message_outcome(plain_client, "!enc:localhost", build_message_content(res1["markdown"]))
+    await send_message_outcome(
+        plain_client,
+        "!enc:localhost",
+        build_message_content(res1["markdown"]),
+        provenance=SYSTEM_OUTPUT,
+    )
     assert INLINE_MEDIA_CONTENT_KEY not in plain_client.room_send.await_args.kwargs["content"]
 
 
@@ -230,6 +243,7 @@ async def test_edit_puts_inline_media_only_in_new_content_and_recomputes_per_rev
         "$orig",
         build_message_content("![one](mxc://hs/edit1) ![two](mxc://hs/edit2)"),
         "![one](mxc://hs/edit1) ![two](mxc://hs/edit2)",
+        provenance=SYSTEM_OUTPUT,
     )
     first_edit = client.room_send.await_args.kwargs["content"]
     assert INLINE_MEDIA_CONTENT_KEY not in first_edit
@@ -245,12 +259,20 @@ async def test_edit_puts_inline_media_only_in_new_content_and_recomputes_per_rev
         "$orig",
         build_message_content("Only ![two](mxc://hs/edit2)"),
         "Only ![two](mxc://hs/edit2)",
+        provenance=SYSTEM_OUTPUT,
     )
     second_edit = client.room_send.await_args.kwargs["content"]
     assert INLINE_MEDIA_CONTENT_KEY not in second_edit
     assert second_edit["m.new_content"][INLINE_MEDIA_CONTENT_KEY] == {"mxc://hs/edit2": file2}
 
-    await edit_message_outcome(client, room_id, "$orig", build_message_content("No images now"), "No images now")
+    await edit_message_outcome(
+        client,
+        room_id,
+        "$orig",
+        build_message_content("No images now"),
+        "No images now",
+        provenance=SYSTEM_OUTPUT,
+    )
     third_edit = client.room_send.await_args.kwargs["content"]
     assert INLINE_MEDIA_CONTENT_KEY not in third_edit
     assert INLINE_MEDIA_CONTENT_KEY not in third_edit["m.new_content"]
@@ -264,12 +286,17 @@ async def test_prepare_message_content_freezes_inline_media_across_registry_clea
     file1 = _encrypted_file("mxc://hs/frozen1")
     register_inline_media(room_id, "mxc://hs/frozen1", file1)
 
-    prepared = await prepare_message_content(client, room_id, build_message_content("![a](mxc://hs/frozen1)"))
+    prepared = await prepare_message_content(
+        client,
+        room_id,
+        build_message_content("![a](mxc://hs/frozen1)"),
+        provenance=SYSTEM_OUTPUT,
+    )
     assert isinstance(prepared, dict)
     assert prepared[INLINE_MEDIA_CONTENT_KEY] == {"mxc://hs/frozen1": file1}
 
     _REGISTRY.clear()
-    await send_message_outcome(client, room_id, prepared, content_is_prepared=True)
+    await send_frozen_outcome(client, room_id, FrozenContent(prepared))
     assert client.room_send.await_args.kwargs["content"][INLINE_MEDIA_CONTENT_KEY] == {"mxc://hs/frozen1": file1}
 
 
@@ -461,6 +488,7 @@ async def test_durable_intent_keeps_inline_media_across_registry_loss(
     intent = await DeliveryGateway(deps)._capture_response_intent(
         MessageTarget.resolve(room_id, None, None),
         build_message_content(f"![gw]({uri})"),
+        provenance=SYSTEM_OUTPUT,
     )
     assert isinstance(intent, dict)
     assert intent["content"][INLINE_MEDIA_CONTENT_KEY] == {uri: file}
@@ -529,7 +557,12 @@ async def test_model_read_boundaries_strip_inline_media_keys(tmp_path: Path) -> 
     register_inline_media(room_id, "mxc://hs/read1", file1)
     ctx = _tool_context(tmp_path, room_id=room_id, encrypted=True)
 
-    await send_message_outcome(ctx.client, room_id, build_message_content("![a](mxc://hs/read1)"))
+    await send_message_outcome(
+        ctx.client,
+        room_id,
+        build_message_content("![a](mxc://hs/read1)"),
+        provenance=SYSTEM_OUTPUT,
+    )
     sent = ctx.client.room_send.await_args.kwargs["content"]
     assert INLINE_MEDIA_CONTENT_KEY in sent
 

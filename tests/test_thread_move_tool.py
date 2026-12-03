@@ -39,6 +39,8 @@ from mindroom.matrix.client_delivery import (
 )
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.mentions import format_message_with_mentions
+from mindroom.matrix.provenance import stamped
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagRecord, ThreadTagsError, ThreadTagsState
@@ -98,7 +100,7 @@ def _plan(
     display_names: dict[str, str] | None = None,
     mentioned_user_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    return _plan_thread_copy(
+    plan = _plan_thread_copy(
         messages,
         entity_name_for_sender=ENTITY_IDS.get,
         mover_id=CODE_ID,
@@ -106,6 +108,7 @@ def _plan(
         mentioned_user_ids=lambda _content: list(mentioned_user_ids or []),
         turn_restrictions=TurnRestrictions(),
     )
+    return [stamped(content, provenance) for content, provenance in plan]
 
 
 def test_plan_posts_the_movers_messages_as_they_appeared() -> None:
@@ -1089,6 +1092,7 @@ async def test_move_thread_encrypted_to_encrypted_carries_filtered_inline_media_
             "$copied2:localhost",
             build_message_content(edited_body),
             edited_body,
+            provenance=SYSTEM_OUTPUT,
         )
         sent_edit = target_client.room_send.await_args.kwargs["content"]
         assert INLINE_MEDIA_CONTENT_KEY not in sent_edit

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,12 +16,14 @@ import yaml
 
 from mindroom.agents import create_agent
 from mindroom.config.resolution import agent_policy, agent_tool_facts
-from mindroom.constants import SKIP_MENTIONS_KEY
+from mindroom.constants import SKIP_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.contacts import flow
 from mindroom.contacts.store import ContactParty, ContactRecord, contact_room_ids, read_contacts, update_contacts
 from mindroom.custom_tools.contacts import ContactsTools
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, TurnOutput
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.plugins import config_plugins
@@ -28,6 +31,7 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY, UNRESTRICTED, TurnRestrictions
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     make_conversation_reader_mock,
@@ -179,6 +183,7 @@ async def _request(
     _actor, record, _asked = await flow.request_contact(
         _context(config, paths, agent_name, requester_id, runtime, origin),
         agent_name,
+        provenance=UNRESTRICTED_OUTPUT,
         target=target,
         **(fields | options),
     )
@@ -258,7 +263,10 @@ async def test_request_records_pending_and_posts_notice_with_txn_id(tmp_path: Pa
     send.assert_awaited_once()
     client, room_id, content = send.await_args.args
     assert (client, room_id) == (runtime.clients["mind_bob"], BOB_ROOM)
-    assert send.await_args.kwargs == {"transaction_id": f"contact-request-{record.id}"}
+    assert send.await_args.kwargs == {
+        "transaction_id": f"contact-request-{record.id}",
+        "provenance": TurnOutput(UNRESTRICTED),
+    }
     assert content["msgtype"] == "m.notice"
     assert content[SKIP_MENTIONS_KEY] is True
     # The notice asks for a reply, so MindRoom Chat lists it as a conversation and marks its room unread.
@@ -301,6 +309,25 @@ async def test_a_target_agent_outside_its_owners_personal_room_is_asked_through_
     assert record.target == ContactParty(kind="agent", id="work_bob", owner=CO_OWNER)
     assert send.await_args.args[:2] == (runtime.clients["mind_bob"], BOB_ROOM)
     assert "your agent Bob's Work (work_bob)" in send.await_args.args[2]["body"]
+
+
+@pytest.mark.asyncio
+async def test_contacts_tool_posts_request_notice_with_the_turn_policy(tmp_path: Path) -> None:
+    """A notice asking the target for a reply carries the denials of the tool turn that asked."""
+    config, paths = _setup(tmp_path)
+    runtime = _runtime()
+    context = replace(
+        _context(config, paths, "mind_alice", OWNER, runtime),
+        turn_restrictions=TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})),
+    )
+    client = runtime.clients["mind_bob"]
+    client.rooms[BOB_ROOM] = nio.MatrixRoom(BOB_ROOM, client.user_id)
+    client.room_send.return_value = nio.RoomSendResponse("$notice", BOB_ROOM)
+    with tool_runtime_context(context):
+        await ContactsTools("mind_alice").contacts_write("request", target="mind_bob", reason="Say hello")
+
+    client.room_send.assert_awaited_once()
+    assert client.room_send.await_args.kwargs["content"][TURN_RESTRICTIONS_KEY] == {"denied": [SLACK_WRITE_CAPABILITY]}
 
 
 @pytest.mark.asyncio
@@ -382,7 +409,10 @@ async def test_repeat_request_returns_existing_and_reposts_missing_notice(tmp_pa
     assert "Another reason" in str(send.await_args)
     assert reverse.id == missing.id
     send.assert_awaited_once()
-    assert send.await_args.kwargs == {"transaction_id": f"contact-request-{missing.id}"}
+    assert send.await_args.kwargs == {
+        "transaction_id": f"contact-request-{missing.id}",
+        "provenance": TurnOutput(UNRESTRICTED),
+    }
 
     _activate(paths, missing.id)
     with _delivered() as send:
@@ -506,6 +536,7 @@ async def test_declined_pair_refused(tmp_path: Path) -> None:
     await flow.decline_contact(
         flow.tool_actor(_context(config, paths, "mind_bob", CO_OWNER, runtime), "mind_bob"),
         record.id,
+        provenance=SYSTEM_OUTPUT,
     )
 
     with pytest.raises(ValueError, match=rf"^{DECLINED}$"):
@@ -597,6 +628,7 @@ async def test_decline_by_target_owner_only_and_notifies_origin(tmp_path: Path) 
             await flow.decline_contact(
                 flow.tool_actor(_context(config, paths, caller, requester, runtime), caller),
                 record.id,
+                provenance=SYSTEM_OUTPUT,
             )
     assert _stored(paths)[0].status == "pending"
 
@@ -604,6 +636,7 @@ async def test_decline_by_target_owner_only_and_notifies_origin(tmp_path: Path) 
         declined = await flow.decline_contact(
             flow.tool_actor(_context(config, paths, "mind_bob", CO_OWNER, runtime), "mind_bob"),
             record.id,
+            provenance=SYSTEM_OUTPUT,
         )
 
     assert declined.status == "declined"
@@ -625,6 +658,7 @@ async def test_decline_by_target_owner_only_and_notifies_origin(tmp_path: Path) 
         await flow.decline_contact(
             flow.tool_actor(_context(config, paths, "mind_bob", CO_OWNER, runtime), "mind_bob"),
             record.id,
+            provenance=SYSTEM_OUTPUT,
         )
 
 
@@ -640,12 +674,14 @@ async def test_only_the_personal_room_agent_declines(tmp_path: Path) -> None:
         await flow.decline_contact(
             flow.tool_actor(_context(config, paths, "work_bob", CO_OWNER, runtime), "work_bob"),
             record.id,
+            provenance=SYSTEM_OUTPUT,
         )
     assert _stored(paths)[0].status == "pending"
     with _delivered():
         declined = await flow.decline_contact(
             flow.tool_actor(_context(config, paths, "mind_bob", CO_OWNER, runtime), "mind_bob"),
             record.id,
+            provenance=SYSTEM_OUTPUT,
         )
 
     assert declined.status == "declined"
@@ -661,6 +697,7 @@ async def test_a_person_requester_is_told_nothing_on_decline(tmp_path: Path) -> 
     await flow.decline_contact(
         flow.tool_actor(_context(config, paths, "mind_bob", CO_OWNER, runtime), "mind_bob"),
         record.id,
+        provenance=SYSTEM_OUTPUT,
     )
 
     assert _stored(paths)[0].status == "declined"
@@ -674,7 +711,7 @@ async def test_an_unknown_contact_is_refused(tmp_path: Path) -> None:
     config, paths = _setup(tmp_path)
     runtime = _runtime()
     record = await _pending(config, paths, runtime)
-    for call in (flow.decline_contact, flow.remove_contact):
+    for call in (partial(flow.decline_contact, provenance=SYSTEM_OUTPUT), flow.remove_contact):
         with pytest.raises(ValueError, match=r"^There is no contact nope"):
             await call(flow.tool_actor(_context(config, paths, "mind_bob", CO_OWNER, runtime), "mind_bob"), "nope")
         with pytest.raises(ValueError, match=rf"^There is no contact {record.id}"):
@@ -971,6 +1008,7 @@ async def test_declining_dates_the_decision(tmp_path: Path) -> None:
         declined = await flow.decline_contact(
             flow.tool_actor(_context(config, paths, "mind_bob", CO_OWNER, runtime), "mind_bob"),
             record.id,
+            provenance=SYSTEM_OUTPUT,
         )
     assert declined.decided_at is not None
     assert record.requested_at is not None

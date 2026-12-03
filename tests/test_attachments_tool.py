@@ -26,6 +26,7 @@ from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.message_builder import markdown_to_html
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.message_target import MessageTarget
 from mindroom.session_ids import create_session_id
@@ -1153,6 +1154,7 @@ async def test_matrix_message_attachments_reuses_ephemeral_encrypted_media(tmp_p
         context.client,
         context.room_id,
         attachment,
+        provenance=TurnOutput(context.turn_restrictions),
         thread_id=context.resolved_thread_id,
         latest_thread_event_id=context.resolved_thread_id,
         extra_content={SKIP_MENTIONS_KEY: True},

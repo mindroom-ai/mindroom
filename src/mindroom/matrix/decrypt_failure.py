@@ -25,6 +25,7 @@ from mindroom.constants import tracking_dir
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -170,6 +171,7 @@ async def _send_decrypt_failure_notice(
             reply_to_event_id=event.event_id,
             extra_content={"msgtype": "m.notice"},
         ),
+        provenance=UNRESTRICTED_OUTPUT,
         operation="decrypt_failure_notice",
     )
     return delivered is not None

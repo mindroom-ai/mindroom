@@ -34,6 +34,7 @@ from mindroom.event_journal import EventJournalStore
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
+from mindroom.matrix.provenance import stamped
 from mindroom.reply_presentation import Presentation, encode_presentation
 from mindroom.reply_scope import SpanHandle, SpanSlot, _current_slot
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator, _Conversation
@@ -482,7 +483,7 @@ async def test_jobs_the_limit_holds_get_one_notice_of_the_agent(tmp_path: Path) 
             assert content["msgtype"] == "m.text"
             assert content[CONVERSATION_CONTENT_KEY] is True
             assert content[EXACT_MENTIONS_KEY] is True
-            assert content[TURN_RESTRICTIONS_KEY] == _BOTH.to_dict()
+            assert stamped(content, send.await_args.kwargs["provenance"])[TURN_RESTRICTIONS_KEY] == _BOTH.to_dict()
             assert content["m.mentions"] == {"user_ids": [key.requester_id]}
             assert content["m.relates_to"]["event_id"] == key.thread_id
             assert content["body"] == (

@@ -27,6 +27,7 @@ from mindroom.llm.runs import RunRecord
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.runtime_resolution import resolve_agent_execution, resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.skill_learning.library import archive_unused_skills
@@ -262,7 +263,7 @@ class SkillReviewRunner:
                 SKIP_MENTIONS_KEY: True,
             },
         )
-        if await send_message_result(client, identity.room_id, content) is None:
+        if await send_message_result(client, identity.room_id, content, provenance=UNRESTRICTED_OUTPUT) is None:
             logger.warning("Could not post skill review notice")
 
 

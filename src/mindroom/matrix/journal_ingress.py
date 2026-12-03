@@ -26,6 +26,7 @@ from mindroom.matrix.event_types import (
     RTC_NOTIFICATION_EVENT_TYPE,
     WORKFLOW_ANSWER_EVENT_TYPE,
     WORKFLOW_CONTROL_EVENT_TYPE,
+    is_timeline_event,
 )
 from mindroom.matrix.media import (
     MATRIX_MEDIA_EVENT_TYPES,
@@ -299,7 +300,8 @@ def _projected_event(
 
 def _ingested_kind(parsed: nio.Event, sender_is_managed: Callable[[str], bool]) -> EventKind | None:
     """Return the kind one parsed timeline event is admitted as, or None to settle it without work."""
-    if parsed.decrypted and (isinstance(parsed, nio.RedactionEvent) or "state_key" in parsed.source):
+    is_timeline = is_timeline_event(parsed.source)
+    if parsed.decrypted and (isinstance(parsed, nio.RedactionEvent) or not is_timeline):
         # Redactions and state are never encrypted, so a decrypted one is a sender's claim the homeserver never checked.
         return None
     if isinstance(parsed, nio.RedactionEvent) and storable_matrix_id(parsed.redacts) is None:
@@ -308,9 +310,10 @@ def _ingested_kind(parsed: nio.Event, sender_is_managed: Callable[[str], bool]) 
     kind = _event_kind(parsed)
     if kind in _MANAGED_SENDER_KINDS and not sender_is_managed(parsed.sender):
         return None
-    if kind is None and isinstance(parsed, nio.RoomMemberEvent):
+    if isinstance(parsed, nio.RoomMemberEvent):
         return EventKind.ROOM_LIFECYCLE
-    return kind
+    # A timeline event written into a state slot must never dispatch or project as that event.
+    return kind if is_timeline or kind is EventKind.RTC else None
 
 
 def ingestion_timeline_views(

@@ -26,6 +26,7 @@ from mindroom.event_journal import AdmissionFacts, IngestionBatchAdmission
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
@@ -417,6 +418,7 @@ async def test_thread_resolution_move_and_streaming_stamping(tmp_path: Path) -> 
             assert json.loads(await ThreadResolutionTools().thread_resolution(action="resolve"))["status"] == "ok"
         assert ROOT in ctx.resolved_thread_ids
         streaming = StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
             target=ctx.target,
             config=config,
             runtime_paths=runtime_paths_for(config),
