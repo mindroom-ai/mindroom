@@ -10,13 +10,11 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from mindroom.desktop.native_messaging_framing import MINDROOM_BROWSER_EXTENSION_ID
+from mindroom.desktop.native_messaging_framing import allowed_browser_extension_origins
 from mindroom.desktop.native_messaging_shim import run_native_messaging_shim
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-_EXPECTED_EXTENSION_ORIGIN = f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"
 
 
 def _dispatch_native_messaging_argv(argv: Sequence[str]) -> int | None:
@@ -27,9 +25,10 @@ def _dispatch_native_messaging_argv(argv: Sequence[str]) -> int | None:
     """
     extension_origins = [arg for arg in argv if arg.startswith("chrome-extension://")]
     if extension_origins:
-        if len(extension_origins) != 1 or extension_origins[0] != _EXPECTED_EXTENSION_ORIGIN:
+        allowed_origins = allowed_browser_extension_origins()
+        if len(extension_origins) != 1 or extension_origins[0] not in allowed_origins:
             sys.stderr.write(
-                f"Refused unrecognized browser extension origin; expected {_EXPECTED_EXTENSION_ORIGIN}.\n",
+                f"Refused browser extension launch; expected exactly one allowed origin: {', '.join(allowed_origins)}.\n",
             )
             return 1
         return run_native_messaging_shim()

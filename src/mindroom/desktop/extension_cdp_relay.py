@@ -10,7 +10,7 @@ import secrets
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 from uuid import uuid4
 
 from aiohttp import WSMsgType, web
@@ -34,12 +34,17 @@ _BROWSER_TARGET_INFO: dict[str, Any] = {
 }
 
 
+def _is_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 @dataclass
 class _TabSession:
     chrome_tab_id: int
     session_id: str
     target_id: str
     target_info: dict[str, Any]
+    agent_created: bool | None = None
     announced: bool = False
 
 
@@ -226,6 +231,11 @@ class ExtensionCDPRelay:
         raw = await self._rpc("tabs.list", {})
         return [entry for entry in raw if isinstance(entry, dict)] if isinstance(raw, list) else []
 
+    def tab_ownership(self, chrome_tab_id: int) -> bool | None:
+        """Read the attachment's reported ownership, independently of Page identity proof."""
+        session = self._tab_sessions.get(chrome_tab_id)
+        return session.agent_created if session is not None else None
+
     async def _attach_via_rpc(
         self,
         method: str,
@@ -355,12 +365,14 @@ class ExtensionCDPRelay:
     def _register_tab_session(
         self,
         chrome_tab_id: int,
-        raw_info: dict[str, Any],
+        payload: dict[str, Any],
         *,
         opener_target_id: str | None = None,
     ) -> _TabSession:
         if (existing := self._tab_sessions.get(chrome_tab_id)) is not None:
             return existing
+        raw_info = payload["targetInfo"]
+        owned = value if isinstance(value := payload.get("agentCreated"), bool) else None
         target_id = raw_info.get("targetId")
         if not isinstance(target_id, str) or not target_id:
             msg = "Browser extension did not report a CDP target ID."
@@ -379,7 +391,7 @@ class ExtensionCDPRelay:
             "browserContextId": raw_ctx if isinstance(raw_ctx, str) and raw_ctx else "default",
             **({"openerId": opener_target_id} if opener_target_id else {}),
         }
-        session = _TabSession(chrome_tab_id, f"mr-tab-{uuid4().hex[:16]}", target_id, normalized)
+        session = _TabSession(chrome_tab_id, f"mr-tab-{uuid4().hex[:16]}", target_id, normalized, agent_created=owned)
         self._tab_sessions[chrome_tab_id] = session
         self._session_to_tab[session.session_id] = chrome_tab_id
         self._target_to_tab[target_id] = chrome_tab_id
@@ -719,16 +731,12 @@ class ExtensionCDPRelay:
                 params[1] if isinstance(params[1], str) else "",
                 ev_params,
             )
-        elif (
-            method == "chrome.debugger.onDetach"
-            and isinstance(first, dict)
-            and isinstance(tab_id := first.get("tabId"), int)
-        ):
+        elif method == "chrome.debugger.onDetach" and isinstance(first, dict) and _is_int(tab_id := first.get("tabId")):
             self._cleanup_and_detach_tab(tab_id)
             if self._on_tab_detached is not None:
                 with suppress(Exception):
                     self._on_tab_detached(tab_id, str(params[1]) if len(params) >= 2 else "detached")
-        elif method == "chrome.tabs.onRemoved" and isinstance(first, int):
+        elif method == "chrome.tabs.onRemoved" and _is_int(first):
             self._cleanup_and_detach_tab(first)
             if self._on_tab_removed is not None:
                 with suppress(Exception):
@@ -738,7 +746,7 @@ class ExtensionCDPRelay:
 
     def _handle_debugger_event(self, source: dict[str, Any], cdp_method: str, cdp_params: dict[str, Any]) -> None:
         tab_id = source.get("tabId")
-        session = self._tab_sessions.get(tab_id) if isinstance(tab_id, int) else None
+        session = self._tab_sessions.get(tab_id) if _is_int(tab_id) else None
         if session is None or not session.announced or not cdp_method:
             return
         source_sid = source.get("sessionId")
@@ -756,12 +764,12 @@ class ExtensionCDPRelay:
 
     def _attach_from_payload(self, payload: dict[str, Any], *, announce: bool = False) -> _TabSession | None:
         tab_id, raw_info = payload.get("tabId"), payload.get("targetInfo")
-        if type(tab_id) is not int or not isinstance(raw_info, dict):
+        if not _is_int(tab_id) or not isinstance(raw_info, dict):
             return None
         self._require_current()
         opener_id = payload.get("openerTabId")
-        opener = self._tab_sessions.get(opener_id) if isinstance(opener_id, int) else None
-        session = self._register_tab_session(tab_id, raw_info, opener_target_id=opener.target_id if opener else None)
+        opener = self._tab_sessions.get(opener_id) if _is_int(opener_id) else None
+        session = self._register_tab_session(tab_id, payload, opener_target_id=opener.target_id if opener else None)
         if announce or self._auto_attach:
             self._emit_attached(session)
         return session

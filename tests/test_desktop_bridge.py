@@ -2324,13 +2324,13 @@ async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # n
         monkeypatch.setattr(manager, "start", start)
         action, parameters = "start", {}
     else:
-        install_route = browser.install_page_route
+        install_route = browser._install_page_guards
 
         async def install(page: Page) -> None:
             await stall()
             await install_route(page)
 
-        monkeypatch.setattr(browser, "install_page_route", install)
+        monkeypatch.setattr(browser, "_install_page_guards", install)
         action, parameters = "open", {"targetUrl": "https://example.org/", "focus": True}
     _install_public_url_validator(monkeypatch)
     monkeypatch.setattr(extension, "start_relay", start_relay)

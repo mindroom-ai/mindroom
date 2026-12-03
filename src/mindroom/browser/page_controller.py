@@ -129,6 +129,7 @@ class BrowserTabRegistry:
     fallback_active_on_close: bool = True
     fallback_to_any_tab: bool = True
     retired_target_ids: set[str] = field(default_factory=set)
+    retire_on_page_close: bool = True
     _unbound_pages: dict[Page, BrowserTabState] = field(default_factory=dict, init=False)
 
     def observe_page(self, page: Page) -> None:
@@ -159,15 +160,16 @@ class BrowserTabRegistry:
             fallback_active_on_close=self.fallback_active_on_close,
             attach_dialog_handler=attach_dialog_handler,
             retired_target_ids=self.retired_target_ids,
+            retire_on_close=self.retire_on_page_close,
             target_id=target_id,
             observed=self._unbound_pages.get(page),
         )
         self._unbound_pages.pop(page, None)
         return registered_id
 
-    def remove(self, target_id: str) -> None:
-        """Remove one tab, retire its target ID, and clean up any staged upload directories."""
-        if target_id in self.tabs:
+    def remove(self, target_id: str, *, retire: bool = True) -> None:
+        """Remove one tab and optionally retire its ID, even if a close event already removed the page."""
+        if retire:
             self.retired_target_ids.add(target_id)
         remove_tab(self, target_id, fallback_active=self.fallback_active_on_close)
 
@@ -193,10 +195,10 @@ class BrowserTabRegistry:
             fallback_active_on_close=self.fallback_active_on_close,
         )
 
-    def clear(self) -> None:
+    def clear(self, *, retire: bool = True) -> None:
         """Remove all tabs and release all staged upload directories."""
         for target_id in tuple(self.tabs):
-            self.remove(target_id)
+            self.remove(target_id, retire=retire)
         self._unbound_pages.clear()
         self.active_target_id = None
 
@@ -271,7 +273,7 @@ def _next_target_id(existing: Mapping[str, object], retired: set[str] | None) ->
     return target_id
 
 
-def register_tab(
+def register_tab(  # noqa: C901 - one registry transition for passive and already-bound Pages
     state: TabRegistryState,
     page: Page,
     *,
@@ -279,6 +281,7 @@ def register_tab(
     fallback_active_on_close: bool = True,
     attach_dialog_handler: bool = True,
     retired_target_ids: set[str] | None = None,
+    retire_on_close: bool = True,
     target_id: str | None = None,
     observed: BrowserTabState | None = None,
 ) -> str:
@@ -308,7 +311,10 @@ def register_tab(
     page.on("pageerror", lambda error: record_page_error(tab, error))
 
     def on_close(_: object) -> None:
-        if retired_target_ids is not None:
+        # A delayed event from a previous transport must not remove a replacement Page.
+        if state.tabs.get(target_id) is not tab:
+            return
+        if retire_on_close and retired_target_ids is not None:
             retired_target_ids.add(target_id)
         remove_tab(state, target_id, fallback_active=fallback_active_on_close)
 

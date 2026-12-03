@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import re
@@ -11,7 +12,7 @@ import stat
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
 from urllib.parse import urlsplit
 
@@ -19,11 +20,13 @@ import httpx
 import pytest
 from PIL import Image
 
+from mindroom.browser.page_controller import BrowserTabRegistry
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub, ExtensionPeer, ExtensionRPCError
 from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
+from mindroom.desktop.local_browser_extension import ExtensionBrowserController
 from tests.desktop_extension_sim import (
     SimulatedChromeExtension,
     extension_e2e_harness,
@@ -42,6 +45,8 @@ from tests.test_desktop_local_browser import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from playwright.async_api import Page
 
 _FIXTURE_HTML = """<!doctype html>
 <html>
@@ -294,6 +299,187 @@ async def test_extension_e2e_dialog_protection_oopif_child_sessions_and_private_
 
 
 @pytest.mark.asyncio
+async def test_extension_e2e_restores_owned_tab_guards_after_driver_restart(tmp_path: Path) -> None:
+    """Reattaching the same agent-created tab restores ownership and both network guards."""
+    server_hits: list[bytes] = []
+    server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    probe_url = f"http://127.0.0.1:{port}/probe"
+    try:
+        async with extension_e2e_harness(tmp_path, allow_private_networks=False) as (_hub, _sim, provider):
+            assert provider.capabilities()["allow_loopback"] is False
+            started = await provider.execute("start", {})
+            user_id = started.payload["tabs"][0]["targetId"]
+            await provider.execute("snapshot", {"targetId": user_id})
+            assert await _probe_page_fetch(provider.registry.tabs[user_id].page, probe_url) == "ok:200:ok"
+            server_hits.clear()
+
+            # Creates a real agent-owned tab through tabs.create; leave it blank under the strict URL policy.
+            opened = await provider.open_tab(focus=True)
+            page, target_id = opened.page, opened.target_id
+            tabs = (await provider.execute("tabs", {})).payload["tabs"]
+            assert next(tab for tab in tabs if tab["targetId"] == target_id)["owned"] is True
+            assert (await _probe_page_fetch(page, probe_url)).startswith("blocked:")
+            assert server_hits == []
+
+            assert provider._playwright is not None
+            await provider._playwright.stop()
+            await wait_for_condition(lambda: not provider.running)
+            assert not provider.owned_pages
+
+            probe = await provider.execute(
+                "act",
+                {
+                    "targetId": target_id,
+                    "request": {
+                        "kind": "evaluate",
+                        "fn": f"() => fetch({json.dumps(probe_url)}).then(() => 'reachable', () => 'blocked')",
+                    },
+                },
+            )
+            assert probe.payload["result"] == "blocked"
+            snapshot = await provider.execute("snapshot", {"targetId": target_id})
+            assert snapshot.payload["targetId"] == target_id
+            tab = provider.registry.tabs[target_id]
+            assert tab.page is not page
+            assert tab.page in provider.owned_pages
+            assert tab.owns_tab is True
+            assert await _probe_page_websocket(tab.page, f"ws://127.0.0.1:{port}/ws") == {
+                "event": "close",
+                "code": 1008,
+                "reason": "Destination blocked",
+            }
+            assert server_hits == []
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_page_guard_callers_share_inflight_installation(tmp_path: Path) -> None:
+    """Wait for both guards and finish installing them even if one caller is cancelled."""
+    installing, waiting, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def install_websocket_route(*_args: object) -> None:
+        installing.set()
+        await release.wait()
+
+    route, route_websocket = AsyncMock(), AsyncMock(side_effect=install_websocket_route)
+    page = cast("Page", Mock(route=route, route_web_socket=route_websocket))
+    provider = LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path)
+
+    async def join_installation() -> None:
+        waiting.set()
+        await provider.install_page_route(page)
+
+    try:
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(provider.install_page_route(page))
+            await installing.wait()
+            second = tasks.create_task(join_installation())
+            await waiting.wait()
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert not second.done()
+            release.set()
+    finally:
+        release.set()
+        await provider.close()
+
+    route.assert_awaited_once()
+    route_websocket.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_extension_e2e_guards_new_agent_popup_without_targeting_it(tmp_path: Path) -> None:
+    """A v1.2 popup attach installs both network guards without a browser action targeting the popup."""
+    server_hits: list[bytes] = []
+    server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    base_url = f"http://127.0.0.1:{port}"
+    async with server, extension_e2e_harness(tmp_path, allow_private_networks=False) as (_hub, sim, provider):
+        await provider.execute("start", {})
+        context = await provider.primary_context()
+        opener = await context.new_page()
+        [opener_tab_id] = sim.attached_tab_ids
+        popup_url = f"{base_url}/popup"
+        async with context.expect_page() as popup_info:
+            await opener.evaluate("url => { window.open(url); }", popup_url)
+            await sim.attach_agent_popup(opener_tab_id, popup_url)
+        popup = await popup_info.value
+        assert await popup.opener() is opener
+        await wait_for_condition(lambda: popup in provider.owned_pages)
+        await wait_for_condition(lambda: not provider._background_tasks)
+
+        # Probe from the page, bypassing action dispatch; same-origin requests isolate the MindRoom guards.
+        assert (await _probe_page_fetch(popup, f"{base_url}/probe")).startswith("blocked:")
+        assert await _probe_page_websocket(popup, f"ws://127.0.0.1:{port}/ws") == {
+            "event": "close",
+            "code": 1008,
+            "reason": "Destination blocked",
+        }
+        assert not any(b" /probe " in hit or b" /ws " in hit for hit in server_hits)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("include_ownership", "expected_lists"), [(True, 0), (False, 1)], ids=["v1.2.0", "v1.1.0"])
+async def test_extension_e2e_guards_popup_reattach_before_listing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    include_ownership: bool,
+    expected_lists: int,
+) -> None:
+    """The first action on a popup-reattached agent tab is guarded even without a prior listing."""
+    server_hits: list[bytes] = []
+    server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
+    async with server, extension_e2e_harness(tmp_path, allow_private_networks=False) as (_hub, sim, provider):
+        # Keep the opened pages blank without depending on an external site for navigation.
+        monkeypatch.setattr(provider, "validate_url", AsyncMock(return_value="about:blank"))
+        opened = await provider.execute("open", {"targetUrl": "about:blank"})
+        target_id = str(opened.payload["targetId"])
+        assert provider._extension is not None
+        assert provider._extension.is_target_owned(target_id)
+        [chrome_tab_id] = sim.attached_tab_ids
+
+        assert provider._playwright is not None
+        await provider._playwright.stop()
+        await wait_for_condition(lambda: not provider.running)
+
+        second = await provider.execute("open", {"targetUrl": "about:blank"})
+        assert second.payload["targetId"] != target_id
+        await provider.execute("snapshot", {"targetId": second.payload["targetId"]})
+        assert chrome_tab_id not in sim.attached_tab_ids
+        # Make the probe same-origin so Chromium's own checks cannot mask a missing MindRoom guard.
+        base_url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        await sim.navigate_as_user(chrome_tab_id, f"{base_url}/")
+        await sim.trigger_user_attach_tab(chrome_tab_id, include_ownership=include_ownership)
+        await wait_for_condition(
+            lambda: (
+                target_id in provider.registry.tabs and provider.registry.tabs[target_id].page.url == f"{base_url}/"
+            ),
+        )
+        assert sim.list_tabs_calls == 0
+
+        result = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {
+                    "kind": "evaluate",
+                    "fn": "() => fetch('/probe').then(() => 'reachable', () => 'blocked')",
+                },
+            },
+        )
+        assert result.payload["result"] == "blocked"
+        assert not any(b" /probe " in hit for hit in server_hits)
+        assert (await provider.execute("snapshot", {"targetId": target_id})).payload["targetId"] == target_id
+        assert provider.registry.tabs[target_id].owns_tab
+        assert sim.list_tabs_calls == expected_lists
+
+
+@pytest.mark.asyncio
 async def test_extension_relay_security_user_attach_id_reuse_and_peer_disconnect(tmp_path: Path) -> None:
     """Relay rejects Origin/wrong-token/json-version/concurrent-WS, preserves ID on user attach, and recovers after peer disconnect."""
     runner, http_port = await start_fixture_http_server(
@@ -329,7 +515,13 @@ async def test_extension_relay_security_user_attach_id_reuse_and_peer_disconnect
             tabs_after = (await provider.execute("tabs", {})).payload["tabs"]
             assert next(t for t in tabs_after if t["targetId"] == pre_id)["attached"] is True
 
-            # 3. Mid-session peer disconnect cleanly tears down and reports reconnectable error; reconnecting recovers.
+            # 3. A dead Playwright driver must not require the caller to rediscover targets.
+            assert provider._playwright is not None
+            await provider._playwright.stop()
+            await wait_for_condition(lambda: not provider.running)
+            assert (await provider.execute("snapshot", {"targetId": pre_id})).payload["targetId"] == pre_id
+
+            # 4. The same target also works after an EOF and replacement hello from the same browser.
             await sim.disconnect_uds()
             await wait_for_condition(lambda: not provider.running)
             with pytest.raises(PlaywrightBrowserError, match="not connected"):
@@ -337,9 +529,7 @@ async def test_extension_relay_security_user_attach_id_reuse_and_peer_disconnect
 
             await sim.connect_uds()
             await wait_for_condition(lambda: hub.active_peer is not None)
-            recovered = await provider.execute("tabs", {})
-            assert recovered.payload["running"] is True
-            assert any("/page" in t["url"] for t in recovered.payload["tabs"])
+            assert (await provider.execute("snapshot", {"targetId": pre_id})).payload["targetId"] == pre_id
     finally:
         await runner.cleanup()
 
@@ -399,9 +589,11 @@ async def test_extension_e2e_active_peer_switching_and_failover_across_two_brows
 
             # 3. Subsequent tabs/actions seamlessly target Browser B without touching Browser A.
             tabs_b = (await provider.execute("tabs", {})).payload["tabs"]
-            assert any("/browser-b" in t["url"] for t in tabs_b)
             assert not any("/browser-a" in t["url"] for t in tabs_b)
             tab_b = next(t for t in tabs_b if "/browser-b" in t["url"])
+            assert tab_b["targetId"] != tab_a["targetId"]
+            with pytest.raises(PlaywrightBrowserError, match="not found or is already closed"):
+                await provider.execute("snapshot", {"targetId": tab_a["targetId"]})
             eval_b = await provider.execute(
                 "act",
                 {"targetId": tab_b["targetId"], "request": {"kind": "evaluate", "fn": "() => document.title"}},
@@ -414,7 +606,7 @@ async def test_extension_e2e_active_peer_switching_and_failover_across_two_brows
             await wait_for_condition(lambda: hub.active_peer is not None and hub.active_peer.browser_name == "Chrome")
             await wait_for_condition(lambda: not provider.running)
             tabs_failover = (await provider.execute("tabs", {})).payload["tabs"]
-            assert any("/browser-a" in t["url"] for t in tabs_failover)
+            assert next(t for t in tabs_failover if "/browser-a" in t["url"])["targetId"] == tab_a["targetId"]
         finally:
             await provider.close()
             await sim_b.stop()
@@ -434,16 +626,30 @@ async def test_extension_binds_pages_by_current_cdp_identity() -> None:
     from mindroom.browser import page_controller as pc  # noqa: PLC0415
     from mindroom.desktop.local_browser_extension import ExtensionBrowserController  # noqa: PLC0415
 
-    registry = pc.BrowserTabRegistry(fallback_active_on_close=False, fallback_to_any_tab=False)
+    registry = pc.BrowserTabRegistry(
+        fallback_active_on_close=False,
+        fallback_to_any_tab=False,
+        retire_on_page_close=False,
+    )
     controller = ExtensionBrowserController(registry)
     relay, peer, first, _ = _make_fake_relay_with_announced_tab()
-    second = relay._register_tab_session(8, {"targetId": "t-8"})
-    popup = relay._register_tab_session(9, {"targetId": "t-9"}, opener_target_id="t-7")
+    second = relay._register_tab_session(8, {"targetInfo": {"targetId": "t-8"}, "agentCreated": False})
+    popup = relay._register_tab_session(
+        9,
+        {"targetInfo": {"targetId": "t-9"}, "agentCreated": True},
+        opener_target_id="t-7",
+    )
     for session in (first, second, popup):
         relay._emit_attached(session)
     controller.relay = relay
-    relay.list_tabs = AsyncMock(return_value=[{"tabId": n, "attachable": True} for n in (7, 8)])
-    first_id, second_id = [tab["targetId"] for tab in await controller.list_tabs()]
+    relay.list_tabs = AsyncMock(return_value=[{"tabId": n, "attachable": True} for n in (7, 8, 10)])
+    first_id, second_id, removed_id = [tab["targetId"] for tab in await controller.list_tabs()]
+    removed = relay._register_tab_session(10, {"targetInfo": {"targetId": "t-10"}, "agentCreated": True})
+    relay._emit_attached(removed)
+    relay._on_tab_removed = lambda tab: controller._drop_tab(relay, tab)
+    relay._on_tab_detached = lambda tab, _reason: controller._drop_tab(relay, tab, retire=False)
+    relay._on_peer_event(peer, "chrome.tabs.onRemoved", [10])
+    assert removed_id in registry.retired_target_ids
 
     def page_for(session: Any) -> Any:  # noqa: ANN401
         cdp = SimpleNamespace(
@@ -451,13 +657,17 @@ async def test_extension_binds_pages_by_current_cdp_identity() -> None:
             detach=AsyncMock(),
         )
         page = _FakePage()
-        page.context = SimpleNamespace(new_cdp_session=AsyncMock(return_value=cdp))
+        page.context = SimpleNamespace(new_cdp_session=AsyncMock(return_value=cdp), pages=[page])
         return page
 
     first_page, second_page, popup_page = map(page_for, (first, second, popup))
+    assert await controller.bind_new_page(page_for(removed), relay) is None
     assert await controller.bind_new_page(second_page, relay) == second_id
+    assert controller.has_known_ownership(second_id)
+    assert not controller.is_target_owned(second_id)
     popup_id = await controller.bind_new_page(popup_page, relay)
     assert popup_id not in {None, first_id, second_id}
+    assert registry.tabs[popup_id].owns_tab
     assert await controller.bind_new_page(first_page, relay) == first_id
     first_page.url = "https://example.org/reloaded"
     assert await controller.bind_new_page(first_page, relay) == first_id
@@ -466,8 +676,13 @@ async def test_extension_binds_pages_by_current_cdp_identity() -> None:
     assert registry.active_target_id is None
 
     relay._on_peer_event(peer, "chrome.debugger.onDetach", [{"tabId": 7}, "detached"])
-    relay._register_tab_session(7, {"targetId": "t-7"})
+    successor = relay._register_tab_session(7, {"targetInfo": {"targetId": "t-7"}, "agentCreated": False})
+    relay._emit_attached(successor)
     assert await controller.bind_new_page(first_page, relay) is None
+    successor_page = page_for(successor)
+    assert await controller.bind_new_page(successor_page, relay) == first_id
+    await first_page.close()
+    assert registry.tabs[first_id].page is successor_page
     controller.reset_session_state()
     assert await controller.bind_new_page(page_for(second), relay) is None
 
@@ -497,6 +712,7 @@ def _make_fake_relay_with_announced_tab() -> tuple[Any, Any, Any, list[tuple[str
         peer_id = "peer-1"
         user_agent = "Mozilla/5.0 Chrome/135.0.0.0"
         connected = True
+        instance_id = "chrome-1"
         relay_retirement = asyncio.Lock()
 
         async def request(
@@ -528,7 +744,7 @@ def _make_fake_relay_with_announced_tab() -> tuple[Any, Any, Any, list[tuple[str
     relay = ExtensionCDPRelay(SimpleNamespace(), peer)  # type: ignore[arg-type]
     session = relay._register_tab_session(
         7,
-        {"targetId": "t-7", "type": "page", "title": "Tab 7", "url": "https://a.test"},
+        {"targetInfo": {"targetId": "t-7", "type": "page", "title": "Tab 7", "url": "https://a.test"}},
     )
     return relay, peer, session, rpc_calls
 
@@ -861,23 +1077,25 @@ vm.runInNewContext(src + "\n;globalThis.__handleRpc = handleRpc;", sandbox);
 
 _BG_CREATE_ENV_JS = r"""
 const fs = require("fs"), vm = require("vm");
+const assert = require("node:assert/strict");
 
-function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}, groupFailModes = [], sharedTabs, sharedGroups, sessionStore, onWindowsGet } = {}) {
+function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}, groupFailModes = [], sharedTabs, sharedGroups, sessionStore, localStore, onWindowsGet, failLocalRemove = false } = {}) {
   const tabs = sharedTabs || new Map([[1, { id: 1, windowId: 1, active: true, url: "https://user.example", title: "User Tab" }]]);
   let nextTabId = Math.max(9, ...tabs.keys()) + 1;
   const groups = sharedGroups || new Map(existingGroups.map((g) => [g.id, { ...g }]));
   let nextGroupId = Math.max(99, ...groups.keys()) + 1;
   const listeners = { created: [], updated: [], removed: [], groupRemoved: [], msg: [], portMsg: [], portDisc: [] };
-  const calls = { group: [], ungroup: [], groupUpdate: [], groupQuery: [], remove: [], detach: [], storageGet: [], storageSet: [] };
+  const calls = { group: [], ungroup: [], groupUpdate: [], groupQuery: [], remove: [], attach: [], detach: [],
+    storageGet: [], storageSet: [], frames: [], badges: [], reload: 0 };
   const makeEv = (bucket) => ({ addListener: (fn) => bucket.push(fn) });
   const noop = () => {};
-  const port = { onMessage: makeEv(listeners.portMsg), onDisconnect: makeEv(listeners.portDisc), postMessage: noop };
+  const port = { onMessage: makeEv(listeners.portMsg), onDisconnect: makeEv(listeners.portDisc), postMessage: (m) => calls.frames.push(m) };
 
   const chrome = {
-    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+    action: { setBadgeText: async ({ text }) => calls.badges.push(text), setBadgeBackgroundColor: async () => {} },
     alarms: { create: async () => {}, onAlarm: { addListener: noop } },
     debugger: {
-      attach: async () => {},
+      attach: async (d) => calls.attach.push(d.tabId),
       detach: async (d) => { calls.detach.push(d.tabId); },
       sendCommand: async (d, m) => (m === "Target.getTargetInfo" ? { targetInfo: { targetId: "t-" + d.tabId, type: "page" } } : {}),
       onEvent: { addListener: noop }, onDetach: { addListener: noop },
@@ -897,25 +1115,30 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
     },
     windows: { get: async (id) => { if (onWindowsGet) await onWindowsGet(id); return { id, type: windowTypes[id] || "normal" }; }, update: async () => {} },
     runtime: {
-      getManifest: () => ({ version: "1.1.0" }),
+      getManifest: () => ({ version: "1.1" }),
+      reload: () => { calls.reload++; sessionStore?.clear(); },
       connectNative: () => port,
       onMessage: makeEv(listeners.msg), onStartup: { addListener: noop }, onInstalled: { addListener: noop },
     },
   };
-  if (sessionStore) {
-    chrome.storage = {
-      session: {
-        get: async (key) => {
-          calls.storageGet.push(key);
-          return typeof key === "string" && sessionStore.has(key) ? { [key]: JSON.parse(sessionStore.get(key)) } : {};
-        },
-        set: async (items) => {
-          calls.storageSet.push(items);
-          for (const [k, v] of Object.entries(items)) sessionStore.set(k, JSON.stringify(v));
-        },
+  function storageArea(store, record = false) {
+    return store && {
+      get: async (keys) => {
+        if (record) calls.storageGet.push(keys);
+        return Object.fromEntries(keys.filter((key) => store.has(key)).map((key) => [key, JSON.parse(store.get(key))]));
+      },
+      set: async (items) => {
+        if (record) calls.storageSet.push(items);
+        await Promise.resolve();
+        for (const [k, v] of Object.entries(items)) store.set(k, JSON.stringify(v));
+      },
+      remove: async (key) => {
+        if (store === localStore && failLocalRemove) throw new Error("local remove failed");
+        store.delete(key);
       },
     };
   }
+  chrome.storage = { session: storageArea(sessionStore, true), local: storageArea(localStore) };
   if (withTabGroups) {
     chrome.tabs.group = async (opts) => {
       calls.group.push(opts);
@@ -1002,9 +1225,11 @@ _BG_TAB_GROUPS_HARNESS = (
     + r"""
 (async () => {
   const e1 = createEnv({
+    localStore: new Map(),
     windowTypes: { 1: "normal", 2: "popup" },
     groupFailModes: ["Tabs cannot be edited right now (user may be dragging a tab)."],
   });
+  await e1.api.handleIncomingMessage({ t: "relay_status", connected: true });
   await e1.api.handleRpc("tabs.attach", { tabId: 1 });
   await e1.popupMsg({ action: "detachTab", tabId: 1 });
   await e1.popupMsg({ action: "attachActiveTab" });
@@ -1097,26 +1322,34 @@ _BG_TAB_GROUPS_HARNESS = (
     return el;
   };
   const domIds = {};
-  for (const id of ["status-pill", "browser-label", "version-label", "error-banner", "attach-btn", "pause-btn", "activate-btn", "attached-count", "close-agent-tabs-btn", "detach-all-btn", "attached-list", "empty-tabs"]) {
+  for (const id of ["status-pill", "browser-label", "version-label", "error-banner", "update-banner", "update-text", "reload-btn", "attach-btn", "pause-btn", "activate-btn", "attached-count", "close-agent-tabs-btn", "detach-all-btn", "attached-list", "empty-tabs"]) {
     domIds[id] = makeEl();
   }
   const popupSent = [];
+  let popupListener;
+  let current = false;
+  let attached = false;
   const popupSandbox = {
     document: { getElementById: (id) => domIds[id], createElement: (tag) => makeEl(tag) },
     chrome: {
       runtime: {
+        getManifest: () => ({ version: "1.1" }),
+        onMessage: { addListener: (fn) => { popupListener = fn; } },
         sendMessage: async (msg) => {
           popupSent.push(msg);
+          if (msg.action === "togglePause") throw new Error("Connection lost.");
+          if (msg.action === "reloadExtension") await e1.popupMsg(msg);
           return {
             ok: true,
             status: {
-              connected: true, relayConnected: true, paused: false, browserName: "Chrome", extensionVersion: "1.1.0",
+              connected: true, relayConnected: true, paused: false, browserName: "Chrome",
+              outdated: !current, bundledExtensionVersion: "1.2.0", isActivePeer: !current,
               agentCreatedCount: msg.action === "closeAgentTabs" ? 0 : 1,
               attachedTabs: [
                 { tabId: 1, title: "User", url: "https://u.test", agentCreated: false, attachable: true, attached: true },
                 { tabId: 2, title: "Agent", url: "https://a.test", agentCreated: true, attachable: true, attached: true },
               ],
-              activeTab: null,
+              activeTab: { attached, attachable: current },
             },
           };
         },
@@ -1124,7 +1357,15 @@ _BG_TAB_GROUPS_HARNESS = (
     },
   };
   vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), popupSandbox);
+  assert.equal(domIds["version-label"].textContent, "v1.1");
   await new Promise((r) => setImmediate(r));
+  assert.equal(domIds["version-label"].textContent, "v1.1");
+  assert(!domIds["update-banner"].classList.contains("hidden"));
+  assert.equal(domIds["update-text"].textContent, "Extension v1.2.0 available");
+  assert.equal(domIds["activate-btn"].textContent, "Active Browser");
+  assert(domIds["activate-btn"].disabled);
+  assert.equal(domIds["attach-btn"].textContent, "Restricted Page");
+  assert(domIds["attach-btn"].disabled);
   const renderedItems = domIds["attached-list"].children.map((li) => ({
     texts: li.children.flatMap((c) => c.children.map((n) => n.textContent)),
     buttons: li.children[1].children.map((b) => b.textContent),
@@ -1132,6 +1373,19 @@ _BG_TAB_GROUPS_HARNESS = (
   domIds["attached-list"].children[1].children[1].children[0].listeners.click[0]();
   domIds["close-agent-tabs-btn"].listeners.click[0]();
   await new Promise((r) => setImmediate(r));
+  const closeAgentHidden = domIds["close-agent-tabs-btn"].classList.contains("hidden");
+  await domIds["reload-btn"].listeners.click[0]();
+  assert.equal(e1.calls.reload, 1);
+  current = attached = true;
+  popupListener({ t: "hubInfoChanged" });
+  await new Promise((r) => setImmediate(r));
+  assert(domIds["update-banner"].classList.contains("hidden"));
+  assert.equal(domIds["activate-btn"].textContent, "Use This Browser");
+  assert(!domIds["activate-btn"].disabled);
+  assert.equal(domIds["attach-btn"].textContent, "Active Tab Attached");
+  await domIds["pause-btn"].listeners.click[0]();
+  assert.equal(domIds["error-banner"].textContent, "Connection lost.");
+  assert(!domIds["error-banner"].classList.contains("hidden"));
 
   console.log(JSON.stringify({
     userAttachedGroupCalls,
@@ -1154,7 +1408,7 @@ _BG_TAB_GROUPS_HARNESS = (
     reusedUpdates: e2.calls.groupUpdate,
     arcTabStillOpen: e3.tabs.has(arcTab.tabId) && e3.api.userKeptTabs.has(arcTab.tabId),
     renderedItems,
-    closeAgentHiddenAfterClick: domIds["close-agent-tabs-btn"].classList.contains("hidden"),
+    closeAgentHiddenAfterClick: closeAgentHidden,
     popupSent,
   }));
 })();
@@ -1256,8 +1510,10 @@ _BG_SW_RESTART_HARNESS = (
   const tStale = await sw1.api.handleRpc("tabs.create", { url: "https://stale.example" });
   await sw1.popupMsg({ action: "keepTab", tabId: tKept.tabId });
   sharedTabs.delete(tStale.tabId);
+  await sw1.popupMsg({ action: "togglePause" });
 
   const sw2 = createEnv({ sharedTabs, sharedGroups, sessionStore });
+  await sw2.api.handleIncomingMessage({ t: "relay_status", connected: true });
   const [listAfterRestart, statusAfterRestart] = await Promise.all([
     sw2.api.handleRpc("tabs.list", {}),
     sw2.popupMsg({ action: "getStatus" }),
@@ -1265,6 +1521,15 @@ _BG_SW_RESTART_HARNESS = (
   const groupRestored = sw2.api.agentTabGroupIds.get(tAgent.tabId);
   const keptRestored = sw2.api.userKeptTabs.has(tKept.tabId);
   const persistedAfterPrune = JSON.parse(sessionStore.get("mindroomTabOwnership"));
+  assert.equal(statusAfterRestart.status.paused, true);
+  assert.equal(sw2.calls.frames.filter((m) => m.t === "hello").at(-1).paused, true);
+  const instanceId = sw1.calls.frames.find((m) => m.t === "hello").instanceId;
+  assert.equal(sw2.calls.frames.find((m) => m.t === "hello").instanceId, instanceId);
+  assert.equal(JSON.parse(sessionStore.get("mindroomInstanceId")), instanceId);
+  assert.equal(sw2.calls.badges.at(-1), "II");
+  assert.deepEqual(JSON.parse(JSON.stringify(sw2.calls.storageGet)), [["mindroomTabOwnership", "mindroomInstanceId", "mindroomPaused"]]);
+  await sw2.popupMsg({ action: "togglePause" });
+  assert.equal(sessionStore.get("mindroomPaused"), "false");
 
   await sw2.api.handleRpc("tabs.detachAll", { closeAgentTabs: true });
   const survivingAfterClose = Array.from(sharedTabs.keys()).sort((a, b) => a - b);
@@ -1376,6 +1641,9 @@ async def test_extension_background_and_popup_tab_groups_ownership_and_cleanup()
         {"action": "getStatus"},
         {"action": "keepTab", "tabId": 2},
         {"action": "closeAgentTabs"},
+        {"action": "reloadExtension"},
+        {"action": "getStatus"},
+        {"action": "togglePause"},
     ]
 
 
@@ -1427,6 +1695,183 @@ async def test_extension_service_worker_restart_preserves_tab_ownership() -> Non
     assert out["dragTabSurvivedClose"] is True
     assert out["concurrentKeepGroupCalls"] == 0
     assert out["concurrentKeepPromoted"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_local_remove", [False, True], ids=["handoff-removed", "handoff-remove-failed"])
+async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(*, fail_local_remove: bool) -> None:
+    """Reload restores the handoff, but a worker restart preserves subsequent ownership changes."""
+    await _run_extension_js_harness(
+        _BG_CREATE_ENV_JS
+        + f"const failLocalRemove = {json.dumps(fail_local_remove)};\n"
+        + r"""
+(async () => {
+  const sessionStore = new Map(), localStore = new Map();
+  const first = createEnv({ sessionStore, localStore });
+  const agent = await first.api.handleRpc("tabs.create", { url: "https://agent.example" });
+  const kept = await first.api.handleRpc("tabs.create", { url: "https://kept.example" });
+  const stale = await first.api.handleRpc("tabs.create", { url: "https://stale.example" });
+  const keptAfterReload = await first.api.handleRpc("tabs.create", { url: "https://kept-after-reload.example" });
+  await first.popupMsg({ action: "keepTab", tabId: kept.tabId });
+  const groupId = first.api.agentTabGroupIds.get(agent.tabId);
+  const instanceId = first.calls.frames.find((m) => m.t === "hello").instanceId;
+  assert((await first.popupMsg({ action: "togglePause" })).status.paused);
+  assert((await first.popupMsg({ action: "reloadExtension" })).ok);
+  assert.equal(first.calls.reload, 1);
+  assert.equal(sessionStore.size, 0);
+  first.tabs.delete(stale.tabId);
+
+  const second = createEnv({ sessionStore, localStore, sharedTabs: first.tabs, sharedGroups: first.groups, failLocalRemove });
+  await second.api.handleIncomingMessage({ t: "relay_status", connected: true });
+  assert.equal(second.calls.frames.find((m) => m.t === "hello").instanceId, instanceId);
+  assert.equal(JSON.parse(sessionStore.get("mindroomInstanceId")), instanceId);
+  assert((await second.popupMsg({ action: "getStatus" })).status.paused);
+  await assert.rejects(second.api.handleRpc("tabs.attach", { tabId: agent.tabId }), /paused/);
+  assert.deepEqual(JSON.parse(sessionStore.get("mindroomTabOwnership")), {
+    agentCreatedTabs: [agent.tabId, keptAfterReload.tabId],
+    userKeptTabs: [kept.tabId], agentTabGroupIds: [[agent.tabId, groupId], [keptAfterReload.tabId, groupId]],
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(second.calls.storageGet)), [["mindroomTabOwnership", "mindroomInstanceId"]]);
+  assert((await second.popupMsg({ action: "keepTab", tabId: keptAfterReload.tabId })).ok);
+  assert.equal(localStore.has("mindroomReloadHandoff"), failLocalRemove);
+
+  const third = createEnv({ sessionStore, localStore, sharedTabs: second.tabs, sharedGroups: second.groups });
+  assert((await third.popupMsg({ action: "closeAgentTabs" })).ok);
+  assert(!third.tabs.has(agent.tabId));
+  assert(third.tabs.has(kept.tabId));
+  assert(third.tabs.has(keptAfterReload.tabId));
+  assert(!localStore.has("mindroomReloadHandoff"));
+  console.log("{}");
+})();
+""",
+    )
+
+
+@pytest.mark.asyncio
+async def test_extension_uses_hub_info_and_coalesces_debugger_attach() -> None:
+    """Popup status follows hub connectivity; RPC and popup attach share one debugger operation."""
+    await _run_extension_js_harness(
+        _BG_CREATE_ENV_JS
+        + r"""
+(async () => {
+  const e = createEnv();
+  for (const action of ["attachActiveTab", "activatePeer"]) {
+    const failed = await e.popupMsg({ action });
+    assert(!failed.ok);
+    assert.equal(failed.error, "MindRoom Desktop is not connected.");
+  }
+  await e.api.handleIncomingMessage({ t: "relay_status", connected: true });
+  for (const outdated of [false, true]) {
+    await e.api.handleIncomingMessage({ t: "hub_info", bundledExtensionVersion: "1.2.0", activePeer: true, outdated });
+    const { status } = await e.popupMsg({ action: "getStatus" });
+    assert.equal(status.outdated, outdated);
+    assert.equal(status.isActivePeer, true);
+    assert.equal(status.bundledExtensionVersion, "1.2.0");
+  }
+  await assert.rejects(e.api.handleRpc("tabs.create", { url: "chrome://settings" }), /restricted browser URL/);
+  assert.equal(e.tabs.size, 1);
+  const [rpc, popup] = await Promise.all([
+    e.api.handleRpc("tabs.attach", { tabId: 1 }), e.popupMsg({ action: "attachActiveTab" }),
+  ]);
+  assert.equal(rpc.targetInfo.targetId, "t-1");
+  assert.equal(rpc.agentCreated, false);
+  assert(popup.ok && popup.status.activeTab.attached);
+  assert.deepEqual(e.calls.attach, [1]);
+  assert.deepEqual(e.calls.detach, []);
+  const agent = await e.api.handleRpc("tabs.create", { active: true });
+  e.tabs.get(1).active = false;
+  assert.equal((await e.api.handleRpc("tabs.attach", { tabId: agent.tabId })).agentCreated, true);
+  assert((await e.popupMsg({ action: "attachActiveTab" })).ok);
+  assert.equal(e.calls.frames.findLast((m) => m.method === "extension.userAttachTab").params[0].agentCreated, true);
+  const child = { id: 30, windowId: 1, openerTabId: agent.tabId, url: "https://child.example" };
+  e.tabs.set(child.id, child);
+  e.listeners.created.forEach((fn) => fn(child));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(e.calls.frames.find((m) => m.method === "chrome.tabs.onPopupAttached").params[0].agentCreated, true);
+  await e.api.handleIncomingMessage({ t: "relay_status", connected: false });
+  const checkReset = async () => {
+    const { status } = await e.popupMsg({ action: "getStatus" });
+    assert(!status.relayConnected && !status.isActivePeer && !status.outdated);
+    assert.equal(status.bundledExtensionVersion, null);
+  };
+  await checkReset();
+  await e.api.handleIncomingMessage({ t: "relay_status", connected: true });
+  await e.api.handleIncomingMessage({ t: "hub_info", bundledExtensionVersion: "1.2.0", activePeer: true, outdated: true });
+  e.listeners.portDisc[0]();
+  await checkReset();
+  console.log("{}");
+})();
+""",
+    )
+
+
+@pytest.mark.asyncio
+async def test_relay_ignores_boolean_tab_ids() -> None:
+    """Boolean wire values must not alias real Chrome tab IDs 0 and 1."""
+    relay, peer, _, _ = _make_fake_relay_with_announced_tab()
+    tab = relay._register_tab_session(1, {"targetInfo": {"targetId": "one"}})
+    tab.announced = True
+    relay._on_peer_event(peer, "chrome.debugger.onEvent", [{"tabId": True}, "Page.loadEventFired", {}])
+    relay._on_peer_event(peer, "chrome.debugger.onDetach", [{"tabId": True}])
+    relay._on_peer_event(peer, "chrome.tabs.onRemoved", [True])
+    relay._attach_from_payload({"tabId": False, "targetInfo": {"targetId": "invalid"}})
+    assert relay._tab_sessions[1] is tab
+    assert 0 not in relay._tab_sessions
+    assert not relay._pending_events
+
+
+@pytest.mark.asyncio
+async def test_extension_target_id_recovers_from_catalogue_and_is_retired_on_removal() -> None:
+    """The first targeted action can rediscover a stable ID, but catalogue ownership does not bind a Page."""
+    registry = BrowserTabRegistry(retire_on_page_close=False)
+    controller = ExtensionBrowserController(registry)
+    relay = AsyncMock(spec=ExtensionCDPRelay)
+    relay.peer = Mock(instance_id="chrome-1", connected=True)
+    controller.relay = cast("ExtensionCDPRelay", relay)
+    relay.list_tabs.return_value = [
+        {"tabId": 7, "attachable": True, "active": False, "agentCreated": True},
+        {"tabId": 8, "attachable": True, "active": True},
+    ]
+    expected = hashlib.sha256(b"chrome-1:7").hexdigest()[:12]
+    page = _FakePage()
+    cdp = AsyncMock()
+    cdp.send.return_value = {"targetInfo": {"targetId": "page-proof"}}
+    page.context = Mock(new_cdp_session=AsyncMock(return_value=cdp))
+    relay.tab_for_page_identity.return_value = None
+    assert await controller.bind_new_page(page, relay) is None
+
+    async def attach(tab_id: int, *, before_send: Callable[[], None]) -> None:
+        before_send()
+        assert tab_id == 7
+        relay.tab_for_page_identity.return_value = 7
+        relay.tab_ownership.return_value = True
+        assert await controller.bind_new_page(page, relay) == expected
+
+    relay.attach_tab.side_effect = attach
+    await controller.ensure_target_attached(expected)
+    registry.active_target_id = expected
+    bound, unattached = await controller.list_tabs()
+    assert (bound["targetId"], bound["active"], bound["attached"], bound["owned"]) == (expected, False, True, True)
+    assert (unattached["active"], unattached["attached"]) == (True, False)
+    assert registry.active_target_id == expected
+    await controller.activate_tab(expected, page)
+    relay.activate_tab.assert_awaited_once()
+    assert relay.activate_tab.call_args.args == (7,)
+
+    # A Keep decision updates ownership without changing the address or Page proof.
+    relay.list_tabs.return_value[0]["agentCreated"] = False
+    assert not (await controller.list_tabs())[0]["owned"]
+    assert not registry.tabs[expected].owns_tab
+    controller._drop_tab(relay, 7, retire=False)
+    assert (await controller.list_tabs())[0]["targetId"] == expected
+    assert expected not in registry.retired_target_ids
+    controller._drop_tab(relay, 7)
+    assert expected in registry.retired_target_ids
+    replacement = (await controller.list_tabs())[0]["targetId"]
+    assert replacement != expected
+    relay.list_tabs.return_value = []
+    assert await controller.list_tabs() == []
+    assert replacement in registry.retired_target_ids
 
 
 @pytest.mark.asyncio
@@ -1501,26 +1946,34 @@ async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path
                 sim.tab_groups[sim.tab_group_id(temp_cid)]["color"],
             ) == ("MindRoom", "blue")
 
-            sim.simulate_tab_updated(kept_cid, group_id=-1)
-            by_id = {str(t["targetId"]): t for t in (await provider.execute("tabs", {})).payload["tabs"]}
-            assert kept_cid in sim.user_kept_tab_ids
-            assert (by_id[kept_id]["owned"], by_id[temp_id]["owned"]) == (False, True)
-
             await sim.disconnect_uds()
             await wait_for_condition(lambda: not provider.running)
             await sim.connect_uds()
             await wait_for_condition(lambda: hub.active_peer is not None)
-            assert any("/agent-temp" in str(t["url"]) for t in (await provider.execute("tabs", {})).payload["tabs"])
+            tabs = (await provider.execute("tabs", {})).payload["tabs"]
+            temp_tab = next(t for t in tabs if t["targetId"] == temp_id)
+            assert (temp_tab["owned"], temp_tab["attached"]) == (True, False)
+            await provider.execute("snapshot", {"targetId": user_id})
+            await provider.execute("snapshot", {"targetId": kept_id})
+
+            # The browser can promote a live agent tab without the provider listing tabs before stop.
+            sim.simulate_tab_updated(kept_cid, group_id=-1)
+            assert kept_cid in sim.user_kept_tab_ids
 
             await provider.execute("stop", {})
             assert sim.detach_all_close_flags[-1] is True
             await wait_for_condition(
                 lambda: not any("/agent-temp" in str(i.get("url")) for i in sim._target_infos.values()),
             )
-            await provider.execute("start", {})
-            stop_paths = {urlsplit(str(t["url"])).path for t in (await provider.execute("tabs", {})).payload["tabs"]}
-            assert {"/user", "/agent-kept"} <= stop_paths
-            assert "/agent-temp" not in stop_paths
+            assert temp_id in provider.registry.retired_target_ids
+            assert not {user_id, kept_id} & provider.registry.retired_target_ids
+            started = await provider.execute("start", {})
+            by_id = {str(t["targetId"]): t for t in started.payload["tabs"]}
+            assert (by_id[user_id]["owned"], by_id[kept_id]["owned"]) == (False, False)
+            for target_id in (user_id, kept_id):
+                assert (await provider.execute("snapshot", {"targetId": target_id})).payload["targetId"] == target_id
+            with pytest.raises(PlaywrightBrowserError, match="not found or is already closed"):
+                await provider.execute("snapshot", {"targetId": temp_id})
 
             await provider.execute("open", {"targetUrl": f"{base}/agent-teardown"})
             await provider.close()

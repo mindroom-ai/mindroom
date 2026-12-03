@@ -4,17 +4,15 @@ from __future__ import annotations
 
 import json
 import queue
+import select
 import socket
-import struct
 import sys
 import threading
 from contextlib import suppress
 from typing import TYPE_CHECKING, BinaryIO
 
 from mindroom.desktop.native_messaging_framing import (
-    MAX_FRAME_BYTES,
     encode_chunked_frames,
-    read_exact,
     read_frame,
     resolve_browser_relay_socket_path,
     verify_peer_uid,
@@ -41,7 +39,10 @@ def _connect_verified_unix_socket(path: Path) -> socket.socket:
         sock.settimeout(2.0)
         sock.connect(str(path))
         _require_verified_peer(sock)
-        sock.settimeout(_SHIM_POLL_SECONDS)
+        sock.settimeout(30.0)
+        for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+            with suppress(OSError):
+                sock.setsockopt(socket.SOL_SOCKET, option, 256 * 1024)
     except BaseException:
         sock.close()
         raise
@@ -50,23 +51,10 @@ def _connect_verified_unix_socket(path: Path) -> socket.socket:
 
 def _read_socket_frame_interruptible(sock: socket.socket, stop_event: threading.Event) -> bytes | None:
     while not stop_event.is_set():
-        try:
-            first = sock.recv(1)
-        except TimeoutError:
-            continue
-        if not first:
-            return None
-        sock.settimeout(10.0)
-        try:
-            rest_header = read_exact(sock, 3, allow_eof_at_start=False)
-            assert rest_header is not None
-            (length,) = struct.unpack("<I", first + rest_header)
-            if length == 0 or length > MAX_FRAME_BYTES:
-                msg = f"Unix socket frame length {length} exceeds allowed bounds."
-                raise ValueError(msg)
-            return read_exact(sock, length, allow_eof_at_start=False)
-        finally:
-            sock.settimeout(_SHIM_POLL_SECONDS)
+        # The writer shares this socket: idle polling must not shorten its send timeout.
+        readable, _, _ = select.select([sock], [], [], _SHIM_POLL_SECONDS)
+        if readable:
+            return read_frame(sock)
     return None
 
 
@@ -84,8 +72,9 @@ class _NativeMessagingShim:
         self._stdout = stdout
         self._delays = delays
         self._stop_event = threading.Event()
+        self._hub_connected = threading.Event()
         self._stdout_lock = threading.Lock()
-        self._outbound: queue.Queue[bytes | None] = queue.Queue(maxsize=256)
+        self._outbound: queue.Queue[bytes | None] = queue.Queue(maxsize=2048)
 
     def _emit_to_browser(self, payload: bytes) -> None:
         with self._stdout_lock:
@@ -119,8 +108,16 @@ class _NativeMessagingShim:
                     break
                 if self._maybe_reply_ping(frame):
                     continue
-                with suppress(queue.Full):
-                    self._outbound.put_nowait(frame)
+                while self._hub_connected.is_set() and not self._stop_event.is_set():
+                    try:
+                        self._outbound.put(frame, timeout=_SHIM_POLL_SECONDS)
+                        break
+                    except queue.Full:
+                        continue
+                else:
+                    # Disconnected: do not let stale frames block reading the next ping.
+                    with suppress(queue.Full):
+                        self._outbound.put_nowait(frame)
         except (EOFError, OSError, ValueError):
             pass
         finally:
@@ -152,6 +149,8 @@ class _NativeMessagingShim:
                 write_frame(sock, item)
             except OSError:
                 disconnected.set()
+                with suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)  # Wake the reader on a write-side failure.
                 break
 
     def _serve_connected_socket(self, sock: socket.socket) -> None:
@@ -163,7 +162,9 @@ class _NativeMessagingShim:
             daemon=True,
         )
         writer.start()
+        self._hub_connected.set()
         try:
+            self._emit_relay_status(connected=True)
             while not self._stop_event.is_set() and not disconnected.is_set():
                 frame = _read_socket_frame_interruptible(sock, self._stop_event)
                 if frame is None:
@@ -172,7 +173,10 @@ class _NativeMessagingShim:
         except (EOFError, OSError, ValueError):
             pass
         finally:
+            self._hub_connected.clear()
             disconnected.set()
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
             with suppress(OSError):
                 sock.close()
             writer.join(timeout=1.0)
@@ -200,7 +204,6 @@ class _NativeMessagingShim:
                 connected_once = True
                 attempt = 0
                 reported_disconnected = False
-                self._emit_relay_status(connected=True)
                 self._serve_connected_socket(sock)
                 if not self._stop_event.is_set():
                     self._emit_relay_status(connected=False)

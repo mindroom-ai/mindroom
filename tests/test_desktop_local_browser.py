@@ -642,7 +642,7 @@ async def test_cdp_mode_attaches_existing_tabs_preserves_ids_and_does_not_disrup
     # Popups opened by a bridge-owned tab inherit ownership, dialog handling, and private-network HTTP + WS guards.
     popup_page = _FakePage(url="https://example.com/popup", title_text="Popup", opener_page=owned_page)
     context.add_external_page(popup_page)
-    await asyncio.sleep(0)
+    await asyncio.gather(*provider._background_tasks)
     assert popup_page in provider.owned_pages
     assert len(popup_page.routes) == 1
     assert len(popup_page.ws_routes) == 1
@@ -2531,6 +2531,8 @@ def _install_fake_extension_page_identity(
     monkeypatch: pytest.MonkeyPatch,
     context: _FakeContext,
     relay: SimpleNamespace,
+    *,
+    owned: bool = True,
 ) -> None:
     async def new_cdp_session(page: _FakePage) -> SimpleNamespace:
         return SimpleNamespace(
@@ -2539,7 +2541,11 @@ def _install_fake_extension_page_identity(
         )
 
     monkeypatch.setattr(context, "new_cdp_session", new_cdp_session, raising=False)
+    relay.peer.instance_id = "fixture-instance"
     relay.tab_for_page_identity = lambda target: int(target)
+    relay.tab_ownership = lambda _tab: owned
+    if not hasattr(relay, "list_tabs"):
+        relay.list_tabs = AsyncMock(return_value=[])
 
 
 @pytest.mark.asyncio
@@ -2554,7 +2560,7 @@ async def test_extension_popup_records_dialog_before_identity_is_verified(
     provider._browser = _FakeBrowser([context])
     assert provider._extension is not None
     provider._extension.relay = relay = SimpleNamespace(peer=SimpleNamespace(connected=True))
-    _install_fake_extension_page_identity(monkeypatch, context, relay)
+    _install_fake_extension_page_identity(monkeypatch, context, relay, owned=False)
     popup = _FakePage(opener_page=opener)
     dialog = SimpleNamespace(
         type="prompt",
@@ -2680,6 +2686,10 @@ async def test_extension_detach_does_not_answer_kept_tab_dialog(
         kept_page, agent_page = context.pages
         unkept.extend(context.pages)
         unkept.remove(kept_page)  # Chrome's Keep Tab action does not change the Python handle.
+        relay.list_tabs.return_value = [
+            {"tabId": 1, "agentCreated": False},
+            {"tabId": 2, "agentCreated": True},
+        ]
         dialog = SimpleNamespace(
             type="prompt",
             message="Fixture prompt",
@@ -2698,6 +2708,7 @@ async def test_extension_detach_does_not_answer_kept_tab_dialog(
         relay.stop.assert_awaited_once_with(close_agent_tabs=not disconnect)
         assert agent_page.is_closed() is (not disconnect)
         assert not kept_page.is_closed()
+        assert kept.target_id not in provider.registry.retired_target_ids
         dialog.accept.assert_not_awaited()
         dialog.dismiss.assert_not_awaited()
     finally:
