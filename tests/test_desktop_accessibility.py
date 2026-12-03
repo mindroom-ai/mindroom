@@ -1379,6 +1379,19 @@ def test_macos_keyboard_checks_secure_focus_of_xpc_recipient(
         assert allow_xpc_panel
         return 778, 81441, rect
 
+    if action == "paste":
+        services.attributes[("app", 778)] = {services.kAXFocusedUIElementAttribute: "filename"}
+        services.attributes["filename"] = {"role": "AXTextField", "value": "old name"}
+        window_ids.update({"service-window": 81441, "filename": 81441})
+        read_ax = services.AXUIElementCopyAttributeValue
+
+        def read_panel_window(ref: object, attr: str, unused: object) -> tuple[int, object | None]:
+            if (ref, attr) == (("app", 778), services.kAXFocusedWindowAttribute):
+                return 0, "service-window"
+            return read_ax(ref, attr, unused)
+
+        monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", read_panel_window)
+
     posts: list[str | None] = []
 
     def post_key(
@@ -3514,6 +3527,42 @@ def test_mac_perform_menu_shortcut_matches_enabled_items_and_fails_closed(
     monkeypatch.setattr(services, "AXUIElementPerformAction", lambda _ref, _action: -25204)
     with pytest.raises(AccessibilityActionOutcomeUnknownError, match="outcome is unknown"):
         backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "z"), target=target)
+
+
+@pytest.mark.parametrize(("error", "at_delivery"), [(-25205, False), (-25204, False), (-25204, True)])
+def test_menu_enablement_distinguishes_missing_from_read_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    error: int,
+    at_delivery: bool,
+) -> None:
+    """Unsupported AXEnabled permits a press; unreadable AXEnabled never falls back to keys."""
+    backend, services, _ = _fake_mac_backend()
+    services.attributes[("app", 42)] = {"AXMenuBar": "menu"}
+    services.attributes["menu"] = {"children": ["undo"]}
+    services.attributes["undo"] = {"role": "AXMenuItem", "AXMenuItemCmdChar": "Z", "enabled": True}
+    state = backend.get_app_state("com.example.Editor")
+    read_ax = services.AXUIElementCopyAttributeValue
+    guarded = False
+
+    def guard() -> None:
+        nonlocal guarded
+        guarded = True
+
+    def read_enabled(ref: object, attr: str, unused: object) -> tuple[int, object | None]:
+        if (ref, attr) == ("undo", services.kAXEnabledAttribute) and (guarded or not at_delivery):
+            return error, None
+        return read_ax(ref, attr, unused)
+
+    monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", read_enabled)
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
+    target = KeyboardTarget(guard=guard)
+    if error == -25205:
+        assert backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "z"), target=target) is True
+        assert services.performed_actions == [("undo", "AXPress")]
+    else:
+        with pytest.raises(AccessibilityError, match="Could not read accessibility menu enablement"):
+            backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "z"), target=target)
+        assert services.performed_actions == []
 
 
 def test_mac_menu_rechecks_enabled_responder_and_screen_lock_before_press(monkeypatch: pytest.MonkeyPatch) -> None:

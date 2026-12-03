@@ -24,6 +24,7 @@ from mindroom.desktop.accessibility import (
     AccessibilityError,
     AccessibilityState,
     DesktopRect,
+    KeyboardTarget,
     MacAccessibilityBackend,
 )
 from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopControllerPolicy, controller_journal_key
@@ -1011,13 +1012,14 @@ def test_rich_paste_markdown_html_text_and_clipboard_save_restore(
         pb.clearContents()
         pb.writeObjects_([_FakePasteboardItem({"public.utf8-plain-text": b"new user copy"})])
 
-    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="clipboard changed during paste"):
+    with pytest.raises(macos_paste.ClipboardChangedError, match="clipboard changed during paste") as raised:
         macos_paste.paste_with_clipboard(
             text="line1\nline2",
             fmt="text",
             before_paste=guard,
             send_paste=user_copies_during_paste,
         )
+    assert raised.value.input_sent
     assert pb.items[0]._data == {"public.utf8-plain-text": b"new user copy"}
 
 
@@ -1612,7 +1614,7 @@ def test_clipboard_copy_during_menu_paste(
     inactive_editor: tuple[MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
     during_delivery: bool,
 ) -> None:
-    """A new copy during final AX checks prevents delivery; an in-flight copy makes the outcome unknown."""
+    """A copy during menu lookup prevents delivery; an in-flight copy makes the outcome unknown."""
     backend, services, _, pb = inactive_editor
     copied = {"public.utf8-plain-text": b"new user copy"}
 
@@ -1629,14 +1631,10 @@ def test_clipboard_copy_during_menu_paste(
         services.action_hooks[("paste", "AXPress")] = press_paste
     else:
         read_ax = services.AXUIElementCopyAttributeValue
-        enabled_reads = 0
 
         def copy_during_menu_checks(ref: object, attribute: str, unused: object) -> tuple[int, object | None]:
-            nonlocal enabled_reads
             if ref == "paste" and attribute == services.kAXEnabledAttribute:
-                enabled_reads += 1
-                if enabled_reads == 2:  # The menu's final check occurs after editor sampling.
-                    user_copy()
+                user_copy()
             return read_ax(ref, attribute, unused)
 
         monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", copy_during_menu_checks)
@@ -1650,9 +1648,10 @@ def test_clipboard_copy_during_menu_paste(
     assert pb.items[0]._data == copied
 
 
-@pytest.mark.parametrize("delivery", ["clipboard", "no-edit", "native"])
-def test_xpc_paste_verifies_only_the_recipient_editor(monkeypatch: pytest.MonkeyPatch, delivery: str) -> None:
-    """A changed host editor is not evidence that the routed XPC paste reached its filename field."""
+@pytest.fixture
+def xpc_paste_editor(monkeypatch: pytest.MonkeyPatch) -> tuple[PyAutoGuiDesktopProvider, _BatchedMacServices, str]:
+    """Expose a pinned XPC filename field and a second editable field in the same routed window."""
+    monkeypatch.setattr(sys, "platform", "darwin")
     backend, services, _ = _batched_backend()
     services.attributes["window-1"]["sheets"] = ["save-sheet"]
     services.attributes["save-sheet"] = {"role": "AXSheet", "children": ["filename"]}
@@ -1660,17 +1659,16 @@ def test_xpc_paste_verifies_only_the_recipient_editor(monkeypatch: pytest.Monkey
     services.focused_element = "button"
     services.attributes[("app", 778)] = {services.kAXFocusedUIElementAttribute: "filename"}
     services.attributes["filename"] = {"role": "AXTextField", "value": "old name"}
+    services.attributes["other-field"] = {"role": "AXTextField", "value": "other text"}
     read_ax = services.AXUIElementCopyAttributeValue
 
     def read_panel_window(ref: object, attr: str, unused: object) -> tuple[int, object | None]:
         if (ref, attr) == (("app", 778), services.kAXFocusedWindowAttribute):
-            return 0, "save-sheet"
+            return 0, services.attributes[("app", 778)].get(attr, "save-sheet")
         return read_ax(ref, attr, unused)
 
     monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", read_panel_window)
-    if delivery == "native":
-        services.settable_attributes["filename"] = {"AXSelectedText"}
-    window_ids = {"window-1": 81440, "save-sheet": 81441}
+    window_ids = dict.fromkeys(("save-sheet", "filename", "other-field"), 81441) | {"window-1": 81440}
     monkeypatch.setattr("mindroom.desktop.accessibility.macos_skylight.ax_window_id", window_ids.get)
     state = backend.get_app_state(APP_ID)
     assert backend.prepare_keyboard(APP_ID, state.state_id).allow_xpc_panel
@@ -1693,6 +1691,22 @@ def test_xpc_paste_verifies_only_the_recipient_editor(monkeypatch: pytest.Monkey
     monkeypatch.setattr(macos_paste.time, "sleep", lambda _s: None)
     _install_fake_pasteboard(monkeypatch, _FakePasteboard([]))
 
+    provider = object.__new__(PyAutoGuiDesktopProvider)
+    provider._accessibility = backend
+    return provider, services, state.state_id
+
+
+@pytest.mark.parametrize("delivery", ["clipboard", "no-edit", "native"])
+def test_xpc_paste_verifies_only_the_recipient_editor(
+    monkeypatch: pytest.MonkeyPatch,
+    xpc_paste_editor: tuple[PyAutoGuiDesktopProvider, _BatchedMacServices, str],
+    delivery: str,
+) -> None:
+    """A changed host editor is not evidence that the routed XPC paste reached its filename field."""
+    provider, services, state_id = xpc_paste_editor
+    if delivery == "native":
+        services.settable_attributes["filename"] = {"AXSelectedText"}
+
     def paste_key(pid: int, wid: int, keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
         assert (pid, wid, keys) == (778, 81441, ("command", "v"))
         before_deliver()
@@ -1701,17 +1715,72 @@ def test_xpc_paste_verifies_only_the_recipient_editor(monkeypatch: pytest.Monkey
             services.attributes["filename"]["value"] = "new name"
 
     monkeypatch.setattr(macos_input, "keypress_background", paste_key)
-    provider = object.__new__(PyAutoGuiDesktopProvider)
-    provider._accessibility = backend
     if delivery != "no-edit":
-        provider.paste(app_id=APP_ID, state_id=state.state_id, text="new name")
+        provider.paste(app_id=APP_ID, state_id=state_id, text="new name")
         assert services.attributes["filename"]["value"] == "new name"
         if delivery == "native":
             assert services.attributes["button"]["value"] == "old host text"
             assert ("filename", "AXSelectedText", "new name") in services.set_attribute_calls
     else:
         with pytest.raises(AccessibilityActionOutcomeUnknownError, match="Could not verify"):
-            provider.paste(app_id=APP_ID, state_id=state.state_id, text="new name")
+            provider.paste(app_id=APP_ID, state_id=state_id, text="new name")
+
+
+@pytest.mark.parametrize(
+    "drift",
+    ["wrong-window", "native-field", "native-read-error", "clipboard-field", "after-delivery"],
+)
+def test_xpc_paste_does_not_retarget_to_another_field(
+    monkeypatch: pytest.MonkeyPatch,
+    xpc_paste_editor: tuple[PyAutoGuiDesktopProvider, _BatchedMacServices, str],
+    drift: str,
+) -> None:
+    """Wrong-window and pre-delivery field drift send no input; drift after delivery is not verified."""
+    provider, services, state_id = xpc_paste_editor
+    focus = services.attributes[("app", 778)]
+    delivered = []
+    if drift == "wrong-window":
+        focus[services.kAXFocusedWindowAttribute] = "window-1"
+    if drift == "native-field":
+        native_paste = provider._accessibility.paste_selected_text
+
+        def move_before_native(
+            app_id: str,
+            state_id: str,
+            text: str,
+            *,
+            target: KeyboardTarget,
+            is_interrupted: Callable[[], bool] | None,
+        ) -> bool:
+            focus[services.kAXFocusedUIElementAttribute] = "other-field"
+            return native_paste(app_id, state_id, text, target=target, is_interrupted=is_interrupted)
+
+        monkeypatch.setattr(provider._accessibility, "paste_selected_text", move_before_native)
+    if drift == "native-read-error":
+        monkeypatch.setattr(services, "AXUIElementIsAttributeSettable", lambda *_args: (-25204, False))
+    if drift in {"wrong-window", "native-field", "native-read-error"}:
+        monkeypatch.setattr(macos_paste, "paste_with_clipboard", lambda **_kw: pytest.fail("No clipboard fallback"))
+
+    def paste_key(_pid: int, _wid: int, _keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
+        if drift == "clipboard-field":
+            focus[services.kAXFocusedUIElementAttribute] = "other-field"
+        before_deliver()
+        field = focus[services.kAXFocusedUIElementAttribute]
+        delivered.append(field)
+        services.attributes[field]["value"] = "new name"
+        focus[services.kAXFocusedUIElementAttribute] = "other-field"
+
+    monkeypatch.setattr(macos_input, "keypress_background", paste_key)
+    error = AccessibilityActionOutcomeUnknownError if drift == "after-delivery" else AccessibilityError
+    message = {
+        "after-delivery": "Could not verify",
+        "native-read-error": "Could not confirm native paste support",
+    }.get(drift, "no keyboard input was sent")
+    with pytest.raises(error, match=message) as raised:
+        provider.paste(app_id=APP_ID, state_id=state_id, text="new name")
+    assert type(raised.value) is error
+    assert delivered == (["filename"] if drift == "after-delivery" else [])
+    assert services.attributes["other-field"]["value"] == "other text"
 
 
 @pytest.mark.parametrize(("disabled_binding", "range_settable"), [(False, True), (True, True), (True, False)])

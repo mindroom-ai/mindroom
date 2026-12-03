@@ -8,7 +8,6 @@ import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
-from mindroom.desktop.accessibility import AccessibilityActionOutcomeUnknownError, AccessibilityError
 from mindroom.desktop.input import PASTE_FORMATS
 
 # PyObjC AppKit/Foundation exposes dynamic runtime symbols.
@@ -33,6 +32,14 @@ _ORDERED_RE = re.compile(r"^\s*\d+\.\s+(.+)$")
 _SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
 _BLOCK_BREAK_RE = re.compile(r"<br\s*/?>|</(?:p|div|li|h[1-6]|blockquote|pre|tr)>", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+class ClipboardChangedError(RuntimeError):
+    """A new clipboard owner was detected before or during paste delivery."""
+
+    def __init__(self, message: str, *, input_sent: bool = False) -> None:
+        super().__init__(message)
+        self.input_sent = input_sent
 
 
 def _render_inline_markdown(raw_text: str) -> str:
@@ -266,7 +273,7 @@ def paste_with_clipboard(
     saved_items = _snapshot_pasteboard(pasteboard)
     if int(pasteboard.changeCount()) != initial_change_count:
         msg = "The clipboard changed while preparing paste; nothing was pasted."
-        raise AccessibilityError(msg)
+        raise ClipboardChangedError(msg)
 
     written_change_count: int | None = None
     paste_sent = False
@@ -274,7 +281,7 @@ def paste_with_clipboard(
     def check_clipboard() -> None:
         if int(pasteboard.changeCount()) != written_change_count:
             msg = "The clipboard changed before delivery; nothing was pasted."
-            raise AccessibilityError(msg)
+            raise ClipboardChangedError(msg)
 
     try:
         _write_paste_payload(AppKit, pasteboard, plain_text=plain_text, html_text=html_text)
@@ -293,11 +300,12 @@ def paste_with_clipboard(
             _restore_pasteboard(AppKit, pasteboard, saved_items)
     if current_change_count != written_change_count:
         msg = "The clipboard changed during paste; the outcome is unknown."
-        raise AccessibilityActionOutcomeUnknownError(msg)
+        raise ClipboardChangedError(msg, input_sent=True)
 
 
 __all__ = [
     "DEFAULT_RESTORE_DELAY_SECONDS",
+    "ClipboardChangedError",
     "html_to_plain_text",
     "markdown_to_html",
     "paste_with_clipboard",

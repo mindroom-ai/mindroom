@@ -918,7 +918,7 @@ class PyAutoGuiDesktopProvider:
             input_window_id=target.input_window_id,
             allow_xpc_panel=target.allow_xpc_panel,
         )
-        return replace(target.for_recipient(pid), process_id=pid, input_window_id=window_id)
+        return replace(target.for_recipient(pid, window_id=window_id), process_id=pid, input_window_id=window_id)
 
     def _paste_callback(
         self,
@@ -942,7 +942,7 @@ class PyAutoGuiDesktopProvider:
                 app_id,
                 state_id,
                 ("command", "v"),
-                target=replace(target, before_input=check_clipboard),
+                target=replace(target, guard=before_deliver),
                 is_xpc_panel=is_xpc_panel,
             ):
                 macos_input.keypress_background(
@@ -1018,17 +1018,21 @@ class PyAutoGuiDesktopProvider:
             before = None  # Observe again at actual clipboard delivery.
             if recipient is target:
                 recipient = self._paste_recipient(target)
-            macos_paste.paste_with_clipboard(
-                text=text,
-                fmt=fmt,
-                before_paste=_interruptible_input_guard(None, is_interrupted),
-                send_paste=self._paste_callback(
-                    app_id=app_id,
-                    state_id=state_id,
-                    target=observe(recipient),
-                    is_xpc_panel=recipient.process_id != target.process_id,
-                ),
-            )
+            try:
+                macos_paste.paste_with_clipboard(
+                    text=text,
+                    fmt=fmt,
+                    before_paste=_interruptible_input_guard(None, is_interrupted),
+                    send_paste=self._paste_callback(
+                        app_id=app_id,
+                        state_id=state_id,
+                        target=observe(recipient),
+                        is_xpc_panel=recipient.process_id != target.process_id,
+                    ),
+                )
+            except macos_paste.ClipboardChangedError as exc:
+                error = AccessibilityActionOutcomeUnknownError if exc.input_sent else AccessibilityError
+                raise error(str(exc)) from exc
         after = read_value() if before is not None and read_value is not None else None
         if before is None or after is None or after[0] != before[0] or after[1] == before[1]:
             msg = "Could not verify a change in the target editor after paste; the outcome is unknown."
