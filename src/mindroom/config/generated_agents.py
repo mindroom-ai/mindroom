@@ -13,6 +13,8 @@ from mindroom.constants import RESERVED_ENTITY_NAMES
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from mindroom.config.main import Config
     from mindroom.config.personal_agents import CreatedAgentEntry, GeneratedAgentEdits, PersonalAgentRoster
 
@@ -26,6 +28,18 @@ class GeneratedAgentInfo:
     created: bool
     # The base's pass-one tool names, which the owner's tools edit may choose from.
     allowed_tools: tuple[str, ...]
+
+
+def resolve_generated_tool_choices(
+    config: Config,
+    choices: list[str],
+    allowed: Collection[str],
+) -> tuple[list[str], list[str]]:
+    """Return effective tool names and dropped choices, reading saved names as written."""
+    chosen = dict.fromkeys(choices)
+    dropped = [name for name in chosen if name not in allowed]
+    kept = [name for name in chosen if name in allowed]
+    return [name for name in config.expand_tool_names(kept) if name in allowed], dropped
 
 
 def _generated_agent_data(
@@ -45,9 +59,7 @@ def _generated_agent_data(
                 data[field] = value
         if edits.tools is not None:
             offered = {entry.name: entry for entry in authored_tool_entries(base, base_agent)}
-            chosen = list(dict.fromkeys(edits.tools))
-            dropped = [name for name in chosen if name not in offered]
-            kept = [name for name in chosen if name in offered]
+            names, dropped = resolve_generated_tool_choices(base, edits.tools, offered)
             # Each entry is copied whole and defaults stay off, so no tool comes back with other settings.
             # Tools that a chosen preset or tool brings along take the base's entry too, or they would run unrestricted.
             # A flag is written only when set, because presets and control-plane tools may not carry one at all.
@@ -61,8 +73,7 @@ def _generated_agent_data(
                         if (flag_value := getattr(offered[name], flag))
                     },
                 }
-                for name in base.expand_tool_names(kept)
-                if name in offered
+                for name in names
             ]
             data["include_default_tools"] = False
     if created is not None:

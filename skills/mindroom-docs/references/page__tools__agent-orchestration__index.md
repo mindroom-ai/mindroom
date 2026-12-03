@@ -598,7 +598,7 @@ Which functions an agent gets depends on what it is:
 
 | Function | Offered to | What it does |
 | --- | --- | --- |
-| `agent_settings()` | Every generated agent | Shows the agent's editable settings, its owners if it was created, and the toolkit names `tools` may use as `allowed_tools` |
+| `agent_settings()` | Every generated agent | Shows the agent's editable settings, its owners if it was created, its current tools, and the toolkit names `add_tools` may use (`allowed_tools`) |
 | `agent_manager_write(action, ...)` | Creators and generated agents (schema narrowed to enabled actions) | Runs an enabled write action: `create` (for agents with `created_agents_per_owner` above 0), `update` and `set_avatar` (for every generated agent), and `delete` (for created agents) |
 
 Only an agent's owners may read or change it, and only a created agent's owner may delete it or change its co-owners.

@@ -186,6 +186,7 @@ It calls `agent_settings` to read its current values and the tool names it may c
 - Send a changed `instructions` list in full.
 - Change the current tool list with `add_tools` and `remove_tools` in `changes`, not a full `tools` list.
   A delta starts from the current list, which includes any inherited `defaults.tools`; removing one keeps it off.
+  After a tool delta, the owner controls the list: use `add_tools` to pick up tools the template or creator adds later, or `tools: null` to restore the base list.
   Use toolkit names such as `calculator`, never function names, and choose additions from the `allowed_tools` returned by `agent_settings`.
   The update rejects adding a tool already present, removing one that is absent, or doing both to the same tool.
   An added tool keeps its settings from the template or creator, as do tools it brings along.

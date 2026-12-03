@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from mindroom.background_tasks import run_blocking_or_compensate, run_blocking_until_complete
 from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.config.agent import AgentConfig
+from mindroom.config.generated_agents import resolve_generated_tool_choices
 from mindroom.config.main import config_validation_summary
 from mindroom.config.personal_agents import (
     CreatedAgentEntry,
@@ -360,10 +361,11 @@ def _owned_entry(
     return entry, requester
 
 
-def _current_tool_names(entry: _RosterEntry, allowed: tuple[str, ...]) -> list[str]:
+def _current_tool_names(config: Config, entry: _RosterEntry, allowed: tuple[str, ...]) -> list[str]:
     # The roster may be newer than the active config. Its null edit falls back to the pass-one tool ceiling.
     if entry.edits is not None and entry.edits.tools is not None:
-        return [name for name in canonical_tool_names(entry.edits.tools) if name in allowed]
+        names, _ = resolve_generated_tool_choices(config, entry.edits.tools, allowed)
+        return names
     return list(allowed)
 
 
@@ -381,7 +383,7 @@ def _apply_tool_delta(
     allowed: tuple[str, ...],
     changes: Mapping[str, object],
 ) -> tuple[list[str], str]:
-    current = _current_tool_names(entry, allowed)
+    current = _current_tool_names(config, entry, allowed)
     added = _tool_delta_names(changes, "add_tools")
     removed = _tool_delta_names(changes, "remove_tools")
     if not (added or removed):
@@ -399,7 +401,10 @@ def _apply_tool_delta(
     tools = [*(name for name in current if name not in removed), *added]
     for name in removed:
         if source := next((tool for tool in tools if name in config.expand_tool_names([tool])), None):
-            msg = f"{name} is brought in by {source}; remove that instead"
+            if source in added:
+                msg = f"{name} would be brought back by {source}, which this change adds"
+            else:
+                msg = f"{name} is brought in by {source}; remove {source} too"
             raise _GeneratedAgentError(msg)
     summary = " ".join(["tools", *(f"+{name}" for name in added), *(f"-{name}" for name in removed)])
     return tools, summary
@@ -416,7 +421,7 @@ def generated_agent_settings(
     entry, _ = _owned_entry(config, runtime_paths, agent_name, requester_id)
     current = config.agents[agent_name].model_dump(include={"display_name", "role", "instructions"})
     allowed = config.tool_ceiling(agent_name)
-    current["tools"] = _current_tool_names(entry, allowed)
+    current["tools"] = _current_tool_names(config, entry, allowed)
     settings = {"agent_name": agent_name, "edits": current, "allowed_tools": list(allowed)}
     if isinstance(entry, CreatedAgentEntry):
         settings |= {"owner": entry.owner, "co_owners": entry.co_owners}

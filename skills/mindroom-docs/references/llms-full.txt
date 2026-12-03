@@ -8895,6 +8895,7 @@ It calls `agent_settings` to read its current values and the tool names it may c
 - Send a changed `instructions` list in full.
 - Change the current tool list with `add_tools` and `remove_tools` in `changes`, not a full `tools` list.
   A delta starts from the current list, which includes any inherited `defaults.tools`; removing one keeps it off.
+  After a tool delta, the owner controls the list: use `add_tools` to pick up tools the template or creator adds later, or `tools: null` to restore the base list.
   Use toolkit names such as `calculator`, never function names, and choose additions from the `allowed_tools` returned by `agent_settings`.
   The update rejects adding a tool already present, removing one that is absent, or doing both to the same tool.
   An added tool keeps its settings from the template or creator, as do tools it brings along.
@@ -17934,7 +17935,7 @@ Which functions an agent gets depends on what it is:
 
 | Function | Offered to | What it does |
 | --- | --- | --- |
-| `agent_settings()` | Every generated agent | Shows the agent's editable settings, its owners if it was created, and the toolkit names `tools` may use as `allowed_tools` |
+| `agent_settings()` | Every generated agent | Shows the agent's editable settings, its owners if it was created, its current tools, and the toolkit names `add_tools` may use (`allowed_tools`) |
 | `agent_manager_write(action, ...)` | Creators and generated agents (schema narrowed to enabled actions) | Runs an enabled write action: `create` (for agents with `created_agents_per_owner` above 0), `update` and `set_avatar` (for every generated agent), and `delete` (for created agents) |
 
 Only an agent's owners may read or change it, and only a created agent's owner may delete it or change its co-owners.

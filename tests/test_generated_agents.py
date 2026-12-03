@@ -732,18 +732,20 @@ def test_only_owners_may_change_a_created_agent(tmp_path: Path) -> None:
     assert read_personal_agent_roster_file(paths).created == [_created()]
 
 
-def test_a_tool_delta_canonicalizes_a_saved_alias(tmp_path: Path) -> None:
-    """A delta canonicalizes a saved alias; unrelated changes leave it as written."""
+def test_a_tool_delta_canonicalizes_only_requested_names(tmp_path: Path) -> None:
+    """A dormant alias does not grant a tool until it is explicitly added."""
     data = deepcopy(BASE)
     data["agents"]["creator"]["tools"].append("coding")
     saved = _created(edits=GeneratedAgentEdits(display_name="Research", tools=["coding"]))
     config = _load(tmp_path, data, created=[saved])
     paths = test_runtime_paths(tmp_path)
 
-    _update(config, paths, {"role": "Scout"})
-    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["coding"]
+    settings = generated_agent_settings(config, paths, "creator_research", requester_id=OWNER)
+    assert settings["edits"]["tools"] == []
     _update(config, paths, {"add_tools": ["shell"]})
-    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["filesystem", "shell"]
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["shell"]
+    _update(config, paths, {"add_tools": ["file"]})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["shell", "filesystem"]
 
 
 def test_tool_deltas_compose_without_reloading_and_null_restores_base(tmp_path: Path) -> None:
@@ -808,15 +810,45 @@ def test_delta_refuses_to_remove_a_tool_that_would_be_brought_back(tmp_path: Pat
     data = deepcopy(BASE)
     tools = ["calculator", "matrix_message", "attachments"]
     data["agents"]["creator"]["tools"] = tools
-    saved = _created(edits=GeneratedAgentEdits(tools=tools))
+    saved = _created(edits=GeneratedAgentEdits(tools=["calculator", "matrix_message"]))
     config = _load(tmp_path, data, created=[saved])
     paths = test_runtime_paths(tmp_path)
 
-    with pytest.raises(_GeneratedAgentError, match="attachments is brought in by matrix_message; remove that instead"):
+    with pytest.raises(
+        _GeneratedAgentError,
+        match="attachments is brought in by matrix_message; remove matrix_message too",
+    ):
         _update(config, paths, {"remove_tools": ["attachments"]})
     assert read_personal_agent_roster_file(paths).created == [saved]
     _update(config, paths, {"remove_tools": ["attachments", "matrix_message"]})
     assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["calculator"]
+
+    _update(config, paths, {"add_tools": ["attachments"]})
+    with pytest.raises(
+        _GeneratedAgentError,
+        match="attachments would be brought back by matrix_message, which this change adds",
+    ):
+        _update(config, paths, {"add_tools": ["matrix_message"], "remove_tools": ["attachments"]})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["calculator", "attachments"]
+
+
+def test_settings_match_loaded_tools_after_a_delta_and_reset(tmp_path: Path) -> None:
+    """Settings and the loader agree on implied tools and restored defaults."""
+    data = deepcopy(BASE)
+    data["agents"]["creator"]["tools"] = ["calculator", "matrix_message", "attachments"]
+    config = _load(tmp_path, data, created=[_created(edits=GeneratedAgentEdits(tools=["calculator"]))])
+    paths = test_runtime_paths(tmp_path)
+    name = "creator_research"
+
+    for changes, expected in (
+        ({"add_tools": ["matrix_message"], "remove_tools": ["calculator"]}, ["matrix_message", "attachments"]),
+        ({"tools": None}, ["calculator", "matrix_message", "attachments", "shell"]),
+    ):
+        _update(config, paths, changes)
+        reloaded = validate_config_with_runtime(deepcopy(data), paths)
+        settings = generated_agent_settings(reloaded, paths, name, requester_id=OWNER)
+        assert settings["edits"]["tools"] == [tool.name for tool in authored_tool_entries(reloaded, name)]
+        assert settings["edits"]["tools"] == expected
 
 
 def test_co_owners_cannot_change_co_owners(tmp_path: Path) -> None:
