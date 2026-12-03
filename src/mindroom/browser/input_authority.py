@@ -26,7 +26,7 @@ class BrowserInputGuard:
     target_is_current: Callable[[], bool] | None = None
     check_deadline: Callable[[], None] | None = None
 
-    def check_fresh(self) -> None:
+    def _check_fresh(self) -> None:
         """Check authority and the original command deadline for fresh work."""
         self.check()
         if self.check_deadline is not None:
@@ -34,7 +34,7 @@ class BrowserInputGuard:
 
     def mark_dispatch(self) -> None:
         """Check the owner's permission in the task about to send input."""
-        self.check_fresh()
+        self._check_fresh()
         self._record_dispatch()
 
     def _record_dispatch(self) -> None:
@@ -59,7 +59,7 @@ BROWSER_INPUT_GUARD: ContextVar[BrowserInputGuard | None] = ContextVar("desktop_
 def check_browser_input() -> None:
     """Check before starting additional preparation without recording that input was sent."""
     if (guard := BROWSER_INPUT_GUARD.get()) is not None:
-        guard.check_fresh()
+        guard._check_fresh()
 
 
 def mark_browser_dispatch() -> None:
