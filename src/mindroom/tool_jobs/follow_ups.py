@@ -14,7 +14,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.runtime import FOLLOW_UP_ID_PREFIX, job_turn_restrictions, parent_channel
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
-from mindroom.turn_restrictions import TurnRestrictions
+from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS, TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -143,6 +143,8 @@ def follow_up_envelope(
             intent=TurnIntent.JOB_FOLLOW_UP,
             source_kind=SILENT_SCHEDULE_SOURCE_KIND if key.silent else MESSAGE_SOURCE_KIND,
             trust=TurnTrust.TRUSTED_INTERNAL,
+            # The runner adds the admitted and live jobs' denials before the turn can read those jobs.
+            restrictions=UNATTENDED_TURN_RESTRICTIONS,
             automation_origin=SILENT_SCHEDULE_SOURCE_KIND if key.silent else TurnIntent.JOB_FOLLOW_UP.value,
         ),
     )

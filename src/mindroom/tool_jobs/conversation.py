@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
+from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND, is_automation_source_kind
 from mindroom.reply_lifecycle import SOURCES_PENDING_OUTCOMES, ReplyState
 from mindroom.reply_scope import current_span
 from mindroom.tool_jobs.control import job_owns_execution
@@ -20,7 +20,9 @@ from mindroom.tool_jobs.runtime import (
     job_visible_to_current_follow_up,
     validate_source_turn,
 )
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import get_tool_runtime_context, with_derived_turn_restrictions
+from mindroom.turn_origin import TurnIntent
+from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS, TurnRestrictions
 
 if TYPE_CHECKING:
     from mindroom.event_journal.replies import ReplyStore
@@ -44,13 +46,18 @@ def restored_job_context(context: ToolRuntimeContext, job: BackgroundJob) -> Too
         if SOURCE_TURN_KEY in job.adapter
         else validate_source_turn(legacy_source_turn(job), allow_missing=True)
     )
-    return replace(
-        context,
-        membership_turn_id=job.source_event_id,
-        source_kind=job.source_kind,
-        turn_restrictions=context.turn_restrictions.derived(),
-        **fields,
-    ).with_turn_restrictions(job_turn_restrictions(job))
+    restrictions = job_turn_restrictions(job)
+    automation_origin = fields["automation_origin"]
+    if (
+        is_automation_source_kind(job.source_kind)
+        or is_automation_source_kind(automation_origin)
+        or automation_origin == TurnIntent.JOB_FOLLOW_UP.value
+    ):
+        restrictions = TurnRestrictions.combine((restrictions, UNATTENDED_TURN_RESTRICTIONS))
+    return with_derived_turn_restrictions(
+        replace(context, membership_turn_id=job.source_event_id, source_kind=job.source_kind, **fields),
+        restrictions,
+    )
 
 
 def current_approval_wait_timeout() -> float | None:

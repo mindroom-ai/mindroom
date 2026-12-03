@@ -63,6 +63,7 @@ from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
+    SCRIPT_CHECK_WRITE_CAPABILITY,
     SLACK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
@@ -1566,7 +1567,9 @@ async def test_listening_applies_restrictions_only_from_heard_managed_messages(
     (human_policy, allowed), (watch_policy, refused) = calls_seen
     assert human_policy == TurnRestrictions()
     assert (allowed.status, allowed.value) == ("ok", "Cancelled")
-    assert watch_policy == TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
+    assert watch_policy == TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY, SCRIPT_CHECK_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
+    )
     assert refused.status == "denied"
     assert isinstance(refused.value, ToolOutcome)
     assert refused.value.refused_by == "turn_restrictions"

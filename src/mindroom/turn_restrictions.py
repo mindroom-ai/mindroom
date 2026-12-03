@@ -14,7 +14,28 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
     from sqlite3 import Row
 
+__all__ = [
+    "ALL_CAPABILITIES",
+    "AUTOMATION_WRITE_CAPABILITY",
+    "MALFORMED_TURN_RESTRICTIONS",
+    "SCRIPT_CHECK_WRITE_CAPABILITY",
+    "SLACK_WRITE_CAPABILITY",
+    "UNATTENDED_TURN_RESTRICTIONS",
+    "UNRESTRICTED",
+    "GitHubPRScope",
+    "TurnRestrictions",
+    "decode_stored_turn_restrictions",
+    "default_capability_denial_message",
+    "encode_stored_turn_restrictions",
+    "from_legacy_hook_source",
+    "github_allowed_repos_digest",
+    "parse_turn_restrictions",
+    "turn_restrictions_from_trusted_content",
+]
+
+ALL_CAPABILITIES = "*"
 AUTOMATION_WRITE_CAPABILITY = "automation:write"
+SCRIPT_CHECK_WRITE_CAPABILITY = "script_check:write"
 SLACK_WRITE_CAPABILITY = "slack:write"
 
 
@@ -37,14 +58,29 @@ class TurnRestrictions:
     denied: frozenset[str] = frozenset()
     github_pr_scope: GitHubPRScope | None = None
 
+    def __post_init__(self) -> None:
+        """Reject a PR exception unless it can apply to a specific automation denial."""
+        if self.github_pr_scope is not None and (self.denies_all or AUTOMATION_WRITE_CAPABILITY not in self.denied):
+            msg = "A GitHub PR exception requires an automation write denial and no wildcard."
+            raise ValueError(msg)
+
     @property
     def is_restricted(self) -> bool:
         """Whether any capabilities are denied."""
         return bool(self.denied)
 
+    @property
+    def denies_all(self) -> bool:
+        """Whether the policy denies every capability, including unrecognized ones."""
+        return ALL_CAPABILITIES in self.denied
+
     def denies(self, capability: str) -> bool:
         """Whether this capability requires an exception to run."""
-        return capability in self.denied
+        return self.denies_all or capability in self.denied
+
+    def is_subsumed_by(self, other: TurnRestrictions) -> bool:
+        """Whether the other policy covers every denial in this policy."""
+        return other.denies_all or (not self.denies_all and self.denied <= other.denied)
 
     def derived(self) -> TurnRestrictions:
         """Keep the denials but drop the exception when crossing a turn boundary."""
@@ -67,7 +103,10 @@ class TurnRestrictions:
                 denied.update(policy.denied)
                 if policy.denies(AUTOMATION_WRITE_CAPABILITY):
                     scopes.add(policy.github_pr_scope)
-        return TurnRestrictions(frozenset(denied), scopes.pop() if len(scopes) == 1 else None)
+        return TurnRestrictions(
+            frozenset(denied),
+            scopes.pop() if ALL_CAPABILITIES not in denied and len(scopes) == 1 else None,
+        )
 
     def to_dict(self) -> dict[str, object] | None:
         """Serialize only restricted turns, with canonical ordering of their denials."""
@@ -80,6 +119,10 @@ class TurnRestrictions:
 
 
 UNRESTRICTED = TurnRestrictions()
+UNATTENDED_TURN_RESTRICTIONS = TurnRestrictions(frozenset({SCRIPT_CHECK_WRITE_CAPABILITY}))
+MALFORMED_TURN_RESTRICTIONS = TurnRestrictions(
+    frozenset({ALL_CAPABILITIES, AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
+)
 
 
 def github_allowed_repos_digest(allowed_repos: Iterable[str]) -> str:
@@ -91,6 +134,8 @@ def default_capability_denial_message(capability: str) -> str:
     """Explain a capability refusal that has no tool-specific verifier."""
     if capability == AUTOMATION_WRITE_CAPABILITY:
         return "This turn cannot change or run automation. Ask the user to request it in a new message."
+    if capability == SCRIPT_CHECK_WRITE_CAPABILITY:
+        return "script_check authoring is not allowed from unattended automation turns."
     if capability == SLACK_WRITE_CAPABILITY:
         return "This turn cannot write to Slack. Ask the user to request it in a new message."
     return f"This turn is restricted from using {capability}."
@@ -117,20 +162,18 @@ def _parse_restricted(raw: object) -> TurnRestrictions:
     if not isinstance(denied, list) or not denied or not all(isinstance(cap, str) and cap for cap in denied):
         raise ValueError
     scope = _parse_scope(raw["github_pr_scope"]) if "github_pr_scope" in raw else None
-    if scope is not None and AUTOMATION_WRITE_CAPABILITY not in denied:
-        raise ValueError
     return TurnRestrictions(frozenset(denied), scope)
 
 
-def parse_turn_restrictions(raw: object) -> TurnRestrictions:
-    """Read a trusted wire/store value; malformed nonnull data never grants authority."""
-    if raw is None:
-        return TurnRestrictions()
+def parse_turn_restrictions(raw: object, *, allow_none: bool = False) -> TurnRestrictions:
+    """Decode a trusted value, allowing null only in slots that write it for unrestricted turns."""
+    if raw is None and allow_none:
+        return UNRESTRICTED
     try:
         return _parse_restricted(raw)
     except ValueError:
-        logging.getLogger(__name__).warning("Malformed turn restrictions; denying automation and Slack writes")
-        return TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
+        logging.getLogger(__name__).warning("Malformed turn restrictions; denying all capabilities")
+        return MALFORMED_TURN_RESTRICTIONS
 
 
 def from_legacy_hook_source(hook_source: object) -> TurnRestrictions:
@@ -160,7 +203,7 @@ def decode_stored_turn_restrictions(row: Row) -> TurnRestrictions:
     except (ValueError, RecursionError):
         payload = raw
     # JSON null in a populated column is malformed, not an unrestricted run.
-    return parse_turn_restrictions(raw if payload is None else payload).derived()
+    return parse_turn_restrictions(payload).derived()
 
 
 def turn_restrictions_from_trusted_content(trusted_content: Mapping[str, object]) -> TurnRestrictions:

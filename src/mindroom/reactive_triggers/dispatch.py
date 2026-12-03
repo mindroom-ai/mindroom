@@ -58,6 +58,7 @@ from mindroom.requester_identity import (
 )
 from mindroom.thread_tags import reopen_thread_if_resolved
 from mindroom.turn_restrictions import (
+    ALL_CAPABILITIES,
     AUTOMATION_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
@@ -804,7 +805,8 @@ def _build_dispatch_content(
         scope = None
         source = config.triggers.event_sources.get(source_id)
         if (
-            rule.source.source_origin == "yaml"
+            ALL_CAPABILITIES not in denied
+            and rule.source.source_origin == "yaml"
             and firing.event.verified_source_kind == "github"
             and registered is None
             and isinstance(source, GitHubEventSourceConfig)

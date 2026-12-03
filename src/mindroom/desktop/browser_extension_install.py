@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import sys
 import tempfile
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from mindroom.desktop.native_messaging_framing import (
     MINDROOM_BROWSER_EXTENSION_ID,
     NATIVE_MESSAGING_HOST_NAME,
+    allowed_browser_extension_origins,
     compute_extension_id,
 )
 
@@ -33,7 +37,8 @@ _LINUX_BROWSER_HOST_DIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Brave", (".config", "BraveSoftware", "Brave-Browser", "NativeMessagingHosts")),
     ("Chrome", (".config", "google-chrome", "NativeMessagingHosts")),
     ("Chrome Beta", (".config", "google-chrome-beta", "NativeMessagingHosts")),
-    ("Chrome Canary", (".config", "google-chrome-unstable", "NativeMessagingHosts")),
+    ("Chrome Dev", (".config", "google-chrome-unstable", "NativeMessagingHosts")),
+    ("Chrome Canary", (".config", "google-chrome-canary", "NativeMessagingHosts")),
     ("Chromium", (".config", "chromium", "NativeMessagingHosts")),
     ("Edge", (".config", "microsoft-edge", "NativeMessagingHosts")),
     ("Vivaldi", (".config", "vivaldi", "NativeMessagingHosts")),
@@ -72,6 +77,39 @@ def bundled_browser_extension_dir() -> Path:
     raise FileNotFoundError(msg)
 
 
+def _manifest_version(manifest: object) -> str | None:
+    version = manifest.get("version") if isinstance(manifest, dict) else None
+    return (version.strip() or None) if isinstance(version, str) else None
+
+
+def bundled_browser_extension_version(source_dir: Path | None = None) -> str | None:
+    """Read the bundled manifest version, if available."""
+    try:
+        source = bundled_browser_extension_dir() if source_dir is None else source_dir
+        return _manifest_version(json.loads((source / "manifest.json").read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return None
+
+
+def _version_tuple(version: str | None) -> tuple[int, ...]:
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version.strip()):
+        return ()
+    try:
+        return tuple(map(int, version.strip().split(".")))
+    except ValueError:
+        return ()
+
+
+def is_extension_version_outdated(running_version: str | None, bundled_version: str | None) -> bool:
+    """Return whether the running extension is unknown or older than a known bundle."""
+    bundled = _version_tuple(bundled_version)
+    if not bundled:
+        return False
+    running = _version_tuple(running_version)
+    width = max(len(running), len(bundled))
+    return not running or running + (0,) * (width - len(running)) < bundled + (0,) * (width - len(bundled))
+
+
 def default_user_extension_dir(*, home: Path | None = None, platform: str | None = None) -> Path:
     """Return the stable per-user unpacked extension directory for the active platform."""
     base_home = Path.home() if home is None else home
@@ -81,12 +119,12 @@ def default_user_extension_dir(*, home: Path | None = None, platform: str | None
     return base_home / ".local" / "share" / "mindroom" / "browser-extension"
 
 
-def _atomic_write_text(dest: Path, content: str, *, mode: int) -> None:
+def _atomic_write_bytes(dest: Path, content: bytes, *, mode: int) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, raw_tmp = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=dest.parent)
     tmp_path = Path(raw_tmp)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "wb") as handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
@@ -96,6 +134,47 @@ def _atomic_write_text(dest: Path, content: str, *, mode: int) -> None:
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def build_chrome_web_store_zip(output_path: Path, *, source_dir: Path | None = None) -> Path:
+    """Atomically write a deterministic Chrome Web Store archive without the unpacked key."""
+    src = bundled_browser_extension_dir() if source_dir is None else source_dir
+    manifest = json.loads((src / "manifest.json").read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("manifest_version") != 3 or not _manifest_version(manifest):
+        msg = "Chrome Web Store packaging requires a versioned Manifest V3 extension."
+        raise ValueError(msg)
+    if {"host_permissions", "content_scripts"} & manifest.keys():
+        msg = "Chrome Web Store packaging does not allow host_permissions or content_scripts."
+        raise ValueError(msg)
+    output = output_path.absolute()
+    files = {}
+    for file in src.rglob("*"):
+        rel = file.relative_to(src)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        if file.is_file() and file.absolute() != output:
+            files[rel.as_posix()] = file
+    icons = manifest.get("icons")
+    action = manifest.get("action")
+    action_icon = action.get("default_icon") if isinstance(action, dict) else None
+    action_icons = (
+        action_icon.values() if isinstance(action_icon, dict) else (() if action_icon is None else (action_icon,))
+    )
+    if (
+        not isinstance(icons, dict)
+        or any(str(size) not in icons for size in (16, 32, 48, 128))
+        or any(not isinstance(icon, str) or icon not in files for icon in (*icons.values(), *action_icons))
+    ):
+        msg = "Chrome Web Store packaging requires the declared extension icons to exist."
+        raise ValueError(msg)
+    manifest.pop("key", None)
+    archive = BytesIO()
+    with ZipFile(archive, "w") as bundle:
+        for name, file in sorted(files.items()):
+            data = (json.dumps(manifest, indent=2) + "\n").encode() if name == "manifest.json" else file.read_bytes()
+            bundle.writestr(ZipInfo(name), data, compress_type=ZIP_DEFLATED)
+    _atomic_write_bytes(output_path, archive.getvalue(), mode=0o644)
+    return output_path
 
 
 def sync_browser_extension_dir(
@@ -115,7 +194,8 @@ def sync_browser_extension_dir(
         msg = "Bundled extension manifest key does not match MINDROOM_BROWSER_EXTENSION_ID."
         raise ValueError(msg)
 
-    target = default_user_extension_dir() if dest_dir is None else dest_dir.expanduser().resolve()
+    dest = default_user_extension_dir() if dest_dir is None else dest_dir.expanduser()
+    target = dest.parent.resolve() / dest.name  # Replace a destination symlink, not its referent.
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = target.parent / f".{target.name}.staging-{uuid4().hex[:8]}"
     backup = target.parent / f".{target.name}.backup-{uuid4().hex[:8]}"
@@ -127,11 +207,13 @@ def sync_browser_extension_dir(
             moved_old = True
         staging.rename(target)
     except BaseException:
-        if moved_old and backup.exists() and not target.exists():
+        if moved_old and (backup.exists() or backup.is_symlink()) and not target.exists():
             backup.rename(target)
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    if moved_old:
+    if backup.is_symlink():
+        backup.unlink(missing_ok=True)
+    elif moved_old:
         shutil.rmtree(backup, ignore_errors=True)
     return target
 
@@ -150,7 +232,7 @@ def resolve_native_messaging_host_executable(
     # Keep sys.executable unresolved so venv/uv symlinks retain pyvenv.cfg site-packages discovery.
     python_bin = shlex.quote(os.path.abspath(sys.executable))  # noqa: PTH100 - preserve venv symlinks
     script = f'#!/bin/sh\nexec {python_bin} -m mindroom.desktop.native_entry "$@"\n'
-    _atomic_write_text(wrapper_path, script, mode=0o755)
+    _atomic_write_bytes(wrapper_path, script.encode(), mode=0o755)
     return wrapper_path
 
 
@@ -189,13 +271,13 @@ def detect_browser_native_messaging_dirs(
 
 
 def build_native_messaging_manifest(host_executable: Path) -> dict[str, object]:
-    """Build the Chrome Native Messaging host manifest dictionary with pinned allowed origin."""
+    """Build the Chrome Native Messaging host manifest with pinned allowed origins."""
     return {
         "name": NATIVE_MESSAGING_HOST_NAME,
         "description": "MindRoom Browser Control Native Messaging Host",
         "path": str(host_executable),
         "type": "stdio",
-        "allowed_origins": [f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"],
+        "allowed_origins": list(allowed_browser_extension_origins()),
     }
 
 
@@ -207,7 +289,8 @@ def install_native_messaging_manifests(
     include_missing: bool = False,
 ) -> tuple[InstalledNativeMessagingManifest, ...]:
     """Atomically write ``chat.mindroom.browser.json`` for every detected Chromium browser."""
-    payload = json.dumps(build_native_messaging_manifest(host_executable), indent=2) + "\n"
+    manifest = build_native_messaging_manifest(host_executable)
+    payload = (json.dumps(manifest, indent=2) + "\n").encode()
     installed: list[InstalledNativeMessagingManifest] = []
     for browser_name, host_dir in detect_browser_native_messaging_dirs(
         home=home,
@@ -215,7 +298,7 @@ def install_native_messaging_manifests(
         include_missing=include_missing,
     ):
         manifest_path = host_dir / f"{NATIVE_MESSAGING_HOST_NAME}.json"
-        _atomic_write_text(manifest_path, payload, mode=0o644)
+        _atomic_write_bytes(manifest_path, payload, mode=0o644)
         installed.append(InstalledNativeMessagingManifest(browser_name=browser_name, manifest_path=manifest_path))
     return tuple(installed)
 
@@ -255,12 +338,15 @@ def install_browser_extension(
 __all__ = [
     "BrowserExtensionInstallResult",
     "InstalledNativeMessagingManifest",
+    "build_chrome_web_store_zip",
     "build_native_messaging_manifest",
     "bundled_browser_extension_dir",
+    "bundled_browser_extension_version",
     "default_user_extension_dir",
     "detect_browser_native_messaging_dirs",
     "install_browser_extension",
     "install_native_messaging_manifests",
+    "is_extension_version_outdated",
     "resolve_native_messaging_host_executable",
     "sync_browser_extension_dir",
 ]

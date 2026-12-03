@@ -25,10 +25,12 @@ from mindroom.ai import ai_response, stream_agent_response
 from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.budgets.pricing import format_cost_usd
+from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing
 from mindroom.constants import AI_RUN_METADATA_KEY
+from mindroom.delegation.lifecycle import running_child_run
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.final_delivery import AwaitingApproval, Cancelled, Completed, FinalDeliveryOutcome
@@ -62,6 +64,7 @@ from mindroom.llm.usage import MessageMetrics
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.native_compaction import replay_basis
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.participation import ParticipationGate
 from mindroom.providers.identity import model_identity
 from mindroom.reply_turn.request import ResponseRequest
@@ -77,7 +80,8 @@ from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.authoring import Toolkit, current_call
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.events import FailedReply
-from mindroom.tool_system.runtime_context import member_tool_scope, tool_runtime_context
+from mindroom.tool_system.runtime_context import member_tool_scope, require_tool_runtime_context, tool_runtime_context
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY
 from tests.access_schema_support import with_current_room_member_access
 from tests.agent_tool_helpers import UnansweredCallTools, tool_policy
@@ -101,9 +105,11 @@ from tests.conftest import (
     test_runtime_paths,
     unwrap_extracted_collaborator,
 )
+from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import RecordingCompactionLifecycle, SummaryCalls
+from tests.identity_helpers import entity_ids
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
 from tests.scripted_agent_helpers import (
@@ -120,6 +126,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.delegation.lifecycle import ChildRunObservation
     from mindroom.post_response_effects import ResponseOutcome
     from mindroom.response_runner import ResponseRunner
     from mindroom.session_storage.store import ConversationStore
@@ -2262,3 +2269,45 @@ async def test_the_next_reply_anchors_on_the_tools_job_starts_offer(
     stored = _stored(reply, "run-2").metadata or {}
     compaction = stored[AI_RUN_METADATA_KEY]["compaction"]
     assert 50_000 < compaction["request_tokens"] < 50_500
+
+
+@pytest.mark.asyncio
+async def test_delegated_child_does_not_inherit_its_parents_goal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A goal's child sees the inherited denials but not the parent-only tool or owner metadata."""
+    denials = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, "plugin:charge"}))
+    child_runs: list[ChildRunObservation] = []
+
+    async def check_child_policy() -> None:
+        assert require_tool_runtime_context().turn_restrictions == denials
+        observation = running_child_run()
+        assert observation is not None
+        child_runs.append(observation)
+
+    reply = _reply(
+        tmp_path,
+        monkeypatch,
+        [
+            calls(tool_call("run_subagent", "delegate", agent_name="helper", task="Check the report")),
+            calls(tool_call("complete_goal", "finish-goal")),
+            answer("Parent done."),
+        ],
+        tools=("delegate",),
+    )
+    reply.config.agents["assistant"].delegate_to = ["helper"]
+    reply.config.agents["helper"] = AgentConfig(display_name="Helper")
+    entity_ids(reply.config, reply.runtime_paths)
+    scope = GitHubPRScope("github", REQUESTER_ID, "assistant", ROOM_ID, THREAD_ID, "1" * 64)
+    reply.runtime = replace(reply.runtime, turn_restrictions=replace(denials, github_pr_scope=scope))
+    child = ScriptedModel([[Await(check_child_policy), *answer("Child done.")]])
+    ScriptedAgents({"default": reply.model, "assistant": reply.model, "helper": child}).install(monkeypatch)
+    chunks = await _stream(reply, prompt="Check the report", owner_run=OwnerRun(OwnerRunOption.GOAL, "$goal"))
+    assert len(child_runs) == 1, chunks
+    record = child_runs[0].current_record()
+    assert record is not None
+    assert restore_owner_run(record) is None
+    assert "complete_goal" in {tool.name for tool in reply.model.requests[0].tools}
+    assert "complete_goal" not in {tool.name for tool in child.requests[0].tools}
+    assert restore_owner_run(_stored(reply)) == OwnerRun(OwnerRunOption.GOAL, "$goal", fulfilled=True)

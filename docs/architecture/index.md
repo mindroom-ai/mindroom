@@ -10,6 +10,7 @@ icon: lucide/layout
 - [Internal Turn CLI](agent-cli.md) - Why minimal-mode CLI calls are owned by one response turn, and how they recover
 - [Agent Orchestration](orchestration.md) - Room setup, session-storage recovery, and runtime replacement rationale
 - [Bot Runtime](bot-runtime.md) - Why the turn runtime is split as it is, the invariants its seams protect, and planned simplifications
+- [Durable Turn Authority](durable-turn-authority.md) - Which limits survive an approval, a derived execution, or a rerun, and which owner records them
 - [Reply Messages](reply-messages.md) - The outcomes the reply design rules out, the decisions behind it, its accepted limitations, and the invariants tests pin
 - [Egress Broker Design](egress-broker-design.md) - Why the credential-injecting egress broker is built the way it is
 - [Code Map](code-map.md) - The inbound turn pipeline at module level, key modules and their purpose, and where persistent state lives

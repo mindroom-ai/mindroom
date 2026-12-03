@@ -35,7 +35,13 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 import pytest
 import pytest_asyncio
 
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND, ScheduledHistoryBudget
+from mindroom.dispatch_source import (
+    MESSAGE_SOURCE_KIND,
+    REACTIVE_TRIGGER_SOURCE_KIND,
+    SCHEDULED_SOURCE_KIND,
+    SILENT_SCHEDULE_SOURCE_KIND,
+    ScheduledHistoryBudget,
+)
 from mindroom.event_journal import (
     AdmissionResult,
     ApprovalCall,
@@ -94,7 +100,9 @@ from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
-    SLACK_WRITE_CAPABILITY,
+    MALFORMED_TURN_RESTRICTIONS,
+    SCRIPT_CHECK_WRITE_CAPABILITY,
+    UNRESTRICTED,
     GitHubPRScope,
     TurnRestrictions,
 )
@@ -6956,62 +6964,105 @@ class TestApprovalContinuations:
                 restrictions=restrictions,
             ),
         )
+        expected = (
+            TurnRestrictions(restrictions.denied | {SCRIPT_CHECK_WRITE_CAPABILITY}) if local_only else restrictions
+        )
         await paused_for_approval(alice, continuation)
-        assert await alice.approvals.approval_continuation("approval-1") == continuation
+        assert await alice.approvals.approval_continuation("approval-1") == replace(
+            continuation,
+            origin=replace(continuation.origin, restrictions=expected),
+        )
 
         stored = await self.stored_context(alice)
         assert stored.pop("scheduled_history_budget") is None
         await self.store_context(alice, stored)
         restored = await alice.approvals.approval_continuation("approval-1")
         assert restored is not None
-        assert restored.origin.restrictions == restrictions
+        assert restored.origin.restrictions == expected
         assert restored.history_replay_disabled is local_only
         assert restored.scheduled_history_budget == (
             ScheduledHistoryBudget(limit=0, source_event_id="$source-2") if local_only else None
         )
 
-    @pytest.mark.parametrize("codec", ["bound", "legacy", "invalid", "explicit-unrestricted"])
+    @pytest.mark.parametrize(
+        ("intent", "source_kind", "automation_origin"),
+        [
+            (TurnIntent.ROUTER_HANDOFF, SCHEDULED_SOURCE_KIND, None),
+            (TurnIntent.SCHEDULED_FIRE, MESSAGE_SOURCE_KIND, None),
+            (TurnIntent.ROUTER_HANDOFF, MESSAGE_SOURCE_KIND, SCHEDULED_SOURCE_KIND),
+            (TurnIntent.JOB_FOLLOW_UP, MESSAGE_SOURCE_KIND, None),
+        ],
+    )
+    async def test_pre_upgrade_unattended_approval_restores_script_check_denial(
+        self,
+        alice: PrincipalStore,
+        intent: TurnIntent,
+        source_kind: str,
+        automation_origin: str | None,
+    ) -> None:
+        """A paused unattended turn resumes without ingress, even if its stored policy was null."""
+        await self.admit_sources(alice)
+        pause = self.continuation()
+        pause = replace(
+            pause,
+            origin=replace(pause.origin, intent=intent, source_kind=source_kind, automation_origin=automation_origin),
+        )
+        assert await paused_for_approval(alice, pause) is not None
+        assert (await self.stored_context(alice))["origin"]["restrictions"] is None
+        restored = await alice.approvals.approval_continuation(pause.approval_id)
+        assert restored is not None
+        assert restored.origin.restrictions == TurnRestrictions(frozenset({SCRIPT_CHECK_WRITE_CAPABILITY}))
+
+    @pytest.mark.parametrize(
+        ("codec", "source_kind"),
+        [
+            ("exact", MESSAGE_SOURCE_KIND),
+            ("exact", REACTIVE_TRIGGER_SOURCE_KIND),
+            ("null", MESSAGE_SOURCE_KIND),
+            ("legacy", MESSAGE_SOURCE_KIND),
+            ("malformed", MESSAGE_SOURCE_KIND),
+        ],
+    )
     async def test_continuation_restores_turn_restrictions(
         self,
         journal_database: Callable[[], EventJournalStore],
         codec: str,
+        source_kind: str,
     ) -> None:
-        """A real approval keeps its original scope; only a legacy outer hook recovers solely the denials."""
-        first = journal_database().principal("agent@alice")
-        await self.admit_sources(first)
-        ordinary = TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY}))
-        bound = replace(
-            ordinary,
-            github_pr_scope=GitHubPRScope(
-                source_id="gh",
-                requester_id=ALICE,
-                agent_name="agent",
-                room_id=ROOM,
-                thread_id="$thread",
-                allowed_repos_digest="1" * 64,
-            ),
+        """Only a snapshot of the same turn retains the exception; explicit null overrides legacy provenance."""
+        principal = journal_database().principal("agent@alice")
+        await self.admit_sources(principal)
+        pause = self.continuation()
+        plugin = "plugin:charge"
+        scope = GitHubPRScope("gh", pause.requester_id, pause.entity_name, pause.room_id, pause.thread_id, "1" * 64)
+        expected = (
+            UNRESTRICTED
+            if codec == "null"
+            else TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, plugin}), scope)
         )
-        original = self.continuation()
-        expected = TurnRestrictions() if codec == "explicit-unrestricted" else bound
-        continuation = replace(
-            original,
-            origin=replace(original.origin, restrictions=expected),
+        pause = replace(
+            pause,
+            origin=replace(pause.origin, source_kind=source_kind, restrictions=expected),
             hook_source="event_source:github:gh",
         )
-        await paused_for_approval(first, continuation)
-        if codec in {"legacy", "invalid"}:
-            stored = await self.stored_context(first)
-            if codec == "legacy":
-                del stored["origin"]["restrictions"]
-                expected = ordinary
-            else:
-                stored["origin"]["restrictions"] = []
-                expected = TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
-            await self.store_context(first, stored)
-        reopened = journal_database().principal("agent@alice")
-        restored = await reopened.approvals.approval_continuation("approval-1")
+        assert await paused_for_approval(principal, pause) is not None
+        stored = await self.stored_context(principal)
+        if codec == "null":
+            assert stored["origin"]["restrictions"] is None
+        elif codec == "legacy":
+            del stored["origin"]["restrictions"]
+            expected = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+            await self.store_context(principal, stored)
+        elif codec == "malformed":
+            stored["origin"]["restrictions"] = []
+            expected = MALFORMED_TURN_RESTRICTIONS
+            await self.store_context(principal, stored)
+        restored = await journal_database().principal("agent@alice").approvals.approval_continuation(pause.approval_id)
         assert restored is not None
+        if source_kind == REACTIVE_TRIGGER_SOURCE_KIND:
+            expected = replace(expected, denied=expected.denied | {SCRIPT_CHECK_WRITE_CAPABILITY})
         assert restored.origin.restrictions == expected
+        assert restored.origin.restrictions.denies(plugin) is (codec in {"exact", "malformed"})
 
     async def test_continuation_without_a_turn_id_loads_with_its_approval_id(self, alice: PrincipalStore) -> None:
         """A continuation keeps its paused turn's ID; one stored before continuations kept it reads its approval's ID."""
@@ -7039,7 +7090,14 @@ class TestApprovalContinuations:
         await self.admit_sources(alice)
         continuation = replace(self.continuation(), reply_to_event_id="$person")
         if follow_up:
-            continuation = replace(continuation, origin=replace(continuation.origin, intent=TurnIntent.JOB_FOLLOW_UP))
+            continuation = replace(
+                continuation,
+                origin=replace(
+                    continuation.origin,
+                    intent=TurnIntent.JOB_FOLLOW_UP,
+                    restrictions=TurnRestrictions(frozenset({SCRIPT_CHECK_WRITE_CAPABILITY})),
+                ),
+            )
         await paused_for_approval(alice, continuation)
         assert await alice.approvals.approval_continuation("approval-1") == continuation
 

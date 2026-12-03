@@ -7,13 +7,23 @@ import time
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND, ScheduledHistoryBudget
+from mindroom.dispatch_source import (
+    SCHEDULED_SOURCE_KIND,
+    SILENT_SCHEDULE_SOURCE_KIND,
+    ScheduledHistoryBudget,
+    is_automation_source_kind,
+)
 from mindroom.history.types import HistoryScope
 from mindroom.redaction import redact_sensitive_text
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload, serialize_tool_execution_identity
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
-from mindroom.turn_restrictions import from_legacy_hook_source, parse_turn_restrictions
+from mindroom.turn_restrictions import (
+    UNATTENDED_TURN_RESTRICTIONS,
+    TurnRestrictions,
+    from_legacy_hook_source,
+    parse_turn_restrictions,
+)
 
 from . import approval_calls, approval_signals, membership_state, outbox, reply_messages, reply_spans
 from .models import DeliveryStage
@@ -182,6 +192,26 @@ def _origin_to_dict(origin: TurnOrigin) -> dict[str, object]:
 
 def _origin_from_dict(stored: Mapping[str, object], *, legacy_hook_source: object) -> TurnOrigin:
     """Restore one exact hook origin from the durable snapshot."""
+    intent = TurnIntent(cast("str", stored["intent"]))
+    source_kind = cast("str", stored["source_kind"])
+    automation_origin = raw_origin if isinstance(raw_origin := stored.get("automation_origin"), str) else None
+    # LEGACY_COMPAT: Approval continuations with watch provenance only on the outer context.
+    # Legacy format: `context_json.hook_source` when `origin.restrictions` is absent.
+    # Last legacy release: v2026.12.80 is the newest native writer at implementation; replacement: unreleased.
+    # Handling: restore legacy denials only; a new snapshot retains the exact bound scope of the paused turn.
+    # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_restores_turn_restrictions.
+    restrictions = (
+        parse_turn_restrictions(stored["restrictions"], allow_none=True)
+        if "restrictions" in stored
+        else from_legacy_hook_source(legacy_hook_source if isinstance(legacy_hook_source, str) else None)
+    )
+    # A pre-upgrade pause bypasses current ingress. Reapply the unattended floor, not a derived policy.
+    if (
+        is_automation_source_kind(source_kind)
+        or is_automation_source_kind(automation_origin)
+        or intent in {TurnIntent.SCHEDULED_FIRE, TurnIntent.JOB_FOLLOW_UP}
+    ):
+        restrictions = TurnRestrictions.combine((restrictions, UNATTENDED_TURN_RESTRICTIONS))
     return TurnOrigin(
         transport_sender_id=cast("str", stored["transport_sender_id"]),
         requester_id=cast("str", stored["requester_id"]),
@@ -189,8 +219,8 @@ def _origin_from_dict(stored: Mapping[str, object], *, legacy_hook_source: objec
         requester_entity_name=cast("str | None", stored.get("requester_entity_name")),
         sender_kind=SenderKind(cast("str", stored["sender_kind"])),
         requester_kind=SenderKind(cast("str", stored["requester_kind"])),
-        intent=TurnIntent(cast("str", stored["intent"])),
-        source_kind=cast("str", stored["source_kind"]),
+        intent=intent,
+        source_kind=source_kind,
         trust=TurnTrust(cast("str", stored["trust"])),
         # LEGACY_COMPAT: Approval continuation origins without the acts-for-requester flag.
         # Legacy format: the stored origin of an approval continuation had no acts_for_requester key.
@@ -201,17 +231,8 @@ def _origin_from_dict(stored: Mapping[str, object], *, legacy_hook_source: objec
         #   continuation paused before contact turns let another sender's message run for an agent's owner.
         # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_origin_without_the_acts_for_requester_flag_loads_with_it_unset.
         acts_for_requester=stored.get("acts_for_requester") is True,
-        automation_origin=(raw_origin if isinstance(raw_origin := stored.get("automation_origin"), str) else None),
-        # LEGACY_COMPAT: Approval continuations with watch provenance only on the outer context.
-        # Legacy format: `context_json.hook_source` when `origin.restrictions` is absent.
-        # Last legacy release: v2026.12.80 is the newest native writer at implementation; replacement: unreleased.
-        # Handling: restore legacy denials only; a new snapshot retains the exact bound scope of the paused turn.
-        # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_restores_turn_restrictions.
-        restrictions=(
-            parse_turn_restrictions(stored["restrictions"])
-            if "restrictions" in stored
-            else from_legacy_hook_source(legacy_hook_source if isinstance(legacy_hook_source, str) else None)
-        ),
+        automation_origin=automation_origin,
+        restrictions=restrictions,
     )
 
 

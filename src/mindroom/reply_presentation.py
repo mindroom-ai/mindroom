@@ -373,6 +373,6 @@ def decode_presentation(stored: str) -> Presentation:
         ai_run=cast("dict[str, Any] | None", ai_run),
         # An absent field has no denials; a present null is malformed just like any other invalid payload.
         turn_restrictions=(
-            parse_turn_restrictions(data["turn_restrictions"] or {}) if "turn_restrictions" in data else UNRESTRICTED
+            parse_turn_restrictions(data["turn_restrictions"]) if "turn_restrictions" in data else UNRESTRICTED
         ),
     )

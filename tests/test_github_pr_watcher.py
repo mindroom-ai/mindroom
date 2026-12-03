@@ -62,6 +62,7 @@ from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtim
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
+    SCRIPT_CHECK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
     github_allowed_repos_digest,
@@ -222,7 +223,7 @@ def _scoped_turn(config: Config, paths: RuntimePaths) -> ToolRuntimeContext:
     return replace(
         _tool_ctx(config, paths),
         turn_restrictions=TurnRestrictions(
-            denied=frozenset({AUTOMATION_WRITE_CAPABILITY}),
+            denied=frozenset({AUTOMATION_WRITE_CAPABILITY, SCRIPT_CHECK_WRITE_CAPABILITY}),
             github_pr_scope=GitHubPRScope(
                 source_id="gh",
                 requester_id=_OWNER,

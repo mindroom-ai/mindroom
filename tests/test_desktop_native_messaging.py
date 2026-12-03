@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import os
+import shutil
 import socket
 import stat
 import struct
@@ -15,18 +16,28 @@ import tempfile
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from zipfile import ZipFile
 
 import pytest
 from PIL import Image
 from typer.testing import CliRunner
 
 from mindroom.cli.desktop import desktop_app
+from mindroom.desktop import native_entry, native_messaging_framing
 from mindroom.desktop.browser_extension_hub import (
     BrowserExtensionHub,
     ExtensionPeerDisconnectedError,
     ExtensionRPCError,
 )
-from mindroom.desktop.browser_extension_install import bundled_browser_extension_dir, install_browser_extension
+from mindroom.desktop.browser_extension_install import (
+    build_chrome_web_store_zip,
+    build_native_messaging_manifest,
+    bundled_browser_extension_dir,
+    bundled_browser_extension_version,
+    install_browser_extension,
+    is_extension_version_outdated,
+    sync_browser_extension_dir,
+)
 from mindroom.desktop.native_host import NativeDesktopHost, NativeHostDependencies, serve_native_stream
 from mindroom.desktop.native_messaging_framing import (
     CHUNK_THRESHOLD_BYTES,
@@ -35,6 +46,8 @@ from mindroom.desktop.native_messaging_framing import (
     MINDROOM_BROWSER_EXTENSION_ID,
     NATIVE_MESSAGING_HOST_NAME,
     ChunkReassembler,
+    allowed_browser_extension_ids,
+    allowed_browser_extension_origins,
     compute_extension_id,
     encode_chunked_frames,
     ensure_secure_socket_dir,
@@ -46,6 +59,8 @@ from tests.desktop_helpers import runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from mindroom.desktop.browser_extension_hub import ExtensionPeer
 
 
 @pytest.fixture
@@ -66,13 +81,14 @@ async def _connect_raw_peer(
     browser_name: str = "Chrome",
     instance_id: str = "inst-1",
     paused: bool = False,
+    extension_version: str = "1.0.0",
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     reader, writer = await asyncio.open_unix_connection(str(socket_path))
     hello = {
         "t": "hello",
         "browserName": browser_name,
         "userAgent": f"Mozilla/5.0 {browser_name}/135.0.0.0",
-        "extensionVersion": "1.0.0",
+        "extensionVersion": extension_version,
         "instanceId": instance_id,
         "paused": paused,
     }
@@ -81,7 +97,11 @@ async def _connect_raw_peer(
     return reader, writer
 
 
-async def _read_shim_message(stdout: asyncio.StreamReader, reassembler: ChunkReassembler) -> dict[str, Any]:
+async def _read_shim_message(
+    stdout: asyncio.StreamReader,
+    reassembler: ChunkReassembler | None = None,
+) -> dict[str, Any]:
+    reassembler = reassembler or ChunkReassembler()
     while True:
         header = await asyncio.wait_for(stdout.readexactly(4), timeout=5.0)
         (length,) = struct.unpack("<I", header)
@@ -92,8 +112,9 @@ async def _read_shim_message(stdout: asyncio.StreamReader, reassembler: ChunkRea
 
 
 async def _answer_rpc_error(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-    (length,) = struct.unpack("<I", await reader.readexactly(4))
-    req = json.loads((await reader.readexactly(length)).decode("utf-8"))
+    while (req := await _read_shim_message(reader))["t"] == "hub_info":
+        pass
+    assert req["t"] == "req"
     writer.write(_frame_json({"t": "res", "id": req["id"], "error": {"code": -32001, "message": "No session"}}))
     await writer.drain()
 
@@ -114,7 +135,9 @@ def test_extension_manifest_key_permissions_and_icons() -> None:
 
     assert manifest["manifest_version"] == 3
     assert manifest["name"] == "MindRoom Browser Control"
-    assert manifest["version"] == "1.1.0"
+    assert manifest["version"] == bundled_browser_extension_version() == "1.2.0"
+    assert manifest["minimum_chrome_version"] == "125"
+    assert manifest["homepage_url"] == "https://mindroom.chat"
     assert manifest["permissions"] == ["debugger", "tabs", "tabGroups", "nativeMessaging", "alarms", "storage"]
     assert "host_permissions" not in manifest
     assert "content_scripts" not in manifest
@@ -134,6 +157,94 @@ def test_extension_manifest_key_permissions_and_icons() -> None:
         with Image.open(icon_file) as img:
             assert img.format == "PNG"
             assert img.size == (size, size)
+
+
+@pytest.mark.parametrize(
+    ("running", "bundled", "outdated"),
+    [
+        (None, None, False),
+        (None, "not.a.version", False),
+        (None, "0", True),
+        ("", "1.2.0", True),
+        ("1.-2", "1.2.0", True),
+        ("1.2.", "1.2.0", True),
+        ("1.2", "1.2.0", False),
+        ("1.2", "1.2.0.1", True),
+        ("1.10", "1.2.0", False),
+        (" 1.02.3 ", "1.10", True),
+    ],
+)
+def test_extension_versions(running: str | None, bundled: str | None, outdated: bool) -> None:
+    """Use numeric components, pad zeros, and only flag stale when the bundle version is known."""
+    assert is_extension_version_outdated(running, bundled) is outdated
+
+
+def test_bundled_manifest_version_unavailable_or_invalid(tmp_path: Path) -> None:
+    """Reading a missing, malformed or wrongly typed manifest never breaks the handshake."""
+    assert bundled_browser_extension_version(tmp_path) is None
+    for raw, expected in [
+        ("{", None),
+        ("[]", None),
+        ('{"version":0}', None),
+        ('{"version":" "}', None),
+        ('{"version":" 1.2 "}', "1.2"),
+    ]:
+        (tmp_path / "manifest.json").write_text(raw, encoding="utf-8")
+        assert bundled_browser_extension_version(tmp_path) == expected
+
+
+def test_chrome_web_store_archive_is_keyless_and_deterministic(tmp_path: Path) -> None:
+    """Preserve bundled assets, exclude hidden entries, and don't overwrite the zip on validation failure."""
+    source = shutil.copytree(bundled_browser_extension_dir(), tmp_path / "source")
+    (source / ".DS_Store").touch()
+    (source / ".hidden").mkdir()
+    (source / ".hidden" / "file.js").touch()
+    output = source / "store.zip"
+    assert build_chrome_web_store_zip(output, source_dir=source) == output
+    archive_bytes = output.read_bytes()
+    assert build_chrome_web_store_zip(output, source_dir=source).read_bytes() == archive_bytes
+    manifest_file = source / "manifest.json"
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    with ZipFile(output) as archive:
+        assert archive.namelist() == sorted(archive.namelist())
+        assert {".DS_Store", ".hidden/file.js"}.isdisjoint(archive.namelist())
+        assert {info.date_time for info in archive.infolist()} == {(1980, 1, 1, 0, 0, 0)}
+        assert json.loads(archive.read("manifest.json")) == {k: v for k, v in manifest.items() if k != "key"}
+        assert archive.read("background.js") == (source / "background.js").read_bytes()
+        assert all(icon in archive.namelist() for icon in manifest["icons"].values())
+    invalid_manifests: tuple[dict[str, object], ...] = (
+        {"manifest_version": 2},
+        {"version": ""},
+        {"icons": {**manifest["icons"], "128": "missing.png"}},
+        {"action": {"default_icon": "missing.png"}},
+        {"host_permissions": []},
+        {"content_scripts": []},
+    )
+    for invalid in invalid_manifests:
+        manifest_file.write_text(json.dumps({**manifest, **invalid}), encoding="utf-8")
+        with pytest.raises(ValueError, match="Chrome Web Store packaging"):
+            build_chrome_web_store_zip(output, source_dir=source)
+        assert output.read_bytes() == archive_bytes
+
+
+def test_store_and_unpacked_origins(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The installer and shim agree on both IDs, and the shim still accepts exactly one origin."""
+    store_id = "a" * 32
+    monkeypatch.setattr(native_messaging_framing, "MINDROOM_CHROME_WEB_STORE_EXTENSION_ID", store_id)
+    monkeypatch.setattr(native_entry, "run_native_messaging_shim", lambda: 0)
+    assert allowed_browser_extension_ids() == (store_id, MINDROOM_BROWSER_EXTENSION_ID)
+    origins = (f"chrome-extension://{store_id}/", f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/")
+    assert allowed_browser_extension_origins() == origins
+    assert build_native_messaging_manifest(Path("/helper"))["allowed_origins"] == list(origins)
+    for origin in origins:
+        assert native_entry._dispatch_native_messaging_argv([origin]) == 0
+    assert native_entry._dispatch_native_messaging_argv(origins) == 1
+    error = capsys.readouterr().err
+    assert all(origin in error for origin in origins)
+    for invalid in ("a" * 31, "q" * 32, store_id.upper()):
+        monkeypatch.setattr(native_messaging_framing, "MINDROOM_CHROME_WEB_STORE_EXTENSION_ID", invalid)
+        with pytest.raises(ValueError, match="Invalid Chromium extension ID"):
+            allowed_browser_extension_origins()
 
 
 def test_framing_chunking_reassembly_bounds_and_stale_eviction() -> None:
@@ -240,6 +351,25 @@ def test_native_entry_cli_validates_chrome_extension_origin(short_sock_dir: Path
     assert invalid.returncode != 0
 
 
+async def _verify_shim_backpressure(hub: BrowserExtensionHub, stdin: asyncio.StreamWriter) -> None:
+    # Exercise a full socket buffer and more frames than the shim's queue can hold.
+    assert hub.active_peer is not None
+    received: list[Any] = []
+    hub.add_event_listener(lambda _peer, _method, params: received.append(params[0]))
+    payloads = ["X" * (1600 * 1024), *range(2100)]
+    burst = b"".join(_frame_json({"t": "event", "method": "burst", "params": [p]}) for p in payloads)
+    transport = hub.active_peer.writer.transport
+    transport.pause_reading()
+    try:
+        stdin.write(burst)
+        await asyncio.sleep(0.25)  # Longer than the shim's idle poll interval.
+    finally:
+        transport.resume_reading()
+    await stdin.drain()
+    await _wait_until(lambda: bool(received) and received[-1] == payloads[-1])
+    assert received == payloads
+
+
 @pytest.mark.asyncio
 async def test_native_messaging_shim_chunks_large_payloads_and_reconnects_across_hub_restart(
     short_sock_dir: Path,
@@ -286,12 +416,14 @@ async def test_native_messaging_shim_chunks_large_payloads_and_reconnects_across
         await _wait_until(lambda: hub.active_peer is not None)
         assert hub.active_peer is not None
         assert hub.active_peer.browser_name == "Brave"
+        assert (await _read_shim_message(proc.stdout, reassembler))["t"] == "hub_info"
 
         huge_payload = {"t": "req", "id": "big-1", "method": "echo", "params": {"blob": "X" * (1_600 * 1024)}}
         read_task = asyncio.create_task(_read_shim_message(proc.stdout, reassembler))
         await hub.active_peer.send_message(huge_payload)
         assert await read_task == huge_payload
 
+        await _verify_shim_backpressure(hub, proc.stdin)
         await hub.stop()
         assert await _read_shim_message(proc.stdout, reassembler) == {"t": "relay_status", "connected": False}
 
@@ -325,33 +457,39 @@ async def test_native_messaging_shim_chunks_large_payloads_and_reconnects_across
 async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_dir: Path) -> None:
     """Hub supports multi-browser activatePeer switching, RPC error codes, and automatic disconnect failover."""
     sock_path = short_sock_dir / "live" / "relay.sock"
-    hub = BrowserExtensionHub(socket_path=sock_path)
-    status_changes = 0
-    active_switches: list[str | None] = []
-
-    def _bump() -> None:
-        nonlocal status_changes
-        status_changes += 1
-
-    hub.add_status_listener(_bump)
-    hub.add_active_peer_listener(lambda peer: active_switches.append(peer.browser_name if peer else None))
+    hub = BrowserExtensionHub(socket_path=sock_path, bundled_extension_version="1.2.0")
     await hub.start()
+
+    def hub_info(*, active: bool, outdated: bool) -> dict[str, object]:
+        return {"t": "hub_info", "bundledExtensionVersion": "1.2.0", "activePeer": active, "outdated": outdated}
+
     try:
-        _r1, w1 = await _connect_raw_peer(sock_path, browser_name="Chrome", instance_id="chrome-1")
-        await _wait_until(lambda: hub.active_peer is not None)
+        r1, w1 = await _connect_raw_peer(sock_path, browser_name="Chrome", instance_id="chrome-1")
+        assert await _read_shim_message(r1) == hub_info(active=True, outdated=True)
         chrome_peer = hub.active_peer
         assert chrome_peer is not None
 
-        r2, w2 = await _connect_raw_peer(sock_path, browser_name="Brave", instance_id="brave-1")
-        await _wait_until(lambda: len(hub.peers) == 2)
+        r2, w2 = await _connect_raw_peer(
+            sock_path,
+            browser_name=" Brave ",
+            instance_id="brave-1",
+            extension_version=" 1.2 ",
+        )
+        assert await _read_shim_message(r1) == hub_info(active=True, outdated=True)
+        assert await _read_shim_message(r2) == hub_info(active=False, outdated=False)
         assert hub.active_peer is chrome_peer
-        assert len(hub.status_summary()["connected_browsers"]) == 2
+        status = hub.status_summary()
+        assert status["bundled_extension_version"] == "1.2.0"
+        assert status["outdated"] is True
+        assert [peer["outdated"] for peer in status["connected_browsers"]] == [True, False]
 
         w2.write(_frame_json({"t": "event", "method": "extension.activatePeer", "params": []}))
         await w2.drain()
-        await _wait_until(lambda: hub.active_peer is not None and hub.active_peer.browser_name == "Brave")
+        assert await _read_shim_message(r1) == hub_info(active=False, outdated=True)
+        assert await _read_shim_message(r2) == hub_info(active=True, outdated=False)
         brave_peer = hub.active_peer
         assert brave_peer is not None
+        assert hub.status_summary()["outdated"] is False
 
         responder = asyncio.create_task(_answer_rpc_error(r2, w2))
         with pytest.raises(ExtensionRPCError) as rpc_err:
@@ -359,22 +497,179 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
         await responder
         assert rpc_err.value.code == -32001
 
-        pending_req = asyncio.create_task(brave_peer.request("tabs.list", {}))
-        await asyncio.sleep(0.02)
         w2.close()
         await w2.wait_closed()
-        with pytest.raises(ExtensionPeerDisconnectedError):
-            await pending_req
-        await _wait_until(lambda: hub.active_peer is chrome_peer)
-        assert status_changes >= 3
-
+        assert await _read_shim_message(r1) == hub_info(active=True, outdated=True)
+        assert hub.active_peer is chrome_peer
         w1.close()
         await w1.wait_closed()
         await _wait_until(lambda: hub.active_peer is None)
         assert hub.status_summary()["state"] == "waiting"
-        assert active_switches == ["Chrome", "Brave", "Chrome", None]
+        assert hub.status_summary()["outdated"] is False
     finally:
         await hub.stop()
+
+
+@pytest.mark.asyncio
+async def test_hub_reconnect_replaces_active_peer_without_transient_failover(short_sock_dir: Path) -> None:
+    """Replace the active peer object, fail its pending RPCs, and serialize pongs on the new peer."""
+    hub = BrowserExtensionHub(socket_path=short_sock_dir / "live" / "relay.sock")
+    await hub.start()
+    try:
+        r1, w1 = await _connect_raw_peer(hub.socket_path, browser_name="Brave", instance_id="brave-1")
+        assert (await _read_shim_message(r1))["activePeer"] is True
+        old_peer = hub.active_peer
+        assert old_peer is not None
+        r2, w2 = await _connect_raw_peer(hub.socket_path)
+        assert (await _read_shim_message(r2))["activePeer"] is False
+        active_switches: list[ExtensionPeer | None] = []
+        hub.add_active_peer_listener(active_switches.append)
+
+        pending_req = asyncio.create_task(old_peer.request("tabs.list", {}))
+        assert await _read_shim_message(r1) == {
+            "t": "hub_info",
+            "bundledExtensionVersion": "1.2.0",
+            "activePeer": True,
+            "outdated": True,
+        }
+        assert (await _read_shim_message(r1))["method"] == "tabs.list"
+        r3, w3 = await _connect_raw_peer(hub.socket_path, browser_name="Brave", instance_id=" brave-1 ")
+        assert await _read_shim_message(r3) == {
+            "t": "hub_info",
+            "bundledExtensionVersion": "1.2.0",
+            "activePeer": True,
+            "outdated": True,
+        }
+        replacement = hub.active_peer
+        assert replacement is not None
+        assert replacement is not old_peer
+        assert active_switches == [replacement]
+        assert replacement.browser_name == "Brave"
+        with pytest.raises(ExtensionPeerDisconnectedError):
+            await pending_req
+
+        async with replacement._write_lock:
+            w3.write(_frame_json({"t": "ping", "ts": 99}))
+            await w3.drain()
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(r3.readexactly(4), timeout=0.05)
+        assert await _read_shim_message(r3) == {"t": "pong", "ts": 99}
+
+        w3.write(
+            _frame_json(
+                {
+                    "t": "hello",
+                    "browserName": ["x"],
+                    "instanceId": {},
+                    "userAgent": "a" * 600,
+                    "extensionVersion": ["1.2.0"],
+                },
+            ),
+        )
+        await w3.drain()
+        assert (await _read_shim_message(r3))["t"] == "hub_info"
+        assert replacement.browser_name == "Chromium"
+        assert replacement.instance_id == replacement.extension_version == ""
+        assert len(replacement.user_agent) == 512
+        for writer in (w1, w2, w3):
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        await hub.stop()
+
+
+@pytest.mark.asyncio
+async def test_hub_restores_preferred_browser_after_eof_first(short_sock_dir: Path) -> None:
+    """A failover must not overwrite the selection even when EOF precedes the replacement hello."""
+    hub = BrowserExtensionHub(socket_path=short_sock_dir / "live" / "relay.sock")
+    await hub.start()
+    try:
+        r1, w1 = await _connect_raw_peer(hub.socket_path, instance_id="chrome-1")
+        r2, w2 = await _connect_raw_peer(hub.socket_path, browser_name="Brave", instance_id="brave-1")
+        assert (await _read_shim_message(r1))["activePeer"] is True
+        assert (await _read_shim_message(r2))["activePeer"] is False
+        seen: list[str | None] = []
+        hub.add_active_peer_listener(lambda peer: seen.append(peer.browser_name if peer else None))
+
+        w1.close()
+        await w1.wait_closed()
+        assert (await _read_shim_message(r2))["activePeer"] is True
+        r3, w3 = await _connect_raw_peer(hub.socket_path, instance_id="chrome-1")
+        assert (await _read_shim_message(r3))["activePeer"] is True
+        assert (await _read_shim_message(r2))["activePeer"] is False
+        assert seen == ["Brave", "Chrome"]
+        for writer in (w2, w3):
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        await hub.stop()
+
+
+@pytest.mark.asyncio
+async def test_hub_stop_with_client_connecting(short_sock_dir: Path) -> None:
+    """A socket queued for accept immediately before shutdown must not hold wait_closed open."""
+    path = short_sock_dir / "live" / "relay.sock"
+    hub = BrowserExtensionHub(socket_path=path)
+    await hub.start()
+    reader, writer = await _connect_raw_peer(path)
+    try:
+        assert (await _read_shim_message(reader))["activePeer"] is True
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as late_client:
+            late_client.connect(str(path))
+            async with asyncio.timeout(1):
+                await hub.stop()
+        assert await reader.read() == b""
+        assert not path.exists()
+        assert not hub.peers
+        assert not hub._client_tasks
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await hub.stop()
+
+
+@pytest.mark.asyncio
+async def test_hub_stop_preserves_replacement_socket(short_sock_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A new hub can take over the socket while the old one is still draining a client."""
+    path = short_sock_dir / "live" / "relay.sock"
+    first = BrowserExtensionHub(socket_path=path)
+    replacement = BrowserExtensionHub(socket_path=path)
+    await first.start()
+    reader, writer = await _connect_raw_peer(path)
+    draining, release = asyncio.Event(), asyncio.Event()
+    try:
+        assert (await _read_shim_message(reader))["activePeer"] is True
+        peer = first.active_peer
+        assert peer is not None
+        wait_closed = peer.writer.wait_closed
+
+        async def pause_client_close() -> None:
+            draining.set()
+            await release.wait()
+            await wait_closed()
+
+        monkeypatch.setattr(peer.writer, "wait_closed", pause_client_close)
+        stop_task = asyncio.create_task(first.stop())
+        try:
+            await asyncio.wait_for(draining.wait(), timeout=5)
+            assert not first.running
+            await replacement.start()
+        finally:
+            release.set()
+            await stop_task
+
+        assert path.is_socket()
+        new_reader, new_writer = await _connect_raw_peer(path)
+        try:
+            assert (await _read_shim_message(new_reader))["activePeer"] is True
+        finally:
+            new_writer.close()
+            await new_writer.wait_closed()
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await replacement.stop()
+        await first.stop()
 
 
 @pytest.mark.asyncio
@@ -442,6 +737,19 @@ async def test_native_host_pushes_live_status_frames_on_extension_state_changes(
         await host.extension_hub.stop()
 
 
+def test_extension_sync_replaces_destination_symlink_without_leaking_backup(tmp_path: Path) -> None:
+    """Do not follow an existing extension symlink or leave it behind as a backup."""
+    referent = tmp_path / "previous"
+    referent.mkdir()
+    dest = tmp_path / "extension"
+    dest.symlink_to(referent, target_is_directory=True)
+    assert sync_browser_extension_dir(dest) == dest
+    assert not dest.is_symlink()
+    assert (dest / "manifest.json").is_file()
+    assert list(referent.iterdir()) == []
+    assert not list(tmp_path.glob(".extension.backup-*"))
+
+
 def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Installer atomically syncs extension files, registers pinned manifests per OS browser, and updates paths."""
     mac_home = tmp_path / "mac-home"
@@ -476,11 +784,15 @@ def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeyp
     assert not (res2.extension_dir / "stale-file.txt").exists()
     assert (res2.extension_dir / "manifest.json").is_file()
     for item in res2.manifests:
-        assert json.loads(item.manifest_path.read_text(encoding="utf-8"))["path"] == str(second_host.resolve())
+        data = json.loads(item.manifest_path.read_text(encoding="utf-8"))
+        assert data["path"] == str(second_host.resolve())
+        assert data["allowed_origins"] == list(allowed_browser_extension_origins())
 
     linux_home = tmp_path / "linux-home"
     (linux_home / ".config" / "chromium").mkdir(parents=True)
     (linux_home / ".config" / "vivaldi").mkdir(parents=True)
+    (linux_home / ".config" / "google-chrome-unstable").mkdir()
+    (linux_home / ".config" / "google-chrome-canary").mkdir()
     monkeypatch.setattr(Path, "home", lambda: linux_home)
     monkeypatch.setattr(sys, "platform", "linux")
 
@@ -489,6 +801,8 @@ def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeyp
     assert MINDROOM_BROWSER_EXTENSION_ID in cli_result.output
     assert "Chromium" in cli_result.output
     assert "Vivaldi" in cli_result.output
+    assert "Chrome Dev" in cli_result.output
+    assert "Chrome Canary" in cli_result.output
     wrapper = linux_home / ".local" / "share" / "mindroom" / "mindroom-browser-host"
     assert wrapper.is_file()
     assert os.access(wrapper, os.X_OK)

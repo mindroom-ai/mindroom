@@ -5518,8 +5518,9 @@ depends_on = [
     "mindroom.script_runs.store",
     "mindroom.authorization",
     "mindroom.logging_config",
-    "mindroom.message_target",
     "mindroom.script_runs.manager",
+    "mindroom.tool_system.runtime_context",
+    "mindroom.turn_restrictions",
 ]
 visibility = ["mindroom.orchestrator"]
 
@@ -5545,7 +5546,6 @@ depends_on = [
     "mindroom.authorization",
     "mindroom.background_tasks",
     "mindroom.logging_config",
-    "mindroom.message_target",
     "mindroom.script_runs.broker",
     "mindroom.script_runs.manager", "mindroom.tool_system.runtime_context",
 ]
@@ -7311,6 +7311,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.desktop.browser_extension_hub"
 depends_on = [
+    "mindroom.desktop.browser_extension_install",
     "mindroom.desktop.native_messaging_framing",
     "mindroom.logging_config",
 ]
@@ -7379,6 +7380,7 @@ depends_on = [
     "mindroom.desktop.local_browser_extension",
     "mindroom.desktop.local_browser_runtime",
     "mindroom.desktop.native_config",
+    "mindroom.logging_config",
 ]
 visibility = [
     "mindroom.desktop.bridge_session",
@@ -8800,6 +8802,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.runtime_context"
 depends_on = [
+    "mindroom.message_target",
     "mindroom.hooks",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.context_bound_streams",
@@ -14733,6 +14736,8 @@ depends_on = [
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.runtime_context",
     "mindroom.dispatch_source",
+    "mindroom.turn_origin",
+    "mindroom.turn_restrictions",
 ]
 
 visibility = [

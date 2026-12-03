@@ -22,6 +22,7 @@ from mindroom.hooks import (
 from mindroom.hooks.execution import judgment_observation
 from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.logging_config import get_logger
+from mindroom.message_target import MessageTarget
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
 from mindroom.tool_system.context_scope import (
     current_budget_monitor,  # noqa: F401
@@ -61,7 +62,6 @@ if TYPE_CHECKING:
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.relation_lookup import RelationLookup
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
-    from mindroom.message_target import MessageTarget
     from mindroom.response_turn import PausedAttempt
     from mindroom.runtime_protocols import OrchestratorRuntime
     from mindroom.tool_system.plugins import ConfigPlugins
@@ -510,6 +510,30 @@ class ToolRuntimeSupport:
             turn_restrictions=source_envelope.origin.restrictions if source_envelope else TurnRestrictions(),
             agent_reply_memberships=self.runtime.agent_reply_memberships,
             config_provider=lambda: self.runtime.config,
+        )
+
+    def context_for_identity(
+        self,
+        identity: ToolExecutionIdentity,
+        *,
+        correlation_id: str | None = None,
+    ) -> ToolRuntimeContext | None:
+        """Rebuild live context without inferring missing durable owner authority."""
+        if not identity.room_id or not identity.session_id or not identity.requester_id:
+            msg = "Tool execution identity requires a room, session, and requester."
+            raise ValueError(msg)
+        target = MessageTarget(
+            room_id=identity.room_id,
+            source_thread_id=identity.thread_id,
+            resolved_thread_id=identity.resolved_thread_id,
+            reply_to_event_id=None,
+            session_id=identity.session_id,
+        )
+        return self.build_context(
+            target,
+            user_id=identity.requester_id,
+            agent_name=identity.agent_name,
+            correlation_id=correlation_id,
         )
 
     def build_turn_context(

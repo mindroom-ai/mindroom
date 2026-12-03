@@ -36,6 +36,7 @@ from mindroom.turn_policy import PreparedDispatch
 from mindroom.turn_record import PreparedVoiceSource, SourceDisposition
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
+    SCRIPT_CHECK_WRITE_CAPABILITY,
     SLACK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
@@ -186,6 +187,7 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: C
         expected |= extra | {
             constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
             constants.AUTOMATION_ORIGIN_KEY: SCHEDULED_SOURCE_KIND,
+            constants.TURN_RESTRICTIONS_KEY: {"denied": [SCRIPT_CHECK_WRITE_CAPABILITY]},
             constants.PER_FIRE_THREAD_ROOT_KEY: True,
             constants.PER_FIRE_THREAD_ROOT_EVENT_ID_KEY: event.event_id,
         }
@@ -248,7 +250,7 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: C
     assert {key: normalized.get(key) for key in expected} == expected
     assert constants.HOOK_SOURCE_KEY not in wire
     assert constants.HOOK_SOURCE_KEY not in normalized
-    assert (constants.TURN_RESTRICTIONS_KEY in wire) is (case == "watch")
+    assert (constants.TURN_RESTRICTIONS_KEY in wire) is (case in {"watch", "schedule"})
     assert normalized[constants.ROUTE_PROMPT_STRUCTURED_KEY] is (case == "edited-steer")
     assert normalized[constants.ORIGINAL_SENDER_KEY] == "@user:localhost"
     assert message.source[constants.ROUTE_HAS_MEDIA_KEY] is (case == "attachment")

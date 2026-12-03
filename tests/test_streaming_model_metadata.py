@@ -70,7 +70,12 @@ from mindroom.tool_system.events import FailedReply
 from mindroom.turn_model import resolve_turn_model
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import FixedReply
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SCRIPT_CHECK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.budget_helpers import budget_monitor_with_spend
 from tests.conftest import (
@@ -1163,8 +1168,11 @@ async def test_approval_pause_propagates_turn_denials(
     turn.bot.config.background_tool_jobs.enabled = False
     request = _plain_request(_target())
     envelope = request.response_envelope
+    denied = {AUTOMATION_WRITE_CAPABILITY}
+    if quiet:
+        denied.add(SCRIPT_CHECK_WRITE_CAPABILITY)
     restrictions = TurnRestrictions(
-        frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        frozenset(denied),
         GitHubPRScope("github", _REQUESTER, "general", _ROOM, None, "1" * 64),
     )
     origin = replace(
@@ -1185,7 +1193,7 @@ async def test_approval_pause_propagates_turn_denials(
         assert reply is not None
         assert decode_presentation(reply.presentation).turn_restrictions == restrictions.derived()
         [pause] = [write for write in turn.homeserver.writes if _stream_status(write) == STREAM_STATUS_APPROVAL_PENDING]
-        assert pause[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+        assert pause[TURN_RESTRICTIONS_KEY] == {"denied": sorted(denied)}
         if quiet:
             assert "m.new_content" not in pause
         else:

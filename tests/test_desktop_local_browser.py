@@ -593,7 +593,7 @@ async def test_cdp_mode_attaches_existing_tabs_preserves_ids_and_does_not_disrup
     # Popups opened by a bridge-owned tab inherit ownership, dialog handling, and private-network HTTP + WS guards.
     popup_page = _FakePage(url="https://example.com/popup", title_text="Popup", opener_page=owned_page)
     context.add_external_page(popup_page)
-    await asyncio.sleep(0)
+    await asyncio.gather(*provider._background_tasks)
     assert popup_page in provider.owned_pages
     assert len(popup_page.routes) == 1
     assert len(popup_page.ws_routes) == 1

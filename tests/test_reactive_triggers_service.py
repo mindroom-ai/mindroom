@@ -67,6 +67,7 @@ from mindroom.reactive_triggers import (
     TriggerEvent,
     TriggerTargetSpec,
 )
+from mindroom.reactive_triggers.dispatch import _build_dispatch_content
 from mindroom.reactive_triggers.matching import REACTIVE_TRIGGER_DEDUPE_KEY
 from mindroom.reactive_triggers.service import (
     _MAX_MESSAGES_PER_POLL,
@@ -78,6 +79,7 @@ from mindroom.reactive_triggers.service import (
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
 from mindroom.turn_restrictions import (
+    ALL_CAPABILITIES,
     AUTOMATION_WRITE_CAPABILITY,
     SLACK_WRITE_CAPABILITY,
     GitHubPRScope,
@@ -407,6 +409,36 @@ def _external_event(event_id: str = "delivery-1") -> TriggerEvent:
         timestamp=time.time(),
         data={"repo": "mindroom-ai/mindroom", "number": 4198},
     )
+
+
+@pytest.mark.parametrize("wildcard", [False, True])
+def test_github_firing_never_grants_a_pr_exception_with_a_wildcard(tmp_path: Path, *, wildcard: bool) -> None:
+    """A wildcard still dispatches with every capability denied instead of constructing an invalid exception."""
+    config, runtime_paths = _make_config(tmp_path)
+    store = ReactiveTriggerStore(runtime_paths)
+    rule = store.create_trigger(_external_event_rule())
+    event = _external_event().model_copy(
+        update={"verified_source_kind": "github", "denied_capabilities": (ALL_CAPABILITIES,) if wildcard else ()},
+    )
+    assert store.enqueue_firing(rule.trigger_id, event.event_id, event)
+    (firing,) = store.list_due_firings()
+    content, provenance = _build_dispatch_content(
+        rule=rule,
+        firing=firing,
+        triage_reason=None,
+        thread_event_id=_THREAD_B,
+        latest_thread_event_id=_THREAD_B,
+        per_fire_root=False,
+        config=config,
+        runtime_paths=runtime_paths,
+    )
+    restrictions = turn_restrictions_from_trusted_content(stamped(content, provenance))
+    assert restrictions.denies_all is wildcard
+    assert (restrictions.github_pr_scope is None) is wildcard
+    expected = {AUTOMATION_WRITE_CAPABILITY}
+    if wildcard:
+        expected.add(ALL_CAPABILITIES)
+    assert restrictions.denied == expected
 
 
 @pytest.mark.asyncio
