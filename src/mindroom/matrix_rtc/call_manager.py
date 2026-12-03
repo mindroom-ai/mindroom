@@ -363,7 +363,7 @@ class WsCallEnd:
             self._ready.set()
 
     @property
-    def _permits_writeback(self) -> bool:
+    def permits_writeback(self) -> bool:
         """Return whether the terminal reason still permits publishing the transcript."""
         return self.reason not in {"revoked", "shutdown"}
 
@@ -2060,7 +2060,7 @@ class CallManager:
             origin_context is None
             or self._shutting_down
             or not allow_writeback
-            or (ws_end is not None and not ws_end._permits_writeback)
+            or (ws_end is not None and not ws_end.permits_writeback)
             or not call_writeback_eligible(turns, duration_seconds)
         ):
             return False
@@ -2154,7 +2154,7 @@ class CallManager:
             isinstance(members, nio.JoinedMembersResponse)
             and any(member.user_id == requester_id for member in members.members)
             and not self._shutting_down
-            and (ws_end is None or ws_end._permits_writeback)
+            and (ws_end is None or ws_end.permits_writeback)
             and self._direct_call_policy_allows(requester_id, room_id)
         )
 

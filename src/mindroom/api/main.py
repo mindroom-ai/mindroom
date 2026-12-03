@@ -71,7 +71,6 @@ from mindroom.api.thread_exports import router as thread_exports_router
 from mindroom.api.tools import router as tools_router
 from mindroom.api.usage import router as usage_router
 from mindroom.api.usage_export import close_usage_export_runner
-from mindroom.api.voice_calls import router as voice_calls_router
 from mindroom.api.workers import maintain_leased_workers
 from mindroom.api.workers import router as workers_router
 from mindroom.api.workflow_gateway import bind_workflow_engine
@@ -92,6 +91,7 @@ from mindroom.origins import allowed_client_origins
 from mindroom.personal_agents import read_personal_agent_user_ids
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 from mindroom.runtime_state import get_runtime_state
+from mindroom.voice_calls import router as voice_calls_router
 from mindroom.workers.runtime import (
     idle_worker_cleanup_owner,
     lease_configured_primary_worker_manager,

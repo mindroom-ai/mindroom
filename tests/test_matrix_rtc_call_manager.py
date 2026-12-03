@@ -30,10 +30,11 @@ from pydantic import ValidationError
 from starlette.websockets import WebSocket
 from structlog.testing import capture_logs
 
+from mindroom import voice_calls
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
 from mindroom.ai_policy import AIPolicyError
-from mindroom.api import client_sessions, config_lifecycle, voice_calls
+from mindroom.api import client_sessions, config_lifecycle
 from mindroom.api.app_state import ensure_app_state
 from mindroom.bot import AgentBot
 from mindroom.bot_runtime_view import BotRuntimeState

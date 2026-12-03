@@ -1,4 +1,7 @@
-"""Discover and call a room's voice agents over a client-session WebSocket."""
+"""Wire API session admission to the MatrixRTC call runtime for direct WebSocket calls.
+
+The application mounts this router at the composition layer, outside either package.
+"""
 
 from __future__ import annotations
 
@@ -311,7 +314,7 @@ class _VoiceSocket:
             {
                 "type": "ended",
                 "reason": reason,
-                "will_writeback": self._call is not None and self._call.will_writeback,
+                "will_writeback": self._end.permits_writeback and self._call is not None and self._call.will_writeback,
             },
         )
         await agent_streams.close(self._socket, 1011 if reason == "error" else 1000, reason)

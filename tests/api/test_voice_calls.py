@@ -4,14 +4,15 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketDenialResponse
 
-from mindroom.api import client_sessions, main, voice_calls
+from mindroom import voice_calls
+from mindroom.api import client_sessions, main
 from mindroom.api.app_state import ensure_app_state
 from mindroom.config.calls import CallsConfig
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
@@ -328,8 +329,12 @@ def test_revoking_client_session_stops_media_and_requests_sign_in(client: _Clien
     assert client.probe.closed == 1
 
 
-def test_barge_in_drops_queued_pcm_and_provider_close_ends_the_call(client: _Client) -> None:
-    """A clear overtakes unsent PCM, and provider termination needs no client command."""
+@pytest.mark.parametrize("reason", ["provider_closed", "revoked"])
+def test_barge_in_drops_queued_pcm_and_call_can_end_server_side(
+    client: _Client,
+    reason: Literal["provider_closed", "revoked"],
+) -> None:
+    """A clear overtakes unsent PCM; a terminal revocation vetoes even planned writeback."""
     with client.http.websocket_connect(client.path, headers=client.headers()) as socket:
         socket.send_json(_START)
         assert socket.receive_json()["type"] == "ready"
@@ -340,7 +345,7 @@ def test_barge_in_drops_queued_pcm_and_provider_close_ends_the_call(client: _Cli
         assert socket.receive_json() == {"type": "clear_output", "segment_id": 1}
         assert client.http.portal is not None
         assert client.probe.end is not None
-        client.http.portal.call(client.probe.end.finish, "provider_closed")
-        assert socket.receive_json()["reason"] == "provider_closed"
+        client.http.portal.call(client.probe.end.finish, reason)
+        assert socket.receive_json() == {"type": "ended", "reason": reason, "will_writeback": reason != "revoked"}
         assert socket.receive()["code"] == 1000
     assert client.probe.closed == 1

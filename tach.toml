@@ -3196,7 +3196,7 @@ expose = ["bind_workflow_engine", "router"]
 [[modules]]
 path = "mindroom.api.main"
 depends_on = [
-    "mindroom.api.voice_calls",
+    "mindroom.voice_calls",
     "mindroom.api.agent_profiles",
     "mindroom.api.room_triggers",
     "mindroom.api.agent_terminals",
@@ -3308,7 +3308,7 @@ depends_on = [
 ]
 
 [[modules]]
-path = "mindroom.api.voice_calls"
+path = "mindroom.voice_calls"
 depends_on = [
     "mindroom.agent_reply_membership",
     "mindroom.api.agent_streams",
@@ -3320,6 +3320,7 @@ depends_on = [
     "mindroom.plugin_http",
     "mindroom.room_agent_access",
 ]
+visibility = ["mindroom.api.main"]
 
 [[modules]]
 path = "mindroom.api.agent_streams"
