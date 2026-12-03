@@ -132,10 +132,15 @@ The dashboard session is separate from Chat and ends when the app quits.
 ## Computer Access
 
 Computer access uses the Desktop Helper bundled with the app and does not need the local-agent runtime or service.
+To pair from the MindRoom Mac app, click the **Computer access** (screen-share) button in the agent room header or send `/desktop` with no subcommand. Follow the prompts in the **Give this Mac access** sheet.
+
+### Manual Setup
+
+If you're starting from a browser or another client, use the manual flow below.
 The **Computer access** section has a summary and four steps: **Connect**, **Access**, **Permissions**, and **Start**.
 The summary shows **Not connected**, **Connection saved · Access off**, or **Connected**, and always names the next required action.
 
-1. In a private chat with your Desktop-enabled agent, send `!desktop setup` and copy its JSON setup data.
+1. In a private chat with your Desktop-enabled agent, send `/desktop setup` and copy its JSON setup data.
 2. In **Connect**, paste it into **Setup data** and select **Import Setup**.
 3. Check the homeserver, Matrix account, controller fingerprint, requester, and agent before signing in, because the setup data chooses which server receives your sign-in.
    The app reuses a matching saved Matrix login; otherwise choose **Sign In with Browser** or the password option.

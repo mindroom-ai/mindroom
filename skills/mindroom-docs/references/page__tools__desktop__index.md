@@ -56,10 +56,14 @@ To drive the user's signed-in browser, also configure the [`browser`](https://do
 
 ## 2. Pair the Computer
 
-1. In a private Matrix room containing only you and one Desktop-enabled agent, plus the owner account if it is in the room, send `!desktop setup`.
+**In the MindRoom Mac app**, click the **Computer access** (screen-share) button in the room header, or send `/desktop` with no subcommand. Follow the prompts in the **Give this Mac access** sheet.
+
+**In a browser or another client**, use the manual pairing flow:
+
+1. In a private Matrix room containing only you and one Desktop-enabled agent, plus the owner account if it is in the room, send `/desktop setup`.
    The reply contains setup data for the macOS app, an equivalent `mindroom desktop setup` command, and a short-lived pairing code.
    The pairing code is a secret, so MindRoom refuses `!desktop` when any other member or pending invite is in the room or when it cannot confirm the room's membership.
-2. In the macOS app, paste the reply's JSON setup data into **Computer access** and follow the [Computer Access steps](https://docs.mindroom.chat/installation/macos-app/#computer-access).
+2. In the macOS app, paste the reply's JSON setup data into **Computer access** and follow the [manual setup steps](https://docs.mindroom.chat/installation/macos-app/#manual-setup).
    In a terminal, run the full `mindroom desktop setup` command from the reply once; it reuses a saved Desktop Matrix session or logs in first, then claims the pairing.
    With a dedicated bridge account, change only the command's `--user-id` to that account; its `--allow-requester` keeps your chat account as the user allowed to drive the agent on this computer.
    Add `--allow-app com.apple.TextEdit` to save an app choice at the same time.
@@ -495,7 +499,7 @@ Run these commands in a private Matrix room containing only you and one Desktop-
 !desktop disconnect confirm
 ```
 
-`!desktop setup` starts pairing, and `!desktop confirm` completes it with the exact command that local setup prints.
+`!desktop setup` starts manual pairing, and `!desktop confirm` completes it with the exact command that local setup prints.
 `!desktop rotate` starts the same flow while leaving the current pairing active until confirmation.
 `!desktop status`, or `!desktop` alone, reports whether a Desktop target is configured for you and this agent.
 `!desktop disconnect` asks for confirmation, and `!desktop disconnect confirm` removes your pairing for this agent, so its `desktop` calls need setup again.
