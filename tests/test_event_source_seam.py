@@ -2044,3 +2044,44 @@ async def test_dry_run_test_unavailable_registered_source_errors_without_yaml_fa
     assert "plugin_alerts" in res["message"]
     assert res.get("would_fire") is not True
     assert triage_mock.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_shared_room_hides_rule_after_descriptor_only_plugin_reload(tmp_path: Path) -> None:
+    """A reloaded descriptor can make an existing public rule private without changing its saved spec."""
+    env = _seam_env(tmp_path)
+    source_id = "example_alerts"
+    source = FakeEventSource(source_id, allowed_kinds=("alert",))
+    env.registry.register(source, owner_plugin="example")
+
+    async def shared_call(action: str, **kwargs: Any) -> dict[str, Any]:  # noqa: ANN401
+        return await env.call(action, room_id=_SHARED_ROOM, **kwargs)
+
+    args = {"source_id": source_id, "kind": "alert", "prompt": "Watch"}
+    created = await shared_call("subscribe_event", **args)
+    assert created["status"] == "ok", created
+    trigger_id = created["trigger"]["trigger_id"]
+    assert [row["trigger_id"] for row in (await shared_call("list"))["reactive_triggers"]] == [trigger_id]
+    before = env.store.get_trigger(trigger_id)
+    assert before is not None
+    assert isinstance(before.source, ExternalEventSourceSpec)
+    assert not before.source.private_room_only
+
+    private = FakeEventSource(source_id, allowed_kinds=("alert",), descriptor_private_room_only=True)
+    env.registry.register(private, owner_plugin="example")
+    assert (await shared_call("list"))["reactive_triggers"] == []
+    assert (await shared_call("subscribe_event", **args))["message"] == f"Event source {source_id!r} is unavailable."
+    for action, kwargs in (
+        ("history", {}),
+        ("test", {}),
+        ("update", {"match": {"label": "example"}}),
+        ("set_enabled", {"enabled": False}),
+        ("delete", {}),
+        ("rotate_key", {"public_key": "unused"}),
+    ):
+        absent = await shared_call(action, trigger_id="absent", **kwargs)
+        denied = await shared_call(action, trigger_id=trigger_id, **kwargs)
+        assert absent["status"] == "error"
+        assert denied == {**absent, "message": absent["message"].replace("absent", trigger_id)}
+    assert private.match_calls == private.delivery_contexts == []
+    assert env.store.get_trigger(trigger_id) == before
