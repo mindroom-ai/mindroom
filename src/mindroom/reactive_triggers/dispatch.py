@@ -449,7 +449,7 @@ def _check_room_source_sender(
     if source.include_bots:
         if is_persisted_managed_entity_id(actor, config, runtime_paths):
             return None
-    elif not is_human_room_trigger_actor(actor, config, runtime_paths):
+    elif not is_human_room_trigger_actor(actor, config, runtime_paths, room_id=source_room_id):
         return DispatchResult(status="skipped", reason="source_sender_not_human")
 
     source_agent_name = getattr(source_bot, "agent_name", None) or rule.target.agent

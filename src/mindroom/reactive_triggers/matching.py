@@ -43,8 +43,16 @@ def is_reactive_trigger_event_content(content: Mapping[str, object]) -> bool:
     return REACTIVE_TRIGGER_ID_KEY in content or _EXTERNAL_TRIGGER_ID_KEY in content
 
 
-def is_human_room_trigger_actor(actor: str, config: Config, runtime_paths: RuntimePaths) -> bool:
-    """Exclude current and retired bots from human-only room watches."""
+def is_human_room_trigger_actor(
+    actor: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    room_id: str | None = None,
+) -> bool:
+    """Exclude current, retired, and admitted federated bots from human-only room watches."""
+    if room_id is not None and is_active_remote_agent_in_room(config, runtime_paths, room_id, actor):
+        return False
     is_human = is_human_requester_id(actor, config, runtime_paths)
     return is_human and not is_historical_managed_entity_id(actor, config, runtime_paths)
 

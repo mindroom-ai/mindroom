@@ -3192,11 +3192,14 @@ async def test_include_bots_polling_and_dispatch_allow_other_mindroom_bot_and_bl
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize("status", ["active", "removed"])
-async def test_watch_room_relays_only_the_active_remote_counterpartys_denials(
+@pytest.mark.parametrize("include_bots", [True, False], ids=["include-bots", "human-only"])
+async def test_watch_room_filters_remote_counterparties_and_derives_denials(
     tmp_path: Path,
     status: Literal["active", "removed"],
+    *,
+    include_bots: bool,
 ) -> None:
-    """A real active contact authenticates only the remote party's physical sender in its room."""
+    """Only an active contact authenticates the sender as a remote bot for filtering and denials."""
     config, paths = _contact_setup(tmp_path)
     config.triggers = TriggersConfig(enabled=True, reactive_enabled=True)
     remote, other = "@remote:other.org", "@other:other.org"
@@ -3228,7 +3231,7 @@ async def test_watch_room_relays_only_the_active_remote_counterpartys_denials(
         ReactiveTriggerRecord(
             trigger_id="tr_remote",
             owner_user_id=CO_OWNER,
-            source=RoomMessageSourceSpec(room_id=CONTACT_ROOM, include_bots=True),
+            source=RoomMessageSourceSpec(room_id=CONTACT_ROOM, include_bots=include_bots),
             target=TriggerTargetSpec(agent="mind_bob", room_id=CONTACT_ROOM, prompt="Follow up"),
             created_at=now,
             updated_at=now,
@@ -3244,17 +3247,20 @@ async def test_watch_room_relays_only_the_active_remote_counterpartys_denials(
     )
     room_state = AsyncMock(return_value=_room_state_snapshot(CONTACT_ROOM, [CO_OWNER, remote, other]))
     send = AsyncMock(return_value=DeliveredMatrixEvent("$wake", {}))
+    skip_remote = status == "active" and not include_bots
     with (
         patch("mindroom.reactive_triggers.service.read_room_state", room_state),
         patch("mindroom.reactive_triggers.dispatch.read_room_state", room_state),
         patch("mindroom.reactive_triggers.dispatch.send_matrix_message", send),
     ):
         await service.poll_room_messages_once()
+        expected_ids = ["$other"] if skip_remote else ["$remote", "$other"]
+        assert [firing.dedupe_key for firing in store.list_due_firings()] == expected_ids
         await service.drain_due_firings_once()
     sent = [stamped(call.args[2], call.kwargs["provenance"]) for call in send.await_args_list]
-    assert [content[ORIGINAL_SENDER_KEY] for content in sent] == [CO_OWNER, CO_OWNER]
-    expected = policy.derived().to_dict() if status == "active" else None
-    assert [content.get(TURN_RESTRICTIONS_KEY) for content in sent] == [expected, None]
+    assert [content[ORIGINAL_SENDER_KEY] for content in sent] == [CO_OWNER] * len(expected_ids)
+    expected = [None] if skip_remote else [policy.derived().to_dict() if status == "active" else None, None]
+    assert [content.get(TURN_RESTRICTIONS_KEY) for content in sent] == expected
 
 
 @pytest.mark.parametrize("retired", [False, True])

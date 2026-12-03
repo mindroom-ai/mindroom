@@ -1206,7 +1206,7 @@ class ReactiveTriggerService:
         assert isinstance(rule.source, RoomMessageSourceSpec)
         assert bot.client is not None
 
-        sender_is_human = is_human_room_trigger_actor(msg.sender, config, self.runtime_paths)
+        sender_is_human = is_human_room_trigger_actor(msg.sender, config, self.runtime_paths, room_id=source_room_id)
         if (
             is_reactive_trigger_event_content(msg.content)
             or not is_human_requester_id(rule.owner_user_id, config, self.runtime_paths)

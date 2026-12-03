@@ -2508,6 +2508,7 @@ def _build_dry_run_event_and_match(
             sample_actor,
             context.config,
             context.runtime_paths,
+            room_id=rule.source.room_id,
         ):
             return (
                 event,
