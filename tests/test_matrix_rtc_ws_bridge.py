@@ -1,0 +1,152 @@
+"""PCM transport with actual LiveKit playback events, without a room or hardware."""
+
+from __future__ import annotations
+
+import asyncio
+from array import array
+from typing import TYPE_CHECKING
+
+import pytest
+
+from mindroom.matrix_rtc import ws_bridge
+
+if TYPE_CHECKING:
+    from livekit.agents.voice.io import PlaybackProgressedEvent, PlaybackStartedEvent
+
+rtc = pytest.importorskip("livekit.rtc")
+pytestmark = pytest.mark.asyncio
+
+
+async def test_input_bounds_latency_and_paces_muted_live_audio() -> None:
+    """Variable packet sizes are reassembled; backlog and muted speech cannot replay later."""
+    audio = ws_bridge.WebSocketAudioInput()
+    for sample in range(55):
+        pcm = sample.to_bytes(2, "little") * 320
+        audio.push_pcm(pcm[:200])
+        audio.push_pcm(pcm[200:])
+    first = await anext(audio)
+    assert (first.sample_rate, first.num_channels, first.samples_per_channel) == (16_000, 1, 320)
+    assert first.data[0] == 5
+    await audio.aclose()
+    with pytest.raises(StopAsyncIteration):
+        await anext(audio)
+
+    live = ws_bridge.WebSocketAudioInput(continuous_audio=True)
+    live.push_pcm(b"\x01\x00" * 320)
+    assert (await anext(live)).data[0] == 1
+    live.set_muted(muted=True)
+    live.push_pcm(b"\xff\x00" * 320)
+    assert not any((await anext(live)).data)
+    live.set_muted(muted=False)
+    assert not any((await anext(live)).data)
+    await live.aclose()
+
+
+async def test_output_resamples_with_playout_and_interrupts() -> None:
+    """Stereo provider audio becomes fixed mono frames; acks only affect the current segment."""
+    controls: list[dict] = []
+    frames: list[bytes] = []
+    output = ws_bridge.WebSocketAudioOutput(controls.append, frames.append)
+    starts: list[PlaybackStartedEvent] = []
+    progress: list[PlaybackProgressedEvent] = []
+    output.audio.on("playback_started", starts.append)
+    output.audio.on("playback_progressed", progress.append)
+    data = array("h", [200, 400] * 1200).tobytes()
+    await output.audio.capture_frame(rtc.AudioFrame(data, 24_000, 2, 1200))
+    output.audio.flush()
+    assert [len(frame) for frame in frames] == [640] * 3
+    assert int.from_bytes(frames[1][100:102], "little", signed=True) == pytest.approx(300, abs=2)
+    assert controls == [
+        {"type": "output_segment", "segment_id": 1, "event": "start"},
+        {"type": "output_segment", "segment_id": 1, "event": "flush"},
+    ]
+    output.handle_playout_ack(1, "started", 0)
+    output.handle_playout_ack(1, "progressed", 320)
+    output.handle_playout_ack(1, "finished", 960)
+    assert len(starts) == 1
+    assert progress[0].duration == 0.02
+    assert (await output.audio.wait_for_playout()).playback_position == 0.06
+
+    frame = rtc.AudioFrame(bytes(640), 16_000, 1, 320)
+    await output.audio.capture_frame(frame)
+    output.handle_playout_ack(1, "finished", 960)
+    output.audio.clear_buffer()
+    assert controls[-1] == {"type": "clear_output", "segment_id": 2}
+    assert (await output.audio.wait_for_playout()).interrupted
+    await output.audio.capture_frame(frame)
+    assert len(frames) == 4  # No audio leaks after clear but before the SDK's flush.
+    output.audio.flush()
+    await output.aclose()
+
+
+async def test_missing_playout_ack_never_holds_sdk_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A client which never acknowledges playback cannot wedge a provider turn or hangup."""
+    monkeypatch.setattr(ws_bridge, "_PLAYOUT_ACK_GRACE_S", 0)
+    output = ws_bridge.WebSocketAudioOutput(lambda _: None, lambda _: None)
+    await output.audio.capture_frame(rtc.AudioFrame(bytes(640), 16_000, 1, 320))
+    output.audio.flush()
+    async with asyncio.timeout(1):
+        assert (await output.audio.wait_for_playout()).playback_position == 0.02
+    await output.aclose()
+
+
+@pytest.mark.parametrize("cascaded", [False, True])
+async def test_headless_agents_share_provider_and_final_turn_hooks(
+    cascaded: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise both builders and their real SDK event emitter, with only session startup replaced."""
+    from unittest.mock import AsyncMock  # noqa: PLC0415
+
+    from livekit.agents import AgentSession  # noqa: PLC0415
+    from livekit.agents.llm import ChatMessage  # noqa: PLC0415
+    from livekit.agents.voice.events import AgentStateChangedEvent, ConversationItemAddedEvent  # noqa: PLC0415
+
+    from mindroom.matrix_rtc.voice_agent import (  # noqa: PLC0415
+        CascadedVoiceAgentOptions,
+        SpeechServiceOptions,
+        VoiceAgentOptions,
+    )
+
+    states: list[str] = []
+    captions: list[tuple[str, str]] = []
+    saved: list[tuple[str, str]] = []
+    bridge = ws_bridge.WebSocketVoiceBridge(
+        on_control_event=lambda _: None,
+        on_audio_frame=lambda _: None,
+        on_state_changed=states.append,
+        on_transcript=lambda role, text: captions.append((role, text)),
+    )
+
+    async def start(session: AgentSession, agent: object) -> None:
+        assert agent is not None
+        assert session.input.audio is not None
+        assert session.output.audio is not None
+        session.emit("agent_state_changed", AgentStateChangedEvent(old_state="listening", new_state="thinking"))
+        session.emit(
+            "conversation_item_added",
+            ConversationItemAddedEvent(item=ChatMessage(role="user", content=["Hi"])),
+        )
+
+    def record(role: str, text: str, _: float) -> None:
+        saved.append((role, text))
+
+    monkeypatch.setattr(AgentSession, "start", start)
+    options: CascadedVoiceAgentOptions | VoiceAgentOptions
+    if cascaded:
+        options = CascadedVoiceAgentOptions(
+            stt=SpeechServiceOptions("openai", "whisper-1", "test"),
+            tts=SpeechServiceOptions("openai", "gpt-4o-mini-tts", "test"),
+            respond=AsyncMock(),
+            on_conversation_turn=record,
+        )
+    else:
+        options = VoiceAgentOptions("Test", "gpt-realtime", "test", on_conversation_turn=record)
+    try:
+        await bridge.start_agent(options)
+        bridge.set_speaking_rate(1.1)
+        assert captions == saved == [("user", "Hi")]
+        assert states == ["connecting", "thinking"]
+        assert (bridge._session.output.transcription is not None) == cascaded
+    finally:
+        await bridge.aclose()

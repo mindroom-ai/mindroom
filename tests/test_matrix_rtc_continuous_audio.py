@@ -6,11 +6,10 @@ import asyncio
 from itertools import pairwise
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from livekit import rtc
-from livekit.agents import room_io
 from livekit.agents.voice import io as agents_io
 from livekit.agents.voice.events import UserState, UserStateChangedEvent
 from livekit.rtc._utils import RingQueue
@@ -90,13 +89,17 @@ async def start_audio(
             TrackSource=rtc.TrackSource,
         ),
     )
-    await bridge._start_session(
-        session,
-        MagicMock(),
-        options,
-        rtc_module=rtc_module,
-        room_io_module=room_io,
-    )
+    with patch.object(
+        voice_agent_module,
+        "_AuthorizedParticipantAudioInput",
+        side_effect=lambda room, _rtc, participants, **kwargs: _AuthorizedParticipantAudioInput(
+            room,
+            rtc_module,
+            participants,
+            **kwargs,
+        ),
+    ):
+        await bridge._start_session(session, MagicMock(), options)
     return session.input.audio, room
 
 

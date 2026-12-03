@@ -8060,6 +8060,26 @@ path = "mindroom.matrix_rtc.spoken_turns"
 depends_on = []
 
 [[modules]]
+path = "mindroom.matrix_rtc.ws_bridge"
+depends_on = [
+    "mindroom.matrix_rtc.live_voice_agent",
+    "mindroom.matrix_rtc.voice_agent",
+]
+
+[[interfaces]]
+from = ["mindroom.matrix_rtc.ws_bridge"]
+expose = [
+    "WS_AUDIO_CHANNELS",
+    "WS_AUDIO_FRAME_BYTES",
+    "WS_AUDIO_FRAME_MS",
+    "WS_AUDIO_SAMPLE_RATE",
+    "WS_MAX_INPUT_AUDIO_BYTES",
+    "WebSocketAudioInput",
+    "WebSocketAudioOutput",
+    "WebSocketVoiceBridge",
+]
+
+[[modules]]
 path = "mindroom.matrix_rtc.audio_protocol"
 depends_on = []
 
