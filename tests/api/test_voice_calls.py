@@ -5,13 +5,14 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketDenialResponse
 
 from mindroom.api import client_sessions, main, voice_calls
+from mindroom.api.app_state import ensure_app_state
 from mindroom.config.calls import CallsConfig
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.matrix_rtc.call_manager import ActiveWsCall, CallBusyError, WsCallEnd
@@ -166,6 +167,21 @@ def test_discovery_only_lists_callable_joined_agents(client: _Client) -> None:
     }
     client.probe.voice_backend_available = False
     assert not client.http.get(_DISCOVERY, headers=client.headers()).json()["agents"][0]["voice_available"]
+
+
+def test_discovery_reuses_its_admission_roster_but_next_request_reads_fresh(
+    client: _Client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Discovery needs one roster per request, and a later request cannot use the old grant."""
+    state = ensure_app_state(client.http.app)  # type: ignore[arg-type]
+    roster = AsyncMock(side_effect=[{ALICE: "Alice", client.path.rsplit("/", 1)[1]: "Coder"}, {}])
+    monkeypatch.setattr(state, "room_members", roster)
+    headers = client.headers()
+    assert client.http.get(_DISCOVERY, headers=headers).json()["agents"][0]["voice_available"]
+    roster.assert_awaited_once_with(ROOM)
+    assert client.http.get(_DISCOVERY, headers=headers).status_code == 403
+    assert roster.await_count == 2
 
 
 def test_contact_room_does_not_offer_the_owners_agent_or_accept_a_call(tmp_path: Path) -> None:

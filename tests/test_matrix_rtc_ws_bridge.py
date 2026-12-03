@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from array import array
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -42,6 +43,34 @@ async def test_input_bounds_latency_and_paces_muted_live_audio() -> None:
     await live.aclose()
 
 
+async def test_live_mic_cadence_does_not_accumulate_late_wakeups(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sustained 20 ms stream stays current even with a 1 ms overshoot on each scheduled wakeup."""
+    audio = ws_bridge._WebSocketAudioInput(continuous_audio=True)
+    now, next_sample = 10.0, 1
+
+    def supply_frames() -> None:
+        nonlocal next_sample
+        while 10.0 + (next_sample - 1) * 0.02 <= now:
+            audio.push_pcm(next_sample.to_bytes(2, "little") * 320)
+            next_sample += 1
+
+    async def sleep(delay: float) -> None:
+        nonlocal now
+        now += delay + 0.001
+        supply_frames()
+
+    monkeypatch.setattr(
+        ws_bridge,
+        "asyncio",
+        SimpleNamespace(get_running_loop=lambda: SimpleNamespace(time=lambda: now), sleep=sleep),
+    )
+    supply_frames()
+    for sample in range(1, 3001):
+        assert (await anext(audio)).data[0] == sample
+        assert now - (10.0 + (sample - 1) * 0.02) < 0.002
+    await audio.aclose()
+
+
 async def test_output_resamples_with_playout_and_interrupts() -> None:
     """Stereo provider audio becomes fixed mono frames; acks only affect the current segment."""
     controls: list[dict] = []
@@ -72,10 +101,38 @@ async def test_output_resamples_with_playout_and_interrupts() -> None:
     output.handle_playout_ack(1, "finished", 960)
     output.audio.clear_buffer()
     assert controls[-1] == {"type": "clear_output", "segment_id": 2}
-    assert (await output.audio.wait_for_playout()).interrupted
     await output.audio.capture_frame(frame)
     assert len(frames) == 4  # No audio leaks after clear but before the SDK's flush.
+    output.handle_playout_ack(2, "interrupted", 320)
+    assert (await output.audio.wait_for_playout()).interrupted
     output.audio.flush()
+    await output.aclose()
+
+
+@pytest.mark.parametrize("settle", ["interrupted", "finished", "timeout", "close"])
+async def test_clear_output_uses_final_playout_position(settle: str) -> None:
+    """Server interruption waits for the client's exact position, but never wedges playout."""
+    controls: list[dict] = []
+    output = ws_bridge._WebSocketAudioOutput(controls.append, lambda _: None)
+    frame = rtc.AudioFrame(bytes(640), 16_000, 1, 320)
+    for _ in range(50):
+        await output.audio.capture_frame(frame)
+    output.audio.flush()
+    output.handle_playout_ack(1, "progressed", 3200)
+    output.audio.clear_buffer()
+    output.audio.clear_buffer()
+    assert controls.count({"type": "clear_output", "segment_id": 1}) == 1
+    playback = asyncio.create_task(output.audio.wait_for_playout())
+    await asyncio.sleep(0)
+    assert not playback.done()
+    if settle == "close":
+        await output.aclose()
+    elif settle != "timeout":
+        output.handle_playout_ack(1, settle, 12800)
+    async with asyncio.timeout(1):
+        result = await playback
+    assert result.interrupted
+    assert result.playback_position == (0.2 if settle in {"close", "timeout"} else 0.8)
     await output.aclose()
 
 

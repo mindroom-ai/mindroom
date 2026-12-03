@@ -39,6 +39,7 @@ from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.entity_directory import entity_directory
 from mindroom.hooks.types import format_hook_source
+from mindroom.logging_config import get_logger
 from mindroom.matrix.history_visibility import RoomHistory
 from mindroom.matrix.reserved_content import MINDROOM_RESERVED_PREFIXES, reserved_content_keys
 from mindroom.matrix.room_power import ROOM_ADMIN_POWER_LEVEL, send_power_level, user_power_level
@@ -53,6 +54,7 @@ from mindroom.requester_identity import is_access_checked_requester_id, resolve_
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.room_agent_access import (
     AgentWorkspace,
+    admission_room_members,
     joined_room_members,
     room_agent_workspaces,
     room_execution_identity,
@@ -87,6 +89,8 @@ if TYPE_CHECKING:
     from mindroom.event_sources import EventSourceEmitter
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
+
+logger = get_logger(__name__)
 
 # Plugin routes import these from outside src/, so they stay public though no module here imports them.
 __all__ = [
@@ -148,7 +152,7 @@ async def require_room_member(request: Request, room_id: Annotated[str, Path()])
     without a ``{room_id}`` answers 422 rather than check a room the query string names.
     """
     user = await require_client_user(request)
-    await joined_room_members(request, user.user_id, room_id)
+    await admission_room_members(request, user.user_id, room_id)
     return user
 
 
@@ -159,6 +163,7 @@ async def client_stream(
     *,
     admit: Callable[[ClientUser], bool | Awaitable[bool]] | None = None,
     allow_native_bearer: bool = False,
+    on_invalidation: Callable[[], None] | None = None,
 ) -> AsyncIterator[ClientUser]:
     """Sign a websocket's caller in with their client session, accept it, and yield their user while it stays signed in.
 
@@ -170,7 +175,8 @@ async def client_stream(
     non-member, 503 when membership is unavailable, ``admit`` returns false, or the user already holds 16 open streams
     across every route on ``client_stream``. Once accepted, the block is cancelled where it
     waits and the websocket closed with 4401 when the session expires or is revoked, and given ``room_id``, with 1008
-    when a recheck finds the user gone or 1013 when one fails; code after the block runs.
+    when a recheck finds the user gone or 1013 when one fails; code after the block runs. The optional synchronous
+    ``on_invalidation`` callback runs before cancellation so the route can distinguish it from a normal hangup.
     """
     native = allow_native_bearer and "authorization" in websocket.headers
     if native:
@@ -181,7 +187,7 @@ async def client_stream(
     session = read_session(websocket)
     user = ClientUser(session.user_id)
     if room_id is not None:
-        await joined_room_members(websocket, session.user_id, room_id)
+        await admission_room_members(websocket, session.user_id, room_id)
     if admit is not None:
         answer = admit(user)
         if inspect.isawaitable(answer):
@@ -196,8 +202,9 @@ async def client_stream(
 
         async def watch() -> tuple[int, str]:
             end = await _stream_end(websocket, session, room_id)
-            # Cancels the block where it waits.
+            # Schedule cancellation; notify synchronously before the block can unwind.
             stream.reschedule(asyncio.get_running_loop().time())
+            _notify_stream_invalidation(on_invalidation)
             return end
 
         watcher = asyncio.create_task(watch())
@@ -212,6 +219,14 @@ async def client_stream(
                 await websocket.close(*watcher.result())
         finally:
             watcher.cancel()
+
+
+def _notify_stream_invalidation(callback: Callable[[], None] | None) -> None:
+    if callback is not None:
+        try:
+            callback()
+        except Exception:
+            logger.warning("client_stream_invalidation_callback_failed", exc_info=True)
 
 
 def _require_native_handshake(websocket: WebSocket) -> None:

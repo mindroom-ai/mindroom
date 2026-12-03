@@ -362,6 +362,11 @@ class WsCallEnd:
             self.reason = reason
             self._ready.set()
 
+    @property
+    def _permits_writeback(self) -> bool:
+        """Return whether the terminal reason still permits publishing the transcript."""
+        return self.reason not in {"revoked", "shutdown"}
+
     async def wait(self) -> None:
         """Wait for either the transport or manager to end the call."""
         await self._ready.wait()
@@ -768,18 +773,14 @@ class CallManager:
                 logger.warning("call_ws_bridge_close_failed", room_id=room_id, error_type=type(error).__name__)
             finally:
                 if call.prepared is not None:
-                    allowed = (
-                        call.active is not None
-                        and call.end.reason not in {"revoked", "shutdown"}
-                        and not self._shutting_down
-                        and self._direct_call_policy_allows(call.requester_id, room_id)
-                    )
+                    allowed = call.active is not None and self._direct_call_policy_allows(call.requester_id, room_id)
                     will_writeback = await self._finish_call(
                         call.prepared,
                         room_id=room_id,
                         requester_id=call.requester_id,
                         allow_writeback=allowed,
                         duration_seconds=duration_seconds,
+                        ws_end=call.end,
                     )
                     if call.active is not None:
                         call.active.will_writeback = will_writeback
@@ -1044,7 +1045,7 @@ class CallManager:
         """End tracked calls whose requester no longer passes current reply access."""
         if self._shutting_down:
             return
-        await asyncio.gather(
+        results = await asyncio.gather(
             *(self._reconcile_room_reply_authorization(room_id) for room_id in self._rooms),
             *(
                 self._close_ws_call(room_id, call, reason="revoked")
@@ -1053,7 +1054,11 @@ class CallManager:
                 or call.profile != self._call_config
                 or self._resolve_voice_backend(room_id, warn=False) is None
             ),
+            return_exceptions=True,
         )
+        for result in results:
+            if isinstance(result, BaseException):
+                logger.warning("call_reply_revocation_failed", agent=self._agent_name, exc_info=result)
 
     async def _reconcile_room_reply_authorization(self, room_id: str) -> None:
         """Recheck one tracked call against the current shared reply policy."""
@@ -1098,9 +1103,13 @@ class CallManager:
     async def shutdown(self) -> None:
         """Leave every active call."""
         self._shutting_down = True
-        await asyncio.gather(
+        results = await asyncio.gather(
             *(self._close_ws_call(room_id, call, reason="shutdown") for room_id, call in self._ws_calls.items()),
+            return_exceptions=True,
         )
+        for result in results:
+            if isinstance(result, BaseException):
+                logger.warning("call_ws_shutdown_failed", agent=self._agent_name, exc_info=result)
         room_calls = list(self._rooms.values())
         self._rooms.clear()
         starting_calls = [room_call.starting_call for room_call in room_calls if room_call.starting_call is not None]
@@ -2028,6 +2037,7 @@ class CallManager:
         requester_id: str,
         allow_writeback: bool = True,
         duration_seconds: float | None = None,
+        ws_end: WsCallEnd | None = None,
     ) -> bool:
         """Finalize the transcript, then hand posting it to the origin to a background task.
 
@@ -2050,6 +2060,7 @@ class CallManager:
             origin_context is None
             or self._shutting_down
             or not allow_writeback
+            or (ws_end is not None and not ws_end._permits_writeback)
             or not call_writeback_eligible(turns, duration_seconds)
         ):
             return False
@@ -2060,6 +2071,7 @@ class CallManager:
                 room_id=room_id,
                 requester_id=requester_id,
                 origin=origin_context.origin,
+                ws_end=ws_end,
             ),
         )
         self._track_background_task(task, event="call_writeback_failed", room_id=room_id)
@@ -2073,6 +2085,7 @@ class CallManager:
         room_id: str,
         requester_id: str,
         origin: CallOrigin,
+        ws_end: WsCallEnd | None = None,
     ) -> None:
         """Post one finished call's transcript once admitted, if the caller can still access the origin."""
         try:
@@ -2105,7 +2118,7 @@ class CallManager:
                         context=context,
                         origin=origin,
                         writeback=writeback,
-                        recheck=partial(self._recheck_direct_member, requester_id, room_id),
+                        recheck=partial(self._recheck_direct_member, requester_id, room_id, ws_end=ws_end),
                     )
                 elif await room_access_allowed(context, origin.room_id):
                     await post_call_writeback(context=context, origin=origin, writeback=writeback)
@@ -2132,7 +2145,7 @@ class CallManager:
                 error_type=type(error).__name__,
             )
 
-    async def _recheck_direct_member(self, requester_id: str, room_id: str) -> bool:
+    async def _recheck_direct_member(self, requester_id: str, room_id: str, *, ws_end: WsCallEnd | None = None) -> bool:
         # The handshake and sync state may be stale at snapshot or writeback time; same-room access is not a grant.
         if self._shutting_down or not self._direct_call_policy_allows(requester_id, room_id):
             return False
@@ -2141,6 +2154,7 @@ class CallManager:
             isinstance(members, nio.JoinedMembersResponse)
             and any(member.user_id == requester_id for member in members.members)
             and not self._shutting_down
+            and (ws_end is None or ws_end._permits_writeback)
             and self._direct_call_policy_allows(requester_id, room_id)
         )
 

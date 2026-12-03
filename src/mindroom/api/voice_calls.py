@@ -28,7 +28,7 @@ from mindroom.matrix_rtc.ws_bridge import (
     WebSocketVoiceBridge,
 )
 from mindroom.plugin_http import ClientUser, client_stream, require_room_member
-from mindroom.room_agent_access import admit_room_agent, admitted_room_agents, joined_room_members
+from mindroom.room_agent_access import admission_room_members, admit_room_agent, admitted_room_agents
 
 if TYPE_CHECKING:
     from mindroom.matrix_rtc.call_manager import ActiveWsCall, CallManager
@@ -37,7 +37,7 @@ logger = get_logger(__name__)
 router = APIRouter(prefix="/api/calls/v1/rooms/{room_id}/agents")
 _START_TIMEOUT_S = 10
 _MAX_CONTROL_BYTES = 16_384
-# One writer orders all sends, including audio vs. control. A stalled peer cannot retain unlimited audio.
+# Cap server-side buffering before WebSocket transport handoff; clients filter stale playout by segment_id.
 _OUTBOUND_LIMIT = 500
 
 
@@ -83,7 +83,7 @@ async def discover_voice_agents(
         raise HTTPException(503, "Voice calls are unavailable.")
     try:
         async with asyncio.timeout(agent_streams.RECHECK_SECONDS):
-            members = await joined_room_members(request, user.user_id, room_id)
+            members = await admission_room_members(request, user.user_id, room_id)
             agents = await admitted_room_agents(
                 user.user_id,
                 room_id,
@@ -191,10 +191,10 @@ async def _fatal(websocket: WebSocket, code: str, message: str, close_code: int)
 
 
 class _VoiceSocket:
-    def __init__(self, websocket: WebSocket) -> None:
+    def __init__(self, websocket: WebSocket, end: WsCallEnd) -> None:
         self._socket = websocket
         self._output: asyncio.Queue[bytes | dict[str, object]] = asyncio.Queue(_OUTBOUND_LIMIT)
-        self._end = WsCallEnd()
+        self._end = end
         self._call: ActiveWsCall | None = None
         self._bridge = WebSocketVoiceBridge(
             on_control_event=self._enqueue,
@@ -319,6 +319,7 @@ class _VoiceSocket:
 async def stream_voice_call(websocket: WebSocket, room_id: str, agent_user_id: str) -> None:
     """Authenticate a native or browser session before opening call media."""
     selected: CallManager | None = None
+    end = WsCallEnd()
 
     async def admit(user: ClientUser) -> bool:
         nonlocal selected
@@ -344,7 +345,7 @@ async def stream_voice_call(websocket: WebSocket, room_id: str, agent_user_id: s
                     user.user_id,
                     room_id,
                     agent_user_id,
-                    lambda: joined_room_members(websocket, user.user_id, room_id),
+                    lambda: admission_room_members(websocket, user.user_id, room_id),
                     config=config,
                     runtime_paths=snapshot.runtime_paths,
                     memberships=runtime.agent_reply_memberships,
@@ -369,10 +370,16 @@ async def stream_voice_call(websocket: WebSocket, room_id: str, agent_user_id: s
         selected = bot.call_manager
         return True
 
-    async with client_stream(websocket, room_id, admit=admit, allow_native_bearer=True) as user:
+    async with client_stream(
+        websocket,
+        room_id,
+        admit=admit,
+        allow_native_bearer=True,
+        on_invalidation=lambda: end.finish("revoked"),
+    ) as user:
         assert selected is not None
         try:
-            await _VoiceSocket(websocket).run(selected, room_id, user.user_id)
+            await _VoiceSocket(websocket, end).run(selected, room_id, user.user_id)
         except WebSocketDisconnect:
             # A disconnect racing a final send is also a hangup.
             return

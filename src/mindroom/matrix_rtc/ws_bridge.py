@@ -31,6 +31,7 @@ _SAMPLES_PER_FRAME = _AUDIO_FRAME_BYTES // 2
 _FRAME_SECONDS = WS_AUDIO_FRAME_MS / 1000
 _SILENCE = bytes(_AUDIO_FRAME_BYTES)
 _PLAYOUT_ACK_GRACE_S = 3.0
+_CLEAR_ACK_GRACE_S = 0.4
 
 
 class _WebSocketAudioInput:
@@ -76,10 +77,14 @@ class _WebSocketAudioInput:
         loop = asyncio.get_running_loop()
         while not self._closed:
             if self._continuous or self._muted:
-                if (delay := self._next_frame - loop.time()) > 0:
+                now = loop.time()
+                if (delay := self._next_frame - now) > 0:
                     await asyncio.sleep(delay)
                     continue
-                self._next_frame = loop.time() + _FRAME_SECONDS
+                # Carry ordinary late wakeups forward; rebase after a missed frame instead of bursting.
+                if self._next_frame < now - _FRAME_SECONDS:
+                    self._next_frame = now
+                self._next_frame += _FRAME_SECONDS
             elif not self._frames:
                 self._changed.clear()
                 await self._changed.wait()
@@ -100,7 +105,8 @@ class _Segment:
     sent_samples: int = 0
     played_samples: int = 0
     started_at: float | None = None
-    timeout: asyncio.TimerHandle | None = None  # Set by flush; still accepting audio otherwise.
+    timeout: asyncio.TimerHandle | None = None  # Set by flush or clear; still accepting audio otherwise.
+    clearing: bool = False
 
 
 class _WebSocketAudioOutput:
@@ -115,6 +121,8 @@ class _WebSocketAudioOutput:
 
         class _Output(AudioOutput):
             async def capture_frame(audio, frame: rtc.AudioFrame) -> None:  # noqa: N805
+                if self._discard_until_flush:
+                    return
                 if self._segment is not None and self._segment.timeout is not None:
                     await audio.wait_for_playout()
                 if self._closed or self._discard_until_flush:
@@ -196,7 +204,10 @@ class _WebSocketAudioOutput:
 
     def _ack_timed_out(self, segment_id: int) -> None:
         if (segment := self._segment) is not None and segment.id == segment_id:
-            self.handle_playout_ack(segment_id, "finished", segment.sent_samples)
+            if segment.clearing:
+                self._finish(segment, interrupted=True)
+            else:
+                self.handle_playout_ack(segment_id, "finished", segment.sent_samples)
 
     def handle_playout_ack(self, segment_id: int, event: str, played_samples: int) -> None:
         """Update monotonically, ignoring stale segment IDs and never counting unsent samples."""
@@ -214,14 +225,19 @@ class _WebSocketAudioOutput:
             self.audio.on_playback_progressed(started_at=segment.started_at + offset, offset=offset, duration=duration)
         if event == "interrupted":
             self._clear()
+            self._finish(segment, interrupted=True)
         elif event == "finished" and segment.timeout is not None:
-            self._finish(segment, interrupted=False)
+            self._finish(segment, interrupted=segment.clearing)
 
     def _clear(self) -> None:
-        if (segment := self._segment) is not None:
-            self._discard_until_flush = segment.timeout is None
-            self._control({"type": "clear_output", "segment_id": segment.id})
-            self._finish(segment, interrupted=True)
+        if (segment := self._segment) is None or segment.clearing:
+            return
+        self._discard_until_flush = segment.timeout is None
+        if segment.timeout is not None:
+            segment.timeout.cancel()
+        segment.clearing = True
+        segment.timeout = asyncio.get_running_loop().call_later(_CLEAR_ACK_GRACE_S, self._ack_timed_out, segment.id)
+        self._control({"type": "clear_output", "segment_id": segment.id})
 
     def _finish(self, segment: _Segment, *, interrupted: bool) -> None:
         if segment.timeout is not None:
@@ -237,7 +253,8 @@ class _WebSocketAudioOutput:
     async def aclose(self) -> None:
         """Interrupt any outstanding playout before closing the SDK session."""
         self._closed = True
-        self._clear()
+        if (segment := self._segment) is not None:
+            self._finish(segment, interrupted=True)
 
 
 class WebSocketVoiceBridge(LiveVoiceSession):
@@ -319,9 +336,5 @@ class WebSocketVoiceBridge(LiveVoiceSession):
         if self._input is not None:
             await self._input.aclose()
         if self._output is not None:
-            self._output.audio.clear_buffer()
-        try:
-            await super().aclose()
-        finally:
-            if self._output is not None:
-                await self._output.aclose()
+            await self._output.aclose()
+        await super().aclose()

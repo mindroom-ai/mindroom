@@ -116,6 +116,18 @@ async def joined_room_members(connection: HTTPConnection, user_id: str, room_id:
     return members
 
 
+async def admission_room_members(connection: HTTPConnection, user_id: str, room_id: str) -> Mapping[str, str | None]:
+    """Reuse a request's initial joined roster across admission checks, never for a live recheck."""
+    cache: dict[tuple[str, str], Mapping[str, str | None]] = connection.scope.setdefault(
+        "mindroom.admission_roster",
+        {},
+    )
+    key = (user_id, room_id)
+    if key not in cache:
+        cache[key] = await joined_room_members(connection, user_id, room_id)
+    return cache[key]
+
+
 async def admit_room_agent(
     requester_id: str,
     room_id: str,
