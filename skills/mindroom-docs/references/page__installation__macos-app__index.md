@@ -128,15 +128,10 @@ The dashboard session is separate from Chat and ends when the app quits.
 ## Computer Access
 
 Computer access uses the Desktop Helper bundled with the app and does not need the local-agent runtime or service.
-To pair from the MindRoom Mac app, click the **Mac Access** (screen-share) button in the agent room header or send `/desktop` with no subcommand. Follow the prompts in the sheet that opens.
-
-### Manual Setup
-
-Use the manual flow if you start from a browser or another client, or prefer the CLI.
 The **Computer access** section has a summary and four steps: **Connect**, **Access**, **Permissions**, and **Start**.
 The summary shows **Not connected**, **Connection saved · Access off**, or **Connected**, and always names the next required action.
 
-1. In a private chat with your Desktop-enabled agent, send `/desktop setup` and copy its JSON setup data.
+1. In a private chat with your Desktop-enabled agent, send `!desktop setup` and copy its JSON setup data.
 2. In **Connect**, paste it into **Setup data** and select **Import Setup**.
 3. Check the homeserver, Matrix account, controller fingerprint, requester, and agent before signing in, because the setup data chooses which server receives your sign-in.
    The app reuses a matching saved Matrix login; otherwise choose **Sign In with Browser** or the password option.
@@ -152,6 +147,8 @@ The summary shows **Not connected**, **Connection saved · Access off**, or **Co
 8. Select **Start Observe Only**, or **Start Access** when folders or shell commands are saved.
 
 Start needs at least one saved application, folder, or shell choice.
+
+In MindRoom Chat for macOS, the **Give Mac Access** button in the room header pairs your Mac without importing JSON setup data.
 **Save App Access** and **Save Folder and Shell Access** each update their own choices without changing the other.
 For homeservers behind Cloudflare Access, install `cloudflared`; see [Homeservers Behind an Identity-Aware Proxy](https://docs.mindroom.chat/tools/desktop/#homeservers-behind-an-identity-aware-proxy).
 

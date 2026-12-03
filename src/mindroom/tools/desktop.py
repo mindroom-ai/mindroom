@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from mindroom.desktop import DESKTOP_PAIRING_GUIDANCE
+from mindroom.desktop import DESKTOP_REQUESTER_PAIRING_GUIDANCE
 from mindroom.shell.policy import shell_args_to_command
 from mindroom.tool_system.declarations import (
     ApprovalAlias,
@@ -75,7 +75,7 @@ def _judge_desktop_shell_approval(arguments: Mapping[str, object]) -> list[dict[
         ),
     ],
     docs_url="https://docs.mindroom.chat/tools/desktop/",
-    helper_text=DESKTOP_PAIRING_GUIDANCE,
+    helper_text=DESKTOP_REQUESTER_PAIRING_GUIDANCE,
     function_names=("desktop_read", "desktop_control", "run_desktop_shell"),
     action_scoped_grants=("desktop_read", "desktop_control"),
     approval_aliases={"run_desktop_shell": ApprovalAlias(judged_as="desktop", judge=_judge_desktop_shell_approval)},

@@ -218,7 +218,7 @@ def _status_response(scope: DesktopCommandScope) -> str:
     if state.status is DesktopConfigurationStatus.READY:
         return f"✅ Desktop is configured for you and agent `{scope.agent_name}`."
     if state.status is DesktopConfigurationStatus.INVALID:
-        return f"⚠️ Desktop configuration is invalid: {state.error} {DESKTOP_PAIRING_GUIDANCE}"
+        return f"⚠️ Desktop configuration is invalid: {state.error} Pair again to replace it. {DESKTOP_PAIRING_GUIDANCE}"
     return f"Desktop setup is required for you and agent `{scope.agent_name}`. {DESKTOP_PAIRING_GUIDANCE}"
 
 

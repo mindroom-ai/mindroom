@@ -1,6 +1,7 @@
 """Matrix-attached local desktop worker."""
 
 DESKTOP_PAIRING_GUIDANCE = (
-    "In the MindRoom Mac app, click the Mac Access (screen-share) button in the room header or send a bare "
-    "`/desktop`. In other clients, send `/desktop setup` in a private room with only you and this agent."
+    "To pair, click Give Mac Access (screen-share icon) in the room header of MindRoom Chat for macOS, "
+    "or send a bare `/desktop` there. Otherwise, send `/desktop setup` in a private room with only you and this agent."
 )
+DESKTOP_REQUESTER_PAIRING_GUIDANCE = f"Ask the requester to pair. {DESKTOP_PAIRING_GUIDANCE}"
