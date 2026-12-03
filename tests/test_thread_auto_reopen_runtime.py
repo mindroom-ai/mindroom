@@ -220,7 +220,7 @@ async def _settle() -> None:
 
 @pytest.mark.asyncio
 async def test_open_resolved_older_equal_and_sibling_tags(tmp_path: Path) -> None:
-    """Open threads do 1 GET / 0 writes; older replies stay resolved; equal timestamps qualify."""
+    """Open threads do 1 GET / 0 writes; only newer replies clear the resolved tag."""
     state = _FakeRoomState()
     bot = _bot(state, ROOM, name="code")
     coord = _coord(tmp_path, {"code": bot})
@@ -238,6 +238,11 @@ async def test_open_resolved_older_equal_and_sibling_tags(tmp_path: Path) -> Non
     assert bot.client.room_put_state.await_count == 0
 
     coord.observe_timeline_event(ROOM, _reply(ROOT, 1_000, event_id="$r-eq"))
+    await _settle()
+    assert state.tags[resolved_key] != {}
+    assert bot.client.room_put_state.await_count == 0
+
+    coord.observe_timeline_event(ROOM, _reply(ROOT, 1_001, event_id="$r-new"))
     await _settle()
     assert state.tags[resolved_key] == {}
     assert state.tags[blocked_key]["set_by"] == HUMAN

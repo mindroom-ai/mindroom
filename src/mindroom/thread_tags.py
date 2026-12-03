@@ -16,6 +16,7 @@ from weakref import WeakValueDictionary
 import nio
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator
 
+from mindroom.constants import THREAD_TAGS_EVENT_TYPE
 from mindroom.logging_config import get_logger
 from mindroom.matrix.joined_members import read_joined_members
 from mindroom.matrix.room_history_reads import enumerate_room_thread_root_ids, room_thread_mode_from_state_events
@@ -30,7 +31,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-THREAD_TAGS_EVENT_TYPE = "com.mindroom.thread.tags"
 RESOLVED_THREAD_TAG = "resolved"
 SNOOZED_THREAD_TAG = "snoozed"
 AUTOMATIC_THREAD_TAG_EXCLUSIONS = frozenset({RESOLVED_THREAD_TAG, SNOOZED_THREAD_TAG})
@@ -65,12 +65,12 @@ __all__ = [
     "normalize_tag_name",
     "parse_thread_tag_record",
     "parse_thread_tag_state_key",
+    "put_thread_tag_tombstone",
     "remove_thread_tag",
     "reopen_thread_if_resolved",
     "set_thread_tag",
     "set_thread_tags_if_empty",
     "snooze_until",
-    "track_tag_removal",
 ]
 
 type _ThreadTagMutationKey = tuple[str, str]
@@ -89,15 +89,6 @@ class TagRemovalTracker(Protocol):
     ) -> AbstractAsyncContextManager[TagRemovalCallback | None]:
         """Hold observation until the write and receipt have finished."""
         ...
-
-
-def track_tag_removal(
-    tracker: TagRemovalTracker | None,
-    room_id: str,
-    restrictions: TurnRestrictions,
-) -> AbstractAsyncContextManager[TagRemovalCallback | None]:
-    """Track a removal when the runtime observes tags, otherwise yield no receipt callback."""
-    return nullcontext() if tracker is None else tracker.track_tag_removal(room_id, restrictions)
 
 
 # ARCHITECTURE DECISION: One State Event Per Thread Tag
@@ -577,6 +568,38 @@ def _thread_tags_match_filters(
     return exclude_tag is None or exclude_tag not in tags
 
 
+async def put_thread_tag_tombstone(
+    client: nio.AsyncClient,
+    room_id: str,
+    state_key: str,
+    *,
+    tag_removal_tracker: TagRemovalTracker | None = None,
+    turn_restrictions: TurnRestrictions = UNRESTRICTED,
+) -> nio.RoomPutStateResponse | nio.RoomPutStateError:
+    """Write an empty tombstone and receipt its event ID before releasing the room observation lock."""
+    tag_key = parse_thread_tag_state_key(state_key)
+    tracker = (
+        tag_removal_tracker.track_tag_removal(room_id, turn_restrictions.derived())
+        if tag_removal_tracker is not None and tag_key is not None
+        else nullcontext()
+    )
+    async with tracker as on_removed:
+        response = await client.room_put_state(
+            room_id=room_id,
+            event_type=THREAD_TAGS_EVENT_TYPE,
+            content={},
+            state_key=state_key,
+        )
+        if (
+            on_removed is not None
+            and tag_key is not None
+            and isinstance(response, nio.RoomPutStateResponse)
+            and response.event_id
+        ):
+            await on_removed(response.event_id, *tag_key)
+        return response
+
+
 async def _put_thread_tag_state(
     client: nio.AsyncClient,
     room_id: str,
@@ -586,21 +609,28 @@ async def _put_thread_tag_state(
     *,
     error_prefix: str,
     turn_restrictions: TurnRestrictions = UNRESTRICTED,
-    on_removed: TagRemovalCallback | None = None,
+    tag_removal_tracker: TagRemovalTracker | None = None,
 ) -> None:
     """Write one tag state event and fail on Matrix errors."""
-    content = {} if record is None else _thread_tag_record_content(record)
-    if record is not None:
+    state_key = _thread_tag_state_key(thread_root_id, tag)
+    if record is None:
+        response = await put_thread_tag_tombstone(
+            client,
+            room_id,
+            state_key,
+            tag_removal_tracker=tag_removal_tracker,
+            turn_restrictions=turn_restrictions,
+        )
+    else:
+        content = _thread_tag_record_content(record)
         content.update(turn_restrictions_extra_content(turn_restrictions, derived=True))
-    response = await client.room_put_state(
-        room_id=room_id,
-        event_type=THREAD_TAGS_EVENT_TYPE,
-        content=content,
-        state_key=_thread_tag_state_key(thread_root_id, tag),
-    )
+        response = await client.room_put_state(
+            room_id=room_id,
+            event_type=THREAD_TAGS_EVENT_TYPE,
+            content=content,
+            state_key=state_key,
+        )
     if isinstance(response, nio.RoomPutStateResponse):
-        if record is None and on_removed is not None and response.event_id:
-            await on_removed(response.event_id, thread_root_id, tag)
         return
 
     msg = f"{error_prefix} for {thread_root_id} tag {tag!r} in {room_id}: {response}"
@@ -1033,7 +1063,8 @@ async def remove_thread_tag(
     *,
     requester_user_id: str | None = None,
     expected_record: ThreadTagRecord | None = None,
-    on_removed: TagRemovalCallback | None = None,
+    tag_removal_tracker: TagRemovalTracker | None = None,
+    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> ThreadTagsState:
     """Remove one tag from the persisted thread state.
 
@@ -1051,7 +1082,8 @@ async def remove_thread_tag(
             tag,
             requester_user_id=requester_user_id,
             expected_record=expected_record,
-            on_removed=on_removed,
+            tag_removal_tracker=tag_removal_tracker,
+            turn_restrictions=turn_restrictions,
         )
 
 
@@ -1081,7 +1113,8 @@ async def _remove_thread_tag_under_lock(
     *,
     requester_user_id: str | None = None,
     expected_record: ThreadTagRecord | None = None,
-    on_removed: TagRemovalCallback | None = None,
+    tag_removal_tracker: TagRemovalTracker | None = None,
+    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> ThreadTagsState:
     """Remove one tag while the caller holds the thread mutation lock."""
     normalized_thread_root_id = _require_non_empty_string(
@@ -1131,7 +1164,8 @@ async def _remove_thread_tag_under_lock(
             normalized_tag,
             None,
             error_prefix="Failed to update thread tags state",
-            on_removed=on_removed,
+            tag_removal_tracker=tag_removal_tracker,
+            turn_restrictions=turn_restrictions,
         )
         removed_state = existing_state.model_copy(
             update={"tags": {name: record for name, record in existing_state.tags.items() if name != normalized_tag}},
@@ -1165,7 +1199,8 @@ async def reopen_thread_if_resolved(
     thread_root_id: str,
     *,
     requester_user_id: str | None = None,
-    on_removed: TagRemovalCallback | None = None,
+    tag_removal_tracker: TagRemovalTracker | None = None,
+    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> bool:
     """Remove the ``resolved`` tag from a thread if currently set.
 
@@ -1193,7 +1228,8 @@ async def reopen_thread_if_resolved(
         RESOLVED_THREAD_TAG,
         requester_user_id=requester_user_id,
         expected_record=record,
-        on_removed=on_removed,
+        tag_removal_tracker=tag_removal_tracker,
+        turn_restrictions=turn_restrictions,
     )
     return RESOLVED_THREAD_TAG not in state.tags
 

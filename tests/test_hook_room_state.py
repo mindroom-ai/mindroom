@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import os
+from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
 import nio
 import pytest
 
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
+from mindroom.constants import SCHEDULED_TASK_EVENT_TYPE, THREAD_TAGS_EVENT_TYPE, TURN_RESTRICTIONS_KEY
 from mindroom.hooks import (
     EVENT_AGENT_STARTED,
     AgentLifecycleContext,
@@ -23,6 +27,9 @@ from mindroom.hooks import (
 from mindroom.hooks.state import _put_hook_room_state, _query_hook_room_state
 from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
 from mindroom.logging_config import get_logger
+from mindroom.reactive_triggers.service import ReactiveTriggerService
+from mindroom.reactive_triggers.store import ReactiveTriggerStore
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
 from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
@@ -317,9 +324,9 @@ async def test_put_hook_room_state_helper_returns_false_on_matrix_error() -> Non
 
     assert result is False
     client.room_put_state.assert_awaited_once_with(
-        "!room:localhost",
-        "com.mindroom.thread.tags",
-        {},
+        room_id="!room:localhost",
+        event_type=THREAD_TAGS_EVENT_TYPE,
+        content={},
         state_key="$thread1",
     )
 
@@ -392,3 +399,39 @@ async def test_hook_context_put_room_state_delegates_to_putter(tmp_path: object)
 
     assert result is True
     putter.assert_awaited_once_with("!room:localhost", "com.mindroom.thread.tags", "$t1", {"tags": {"wip": True}})
+
+
+@pytest.mark.asyncio
+async def test_restricted_hook_tag_and_schedule_writes(tmp_path: Path) -> None:
+    """Tag additions and removals retain custom denials; the hook cannot write schedule state."""
+    config = _config(tmp_path)
+    paths = runtime_paths_for(config)
+    store = ReactiveTriggerStore(paths)
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: config,
+        bots=dict,
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    room_id, thread_id = "!room:localhost", "$thread"
+    state_key = json.dumps([thread_id, "resolved"])
+    client = AsyncMock(spec=nio.AsyncClient)
+    client.room_put_state.return_value = nio.RoomPutStateResponse("$removed", room_id)
+    ctx = replace(
+        _hook_context(tmp_path, room_state_putter=build_hook_room_state_putter(client, tag_removal_tracker=service)),
+        _turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, "plugin:write"})),
+    )
+    assert not await ctx.put_room_state(room_id, SCHEDULED_TASK_EVENT_TYPE, "task", {"enabled": True})
+    client.room_put_state.assert_not_awaited()
+
+    content = {"set_by": "@person:localhost", TURN_RESTRICTIONS_KEY: None}
+    assert await ctx.put_room_state(room_id, THREAD_TAGS_EVENT_TYPE, state_key, content)
+    assert client.room_put_state.await_args.args[2][TURN_RESTRICTIONS_KEY] == {
+        "denied": [AUTOMATION_WRITE_CAPABILITY, "plugin:write", SLACK_WRITE_CAPABILITY],
+    }
+    assert content[TURN_RESTRICTIONS_KEY] is None
+
+    assert await ctx.put_room_state(room_id, THREAD_TAGS_EVENT_TYPE, state_key, {})
+    assert client.room_put_state.await_args.kwargs["content"] == {}
+    assert store.get_tag_removal_denials("$removed") == (AUTOMATION_WRITE_CAPABILITY, "plugin:write")

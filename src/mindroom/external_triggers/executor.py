@@ -21,7 +21,7 @@ from mindroom.matrix.mentions import format_entity_mention
 from mindroom.matrix.message_builder import build_message_content, markdown_to_html
 from mindroom.matrix.room_reconciliation import read_room_state
 from mindroom.requester_identity import equivalent_requester_ids
-from mindroom.thread_tags import reopen_thread_if_resolved, track_tag_removal
+from mindroom.thread_tags import reopen_thread_if_resolved
 from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
@@ -109,14 +109,14 @@ async def execute_external_trigger(
     if snapshot.target.reopen_on_fire and thread_event_id is not None:
         try:
             # The authorized direct delivery is unrestricted, but sync sees a managed account's tombstone.
-            async with track_tag_removal(tag_removal_tracker, room_id, UNRESTRICTED) as on_removed:
-                await reopen_thread_if_resolved(
-                    client,
-                    room_id,
-                    thread_event_id,
-                    requester_user_id=snapshot.owner_user_id,
-                    on_removed=on_removed,
-                )
+            await reopen_thread_if_resolved(
+                client,
+                room_id,
+                thread_event_id,
+                requester_user_id=snapshot.owner_user_id,
+                tag_removal_tracker=tag_removal_tracker,
+                turn_restrictions=UNRESTRICTED,
+            )
         except Exception:
             logger.warning(
                 "Failed to auto-reopen resolved thread before external trigger delivery",

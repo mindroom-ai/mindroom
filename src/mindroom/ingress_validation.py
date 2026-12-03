@@ -18,6 +18,7 @@ from mindroom.constants import (
     ROUTER_AGENT_NAME,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
+    TURN_RESTRICTIONS_KEY,
 )
 from mindroom.contacts.turns import contact_admission, contact_room
 from mindroom.dispatch_source import (
@@ -38,6 +39,7 @@ from mindroom.matrix.guarded_rooms import guarded_room
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.requester_identity import (
     is_access_checked_requester_id,
+    is_historical_managed_entity_id,
     is_human_requester_id,
     resolve_human_requester_alias,
 )
@@ -141,7 +143,7 @@ class IngressValidator:
         raw_content = source_dict.get("content")
         content: Mapping[str, Any] = cast("Mapping[str, Any]", raw_content) if isinstance(raw_content, dict) else {}
         sender_entity_name = self.managed_entity_name_for_sender(sender)
-        # The one trust rule: only a sender the entity registry manages may claim where its content came from.
+        # Only a current managed sender may claim provenance or requester authority.
         trusted_content: Mapping[str, Any] = content if sender_entity_name is not None else {}
         content_source_kind = source_kind_from_content(trusted_content)
         resolved_source_kind = source_kind or content_source_kind or MESSAGE_SOURCE_KIND
@@ -205,7 +207,15 @@ class IngressValidator:
             if is_automation_source_kind(resolved_source_kind)
             else automation_origin_from_content(trusted_content)
         )
-        restrictions = _trusted_turn_restrictions(trusted_content, source_dict, event_id=event_id)
+        if (
+            sender_entity_name is None
+            and (TURN_RESTRICTIONS_KEY in content or HOOK_SOURCE_KEY in content)
+            and is_historical_managed_entity_id(sender, self.deps.runtime.config, self.deps.runtime_paths)
+        ):
+            # A retired account can still authenticate denials, but not a PR exception.
+            restrictions = _trusted_turn_restrictions(content, source_dict, event_id=event_id).derived()
+        else:
+            restrictions = _trusted_turn_restrictions(trusted_content, source_dict, event_id=event_id)
         if automation_origin is not None:
             restrictions = TurnRestrictions.combine((restrictions, UNATTENDED_TURN_RESTRICTIONS))
         return IngressFacts(

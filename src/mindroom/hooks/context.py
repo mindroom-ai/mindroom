@@ -13,6 +13,8 @@ from mindroom.constants import (
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
     ORIGINAL_SENDER_KEY,
     ROUTER_AGENT_NAME,
+    SCHEDULED_TASK_EVENT_TYPE,
+    THREAD_TAGS_EVENT_TYPE,
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.entity_resolution import mindroom_user_id
@@ -23,6 +25,7 @@ from mindroom.tool_system.events import tool_args_chat_preview
 from mindroom.tool_system.plugin_identity import plugin_state_root
 from mindroom.tool_system.tool_environment import ToolEnvironment
 from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
     UNRESTRICTED,
     TurnRestrictions,
     parse_present_turn_restrictions,
@@ -32,6 +35,7 @@ from mindroom.turn_restrictions import (
 from .registry import HookRegistry
 from .sender import send_hook_message
 from .state import (
+    _hook_tag_removal_restrictions,
     build_hook_room_state_putter,
     build_hook_room_state_querier,
     chain_hook_room_state_putters,
@@ -232,9 +236,12 @@ class HookContextSupport:
     def room_state_putter(self) -> HookRoomStatePutter:
         """Return the room-state putter bound into hook contexts: this bot's own client, else the room's steward."""
         client = self.runtime.client
+        orchestrator = self.runtime.orchestrator
         return chain_hook_room_state_putters(
-            None if client is None else build_hook_room_state_putter(client),
-            _steward_state_putter(self.runtime.orchestrator),
+            None
+            if client is None
+            else build_hook_room_state_putter(client, tag_removal_tracker=orchestrator.reactive_triggers),
+            _steward_state_putter(orchestrator),
         )
 
     def matrix_admin(self) -> HookMatrixAdmin | None:
@@ -309,7 +316,11 @@ def _steward_state_querier(orchestrator: OrchestratorRuntime) -> HookRoomStateQu
 
 
 def _steward_state_putter(orchestrator: OrchestratorRuntime) -> HookRoomStatePutter:
-    return _as_room_bot(orchestrator.room_steward, lambda _bot, client: build_hook_room_state_putter(client), False)
+    return _as_room_bot(
+        orchestrator.room_steward,
+        lambda _bot, client: build_hook_room_state_putter(client, tag_removal_tracker=orchestrator.reactive_triggers),
+        False,
+    )
 
 
 def _owner_matrix_admin(orchestrator: OrchestratorRuntime) -> HookMatrixAdmin | None:
@@ -485,8 +496,16 @@ class HookContext:
         resolved_extra_content[HOOK_MESSAGE_RECEIVED_DEPTH_KEY] = _message_received_depth_for_hook_send(self)
         supplied = parse_present_turn_restrictions(resolved_extra_content, derived=True)
         resolved_extra_content.pop(TURN_RESTRICTIONS_KEY, None)
-        restrictions = TurnRestrictions.combine((_turn_restrictions_for_hook_send(self), supplied))
-        resolved_extra_content.update(turn_restrictions_extra_content(restrictions, derived=True))
+        inner = resolved_extra_content.get("m.new_content")
+        inner_supplied = parse_present_turn_restrictions(inner, derived=True) if isinstance(inner, dict) else None
+        restrictions = TurnRestrictions.combine((_turn_restrictions_for_hook_send(self), supplied, inner_supplied))
+        stamp = turn_restrictions_extra_content(restrictions, derived=True)
+        resolved_extra_content.update(stamp)
+        if isinstance(inner, dict):
+            copied_inner = dict(inner)
+            copied_inner.pop(TURN_RESTRICTIONS_KEY, None)
+            copied_inner.update(stamp)
+            resolved_extra_content["m.new_content"] = copied_inner
         return await self.message_sender(
             room_id,
             text,
@@ -538,7 +557,29 @@ class HookContext:
         if self.room_state_putter is None:
             self.logger.warning("No room state putter available")
             return False
-        return await self.room_state_putter(room_id, event_type, state_key, content)
+        if event_type == SCHEDULED_TASK_EVENT_TYPE and _turn_restrictions_for_hook_send(self).denies(
+            AUTOMATION_WRITE_CAPABILITY,
+        ):
+            self.logger.warning("Restricted hook cannot write scheduled task state", room_id=room_id)
+            return False
+        if event_type != THREAD_TAGS_EVENT_TYPE:
+            return await self.room_state_putter(room_id, event_type, state_key, content)
+
+        restrictions = _turn_restrictions_for_hook_send(self)
+        if content:
+            supplied = parse_present_turn_restrictions(content, derived=True)
+            stamped = dict(content)
+            stamped.pop(TURN_RESTRICTIONS_KEY, None)
+            stamped.update(
+                turn_restrictions_extra_content(TurnRestrictions.combine((restrictions, supplied)), derived=True),
+            )
+            return await self.room_state_putter(room_id, event_type, state_key, stamped)
+
+        token = _hook_tag_removal_restrictions.set(restrictions)
+        try:
+            return await self.room_state_putter(room_id, event_type, state_key, content)
+        finally:
+            _hook_tag_removal_restrictions.reset(token)
 
 
 @dataclass(slots=True)

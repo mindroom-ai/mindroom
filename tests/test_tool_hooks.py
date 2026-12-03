@@ -2312,7 +2312,7 @@ async def test_emit_custom_event_preserves_message_received_depth_and_bound_room
         "!room:localhost",
         "com.mindroom.thread.tags",
         "$resolved-thread",
-        {"tags": {"queued": True}},
+        {"tags": {"queued": True}, TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY]}},
     )
     assert sent == [
         {

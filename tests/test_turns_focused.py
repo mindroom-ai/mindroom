@@ -155,7 +155,7 @@ from mindroom.tool_system.runtime_context import ToolRuntimeSupport
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import PreparedDispatch, ResponseAction, TurnPolicy
 from mindroom.turn_record import PreparedVoiceSource, SourceDisposition, TurnRecord
-from mindroom.turn_restrictions import TurnRestrictions
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, UNRESTRICTED, TurnRestrictions
 from mindroom.turn_store import (
     ClaimContended,
     ClaimRefused,
@@ -433,12 +433,21 @@ class _RecordingDeliveryGateway:
     failed_dispatches: list[tuple[str, str]] = field(default_factory=list)
     # Records a turn answered, as a reply's records do when its failure notice settles its sources.
     answered: Callable[[tuple[str, ...]], Awaitable[None]] | None = None
-    reactions: list[tuple[str, str, str]] = field(default_factory=list)
+    reactions: list[tuple[str, str, str, TurnRestrictions]] = field(default_factory=list)
     # What the reply's records answer a superseded replay: ``None`` when no reply has its sources.
     supersede_result: bool | None = None
 
-    async def send_judgment_reaction(self, *, turn_id: str, room_id: str, event_id: str, key: str, kind: str) -> None:  # noqa: ARG002
-        self.reactions.append((event_id, key, kind))
+    async def send_judgment_reaction(
+        self,
+        *,
+        turn_id: str,  # noqa: ARG002
+        room_id: str,  # noqa: ARG002
+        event_id: str,
+        key: str,
+        kind: str,
+        turn_restrictions: TurnRestrictions,
+    ) -> None:
+        self.reactions.append((event_id, key, kind, turn_restrictions))
 
     async def supersede_replay(self, _source_event_ids: tuple[str, ...]) -> bool | None:
         """Return what the fixture says the reply's records answer."""
@@ -3353,7 +3362,7 @@ async def test_a_message_waiting_for_a_pending_approval_gets_an_hourglass(
     await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=harness.ingress.deps.runtime)
 
     waits = held and mention in {None, "general"}
-    assert harness.gateway.reactions == ([(event.event_id, "⏳", "approval_wait")] if waits else [])
+    assert harness.gateway.reactions == ([(event.event_id, "⏳", "approval_wait", UNRESTRICTED)] if waits else [])
     # A message for another participant never asks to be told to this agent's running reply.
     assert harness.runner.lifecycle_coordinator.notice_requests == (
         [event.event_id] if mention in {None, "general"} else []
@@ -3362,6 +3371,21 @@ async def test_a_message_waiting_for_a_pending_approval_gets_an_hourglass(
     assert [batch.event.for_another_participant for batch in harness.gate_batches] == [
         {None: None, "general": False}.get(mention, True),
     ]
+
+
+@pytest.mark.asyncio
+async def test_approval_wait_reaction_inherits_the_waiting_turns_policy(config: Config, tmp_path: Path) -> None:
+    """The hourglass acknowledges the waiting turn and carries that turn's denials."""
+    harness = _build_harness(config, tmp_path)
+    harness.runner.lifecycle_coordinator.held_for_approval = True
+    envelope = request_envelope()
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    envelope = replace(envelope, origin=replace(envelope.origin, restrictions=restrictions))
+
+    mark_waiting_for_approval(harness.ingress.deps, envelope.target, envelope)
+    await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=harness.ingress.deps.runtime)
+
+    assert harness.gateway.reactions == [(envelope.source_event_id, "⏳", "approval_wait", restrictions)]
 
 
 def test_a_message_no_human_sent_never_looks_up_the_approvals_holding_its_conversation() -> None:

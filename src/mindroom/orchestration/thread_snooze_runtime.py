@@ -30,7 +30,6 @@ from mindroom.thread_tags import (
     get_thread_tag_content,
     get_thread_tags,
     remove_thread_tag,
-    track_tag_removal,
 )
 from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, turn_restrictions_extra_content
 
@@ -256,15 +255,15 @@ class ThreadSnoozeRuntimeCoordinator:
                 record = None if state is None else state.tags.get(SNOOZED_THREAD_TAG)
                 if self._snooze_from_record(room_id, record) != snooze:
                     return "changed"
-                async with track_tag_removal(self.reactive_triggers, room_id, snooze.turn_restrictions) as on_removed:
-                    state = await remove_thread_tag(
-                        client,
-                        room_id,
-                        thread_root_id,
-                        SNOOZED_THREAD_TAG,
-                        expected_record=record,
-                        on_removed=on_removed,
-                    )
+                state = await remove_thread_tag(
+                    client,
+                    room_id,
+                    thread_root_id,
+                    SNOOZED_THREAD_TAG,
+                    expected_record=record,
+                    tag_removal_tracker=self.reactive_triggers,
+                    turn_restrictions=snooze.turn_restrictions,
+                )
             except ThreadTagsPermissionError:
                 logger.info("thread_snooze_clear_denied", agent=bot.agent_name, room_id=room_id)
                 continue

@@ -670,6 +670,7 @@ class DeliveryGateway:
         event_id: str,
         key: str,
         kind: Literal["participation_decline", "mid_turn_defer", "approval_wait", "contact_turn"],
+        turn_restrictions: TurnRestrictions,
     ) -> None:
         """Best-effort acknowledgement of a deliberate judgment on the turn ``turn_id``, stable across replays."""
         # A reaction is direct transport, outside the outbox's durable refusal, so it checks the turn's membership itself.
@@ -684,7 +685,7 @@ class DeliveryGateway:
             client,
             room_id,
             "m.reaction",
-            build_reaction_content(event_id, key),
+            build_reaction_content(event_id, key) | turn_restrictions_extra_content(turn_restrictions, derived=True),
             transaction_id=transaction_id,
             operation=f"{kind}_reaction",
         )
@@ -1025,9 +1026,10 @@ class DeliveryGateway:
         payload = None if existing is None else existing.payload
         intent = None
         if payload is None:
-            intent = await self._capture_response_intent(request.target, content)
-            if isinstance(intent, MatrixDeliveryFailure):
-                return intent
+            captured = await self._capture_response_intent(request.target, content)
+            if isinstance(captured, MatrixDeliveryFailure):
+                return captured
+            intent = captured
         preparation_failures: list[MatrixDeliveryFailure] = []
         try:
             event_id = await self._response_delivery(
@@ -1608,7 +1610,12 @@ class DeliveryGateway:
         if not handle.reply.running:
             # The reply ended before its button was sent; one sent as it ends is queued for removal below.
             return
-        button_event_id = await send_stop_button(self._ready_client(), handle.reply.room_id, event_id)
+        button_event_id = await send_stop_button(
+            self._ready_client(),
+            handle.reply.room_id,
+            event_id,
+            turn_restrictions=handle.base.turn_restrictions,
+        )
         if button_event_id is None:
             return
         applied = await self.deps.outbox.replies.record_stop_button(

@@ -665,7 +665,7 @@ async def test_watch_thread_relay_keeps_authenticated_denials(
     if present:
         source["content"][TURN_RESTRICTIONS_KEY] = restrictions.to_dict()
 
-    if mode == "live" and not present and authorship == "managed":
+    if mode == "live" and not present and authorship in {"managed", "retired"}:
         async with service.track_tag_removal(_ROOM_A, restrictions) as on_removed:
             observing = asyncio.create_task(service.observe_state_event(_ROOM_A, source))
             await asyncio.sleep(0)
@@ -700,10 +700,11 @@ async def test_watch_thread_relay_keeps_authenticated_denials(
     expected: tuple[str, ...] = ()
     if (present and authorship in {"managed", "retired"}) or (mode, authorship) in {
         ("live", "managed"),
+        ("live", "retired"),
         ("restore", "retired"),
     }:
         expected = (AUTOMATION_WRITE_CAPABILITY,)
-    elif not present and (authorship == "unknown" or (mode, authorship) == ("live", "retired")):
+    elif not present and authorship == "unknown":
         expected = (AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY)
     [firing] = store.list_due_firings()
     assert firing.event.denied_capabilities == expected
@@ -718,6 +719,52 @@ async def test_watch_thread_relay_keeps_authenticated_denials(
         runtime_paths=runtime_paths,
     )
     assert sent.get(TURN_RESTRICTIONS_KEY) == (None if not expected else {"denied": list(expected)})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["live", "restore"])
+@pytest.mark.parametrize("has_event_id", [False, True])
+async def test_unreceipted_managed_removal_reconciles_without_firing(
+    tmp_path: Path,
+    mode: str,
+    *,
+    has_event_id: bool,
+) -> None:
+    """A lost receipt cannot turn unknown plugin denials into an unrestricted or partly restricted firing."""
+    config, paths = _make_config(tmp_path)
+    accounts = MatrixState.load(runtime_paths=paths)
+    accounts.add_account("agent_retired", "retired_bot", "pw", domain="localhost")
+    save_matrix_state(accounts, paths)
+    bot = _make_fake_bot()
+    store = ReactiveTriggerStore(paths)
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": bot},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    rule = _thread_tag_rule(transition="removed")
+    store.create_trigger(
+        rule,
+        initial_checkpoint=ThreadCheckpoint(tag_present=True, state_event_id="$resolved", updated_at=time.time()),
+    )
+    source = _tag_state_source(present=False, sender="@retired_bot:localhost", event_id="$removed")
+    if not has_event_id:
+        del source["event_id"]
+    if mode == "live":
+        await service.observe_state_event(_ROOM_A, source)
+    else:
+        bot.client.room_get_state = AsyncMock(
+            return_value=nio.RoomGetStateResponse([_member_state_source(), source], _ROOM_A),
+        )
+        await service.restore_room(bot, _ROOM_A)
+
+    checkpoint = store.get_thread_checkpoint(rule.trigger_id)
+    assert checkpoint is not None
+    assert not checkpoint.tag_present
+    assert checkpoint.state_event_id == ("$removed" if has_event_id else None)
+    assert not store.list_firings(trigger_id=rule.trigger_id)
 
 
 @pytest.mark.asyncio
@@ -3307,9 +3354,12 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("retired", [False, True], ids=["current-bot", "retired-bot"])
 async def test_watch_room_inherits_denials_from_attachment_only_matrix_message(
     tmp_path: Path,
     journal_store: EventJournalStore,
+    *,
+    retired: bool,
 ) -> None:
     """Both media send paths leave denials on the real events that a bot-inclusive room watch sees."""
     config, runtime_paths = _make_config(tmp_path, agent_users=[_OWNER], event_sources={})
@@ -3389,6 +3439,12 @@ async def test_watch_room_inherits_denials_from_attachment_only_matrix_message(
         assert views[1] is not None
         await principal.admit(*views)
 
+    if retired:
+        del config.agents["helper"]
+        access = config.agents["research"].access
+        assert access is not None
+        access.users.append(helper_id)
+
     watcher = _make_fake_bot(joined_rooms=[_ROOM_A])
     watcher.conversation_reader = ConversationReader(store=principal, hydrator=hydrator)
     watcher.client = make_matrix_client_mock(user_id=research_id)
@@ -3399,7 +3455,7 @@ async def test_watch_room_inherits_denials_from_attachment_only_matrix_message(
     watcher.client.room_send.side_effect = [nio.RoomSendResponse(f"$wake{i}", _ROOM_A) for i in range(2)]
     store = ReactiveTriggerStore(runtime_paths)
     store.create_trigger(
-        _room_message_rule(target_room_id=_ROOM_A, target_thread_id=None, include_bots=True),
+        _room_message_rule(target_room_id=_ROOM_A, target_thread_id=None, include_bots=not retired),
         initial_cursor=RoomCursor(created_ts=10_000, logical_event_id="$init"),
     )
     service = ReactiveTriggerService(

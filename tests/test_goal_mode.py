@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.llm.events import RunEvent
     from mindroom.tool_system.tool_function import AdaptedToolkit
+    from mindroom.turn_restrictions import TurnRestrictions
     from tests.fakes.scripted_model import ScriptStep
 
 
@@ -224,7 +225,7 @@ async def test_newer_messages_constrain_prose_continuation(
         judgments.append(request)
         return verdict
 
-    async def acknowledge(event_id: str) -> None:
+    async def acknowledge(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
         deferred.append(event_id)
 
     if judge:

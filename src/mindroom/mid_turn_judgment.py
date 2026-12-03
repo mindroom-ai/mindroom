@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.hooks import MessageEnvelope
     from mindroom.judgment.state import JudgmentRequest
+    from mindroom.turn_restrictions import TurnRestrictions
 
 
 logger = get_logger(__name__)
@@ -30,7 +31,7 @@ def create_mid_turn_gate(
     *,
     prompt: str,
     has_media: bool,
-    on_defer: Callable[[str, str], Awaitable[None]] | None = None,
+    on_defer: Callable[[str, str, TurnRestrictions], Awaitable[None]] | None = None,
 ) -> MidTurnGate | None:
     """Bind one response's decision owner without performing inference."""
     settings = mid_turn(config, envelope.agent_name)

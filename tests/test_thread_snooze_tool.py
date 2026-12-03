@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -78,7 +77,6 @@ def test_thread_snooze_tool_registered_and_instantiates(tmp_path: Path) -> None:
 async def test_snooze_thread_writes_the_tag_and_tells_the_runtime(tmp_path: Path) -> None:
     """A snooze is a tag write followed by a runtime notification."""
     orchestrator = MagicMock()
-    orchestrator.reactive_triggers.track_tag_removal.return_value = nullcontext()
     context = replace(
         _context(tmp_path, orchestrator=orchestrator),
         turn_restrictions=TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})),
@@ -140,7 +138,6 @@ async def test_snooze_thread_refuses_a_past_time_and_a_non_timestamp(
 ) -> None:
     """Bad times change nothing."""
     orchestrator = MagicMock()
-    orchestrator.reactive_triggers.track_tag_removal.return_value = nullcontext()
     context = _context(tmp_path, orchestrator=orchestrator)
 
     with (
@@ -176,7 +173,6 @@ async def test_snooze_thread_treats_a_naive_time_as_utc(tmp_path: Path) -> None:
 async def test_snooze_thread_reports_a_tag_error(tmp_path: Path) -> None:
     """State write failures stay structured and the runtime hears nothing."""
     orchestrator = MagicMock()
-    orchestrator.reactive_triggers.track_tag_removal.return_value = nullcontext()
     context = _context(tmp_path, orchestrator=orchestrator)
 
     with (
@@ -210,7 +206,6 @@ async def test_snooze_thread_works_without_an_orchestrator(tmp_path: Path) -> No
 async def test_unsnooze_thread_removes_the_tag_and_tells_the_runtime(tmp_path: Path) -> None:
     """Unsnoozing removes the tag, then drops the runtime entry."""
     orchestrator = MagicMock()
-    orchestrator.reactive_triggers.track_tag_removal.return_value = nullcontext()
     context = _context(tmp_path, orchestrator=orchestrator)
 
     with (
@@ -234,7 +229,8 @@ async def test_unsnooze_thread_removes_the_tag_and_tells_the_runtime(tmp_path: P
         THREAD_ID,
         SNOOZED_THREAD_TAG,
         requester_user_id="@user:localhost",
-        on_removed=None,
+        tag_removal_tracker=context.tag_removal_tracker,
+        turn_restrictions=context.turn_restrictions,
     )
     orchestrator.thread_snooze.unsnoozed.assert_called_once_with(ROOM_ID, THREAD_ID)
 
@@ -243,7 +239,6 @@ async def test_unsnooze_thread_removes_the_tag_and_tells_the_runtime(tmp_path: P
 async def test_unsnooze_thread_keeps_a_snooze_set_again_meanwhile(tmp_path: Path) -> None:
     """A snooze written again during the unsnooze survives it, so the runtime keeps it indexed."""
     orchestrator = MagicMock()
-    orchestrator.reactive_triggers.track_tag_removal.return_value = nullcontext()
     context = _context(tmp_path, orchestrator=orchestrator)
     resnoozed = ThreadTagsState(
         room_id=ROOM_ID,

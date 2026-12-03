@@ -1030,14 +1030,16 @@ async def test_existing_poke_fingerprint_still_matches_until_actionable_denials_
             },
         },
     }
-    (tmp_path / "poke_state.json").write_text(json.dumps(state), encoding="utf-8")
+    state_path = tmp_path / "poke_state.json"
+    state_path.write_text(json.dumps(state), encoding="utf-8")
     deps, _, _ = _deps(tmp_path)
     sender = AsyncMock(return_value="$poke")
     deps = replace(deps, sender=sender)
-    policy = TodoPokePolicy(quiet_seconds=0)
+    policy = TodoPokePolicy(quiet_seconds=0, cooldown_seconds=0)
 
     assert await scan_todo_pokes(policy, deps) == 0
     sender.assert_not_awaited()
+    assert json.loads(state_path.read_bytes()) == state
     items[0]["turn_restrictions"] = TurnRestrictions(
         frozenset({AUTOMATION_WRITE_CAPABILITY}),
         GitHubPRScope("watch", _AGENT_REQUESTER, "code", "!room:localhost", "$thread", "0" * 64),
@@ -1049,6 +1051,12 @@ async def test_existing_poke_fingerprint_still_matches_until_actionable_denials_
     assert sender.await_args.args[-1] == TurnRestrictions(
         frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
     )
+
+    # Changing one item's denials counts as new work even when the scope's aggregate policy stays the same.
+    items[1]["turn_restrictions"] = {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]}
+    _write_thread(tmp_path, "scope", items=items)
+    assert await scan_todo_pokes(policy, deps) == 1
+    assert sender.await_count == 2
 
 
 def test_present_null_todo_restrictions_fail_closed() -> None:
@@ -1245,6 +1253,8 @@ async def test_cursor_ignores_hydrated_history_and_redacted_messages(tmp_path: P
         pytest.param("last_poked_at", float("inf"), id="timestamp-infinity"),
         pytest.param("last_poked_at", True, id="timestamp-bool"),
         pytest.param("last_fingerprint", True, id="fingerprint-bool"),
+        pytest.param("last_actionable_fingerprints", "bad", id="item-fingerprints-shape"),
+        pytest.param("last_actionable_fingerprints", [True], id="item-fingerprint-bool"),
         pytest.param("last_delivered_at", False, id="delivery-time-bool"),
         pytest.param("last_poke_event_id", 123, id="poke-id-integer"),
         pytest.param("last_human_cursor", "bad", id="cursor-shape"),
@@ -1377,6 +1387,7 @@ async def test_first_failed_send_retries_after_cooldown(tmp_path: Path) -> None:
     assert len(sent) == 1
     record = next(iter(json.loads(poke_state_path.read_text(encoding="utf-8"))["scopes"].values()))
     assert record["last_fingerprint"] == ""
+    assert record["last_actionable_fingerprints"] == []
 
     assert await scan_todo_pokes(policy, deps) == 0
     assert len(sent) == 1
@@ -1404,12 +1415,17 @@ async def test_failed_attempt_preserves_delivered_fingerprint_lineage(tmp_path: 
     assert await scan_todo_pokes(policy, deps) == 1
     delivered = next(iter(json.loads(state_path.read_bytes())["scopes"].values()))
     assert delivered["last_human_cursor"] == list(first_human)
+    assert len(delivered["last_actionable_fingerprints"]) == 1
     now += timedelta(hours=1)
     new_human = (int(now.timestamp() * 1000), "$human-2")
     activity_query.return_value = ThreadHumanActivity(new_human)
+    _write_thread(tmp_path, "scope", items=[_item("scope"), _item("new")])
     assert await scan_todo_pokes(policy, deps) == 0
     failed = next(iter(json.loads(state_path.read_bytes())["scopes"].values()))
     assert failed == {**delivered, "last_poked_at": now.timestamp()}
+
+    # Back to the delivered items: the later retry must still be attributable to the human message.
+    _write_thread(tmp_path, "scope")
     assert await scan_todo_pokes(policy, deps) == 0
     assert len(sent) == 2
 
@@ -1819,7 +1835,9 @@ async def test_legacy_poke_adopts_current_work_and_keeps_delivery_boundary(
     assert await scan_todo_pokes(policy, deps) == 1
     scopes = json.loads(state_path.read_bytes())["scopes"]
     assert list(scopes) == [key]
-    assert scopes[key] == {
+    delivered = scopes[key]
+    assert len(delivered.pop("last_actionable_fingerprints")) == 1
+    assert delivered == {
         "last_poked_at": deps.clock().timestamp(),
         "last_delivered_at": deps.clock().timestamp(),
         "last_fingerprint": upgraded["last_fingerprint"],
@@ -1894,6 +1912,7 @@ async def test_legacy_poke_leaves_newer_actionable_work_eligible(tmp_path: Path)
     assert failed["last_poked_at"] == now.timestamp()
     assert failed["last_delivered_at"] == legacy["last_poked_at"]
     assert failed["last_fingerprint"] == legacy["last_fingerprint"]
+    assert "last_actionable_fingerprints" not in failed
     assert not remembered_pokes[key].is_legacy
 
     assert await scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 0

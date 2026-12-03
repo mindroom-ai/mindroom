@@ -50,6 +50,7 @@ def mark_waiting_for_approval(
             event_id=envelope.source_event_id,
             key="⏳",
             kind="approval_wait",
+            turn_restrictions=envelope.origin.restrictions,
         ),
         name=f"approval_wait_reaction_{envelope.source_event_id}",
         owner=support.runtime,

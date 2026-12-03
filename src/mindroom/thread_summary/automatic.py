@@ -26,7 +26,7 @@ from mindroom.matrix.thread_forks import (
     fork_root_message,
     thread_fork_reference,
 )
-from mindroom.requester_identity import is_managed_entity_id
+from mindroom.requester_identity import is_historical_managed_entity_id, is_managed_entity_id
 from mindroom.thread_summary import schedule
 from mindroom.thread_summary.generation import (
     GeneratedSummary,
@@ -196,16 +196,17 @@ async def _provisional_title(
     runtime_paths: RuntimePaths,
     model_name: str,
     room_settings: Callable[[], Awaitable[tuple[str | None, str | None]]],
-) -> tuple[str, str] | None:
-    """Return a new thread's first title and its model: a fork's parent's short title, else its prompt's, if any.
+) -> tuple[str, str, TurnRestrictions] | None:
+    """Return a new thread's first title, its model, and any denials inherited from the title.
 
     A parent's title is copied without a model or a read of ``room_settings``, the room's title model and rules; a
     prompt's is written by the room's model, else ``model_name``.
     """
     parent_state = await parent_summary()
     # A parent title over the short-title limits, such as a long pin, is not copied: the fork titles its prompt.
-    title = None if parent_state is None else _keepable_title(parent_state.summary, retitle=False)
-    if title is None:
+    if parent_state is not None and (title := _keepable_title(parent_state.summary, retitle=False)) is not None:
+        inherited = parent_state.turn_restrictions
+    else:
         if prompt_message is None:
             return None
         room_model, room_instructions = await room_settings()
@@ -224,8 +225,9 @@ async def _provisional_title(
         if generated is None:
             return None
         title = generated.summary
+        inherited = UNRESTRICTED
     title = _publishable_title(title, history, thread_id)
-    return (title, model_name) if title else None
+    return (title, model_name, inherited) if title else None
 
 
 async def _thread_is_resolved(
@@ -666,7 +668,7 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
             )
             if titled is None:
                 return
-            title, model_name = titled
+            title, model_name, inherited = titled
             # A different runtime can title or pin the thread while the model
             # runs. Keep that title even though this runtime holds its lock.
             history = await refetched_thread_history(
@@ -693,7 +695,7 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
                 0,
                 model_name,
                 conversation_reader,
-                turn_restrictions=turn_restrictions,
+                turn_restrictions=TurnRestrictions.combine((turn_restrictions, inherited)).derived(),
             )
     except Exception:
         logger.exception("Prompt thread summary failed", room_id=room_id, thread_id=thread_id)
@@ -747,6 +749,7 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
             else projected
         )
         trusted_sender_ids = current_internal_sender_ids(config, runtime_paths)
+        is_historical_managed = partial(is_historical_managed_entity_id, config=config, runtime_paths=runtime_paths)
         authorize_human = human_summary_authorizer(
             client,
             room_id,
@@ -760,6 +763,7 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
             thread_id=thread_id,
             trusted_sender_ids=trusted_sender_ids,
             authorize_human=authorize_human,
+            is_historical_managed=is_historical_managed,
         )
         if state is None:
             # Unknown authority defers without advancing the baseline, so a
@@ -837,10 +841,10 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
             return
 
         # Both passes post, even when keeping the title, to record the new count or finalize initial enrichment.
-        inherited = TurnRestrictions.combine(
+        message_restrictions = TurnRestrictions.combine(
             turn_restrictions_from_trusted_content(message.content)
             for message in state.ordinary_messages
-            if message.sender in trusted_sender_ids
+            if is_historical_managed(message.sender)
         )
         finalized = await _deliver_generated_summary(
             client,
@@ -855,7 +859,12 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
             projected_state=state,
             is_enrichment_pass=is_enrichment_pass,
             turn_restrictions=TurnRestrictions.combine(
-                (turn_restrictions, inherited, delivered_response.turn_restrictions if delivered_response else None),
+                (
+                    turn_restrictions,
+                    message_restrictions,
+                    state.turn_restrictions if current_title is not None else None,
+                    delivered_response.turn_restrictions if delivered_response else None,
+                ),
             ).derived(),
         )
         if finalized:

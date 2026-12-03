@@ -17,7 +17,6 @@ from mindroom.thread_tags import (
     get_thread_tag_content,
     parse_thread_tag_record,
     remove_thread_tag,
-    track_tag_removal,
 )
 from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, turn_restrictions_from_trusted_content
 
@@ -42,7 +41,7 @@ type _ReplyBatch = dict[TurnRestrictions, int]
 
 @dataclass
 class ThreadAutoReopenCoordinator:
-    """Clear a thread's ``resolved`` tag when a qualifying reply is at least as recent."""
+    """Clear a thread's ``resolved`` tag when a qualifying reply is newer."""
 
     name = "thread_auto_reopen"
     runtime_paths: RuntimePaths
@@ -115,7 +114,7 @@ class ThreadAutoReopenCoordinator:
                 del self._in_flight[key]
 
     async def _attempt_reopen(self, key: _ThreadKey, batch: _ReplyBatch, log: structlog.stdlib.BoundLogger) -> bool:
-        """Clear ``resolved`` using denials only from replies at or after the resolution; return False to retry."""
+        """Clear ``resolved`` using denials only from replies after the resolution; return False to retry."""
         room_id, root = key
         joined = self._joined_bots(room_id)
         if not joined:
@@ -133,7 +132,7 @@ class ThreadAutoReopenCoordinator:
         if record is None:
             return True
         resolved_at_ms = int(record.set_at.timestamp() * 1000)
-        qualifying = [restrictions for restrictions, reply_ts in batch.items() if reply_ts >= resolved_at_ms]
+        qualifying = [restrictions for restrictions, reply_ts in batch.items() if reply_ts > resolved_at_ms]
         if not qualifying:
             return True
         return await self._clear_resolved(joined, key, record, TurnRestrictions.combine(qualifying), log)
@@ -153,15 +152,15 @@ class ThreadAutoReopenCoordinator:
             if room is None or not room.power_levels.can_user_send_state(client.user_id, THREAD_TAGS_EVENT_TYPE):
                 continue
             try:
-                async with track_tag_removal(self.reactive_triggers, room_id, restrictions) as on_removed:
-                    state = await remove_thread_tag(
-                        client,
-                        room_id,
-                        root,
-                        RESOLVED_THREAD_TAG,
-                        expected_record=record,
-                        on_removed=on_removed,
-                    )
+                state = await remove_thread_tag(
+                    client,
+                    room_id,
+                    root,
+                    RESOLVED_THREAD_TAG,
+                    expected_record=record,
+                    tag_removal_tracker=self.reactive_triggers,
+                    turn_restrictions=restrictions,
+                )
             except ThreadTagsPermissionError:
                 log.info("thread_auto_reopen_clear_denied", agent=bot.agent_name)
                 continue

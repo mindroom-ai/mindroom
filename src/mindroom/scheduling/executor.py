@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks import HookMatrixAdmin
+    from mindroom.hooks import HookMatrixAdmin, HookRoomStatePutter
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.scheduling.recurring_schedule import RecurringOccurrence
     from mindroom.scheduling.tasks import ScheduledWorkflow
@@ -166,6 +166,7 @@ async def _prepare_scheduled_trigger(
     matrix_admin: HookMatrixAdmin | None,
     target: MessageTarget,
     correlation_id: str,
+    room_state_putter: HookRoomStatePutter | None = None,
 ) -> dict[str, typing.Any] | None:
     """Run hooks and build content before a recurring delivery is frozen."""
     message_text = workflow.message
@@ -181,7 +182,7 @@ async def _prepare_scheduled_trigger(
             ),
             matrix_admin=matrix_admin,
             room_state_querier=build_hook_room_state_querier(client),
-            room_state_putter=build_hook_room_state_putter(client),
+            room_state_putter=room_state_putter or build_hook_room_state_putter(client),
         )
         context = ScheduleFiredContext(
             **bindings.context_kwargs(
@@ -242,7 +243,7 @@ async def _deliver_scheduled_trigger(
     if occurrence is not None and occurrence.checkpoint.prepared is None:
         prepared = await client_delivery.prepare_message_content(client, target.room_id, content)
         if isinstance(prepared, client_delivery.MatrixDeliveryFailure):
-            status = (
+            status: Literal["failed", "retry"] = (
                 "failed" if prepared.kind is client_delivery.MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE else "retry"
             )
             return ScheduledWorkflowOutcome(status=status, failure_reason=prepared.detail)
@@ -291,6 +292,7 @@ async def execute_scheduled_workflow(
     task_id: str = "scheduled-task",
     matrix_admin: HookMatrixAdmin | None = None,
     *,
+    room_state_putter: HookRoomStatePutter | None = None,
     occurrence: RecurringOccurrence | None = None,
     owner_stopped: Callable[[], bool] = lambda: False,
 ) -> ScheduledWorkflowOutcome:
@@ -319,6 +321,7 @@ async def execute_scheduled_workflow(
                     matrix_admin,
                     target,
                     f"{EVENT_SCHEDULE_FIRED}:{occurrence.transaction_id if occurrence is not None else task_id}",
+                    room_state_putter,
                 )
                 if content is None:
                     return ScheduledWorkflowOutcome(status="suppressed", failure_reason="suppressed by hook")

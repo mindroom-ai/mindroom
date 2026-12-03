@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from mindroom.constants import (
+    AGENT_AUTHORED_KEY,
     RESOLVED_IN_TURN_KEY,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
@@ -74,6 +75,7 @@ _QUALIFYING = [
         _reply(sender=BOT, content=_msg("m.notice", **{"io.mindroom.workflow_question": {"status": "open"}})),
     ),
     ("approval", _reply(event_type="io.mindroom.tool_approval", sender=BOT, content={"m.relates_to": THREAD_REL})),
+    ("managed-agent-authored", _reply(sender=BOT, content=_msg(**{AGENT_AUTHORED_KEY: BOT}))),
     ("human-spoof-resolved", _reply(sender=HUMAN, content=_msg(**{RESOLVED_IN_TURN_KEY: True}))),
     ("human-spoof-snooze", _reply(sender=HUMAN, content=_msg(**{THREAD_SNOOZE_CONTENT_KEY: {"event": "ended"}}))),
     ("human-spoof-voice-echo", _reply(sender=HUMAN, content=_msg(**{VISIBLE_ROUTER_VOICE_ECHO_KEY: True}))),
@@ -87,6 +89,7 @@ _IGNORED = [
     ("self-root", _reply(event_id=ROOT)),
     ("edit", _reply(content={"msgtype": "m.text", "body": "* e", "m.relates_to": EDIT_REL})),
     ("approval-edit", _reply(event_type="io.mindroom.tool_approval", sender=BOT, content={"m.relates_to": EDIT_REL})),
+    ("owner-agent-authored", _reply(sender=HUMAN, content=_msg(**{AGENT_AUTHORED_KEY: BOT}))),
     ("managed-snooze", _reply(sender=BOT, content=_msg(**{THREAD_SNOOZE_CONTENT_KEY: {"event": "ended"}}))),
     ("managed-resolved-in-turn", _reply(sender=BOT, content=_msg(**{RESOLVED_IN_TURN_KEY: True}))),
     ("managed-voice-echo", _reply(sender=BOT, content=_msg(**{VISIBLE_ROUTER_VOICE_ECHO_KEY: True}))),

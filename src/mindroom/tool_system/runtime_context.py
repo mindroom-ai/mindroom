@@ -43,7 +43,7 @@ from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
-    from contextlib import AbstractAsyncContextManager, AbstractContextManager
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     import nio
@@ -64,7 +64,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
     from mindroom.response_turn import PausedAttempt
     from mindroom.runtime_protocols import OrchestratorRuntime
-    from mindroom.thread_tags import TagRemovalCallback
+    from mindroom.thread_tags import TagRemovalTracker
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
@@ -157,11 +157,10 @@ class ToolRuntimeContext:
         combined = TurnRestrictions.combine((self.turn_restrictions, restrictions))
         return self if combined == self.turn_restrictions else replace(self, turn_restrictions=combined)
 
-    def _track_tag_removal(self, room_id: str) -> AbstractAsyncContextManager[TagRemovalCallback | None]:
-        from mindroom.thread_tags import track_tag_removal  # noqa: PLC0415 - keep nio out of slim tool imports
-
-        tracker = None if self.orchestrator is None else self.orchestrator.reactive_triggers
-        return track_tag_removal(tracker, room_id, self.turn_restrictions)
+    @property
+    def tag_removal_tracker(self) -> TagRemovalTracker | None:
+        """Return the runtime's tracker for empty thread-tag tombstones, if attached."""
+        return None if self.orchestrator is None else self.orchestrator.reactive_triggers
 
     def judgment_observation(
         self,

@@ -61,6 +61,7 @@ from mindroom.reactive_triggers import (
 )
 from mindroom.reactive_triggers import store as trigger_store_module
 from mindroom.thread_tags import ThreadTagsPermissionError
+from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions
 from tests.conftest import bind_runtime_paths, loop_runs_while_blocked, runtime_paths_for, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
 
@@ -1764,9 +1765,11 @@ async def test_dispatch_reactive_trigger_reopen_on_fire_flows(
         thread_root_id: str,
         *,
         requester_user_id: str | None = None,
-        on_removed: None = None,
+        tag_removal_tracker: None = None,
+        turn_restrictions: TurnRestrictions = UNRESTRICTED,
     ) -> bool:
-        assert on_removed is None
+        assert tag_removal_tracker is None
+        assert turn_restrictions == UNRESTRICTED
         assert requester_user_id == _OWNER
         events_order.append(f"reopen:{room_id}:{thread_root_id}")
         return True

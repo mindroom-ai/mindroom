@@ -11,6 +11,7 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_room_event_result
 from mindroom.matrix.message_builder import build_reaction_content
+from mindroom.turn_restrictions import UNRESTRICTED, turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     import asyncio
@@ -18,18 +19,25 @@ if TYPE_CHECKING:
     from nio import AsyncClient
 
     from mindroom.cancellation import TaskCancelSource
+    from mindroom.turn_restrictions import TurnRestrictions
 
 logger = get_logger(__name__)
 
 
-async def send_stop_button(client: AsyncClient, room_id: str, message_id: str) -> str | None:
+async def send_stop_button(
+    client: AsyncClient,
+    room_id: str,
+    message_id: str,
+    *,
+    turn_restrictions: TurnRestrictions = UNRESTRICTED,
+) -> str | None:
     """Send the Stop button reaction on one message, best effort; return its event ID."""
     try:
         response = await send_room_event_result(
             client,
             room_id,
             "m.reaction",
-            build_reaction_content(message_id, "🛑"),
+            build_reaction_content(message_id, "🛑") | turn_restrictions_extra_content(turn_restrictions, derived=True),
             operation="add_stop_button",
         )
     except Exception as e:

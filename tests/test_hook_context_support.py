@@ -93,6 +93,7 @@ def _hook_support(
     orchestrator = SimpleNamespace(
         agent_bots={} if owner is None else {ROUTER_AGENT_NAME: owner},
         room_poster=lambda _room_id: poster,
+        reactive_triggers=None,
         room_steward=lambda _room_id: steward,
     )
     return HookContextSupport(

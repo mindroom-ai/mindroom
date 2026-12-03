@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, create_autospec
 
+import nio
 import pytest
 from structlog.testing import capture_logs
 
@@ -32,7 +34,7 @@ from mindroom.external_triggers.store import ExternalTriggerTarget, TriggerDeliv
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.identity import managed_account_key
 from mindroom.matrix.state import MatrixState
-from mindroom.thread_tags import TagRemovalTracker, ThreadTagsPermissionError
+from mindroom.thread_tags import TagRemovalTracker, ThreadTagsPermissionError, put_thread_tag_tombstone
 from mindroom.turn_restrictions import UNRESTRICTED, turn_restrictions_from_trusted_content
 from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
@@ -428,6 +430,7 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
     client = AsyncMock()
     events_order: list[str] = []
     receipts: dict[str, tuple[str, ...]] = {}
+    client.room_put_state.return_value = nio.RoomPutStateResponse("$removal", "!fixed:localhost")
 
     @asynccontextmanager
     async def track_removal(room_id: str, turn_restrictions: TurnRestrictions) -> AsyncIterator[TagRemovalCallback]:
@@ -449,11 +452,17 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
         thread_root_id: str,
         *,
         requester_user_id: str | None = None,
-        on_removed: TagRemovalCallback | None = None,
+        tag_removal_tracker: TagRemovalTracker | None = None,
+        turn_restrictions: TurnRestrictions = UNRESTRICTED,
     ) -> bool:
         assert (reopen_client, room_id, requester_user_id) == (client, "!fixed:localhost", "@owner:localhost")
-        assert on_removed is not None
-        await on_removed("$removal", thread_root_id, "resolved")
+        await put_thread_tag_tombstone(
+            client,
+            room_id,
+            json.dumps([thread_root_id, "resolved"]),
+            tag_removal_tracker=tag_removal_tracker,
+            turn_restrictions=turn_restrictions,
+        )
         events_order.append(f"reopen:{thread_root_id}")
         return True
 

@@ -554,11 +554,13 @@ async def test_clear_tries_the_steward_first_then_another_joined_bot(tmp_path: P
         tag: str,
         *,
         expected_record: ThreadTagRecord,
-        on_removed: None,
+        tag_removal_tracker: None,
+        turn_restrictions: TurnRestrictions,
     ) -> ThreadTagsState:
         assert (room_id, thread_root_id, tag) == (ROOM, ROOT, "snoozed")
         assert expected_record == _tag_state().tags["snoozed"]
-        assert on_removed is None
+        assert tag_removal_tracker is None
+        assert not turn_restrictions.is_restricted
         calls.append(client)
         if client is steward.client:
             msg = "power level"

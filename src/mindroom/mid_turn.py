@@ -22,6 +22,7 @@ from mindroom.judgment.state import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.events import body_with_tool_tags
+from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     from mindroom.hooks import MessageEnvelope
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.tool_system.events import ToolTraceEntry
+    from mindroom.turn_restrictions import TurnRestrictions
 
 logger = get_logger(__name__)
 
@@ -131,6 +133,7 @@ class QueuedMessage:
     mode: MidTurnMode = MidTurnMode.AUTO
     # Presentation only: None uses the source if visible, while () shows nothing.
     visible_event_ids: tuple[str, ...] | None = field(default=None, compare=False)
+    turn_restrictions: TurnRestrictions = UNRESTRICTED
 
     @property
     def display_event_ids(self) -> tuple[str, ...]:
@@ -160,7 +163,7 @@ class MidTurnGate:
     instructions: str = ""
     conversation_context: tuple[JudgmentMessage, ...] | None = ()
     visible_response_text: str | None = ""
-    on_defer: Callable[[str], Awaitable[None]] | None = None
+    on_defer: Callable[[str, TurnRestrictions], Awaitable[None]] | None = None
     # Receives the messages, as the judge read them, the reply wraps up for.
     on_stop: Callable[[tuple[QueuedMessage, ...]], None] | None = None
     _acknowledged: set[str] = field(default_factory=set)
@@ -190,7 +193,7 @@ class MidTurnGate:
         self._acknowledged.add(message.event_id)
         try:
             # A route answers the last event it names. Keep one reaction per queued message.
-            await self.on_defer(event_ids[-1])
+            await self.on_defer(event_ids[-1], message.turn_restrictions)
         except Exception:
             logger.warning("mid_turn_reaction_failed")
 
@@ -230,6 +233,7 @@ class MidTurnGate:
             outcome = MidTurnOutcome.PAUSE
             # An earlier judgment weighed the work that ran then, not a reply that only waits on jobs.
             request = self._request(pending) if judge else "only_waiting_on_jobs"
+            reason: str | None
             if isinstance(request, str):
                 reason = request
             else:

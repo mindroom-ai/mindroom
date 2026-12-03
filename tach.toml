@@ -744,6 +744,7 @@ visibility = [
     "mindroom.orchestration.todo_poke_runtime",
     "mindroom.reactive_triggers.service",
     "mindroom.response_payload_preparation",
+    "mindroom.thread_auto_reopen",
 ]
 
 [[modules]]
@@ -4535,6 +4536,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.dispatch_source",
     "mindroom.requester_identity",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -5276,7 +5278,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.hooks.state"
-depends_on = []
+depends_on = ["mindroom.constants", "mindroom.thread_tags", "mindroom.turn_restrictions"]
 
 [[modules]]
 path = "mindroom.hooks.types"
@@ -5948,6 +5950,7 @@ depends_on = [
     "mindroom.final_delivery",
     "mindroom.logging_config",
     "mindroom.message_target",
+    "mindroom.turn_restrictions",
 ]
 visibility = [
     "mindroom.bot",
@@ -6747,6 +6750,7 @@ depends_on = [
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.message_builder",
     "mindroom.logging_config",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -6756,6 +6760,7 @@ depends_on = [
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.message_builder",
     "mindroom.logging_config",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -7727,6 +7732,7 @@ depends_on = [
     "mindroom.matrix.state_failures",
     "mindroom.logging_config",
   "mindroom.turn_restrictions",
+    "mindroom.constants",
 ]
 
 [[modules]]
@@ -7745,6 +7751,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.event_journal",
     "mindroom.thread_snooze",
+    "mindroom.matrix.agent_authored",
 ]
 
 [[modules]]
@@ -8795,7 +8802,6 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.hooks.execution",
     "mindroom.judgment.observation", "mindroom.turn_restrictions",
-    "mindroom.thread_tags",
 ]
 
 [[modules]]
@@ -9645,6 +9651,7 @@ depends_on = [
     "mindroom.authorization",
     "mindroom.logging_config",
     "mindroom.requester_identity",
+    "mindroom.turn_restrictions",
 ]
 
 [[modules]]
@@ -15015,6 +15022,7 @@ depends_on = [
     "mindroom.attachments.storage",
     "mindroom.dispatch_source",
     "mindroom.logging_config",
+    "mindroom.turn_restrictions",
 ]
 visibility = [
     "mindroom.ai_runtime",

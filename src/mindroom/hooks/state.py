@@ -2,13 +2,25 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
+
+from mindroom.constants import THREAD_TAGS_EVENT_TYPE
+from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions
 
 if TYPE_CHECKING:
     import nio
 
+    from mindroom.thread_tags import TagRemovalTracker
+
     from .types import HookRoomStatePutter, HookRoomStateQuerier
+
+
+_hook_tag_removal_restrictions: ContextVar[TurnRestrictions] = ContextVar(
+    "hook_tag_removal_restrictions",
+    default=UNRESTRICTED,
+)
 
 
 async def _query_hook_room_state(
@@ -55,16 +67,31 @@ async def _put_hook_room_state(
     event_type: str,
     state_key: str,
     content: dict[str, Any],
+    *,
+    tag_removal_tracker: TagRemovalTracker | None = None,
 ) -> bool:
     """Write Matrix room state with hook adapter semantics."""
     import nio  # noqa: PLC0415
 
-    resp = await client.room_put_state(room_id, event_type, content, state_key=state_key)
+    if event_type == THREAD_TAGS_EVENT_TYPE and not content:
+        from mindroom.thread_tags import put_thread_tag_tombstone  # noqa: PLC0415 - keep slim hook imports
+
+        resp = await put_thread_tag_tombstone(
+            client,
+            room_id,
+            state_key,
+            tag_removal_tracker=tag_removal_tracker,
+            turn_restrictions=_hook_tag_removal_restrictions.get(),
+        )
+    else:
+        resp = await client.room_put_state(room_id, event_type, content, state_key=state_key)
     return not isinstance(resp, nio.RoomPutStateError)
 
 
 def build_hook_room_state_putter(
     client: nio.AsyncClient,
+    *,
+    tag_removal_tracker: TagRemovalTracker | None = None,
 ) -> HookRoomStatePutter:
     """Return a putter bound to one Matrix client.
 
@@ -73,7 +100,7 @@ def build_hook_room_state_putter(
     response. Transport exceptions from the client propagate to the
     caller.
     """
-    return cast("HookRoomStatePutter", partial(_put_hook_room_state, client))
+    return cast("HookRoomStatePutter", partial(_put_hook_room_state, client, tag_removal_tracker=tag_removal_tracker))
 
 
 def chain_hook_room_state_queriers(

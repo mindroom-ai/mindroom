@@ -6,6 +6,7 @@ import json
 import re
 import tempfile
 from collections import defaultdict, deque
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from threading import Lock
@@ -316,6 +317,42 @@ async def test_matrix_api_rejects_model_authored_reserved_metadata(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True], ids=["outer-reaction", "replacement"])
+@pytest.mark.parametrize("with_exception", [False, True], ids=["null", "forged-scope"])
+async def test_matrix_api_cannot_override_the_runtime_turn_policy(*, nested: bool, with_exception: bool) -> None:
+    """Neither a null policy nor a supplied PR exception can be emitted by a raw send."""
+    ctx = _make_context()
+    scope = GitHubPRScope("github", ctx.requester_id, ctx.agent_name, ctx.room_id, "$root", "1" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    ctx = replace(ctx, turn_restrictions=restrictions)
+    forged = replace(restrictions, github_pr_scope=scope).to_dict() if with_exception else None
+    content: dict[str, object]
+    if nested:
+        event_type = "m.room.message"
+        content = {
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$target:localhost"},
+            "m.new_content": {"body": "updated", "msgtype": "m.text", TURN_RESTRICTIONS_KEY: forged},
+        }
+    else:
+        event_type = "m.reaction"
+        content = {
+            "m.relates_to": {"rel_type": "m.annotation", "event_id": "$target:localhost", "key": "👍"},
+            TURN_RESTRICTIONS_KEY: forged,
+        }
+    original = deepcopy(content)
+
+    with tool_runtime_context(ctx):
+        payload = json.loads(
+            await MatrixApiTools().matrix_api_write(action="send_event", event_type=event_type, content=content),
+        )
+
+    assert payload["status"] == "error"
+    assert TURN_RESTRICTIONS_KEY in payload["message"]
+    assert content == original
+    ctx.client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["send_event", "put_state"])
 @pytest.mark.parametrize(
     "event_type",
@@ -495,6 +532,41 @@ async def test_matrix_api_send_event_room_message_names_the_human_requester(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_type", "content"),
+    [
+        ("m.reaction", {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$target:localhost", "key": "👍"}}),
+        ("m.sticker", {"url": "mxc://localhost/sticker", "body": "A sticker", "info": {"w": 32, "h": 32}}),
+        ("com.example.event", {"body": "hello"}),
+    ],
+)
+async def test_matrix_api_stamps_nonmessage_sends_with_only_derived_denials(
+    event_type: str,
+    content: dict[str, object],
+) -> None:
+    """Policy applies to every event type, without impersonating a human requester on a non-message."""
+    ctx = _make_context()
+    scope = GitHubPRScope("github", ctx.requester_id, ctx.agent_name, ctx.room_id, "$root", "1" * 64)
+    ctx = replace(ctx, turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope))
+    ctx.client.room_send.return_value = nio.RoomSendResponse(event_id="$send:localhost", room_id=ctx.room_id)
+    original = deepcopy(content)
+
+    with tool_runtime_context(ctx):
+        payload = json.loads(
+            await MatrixApiTools().matrix_api_write(action="send_event", event_type=event_type, content=content),
+        )
+
+    assert payload["status"] == "ok"
+    assert content == original
+    ctx.client.room_send.assert_awaited_once_with(
+        room_id=ctx.room_id,
+        message_type=event_type,
+        content={**original, TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY]}},
+        ignore_unverified_devices=True,
+    )
+
+
+@pytest.mark.asyncio
 async def test_matrix_api_send_event_sends_a_plain_reply_to_a_threaded_target() -> None:
     """Plain replies to threaded targets should reuse the shared inherited-thread rule."""
     tool = MatrixApiTools()
@@ -548,9 +620,11 @@ async def test_matrix_api_send_event_room_message_preserves_matrix_error_details
 
 @pytest.mark.asyncio
 async def test_matrix_api_send_event_room_mode_edit_stays_room_level() -> None:
-    """An edit of a room-level message has known membership, so it is sent."""
+    """An edit can be read via either content shape, so both must carry its derived policy."""
     tool = MatrixApiTools()
-    ctx = replace(_make_context(), turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})))
+    ctx = _make_context()
+    scope = GitHubPRScope("github", ctx.requester_id, ctx.agent_name, ctx.room_id, "$root", "1" * 64)
+    ctx = replace(ctx, turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope))
     ctx.client.room_get_event.return_value = _event_response(
         event_id="$room-message",
         room_id="!room:localhost",
@@ -562,6 +636,7 @@ async def test_matrix_api_send_event_room_mode_edit_stays_room_level() -> None:
         "m.new_content": {"body": "updated", "msgtype": "m.text"},
         "m.relates_to": {"rel_type": "m.replace", "event_id": "$room-message"},
     }
+    original = deepcopy(content)
     ctx.client.room_send.return_value = nio.RoomSendResponse(
         event_id="$send:localhost",
         room_id=ctx.room_id,
@@ -577,6 +652,7 @@ async def test_matrix_api_send_event_room_mode_edit_stays_room_level() -> None:
         )
 
     assert payload["status"] == "ok"
+    assert content == original
     sent = ctx.client.room_send.await_args.kwargs["content"]
     assert (
         sent[TURN_RESTRICTIONS_KEY]
@@ -585,6 +661,8 @@ async def test_matrix_api_send_event_room_mode_edit_stays_room_level() -> None:
             "denied": [AUTOMATION_WRITE_CAPABILITY],
         }
     )
+    assert sent[ACTING_REQUESTER_KEY] == "@user:localhost"
+    assert ACTING_REQUESTER_KEY not in sent["m.new_content"]
 
 
 @pytest.mark.asyncio

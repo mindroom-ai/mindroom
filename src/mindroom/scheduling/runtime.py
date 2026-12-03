@@ -170,7 +170,7 @@ class ScheduledTaskRuntime:
         restored = 0
         for task in tasks:
             # Every task read from a room has an owner; one whose stored owner is no Matrix ID fails as ownerless.
-            owner_id: str | None = task.owner_id or ""
+            owner_id = task.owner_id or ""
             legacy = owner_id == router_id
             if legacy:
                 # LEGACY_COMPAT: Scheduled tasks the router owned.
@@ -187,14 +187,15 @@ class ScheduledTaskRuntime:
                 # Coverage: tests/test_scheduled_task_runtime.py::test_restore_reowns_router_task_and_fires_through_new_owner,
                 #   tests/test_scheduled_task_runtime.py::test_restores_that_straddle_a_power_change_start_one_runner_for_a_router_task.
                 mentioned = parse_mentions_in_text(task.workflow.message, config, self.runtime_paths)[1]
-                owner_id = legacy_router_task_owner(
+                legacy_owner = legacy_router_task_owner(
                     room,
                     task.workflow,
                     agent_ids=[*(user_id for user_id in mentioned if user_id in agent_ids), *agent_ids],
                 )
-                if owner_id is None:
+                if legacy_owner is None:
                     logger.warning("scheduled_task_of_router_skipped", room_id=room_id, task_id=task.task_id)
                     continue
+                owner_id = legacy_owner
             owner = registry.current_entity_name_for_user_id(owner_id)
             if owner is None:
                 if not room.power_levels.can_user_send_state(client.user_id, SCHEDULED_TASK_EVENT_TYPE):
@@ -526,6 +527,7 @@ class _TaskRunner:
                 self.runtime.hooks,
                 self.task_id,
                 bot.hook_context.matrix_admin(),
+                room_state_putter=bot.hook_context.room_state_putter(),
                 occurrence=occurrence,
                 owner_stopped=lambda: bot in self.runtime._fenced,
             )

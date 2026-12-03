@@ -37,6 +37,7 @@ from mindroom.dispatch_source import (
     IMAGE_SOURCE_KIND,
     INTERACTIVE_SELECTION_SOURCE_KIND,
     MEDIA_SOURCE_KIND,
+    MESSAGE_SOURCE_KIND,
     REACTIVE_TRIGGER_SOURCE_KIND,
     SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
@@ -46,6 +47,7 @@ from mindroom.dispatch_source import (
 from mindroom.entity_resolution import mindroom_user_id
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.journal_dispatch import _route_as_message
+from mindroom.matrix.message_builder import build_matrix_edit_content
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
@@ -258,6 +260,71 @@ def test_only_trusted_ingress_reads_policy_and_binds_a_per_fire_scope_once(tmp_p
     assert validator.classify_source(sender, source, room_id=room_id).restrictions == TurnRestrictions(
         MALFORMED_TURN_RESTRICTIONS.denied | {SCRIPT_CHECK_WRITE_CAPABILITY},
     )
+
+
+@pytest.mark.parametrize("source_kind", [MESSAGE_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND])
+def test_retired_bot_ingress_keeps_denials_but_not_requester_authority(tmp_path: Path, source_kind: str) -> None:
+    """A sender that leaves config can attest to its denials but not act for anyone or carry a PR exception."""
+    validator, ids = _validator(tmp_path)
+    room_id = "!room:localhost"
+    sender, requester = ids["research"].full_id, "@user:localhost"
+    scope = GitHubPRScope("github", requester, "general", room_id, "$thread", "1" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    content = {
+        ORIGINAL_SENDER_KEY: requester,
+        ACTING_REQUESTER_KEY: requester,
+        SOURCE_KIND_KEY: source_kind,
+        HOOK_SOURCE_KEY: "github_pr:github",
+        TURN_RESTRICTIONS_KEY: restrictions.to_dict(),
+    }
+    event = _text(sender, "restricted", **content)
+    current = validator.classify(event, room_id=room_id)
+    assert current.run_requester_id == requester
+    assert current.restrictions == restrictions
+
+    del validator.deps.runtime.config.agents["research"]
+    retired = validator.classify(event, room_id=room_id)
+    assert retired.restrictions == retired.origin.restrictions == restrictions.derived()
+    assert not retired.sender_is_managed
+    assert retired.source_kind == MESSAGE_SOURCE_KIND
+    assert retired.lane_requester_id == retired.run_requester_id == sender
+    assert retired.original_sender is retired.acting_requester_id is None
+    assert retired.hook_source is retired.automation_origin is None
+
+
+def test_retired_bot_edit_keeps_denials_but_is_not_a_managed_final_reply(tmp_path: Path) -> None:
+    """A native completed edit carries policy on both ingress paths but only a current bot can finalize a reply."""
+    validator, ids = _validator(tmp_path)
+    room_id = "!room:localhost"
+    restrictions = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    edit = nio.RoomMessageText.from_dict(
+        {
+            "event_id": "$finished",
+            "sender": ids["research"].full_id,
+            "origin_server_ts": 1,
+            "content": build_matrix_edit_content(
+                "$placeholder",
+                {
+                    "msgtype": "m.text",
+                    "body": "Finished",
+                    STREAM_STATUS_KEY: STREAM_STATUS_COMPLETED,
+                    TURN_RESTRICTIONS_KEY: restrictions.to_dict(),
+                },
+            ),
+        },
+    )
+    reply = validator.entity_final_reply(edit)
+    assert reply is not None
+    current = validator.classify(reply, room_id=room_id)
+    assert current.discovery_event_id == "$placeholder"
+    assert current.restrictions == restrictions
+
+    del validator.deps.runtime.config.agents["research"]
+    assert validator.entity_final_reply(edit) is None
+    retired = validator.classify(edit, source_kind=EDIT_SOURCE_KIND, room_id=room_id)
+    assert retired.discovery_event_id is None
+    assert retired.source_kind == EDIT_SOURCE_KIND
+    assert retired.restrictions == restrictions
 
 
 @pytest.mark.asyncio

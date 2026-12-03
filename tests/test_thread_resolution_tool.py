@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
@@ -151,7 +150,8 @@ async def test_reopen_thread_removes_lifecycle_tag(tmp_path: Path) -> None:
         THREAD_ID,
         RESOLVED_THREAD_TAG,
         requester_user_id=context.requester_id,
-        on_removed=None,
+        tag_removal_tracker=context.tag_removal_tracker,
+        turn_restrictions=context.turn_restrictions,
     )
 
 
@@ -199,7 +199,8 @@ async def test_thread_resolution_targets_explicit_thread(
         "$other-root:localhost",
         RESOLVED_THREAD_TAG,
         **{requester_kwarg: context.requester_id},
-        **({"on_removed": None} if reopen else {"turn_restrictions": context.turn_restrictions}),
+        turn_restrictions=context.turn_restrictions,
+        **({"tag_removal_tracker": context.tag_removal_tracker} if reopen else {}),
     )
     context.client.room_get_event.assert_awaited_once_with(ROOM_ID, target_id)
 
@@ -304,7 +305,6 @@ def _state_with(*tags: str) -> MagicMock:
 async def test_resolve_thread_removes_an_existing_snooze(tmp_path: Path, remove_fails: bool) -> None:
     """Resolving a snoozed thread ends its snooze, and a failed cleanup does not fail the resolve."""
     orchestrator = MagicMock()
-    orchestrator.reactive_triggers.track_tag_removal.return_value = nullcontext()
     context = replace(_context(tmp_path), orchestrator=orchestrator)
     remove = AsyncMock(side_effect=ThreadTagsError("nope") if remove_fails else None)
 
@@ -325,7 +325,8 @@ async def test_resolve_thread_removes_an_existing_snooze(tmp_path: Path, remove_
         THREAD_ID,
         SNOOZED_THREAD_TAG,
         requester_user_id=context.requester_id,
-        on_removed=None,
+        tag_removal_tracker=context.tag_removal_tracker,
+        turn_restrictions=context.turn_restrictions,
     )
     if remove_fails:
         orchestrator.thread_snooze.unsnoozed.assert_not_called()
@@ -337,7 +338,6 @@ async def test_resolve_thread_removes_an_existing_snooze(tmp_path: Path, remove_
 async def test_resolve_thread_keeps_a_snooze_set_again_meanwhile(tmp_path: Path) -> None:
     """A snooze written again while the resolve removes the old one stays indexed, so it still wakes."""
     orchestrator = MagicMock()
-    orchestrator.reactive_triggers.track_tag_removal.return_value = nullcontext()
     context = replace(_context(tmp_path), orchestrator=orchestrator)
 
     with (

@@ -858,13 +858,12 @@ def test_prune_old_firings_only_deletes_old_finished_rows(tmp_path: Path) -> Non
 
 
 def test_prune_preserves_tag_removal_receipts_until_checkpoint_reconciles(tmp_path: Path) -> None:
-    """A paused watcher retains its old removal receipt, but not receipts for unrelated tags."""
+    """An active watcher retains its old receipt, but unrelated, disabled and expired watchers do not."""
     paths = _runtime_paths(tmp_path)
     store = ReactiveTriggerStore(paths)
     watcher = _make_record(
-        trigger_id="paused_watcher",
+        trigger_id="active_watcher",
         source=ThreadTagSourceSpec(room_id=_ROOM_A, thread_id="$root", tag="Resolved", transition="removed"),
-        enabled=False,
     )
     store.create_trigger(
         watcher,
@@ -873,11 +872,24 @@ def test_prune_preserves_tag_removal_receipts_until_checkpoint_reconciles(tmp_pa
     denials = ("automation:write",)
     store.record_tag_removal("$removed", _ROOM_A, "$root", "resolved", denials, now=100.0)
     store.record_tag_removal("$other_tag", _ROOM_A, "$root", "snoozed", (), now=100.0)
+    for tag, enabled, expires_at in (("disabled", False, None), ("expired", True, 9999.0)):
+        store.create_trigger(
+            _make_record(
+                trigger_id=tag,
+                source=ThreadTagSourceSpec(room_id=_ROOM_A, thread_id="$root", tag=tag),
+                enabled=enabled,
+                expires_at=expires_at,
+            ),
+            initial_checkpoint=ThreadCheckpoint(tag_present=True, state_event_id="$old", updated_at=50.0),
+        )
+        store.record_tag_removal(f"${tag}", _ROOM_A, "$root", tag, (), now=100.0)
 
     restarted = ReactiveTriggerStore(paths)
     restarted.prune_old_firings(retention_seconds=1000.0, now=10000.0)
     assert restarted.get_tag_removal_denials("$removed") == denials
-    assert restarted.get_tag_removal_denials("$other_tag") is None
+    assert all(
+        restarted.get_tag_removal_denials(event_id) is None for event_id in ("$other_tag", "$disabled", "$expired")
+    )
 
     restarted.update_thread_checkpoint_and_enqueue(watcher.trigger_id, tag_present=False, state_event_id="$removed")
     restarted.prune_old_firings(retention_seconds=1000.0, now=10000.0)

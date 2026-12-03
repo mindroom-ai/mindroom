@@ -296,7 +296,7 @@ def _mid_turn_for_request(
     config: Config,
     runtime_paths: RuntimePaths,
     *,
-    on_defer: Callable[[str, str], Awaitable[None]] | None,
+    on_defer: Callable[[str, str, TurnRestrictions], Awaitable[None]] | None,
 ) -> MidTurnGate | None:
     """Treat deferred attachment registration as incomplete judgment context too."""
     has_media = request.has_media
@@ -607,14 +607,24 @@ class ResponseRunner:
 
     def _mid_turn_gate(self, request: ResponseRequest) -> MidTurnGate | None:
         """Bind this reply's judge and acknowledgement to the request it actually answers."""
+        slot = current_slot()
 
-        async def acknowledge_deferred(key: str, event_id: str) -> None:
+        async def acknowledge_deferred(key: str, event_id: str, queued_restrictions: TurnRestrictions) -> None:
+            handle = slot.handle if slot is not None else None
+            restrictions = TurnRestrictions.combine(
+                (
+                    request.response_envelope.origin.restrictions,
+                    handle.base.turn_restrictions if handle is not None else None,
+                    queued_restrictions,
+                ),
+            )
             await self.deps.delivery_gateway.send_judgment_reaction(
                 turn_id=request.response_envelope.source_event_id,
                 room_id=request.room_id,
                 event_id=event_id,
                 key=key,
                 kind="mid_turn_defer",
+                turn_restrictions=restrictions,
             )
 
         return _mid_turn_for_request(
@@ -1913,6 +1923,7 @@ class ResponseRunner:
                     event_id=request.sources.logical_source_event_ids[-1],
                     key="👀",
                     kind="contact_turn",
+                    turn_restrictions=request.response_envelope.origin.restrictions,
                 )
         except Exception:
             self.deps.logger.warning("contact_turn_receipt_failed", room_id=request.room_id, exc_info=True)
@@ -2131,7 +2142,9 @@ class ResponseRunner:
             lifecycle=lifecycle,
             progress=progress,
             response_function=deliver_fixed,
-            build_post_response_outcome=lambda _final_outcome: ResponseOutcome(),
+            build_post_response_outcome=lambda _final_outcome: ResponseOutcome(
+                turn_restrictions=request.response_envelope.origin.restrictions,
+            ),
             post_response_deps=lambda: self.locked.post_response_deps(request),
         )
 
@@ -2356,6 +2369,7 @@ class ResponseRunner:
                         event_id=request.sources.logical_source_event_ids[-1],
                         key=request.participation.decline_reaction,
                         kind="participation_decline",
+                        turn_restrictions=dispatched.runtime.tool_context.turn_restrictions,
                     )
                 generated = True
                 return delivery

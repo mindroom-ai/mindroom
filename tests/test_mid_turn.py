@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.execution_authority import JobTool
     from mindroom.tool_jobs.runtime import ToolJobRuntime
     from mindroom.tool_system.tool_function import AdaptedToolkit
+    from mindroom.turn_restrictions import TurnRestrictions
 
 _NOTICE = "WRAP UP NOW"
 _NOTICE_HOOKS = LoopHooks(
@@ -332,7 +333,7 @@ async def test_defer_reaction_requires_accepted_current_decision(outcome: str) -
     state.add_waiting_human_message("$first", text="Thanks")
     acknowledgements: list[str] = []
 
-    async def acknowledge(event_id: str) -> None:
+    async def acknowledge(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
         acknowledgements.append(event_id)
         if outcome == "reaction_error":
             msg = "Matrix unavailable"
@@ -380,7 +381,7 @@ async def test_queue_change_during_reaction_still_requests_wrap_up(
         state.add_waiting_human_message(f"$queued{index}", text=text)
     acknowledgements: list[str] = []
 
-    async def acknowledge(event_id: str) -> None:
+    async def acknowledge(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
         acknowledgements.append(event_id)
         if change == "correction":
             state.add_waiting_human_message("$correction", text="Stop")
@@ -411,7 +412,7 @@ async def test_a_wait_judges_again_a_queue_that_changed_during_its_defer_reactio
         judged.append(tuple(message.text for message in state.pending_message_snapshot()))
         return "Stop" not in judged[-1]
 
-    async def acknowledge(event_id: str) -> None:
+    async def acknowledge(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
         if event_id == "$thanks":
             state.add_waiting_human_message("$norush", text="No rush")
 
@@ -945,7 +946,7 @@ async def test_a_failing_judge_or_defer_reaction_costs_no_reply(*, failure: str,
             raise RuntimeError(msg)
         return True
 
-    async def react(event_id: str) -> None:
+    async def react(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
         reactions.append(event_id)
         msg = "Matrix unavailable"
         raise RuntimeError(msg)
@@ -1565,7 +1566,7 @@ async def test_acknowledging_a_queued_message_is_one_best_effort_attempt_per_eve
     """A failed reaction costs no reply and is not retried, and each event is acknowledged at most once."""
     attempts: list[str] = []
 
-    async def acknowledge(event_id: str) -> None:
+    async def acknowledge(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
         attempts.append(event_id)
         msg = "Matrix unavailable"
         raise RuntimeError(msg)
@@ -2047,7 +2048,7 @@ async def test_only_another_persons_untagged_waiting_message_gets_no_defer_react
     """Whether the agent answers another person's untagged message is decided after the reply, so it shows no deferral."""
     acknowledgements: list[str] = []
 
-    async def acknowledge(event_id: str) -> None:
+    async def acknowledge(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
         acknowledgements.append(event_id)
 
     async def evaluate(_request: JudgmentRequest) -> bool | None:
@@ -2522,11 +2523,11 @@ async def test_without_mid_turn_any_newer_message_releases_a_job_wait(tmp_path: 
 
 def _acknowledgements(
     *event_ids: str,
-) -> tuple[dict[str, asyncio.Event], Callable[[str], Awaitable[None]]]:
+) -> tuple[dict[str, asyncio.Event], Callable[[str, TurnRestrictions], Awaitable[None]]]:
     """Return one event per message, set once its defer reaction is attempted, and the reaction that sets them."""
     attempted = {event_id: asyncio.Event() for event_id in event_ids}
 
-    async def acknowledge(event_id: str) -> None:
+    async def acknowledge(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
         attempted[event_id].set()
 
     return attempted, acknowledge
@@ -2589,7 +2590,7 @@ async def test_queue_defer_reaction_is_attempted_once(*, fails: bool) -> None:
     second_attempted = asyncio.Event()
     judged: list[JudgmentRequest] = []
 
-    async def react(reaction: str, event_id: str) -> None:
+    async def react(reaction: str, event_id: str, _turn_restrictions: TurnRestrictions) -> None:
         reactions.append((reaction, event_id))
         if event_id == "$second":
             second_attempted.set()

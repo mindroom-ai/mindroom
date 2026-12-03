@@ -191,6 +191,7 @@ def team_orchestrator(config: Config, runtime_paths: RuntimePaths) -> SimpleName
         },
         room_poster=lambda _room_id: None,
         room_steward=lambda _room_id: None,
+        reactive_triggers=None,
         budgets=BudgetMonitor(runtime_paths=runtime_paths, config_provider=lambda: config),
         running_entity_names=lambda: frozenset({*config.agents, *config.teams}),
         response_admission_gate=ResponseAdmissionGate(),

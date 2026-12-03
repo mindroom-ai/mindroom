@@ -1657,7 +1657,7 @@ class ReactiveTriggerStore:
                 (*_FINISHED_FIRING_STATUSES, cutoff),
             )
             conn.execute("DELETE FROM trigger_thread_keys WHERE updated_at < ?", (thread_key_cutoff,))
-            # An offline or paused watcher may not have reconciled the removal yet.
+            # An active watcher whose room was offline may not have reconciled the removal yet.
             conn.execute(
                 """
                 DELETE FROM tag_removal_receipts AS receipt
@@ -1666,13 +1666,15 @@ class ReactiveTriggerStore:
                     SELECT 1 FROM reactive_triggers AS rule
                     JOIN thread_checkpoints AS checkpoint ON checkpoint.trigger_id = rule.trigger_id
                     WHERE rule.source_type = 'thread_tag'
+                      AND rule.enabled = 1
+                      AND (rule.expires_at IS NULL OR rule.expires_at > ?)
                       AND rule.source_room_id = receipt.room_id
                       AND json_extract(rule.spec_json, '$.source.thread_id') = receipt.thread_root_id
                       AND lower(json_extract(rule.spec_json, '$.source.tag')) = receipt.tag
                       AND checkpoint.tag_present = 1
                 )
                 """,
-                (cutoff,),
+                (cutoff, current_time),
             )
             conn.execute(
                 "DELETE FROM trigger_health_notices WHERE trigger_id IN ("

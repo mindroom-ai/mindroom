@@ -669,15 +669,23 @@ class ReactiveTriggerService:
         async with self._tag_observe_lock(room_id):
             yield partial(self._record_tag_removal, room_id=room_id, restrictions=restrictions)
 
-    def _tag_removal_capabilities(self, event_id: str | None, actor: str | None, config: Config) -> tuple[str, ...]:
-        if actor is not None and not is_historical_managed_entity_id(actor, config, self.runtime_paths):
-            return ()
+    def _tag_removal_capabilities(
+        self,
+        event_id: str | None,
+        actor: str | None,
+        config: Config,
+    ) -> tuple[str, ...] | None:
+        """Return denials, or None when an unreceipted managed removal must only reconcile state."""
         # During offline restore the tag may be absent without a tombstone. Do not assume a human removed it.
-        if actor is None or event_id is None:
+        if actor is None:
             return _UNKNOWN_TAG_REMOVAL_DENIALS
+        if not is_historical_managed_entity_id(actor, config, self.runtime_paths):
+            return ()
         assert self._store is not None
-        recorded = self._store.get_tag_removal_denials(event_id)
-        return _UNKNOWN_TAG_REMOVAL_DENIALS if recorded is None else recorded
+        recorded = None if event_id is None else self._store.get_tag_removal_denials(event_id)
+        if recorded is None:
+            logger.warning("reactive_trigger_unreceipted_managed_tag_removal", event_id=event_id, actor=actor)
+        return recorded
 
     def _seen_state_event(self, dedupe_key: tuple[str, str, str, str, bool] | None) -> bool:
         if dedupe_key is None or dedupe_key not in self._observed_state_events:
@@ -692,9 +700,8 @@ class ReactiveTriggerService:
         config: Config,
     ) -> bool:
         """Reconcile a tag observation, returning whether any enabled rule enqueued a firing."""
-        thread_root_id, tag, tag_present, state_event_id, actor, denials = observed
-        if not tag_present:
-            denials = self._tag_removal_capabilities(state_event_id, actor, config)
+        thread_root_id, tag, tag_present, state_event_id, actor, added_denials = observed
+        denials = added_denials if tag_present else self._tag_removal_capabilities(state_event_id, actor, config)
         now = time.time()
         enqueued = False
         for rule in self._enabled_thread_tag_rules_for_room_sync(room_id, now=now):
@@ -709,9 +716,10 @@ class ReactiveTriggerService:
                 tag_present=tag_present,
                 state_event_id=state_event_id,
                 actor=actor,
-                denied_capabilities=denials,
+                denied_capabilities=denials or (),
                 now=now,
-                allow_enqueue=is_human_requester_id(rule.owner_user_id, config, self.runtime_paths),
+                allow_enqueue=denials is not None
+                and is_human_requester_id(rule.owner_user_id, config, self.runtime_paths),
             )
         return enqueued
 
@@ -858,18 +866,21 @@ class ReactiveTriggerService:
             if key in live_keys:
                 continue
             observed = snapshot_tags.get(key, _ThreadTagObservation(*key, False, None, None, ()))
-            _, _, tag_present, state_event_id, actor, denials = observed
-            if not tag_present:
-                denials = self._tag_removal_capabilities(state_event_id, actor, config)
-            allow_enqueue = is_human_requester_id(
-                rule.owner_user_id,
-                config,
-                self.runtime_paths,
-            ) and _owner_joined_in_members(
-                joined_members,
-                rule.owner_user_id,
-                config,
-                self.runtime_paths,
+            _, _, tag_present, state_event_id, actor, added_denials = observed
+            denials = added_denials if tag_present else self._tag_removal_capabilities(state_event_id, actor, config)
+            allow_enqueue = (
+                denials is not None
+                and is_human_requester_id(
+                    rule.owner_user_id,
+                    config,
+                    self.runtime_paths,
+                )
+                and _owner_joined_in_members(
+                    joined_members,
+                    rule.owner_user_id,
+                    config,
+                    self.runtime_paths,
+                )
             )
             enqueued |= self._handle_thread_tag_observation_for_rule(
                 rule=rule,
@@ -879,7 +890,7 @@ class ReactiveTriggerService:
                 tag_present=tag_present,
                 state_event_id=state_event_id,
                 actor=actor,
-                denied_capabilities=denials,
+                denied_capabilities=denials or (),
                 now=reconcile_now,
                 allow_enqueue=allow_enqueue,
             )
@@ -1229,9 +1240,7 @@ class ReactiveTriggerService:
                 msg.content,
                 config=config,
                 runtime_paths=self.runtime_paths,
-            )
-            if rule.source.include_bots
-            else (),
+            ),
             data={
                 "room_id": source_room_id,
                 "event_id": msg.event_id,

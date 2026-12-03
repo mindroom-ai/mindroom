@@ -220,6 +220,7 @@ def _make_summary_notice_message(
     pinned: bool | None = None,
     generated_at: str = "2026-01-01T00:00:00+00:00",
     summary: str = "🧵 Existing thread summary",
+    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> ResolvedVisibleMessage:
     """Build a synthetic thread summary notice for history-counting regressions."""
     summary_metadata: dict[str, object] = {
@@ -233,7 +234,7 @@ def _make_summary_notice_message(
         summary_metadata["initial_enrichment_complete"] = initial_enrichment_complete
     if pinned is not None:
         summary_metadata["pinned"] = pinned
-    return ResolvedVisibleMessage.synthetic(
+    notice = ResolvedVisibleMessage.synthetic(
         sender=sender,
         body=summary,
         event_id=event_id,
@@ -250,6 +251,9 @@ def _make_summary_notice_message(
         },
         thread_id=thread_id,
     )
+    if (policy := turn_restrictions.to_dict()) is not None:
+        notice.content[TURN_RESTRICTIONS_KEY] = policy
+    return notice
 
 
 def _make_due_second_summary_history(*, prior_model: str = "default") -> list[ResolvedVisibleMessage]:
@@ -1373,9 +1377,26 @@ class TestMaybeGenerateThreadSummary:
         model = self._summarizer(_title("Prompt title"))
         parent = _make_thread_history(2)
         if parent_title is not None:
-            parent.append(_make_summary_notice_message(_THREAD, message_count=2, summary=parent_title))
+            parent.extend(
+                [
+                    _make_summary_notice_message(
+                        _THREAD,
+                        message_count=2,
+                        event_id="$earlier-title",
+                        summary="Earlier title",
+                        turn_restrictions=TurnRestrictions(frozenset({"superseded:write"})),
+                    ),
+                    _make_summary_notice_message(
+                        _THREAD,
+                        message_count=2,
+                        summary=parent_title,
+                        turn_restrictions=TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})),
+                    ),
+                ],
+            )
         self._fork_of_thread(parent, [self._fork_root()])
 
+        fork_restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
         await automatic.maybe_generate_prompt_summary(
             self.client,
             _ROOM,
@@ -1387,13 +1408,19 @@ class TestMaybeGenerateThreadSummary:
             conversation_reader=self.conversation_reader,
             entity_name="router",
             membership_index=AgentReplyMembershipIndex(),
+            turn_restrictions=fork_restrictions,
         )
 
         (sent,) = _sent_summaries(self.client)
         assert sent["summary"] == fork_title
         assert sent["message_count"] == 0
         # An untitled parent's fork, and one whose parent title is over the limits, title their prompt.
-        assert len(model.requests) == (parent_title is None or len(parent_title) > _GENERATED_TITLE_MAX_LENGTH)
+        copied_parent = parent_title is not None and len(parent_title) <= _GENERATED_TITLE_MAX_LENGTH
+        assert len(model.requests) == (not copied_parent)
+        expected_denials = [AUTOMATION_WRITE_CAPABILITY]
+        if copied_parent:
+            expected_denials.append(SLACK_WRITE_CAPABILITY)
+        assert self.client.room_send.await_args.kwargs["content"][TURN_RESTRICTIONS_KEY] == {"denied": expected_denials}
         # Only a title a model writes reads the room's title settings, both at once.
         state_reads = [call.args[1] for call in self.client.room_get_state_event.await_args_list]
         assert state_reads.count(ROOM_SETTINGS_EVENT_TYPE) == 2 * len(model.requests)
@@ -2249,6 +2276,54 @@ class TestMaybeGenerateThreadSummary:
         assert sent["message_count"] == 5
         assert "initial_enrichment_complete" not in sent
 
+    @pytest.mark.usefixtures("enforce_turn_authorization")
+    async def test_retired_sender_carries_denials_but_cannot_pin_or_grant_a_pr_exception(self) -> None:
+        """A removed managed sender's notice is ordinary model input, but its denials still propagate."""
+        config = _mock_config(first_threshold=1)
+        config.agents["helper"] = AgentConfig(display_name="Helper")
+        persist_entity_accounts(config, self.rp, usernames={"helper": "retired_helper"})
+        retired = entity_identity_registry(config, self.rp).current_id("helper").full_id
+        del config.agents["helper"]
+        config.administrators = [retired]  # Conversation access alone must not give a former bot human pin authority.
+        restrictions = TurnRestrictions(
+            frozenset({AUTOMATION_WRITE_CAPABILITY}),
+            GitHubPRScope(
+                source_id="pr-watch",
+                requester_id="@alice:example.org",
+                agent_name="helper",
+                room_id=_ROOM,
+                thread_id=_THREAD,
+                allowed_repos_digest=github_allowed_repos_digest(("org/repo",)),
+            ),
+        )
+        retired_notice = _make_summary_notice_message(
+            _THREAD,
+            message_count=999,
+            sender=retired,
+            pinned=True,
+            summary="Retired title",
+            turn_restrictions=restrictions,
+        )
+        spoof = ResolvedVisibleMessage.synthetic(
+            sender="@mindroom_helper:mindroom.chat",
+            body="Spoofed denials",
+            event_id="$spoof",
+            content={"body": "Spoofed denials", TURN_RESTRICTIONS_KEY: {"denied": [SLACK_WRITE_CAPABILITY]}},
+        )
+        self._history([*_make_thread_history(2), retired_notice, spoof])
+        model = self._summarizer(_title("Fresh summary"))
+
+        await self._maybe_generate(config)
+
+        (request,) = model.requests
+        assert request.output_schema is _ThreadSummary
+        assert f"{retired}: Retired title" in _prompt(request)
+        (sent,) = _sent_summaries(self.client)
+        assert (sent["summary"], sent["message_count"]) == ("Fresh summary", 4)
+        assert self.client.room_send.await_args.kwargs["content"][TURN_RESTRICTIONS_KEY] == {
+            "denied": [AUTOMATION_WRITE_CAPABILITY],
+        }
+
     @pytest.mark.parametrize("prior", ["existing-tags", "prior-manual-mutation"])
     async def test_existing_manual_tags_win_after_initial_inference(self, prior: str) -> None:
         """Existing tags or a concurrent manual mutation should suppress generated tags."""
@@ -2575,10 +2650,24 @@ class TestMaybeGenerateThreadSummary:
         (sent,) = _sent_summaries(self.client)
         assert sent["summary"] == ("🧵 PR #548 session persistence" if long_title else title)
 
-    async def test_kept_title_with_tags_posts_the_current_title_once(self) -> None:
-        """A keep on the tagging refresh posts the current title verbatim, which records the tags as done."""
-        model = self._summarizer(_ThreadEnrichment(title="🔧 Other", tags=["bug"], keep_current=True))
-        self._history(_make_due_second_summary_history())
+    @pytest.mark.parametrize("keep_current", [True, False], ids=["keep-title", "replace-title"])
+    async def test_tagging_refresh_inherits_the_winning_title_denials(self, *, keep_current: bool) -> None:
+        """Offering the winning title to the model binds its denials to tags and notes even if the title changes."""
+        model = self._summarizer(_ThreadEnrichment(title="🔧 Other", tags=["bug"], keep_current=keep_current))
+        history = _make_due_second_summary_history()
+        history.insert(
+            -1,
+            _make_summary_notice_message(
+                _THREAD,
+                message_count=2,
+                event_id="$earlier-title",
+                initial_enrichment_complete=None,
+                summary="Earlier title",
+                turn_restrictions=TurnRestrictions(frozenset({"superseded:write"})),
+            ),
+        )
+        history[-1].content[TURN_RESTRICTIONS_KEY] = {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+        self._history(history)
 
         restrictions = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
         await self._maybe_generate(
@@ -2588,13 +2677,14 @@ class TestMaybeGenerateThreadSummary:
 
         assert model.requests[0].output_schema is _ThreadEnrichment
         (sent,) = _sent_summaries(self.client)
-        assert sent["summary"] == "🧵 Existing thread summary"
+        assert sent["summary"] == ("🧵 Existing thread summary" if keep_current else "🔧 Other")
         assert sent["message_count"] == 12
         assert sent["initial_enrichment_complete"] is True
         assert self.room_state.tags(_THREAD) == ["bug"]
         (tag_content,) = self.room_state.events.values()
-        assert tag_content[TURN_RESTRICTIONS_KEY] == restrictions.to_dict()
-        assert self.client.room_send.await_args.kwargs["content"][TURN_RESTRICTIONS_KEY] == restrictions.to_dict()
+        expected = {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]}
+        assert tag_content[TURN_RESTRICTIONS_KEY] == expected
+        assert self.client.room_send.await_args.kwargs["content"][TURN_RESTRICTIONS_KEY] == expected
 
     async def test_kept_provisional_title_is_posted_again_so_the_next_refresh_tags(self) -> None:
         """The first reply keeping its prompt title posts it unchanged, so its count schedules the tagging refresh."""

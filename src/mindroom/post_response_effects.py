@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.final_delivery import FinalDeliveryOutcome
+    from mindroom.interactive import InteractiveMetadata
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.message_target import MessageTarget
 
@@ -57,7 +58,7 @@ class PostResponseEffectsDeps:
     """Narrow side-effect surface needed to finalize one response."""
 
     logger: structlog.stdlib.BoundLogger
-    add_interactive_buttons: Callable[[str, interactive.InteractiveMetadata], Awaitable[None]] | None = None
+    add_interactive_buttons: Callable[[str, InteractiveMetadata, TurnRestrictions], Awaitable[None]] | None = None
     queue_memory_persistence: Callable[[], None] | None = None
     queue_skill_review: Callable[[str], Awaitable[None]] | None = None
     # Receives the reply's cost: zero when it used no priced model, None when the cost is unknown.
@@ -166,7 +167,8 @@ class PostResponseEffectsSupport:
 
         async def add_interactive_buttons(
             event_id: str,
-            interactive_metadata: interactive.InteractiveMetadata,
+            interactive_metadata: InteractiveMetadata,
+            turn_restrictions: TurnRestrictions,
         ) -> None:
             expected = InteractivePrompt(
                 creator_agent=self.agent_name,
@@ -186,6 +188,7 @@ class PostResponseEffectsSupport:
                 room_id,
                 event_id,
                 interactive_metadata.options_as_list(),
+                turn_restrictions=turn_restrictions,
             )
 
         return PostResponseEffectsDeps(
@@ -261,6 +264,7 @@ async def apply_post_response_effects(
         await deps.add_interactive_buttons(
             response_event_id,
             final_delivery_outcome.interactive_metadata,
+            outcome.turn_restrictions,
         )
     elif response_event_id is not None and (
         "React with an emoji or type the number to respond." in (final_delivery_outcome.final_visible_body or "")

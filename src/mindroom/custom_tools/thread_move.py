@@ -78,6 +78,7 @@ def _plan_thread_copy(
     messages: Sequence[ResolvedVisibleMessage],
     *,
     entity_name_for_sender: Callable[[str], str | None],
+    sender_is_historically_managed: Callable[[str], bool],
     mover_id: str,
     display_names: Mapping[str, str],
     mentioned_user_ids: Callable[[dict[str, Any]], list[str]],
@@ -89,6 +90,9 @@ def _plan_thread_copy(
     The moving agent, ``mover_id``, re-posts its own messages as they appeared,
     so it still sees its earlier replies as its own turns. It re-posts
     everyone else's with their name visible.
+
+    Only a current entity may speak for another sender; a historical one can
+    still supply denials on its original message.
     """
     plan: list[dict[str, Any]] = []
     for message in messages:
@@ -107,13 +111,16 @@ def _plan_thread_copy(
         if isinstance(trace, dict) and trace.get("version") == 3:
             # No read put this trace's calls back in the text, so nothing vouches for where it puts them.
             del content[TOOL_TRACE_CONTENT_KEY]
-        trusted_sender = entity_name_for_sender(message.sender) is not None
-        original = turn_restrictions_from_trusted_content(message.content) if trusted_sender else None
+        original = (
+            turn_restrictions_from_trusted_content(message.content)
+            if sender_is_historically_managed(message.sender)
+            else None
+        )
         restrictions = TurnRestrictions.combine((turn_restrictions, original))
         content.update(turn_restrictions_extra_content(restrictions, derived=True))
         named = message.sender == mover_id
         speaks_for = message.content.get(ORIGINAL_SENDER_KEY)
-        if trusted_sender and isinstance(speaks_for, str) and speaks_for:
+        if isinstance(speaks_for, str) and speaks_for and entity_name_for_sender(message.sender) is not None:
             # MindRoom's own posts on someone's behalf (voice transcripts,
             # handoffs, earlier move copies) keep who they speak for, because
             # prompts label them with that person. A human's own field is never copied,
@@ -260,19 +267,14 @@ async def _prepare_move(  # noqa: PLR0911
     carry_inline_media = await _check_move_encryption(context.client, context.room_id, target_room_id)
     if isinstance(carry_inline_media, str):
         return carry_inline_media
+    config, runtime_paths = context.current_config, context.runtime_paths
     plan = _plan_thread_copy(
         history,
-        entity_name_for_sender=entity_identity_registry(
-            context.current_config,
-            context.runtime_paths,
-        ).current_entity_name_for_user_id,
+        entity_name_for_sender=entity_identity_registry(config, runtime_paths).current_entity_name_for_user_id,
+        sender_is_historically_managed=lambda sender: is_historical_managed_entity_id(sender, config, runtime_paths),
         mover_id=context.client.user_id,
         display_names=room_member_display_names(context.room) if context.room is not None else {},
-        mentioned_user_ids=lambda content: history_mentioned_user_ids(
-            content,
-            context.current_config,
-            context.runtime_paths,
-        ),
+        mentioned_user_ids=lambda content: history_mentioned_user_ids(content, config, runtime_paths),
         turn_restrictions=context.turn_restrictions,
         carry_inline_media=carry_inline_media,
     )

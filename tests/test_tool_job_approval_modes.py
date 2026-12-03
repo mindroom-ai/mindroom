@@ -30,6 +30,7 @@ from mindroom.event_journal import (
     JOB_ENDED_REASON,
     REPLY_STOPPED_REASON,
     ApprovalCall,
+    ApprovalDecision,
     BackgroundApprovalDecision,
     EventJournalStore,
     ToolJobStore,
@@ -1411,20 +1412,31 @@ async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
 
 
 @pytest.mark.asyncio
-async def test_a_missing_job_cannot_ask_for_approval(tmp_path: Path) -> None:
-    """Refuse without entering the approval wait when there is no retained job to supply its policy."""
+async def test_a_missing_job_denies_only_calls_still_awaiting_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep decided policy results, but do not ask for approvals without the job's restrictions."""
     runtime = MagicMock(spec=ToolJobRuntime)
     runtime.retained_job.return_value = None
+    get_store = MagicMock()
+    monkeypatch.setattr(approval_manager, "get_approval_store", get_store)
+    approval_calls = (
+        ApprovalCall("allowed", "t", "child", 1, decision=ApprovalDecision.APPROVED),
+        ApprovalCall("gated", "t", "child", 1, toolkit_name="toolkit"),
+        ApprovalCall("denied", "t", "child", 1, decision=ApprovalDecision.DENIED, reason="Denied by policy."),
+    )
     result = await ask_job_approvals(
         runtime,
         "gone",
-        (ToolExecution(tool_call_id="call", tool_name="t", tool_args={}),),
-        (ApprovalCall(tool_call_id="call", tool_name="t", invoking_agent="child", expires_at_ns=1),),
+        tuple(ToolExecution(tool_call_id=call.tool_call_id, tool_name=call.tool_name) for call in approval_calls),
+        approval_calls,
         owner=job_owner(),
         config=Config(),
         runtime_paths=_runtime_paths(tmp_path),
         response_event_id=None,
     )
-    assert result == ((False, "The background job is no longer available."),)
+    assert result == ((True, None), (False, "The background job is no longer available."), (False, "Denied by policy."))
     runtime.retained_job.assert_called_once_with("gone")
     runtime.set_awaiting_approval.assert_not_awaited()
+    get_store.assert_not_called()

@@ -686,13 +686,15 @@ class MatrixApiTools(Toolkit):
         content: dict[str, object],
     ) -> dict[str, object]:
         """Propagate turn denials and, separately, whom a room message acts for."""
-        if event_type != "m.room.message":
-            return content
         restrictions = turn_restrictions_extra_content(context.turn_restrictions, derived=True)
         stamped = content | restrictions
         if restrictions and isinstance(replacement := content.get("m.new_content"), dict):
             stamped["m.new_content"] = replacement | restrictions
-        if is_access_checked_requester_id(context.requester_id, context.config, context.runtime_paths):
+        if event_type == "m.room.message" and is_access_checked_requester_id(
+            context.requester_id,
+            context.config,
+            context.runtime_paths,
+        ):
             stamped[ACTING_REQUESTER_KEY] = context.requester_id
         return stamped
 

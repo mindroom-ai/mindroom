@@ -61,7 +61,12 @@ async def ask_job_approvals(
     """
     job = runtime.retained_job(job_id)
     if job is None:
-        return tuple((False, "The background job is no longer available.") for _ in calls)
+        return tuple(
+            (call.approved, call.reason)
+            if call.decision is not None
+            else (False, "The background job is no longer available.")
+            for call in calls
+        )
     turn_restrictions = job_turn_restrictions(job)
     gated = any(call.decision is None for call in calls)
     if gated:

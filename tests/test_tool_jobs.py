@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal import EventJournalStore
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.turn_restrictions import TurnRestrictions
 
 
 @pytest.mark.asyncio
@@ -1179,7 +1180,7 @@ async def test_message_the_mid_turn_judge_lets_wait_keeps_the_wait(
         judged.append(texts)
         return "Stop" not in texts
 
-    async def acknowledge(event_id: str) -> None:
+    async def acknowledge(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
         acknowledged.append(event_id)
         acknowledgement.set()
 
@@ -1404,7 +1405,7 @@ async def test_queue_does_not_release_wait_and_requester_steer_detaches_without_
         judgments += 1
         return False
 
-    async def acknowledge(event_id: str) -> None:
+    async def acknowledge(event_id: str, _turn_restrictions: TurnRestrictions) -> None:
         attempted[event_id].set()
 
     async def operation() -> BackgroundOutcome:

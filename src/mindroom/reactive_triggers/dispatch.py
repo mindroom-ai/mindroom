@@ -55,7 +55,7 @@ from mindroom.requester_identity import (
     managed_entity_user_ids,
     resolve_human_requester_alias,
 )
-from mindroom.thread_tags import reopen_thread_if_resolved, track_tag_removal
+from mindroom.thread_tags import reopen_thread_if_resolved
 from mindroom.turn_restrictions import (
     ALL_CAPABILITIES,
     AUTOMATION_WRITE_CAPABILITY,
@@ -510,14 +510,14 @@ async def dispatch_reactive_trigger(
     if rule.target.reopen_on_fire and thread_event_id is not None:
         try:
             restrictions = firing_turn_denials(rule, firing, event_sources)
-            async with track_tag_removal(tag_removal_tracker, rule.target.room_id, restrictions) as on_removed:
-                await reopen_thread_if_resolved(
-                    target_bot.client,
-                    rule.target.room_id,
-                    thread_event_id,
-                    requester_user_id=rule.owner_user_id,
-                    on_removed=on_removed,
-                )
+            await reopen_thread_if_resolved(
+                target_bot.client,
+                rule.target.room_id,
+                thread_event_id,
+                requester_user_id=rule.owner_user_id,
+                tag_removal_tracker=tag_removal_tracker,
+                turn_restrictions=restrictions,
+            )
         except Exception:
             logger.warning(
                 "Failed to auto-reopen resolved thread before reactive trigger delivery",

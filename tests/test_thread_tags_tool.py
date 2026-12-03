@@ -300,7 +300,8 @@ async def test_untag_thread_defaults_to_context_thread_id(repeat_room_id: bool) 
         "$ctx-thread:localhost",
         "topic",
         requester_user_id=context.requester_id,
-        on_removed=None,
+        tag_removal_tracker=context.tag_removal_tracker,
+        turn_restrictions=context.turn_restrictions,
     )
 
 
@@ -331,7 +332,8 @@ async def test_untag_thread_coerces_free_form_tag_input() -> None:
         "$ctx-thread:localhost",
         "follow-up",
         requester_user_id=context.requester_id,
-        on_removed=None,
+        tag_removal_tracker=context.tag_removal_tracker,
+        turn_restrictions=context.turn_restrictions,
     )
 
 
@@ -364,7 +366,8 @@ async def test_untag_thread_preserves_long_canonical_tag_beside_prefix_sibling()
         "$ctx-thread:localhost",
         long_tag,
         requester_user_id=context.requester_id,
-        on_removed=None,
+        tag_removal_tracker=context.tag_removal_tracker,
+        turn_restrictions=context.turn_restrictions,
     )
 
 
@@ -402,7 +405,8 @@ async def test_untag_thread_explicit_thread_id_overrides_same_room_context() -> 
         "$explicit-thread:localhost",
         "topic",
         requester_user_id=context.requester_id,
-        on_removed=None,
+        tag_removal_tracker=context.tag_removal_tracker,
+        turn_restrictions=context.turn_restrictions,
     )
 
 
@@ -1534,7 +1538,8 @@ async def test_untag_thread_canonical_skips_normalization() -> None:
         "$orphaned-root:localhost",
         "topic",
         requester_user_id=context.requester_id,
-        on_removed=None,
+        tag_removal_tracker=context.tag_removal_tracker,
+        turn_restrictions=context.turn_restrictions,
     )
 
 

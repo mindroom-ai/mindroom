@@ -103,6 +103,7 @@ def _plan(
     return _plan_thread_copy(
         messages,
         entity_name_for_sender=ENTITY_IDS.get,
+        sender_is_historically_managed=lambda sender: sender in ENTITY_IDS,
         mover_id=CODE_ID,
         display_names=display_names if display_names is not None else {HUMAN_ID: "Dominic"},
         mentioned_user_ids=lambda _content: list(mentioned_user_ids or []),
@@ -753,6 +754,8 @@ async def test_move_thread_combines_only_trusted_original_restrictions(
 ) -> None:
     """Each actual copy keeps the caller's and trusted original's denials, but never their exceptions."""
     move = _move(tmp_path)
+    retired_id = move.ids["research"]
+    del move.context.config.agents["research"]
     calling = TurnRestrictions(denied_by_caller)
     move.context = replace(move.context, turn_restrictions=calling)
     scope = GitHubPRScope("github", REQUESTER_ID, "code", SOURCE_ROOM_ID, ROOT_ID, "1" * 64)
@@ -774,19 +777,38 @@ async def test_move_thread_combines_only_trusted_original_restrictions(
             {"body": "Managed", "msgtype": "m.text", TURN_RESTRICTIONS_KEY: original.to_dict()},
             "$code:localhost",
         ),
+        _message(
+            retired_id,
+            {
+                "body": "Retired",
+                "msgtype": "m.text",
+                TURN_RESTRICTIONS_KEY: original.to_dict(),
+                ORIGINAL_SENDER_KEY: REQUESTER_ID,
+                SKIP_MENTIONS_KEY: True,
+            },
+            "$research:localhost",
+        ),
     ]
     room_send, send = _real_sends(move)
     with _matrix(move, history, send=send):
         result = await _run()
 
     assert result["status"] == "ok"
-    human, managed, notice = (call.kwargs["content"] for call in room_send.await_args_list)
+    human, managed, retired, notice = (call.kwargs["content"] for call in room_send.await_args_list)
     assert human[ORIGINAL_SENDER_KEY] == REQUESTER_ID
     assert HOOK_SOURCE_KEY not in human
+    assert retired[ORIGINAL_SENDER_KEY] == retired_id
+    assert retired["body"] == f"{retired_id}: Retired"
     for fresh in (human, notice):
         assert fresh.get(TURN_RESTRICTIONS_KEY) == calling.to_dict()
         assert (TURN_RESTRICTIONS_KEY in fresh) == calling.is_restricted
-    assert managed[TURN_RESTRICTIONS_KEY] == {"denied": sorted(denied_by_caller | {AUTOMATION_WRITE_CAPABILITY})}
+    assert (
+        managed[TURN_RESTRICTIONS_KEY]
+        == retired[TURN_RESTRICTIONS_KEY]
+        == {
+            "denied": sorted(denied_by_caller | {AUTOMATION_WRITE_CAPABILITY}),
+        }
+    )
 
 
 @pytest.mark.asyncio

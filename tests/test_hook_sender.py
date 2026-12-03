@@ -384,6 +384,31 @@ async def test_hook_send_combines_restrictions_and_drops_caller_or_envelope_scop
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("inner_raw", [None, {"denied": ["other:write"]}])
+async def test_hook_edit_stamps_outer_and_inner_denials(tmp_path: Path, inner_raw: object) -> None:
+    """A managed edit cannot descope restrictions once Matrix projects its replacement content."""
+    sender = AsyncMock(return_value="$edit")
+    context = replace(
+        _message_received_context(tmp_path, message_sender=sender),
+        _turn_restrictions=TurnRestrictions(frozenset({"plugin:write"})),
+    )
+    inner = {"body": "changed", TURN_RESTRICTIONS_KEY: inner_raw}
+    extra = {"m.new_content": inner, "m.relates_to": {"rel_type": "m.replace", "event_id": "$source"}}
+    assert await context.send_message(context.envelope.room_id, "* changed", extra_content=extra) == "$edit"
+
+    sent = sender.await_args.args[4]
+    expected = (
+        {AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, "plugin:write"}
+        if inner_raw is None
+        else {"other:write", "plugin:write"}
+    )
+    assert sent[TURN_RESTRICTIONS_KEY] == {"denied": sorted(expected)}
+    assert sent["m.new_content"] == {"body": "changed", TURN_RESTRICTIONS_KEY: sent[TURN_RESTRICTIONS_KEY]}
+    assert inner[TURN_RESTRICTIONS_KEY] is inner_raw
+    assert TURN_RESTRICTIONS_KEY not in extra
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("context_kind", ["enrich", "before", "after"])
 @pytest.mark.parametrize(
     ("envelope_kind", "expected_depth"),
