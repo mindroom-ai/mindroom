@@ -162,7 +162,7 @@ if TYPE_CHECKING:
     from mindroom.response_lifecycle import ResponseLifecycleCoordinator
     from mindroom.run_telemetry import RunTelemetry
     from mindroom.session_storage.store import ConversationStore
-    from mindroom.streaming import ProgressPublisher
+    from mindroom.streaming import ProgressPublisher, ProgressStream
     from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -928,7 +928,7 @@ class ApprovalContinuationRunner:
                 handle.set_reply_model(model)
         # Streaming requesters watch the resumed work in the reply it continues, unless the turn is quiet.
         # Progress closes before any terminal edit, which stays owned below.
-        progress_scope: AbstractAsyncContextManager[ProgressPublisher | None] = (
+        progress_scope: AbstractAsyncContextManager[ProgressStream | None] = (
             self.deps.delivery_gateway.stream_progress(
                 target=target,
                 event_id=claimed.response_event_id,
@@ -968,6 +968,7 @@ class ApprovalContinuationRunner:
                         identity=identity,
                         tool_trace=tool_trace if claimed.show_tool_calls else None,
                         extra_content=merge_response_extra_content(result.metadata_content, claimed.attachment_ids),
+                        live_checkpoint=progress.live_checkpoint if progress is not None else None,
                     ),
                 ),
                 current,

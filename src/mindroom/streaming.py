@@ -116,6 +116,7 @@ __all__ = [
     "ProgressPermission",
     "ProgressPublisher",
     "ProgressState",
+    "ProgressStream",
     "ProgressWriteAhead",
     "ReplacementStreamingResponse",
     "StreamInputChunk",
@@ -515,6 +516,18 @@ type TerminalSend = Callable[..., Awaitable[DeliveredMatrixEvent | None]]
 type FinalTextTransform = Callable[[str], Awaitable[str]]
 # One complete presentation of a response whose terminal delivery has another owner.
 type ProgressPublisher = Callable[[StructuredStreamChunk], Awaitable[None]]
+
+
+@dataclass
+class ProgressStream:
+    """Publish span progress and retain its final live watermark after the stream closes."""
+
+    _publish: ProgressPublisher
+    live_checkpoint: dict[str, Any] | None = None
+
+    async def __call__(self, chunk: StructuredStreamChunk) -> None:
+        """Publish the span's latest progress."""
+        await self._publish(chunk)
 
 
 @dataclass
@@ -2720,7 +2733,7 @@ async def stream_progress_edits(
     transport_is_current: Callable[[], Awaitable[bool]] | None = None,
     base_presentation: Presentation | None = None,
     span_id: str | None = None,
-) -> AsyncIterator[ProgressPublisher]:
+) -> AsyncIterator[ProgressStream]:
     """Stream progress into one existing reply whose terminal update belongs to the caller.
 
     Each publication is the caller's complete presentation. Appended text is
@@ -2801,9 +2814,10 @@ async def stream_progress_edits(
                 apply_presentation=apply_presentation,
             )
 
+        stream = ProgressStream(publish)
         ended_early = True
         try:
-            yield publish
+            yield stream
             ended_early = False
         finally:
             task_errors = await _stop_progress_tasks(
@@ -2815,6 +2829,7 @@ async def stream_progress_edits(
                 event_id=event_id,
                 room_id=target.room_id,
             )
+            stream.live_checkpoint = streaming.live.checkpoint() if streaming.live is not None else None
             _log_progress_task_errors(task_errors, event_id=event_id, room_id=target.room_id)
             if ended_early:
                 await streaming.record_live_presentation()

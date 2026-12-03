@@ -59,6 +59,7 @@ from mindroom.final_delivery import (
     Suppression,
     hook_failure_reason,
 )
+from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
@@ -162,7 +163,7 @@ if TYPE_CHECKING:
     from mindroom.response_sources import ResponseSources
     from mindroom.streaming import (
         ProgressDelivered,
-        ProgressPublisher,
+        ProgressStream,
         ProgressWriteAhead,
         StreamInputChunk,
         TerminalEdit,
@@ -477,6 +478,7 @@ class FinalDeliveryRequest:  # noqa: D101
     tool_trace: list[ToolTraceEntry] | None
     extra_content: dict[str, Any] | None
     skip_mentions: bool = False
+    live_checkpoint: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -2009,16 +2011,20 @@ class DeliveryGateway:
             )
         # What the reply shows is what its outcome reports and freezes, earlier spans' work included.
         shown_text, _shown_trace = _reply_body(display_text, draft.tool_trace, reply_write.shown)
-        delivery_result: dict[str, object] | None = None
+        # Recovery after a restart registers an approved run's question from its frozen answer.
         metadata = interactive_response.interactive_metadata
-        if handle.span.kind is rl.SpanKind.APPROVAL_RESUME:
-            # Recovery after a restart registers an approved run's question from its frozen answer.
-            delivery_result = None if metadata is None else {"interactive": metadata.to_metadata()}
+        delivery_result: dict[str, object] | None = (
+            {"interactive": metadata.to_metadata()}
+            if handle.span.kind is rl.SpanKind.APPROVAL_RESUME and metadata is not None
+            else None
+        )
 
         edited_event_id = request.existing_event_id
         if edited_event_id is not None:
             # The answer replaces an earlier visible message, so mark it finished as a streamed final does.
             delivery_extra_content[constants.STREAM_STATUS_KEY] = constants.STREAM_STATUS_COMPLETED
+        if request.live_checkpoint is not None:
+            delivery_extra_content[LIVE_CHECKPOINT_KEY] = dict(request.live_checkpoint)
         _ensure_terminal_ai_run_metadata(
             delivery_extra_content,
             reply_model=handle.reply_model,
@@ -2496,7 +2502,7 @@ class DeliveryGateway:
         extra_content: dict[str, Any] | None = None,
         visible_progress_callback: Callable[[str, Sequence[ToolTraceEntry]], None] | None = None,
         pending_mid_turn_callback: Callable[[], tuple[dict[str, str], ...]] | None = None,
-    ) -> AbstractAsyncContextManager[ProgressPublisher]:
+    ) -> AbstractAsyncContextManager[ProgressStream]:
         """Stream live progress into an existing reply whose terminal delivery the caller owns.
 
         Each publication is the span's own answer; once the reply also shows

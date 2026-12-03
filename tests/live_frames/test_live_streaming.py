@@ -17,15 +17,23 @@ import mindroom.tool_system.events as events_module
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig, RouterConfig, StreamingConfig
-from mindroom.constants import COMPACTIONS_CONTENT_KEY
+from mindroom.constants import (
+    COMPACTIONS_CONTENT_KEY,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+)
+from mindroom.event_journal import DeliveryStage
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.history.types import CompactionLifecycleStart
-from mindroom.live_frames.frames import LIVE_EVENT_TYPE, LiveDocs, fitted_tools
+from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LIVE_EVENT_TYPE, LiveDocs, fitted_tools
 from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import LiveSendOutcome, frame_fits
 from mindroom.llm.events import ReasoningDelta, ReportedCall, TextDelta, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.provider import TextDelta as ProviderTextDelta
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.message_target import MessageTarget
 from mindroom.reply_presentation import Presentation, Segment, after_restart, render_body
 from mindroom.streaming import (
@@ -39,7 +47,15 @@ from mindroom.tool_system.events import StructuredStreamChunk, ToolTraceEntry, s
 from mindroom.tool_system.runtime_context import WorkerProgressEvent, get_worker_progress_pump
 from mindroom.workers.models import WorkerReadyProgress
 from tests.conftest import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for, test_runtime_paths
+from tests.fakes.scripted_model import Await, answer, calls, tool_call
+from tests.response_runner_helpers import _plain_request, _target
 from tests.streaming_helpers import FakeReplyRecords
+from tests.test_reply_endings_characterization import (  # noqa: F401 - echo_tool is a pytest fixture
+    _ECHO_TOOL,
+    _respond_auto_approved,
+    _turn,
+    echo_tool,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
@@ -1390,6 +1406,89 @@ async def _until(condition: Callable[[], bool]) -> None:
 
 def _shown_by(frames: _Frames, text: str) -> Callable[[], bool]:
     return lambda: any(text in json.dumps(frame) for frame in frames.sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize(
+    ("live", "refuse_final"),
+    [
+        pytest.param(True, False, id="frames"),
+        pytest.param(False, False, id="no-frames"),
+        pytest.param(True, True, id="frozen-retry"),
+    ],
+)
+async def test_approval_final_acknowledges_the_last_live_frame(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    frames: _Frames,
+    live: bool,
+    refuse_final: bool,
+) -> None:
+    """The resumed FINAL freezes the frame watermark even before the next durable progress checkpoint is due."""
+
+    async def wait_for_frame(text: str) -> None:
+        if live:
+            await asyncio.wait_for(_until(_shown_by(frames, text)), timeout=5)
+
+    first, later = "First portion.", " Later finding."
+    resumed = [
+        ProviderTextDelta(first),
+        Await(lambda: wait_for_frame(first)),
+        ProviderTextDelta(later),
+        Await(lambda: wait_for_frame(later)),
+        *answer(first + later)[-2:],
+    ]
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [calls(tool_call("echo", "call-1", text="hi")), resumed]},
+    )
+    turn.bot.config.defaults.streaming.live_frames = live
+    turn.bot.config.defaults.streaming.update_interval = 60
+    turn.homeserver.fail_completed = int(refuse_final)
+    await _respond_auto_approved(turn, _plain_request(_target()))
+
+    [*_, resume] = await turn.bot.journal_principal().replies.spans((await turn.reply()).reply_id)
+    final = await turn.bot.journal_principal().load_matrix_delivery(
+        delivery_id=resume.delivery_id,
+        stage=DeliveryStage.FINAL,
+    )
+    assert final is not None
+    assert final.payload is not None
+    frozen = visible_content_from_content(final.payload)
+    assert str(frozen["body"]).endswith(first + later)
+    if live:
+        frame = frames.sent[-1]
+        checkpoint = {"sid": frame["sid"], "seq": frame["seq"]}
+        [*_, last_progress] = [
+            visible_content_from_content(write)
+            for write in turn.homeserver.writes
+            if write.get(STREAM_STATUS_KEY) == STREAM_STATUS_STREAMING
+        ]
+        assert last_progress.get(LIVE_CHECKPOINT_KEY, {}).get("seq", -1) < checkpoint["seq"]
+        assert frozen[LIVE_CHECKPOINT_KEY] == checkpoint
+    else:
+        assert frames.sent == []
+        assert LIVE_CHECKPOINT_KEY not in frozen
+
+    if refuse_final:
+        # The approval's recovery loop already retried the refused send by the time it settled.
+        sender = turn.bot.client.room_send
+        assert isinstance(sender, AsyncMock)
+        refused, retried = [
+            call.kwargs
+            for call in sender.await_args_list
+            if call.kwargs["content"].get(STREAM_STATUS_KEY) == STREAM_STATUS_COMPLETED
+        ]
+        assert refused["tx_id"] == retried["tx_id"]
+        assert visible_content_from_content(refused["content"])[LIVE_CHECKPOINT_KEY] == frozen[LIVE_CHECKPOINT_KEY]
+    assert turn.homeserver.statuses[-1] == STREAM_STATUS_COMPLETED
+    wire = visible_content_from_content(turn.homeserver.writes[-1])
+    assert (LIVE_CHECKPOINT_KEY in wire) is live
+    assert wire.get(LIVE_CHECKPOINT_KEY) == frozen.get(LIVE_CHECKPOINT_KEY)
 
 
 async def _until_stopped(*chunks: str, ready: Callable[[], bool] | None = None) -> AsyncIterator[Any]:
