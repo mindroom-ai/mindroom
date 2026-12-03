@@ -34,7 +34,9 @@ from mindroom.browser.browser_dom_snapshot import index_dom_snapshot_documents
 from mindroom.browser.browser_snapshot_models import FrameAXContext, extract_ax_elements
 from mindroom.browser.browser_state_diff import compute_snapshot_diff
 from mindroom.browser.cdp_targeting import ResolvedRef, dispatch_fill, dispatch_select
-from mindroom.browser.page_snapshot import BrowserTabState, capture_snapshot, give_chromium_a_short_tmpdir
+from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputGuard
+from mindroom.browser.page_act import execute_act
+from mindroom.browser.page_snapshot import ActiveDialog, BrowserTabState, capture_snapshot, give_chromium_a_short_tmpdir
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
@@ -2300,6 +2302,40 @@ async def test_capture_snapshot_short_circuits_on_active_dialog_redacts_secrets_
     assert '[e1] textbox: Prompt input = "Bearer [REDACTED] [REDACTED]"' in staged_secret_ai["snapshot"]
     assert staged_secret_aria["elements"][0]["value"] == "Bearer [REDACTED] [REDACTED]"
     assert tab.snapshot_baseline is baseline
+
+
+@pytest.mark.asyncio
+async def test_prompt_type_checks_freshness_before_staging_without_dispatch() -> None:
+    """Typing a draft checks freshness while the prior draft is still present."""
+    active = ActiveDialog(dialog=object(), dialog_type="prompt", message="", default_value="", staged_prompt_text="old")
+    tab = BrowserTabState(
+        target_id="tab-prompt",
+        page=cast("Page", object()),
+        ref_targets={"e1": ResolvedRef(ref="e1", selector=None, dialog_action="prompt_input")},
+        active_dialog=active,
+    )
+    checked_drafts: list[str | None] = []
+    guard = BrowserInputGuard(
+        check=lambda: checked_drafts.append(active.staged_prompt_text),
+        stopping=lambda: False,
+        park=lambda _task: None,
+    )
+    token = BROWSER_INPUT_GUARD.set(guard)
+    try:
+        result = await execute_act(
+            tab,
+            {"kind": "type", "ref": "e1", "text": "new"},
+            on_close=lambda: None,
+            observation="none",
+            settle_ms=0,
+        )
+    finally:
+        BROWSER_INPUT_GUARD.reset(token)
+
+    assert result == ("type", {"text": "new"})
+    assert checked_drafts == ["old"]
+    assert active.staged_prompt_text == "new"
+    assert guard.dispatches == 0
 
 
 @pytest.mark.asyncio

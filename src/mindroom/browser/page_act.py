@@ -170,6 +170,7 @@ async def _dispatch_active_dialog_act(
             snapshot_max_chars=snapshot_max_chars,
         )
         text = str(request.get("text", ""))
+        check_browser_input()
         active.staged_prompt_text = text
         if request.get("submit") is True:
             return await _resolve_dialog_step(tab, accept=True, prompt_text=text, extra={"text": text})
