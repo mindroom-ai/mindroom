@@ -877,6 +877,56 @@ async def test_hidden_tool_only_steer_of_a_person_approved_resume_ends_with_its_
     await _assert_settled(turn, _STEER)
 
 
+@pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize("show_tool_calls", [False, True], ids=["empty document", "visible trace"])
+async def test_steer_of_stalled_team_approval_resume_completes_without_empty_team_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    show_tool_calls: bool,
+) -> None:
+    """An approved member's batch finishes, then Steer ends the resumed leader's stalled request before any prose."""
+    turn = await _flow(
+        tmp_path,
+        monkeypatch,
+        scripts={
+            "default": [calls(tool_call("delegate_task_to_members", "call-all", task="Check the marker"))],
+            "writer-model": [calls(tool_call("echo", "call-1", text="hi")), answer("")],
+            "checker-model": [answer("")],
+        },
+        show_tool_calls=show_tool_calls,
+    )
+    turn.bot.config.agents["writer"].tools = [_TOOL]
+    notices, arrive = _arrival(turn, mode=MidTurnMode.STEER)
+
+    async def stall() -> None:
+        arrive()
+        await asyncio.Future[None]()
+
+    leader = turn.models["default"]
+    leader.turns.append([Await(stall)])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await _respond_auto_approved(turn, _first_request(), team=True)
+
+    [notice] = notices
+    assert notice.stopped_reply
+    notice.release()
+    assert len(leader.requests) == 2
+    old_reply = await _reply(turn, _SOURCE)
+    assert old_reply.state is rl.ReplyState.COMPLETED
+    assert old_reply.event_id is not None
+    final = _last_edit(turn, old_reply.event_id)
+    _assert_steered(final)
+    assert all(NO_TEAM_RESPONSE not in body for body in turn.homeserver.bodies)
+    if show_tool_calls:
+        assert _APPROVAL_FALLBACK not in turn.homeserver.bodies[-1]
+        assert "🔧 `echo`" in turn.homeserver.bodies[-1]
+        assert {entry["tool_name"] for entry in _trace_events(final)} == {"echo", "delegate_task_to_members"}
+    else:
+        assert turn.homeserver.bodies[-1] == _APPROVAL_FALLBACK
+    assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None
+    await _assert_settled(turn, _SOURCE)
+
+
 @pytest.mark.parametrize(
     ("turn_kind", "steer_sender", "steers_directly"),
     [

@@ -710,48 +710,83 @@ class _SteeredBeforeOutput:
     """End the loop as completed without accepting an assistant message for this request."""
 
 
+type _StreamItem = StreamEvent | BaseException | None  # None is EOF.
+
+
+async def _cancel_stream_tasks(*tasks: asyncio.Future[Any] | None) -> None:
+    active = [task for task in tasks if task is not None]
+    for task in active:
+        task.cancel()
+    await wait_for_future_until_complete(asyncio.gather(*active, return_exceptions=True))
+
+
+async def _produce_request_events(
+    open_stream: Callable[[], AsyncIterator[StreamEvent]],
+    items: asyncio.Queue[_StreamItem],
+    advance: asyncio.Event,
+    stopping: asyncio.Event,
+) -> None:
+    """Keep the provider's scopes on this task across pulls and through stream closure."""
+    terminal: BaseException | None = None
+    try:
+        stream = open_stream()
+        async with closing_async_stream(stream):
+            async for event in stream:
+                await items.put(event)
+                # Don't pull ahead of the consumer: arbitrate after each raw event before requesting the next.
+                await advance.wait()
+                advance.clear()
+    except BaseException as error:
+        terminal = error
+    if not stopping.is_set():
+        await items.put(terminal)
+
+
 async def _request_events(  # noqa: C901
-    stream: AsyncIterator[StreamEvent],
-    steer: StreamSteerHook | None,
+    model: ModelProvider,
+    request: ModelRequest,
+    steer: StreamSteerHook,
 ) -> AsyncIterator[StreamEvent | _SteeredBeforeOutput]:
-    """Race one pending pull at a time, then leave the rest of a committed stream to the owner task."""
-    if steer is not None:
+    """Race raw events against Steer without moving a provider's stream between tasks."""
+    items = asyncio.Queue[_StreamItem](maxsize=1)
+    advance, stopping = asyncio.Event(), asyncio.Event()
+    producer = asyncio.create_task(_produce_request_events(lambda: model.stream(request), items, advance, stopping))
+    waiter: asyncio.Future[None] | None = None
+    pending: asyncio.Task[_StreamItem] | None = None
+    try:
         waiter = asyncio.ensure_future(steer.wait())
-        pull: asyncio.Future[StreamEvent] | None = None
-        committed: StreamEvent | None = None
-        try:
-            while committed is None:
-                if pull is None:
-                    pull = asyncio.ensure_future(anext(stream))
-                await asyncio.wait((pull, waiter), return_when=asyncio.FIRST_COMPLETED)
-                if pull.done():
-                    # A ready event, EOF or exception takes precedence. Observe usage even in a noncommitting tie.
-                    try:
-                        event = pull.result()
-                    except StopAsyncIteration:
-                        return
-                    pull = None
-                    if isinstance(event, TurnCompleted) or commits_attempt(event):
-                        committed = event
-                        break
-                    yield event
-                if waiter.done():
-                    waiter.result()
-                    if steer.confirm():
-                        break
-                    waiter = asyncio.ensure_future(steer.wait())
-        finally:
-            tasks = (waiter,) if pull is None else (waiter, pull)
-            for task in tasks:
-                task.cancel()
-            # Never close a stream with an anext still running, even if Stop races with this cleanup.
-            await wait_for_future_until_complete(asyncio.gather(*tasks, return_exceptions=True))
-        if committed is None:
-            yield _SteeredBeforeOutput()
-            return
-        yield committed
-    async for event in stream:
-        yield event
+        while True:
+            item: _StreamItem = None
+            if waiter is None:
+                item = await items.get()
+            else:
+                if pending is None:
+                    pending = asyncio.create_task(items.get())
+                await asyncio.wait((pending, waiter), return_when=asyncio.FIRST_COMPLETED)
+                if pending.done() or not items.empty():
+                    # A queued event, EOF or exception takes precedence even if the get task has not run yet.
+                    item = await pending
+                    pending = None
+            if pending is None:
+                if item is None:
+                    return
+                if isinstance(item, BaseException):
+                    raise item
+                if waiter is not None and (isinstance(item, TurnCompleted) or commits_attempt(item)):
+                    await _cancel_stream_tasks(waiter)
+                    waiter = None
+                yield item
+                advance.set()
+            if waiter is not None and waiter.done() and items.empty():
+                waiter.result()
+                if steer.confirm():
+                    break
+                waiter = asyncio.ensure_future(steer.wait())
+    finally:
+        stopping.set()
+        # Even on Stop, wait for the producer to unwind all provider scopes on its own task before we exit.
+        await _cancel_stream_tasks(producer, waiter, pending)
+    yield _SteeredBeforeOutput()
 
 
 async def _stream_turn(  # noqa: C901, PLR0912
@@ -779,9 +814,8 @@ async def _stream_turn(  # noqa: C901, PLR0912
     handed_off = False
     shown: list[str] = []
     try:
-        stream = model.stream(request)
-        events = _request_events(stream, steer)
-        async with closing_async_stream(stream), closing_async_stream(events):
+        events = model.stream(request) if steer is None else _request_events(model, request, steer)
+        async with closing_async_stream(events):
             async for event in events:
                 if isinstance(event, _SteeredBeforeOutput):
                     steered = event

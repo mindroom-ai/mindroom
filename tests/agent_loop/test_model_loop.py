@@ -8,6 +8,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from anyio import CancelScope
 from pydantic import BaseModel
 from structlog.testing import capture_logs
 
@@ -77,7 +78,7 @@ from tests.agent_loop.helpers import (
 from tests.fakes.scripted_model import SYNTHETIC, Await, ScriptedModel, answer, calls, raw_tool_call, tool_call, usage
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import AsyncIterator, Callable, Sequence
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import LoopEvent
@@ -207,6 +208,55 @@ async def test_steer_armed_stream_still_propagates_stop_error_or_eof(ending: str
     assert record.metrics is not None
     assert (record.metrics.tokens.input_tokens, record.metrics.tokens.output_tokens) == (9, 2)
     assert [message.role for message in messages] == ["system", "user", "assistant"]
+
+
+@pytest.mark.parametrize("ending", ["steer", "complete", "cancel", "unarmed"])
+async def test_provider_stream_is_pulled_and_closed_on_one_task(ending: str) -> None:
+    ready, entered = asyncio.Event(), asyncio.Event()
+    pulls: list[asyncio.Task[Any] | None] = []
+    closes: list[asyncio.Task[Any] | None] = []
+
+    class _ScopedModel(ScriptedModel):
+        async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+            self.requests.append(request)
+            with CancelScope():
+                try:
+                    pulls.append(asyncio.current_task())
+                    yield StreamProgress()
+                    pulls.append(asyncio.current_task())
+                    if ending == "cancel":
+                        entered.set()
+                        await asyncio.Future[None]()
+                    if ending == "steer":
+                        # Win after a noncommitting tie, while the provider is suspended at a yield and needs aclose.
+                        ready.set()
+                    yield StreamProgress()
+                    pulls.append(asyncio.current_task())
+                    yield TextDelta("Done.")
+                    pulls.append(asyncio.current_task())
+                    yield TurnCompleted(message=Message(role="assistant", content="Done."))
+                    pulls.append(asyncio.current_task())
+                finally:
+                    closes.append(asyncio.current_task())
+
+    hooks = NO_HOOKS if ending == "unarmed" else LoopHooks(stream_steer=lambda: _steer_hook(ready, ready.is_set))
+    async with asyncio.timeout(5):
+        run = asyncio.create_task(run_loop(spec(_ScopedModel([])), _prompt(), hooks=hooks))
+        if ending == "cancel":
+            await entered.wait()
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+        else:
+            events, record = await run
+            assert events[-1] == LoopEnded(paused=False)
+            assert record.content == (None if ending == "steer" else "Done.")
+
+    assert len(pulls) == (2 if ending in {"steer", "cancel"} else 5)
+    [owner] = closes
+    assert owner is not None
+    assert all(task is owner for task in pulls)
+    assert (owner is run) == (ending == "unarmed")
 
 
 # --- plain requests --------------------------------------------------------------------------------------------------
