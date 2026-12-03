@@ -1618,7 +1618,7 @@ def test_github_allowed_events_reject_malformed_payload_fields(
     """Allowlisted GitHub events require valid repository and event-specific objects."""
     _setup_event_source_api(
         tmp_path,
-        event_sources={"github": _github_source(allowed_events=[gh_event]).model_dump()},
+        event_sources={"github": _github_source().model_dump()},
         env={_GH_SECRET_ENV: _GH_SECRET},
     )
     payload = json.dumps({"repository": {"full_name": "mindroom-ai/mindroom"}, **fields}).encode()
@@ -1693,8 +1693,12 @@ def test_github_check_suite_preserves_id_and_url_for_subscription_matching(tmp_p
     assert config.triggers.enabled is True
 
 
-def test_github_workflow_run_matches_on_workflow_and_keeps_run_name_untrusted(tmp_path: Path) -> None:
-    """workflow_run.completed exposes the workflow file, trigger, branch and conclusion, but not the run name."""
+@pytest.mark.parametrize("use_fallbacks", [False, True], ids=["primary-fields", "fallback-fields"])
+def test_github_workflow_run_matches_on_workflow_and_keeps_run_name_untrusted(
+    tmp_path: Path,
+    use_fallbacks: bool,
+) -> None:
+    """Workflow runs match on structured fields and keep both title sources out of event data."""
     secret = _GH_SECRET
     runtime_paths, _config = _setup_event_source_api(
         tmp_path,
@@ -1703,7 +1707,6 @@ def test_github_workflow_run_matches_on_workflow_and_keeps_run_name_untrusted(tm
                 "kind": "github",
                 "secret_env": "GH_WR_SECRET",
                 "allowed_repos": ["mindroom-ai/mindroom"],
-                "allowed_events": ["workflow_run"],
                 "subscribers": [_ALICE],
             },
         },
@@ -1731,7 +1734,7 @@ def test_github_workflow_run_matches_on_workflow_and_keeps_run_name_untrusted(tm
                 "action": "completed",
                 "repository": {"full_name": "mindroom-ai/mindroom"},
                 "sender": {"login": "octocat"},
-                "workflow": {"path": path, "name": "Deploy Services"},
+                "workflow": None if use_fallbacks else {"path": path, "name": "Deploy Services"},
                 "workflow_run": {
                     "id": 4242,
                     "path": path,
@@ -1741,8 +1744,10 @@ def test_github_workflow_run_matches_on_workflow_and_keeps_run_name_untrusted(tm
                     "head_branch": "main",
                     "head_sha": "abc1234",
                     "run_number": 17,
-                    "display_title": "Deploy api-service to prod",
-                    "triggering_actor": {"login": "octocat"},
+                    "display_title": None if use_fallbacks else "Deploy api-service to prod",
+                    "name": "Deploy Services",
+                    "triggering_actor": None if use_fallbacks else {"login": "octocat"},
+                    "actor": {"login": "original-actor"},
                     "html_url": "https://github.com/mindroom-ai/mindroom/actions/runs/4242",
                 },
             },
@@ -1791,10 +1796,10 @@ def test_github_workflow_run_matches_on_workflow_and_keeps_run_name_untrusted(tm
         "branch": "main",
         "sha": "abc1234",
         "run_number": 17,
-        "actor": "octocat",
+        "actor": "original-actor" if use_fallbacks else "octocat",
         "url": "https://github.com/mindroom-ai/mindroom/actions/runs/4242",
     }
-    assert event.title == "Deploy api-service to prod"
+    assert event.title == ("Deploy Services" if use_fallbacks else "Deploy api-service to prod")
 
 
 def _hmac_sig(body: bytes, secret: str, *, prefix: str = "sha256=") -> str:

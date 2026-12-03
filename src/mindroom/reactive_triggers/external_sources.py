@@ -642,12 +642,12 @@ def _normalize_workflow_run(
             "branch": run.get("head_branch"),
             "sha": run.get("head_sha"),
             "run_number": run.get("run_number"),
-            "actor": _mapping(run.get("triggering_actor")).get("login"),
+            "actor": _mapping(run.get("triggering_actor")).get("login") or _mapping(run.get("actor")).get("login"),
             "url": run.get("html_url"),
         },
     )
     # The run name can carry workflow_dispatch inputs, so it stays untrusted text.
-    title = _clip_text(run.get("display_title"), _MAX_TITLE_CHARS)
+    title = _clip_text(run.get("display_title") or run.get("name"), _MAX_TITLE_CHARS)
     return kind, data, title, None
 
 
