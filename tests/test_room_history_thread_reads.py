@@ -620,13 +620,11 @@ async def test_filtered_native_scan_advances_past_skips_and_replays_boundary_pag
     client = _matrix(native, {}, mode="room")
 
     async def accept(events: Sequence[reads.ThreadRootEvent]) -> set[str]:
-        assert all(event.event_id != "$resolved" for event in events)
-        return {event.event_id for event in events if event.event_id != "$question"}
+        return {event.event_id for event in events if event.event_id not in {"$resolved", "$question"}}
 
     options = {
         "workflow": "needs_you",
         "include_standalone_roots": False,
-        "skip_ids": {"$resolved"},
         "accept_events": accept,
     }
     empty = await reads.get_filtered_room_threads_page(client, _ROOM, limit=1, max_threads_pages=1, **options)

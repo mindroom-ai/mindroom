@@ -235,24 +235,17 @@ type _AcceptEvents = Callable[[Sequence[ThreadRootEvent]], Awaitable[set[str]]]
 class _PageCandidates:
     native: dict[str, int]
     standalone: dict[str, int]
-    consumed: set[str]
+    accounted_for: set[str]
     match_ids: Collection[str] | None
-    skip_ids: Collection[str]
     accept_events: _AcceptEvents | None
     fetched_events: dict[str, ThreadRootEvent] = field(default_factory=dict)
-    rejected: set[str] = field(default_factory=set)
     unseen_matches: set[str] | None = field(init=False)
 
     def __post_init__(self) -> None:
-        self.unseen_matches = None if self.match_ids is None else set(self.match_ids) - self.consumed
+        self.unseen_matches = None if self.match_ids is None else set(self.match_ids) - self.accounted_for
 
     def wanted(self, event_id: str) -> bool:
-        return (
-            event_id not in self.consumed
-            and event_id not in self.rejected
-            and event_id not in self.skip_ids
-            and (self.match_ids is None or event_id in self.match_ids)
-        )
+        return event_id not in self.accounted_for and (self.match_ids is None or event_id in self.match_ids)
 
     @property
     def all_matches_seen(self) -> bool:
@@ -267,12 +260,8 @@ class _PageCandidates:
         )
         if self.unseen_matches is not None:
             self.unseen_matches.difference_update(event.event_id for event in events)
-        self.reject({event.event_id for event in events} - accepted - self.consumed)
+        self.account_for({event.event_id for event in events} - accepted - self.accounted_for)
         return [event for event in wanted if event.event_id in accepted]
-
-    def reject(self, event_ids: Collection[str]) -> None:
-        self.rejected.update(event_ids)
-        self._discard(event_ids)
 
     def ordered_ids(self, limit: int) -> list[str]:
         # Stable timestamp sort preserves native wire order and descending event ID for standalone ties.
@@ -280,11 +269,8 @@ class _PageCandidates:
         candidates.sort(key=lambda item: (item[1], item[0] in self.native), reverse=True)
         return [event_id for event_id, _ in candidates[:limit]]
 
-    def consume(self, event_ids: Collection[str]) -> None:
-        self.consumed.update(event_ids)
-        self._discard(event_ids)
-
-    def _discard(self, event_ids: Collection[str]) -> None:
+    def account_for(self, event_ids: Collection[str]) -> None:
+        self.accounted_for.update(event_ids)
         for event_id in event_ids:
             self.native.pop(event_id, None)
             self.standalone.pop(event_id, None)
@@ -364,10 +350,9 @@ async def _read_buffered_page(
     max_threads_pages: int = _MAX_THREADS_PAGES_PER_CALL,
     max_standalone_pages: int = _MAX_STANDALONE_SCAN_PAGES_PER_CALL,
     match_ids: Collection[str] | None = None,
-    skip_ids: Collection[str] = (),
     accept_events: _AcceptEvents | None = None,
 ) -> tuple[list[ThreadRootEvent], _ThreadCursorState | None]:
-    candidates = _PageCandidates({}, {}, set(state.emitted_ids), match_ids, skip_ids, accept_events)
+    candidates = _PageCandidates({}, {}, set(state.emitted_ids), match_ids, accept_events)
     candidates.standalone.update((eid, ts) for eid, ts in state.standalone if candidates.wanted(eid))
     native_pages: list[_NativePage] = []
     threads = _ForwardScan(state.threads_token, state.threads_done, max_threads_pages)
@@ -392,18 +377,17 @@ async def _read_buffered_page(
         refreshed = await refresh_buffered_standalone_roots(client, state.room_id, carried)
         accepted = await candidates.accept(list(refreshed.values()))
         candidates.fetched_events.update((event.event_id, event) for event in accepted)
-        candidates.reject(set(carried) - refreshed.keys())
+        candidates.account_for(set(carried) - refreshed.keys())
         if len(accepted) == len(carried):
             break
         # Re-select the entire page after refilling; new candidates can outrank even valid roots in this selection.
 
     roots = [candidates.fetched_events[event_id] for event_id in selected]
-    candidates.consume(selected)
+    candidates.account_for(selected)
     # Only /threads applies the same ignore filtering to roots and bundled replies. Resume its first unread page.
     threads_token, threads_limit, threads_done = threads.token, None, threads.done
-    accounted_for = candidates.consumed | candidates.rejected
     for token, page_limit, root_ids in native_pages:
-        if any(event_id not in accounted_for for event_id in root_ids):
+        if any(event_id not in candidates.accounted_for for event_id in root_ids):
             threads_token, threads_limit, threads_done = token, page_limit, False
             break
     buffered = bool(candidates.native or candidates.standalone)
@@ -412,7 +396,7 @@ async def _read_buffered_page(
     return roots, replace(
         state,
         standalone=tuple(candidates.standalone.items()),
-        emitted_ids=frozenset(candidates.consumed),
+        emitted_ids=state.emitted_ids.union(selected),
         threads_token=threads_token,
         threads_limit=threads_limit,
         threads_done=threads_done,
@@ -565,7 +549,6 @@ async def get_filtered_room_threads_page(
     resume: FilteredThreadPage | None = None,
     max_threads_pages: int = MAX_FILTERED_THREADS_PAGES,
     match_ids: Collection[str] | None = None,
-    skip_ids: Collection[str] = (),
     accept_events: _AcceptEvents | None = None,
 ) -> FilteredThreadPage:
     """Scan for one page of matching visible roots, without storing internal-only continuations."""
@@ -584,7 +567,6 @@ async def get_filtered_room_threads_page(
         max_threads_pages=max_threads_pages,
         max_standalone_pages=_MAX_STANDALONE_SCAN_PAGES_PER_CALL if resume is None else 0,
         match_ids=match_ids,
-        skip_ids=skip_ids,
         accept_events=accept_events,
     )
     return FilteredThreadPage(roots, _store_thread_cursor(cursor) if paginate and cursor is not None else None, cursor)

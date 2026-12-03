@@ -45,7 +45,7 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.plugin_room_access import shared_room_ids
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from mindroom.matrix.room_history_reads import ThreadRootEvent
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -62,6 +62,8 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class _RoomWorkflow:
+    room_id: str
+    identities: _Identities
     labels: dict[str, dict[str, object]]
     resting_schedules: set[str]
     include_standalone_roots: bool
@@ -71,14 +73,10 @@ class _RoomWorkflow:
     def label(self, thread_id: str) -> dict[str, object]:
         return self.labels.get(thread_id) or self.classify(thread_id, None)
 
-    def candidate_ids(self, workflow: str) -> tuple[set[str] | None, set[str]]:
+    def match_ids(self, workflow: str) -> set[str] | None:
         if workflow == "needs_you":
-            return None, {
-                tid
-                for tid, label in self.labels.items()
-                if label["workflow"] != "needs_you" and tid not in self.resting_schedules
-            }
-        return {tid for tid, label in self.labels.items() if label["workflow"] == workflow}, set()
+            return None
+        return {tid for tid, label in self.labels.items() if label["workflow"] == workflow}
 
 
 @dataclass(slots=True)
@@ -359,7 +357,7 @@ class MatrixRoomTools(Toolkit):
                 facts.get(tid, {}),
                 now=now,
                 replying=tid in replying,
-                approval_ts=approvals.get(tid),
+                pending_approval=tid in approvals,
                 question_ts=question_ts,
             )
 
@@ -370,36 +368,36 @@ class MatrixRoomTools(Toolkit):
             for tid, label in labels.items()
             if label["workflow"] == "later" and (facts[tid].get("snoozed_until_ts") or 0) <= now
         }
-        return _RoomWorkflow(labels, resting, room_thread_mode_from_state_events(state.events) != "room", classify)
+        return _RoomWorkflow(
+            room_id,
+            identities,
+            labels,
+            resting,
+            room_thread_mode_from_state_events(state.events) != "room",
+            classify,
+        )
 
-    async def _check_questions(
+    async def _check_questions(  # noqa: C901
         self,
         client: nio.AsyncClient,
-        room_id: str,
-        roots: list[ThreadRootEvent],
+        roots: Sequence[ThreadRootEvent],
         snapshot: _RoomWorkflow,
-        identities: _Identities,
         *,
-        eligible_ids: Collection[str],
+        include_idle: bool = False,
     ) -> None:
         eligible = [
             event
             for event in roots
-            if event.event_id in eligible_ids and event.event_id not in snapshot.checked_questions
+            if event.event_id not in snapshot.checked_questions
+            and (
+                event.event_id in snapshot.resting_schedules
+                or (include_idle and snapshot.label(event.event_id).get("why") == "your_turn")
+            )
         ]
-        if eligible:
-            times = await self._resolve_question_times(client, room_id, eligible, identities)
-            snapshot.labels.update((tid, snapshot.classify(tid, ts)) for tid, ts in times.items() if ts is not None)
-            snapshot.checked_questions.update(event.event_id for event in eligible)
-
-    async def _resolve_question_times(  # noqa: C901
-        self,
-        client: nio.AsyncClient,
-        room_id: str,
-        thread_roots: list[ThreadRootEvent],
-        identities: _Identities,
-    ) -> dict[str, int | None]:
-        now, bot_ids, requester_ids = identities
+        if not eligible:
+            return
+        room_id = snapshot.room_id
+        now, bot_ids, requester_ids = snapshot.identities
 
         def is_summary(source: Mapping[str, Any]) -> bool:
             content = source.get("content")
@@ -443,7 +441,7 @@ class MatrixRoomTools(Toolkit):
 
         question_times: dict[str, int | None] = {}
         backwalk_ids: list[str] = []
-        for event in thread_roots:
+        for event in eligible:
             # A question counts only in a thread the requester started.
             if event.sender not in requester_ids or not isinstance(event.source, dict):
                 continue
@@ -465,29 +463,21 @@ class MatrixRoomTools(Toolkit):
         if backwalk_ids:
             reads = asyncio.Semaphore(self._SUMMARY_READ_CONCURRENCY)
             question_times.update(await asyncio.gather(*(backwalk(tid) for tid in backwalk_ids)))
-        return question_times
+        snapshot.labels.update(
+            (tid, snapshot.classify(tid, ts)) for tid, ts in question_times.items() if ts is not None
+        )
+        snapshot.checked_questions.update(event.event_id for event in eligible)
 
     async def _thread_rows(
         self,
-        context: ToolRuntimeContext,
+        client: nio.AsyncClient,
         room_id: str,
         thread_roots: list[ThreadRootEvent],
         snapshot: _RoomWorkflow | None,
-        identities: _Identities | None,
     ) -> _ThreadRows:
         """Return well-formed roots with labels, resolving questions only for the rows being returned."""
-        if snapshot is not None and identities is not None:
-            eligible = snapshot.resting_schedules | {
-                event.event_id for event in thread_roots if snapshot.label(event.event_id).get("why") == "your_turn"
-            }
-            await self._check_questions(
-                context.client,
-                room_id,
-                thread_roots,
-                snapshot,
-                identities,
-                eligible_ids=eligible,
-            )
+        if snapshot is not None:
+            await self._check_questions(client, thread_roots, snapshot, include_idle=True)
         return [
             (row if snapshot is None else row | snapshot.label(event.event_id), event)
             for event in thread_roots
@@ -581,19 +571,11 @@ class MatrixRoomTools(Toolkit):
             else:
                 state = await fetch_room_thread_state(context.client, room_id, workflow=workflow, page_token=page_token)
                 scan_snapshot = await self._workflow_snapshot(context, room_id, state, identities)
-            match_ids, skip_ids = scan_snapshot.candidate_ids(workflow)
 
             async def accept(events: Sequence[ThreadRootEvent]) -> set[str]:
                 # Only resting schedules can change buckets in the scan; idle rows stay in needs_you.
                 valid = [event for event in events if self._thread_row(room_id, event) is not None]
-                await self._check_questions(
-                    context.client,
-                    room_id,
-                    valid,
-                    scan_snapshot,
-                    identities,
-                    eligible_ids=scan_snapshot.resting_schedules,
-                )
+                await self._check_questions(context.client, valid, scan_snapshot)
                 return {
                     event.event_id for event in valid if scan_snapshot.label(event.event_id)["workflow"] == workflow
                 }
@@ -608,13 +590,12 @@ class MatrixRoomTools(Toolkit):
                 paginate=paginate,
                 resume=previous.page if previous else None,
                 max_threads_pages=max_threads_pages,
-                match_ids=match_ids,
-                skip_ids=skip_ids,
+                match_ids=scan_snapshot.match_ids(workflow),
                 accept_events=accept,
             )
             roots, next_token, has_more = page.roots, page.next_token, page.has_more
             snapshot = scan_snapshot
-        rows = await self._thread_rows(context, room_id, roots, snapshot, identities)
+        rows = await self._thread_rows(context.client, room_id, roots, snapshot)
         return _RoomThreads(rows, has_more, next_token, snapshot=snapshot, page=page)
 
     async def _threads(
@@ -686,12 +667,13 @@ class MatrixRoomTools(Toolkit):
             *,
             max_threads_pages: int = 1,
         ) -> _RoomThreads:
+            previous = previous or _RoomThreads([])
             async with reads:
                 try:
                     page = await self._read_thread_page(
                         context,
                         room_id,
-                        limit=limit - (len(previous.rows) if previous else 0),
+                        limit=limit,
                         workflow=workflow,
                         identities=identities,
                         paginate=False,
@@ -700,23 +682,23 @@ class MatrixRoomTools(Toolkit):
                     )
                 except Exception as exc:  # One unreadable room must not hide the others.
                     logger.warning("matrix_room_threads_room_unreadable", room_id=room_id, exc_info=True)
-                    return replace(previous, error=exc) if previous else _RoomThreads([], error=exc)
+                    return replace(previous, error=exc)
             tagged = [({"room_id": room_id, **row}, event) for row, event in page.rows]
-            return replace(page, rows=(previous.rows if previous else []) + tagged)
+            return replace(page, rows=previous.rows + tagged)
 
         # Keep each room's first page even if a later request for that room fails.
         results = await asyncio.gather(*(read_room(room_id) for room_id in room_ids))
-        if workflow in ("working", "later", "needs_you"):
-            unfinished = [
-                i
-                for i, result in enumerate(results)
-                if len(result.rows) < limit and result.page and result.page.has_native_more
-            ]
+        unfinished = [
+            i
+            for i, result in enumerate(results)
+            if len(result.rows) < limit and result.page and result.page.has_native_more
+        ]
+        if unfinished:
             # Give each unfinished room a fair share of the extra native pages, up to the per-room cap.
-            share, remainder = divmod(_SHARED_EXTRA_THREADS_PAGES, max(1, len(unfinished)))
+            share, remainder = divmod(_SHARED_EXTRA_THREADS_PAGES, len(unfinished))
 
             async def extend(index: int, budget: int) -> None:
-                results[index] = await read_room(room_ids[index], results[index], max_threads_pages=budget)
+                results[index] = await read_room(room_ids[index], previous=results[index], max_threads_pages=budget)
 
             await asyncio.gather(
                 *(

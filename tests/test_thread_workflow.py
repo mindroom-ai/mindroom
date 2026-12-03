@@ -37,29 +37,26 @@ def _ms(year: int, month: int = 1, day: int = 1) -> int:
 
 
 _NOW = _ms(2026, 6, 1)
-_RESOLVED_AT = _ms(2026)
 
 
-def _tag_record(data: dict[str, object] | None = None, set_at: str = "2026-01-01T00:00:00+00:00") -> dict[str, object]:
-    return {"set_by": "@user:server", "set_at": set_at, "data": data or {}}
+def _tag_record(data: dict[str, object] | None = None) -> dict[str, object]:
+    return {"set_by": "@user:server", "set_at": "2026-01-01T00:00:00+00:00", "data": data or {}}
 
 
-def _tag(thread_id: str, tag: str, content: object = None, *, ts: int = _RESOLVED_AT) -> dict[str, Any]:
+def _tag(thread_id: str, tag: str, content: object = None) -> dict[str, Any]:
     return {
         "type": THREAD_TAGS_EVENT_TYPE,
         "state_key": json.dumps([thread_id, tag], separators=(",", ":")),
         "sender": "@user:server",
-        "origin_server_ts": ts,
         "content": _tag_record() if content is None else content,
     }
 
 
-def _legacy_tags(thread_id: str, tags: dict[str, object], *, ts: int) -> dict[str, Any]:
+def _legacy_tags(thread_id: str, tags: dict[str, object]) -> dict[str, Any]:
     return {
         "type": THREAD_TAGS_EVENT_TYPE,
         "state_key": thread_id,
         "sender": "@user:server",
-        "origin_server_ts": ts,
         "content": {"tags": tags},
     }
 
@@ -118,7 +115,7 @@ def test_room_thread_facts_reads_tags_tasks_and_jobs(tmp_path: Path) -> None:
         _jobs([_job("j1", "$job"), _job("j2", "$approval", "awaiting_approval"), _job("j3", None)]),
     ]
     assert _facts(tmp_path, events) == {
-        "$resolved": {"resolved_ts": _RESOLVED_AT},
+        "$resolved": {"is_resolved": True},
         "$snoozed": {"snoozed_until_ts": _ms(2999)},
         "$later": {"scheduled_task_count": 2},
         "$soon": {"scheduled_task_count": 2, "next_scheduled_ts": _ms(2998)},
@@ -127,14 +124,7 @@ def test_room_thread_facts_reads_tags_tasks_and_jobs(tmp_path: Path) -> None:
     }
 
 
-@pytest.mark.parametrize("set_at", ["2999-01-01T00:00:00+00:00", "2000-01-01T00:00:00+00:00"])
-def test_room_thread_facts_resolves_at_the_servers_time(tmp_path: Path, set_at: str) -> None:
-    """A resolve counts from its state event's server time, not from the clock its writer put in `set_at`."""
-    events = [_tag("$t", "resolved", _tag_record(set_at=set_at), ts=_RESOLVED_AT)]
-    assert _facts(tmp_path, events) == {"$t": {"resolved_ts": _RESOLVED_AT}}
-
-
-@pytest.mark.parametrize(("pinned", "expected"), [(["$t"], {}), ([], {"$t": {"resolved_ts": _RESOLVED_AT}})])
+@pytest.mark.parametrize(("pinned", "expected"), [(["$t"], {}), ([], {"$t": {"is_resolved": True}})])
 def test_room_thread_facts_treats_a_pinned_root_as_open(
     tmp_path: Path,
     pinned: list[str],
@@ -142,24 +132,24 @@ def test_room_thread_facts_treats_a_pinned_root_as_open(
 ) -> None:
     """Pinning a resolved root reopens it, as in the client; unpinning resolves it again."""
     pins = {"type": "m.room.pinned_events", "state_key": "", "sender": "@user:server", "content": {"pinned": pinned}}
-    assert _facts(tmp_path, [_tag("$t", "resolved", ts=_RESOLVED_AT), pins]) == expected
+    assert _facts(tmp_path, [_tag("$t", "resolved"), pins]) == expected
 
 
 def test_room_thread_facts_reads_legacy_tags_under_per_tag_events(tmp_path: Path) -> None:
     """A thread's legacy tags event counts unless a per-tag event overrides it or removes the tag."""
     snooze = _tag_record({"until": "2999-01-01T00:00:00+00:00"})
     events = [
-        _legacy_tags("$old", {"resolved": _tag_record(), "snoozed": snooze}, ts=1000),
-        _legacy_tags("$both", {"resolved": _tag_record(), "snoozed": snooze}, ts=1000),
-        _tag("$both", "resolved", ts=2000),
+        _legacy_tags("$old", {"resolved": _tag_record(), "snoozed": snooze}),
+        _legacy_tags("$both", {"resolved": _tag_record(), "snoozed": snooze}),
+        _tag("$both", "resolved"),
         _tag("$both", "snoozed", {}),
         _tag("$broken", "resolved", {"set_by": 5}),
-        _legacy_tags("$broken", {"resolved": _tag_record()}, ts=3000),
+        _legacy_tags("$broken", {"resolved": _tag_record()}),
     ]
     assert _facts(tmp_path, events) == {
-        "$old": {"resolved_ts": 1000, "snoozed_until_ts": _ms(2999)},
-        "$both": {"resolved_ts": 2000},
-        "$broken": {"resolved_ts": 3000},
+        "$old": {"is_resolved": True, "snoozed_until_ts": _ms(2999)},
+        "$both": {"is_resolved": True},
+        "$broken": {"is_resolved": True},
     }
 
 
@@ -199,10 +189,9 @@ _NEEDS_ANSWER = {"workflow": "needs_you", "why": "question"}
 @pytest.mark.parametrize(
     ("facts", "kwargs", "expected"),
     [
-        ({"resolved_ts": 5000}, {"approval_ts": 4000}, {"workflow": "done"}),
-        ({"resolved_ts": 5000}, {"approval_ts": 6000}, {"workflow": "done"}),
-        ({"resolved_ts": 5000}, {"question_ts": 5000}, {"workflow": "done"}),
-        ({"resolved_ts": 5000}, {"question_ts": 6000}, {"workflow": "done"}),
+        ({"is_resolved": True}, {"pending_approval": True}, {"workflow": "done"}),
+        ({"is_resolved": True}, {"question_ts": 6000}, {"workflow": "done"}),
+        ({}, {"pending_approval": True}, _NEEDS_APPROVAL),
         ({}, {"question_ts": 10_000 - _QUESTION_WAITS_MS}, {"workflow": "needs_you", "why": "your_turn"}),
         ({}, {"question_ts": 10_001 - _QUESTION_WAITS_MS}, _NEEDS_ANSWER),
         ({"scheduled_task_count": 2, "next_scheduled_ts": 20_000}, {}, {"workflow": "later", "back_at": 20_000}),
@@ -213,12 +202,12 @@ _NEEDS_ANSWER = {"workflow": "needs_you", "why": "question"}
         ({"has_background_approval": True}, {"replying": True}, _NEEDS_APPROVAL),
     ],
 )
-def test_thread_workflow_uses_status_and_request_timestamps(
+def test_thread_workflow_uses_status_and_question_age(
     facts: dict[str, Any],
     kwargs: dict[str, Any],
     expected: dict[str, object],
 ) -> None:
-    """Thread facts and the age of requests determine the workflow."""
+    """Thread facts, foreground approvals and question age determine the workflow."""
     assert thread_workflow(facts, now=10_000, **{"replying": False, **kwargs}) == expected
 
 

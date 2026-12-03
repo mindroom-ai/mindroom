@@ -61,32 +61,32 @@ def _classify_thread_workflow(status: Mapping[str, Any], now: int) -> dict[str, 
     return {"workflow": "needs_you", "why": why}
 
 
-def _lifecycle_tags(events: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str], tuple[ThreadTagRecord, object]]:
-    """Each thread's tags and their event's server time; per-tag events override or (`{}`) remove legacy tags."""
-    legacy: dict[tuple[str, str], tuple[ThreadTagRecord, object]] = {}
-    per_tag: dict[tuple[str, str], tuple[ThreadTagRecord | None, object]] = {}
+def _lifecycle_tags(events: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str], ThreadTagRecord]:
+    """Read thread tags; per-tag events override or (`{}`) remove legacy tags."""
+    legacy: dict[tuple[str, str], ThreadTagRecord] = {}
+    per_tag: dict[tuple[str, str], ThreadTagRecord | None] = {}
     for event in events:
         if not isinstance(event, Mapping):
             continue
-        content, state_key, ts = event.get("content"), event.get("state_key"), event.get("origin_server_ts")
+        content, state_key = event.get("content"), event.get("state_key")
         if event.get("type") != THREAD_TAGS_EVENT_TYPE or not isinstance(content, dict):
             continue
         if (key := parse_thread_tag_state_key(state_key)) is not None:
             record = parse_thread_tag_record(key[1], content) if content else None
             if record is not None or not content:
-                per_tag[key] = (record, ts)
+                per_tag[key] = record
         elif isinstance(state_key, str) and isinstance(tags := content.get("tags"), dict):
             for tag, value in tags.items():
                 if isinstance(tag, str) and (record := parse_thread_tag_record(tag, value)) is not None:
-                    legacy[state_key, tag] = (record, ts)
-    return {key: (record, ts) for key, (record, ts) in (legacy | per_tag).items() if record is not None}
+                    legacy[state_key, tag] = record
+    return {key: record for key, record in (legacy | per_tag).items() if record is not None}
 
 
 def suppressed_lifecycle_thread_ids(events: Sequence[Mapping[str, Any]], now: datetime) -> frozenset[str]:
     """Suppress automated wakes in resolved or still-snoozed threads, even when pinned."""
     return frozenset(
         thread_id
-        for (thread_id, tag), (record, _) in _lifecycle_tags(events).items()
+        for (thread_id, tag), record in _lifecycle_tags(events).items()
         if tag == RESOLVED_THREAD_TAG
         or (tag == SNOOZED_THREAD_TAG and (until := snooze_until(record)) is not None and until > now)
     )
@@ -126,7 +126,7 @@ def room_thread_facts(
     bot_ids: Collection[str],
     now: int,
 ) -> dict[str, dict[str, Any]]:
-    """Read each thread's classifier inputs, and `resolved_ts`, from one room-state response; bad records are skipped."""
+    """Read each thread's classifier inputs from one room-state response; bad records are skipped."""
     events = [event for event in state.events if isinstance(event, dict)]
     facts: defaultdict[str, dict[str, Any]] = defaultdict(dict)
     # As the client: a pinned root is not resolved, whatever its tag says.
@@ -140,9 +140,9 @@ def room_thread_facts(
         for root in roots
         if isinstance(root, str)
     }
-    for (thread_id, tag), (record, ts) in _lifecycle_tags(events).items():
+    for (thread_id, tag), record in _lifecycle_tags(events).items():
         if tag == RESOLVED_THREAD_TAG and thread_id not in pinned:
-            facts[thread_id]["resolved_ts"] = ts if isinstance(ts, int) else 0
+            facts[thread_id]["is_resolved"] = True
         elif tag == SNOOZED_THREAD_TAG and (until := snooze_until(record)) is not None:
             facts[thread_id]["snoozed_until_ts"] = int(until.timestamp() * 1000)
     for job in _published_jobs(events, bot_ids):
@@ -166,15 +166,14 @@ def thread_workflow(
     *,
     now: int,
     replying: bool,
-    approval_ts: int | None = None,
+    pending_approval: bool = False,
     question_ts: int | None = None,
 ) -> dict[str, object]:
     """Label one thread from its `room_thread_facts` entry."""
     status = {
         **facts,
-        "is_resolved": facts.get("resolved_ts") is not None,
         "is_streaming": replying,
-        "pending_approval": approval_ts is not None,
+        "pending_approval": pending_approval,
         "pending_question": question_ts is not None and question_ts > now - QUESTION_WAITS_MS,
     }
     return _classify_thread_workflow(status, now)

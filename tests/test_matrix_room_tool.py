@@ -1686,17 +1686,23 @@ _SNOOZE = {"until": "2999-01-01T00:00:00Z"}
 def _serve_workflow_pages(
     ctx: ToolRuntimeContext,
     pages: dict[tuple[str, str | None], tuple[list[nio.Event], str | None] | RoomThreadsError],
+    *,
+    messages: dict[tuple[str, str | None], tuple[list[nio.Event], str | None]] | None = None,
 ) -> Counter[str]:
     counts: Counter[str] = Counter()
     ctx.client.access_token = "test-token"  # noqa: S105
 
     async def send(response_class: type, _method: str, path: str, response_data: tuple[str]) -> object:
         (room_id,) = response_data
+        token = parse_qs(urlsplit(path).query).get("from", [None])[0]
         if "/messages?" in path:
-            return response_class.from_dict({"chunk": [], "start": "head"}, room_id)
+            roots, following = ([], None) if messages is None else messages[room_id, token]
+            wire = {"chunk": [event.source for event in roots], "start": token or "head"}
+            if following is not None:
+                wire["end"] = following
+            return response_class.from_dict(wire, room_id)
         assert "/threads?" in path
         counts[room_id] += 1
-        token = parse_qs(urlsplit(path).query).get("from", [None])[0]
         answer = pages[room_id, token]
         if isinstance(answer, RoomThreadsError):
             return answer
@@ -1712,7 +1718,7 @@ def _serve_workflow_pages(
 
 def _four_roots() -> tuple[list[nio.Event], list[dict[str, object]]]:
     roots = [_thread_event(event_id) for event_id in ("$open", "$resolved", "$snoozed", "$busy")]
-    state = [_tag_event("$resolved", "resolved"), _tag_event("$snoozed", "snoozed", {"until": "2999-01-01T00:00:00Z"})]
+    state = [_tag_event("$resolved", "resolved"), _tag_event("$snoozed", "snoozed", _SNOOZE)]
     return roots, state
 
 
@@ -1842,7 +1848,6 @@ async def test_threads_workflow_distinguishes_approval_holds_and_unpaused_runs(t
 async def test_threads_resting_schedule_checks_questions_before_filling_page(workflow: str, expected: str) -> None:
     """A question moves a scheduled root back to needs_you; the rejected row must not take a slot."""
     ctx = _workflow_context([_ROOM_MODE_STATE])
-    persist_schedule_writer(ctx.runtime_paths, _AGENT_ID, entity_name="general")
     reply = {"sender": _AGENT_ID, "origin_server_ts": int(time.time() * 1000), "content": _question_prompt()}
     asking = _thread_event(
         "$asking",
@@ -1904,7 +1909,7 @@ _APPROVAL_STORE = "mindroom.custom_tools.matrix_room.get_approval_store"
     [
         ([], {"workflow": "needs_you", "why": "approval"}),
         (
-            [_tag_event("$t1", "snoozed", {"until": "2999-01-01T00:00:00Z"})],
+            [_tag_event("$t1", "snoozed", _SNOOZE)],
             {"workflow": "later"},
         ),
         ([_tag_event("$t1", "resolved")], {"workflow": "done"}),
@@ -2277,6 +2282,35 @@ async def test_threads_all_rooms_keeps_first_pass_rows_when_top_up_is_rate_limit
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_membership")
+async def test_threads_all_rooms_later_prefers_newer_native_roots_from_second_pass() -> None:
+    """An older standalone root found on pass one must not displace a newer match from pass two."""
+    ctx = _all_rooms_context(shared_members=_joined(_AGENT_ID))
+    roots = ["$newest", "$newer", "$standalone"]
+    ctx.client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
+        events=[_tag_event(tid, "snoozed", _SNOOZE) for tid in roots],
+        room_id=room_id,
+    )
+    _serve_workflow_pages(
+        ctx,
+        {
+            (ctx.room_id, None): ([_thread_event("$not-snoozed", ts=4000)], "older"),
+            (ctx.room_id, "older"): ([_thread_event("$newest", ts=3000), _thread_event("$newer", ts=2000)], None),
+        },
+        messages={(ctx.room_id, None): ([_thread_event("$standalone", ts=1000)], None)},
+    )
+    tool = MatrixRoomTools()
+    with tool_runtime_context(ctx), patch(_APPROVAL_STORE, return_value=None):
+        cross_room = json.loads(await tool.matrix_room(action="threads", room_id="all", workflow="later", limit=2))
+        named_room = json.loads(
+            await tool.matrix_room(action="threads", room_id=ctx.room_id, workflow="later", limit=2),
+        )
+    assert [row["thread_id"] for row in named_room["threads"]] == roots[:2]
+    assert [row["thread_id"] for row in cross_room["threads"]] == roots[:2]
+    assert cross_room["has_more"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_membership")
 async def test_threads_all_rooms_later_finds_standalone_root_on_third_history_page() -> None:
     """The cross-room native-page budget must not truncate the initial standalone-root scan."""
     ctx = _all_rooms_context()
@@ -2285,33 +2319,31 @@ async def test_threads_all_rooms_later_finds_standalone_root_on_third_history_pa
         events=tags if room_id == ctx.room_id else [],
         room_id=room_id,
     )
-    ctx.client.access_token = "test-token"  # noqa: S105
-    history_reads: list[str | None] = []
 
-    async def send(response_class: type, _method: str, path: str, response_data: tuple[str]) -> object:
-        (room_id,) = response_data
-        assert room_id == ctx.room_id
-        if "/threads?" in path:
-            root = _thread_event("$resolved", reply_count=200).source
-            return response_class.from_dict({"chunk": [{**root, "room_id": room_id}]}, room_id)
-        assert "/messages?" in path
-        position = parse_qs(urlsplit(path).query).get("from", [None])[0]
-        history_reads.append(position)
-        if position == "third":
-            wire = {"chunk": [_thread_event("$snoozed").source], "start": position}
-        else:
-            offset = 0 if position is None else 100
-            replies = [_thread_event(f"$reply-{i}", ts=1300 - i).source for i in range(offset, offset + 100)]
-            for reply in replies:
-                reply["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "$resolved"}
-            wire = {"chunk": replies, "start": position or "head", "end": "second" if position is None else "third"}
-        return response_class.from_dict(wire, room_id)
+    def replies(start: int) -> list[nio.Event]:
+        events: list[nio.Event] = [_thread_event(f"$reply-{i}", ts=1300 - i) for i in range(start, start + 100)]
+        for event in events:
+            event.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "$resolved"}
+        return events
 
-    ctx.client._send = AsyncMock(side_effect=send)
+    _serve_workflow_pages(
+        ctx,
+        {(ctx.room_id, None): ([_thread_event("$resolved", reply_count=200)], None)},
+        messages={
+            (ctx.room_id, None): (replies(0), "second"),
+            (ctx.room_id, "second"): (replies(100), "third"),
+            (ctx.room_id, "third"): ([_thread_event("$snoozed")], None),
+        },
+    )
     with tool_runtime_context(ctx), patch(_APPROVAL_STORE, return_value=None):
         payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", room_id="all", workflow="later"))
     assert [row["thread_id"] for row in payload["threads"]] == ["$snoozed"]
     assert not payload["has_more"]
+    history_reads = [
+        parse_qs(urlsplit(call.args[2]).query).get("from", [None])[0]
+        for call in ctx.client._send.await_args_list
+        if "/messages?" in call.args[2]
+    ]
     assert history_reads == [None, "second", "third"]
 
 
