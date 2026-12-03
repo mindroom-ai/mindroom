@@ -18,11 +18,16 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.history.request_messages import build_resume_request
+from mindroom.history.storage import new_scope_session
+from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunMetrics, RunRecord, RunStatus, TeamRunRecord
+from mindroom.session_storage.agent_storage import create_state_storage
+from mindroom.session_storage.store import persist_to
 from mindroom.teams.delegate_tools import MEMBER_PAUSED_RESULT, NO_MEMBER_RESPONSE
 from mindroom.teams.prompt import TEAM_MEMBER_NOT_FOUND_TEMPLATE, render_members_roster
 from mindroom.teams.runtime import MemberEvent, leader_tool_specs, team_usage
@@ -40,8 +45,10 @@ from tests.teams.squad import (
     REQUESTER,
     SQUAD,
     Store,
+    approval,
     collect,
     prompt,
+    resume_team,
     run_context,
     scripted,
     squad,
@@ -398,6 +405,66 @@ async def test_a_member_approval_pauses_the_team_with_the_member_run_embedded() 
     assert (requirement.member_display_name, requirement.member_run_id) == ("Checker", member.run_id)
     assert len(leader.requests) == 1  # The leader is not asked again while the member waits.
     assert store.statuses == [("checker", "PAUSED"), ("squad", "PAUSED")]
+
+
+@pytest.mark.parametrize("recovered", [True, False], ids=["flush-succeeds", "flush-fails"])
+async def test_repausing_flushes_a_completed_member_before_saving_the_team(tmp_path: Path, recovered: bool) -> None:
+    scope = HistoryScope(kind="team", scope_id="squad")
+    store = create_state_storage("squad", tmp_path, scope)
+    save = persist_to(store, new_scope_session(session_id=SQUAD, scope=scope))
+    leader = scripted(
+        "leader-model",
+        calls(_delegation("first", "checker", "Check")),
+        calls(_delegation("second", "writer", "Draft")),
+    )
+    checker = scripted("checker-model", calls(tool_call("multiply", "c1", a=6, b=7)), answer("42"))
+    writer = scripted("writer-model", calls(tool_call("add", "w1", a=2, b=3)))
+    team = squad(leader, writer, checker, writer_toolkits=(gated(add),))
+    _, paused = await collect(start_team(team, prompt("Go"), ctx=run_context("team-run", SQUAD), persist=save))
+    [old_member] = paused.member_responses
+    writes: list[tuple[str | None, RunStatus]] = []
+    retry = ("checker", RunStatus.completed)
+
+    async def persist(record: AnyRunRecord) -> None:
+        write = (record.agent_id if isinstance(record, RunRecord) else record.team_id, record.status)
+        writes.append(write)
+        if write == retry and (writes.count(retry) == 1 or not recovered):
+            msg = "database is locked"
+            raise sqlite3.OperationalError(msg)
+        await save(record)
+
+    events = resume_team(
+        team,
+        paused,
+        build_resume_request(paused=paused.messages, summary=None, history=[]),
+        context=lambda run_id: run_context(run_id, SQUAD),
+        approved={("checker", "c1"): approval("c1", "multiply", {"a": 6, "b": 7}, agent="checker")},
+        persist=persist,
+    )
+    finished = None
+    with nullcontext() if recovered else pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        async for event in events:
+            if isinstance(event, RunFinished):
+                finished = event.record
+
+    assert isinstance(finished, TeamRunRecord)
+    assert writes[:3] == [retry, ("writer", RunStatus.paused), retry]
+    stored_team = store.get_run(paused.run_id)
+    assert isinstance(stored_team, TeamRunRecord)
+    stored_member = store.get_run(old_member.run_id)
+    assert isinstance(stored_member, RunRecord)
+    if recovered:
+        assert writes[3:] == [("squad", RunStatus.paused)]
+        assert finished.status is RunStatus.paused
+        assert not finished.ended_member_runs[0].persist_failed
+        assert (stored_member.status, stored_member.content) == (RunStatus.completed, "42")
+        assert [member.agent_id for member in stored_team.member_responses] == ["writer"]
+    else:
+        assert len(writes) == 3  # The replacement pause was never handed to storage.
+        assert finished.status is RunStatus.error
+        assert finished.persist_failed
+        assert not finished.requirements
+        assert stored_member.status is RunStatus.paused
 
 
 async def test_a_collaborate_run_stores_labeled_member_results_in_member_order() -> None:

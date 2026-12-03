@@ -3,9 +3,9 @@
 
 A run assembles its messages, drives the loop, and ends in exactly one terminal record. Its stream ends with
 ``RunFinished`` carrying a ``COMPLETED``, ``PAUSED``, or ``ERROR`` record, and after an ``ERROR`` record raises the
-exception that ended the run; a cancelled run stores a ``CANCELLED`` record and its cancellation propagates. Each
-terminal record is handed to the persist callback once, before the run yields or raises its ending, so a caller that
-writes its own record for the same run afterwards always writes last.
+exception that ended the run. Cancellation during execution or an unpublished pause's save stores a ``CANCELLED``
+record before propagating; cancellation during a completed save does not overwrite the answer. The persist callback
+finishes before the run yields or raises its ending, so a caller that writes its own record afterwards writes last.
 
 ``drive_run``, ``resumed_record``, and ``decide_requirements`` are the pieces an agent run and a resume are made of;
 the team runtime drives a team leader's record through the same pieces.
@@ -110,9 +110,10 @@ def run_agent(
     share with the team run while their records store none of it.
     The returned stream yields the loop's events and finally ``RunFinished`` with the ``COMPLETED`` or ``PAUSED``
     record, after attempting its terminal save. A failed save preserves a completed answer but fails a pause closed.
-    Cancellation or stream closure during the loop stores a ``CANCELLED`` record and propagates; any other loop
-    exception stores an ``ERROR`` record, yields it as ``RunFinished``, then re-raises. The ``ERROR`` record's
-    ``content`` keeps what the model wrote, and its ``error`` holds the exception's text with credentials redacted.
+    Cancellation or stream closure during the loop stores a ``CANCELLED`` record and propagates; so does a stop
+    during the save of an unpublished pause. Any other loop exception stores an ``ERROR`` record, yields it as
+    ``RunFinished``, then re-raises. The ``ERROR`` record's ``content`` keeps what the model wrote, and its ``error``
+    holds the exception's text with credentials redacted.
     """
     record = RunRecord(
         **started_run_fields(ctx, spec.model, metadata=metadata),
@@ -380,17 +381,10 @@ async def drive_run[R: AnyRunRecord](
         _end(record, messages, started, RunStatus.paused if paused else RunStatus.completed)
         if persist is not None:
             try:
-                await persist(record)
-            except Exception as error:
-                record.persist_failed = True
-                if paused:
-                    logger.exception("paused_run_persist_failed", run_id=record.run_id, session_id=record.session_id)
-                    record.status = RunStatus.error
-                    record.error = redact_sensitive_text(failure_text(error))
-                    _clear_paused_tools(record)
-                    yield RunFinished(record)
-                    raise
-                logger.exception("completed_run_persist_failed", run_id=record.run_id, session_id=record.session_id)
+                await _persist_ending(record, messages, started, persist)
+            except Exception:
+                yield RunFinished(record)
+                raise
         # Reported before the toolkits close, so a consumer handles the finished run before a slow close, such as a
         # stdio MCP server's exit, begins; one that reads the end of the stream, such as a delegation's, still waits
         # through it.
@@ -412,6 +406,32 @@ def _bind_run_tools(
             run_closes.push_async_callback(bound.close)
         bound_functions[name] = replace(function, middleware=(*function.middleware, bound.middleware))
     return bound_functions
+
+
+async def _persist_ending[R: AnyRunRecord](
+    record: R,
+    messages: Sequence[Message],
+    started: float,
+    persist: Persist[R],
+) -> None:
+    """Save a run's ending; preserve completed output, but never expose an unusable pause."""
+    paused = record.status is RunStatus.paused
+    try:
+        await persist(record)
+    except (asyncio.CancelledError, GeneratorExit):
+        if paused:
+            # The lane may have committed this pause before raising, but no consumer registered its wait.
+            await _store_interrupted(record, messages, started, persist, error=None)
+        raise
+    except Exception as error:
+        record.persist_failed = True
+        if paused:
+            logger.exception("paused_run_persist_failed", run_id=record.run_id, session_id=record.session_id)
+            record.status = RunStatus.error
+            record.error = redact_sensitive_text(failure_text(error))
+            _clear_paused_tools(record)
+            raise
+        logger.exception("completed_run_persist_failed", run_id=record.run_id, session_id=record.session_id)
 
 
 async def _store_interrupted[R: AnyRunRecord](

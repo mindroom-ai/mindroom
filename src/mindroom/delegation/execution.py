@@ -744,6 +744,28 @@ def _finalize_managed_delegation_output(
     return text if isinstance(finalized, str) else json.dumps(finalized)
 
 
+async def _finalize_workflow_delegation_output(
+    child: DelegationChild,
+    request: ToolOutputFileRequest,
+    text: str,
+    raw_output: str | None,
+    *,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> tuple[DelegationTerminalStatus, str]:
+    """Redirect a completed workflow child's raw answer, leaving its receipt out of the file."""
+    if raw_output is None:
+        record = await read_child_run(child, config, runtime_paths)
+        if record is None:
+            return "completed", text
+        raw_output = record.handover_content or ""
+    formatted = finalize_tool_output_file(request, raw_output)
+    receipt = formatted.get("mindroom_tool_output") if isinstance(formatted, dict) else None
+    if isinstance(receipt, dict) and receipt.get("status") == "error":
+        return "failed", str(receipt.get("error") or json.dumps(formatted))
+    return "completed", formatted if isinstance(formatted, str) else json.dumps(formatted)
+
+
 def _resolve_delegation_requirement(
     requirement: RunRequirement,
     result: str,
@@ -931,7 +953,7 @@ async def _run_job_child(  # noqa: C901
         return status, _child_result_text(child, receipt), raw_output
 
 
-def delegation_call_job(  # noqa: C901
+def delegation_call_job(
     child: DelegationChild,
     *,
     job_id: str,
@@ -1019,19 +1041,17 @@ def delegation_call_job(  # noqa: C901
                 runtime.retained_job(job_id),
                 failed=status != "completed",
             )
+        elif status == "completed" and output_request is not None:
+            status, result = await _finalize_workflow_delegation_output(
+                child,
+                output_request,
+                text,
+                raw_output,
+                config=config,
+                runtime_paths=runtime_paths,
+            )
         else:
             result = text
-            if status == "completed" and output_request is not None:
-                if raw_output is None and (record := await read_child_run(child, config, runtime_paths)) is not None:
-                    raw_output = record.handover_content or ""
-                if raw_output is not None:
-                    formatted = finalize_tool_output_file(output_request, raw_output)
-                    receipt = formatted.get("mindroom_tool_output") if isinstance(formatted, dict) else None
-                    if isinstance(receipt, dict) and receipt.get("status") == "error":
-                        status = "failed"
-                        result = str(receipt.get("error") or json.dumps(formatted))
-                    else:
-                        result = formatted if isinstance(formatted, str) else json.dumps(formatted)
         await after_delegation(hook_state, config=config, runtime_paths=runtime_paths, result=result)
         return delegation_outcome(status, result)
 

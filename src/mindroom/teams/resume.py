@@ -575,9 +575,12 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             raise pause_without_approval_error(continued, entity_label="team")
         if show_tool_calls:
             tool_trace_collector.extend(presentation.tool_trace)
-        # Each member run of this team run is a stored row of it, the resume's updated in place; read only when needed.
-        member_runs = (row for row in storage.session.runs if row.parent_run_id == run_id)
-        quiet_answer = settle_quiet_team_answer(presentation, continued, member_runs) if quiet else None
+        quiet_answer = None
+        if quiet:
+            # Live outcomes take precedence over stale rows and include members whose runs never made it to storage.
+            member_runs = {row.run_id: row for row in storage.session.runs if row.parent_run_id == run_id}
+            member_runs.update((member.run_id, member) for member in continued.ended_member_runs)
+            quiet_answer = settle_quiet_team_answer(presentation, continued, member_runs.values())
         # The document already holds what each run wrote before the pause and handed over since, the leader's included,
         # so one that stays empty, every run's text blank, shows the no-reply note, as a new team turn's does.
         response_text = (

@@ -46,7 +46,7 @@ from tests.conftest import seed_session
 from tests.delegation_helpers import replay_run_metadata
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.history_helpers import _completed_team_run, _team_session
-from tests.scripted_agent_helpers import ProcessCrash, crash_after_first_terminal_store
+from tests.scripted_agent_helpers import ProcessCrash, crash_after_first_terminal_store, lock_completed_run_save
 from tests.team_turn_helpers import (
     EVENT_ID,
     PROBE_TOOL,
@@ -745,6 +745,45 @@ async def test_a_quiet_team_resume_reads_only_its_own_member_runs(
 
     assert isinstance(result, CompletedApprovalRun)
     assert result.response_text == final
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh_member_run", [False, True], ids=["resumed-member", "new-member-run"])
+async def test_a_quiet_team_resume_reports_an_unsaved_live_finding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fresh_member_run: bool,
+) -> None:
+    team = _team(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("call-team", "general", "Check")],
+        general=[calls(tool_call("touch", "call-touch", label="dangerous"))],
+    )
+    team.config.background_tool_jobs.enabled = False
+    team.config.tool_approval = ToolApprovalConfig(rules=[ApprovalRuleConfig(match="touch", action="require_approval")])
+    with pytest.raises(ResponsePausedForApproval) as raised:
+        await team.stream(ctx=team.ctx(allow_no_report_response=True), show_tool_calls=False)
+
+    finding = "Queue depth is elevated."
+    report_nothing = answer(SILENT_SCHEDULE_NO_REPLY_TOKEN)
+    leader = [delegate("follow-up", "general", "Check again"), report_nothing] if fresh_member_run else [report_nothing]
+    member = [report_nothing, answer(finding)] if fresh_member_run else [answer(finding)]
+    team.models.update(default=ScriptedModel(leader), **{"general-model": ScriptedModel(member)})
+    lock_completed_run_save(monkeypatch, "general")
+
+    result = await team.resume(
+        raised.value.paused,
+        approved=True,
+        approvals=(member_approval("call-touch", "dangerous", agent="general"),),
+        quiet=True,
+    )
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert finding in result.response_text
+    assert SILENT_SCHEDULE_NO_REPLY_TOKEN not in result.response_text
+    _, [stored_member] = team.stored_runs()
+    assert stored_member.status is RunStatus.paused
 
 
 @pytest.mark.asyncio

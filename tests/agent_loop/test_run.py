@@ -503,34 +503,38 @@ async def test_closing_the_run_while_handling_an_event_stores_a_cancelled_record
     }
 
 
-@pytest.mark.asyncio
-async def test_a_stop_while_the_paused_record_is_being_saved_does_not_attempt_another_save() -> None:
-    model = ScriptedModel([calls(tool_call("add", "c1", a=6, b=7), metrics=usage(1, 1))])
+async def _stop_during_terminal_save(model: ScriptedModel, status: RunStatus) -> list[dict[str, Any]]:
     saved: list[dict[str, Any]] = []
-    task: asyncio.Task[None] | None = None
 
     async def persist(record: RunRecord) -> None:
         saved.append(record.to_dict())
-        if record.status is RunStatus.paused:
+        if record.status is status:
+            task = asyncio.current_task()
             assert task is not None
             task.cancel()
             await asyncio.sleep(0)
 
-    async def consume() -> None:
-        async for _ in run_agent(
-            spec(model, gated(add)),
-            _prompt(),
-            ctx=context(),
-            persist=persist,
-            request_template=EMPTY_REQUEST,
-        ):
-            pass
-
-    task = asyncio.create_task(consume())
+    agent = spec(model, gated(add))
+    events = run_agent(agent, _prompt(), ctx=context(), persist=persist, request_template=EMPTY_REQUEST)
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await asyncio.create_task(collect(events))
+    return saved
 
-    assert [record["status"] for record in saved] == ["PAUSED"]
+
+@pytest.mark.asyncio
+async def test_a_stop_while_the_paused_record_is_being_saved_stores_cancelled() -> None:
+    model = ScriptedModel([calls(tool_call("add", "c1", a=6, b=7), metrics=usage(1, 1))])
+    saved = await _stop_during_terminal_save(model, RunStatus.paused)
+
+    assert [record["status"] for record in saved] == ["PAUSED", "CANCELLED"]
+    assert not RunRecord.from_dict(saved[-1]).requirements
+
+
+@pytest.mark.asyncio
+async def test_a_stop_while_the_completed_record_is_being_saved_does_not_rewrite_it() -> None:
+    [record] = await _stop_during_terminal_save(ScriptedModel([answer("Done.")]), RunStatus.completed)
+
+    assert (record["status"], record["content"]) == ("COMPLETED", "Done.")
 
 
 @pytest.mark.asyncio

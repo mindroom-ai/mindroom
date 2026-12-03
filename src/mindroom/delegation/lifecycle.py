@@ -398,10 +398,11 @@ async def finish_child_turn(
         await finish_child_record(child, config=config, runtime_paths=runtime_paths) if child.record_locator else ""
     )
     if persist_failed and child.status == "completed":
-        receipt += (
-            "\n\nNote: This child's final turn could not be saved to session history; "
+        note = (
+            "Note: This child's final turn could not be saved to session history; "
             "follow-ups with continue_subagent may not include this turn."
         )
+        return f"{receipt}\n\n{note}" if receipt else note
     return receipt
 
 

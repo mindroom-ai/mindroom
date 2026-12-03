@@ -12,6 +12,7 @@ usage in ``metrics``; ``team_usage`` adds the member runs' usage once.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
@@ -436,6 +437,16 @@ class _MemberRuns:
         return next(run for run in self.record.ended_member_runs if run.run_id == run_id)
 
 
+async def _persist_leader(team_record: TeamRunRecord, *, persist: Persist[AnyRunRecord]) -> None:
+    if team_record.status is RunStatus.paused:
+        # Reloading a team pause reads every paused member row. Flush any unsaved outcomes before publishing it.
+        for member in team_record.ended_member_runs:
+            if member.persist_failed:
+                await persist(member)
+                member.persist_failed = False
+    await persist(team_record)
+
+
 async def _drive_team(
     spec: TeamSpec,
     record: TeamRunRecord,
@@ -502,7 +513,7 @@ async def _drive_team(
             messages,
             ctx=ctx,
             hooks=leader_hooks,
-            persist=persist,
+            persist=partial(_persist_leader, persist=persist),
             template=template,
             entry=None if entry is None else lambda: entry(members),
             resumed=resumed,
