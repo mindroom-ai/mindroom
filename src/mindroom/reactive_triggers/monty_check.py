@@ -49,10 +49,11 @@ def tool(*args, **kwargs):
 _CHECK_FEED = """\
 state._active = True
 _result = check()
+_encoded_state = _encode_json(state.snapshot(), "state", _MAX_STATE_BYTES)
 {
     "result": _encode_json(_result, "result", _MAX_RESULT_BYTES),
-    "state": _encode_json(state.snapshot(), "state", _MAX_STATE_BYTES),
-    "state_changed": state.changed is True,
+    "state": _encoded_state,
+    "state_changed": state.has_changed(),
 }
 """
 
