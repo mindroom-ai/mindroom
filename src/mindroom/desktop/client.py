@@ -106,9 +106,7 @@ class DeviceCapabilities:
     max_settle_ms: int | None = None
     unsupported_parameters: frozenset[str] = frozenset()
     version: str | None = None
-    recorded_at: float | None = None
-    parallel_explicit_targets: bool = False
-    parallel_recorded_at: float | None = None
+    recorded_at: float = 0.0
 
 
 class DeviceCapabilitiesCache:
@@ -131,47 +129,24 @@ class DeviceCapabilitiesCache:
         entry = self._entries.get(target)
         if entry is None:
             return None
-        now = self._clock()
-        if self._expired(entry.recorded_at, now):
-            entry = DeviceCapabilities(
-                parallel_explicit_targets=entry.parallel_explicit_targets,
-                parallel_recorded_at=entry.parallel_recorded_at,
-            )
-        if self._expired(entry.parallel_recorded_at, now):
-            entry = replace(entry, parallel_explicit_targets=False, parallel_recorded_at=None)
-        if entry.recorded_at is None and entry.parallel_recorded_at is None:
+        if self._clock() - entry.recorded_at > self._ttl_seconds:
             self._entries.pop(target, None)
             return None
-        self._entries[target] = entry
         self._entries.move_to_end(target)
         return entry
 
-    def _expired(self, stamp: float | None, now: float) -> bool:
-        return stamp is None or now - stamp > self._ttl_seconds
-
     def set(self, target: PinnedMatrixDevice, capabilities: DeviceCapabilities) -> DeviceCapabilities:
-        """Store native capabilities with a fresh native timestamp."""
-        return self._store(target, replace(capabilities, recorded_at=self._clock()))
-
-    def record_browser_parallel(self, target: PinnedMatrixDevice, parallel: bool) -> None:
-        """Record a browser observation without making any native observation fresher."""
-        existing = self.get(target) or DeviceCapabilities()
-        self._store(target, replace(existing, parallel_explicit_targets=parallel, parallel_recorded_at=self._clock()))
-
-    def _store(self, target: PinnedMatrixDevice, entry: DeviceCapabilities) -> DeviceCapabilities:
+        """Store ``capabilities`` for ``target`` with a fresh timestamp, evicting oldest on overflow."""
         now = self._clock()
+        stamped = replace(capabilities, recorded_at=now)
         if target not in self._entries:
-            for key in [
-                k
-                for k, v in self._entries.items()
-                if self._expired(v.recorded_at, now) and self._expired(v.parallel_recorded_at, now)
-            ]:
+            for key in [k for k, v in self._entries.items() if now - v.recorded_at > self._ttl_seconds]:
                 self._entries.pop(key, None)
             while len(self._entries) >= self._max_entries:
                 self._entries.popitem(last=False)
-        self._entries[target] = entry
+        self._entries[target] = stamped
         self._entries.move_to_end(target)
-        return entry
+        return stamped
 
     def update_from_status(
         self,
@@ -181,15 +156,10 @@ class DeviceCapabilitiesCache:
         """Parse and cache helper capabilities from a successful ``status`` reply."""
         bridge = status_result.get("bridge")
         if not isinstance(bridge, dict):
-            existing = self.get(target)
-            if existing is not None and existing.parallel_explicit_targets:
-                self.record_browser_parallel(target, False)
             return None
         raw_modes = bridge.get("observation_modes")
         raw_settle = bridge.get("max_settle_ms")
         raw_version = bridge.get("version")
-        browser = bridge.get("browser")
-        parallel = isinstance(browser, dict) and browser.get(PARALLEL_EXPLICIT_TARGETS) is True
         return self.set(
             target,
             DeviceCapabilities(
@@ -204,8 +174,6 @@ class DeviceCapabilitiesCache:
                     else 0
                 ),
                 version=raw_version if isinstance(raw_version, str) and raw_version else None,
-                parallel_explicit_targets=parallel,
-                parallel_recorded_at=self._clock() if parallel else None,
             ),
         )
 
@@ -239,8 +207,6 @@ class DeviceCapabilitiesCache:
                     prev_unsupported if unsupported_parameters is None else prev_unsupported | unsupported_parameters
                 ),
                 version=existing.version if existing is not None else None,
-                parallel_explicit_targets=existing is not None and existing.parallel_explicit_targets,
-                parallel_recorded_at=existing.parallel_recorded_at if existing is not None else None,
             ),
         )
 
@@ -279,6 +245,7 @@ class DesktopResponseRouter:
         self._pending: dict[str, _PendingDesktopResponse] = {}
         self._send_locks: dict[PinnedMatrixDevice, asyncio.Lock] = {}
         self.capabilities = DeviceCapabilitiesCache()
+        self._browser_parallel: OrderedDict[PinnedMatrixDevice, float] = OrderedDict()
         self._browser_stable: OrderedDict[_BrowserCaller, tuple[bool, float]] = OrderedDict()
         self._browser_probes: weakref.WeakValueDictionary[_BrowserCaller, asyncio.Lock] = weakref.WeakValueDictionary()
         client.add_to_device_callback(self.on_to_device_event, AuthenticatedToDeviceEvent)
@@ -300,29 +267,28 @@ class DesktopResponseRouter:
         self._browser_stable.move_to_end(key)
         return stable
 
-    def _learn_browser_reply(
+    def _learn_capabilities(
         self,
         target: PinnedMatrixDevice,
         command: DesktopCommand,
         response: DesktopResponse,
     ) -> None:
+        if response.ok and response.result.get("action_outcome") == "unknown":
+            return  # A journal receipt is not a capability observation.
+        if command.action == "status" and response.ok:
+            self.capabilities.update_from_status(target, response.result)
+            bridge = response.result.get("bridge")
+            self._record_browser_parallel(target, bridge.get("browser") if isinstance(bridge, dict) else None)
+            return
+        if command.action not in DESKTOP_BROWSER_ACTIONS:
+            return
         key = (target, (command.requester_id, command.agent_name))
         if not response.ok:
             if "stable page identity is unavailable" in (response.error or ""):
                 self._browser_stable.pop(key, None)
             return
         action = command.parameters.get("browser_action")
-        if (
-            action != "stop"
-            and response.result.get("action_outcome") == "unknown"
-            and (PARALLEL_EXPLICIT_TARGETS not in response.result)
-        ):
-            return  # A journal receipt is not a capability observation.
-        previous = self.capabilities.get(target) or DeviceCapabilities()
-        parallel = action != "stop" and response.result.get(PARALLEL_EXPLICIT_TARGETS) is True
-        self.capabilities.record_browser_parallel(target, parallel)
-        if action == "stop" or (previous.parallel_explicit_targets and not parallel):
-            self._forget_browser_stability(target)
+        self._record_browser_parallel(target, response.result, stopped=action == "stop")
         if action == "stop":
             return
         stable = response.result.get("stable_targeting")
@@ -335,19 +301,25 @@ class DesktopResponseRouter:
         if len(self._browser_stable) > _MAX_CACHED_CAPABILITY_DEVICES:
             self._browser_stable.popitem(last=False)
 
-    def _learn_desktop_status(self, target: PinnedMatrixDevice, response: DesktopResponse) -> None:
-        previous = self.capabilities.get(target)
-        current = self.capabilities.update_from_status(target, response.result)
-        if (
-            previous is not None
-            and previous.parallel_explicit_targets
-            and (current is None or not current.parallel_explicit_targets)
-        ):
-            self._forget_browser_stability(target)
+    def _record_browser_parallel(
+        self,
+        target: PinnedMatrixDevice,
+        browser: object,
+        *,
+        stopped: bool = False,
+    ) -> None:
+        if not stopped and isinstance(browser, dict) and browser.get(PARALLEL_EXPLICIT_TARGETS) is True:
+            self._browser_parallel[target] = time.monotonic() + _DEFAULT_CAPABILITY_TTL_SECONDS
+            self._browser_parallel.move_to_end(target)
+            if len(self._browser_parallel) > _MAX_CACHED_CAPABILITY_DEVICES:
+                self._browser_parallel.popitem(last=False)
+        elif self._browser_parallel.pop(target, None) is not None or stopped:
+            for key in [key for key in self._browser_stable if key[0] == target]:
+                del self._browser_stable[key]
 
-    def _forget_browser_stability(self, target: PinnedMatrixDevice) -> None:
-        for key in [key for key in self._browser_stable if key[0] == target]:
-            del self._browser_stable[key]
+    def _parallel_browser_enabled(self, target: PinnedMatrixDevice) -> bool:
+        expires_at = self._browser_parallel.get(target)
+        return expires_at is not None and time.monotonic() <= expires_at
 
     async def request(
         self,
@@ -367,8 +339,7 @@ class DesktopResponseRouter:
             raise DesktopRequestError(msg)
         handle = _command_handle(command)
         browser_target = parallel_browser_target(command)
-        caps = self.capabilities.get(target)
-        parallel = caps is not None and caps.parallel_explicit_targets
+        parallel = self._parallel_browser_enabled(target)
         if any(
             entry.target == target and entry.conflicts(command.action, handle, browser_target, parallel=parallel)
             for entry in self._pending.values()
@@ -401,10 +372,7 @@ class DesktopResponseRouter:
                             content=command.to_content(),
                         )
                     response = await future
-                    if command.action == "status" and response.ok:
-                        self._learn_desktop_status(target, response)
-                    elif command.action in DESKTOP_BROWSER_ACTIONS:
-                        self._learn_browser_reply(target, command, response)
+                    self._learn_capabilities(target, command, response)
                     return response
             except TimeoutError as exc:
                 msg = _timeout_message(command, timeout_seconds=timeout_seconds)

@@ -1266,6 +1266,48 @@ async def test_guarded_gesture_limits(  # noqa: PLR0915
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "already_dispatched", "expected_prefix", "expected_type"),
+    [
+        (pc.BrowserActionNotSentError("gesture not sent"), False, True, PlaywrightBrowserError),
+        (pc.BrowserActionNotSentError("gesture not sent"), True, True, PlaywrightBrowserError),
+        (pc.BrowserActionNotSentError("No click was sent. missing target"), True, True, PlaywrightBrowserError),
+        (RuntimeError("driver failure"), False, False, PlaywrightBrowserError),
+        (RuntimeError("driver failure"), True, False, PlaywrightActionOutcomeUnknownError),
+    ],
+)
+async def test_dry_click_wording_requires_proof_of_no_input(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    error: Exception,
+    expected_type: type[PlaywrightBrowserError],
+    *,
+    already_dispatched: bool,
+    expected_prefix: bool,
+) -> None:
+    """Dry clicks get one explicit prefix, not a claim of safety for ordinary driver errors."""
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", _FakePlaywrightManager)
+    monkeypatch.setattr(pc, "execute_act", AsyncMock(side_effect=error))
+    provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    try:
+        target_id = (await provider.execute("start", {})).payload["tabs"][0]["targetId"]
+        token = BROWSER_INPUT_GUARD.set(
+            BrowserInputGuard(lambda: None, lambda: False, lambda _: None, dispatches=int(already_dispatched)),
+        )
+        try:
+            with pytest.raises(expected_type) as caught:
+                await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": "#target"}})
+        finally:
+            BROWSER_INPUT_GUARD.reset(token)
+        assert type(caught.value) is expected_type
+        detail = str(caught.value)
+        assert detail.startswith("No click was sent. ") is expected_prefix
+        assert detail.count("No click was sent. ") == int(expected_prefix)
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("handoff", ["cancel", "locator-denied", "cdp-denied", "locator-uncertain", "cdp-uncertain"])
 async def test_guarded_upload_quota_tracks_file_handoff(  # noqa: C901, PLR0915 - exercise all handoff outcomes together
     monkeypatch: pytest.MonkeyPatch,

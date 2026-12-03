@@ -360,6 +360,7 @@ class DesktopBridge:
     _control_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _user_interrupted_event: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     _interrupted_controllers: dict[str, set[_ControlDomain]] = field(default_factory=dict, init=False, repr=False)
+    _retired_interruptions: set[str] = field(default_factory=set, init=False, repr=False)
     _escape_pending: bool = field(default=False, init=False, repr=False)
     _active_controls: dict[_ActiveControl, str] = field(
         default_factory=dict,
@@ -718,6 +719,8 @@ class DesktopBridge:
             with self._control_lock:
                 if self._in_flight.get(in_flight_key) is command:
                     del self._in_flight[in_flight_key]
+                if controller_key in self._retired_interruptions and self._clear_interruption(controller_key):
+                    self._retired_interruptions.remove(controller_key)
 
     async def deliver_pending(self) -> bool:
         """Retry exact recorded results without running desktop work again."""
@@ -961,7 +964,9 @@ class DesktopBridge:
         with self._interruption_boundary():
             for key in invalidated_keys:
                 self._control_grants.pop(key, None)
-                self._clear_interruption(key)
+                if not self._clear_interruption(key):
+                    # Keep the old pairing's Esc fence until its interrupted work has settled.
+                    self._retired_interruptions.add(key)
         if self.shell is not None:
             for key in invalidated_keys:
                 self.shell.revoke(controller_key=key)

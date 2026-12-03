@@ -866,6 +866,10 @@ async def _dispatch_cdp_mouse_click(
 ) -> None:
     """Dispatch trusted CDP mouse click events directly on a target session (bypassing stale OOPIF compositor state)."""
     refuse_split_pointer_gesture("direct pointer clicks in a separate-process iframe")
+
+    async def send(params: dict[str, Any]) -> None:
+        await asyncio.wait_for(cdp.send("Input.dispatchMouseEvent", params), timeout=CDP_ACTION_TIMEOUT_SECONDS)
+
     mod_mask = _cdp_modifiers_mask(modifiers)
     btn_mask = _CDP_MOUSE_BUTTONS[button]
     move_params = {"type": "mouseMoved", "x": x, "y": y, "modifiers": mod_mask}
@@ -875,12 +879,12 @@ async def _dispatch_cdp_mouse_click(
         if count == 1:
             # Pipeline mouseMoved + first mousePressed so hidden-tab OOPIFs flush the move immediately instead of hitting Chromium's 5s ack timeout.
             await asyncio.gather(
-                _cdp_send(cdp, "Input.dispatchMouseEvent", move_params),
-                _cdp_send(cdp, "Input.dispatchMouseEvent", press_params),
+                send(move_params),
+                send(press_params),
             )
         else:
-            await _cdp_send(cdp, "Input.dispatchMouseEvent", press_params)
-        await _cdp_send(cdp, "Input.dispatchMouseEvent", {"type": "mouseReleased", "buttons": 0, **base})
+            await send(press_params)
+        await send({"type": "mouseReleased", "buttons": 0, **base})
 
 
 async def _dispatch_cdp_mouse_hover(cdp: CDPSession, x: float, y: float) -> None:
@@ -1182,19 +1186,13 @@ async def cdp_set_input_files(
     staged_paths: list[str],
     *,
     warm_cdp: WarmCDPSession | None = None,
-    on_handoff: Callable[[], None] | None = None,
 ) -> None:
     """Attach files to a CDP-addressed ``<input type=file>`` element without auto-retrying side effects."""
     assert target.backend_dom_node_id is not None
     backend_node_id = target.backend_dom_node_id
 
     async def set_files(cdp: CDPSession, _: Frame | None) -> None:
-        async def send() -> dict[str, Any]:
-            if on_handoff is not None:
-                on_handoff()
-            return await cdp.send("DOM.setFileInputFiles", {"files": staged_paths, "backendNodeId": backend_node_id})
-
-        await asyncio.wait_for(dispatch_browser_input(send), timeout=CDP_ACTION_TIMEOUT_SECONDS)
+        await _cdp_send(cdp, "DOM.setFileInputFiles", {"files": staged_paths, "backendNodeId": backend_node_id})
 
     await _run_with_target_cdp(page, target, warm_cdp, set_files, retry_on_detach=False)
 
@@ -1328,10 +1326,10 @@ async def dispatch_drag(
     ex, ey = await _target_center(page, end, warm_cdp=warm_cdp)
     pressed = False
     try:
-        await dispatch_browser_input(page.mouse.move, sx, sy)
-        await dispatch_browser_input(page.mouse.down)
+        await page.mouse.move(sx, sy)
+        await page.mouse.down()
         pressed = True
-        await dispatch_browser_input(page.mouse.move, ex, ey, steps=5)
+        await page.mouse.move(ex, ey, steps=5)
         await page.mouse.up()
         pressed = False
     finally:

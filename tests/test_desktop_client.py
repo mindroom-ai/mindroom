@@ -6,6 +6,7 @@ import asyncio
 import gc
 import weakref
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -97,7 +98,7 @@ async def test_router_allows_same_tab_reads_but_keeps_same_tab_input_and_global_
     router = DesktopResponseRouter(client)
     entered = asyncio.Event()
     monkeypatch.setattr("mindroom.desktop.client.authenticated_sender_matches", lambda *_args: True)
-    router.capabilities.record_browser_parallel(TARGET, True)
+    router._record_browser_parallel(TARGET, {"parallel_explicit_targets": True})
 
     async def send(_client: object, _target: object, *, event_type: str, content: dict[str, object]) -> None:
         del event_type
@@ -179,18 +180,14 @@ async def test_authoritative_rollback_restores_legacy_browser_admission(
         )
 
     await router.request(TARGET, browser("modern", "tabs"), timeout_seconds=1)
-    caps = router.capabilities.get(TARGET)
-    assert caps is not None
-    assert caps.parallel_explicit_targets
+    assert router._parallel_browser_enabled(TARGET)
     command = {
         "legacy_browser": browser("legacy", "tabs"),
         "legacy_desktop": _command(request_id="legacy"),
         "stopped": browser("stop", "stop"),
     }[answer]
     await router.request(TARGET, command, timeout_seconds=1)
-    caps = router.capabilities.get(TARGET)
-    assert caps is not None
-    assert not caps.parallel_explicit_targets
+    assert not router._parallel_browser_enabled(TARGET)
     assert router.browser_stable_targeting(TARGET, (command.requester_id, command.agent_name)) is None
 
     async with asyncio.timeout(3), asyncio.TaskGroup() as group:
@@ -715,31 +712,32 @@ def test_capabilities_cache_ttl_lru_status_parsing_and_unsupported_merging() -> 
     assert cache.get(d3) is None
 
 
-def test_browser_and_native_capability_evidence_age_independently() -> None:
+def test_browser_and_native_capability_evidence_age_independently(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fresh browser evidence must not keep native downgrades alive, and vice versa."""
     now = 0.0
     client = FakeClient()
     router = DesktopResponseRouter(client)
-    router.capabilities = cache = DeviceCapabilitiesCache(ttl_seconds=10.0, clock=lambda: now)
+    monkeypatch.setattr("mindroom.desktop.client.time", SimpleNamespace(monotonic=lambda: now))
+    router.capabilities = cache = DeviceCapabilitiesCache(clock=lambda: now)
     cache.record_unsupported(TARGET, max_settle_ms=0, unsupported_parameters=frozenset({"include_bounds"}))
     now = 8.0
     command = replace(_command(action="browser_observe"), parameters={"browser_action": "tabs"})
-    response = DesktopResponse(command.request_id, command.session_id, True, result={"parallel_explicit_targets": True})
-    router._learn_browser_reply(TARGET, command, response)
-    now = 11.0
-    caps = cache.get(TARGET)
-    assert caps is not None
-    assert caps.parallel_explicit_targets
-    assert caps.max_settle_ms is None
-    assert not caps.unsupported_parameters
-    cache.record_unsupported(TARGET, max_settle_ms=5)
-    router._learn_browser_reply(TARGET, command, replace(response, result={"action_outcome": "unknown"}))
-    assert cache.get(TARGET) == replace(caps, max_settle_ms=5, recorded_at=now)
-    now = 19.0
-    caps = cache.get(TARGET)
-    assert caps is not None
-    assert not caps.parallel_explicit_targets
-    assert caps.max_settle_ms == 5
+    scope = (command.requester_id, command.agent_name)
+    result = {"parallel_explicit_targets": True, "stable_targeting": True}
+    response = DesktopResponse(command.request_id, command.session_id, True, result=result)
+    router._learn_capabilities(TARGET, command, response)
+    now = 301.0
+    assert cache.get(TARGET) is None
+    assert router._parallel_browser_enabled(TARGET)
+    assert router.browser_stable_targeting(TARGET, scope) is True
+    assert router.browser_stable_targeting(TARGET, (scope[0], "other-agent")) is None
+    native = cache.record_unsupported(TARGET, max_settle_ms=5)
+    router._learn_capabilities(TARGET, command, replace(response, result={"action_outcome": "unknown"}))
+    router._learn_capabilities(TARGET, command, replace(response, result={**result, "action_outcome": "unknown"}))
+    now = 309.0
+    assert cache.get(TARGET) == native
+    assert not router._parallel_browser_enabled(TARGET)
+    assert router.browser_stable_targeting(TARGET, scope) is None
 
 
 @pytest.mark.asyncio
@@ -795,12 +793,14 @@ async def test_router_refreshes_device_capabilities_on_status_response(monkeypat
                         "observation_modes": ["tree", "screenshot", "both", "none"],
                         "max_settle_ms": 2000,
                         "durable_commands": True,
+                        "browser": {"parallel_explicit_targets": True},
                     },
                 },
             ),
         ),
     )
     await t2
+    assert router._parallel_browser_enabled(TARGET)
     upgraded = router.capabilities.get(TARGET)
     assert upgraded is not None
     assert (upgraded.observation_modes, upgraded.max_settle_ms, upgraded.version) == (

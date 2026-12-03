@@ -25,12 +25,7 @@ from mindroom.browser.browser_snapshot_models import (
 from mindroom.browser.browser_state_diff import SnapshotBaseline, compute_snapshot_diff
 from mindroom.browser.cdp_session import WarmCDPSession
 from mindroom.browser.cdp_targeting import ResolvedRef, cdp_screenshot, cdp_set_input_files
-from mindroom.browser.input_authority import (
-    BROWSER_INPUT_GUARD,
-    check_browser_input,
-    dispatch_browser_input,
-    mark_browser_dispatch,
-)
+from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, check_browser_input, dispatch_browser_input
 
 if TYPE_CHECKING:
     import weakref
@@ -855,16 +850,12 @@ async def attach_staged_upload(
     target: ResolvedRef | None = None,
 ) -> None:
     """Attach staged files; keep guarded staging only if the file-setting call might have run."""
-    retain = BROWSER_INPUT_GUARD.get() is None  # Preserve server browser staging behavior.
-
-    def on_handoff() -> None:
-        nonlocal retain
-        retain = True
-
+    guard = BROWSER_INPUT_GUARD.get()
+    before_dispatches = guard.dispatches if guard is not None else 0
     try:
         _require_no_active_dialog(tab, "upload files")
         if target is not None and target.needs_cdp_targeting:
-            await cdp_set_input_files(tab.page, target, staged_paths, warm_cdp=tab.cdp_session, on_handoff=on_handoff)
+            await cdp_set_input_files(tab.page, target, staged_paths, warm_cdp=tab.cdp_session)
         else:
             resolved_selector = target.selector if target is not None else selector
             if not resolved_selector:
@@ -872,15 +863,13 @@ async def attach_staged_upload(
                 msg = f"ref {ref_label!r} is not targetable (missing DOM node and CSS selector)"
                 raise ValueError(msg)
             set_files = tab.page.locator(resolved_selector).first.set_input_files
-            mark_browser_dispatch()
-            on_handoff()
-            await set_files(staged_paths, timeout=timeout_ms or DEFAULT_TIMEOUT_MS)
+            await dispatch_browser_input(set_files, staged_paths, timeout=timeout_ms or DEFAULT_TIMEOUT_MS)
     finally:
-        if not retain or is_closing() or tab.page.is_closed():
-            staging.cleanup()
-        else:
+        if (guard is None or guard.dispatches != before_dispatches) and not is_closing() and not tab.page.is_closed():
             tab.upload_staging.append(staging)
             tab.upload_staged_bytes += staged_bytes
+        else:
+            staging.cleanup()
 
 
 __all__ = [

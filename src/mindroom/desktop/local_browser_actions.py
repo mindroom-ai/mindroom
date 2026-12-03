@@ -579,11 +579,14 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
         if requested_kind == "batch" and ref_error is not None:
             _hide_failed_batch_snapshot(tab, ref_error.snapshot_obs)
         not_sent = isinstance(ref_error.__cause__ if ref_error else cause, pc.BrowserActionNotSentError)
-        if isinstance(exc, PlaywrightActionOutcomeUnknownError) and (
-            not_sent or requested_kind == "wait" or (ref_error is not None and ref_error.__cause__ is None)
+        dry_click = not_sent and requested_kind == "click"
+        if dry_click or (
+            isinstance(exc, PlaywrightActionOutcomeUnknownError)
+            and (not_sent or requested_kind == "wait" or (ref_error is not None and ref_error.__cause__ is None))
         ):
             detail = str(cause or exc) or str(exc)
-            detail = f"No click was sent. {detail}" if not_sent and requested_kind == "click" else detail
+            prefix = "No click was sent. "
+            detail = prefix + detail.removeprefix(prefix) if dry_click else detail
             raise PlaywrightBrowserError(truncate_result_text(detail, max_chars=MAX_RESULT_CHARS)) from (cause or exc)
         raise
 

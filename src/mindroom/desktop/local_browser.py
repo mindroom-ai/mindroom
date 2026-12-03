@@ -227,8 +227,12 @@ class LocalPlaywrightDesktopBrowser:
             )
         if action in {"status", "tabs"}:
             if not self.running and self._extension is not None and self._extension.should_auto_connect():
-                with suppress(PlaywrightBrowserError):
+                try:
                     await self.run_dispatched(action, self._ensure_started())
+                except PlaywrightBrowserError:
+                    # Unlike status, tabs must not report empty inventory when the connection failed.
+                    if action == "tabs":
+                        raise
             return await run_tab_state(self, action, include_tab_count=action == "status")
         if action == "stop":
             if self._extension is not None:

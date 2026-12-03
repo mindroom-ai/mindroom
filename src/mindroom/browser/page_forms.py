@@ -346,7 +346,7 @@ async def dispatch_mouse_click(
     held: list[str] = []
     try:
         for mod in modifiers:
-            await dispatch_browser_input(page.keyboard.down, mod)
+            await page.keyboard.down(mod)
             held.append(mod)
         await dispatch_browser_input(page.mouse.click, cx, cy, button=button, click_count=click_count)
     finally:
@@ -527,14 +527,14 @@ async def resilient_drag(page: Page, start_selector: str, end_selector: str) -> 
     refuse_split_pointer_gesture("selector drags in hidden tabs")
     pressed = False
     try:
-        await dispatch_browser_input(page.mouse.move, sx, sy)
-        await dispatch_browser_input(page.mouse.down)
+        await page.mouse.move(sx, sy)
+        await page.mouse.down()
         pressed = True
         end_probe = await _probe_pointer_target(end_locator, check_hidden_toggle=False, require_enabled=False)
         if end_probe is None:
             raise RuntimeError(missing_end)
         ex, ey = _extract_hidden_pointer_point(end_selector, end_probe)
-        await dispatch_browser_input(page.mouse.move, ex, ey, steps=5)
+        await page.mouse.move(ex, ey, steps=5)
         await page.mouse.up()
         pressed = False
     finally:

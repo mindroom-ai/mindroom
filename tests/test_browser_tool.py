@@ -43,6 +43,7 @@ from mindroom.custom_tools.browser import (
     _BrowserProfileState,
     _BrowserTabState,
     _clean_str,
+    _desktop_browser_failure,
     _goto,
     _persistent_launch_kwargs,
     _profile_dir,
@@ -1108,7 +1109,7 @@ def _mock_desktop_browser_request(monkeypatch: pytest.MonkeyPatch, request: Asyn
         timeout_seconds: float,
     ) -> DesktopResponse:
         response = await request(target, command, timeout_seconds=timeout_seconds)
-        router._learn_browser_reply(target, command, response)
+        router._learn_capabilities(target, command, response)
         return response
 
     monkeypatch.setattr(router, "request", request_and_learn)
@@ -1136,6 +1137,88 @@ def _desktop_browser(
         device_id="DESKTOP",
         device_ed25519="fingerprint",
     )
+
+
+@pytest.mark.parametrize(
+    ("case", "outcome", "progress", "detail"),
+    [
+        ("single", "unknown", False, "do not repeat the action automatically"),
+        ("batch", "unknown", False, "outcome is unknown"),
+        ("batch", "partial", True, "may already have taken effect"),
+        ("batch", "not_sent", True, "requested input was not sent"),
+        ("batch", None, True, "may already have taken effect"),
+        ("wire-error", None, False, "Check desktop access and browser status"),
+        ("escape", "not_sent", False, "Interrupted by Esc."),
+    ],
+)
+def test_desktop_browser_failure_reports_only_safe_recovery_details(
+    case: str,
+    outcome: str | None,
+    *,
+    progress: bool,
+    detail: str,
+) -> None:
+    """Failures never offer replay or expose helper diagnostics."""
+    is_batch = case != "single"
+    expected: dict[str, object] = {"action_outcome": outcome} if outcome is not None else {}
+    if progress:
+        completed = int(outcome == "partial")
+        expected.update(completedSteps=completed, totalSteps=3, failedStep={"index": completed, "kind": "click"})
+    if case == "escape":
+        expected.update(interrupted_by_user=True, requires_requery=True)
+    result: dict[str, object] = dict.fromkeys(("warning", "error", "steps", "snapshot", "targetId"), "private fixture")
+    result.update(expected, status="error" if case == "batch" else "ok", kind="batch" if is_batch else "start")
+    if progress:
+        result["failedStep"] = {"index": completed, "kind": "click", "error": "private fixture"}
+    failure = _desktop_browser_failure(result, is_act_batch=is_batch, wire_ok=case not in {"wire-error", "escape"})
+    assert failure is not None
+    assert failure.is_error
+    assert not failure.counts_as_tool_failure
+    assert "private fixture" not in failure.content
+    payload = json.loads(failure.content)
+    warning = payload.pop("warning")
+    assert detail in warning
+    assert "snapshot" in warning
+    if is_batch:
+        assert "Do not retry the batch" in warning
+        assert "snapshot(diff=False) with the original targetId" in warning
+        assert "list tabs or stop" in warning
+        assert "not failure-time evidence" in warning
+    assert payload == expected
+
+
+@pytest.mark.parametrize(
+    ("completed", "index", "kind", "safe"),
+    [
+        (1, 1, "click", {"index": 1, "kind": "click"}),
+        (1, 1, "private fixture", {"index": 1}),
+        (True, 1, "click", None),
+        (1, 3, "click", None),
+    ],
+)
+def test_desktop_browser_batch_failure_keeps_only_valid_progress(
+    completed: int,
+    index: int,
+    kind: str,
+    safe: dict[str, object] | None,
+) -> None:
+    """Report only valid step progress and known action kinds."""
+    failure = _desktop_browser_failure(
+        {
+            "kind": "batch",
+            "action_outcome": "unknown",
+            "completedSteps": completed,
+            "totalSteps": 3,
+            "failedStep": {"index": index, "kind": kind, "error": "private fixture"},
+        },
+        is_act_batch=True,
+        wire_ok=True,
+    )
+    assert failure is not None
+    payload = json.loads(failure.content)
+    assert payload.pop("action_outcome") == "unknown"
+    assert payload.pop("warning")
+    assert payload == ({} if safe is None else {"completedSteps": 1, "totalSteps": 3, "failedStep": safe})
 
 
 @pytest.mark.asyncio
