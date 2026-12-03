@@ -513,7 +513,7 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
 @pytest.mark.asyncio
 async def test_hub_reconnect_replaces_active_peer_without_transient_failover(short_sock_dir: Path) -> None:
     """Replace the active peer object, fail its pending RPCs, and serialize pongs on the new peer."""
-    hub = BrowserExtensionHub(socket_path=short_sock_dir / "live" / "relay.sock")
+    hub = BrowserExtensionHub(socket_path=short_sock_dir / "live" / "relay.sock", bundled_extension_version="1.2.0")
     await hub.start()
     try:
         r1, w1 = await _connect_raw_peer(hub.socket_path, browser_name="Brave", instance_id="brave-1")
