@@ -155,18 +155,18 @@ async def ask_tool_call_review(
     context, active, bound = get_tool_runtime_context(), current_tool_call(), current_job_call()
     if context is None or active is None or bound is None or active.context is not bound.context:
         return False, "This edit needs a managed conversation job."
-    if active.function.name != bound.tool.function.name:
+    if not active.function.reviews_in_job:
         return False, "This edit needs a managed conversation job."
     owner, call_id, paths = context.execution_identity, active.context.call_id, context.runtime_paths
     runtime, job_id = get_background_runtime(paths), current_job_id()
     if runtime is None or not call_id or job_id is None or job_id != call_job_id(owner, active.context.run_id, call_id):
         return False, "This edit needs a managed conversation job."
     config = context.current_config
+    # A live alias change must not expose the preflight diff to a different person.
     if resolve_tool_approval_approver(config, paths, owner.requester_id) != approver:
         return False, "The person who can approve this edit changed."
     if not approval_manager.exact_approval_preview(arguments):
         return False, "The approval card cannot show the full edit for review."
-    job_checkpoint(approval=True)
     tool = ToolExecution(
         tool_call_id=call_id,
         tool_name=active.function.name,

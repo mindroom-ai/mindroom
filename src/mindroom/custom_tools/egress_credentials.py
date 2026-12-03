@@ -222,11 +222,7 @@ def _review_value(value: object) -> str:
     if isinstance(value, str) and any(not char.isprintable() for char in value):
         msg = "The approval card cannot safely show this edit for review."
         raise ValueError(msg)
-    return json.dumps(("on" if value else "off") if isinstance(value, bool) else value, ensure_ascii=False)
-
-
-# The raw entry distinguishes equal resolved models with different authored options.
-type _EditBaseline = tuple[Path, str, EgressService]
+    return json.dumps(value, ensure_ascii=False)
 
 
 def _edit_target(context: ToolRuntimeContext, config: Config, approver: str) -> ResolvedWorkerTarget:
@@ -250,8 +246,8 @@ def _prepare_edit(
     name: str,
     patch: dict[str, object],
     *,
-    baseline: _EditBaseline | None = None,
-) -> tuple[_EditBaseline, dict[str, object]]:
+    baseline: tuple[Path, str] | None = None,
+) -> tuple[tuple[Path, str], dict[str, object]]:
     with consistent_read():
         job_checkpoint(approval=True)
         check_current_execution_authority()
@@ -259,15 +255,15 @@ def _prepare_edit(
         target = _edit_target(context, config, approver)
         manager = get_runtime_credentials_manager(context.runtime_paths)
         broker = config.egress_broker
-        if name in broker.services:
-            raise UserServiceConflictError(name)
         stored = load_authored_user_service(manager, target, name)
+        if stored is None and name in broker.services:
+            raise UserServiceConflictError(name)
         slot = egress_key_path(manager, target, name)
         if stored is None or slot is None or not _is_api_key_service(stored[1]):
             msg = "Unknown service or not a personal API-key service."
             raise ValueError(msg)
         authored, old = stored
-        before = (slot, json.dumps(authored, sort_keys=True), old)
+        before = (slot, json.dumps(authored, sort_keys=True))
         if baseline is not None and before != baseline:
             msg = "The service or its key store changed while awaiting approval."
             raise ValueError(msg)
@@ -278,12 +274,15 @@ def _prepare_edit(
         candidate = EgressService.model_validate({**old.authored_model_dump(), **updates})
         if refusal := user_service_hosts_error(broker, candidate):
             raise ValueError(refusal)
-        diff = "; ".join(
-            f"{k}: {_review_value(getattr(old, k))} → {_review_value(getattr(candidate, k))}" for k in updates
+        review: dict[str, object] = {"service": name}
+        review.update(
+            {key: f"{_review_value(getattr(old, key))} → {_review_value(getattr(candidate, key))}" for key in updates},
         )
-        review: dict[str, object] = {"target": name, "changes": diff}
         if old.restrict_to_rules and not candidate.restrict_to_rules:
             review["effect"] = _EDIT_EFFECT
+        if len(review) > 3:
+            msg = "The approval card cannot review that many fields. Propose fewer changes at a time."
+            raise ValueError(msg)
         job_checkpoint(approval=True)
         save_user_service(
             manager,
@@ -363,7 +362,8 @@ class EgressCredentialsTools(Toolkit):
         """Propose an edit to a personal user-authored API-key service, keeping its key and rules.
 
         Use a service ID from `list_egress_credentials`. `edit_service` may set only `restrict_to_rules` (boolean),
-        `display_name`, and `description`. A managed conversation job asks the user to approve the exact changes.
+        `display_name`, and `description`. Propose at most two changes per card; turning off the restriction needs
+        its own card so the warning fits. A managed conversation job asks the user to approve the exact changes.
         """
 
         def error(reason: str) -> str:
@@ -543,19 +543,8 @@ class EgressCredentialsTools(Toolkit):
             "display_name": service.display_name or name,
             "source": service_source(config.egress_broker, name),
         }
-        target = self._worker_target
-        if (
-            target is not None
-            and is_personal_target(target)
-            and entry["source"] == "user"
-            and _is_api_key_service(service)
-        ):
-            try:
-                authored = load_authored_user_service(manager, target, name)
-            except ValueError:
-                authored = None
-            if authored is not None and authored[1] == service:
-                entry["restrict_to_rules"] = service.restrict_to_rules
+        if is_personal_target(self._worker_target) and entry["source"] == "user" and _is_api_key_service(service):
+            entry["restrict_to_rules"] = service.restrict_to_rules
         if service.oauth_separate_account:
             entry["separate_account"] = True
         if service.admin_key:
