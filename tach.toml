@@ -669,7 +669,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.reply_presentation"
-depends_on = ["mindroom.reply_lifecycle", "mindroom.streaming", "mindroom.tool_system.events", "mindroom.turn_restrictions"]
+depends_on = ["mindroom.legacy_streaming", "mindroom.reply_lifecycle", "mindroom.tool_system.events", "mindroom.turn_restrictions"]
 
 [[modules]]
 path = "mindroom.reply_scope"
@@ -9811,7 +9811,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.legacy_streaming"
 depends_on = []
-visibility = ["mindroom.streaming"]
+visibility = ["mindroom.reply_presentation"]
 
 [[modules]]
 path = "mindroom.streaming"
@@ -9821,7 +9821,7 @@ depends_on = [
     "mindroom.ai_run_metadata",
     "mindroom.constants",
     "mindroom.tool_system.context_bound_streams",
-    "mindroom.legacy_streaming",
+    "mindroom.reply_presentation",
     "mindroom.llm",
     "mindroom.matrix.client_delivery",
     "mindroom.orchestration.runtime",

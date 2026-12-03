@@ -8,7 +8,6 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from enum import Enum
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Protocol
 
@@ -31,7 +30,6 @@ from mindroom.constants import (
 )
 from mindroom.error_handling import describe_reply_error, model_error_labels
 from mindroom.final_delivery import StreamTransportOutcome
-from mindroom.legacy_streaming import has_legacy_terminal_suffix, strip_legacy_terminal_suffixes
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LiveDocs, recover_job_handle
 from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import homeserver_relays_live_frames
@@ -51,6 +49,20 @@ from mindroom.orchestration.runtime import (
     current_task_is_process_shutdown,
     log_cancelled_response,
     request_task_cancel,
+)
+from mindroom.reply_presentation import (
+    CANCELLED_RESPONSE_NOTE,
+    CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
+    INTERRUPTED_RESPONSE_NOTE,
+    PROGRESS_PLACEHOLDER,
+    RESTART_INTERRUPTED_RESPONSE_NOTE,
+    STREAM_ERROR_RESPONSE_NOTE,
+    TEAM_PROGRESS_PLACEHOLDER,
+    ProgressPermission,
+    build_restart_interrupted_body,
+    clean_partial_reply_text,
+    format_stream_error_note,
+    is_interrupted_partial_reply,
 )
 from mindroom.streaming_warmup import RenderedWarmupLine, WorkerWarmupState
 from mindroom.timing import emit_timing_event
@@ -125,8 +137,9 @@ __all__ = [
     "strip_matching_visible_tool_markers",
 ]
 
-_PROGRESS_PLACEHOLDER = "Thinking..."
-TEAM_PROGRESS_PLACEHOLDER = "🤝 Team Response: Thinking..."
+_PROGRESS_PLACEHOLDER = PROGRESS_PLACEHOLDER
+_INTERRUPTED_RESPONSE_NOTE = INTERRUPTED_RESPONSE_NOTE
+_STREAM_ERROR_RESPONSE_NOTE = STREAM_ERROR_RESPONSE_NOTE
 _IN_PROGRESS_STREAM_STATUSES = frozenset({STREAM_STATUS_PENDING, STREAM_STATUS_STREAMING})
 
 
@@ -151,14 +164,6 @@ class StreamingLifecycleSuspensionError(Exception):
         """Attach the last transport-committed presentation before handoff."""
         self.presentation = presentation
 
-
-PROGRESS_PLACEHOLDER = _PROGRESS_PLACEHOLDER
-CANCELLED_RESPONSE_NOTE = "**[Response cancelled by user]**"
-INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted]**"
-_INTERRUPTED_RESPONSE_NOTE = INTERRUPTED_RESPONSE_NOTE
-RESTART_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted by service restart]**"
-CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted: agent restarted to apply a config change]**"
-_STREAM_ERROR_RESPONSE_NOTE = "**[Response interrupted by an error"
 
 StreamInputChunk = (
     str
@@ -211,65 +216,6 @@ def _complete_capture_completions(capture_completions: tuple[asyncio.Future[None
     for capture_completion in capture_completions:
         if not capture_completion.done():
             capture_completion.set_result(None)
-
-
-def format_stream_error_note(error: Exception | str) -> str:
-    """Return a concise user-facing note for stream-time exceptions."""
-    normalized_error = " ".join(str(error).split())
-    if not normalized_error:
-        return f"{_STREAM_ERROR_RESPONSE_NOTE}. Please retry.]**"
-    if len(normalized_error) > 220:
-        normalized_error = f"{normalized_error[:219]}…"
-    return f"{_STREAM_ERROR_RESPONSE_NOTE}: {normalized_error}]**"
-
-
-# The notes that end a reply a Stop, a restart, or an interruption cut short, in the order their stripping checks them.
-_PARTIAL_REPLY_NOTES = (
-    CANCELLED_RESPONSE_NOTE,
-    _INTERRUPTED_RESPONSE_NOTE,
-    RESTART_INTERRUPTED_RESPONSE_NOTE,
-    CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
-)
-
-
-def is_interrupted_partial_reply(text: object) -> bool:
-    """Return True when text carries a terminal interrupted partial-reply marker."""
-    if not isinstance(text, str):
-        return False
-    trimmed_text = text.rstrip()
-    return (
-        has_legacy_terminal_suffix(trimmed_text)
-        or trimmed_text.endswith(_PARTIAL_REPLY_NOTES)
-        or (_STREAM_ERROR_RESPONSE_NOTE in trimmed_text)
-    )
-
-
-def clean_partial_reply_text(text: str) -> str:
-    """Strip partial-reply status notes from persisted text."""
-    cleaned = strip_legacy_terminal_suffixes(text.rstrip())
-
-    while True:
-        matched = next((marker for marker in _PARTIAL_REPLY_NOTES if cleaned.endswith(marker)), None)
-        if matched is None:
-            break
-        cleaned = cleaned[: -len(matched)].rstrip()
-
-    if _STREAM_ERROR_RESPONSE_NOTE in cleaned:
-        cleaned = cleaned.split(_STREAM_ERROR_RESPONSE_NOTE, 1)[0].rstrip()
-
-    if cleaned in {_PROGRESS_PLACEHOLDER, TEAM_PROGRESS_PLACEHOLDER} or not any(char.isalnum() for char in cleaned):
-        return ""
-    return cleaned
-
-
-def build_restart_interrupted_body(text: str, note: str = RESTART_INTERRUPTED_RESPONSE_NOTE) -> str:
-    """Return restart-note text for a stale in-progress message body."""
-    stripped_text = text.rstrip()
-    if not stripped_text or stripped_text == _PROGRESS_PLACEHOLDER:
-        return note
-    if stripped_text.endswith(note):
-        return stripped_text
-    return f"{stripped_text}\n\n{note}"
 
 
 @dataclass(frozen=True)
@@ -577,16 +523,6 @@ class ProgressState:
     # The whole reply before the final transform reshaped it into ``text``, when it did.
     untransformed_text: str | None = None
     provenance: object | None = None
-
-
-class ProgressPermission(Enum):
-    """What a reply's records allow for one direct progress edit."""
-
-    SEND = "send"
-    # An earlier durable write of the reply is unresolved, and a later edit shows this progress; or a Stop is
-    # recorded, and its note is the only write left.
-    DEFER = "defer"
-    REFUSE = "refuse"
 
 
 class ProgressWriteAhead(Protocol):

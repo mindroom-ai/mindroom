@@ -40,6 +40,7 @@ from mindroom.reply_presentation import (
     AGENT_PLACEHOLDER,
     NoteKind,
     Presentation,
+    ProgressPermission,
     Segment,
     after_restart,
     continued_by,
@@ -52,7 +53,7 @@ from mindroom.reply_presentation import (
 )
 from mindroom.response_sources import ResponseSources
 from mindroom.stop import SpanRegistry
-from mindroom.streaming import ProgressPermission, UnfinishedStreamedReply
+from mindroom.streaming import UnfinishedStreamedReply
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.events import (
     DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
