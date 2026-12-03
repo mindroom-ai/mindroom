@@ -1949,6 +1949,7 @@ async def test_bridge_guards_select_text_and_paste_for_screen_lock_sleep_asserti
         ),
         clock=lambda: NOW_SECONDS,
         display_sleep_assertion=sleep_assertion,
+        escape_monitor_factory=lambda _: SimpleNamespace(start=lambda: True, stop=lambda **_: None),
     )
     try:
         # Prime an observed state first.
@@ -2026,8 +2027,9 @@ async def test_bridge_guards_select_text_and_paste_for_screen_lock_sleep_asserti
         assert _response(transport).ok is False
         assert "protected macOS security app" in (_response(transport).error or "")
 
-        # Once user_interrupted is set, both select_text and paste fail with interrupted_by_user.
-        bridge._user_interrupted_event.set()
+        # A controller's interruption persists after the native input scope has exited.
+        with bridge._active_control_scope(bridge._primary_controller_key()):
+            bridge._on_physical_escape()
         transport.reset_mock()
         await _handle(
             bridge,

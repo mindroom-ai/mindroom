@@ -16,6 +16,12 @@ from mindroom.browser.cdp_targeting import (
     dispatch_select,
     dispatch_type,
 )
+from mindroom.browser.input_authority import (
+    BROWSER_INPUT_GUARD,
+    BrowserInputDeniedError,
+    check_browser_input,
+    dispatch_browser_input,
+)
 from mindroom.browser.page_act_schema import (
     BrowserRefError,
     best_effort_snapshot,
@@ -69,7 +75,9 @@ async def evaluate_script(
         raise _BrowserEvaluateSyntaxError(msg)
     if target is not None and target.needs_cdp_targeting:
         return await cdp_evaluate(tab.page, target, fn, warm_cdp=tab.cdp_session)
-    return await tab.page.evaluate(fn) if selector is None else await tab.page.eval_on_selector(selector, fn)
+    if selector is None:
+        return await dispatch_browser_input(tab.page.evaluate, fn)
+    return await dispatch_browser_input(tab.page.eval_on_selector, selector, fn)
 
 
 _DIALOG_ACCEPT_KEYS = frozenset({"enter", "return", "numpadenter"})
@@ -128,6 +136,7 @@ async def _dispatch_dialog_fill(
         )
         updated.append({"selector": target.display_target, "value": str(item.get("value", ""))})
     if updated:
+        check_browser_input()
         active.staged_prompt_text = updated[-1]["value"]
     return {"fields": updated}
 
@@ -161,6 +170,7 @@ async def _dispatch_active_dialog_act(
             snapshot_max_chars=snapshot_max_chars,
         )
         text = str(request.get("text", ""))
+        check_browser_input()
         active.staged_prompt_text = text
         if request.get("submit") is True:
             return await _resolve_dialog_step(tab, accept=True, prompt_text=text, extra={"text": text})
@@ -212,7 +222,7 @@ async def _execute_single_act(
         )
     except Exception as exc:
         cause = exc.__cause__ if isinstance(exc, BrowserActionNotSentError) else None
-        if raw_refs and is_stale_ref_error(cause or exc):
+        if raw_refs and not isinstance(cause or exc, BrowserInputDeniedError) and is_stale_ref_error(cause or exc):
             fresh_obs = await best_effort_snapshot(tab, max_chars=snapshot_max_chars)
             reason = f"Element ref {', '.join(repr(r) for r in raw_refs)} is stale, detached, or not found: {exc}"
             raise BrowserRefError(reason, snapshot_obs=fresh_obs) from exc
@@ -242,7 +252,7 @@ async def _dispatch_type_act(tab: BrowserTabState, request: Mapping[str, Any]) -
     assert target.selector is not None
     await resilient_fill(tab.page, target.selector, text, slowly=slowly)
     if submit:
-        await tab.page.locator(target.selector).first.press("Enter")
+        await dispatch_browser_input(tab.page.locator(target.selector).first.press, "Enter")
     return {"text": text}
 
 
@@ -306,7 +316,7 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911
     if kind == "press":
         key = clean_str(request.get("key"))
         assert key is not None
-        await tab.page.keyboard.press(key)
+        await dispatch_browser_input(tab.page.keyboard.press, key)
         return {"key": key}
     if kind == "hover":
         target = resolve_ref(tab, clean_str(request.get("ref")))
@@ -338,7 +348,7 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911
         return await _dispatch_scroll_act(tab, request)
     if kind == "resize":
         width, height = request["width"], request["height"]
-        await tab.page.set_viewport_size({"height": height, "width": width})
+        await dispatch_browser_input(tab.page.set_viewport_size, {"height": height, "width": width})
         return {"width": width, "height": height}
     if kind == "wait":
         return await _dispatch_wait_act(tab, request)
@@ -376,6 +386,8 @@ async def _execute_batch(
                     on_close=None,
                     snapshot_max_chars=snapshot_max_chars,
                 )
+            except BrowserInputDeniedError:
+                raise
             except Exception as exc:
                 failed = (index, step_kind, exc)
                 break
@@ -405,6 +417,9 @@ async def _execute_batch(
         if completed or not not_sent:
             extra["action_outcome"] = "partial" if not_sent else "unknown"
             extra["warning"] = "Do not retry the batch automatically. Inspect its effects first."
+        elif BROWSER_INPUT_GUARD.get() is not None and isinstance(refusal, BrowserActionNotSentError):
+            # The requested input was refused, not proof the entire desktop command had no effects.
+            extra["action_outcome"] = "not_sent"
         if fresh_obs is not None:
             extra.update(fresh_obs)
         return False, extra

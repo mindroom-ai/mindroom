@@ -135,7 +135,7 @@ def test_extension_manifest_key_permissions_and_icons() -> None:
 
     assert manifest["manifest_version"] == 3
     assert manifest["name"] == "MindRoom Browser Control"
-    assert manifest["version"] == bundled_browser_extension_version() == "1.2.1"
+    assert manifest["version"] == bundled_browser_extension_version() == "1.3.0"
     assert manifest["minimum_chrome_version"] == "125"
     assert manifest["homepage_url"] == "https://mindroom.chat"
     assert manifest["permissions"] == ["debugger", "tabs", "tabGroups", "nativeMessaging", "alarms", "storage"]
@@ -471,7 +471,7 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
     await hub.start()
 
     def hub_info(*, active: bool, outdated: bool) -> dict[str, object]:
-        return {"t": "hub_info", "bundledExtensionVersion": "1.2.1", "activePeer": active, "outdated": outdated}
+        return {"t": "hub_info", "bundledExtensionVersion": "1.3.0", "activePeer": active, "outdated": outdated}
 
     try:
         r1, w1 = await _connect_raw_peer(
@@ -488,13 +488,13 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
             sock_path,
             browser_name=" Brave ",
             instance_id="brave-1",
-            extension_version=" 1.2.1 ",
+            extension_version=" 1.3.0 ",
         )
         assert await _read_shim_message(r1) == hub_info(active=True, outdated=True)
         assert await _read_shim_message(r2) == hub_info(active=False, outdated=False)
         assert hub.active_peer is chrome_peer
         status = hub.status_summary()
-        assert status["bundled_extension_version"] == "1.2.1"
+        assert status["bundled_extension_version"] == "1.3.0"
         assert status["outdated"] is True
         assert [peer["outdated"] for peer in status["connected_browsers"]] == [True, False]
 
@@ -528,7 +528,7 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
 @pytest.mark.asyncio
 async def test_hub_reconnect_replaces_active_peer_without_transient_failover(short_sock_dir: Path) -> None:
     """Replace the active peer object, fail its pending RPCs, and serialize pongs on the new peer."""
-    hub = BrowserExtensionHub(socket_path=short_sock_dir / "live" / "relay.sock")
+    hub = BrowserExtensionHub(socket_path=short_sock_dir / "live" / "relay.sock", bundled_extension_version="1.2.1")
     await hub.start()
     try:
         r1, w1 = await _connect_raw_peer(hub.socket_path, browser_name="Brave", instance_id="brave-1")

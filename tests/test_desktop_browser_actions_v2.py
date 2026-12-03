@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import web
+from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 from PIL import Image as PILImage
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
@@ -36,12 +37,21 @@ from mindroom.browser.page_forms import BrowserActionNotSentError
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
 from mindroom.desktop.browser_contract import PlaywrightActionOutcomeUnknownError, PlaywrightBrowserError
+from mindroom.desktop.client import desktop_response_router
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
-from mindroom.desktop.protocol import DesktopResponse, EncryptedDesktopMedia
+from mindroom.desktop.protocol import (
+    DESKTOP_RESPONSE_EVENT_TYPE,
+    DesktopCommand,
+    DesktopResponse,
+    EncryptedDesktopMedia,
+)
 from mindroom.tool_system.tool_function import ToolValue
+from tests.test_desktop_client import FakeClient
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+    from mindroom.matrix.olm_to_device import PinnedMatrixDevice
 
 
 def _chromium_executable() -> Path:
@@ -218,7 +228,7 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
         )
         assert still_there.payload["result"] is True
 
-        # A partial batch must send the recovery snapshot it used to update the diff baseline.
+        # The helper receipt retains its observation, but the caller's separate read needs a visible baseline.
         refreshed = await provider.execute("snapshot", {"targetId": target_id})
         snap_text = str(refreshed.payload["snapshot"])
         vanish_ref = _ref_for_name(snap_text, "Vanish Soon")
@@ -252,16 +262,16 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
         assert (failed_step["index"], failed_step["kind"]) == (1, "click")
         assert "obscured by <div#cover>" in failed_step["error"]
         assert "Replacement Action" in str(partial.payload["snapshot"])
-        delta = await provider.execute("snapshot", {"targetId": target_id, "diff": True})
-        assert delta.payload["diff"] is True
-        assert "no changes" in str(delta.payload["snapshot"])
+        recovery = await provider.execute("snapshot", {"targetId": target_id, "diff": True})
+        assert recovery.payload["diff"] is False
+        assert "Replacement Action" in str(recovery.payload["snapshot"])
 
         # An earlier completed click doesn't resolve uncertainty about a failed multi-field fill.
         fields = [
             {"selector": "#name", "value": "Grace Hopper"},
             {"selector": "#locked", "value": "cannot fill"},
         ]
-        replacement_ref = _ref_for_name(str(partial.payload["snapshot"]), "Replacement Action")
+        replacement_ref = _ref_for_name(str(recovery.payload["snapshot"]), "Replacement Action")
         _set_tab_timeout(provider, target_id, 3_000)
         unknown = await provider.execute(
             "act",
@@ -1296,9 +1306,10 @@ async def test_desktop_return_attachment_preserves_full_resolution_and_downscale
         recorded_params: list[dict[str, object]] = []
         uploaded_images: dict[str, bytes] = {}
 
-        async def fake_router_request(_target: object, command: Any, *, timeout_seconds: float) -> DesktopResponse:  # noqa: ANN401, ARG001
+        async def provider_response(command: DesktopCommand) -> DesktopResponse:
             action = str(command.parameters["browser_action"])
-            params = dict(command.parameters["browser_parameters"])
+            params = command.parameters["browser_parameters"]
+            assert isinstance(params, dict)
             recorded_params.append(params)
             if action == "status":
                 return DesktopResponse(
@@ -1326,20 +1337,39 @@ async def test_desktop_return_attachment_preserves_full_resolution_and_downscale
                 ),
             )
 
+        client = FakeClient()
+        router = desktop_response_router(client)
         context = SimpleNamespace(
             requester_id="@alice:example.org",
             agent_name="computer",
-            client=object(),
+            client=client,
             storage_path=None,
             attachment_ids=(),
             runtime_attachment_ids=[],
             runtime_media_attachments={},
         )
+
+        async def send(
+            _client: FakeClient,
+            pin: PinnedMatrixDevice,
+            *,
+            event_type: str,
+            content: dict[str, object],
+        ) -> None:
+            del event_type
+            response = await provider_response(DesktopCommand.from_content(content))
+            router.on_to_device_event(
+                AuthenticatedToDeviceEvent(
+                    source={"content": response.to_content()},
+                    sender=pin.user_id,
+                    type=DESKTOP_RESPONSE_EVENT_TYPE,
+                    authenticated_sender=AuthenticatedDevice(pin.user_id, pin.device_id, "curve", pin.ed25519),
+                ),
+            )
+
         monkeypatch.setattr("mindroom.custom_tools.browser.get_tool_runtime_context", lambda: context)
-        monkeypatch.setattr(
-            "mindroom.custom_tools.browser.desktop_response_router",
-            lambda _client: SimpleNamespace(request=fake_router_request),
-        )
+        monkeypatch.setattr("mindroom.desktop.client.authenticated_sender_matches", lambda *_args: True)
+        monkeypatch.setattr("mindroom.desktop.client.send_encrypted_to_device", send)
         monkeypatch.setattr(
             "mindroom.custom_tools.browser.download_encrypted_screenshot",
             AsyncMock(side_effect=lambda _client, media, **_kw: uploaded_images[media.url]),
@@ -1360,7 +1390,7 @@ async def test_desktop_return_attachment_preserves_full_resolution_and_downscale
         )
         assert isinstance(shot, ToolValue)
         assert len(shot.images) == 1
-        assert any(params.get("maxWidth") == 0 for params in recorded_params)
+        assert recorded_params == [{}, {"targetId": target_id, "fullPage": False, "maxWidth": 0, "type": "png"}]
 
         receipt = json.loads(shot.content)
         attachment_id = receipt["attachment_id"]

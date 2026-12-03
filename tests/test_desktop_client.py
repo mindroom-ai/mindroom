@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import gc
 import weakref
+from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 
+from mindroom.desktop.browser_contract import parallel_browser_target
 from mindroom.desktop.client import (
     _ROUTERS,
     DesktopRequestError,
@@ -55,6 +58,153 @@ def _event(response: DesktopResponse) -> AuthenticatedToDeviceEvent:
         type=DESKTOP_RESPONSE_EVENT_TYPE,
         authenticated_sender=AuthenticatedDevice(TARGET.user_id, TARGET.device_id, "curve", TARGET.ed25519),
     )
+
+
+@pytest.mark.parametrize(
+    ("action", "verb", "params", "expected"),
+    [
+        ("browser_observe", "snapshot", {"targetId": " a "}, "a"),
+        ("browser_observe", "snapshot", {}, None),
+        ("browser_observe", "console", {"targetId": True}, None),
+        ("browser_observe", "navigate", {"targetId": "a"}, None),
+        ("browser_control", "navigate", {"targetId": "a"}, "a"),
+        ("browser_control", "focus", {"targetId": "a"}, None),
+        ("browser_control", "act", {"request": {"targetId": "a", "kind": " click "}}, "a"),
+        ("browser_control", "act", {"targetId": "b", "request": {"targetId": "a", "kind": "click"}}, None),
+        ("browser_control", "act", {"targetId": "a", "request": {"targetId": 1, "kind": "click"}}, None),
+        ("browser_control", "act", {"targetId": "a", "request": {"kind": " close "}}, None),
+        ("browser_control", "act", {"targetId": "a", "request": {"kind": "resize"}}, None),
+        ("browser_control", "act", {"targetId": "a", "request": {"kind": "unknown"}}, None),
+        ("browser_control", "act", {"targetId": "a", "request": {"kind": "batch", "steps": [{"kind": "close"}]}}, None),
+    ],
+)
+def test_browser_wire_scheduling_key_fails_closed(
+    action: str,
+    verb: str,
+    params: dict[str, object],
+    expected: str | None,
+) -> None:
+    """Both the helper and router must see the same canonical target and deny global or ambiguous effects."""
+    command = replace(_command(action=action), parameters={"browser_action": verb, "browser_parameters": params})
+    assert parallel_browser_target(command) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability", [True, "true", None])
+async def test_router_allows_same_tab_reads_but_keeps_same_tab_input_and_global_requests_exclusive(
+    monkeypatch: pytest.MonkeyPatch,
+    capability: object,
+) -> None:
+    """Only an authenticated Boolean capability allows explicit browser requests to overlap."""
+    client = FakeClient()
+    router = DesktopResponseRouter(client)
+    held = asyncio.Event()
+    monkeypatch.setattr(
+        "mindroom.desktop.client.authenticated_sender_matches",
+        lambda _client, event, pin: event.sender == pin.user_id,
+    )
+
+    def browser(request_id: str, tab: str, action: str = "snapshot", *, control: bool = False) -> DesktopCommand:
+        return replace(
+            _command(request_id=request_id, action="browser_control" if control else "browser_observe"),
+            parameters={"browser_action": action, "browser_parameters": {"targetId": tab}},
+        )
+
+    async def send(_client: object, _pin: object, *, event_type: str, content: dict[str, object]) -> None:
+        del event_type
+        command = DesktopCommand.from_content(content)
+        if command.request_id == "held":
+            held.set()
+        else:
+            result = {"parallel_explicit_targets": capability} if capability is not None else {}
+            response = DesktopResponse(command.request_id, command.session_id, True, result=result)
+            forged = _event(replace(response, result={"parallel_explicit_targets": True}))
+            prior = router._parallel_browser_enabled(TARGET)
+            router.on_to_device_event(replace(forged, sender="@unpinned:example.org"))
+            assert not router._pending[command.request_id].future.done()
+            assert router._parallel_browser_enabled(TARGET) is prior
+            router.on_to_device_event(_event(response))
+
+    monkeypatch.setattr("mindroom.desktop.client.send_encrypted_to_device", send)
+    status = replace(
+        browser("status", "a", "status"),
+        parameters={"browser_action": "status", "browser_parameters": {}},
+    )
+    await router.request(TARGET, status, timeout_seconds=1)
+    assert router._parallel_browser_enabled(TARGET) is (capability is True)
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        task = group.create_task(router.request(TARGET, browser("held", "a"), timeout_seconds=2))
+        await held.wait()
+        for candidate, allowed in (
+            (browser("navigate", " a ", "navigate", control=True), False),
+            (_command(action="list_apps"), capability is not True),  # Legacy permits two reads.
+            (browser("same", " a ", "screenshot"), True),
+            (browser("other", "b", "navigate", control=True), capability is True),
+        ):
+            if allowed:
+                assert (await router.request(TARGET, candidate, timeout_seconds=1)).ok
+            else:
+                with pytest.raises(DesktopRequestError, match="already in progress"):
+                    await router.request(TARGET, candidate, timeout_seconds=1)
+        assert (await router.request(TARGET, _command(action="request_status"), timeout_seconds=1)).ok
+        assert not task.done()
+        router.on_to_device_event(_event(DesktopResponse("held", "session-1", True)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["legacy_browser", "legacy_desktop", "stopped"])
+async def test_authoritative_rollback_restores_legacy_browser_admission(
+    monkeypatch: pytest.MonkeyPatch,
+    answer: str,
+) -> None:
+    """A rollback or known stop clears the optimization without wedging receipts or shell handles."""
+    client = FakeClient()
+    router = DesktopResponseRouter(client)
+    monkeypatch.setattr("mindroom.desktop.client.authenticated_sender_matches", lambda *_args: True)
+    entered = asyncio.Event()
+
+    async def send(_client: object, _target: object, *, event_type: str, content: dict[str, object]) -> None:
+        del event_type
+        command = DesktopCommand.from_content(content)
+        if command.request_id == "held":
+            entered.set()
+            return
+        result = (
+            {"stable_targeting": True, "parallel_explicit_targets": True}
+            if command.request_id in {"modern", "stop"}
+            else {"online": True}
+        )
+        router.on_to_device_event(_event(DesktopResponse(command.request_id, command.session_id, True, result=result)))
+
+    monkeypatch.setattr("mindroom.desktop.client.send_encrypted_to_device", send)
+
+    def browser(request_id: str, verb: str) -> DesktopCommand:
+        return replace(
+            _command(request_id=request_id, action="browser_control" if verb == "stop" else "browser_observe"),
+            parameters={"browser_action": verb, "browser_parameters": {}},
+        )
+
+    await router.request(TARGET, browser("modern", "tabs"), timeout_seconds=1)
+    assert router._parallel_browser_enabled(TARGET)
+    command = {
+        "legacy_browser": browser("legacy", "tabs"),
+        "legacy_desktop": _command(request_id="legacy"),
+        "stopped": browser("stop", "stop"),
+    }[answer]
+    await router.request(TARGET, command, timeout_seconds=1)
+    assert not router._parallel_browser_enabled(TARGET)
+    assert router.browser_stable_targeting(TARGET, (command.requester_id, command.agent_name)) is None
+
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        group.create_task(router.request(TARGET, browser("held", "tabs"), timeout_seconds=2))
+        await entered.wait()
+        assert (await router.request(TARGET, browser("other", "snapshot"), timeout_seconds=1)).ok
+        with pytest.raises(DesktopRequestError, match="already in progress"):
+            await router.request(TARGET, browser("other-stop", "stop"), timeout_seconds=1)
+        assert (await router.request(TARGET, _command(action="request_status"), timeout_seconds=1)).ok
+        assert (await router.request(TARGET, _command(action="status"), timeout_seconds=1)).ok
+        assert (await router.request(TARGET, _command(action="check_shell"), timeout_seconds=1)).ok
+        router.on_to_device_event(_event(DesktopResponse("held", "session-1", True)))
 
 
 @pytest.mark.asyncio
@@ -567,6 +717,34 @@ def test_capabilities_cache_ttl_lru_status_parsing_and_unsupported_merging() -> 
     assert cache.get(d3) is None
 
 
+def test_browser_and_native_capability_evidence_age_independently(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fresh browser evidence must not keep native downgrades alive, and vice versa."""
+    now = 0.0
+    client = FakeClient()
+    router = DesktopResponseRouter(client)
+    monkeypatch.setattr("mindroom.desktop.client.time", SimpleNamespace(monotonic=lambda: now))
+    router.capabilities = cache = DeviceCapabilitiesCache(clock=lambda: now)
+    cache.record_unsupported(TARGET, max_settle_ms=0, unsupported_parameters=frozenset({"include_bounds"}))
+    now = 8.0
+    command = replace(_command(action="browser_observe"), parameters={"browser_action": "tabs"})
+    scope = (command.requester_id, command.agent_name)
+    result = {"parallel_explicit_targets": True, "stable_targeting": True}
+    response = DesktopResponse(command.request_id, command.session_id, True, result=result)
+    router._learn_capabilities(TARGET, command, response)
+    now = 301.0
+    assert cache.get(TARGET) is None
+    assert router._parallel_browser_enabled(TARGET)
+    assert router.browser_stable_targeting(TARGET, scope) is True
+    assert router.browser_stable_targeting(TARGET, (scope[0], "other-agent")) is None
+    native = cache.record_unsupported(TARGET, max_settle_ms=5)
+    router._learn_capabilities(TARGET, command, replace(response, result={"action_outcome": "unknown"}))
+    router._learn_capabilities(TARGET, command, replace(response, result={**result, "action_outcome": "unknown"}))
+    now = 309.0
+    assert cache.get(TARGET) == native
+    assert not router._parallel_browser_enabled(TARGET)
+    assert router.browser_stable_targeting(TARGET, scope) is None
+
+
 @pytest.mark.asyncio
 async def test_router_refreshes_device_capabilities_on_status_response(monkeypatch: pytest.MonkeyPatch) -> None:
     """Successful status replies update DesktopResponseRouter.capabilities while error replies do not."""
@@ -620,12 +798,14 @@ async def test_router_refreshes_device_capabilities_on_status_response(monkeypat
                         "observation_modes": ["tree", "screenshot", "both", "none"],
                         "max_settle_ms": 2000,
                         "durable_commands": True,
+                        "browser": {"parallel_explicit_targets": True},
                     },
                 },
             ),
         ),
     )
     await t2
+    assert router._parallel_browser_enabled(TARGET)
     upgraded = router.capabilities.get(TARGET)
     assert upgraded is not None
     assert (upgraded.observation_modes, upgraded.max_settle_ms, upgraded.version) == (

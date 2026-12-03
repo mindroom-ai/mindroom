@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 
+from mindroom.browser.input_authority import (
+    BROWSER_INPUT_GUARD,
+    CDP_ACTION_TIMEOUT_SECONDS,
+    INPUT_RELEASE_TIMEOUT_SECONDS,
+    BrowserInputDeniedError,
+    dispatch_atomic_browser_gesture,
+    dispatch_browser_input,
+)
+
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 
     from playwright.async_api import Page
 
@@ -281,6 +290,16 @@ def _is_pointer_intercept_error(exc: BaseException) -> bool:
     return any(marker in lower for marker in _POINTER_INTERCEPT_MARKERS)
 
 
+@contextmanager
+def suppress_pointer_preparation_errors() -> Iterator[None]:
+    """Tolerate best-effort pointer preparation errors, but never an input denial."""
+    try:
+        yield
+    except Exception as exc:
+        if isinstance(exc, BrowserInputDeniedError):
+            raise
+
+
 async def scroll_into_view_safe(
     target_obj: Any,  # noqa: ANN401 - Playwright Locator or ElementHandle
     *,
@@ -290,15 +309,26 @@ async def scroll_into_view_safe(
     if callable(getattr(target_obj, "evaluate", None)):
         probe_s = min(1.0, timeout_s)
         count_fn = getattr(target_obj, "count", None)
-        with suppress(Exception):
+        with suppress_pointer_preparation_errors():
             if callable(count_fn):
                 if await asyncio.wait_for(count_fn(), timeout=probe_s) > 0 and (
-                    await target_obj.evaluate(_SCROLL_IF_HIDDEN_JS, timeout=max(1, int(probe_s * 1_000))) is True
+                    await dispatch_browser_input(
+                        target_obj.evaluate,
+                        _SCROLL_IF_HIDDEN_JS,
+                        timeout=max(1, int(probe_s * 1_000)),
+                    )
+                    is True
                 ):
                     return
-            elif await asyncio.wait_for(target_obj.evaluate(_SCROLL_IF_HIDDEN_JS), timeout=probe_s) is True:
+            elif (
+                await asyncio.wait_for(
+                    dispatch_browser_input(target_obj.evaluate, _SCROLL_IF_HIDDEN_JS),
+                    timeout=probe_s,
+                )
+                is True
+            ):
                 return
-    await asyncio.wait_for(target_obj.scroll_into_view_if_needed(), timeout=timeout_s)
+    await asyncio.wait_for(dispatch_browser_input(target_obj.scroll_into_view_if_needed), timeout=timeout_s)
 
 
 async def dispatch_mouse_click(
@@ -311,16 +341,23 @@ async def dispatch_mouse_click(
     modifiers: Sequence[str] = (),
 ) -> None:
     """Dispatch trusted CDP mouse click input at ``(cx, cy)`` while holding/releasing ``modifiers``."""
-    held: list[str] = []
-    try:
-        for mod in modifiers:
-            await page.keyboard.down(mod)
-            held.append(mod)
-        await page.mouse.click(cx, cy, button=button, click_count=click_count)
-    finally:
-        for mod in reversed(held):
-            with suppress(Exception):
-                await page.keyboard.up(mod)
+    if not modifiers:
+        await dispatch_browser_input(page.mouse.click, cx, cy, button=button, click_count=click_count)
+        return
+
+    async def click() -> None:
+        held: list[str] = []
+        try:
+            for mod in modifiers:
+                held.append(mod)  # The driver may press it before acknowledging the down event.
+                await page.keyboard.down(mod)
+            await page.mouse.click(cx, cy, button=button, click_count=click_count)
+        finally:
+            for mod in reversed(held):
+                with suppress(Exception):
+                    await asyncio.wait_for(page.keyboard.up(mod), timeout=INPUT_RELEASE_TIMEOUT_SECONDS)
+
+    await dispatch_atomic_browser_gesture(click, timeout=CDP_ACTION_TIMEOUT_SECONDS)
 
 
 async def _probe_pointer_target(
@@ -334,10 +371,14 @@ async def _probe_pointer_target(
     if await locator.count() == 0:
         return None
     opts = {"checkHiddenToggle": check_hidden_toggle, "requireEnabled": require_enabled}
-    with suppress(Exception):
-        raw = await locator.evaluate(_INSPECT_POINTER_TARGET_JS, opts, timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS)
-        if isinstance(raw, dict):
-            return raw
+    with suppress_pointer_preparation_errors():
+        raw = await dispatch_browser_input(
+            locator.evaluate,
+            _INSPECT_POINTER_TARGET_JS,
+            opts,
+            timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS,
+        )
+        return raw if isinstance(raw, dict) else None
     return None
 
 
@@ -385,7 +426,14 @@ async def _click_hidden_tab_target(
     is_plain_left_click: bool,
 ) -> None:
     if is_plain_left_click and probe.get("hiddenToggle") in {"unclickable", "transparent"}:
-        if await locator.evaluate(_ACTIVATE_HIDDEN_TOGGLE_JS, timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS) is True:
+        if (
+            await dispatch_browser_input(
+                locator.evaluate,
+                _ACTIVATE_HIDDEN_TOGGLE_JS,
+                timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS,
+            )
+            is True
+        ):
             return
         msg = f"Element {selector!r} is obscured or not clickable, another element intercepts pointer events"
         raise BrowserActionNotSentError(msg)
@@ -431,17 +479,24 @@ async def resilient_click(
         return
     hidden_kind = probe.get("hiddenToggle") if (probe is not None and is_plain_left_click) else None
     if hidden_kind not in {"unclickable", "transparent"}:
-        await locator.click(**kwargs)
+        await dispatch_browser_input(locator.click, **kwargs)
         return
     if hidden_kind == "unclickable":
-        if await locator.evaluate(_ACTIVATE_HIDDEN_TOGGLE_JS, timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS) is True:
+        if (
+            await dispatch_browser_input(
+                locator.evaluate,
+                _ACTIVATE_HIDDEN_TOGGLE_JS,
+                timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS,
+            )
+            is True
+        ):
             return
-        await locator.click(**kwargs, timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS)
+        await dispatch_browser_input(locator.click, **kwargs, timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS)
         return
     try:
-        await locator.click(**kwargs, timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS)
+        await dispatch_browser_input(locator.click, **kwargs, timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS)
     except Exception as exc:
-        if _is_pointer_intercept_error(exc):
+        if BROWSER_INPUT_GUARD.get() is not None or _is_pointer_intercept_error(exc):
             raise
         if await locator.evaluate(_ACTIVATE_HIDDEN_TOGGLE_JS, timeout=_HIDDEN_TOGGLE_PROBE_TIMEOUT_MS) is True:
             return
@@ -453,10 +508,25 @@ async def resilient_hover(page: Page, selector: str) -> None:
     locator = page.locator(selector).first
     probe = await _probe_pointer_target(locator, check_hidden_toggle=False, require_enabled=False)
     if probe is None or probe.get("documentHidden") is not True:
-        await locator.hover()
+        await dispatch_browser_input(locator.hover)
         return
     cx, cy = _extract_hidden_pointer_point(selector, probe)
-    await page.mouse.move(cx, cy)
+    await dispatch_browser_input(page.mouse.move, cx, cy)
+
+
+@asynccontextmanager
+async def hold_mouse_button(page: Page) -> AsyncIterator[None]:
+    """Release a drag's button even if the down acknowledgement or the movement fails."""
+    released = False
+    try:
+        await page.mouse.down()
+        yield
+        await page.mouse.up()
+        released = True
+    finally:
+        if not released:
+            with suppress(Exception):
+                await asyncio.wait_for(page.mouse.up(), timeout=INPUT_RELEASE_TIMEOUT_SECONDS)
 
 
 async def resilient_drag(page: Page, start_selector: str, end_selector: str) -> None:
@@ -467,45 +537,40 @@ async def resilient_drag(page: Page, start_selector: str, end_selector: str) -> 
         require_enabled=False,
     )
     if start_probe is None or start_probe.get("documentHidden") is not True:
-        await page.drag_and_drop(start_selector, end_selector)
+        await dispatch_browser_input(page.drag_and_drop, start_selector, end_selector)
         return
     sx, sy = _extract_hidden_pointer_point(start_selector, start_probe)
     end_locator = page.locator(end_selector).first
     missing_end = f"Element is not attached to the DOM: {end_selector!r}"
     if callable(getattr(end_locator, "count", None)) and await end_locator.count() == 0:
         raise BrowserActionNotSentError(missing_end)
-    pressed = False
-    try:
+
+    async def drag() -> None:
         await page.mouse.move(sx, sy)
-        await page.mouse.down()
-        pressed = True
-        end_probe = await _probe_pointer_target(end_locator, check_hidden_toggle=False, require_enabled=False)
-        if end_probe is None:
-            raise RuntimeError(missing_end)
-        ex, ey = _extract_hidden_pointer_point(end_selector, end_probe)
-        await page.mouse.move(ex, ey, steps=5)
-        await page.mouse.up()
-        pressed = False
-    finally:
-        if pressed:
-            with suppress(Exception):
-                await page.mouse.up()
+        async with hold_mouse_button(page):
+            end_probe = await _probe_pointer_target(end_locator, check_hidden_toggle=False, require_enabled=False)
+            if end_probe is None:
+                raise RuntimeError(missing_end)
+            ex, ey = _extract_hidden_pointer_point(end_selector, end_probe)
+            await page.mouse.move(ex, ey, steps=5)
+
+    await dispatch_atomic_browser_gesture(drag, timeout=CDP_ACTION_TIMEOUT_SECONDS)
 
 
 async def _fill_contenteditable(locator: Any, value: str, *, before_value: str) -> None:  # noqa: ANN401 - Playwright Locator
     try:
-        await locator.fill(value)
+        await dispatch_browser_input(locator.fill, value)
     except Exception as exc:
         if "is not an <input>, <textarea> or [contenteditable]" not in str(exc):
             raise
-        if await locator.evaluate(_CONTENTEDITABLE_FALLBACK_JS, value) is not True:
+        if await dispatch_browser_input(locator.evaluate, _CONTENTEDITABLE_FALLBACK_JS, value) is not True:
             raise
         return
     after_value = await locator.evaluate("el => el.innerText ?? el.textContent ?? ''")
     if (
         after_value == before_value
         and before_value != value
-        and await locator.evaluate(_CONTENTEDITABLE_FALLBACK_JS, value) is not True
+        and await dispatch_browser_input(locator.evaluate, _CONTENTEDITABLE_FALLBACK_JS, value) is not True
     ):
         msg = "Failed to fill contenteditable element (input was cancelled or did not update value)."
         raise ValueError(msg)
@@ -525,7 +590,7 @@ async def _fallback_controlled_input(
     after_value = await locator.evaluate("el => el.value")
     if after_value != before_value or before_value == effective_value:
         return
-    await locator.evaluate(_NATIVE_SETTER_JS, effective_value)
+    await dispatch_browser_input(locator.evaluate, _NATIVE_SETTER_JS, effective_value)
 
 
 async def resilient_fill(
@@ -538,10 +603,10 @@ async def resilient_fill(
     """Fill or type ``value`` into ``selector``, preserving formatting, line breaks, and immutability."""
     locator = page.locator(selector).first
     if slowly:
-        await locator.type(value, delay=75)
+        await dispatch_browser_input(locator.type, value, delay=75)
         return
     if not callable(getattr(locator, "evaluate", None)):
-        await locator.fill(value)
+        await dispatch_browser_input(locator.fill, value)
         return
     probe: dict[str, Any] | None = None
     if callable(getattr(locator, "count", None)) and await locator.count() > 0:
@@ -552,7 +617,7 @@ async def resilient_fill(
     if probe is not None and probe.get("contenteditable"):
         await _fill_contenteditable(locator, value, before_value=str(probe.get("beforeValue", "")))
         return
-    await locator.fill(value)
+    await dispatch_browser_input(locator.fill, value)
     if probe is not None:
         await _fallback_controlled_input(locator, value, probe=probe)
 
@@ -562,14 +627,15 @@ async def resilient_select(page: Page, selector: str, values: list[str]) -> None
     locator = page.locator(selector).first
     if callable(getattr(locator, "evaluate", None)):
         with suppress(Exception):
-            await page.evaluate(_BLUR_OPEN_SELECT_JS)
-    await page.select_option(selector, values)
+            await dispatch_browser_input(page.evaluate, _BLUR_OPEN_SELECT_JS)
+    await dispatch_browser_input(page.select_option, selector, values)
 
 
 __all__ = [
     "DOM_POINTER_HELPERS_JS",
     "BrowserActionNotSentError",
     "dispatch_mouse_click",
+    "hold_mouse_button",
     "raise_pointer_probe_error",
     "resilient_click",
     "resilient_drag",
@@ -577,4 +643,5 @@ __all__ = [
     "resilient_hover",
     "resilient_select",
     "scroll_into_view_safe",
+    "suppress_pointer_preparation_errors",
 ]

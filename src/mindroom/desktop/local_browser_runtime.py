@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import os
 import re
 import shutil
 import sys
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -153,6 +155,41 @@ def load_async_playwright(*, override: Callable[[], Any] | None = None) -> Calla
         )
         raise PlaywrightBrowserError(msg) from exc
     return pw_async_playwright
+
+
+async def start_local_playwright(manager: Any) -> Playwright:  # noqa: ANN401 - lazy entrypoint and test managers
+    """Take ownership of the driver before awaiting Playwright's initialization handshake."""
+    if not hasattr(manager, "_client"):
+        # Older Playwright releases install the connection before waiting for initialization.
+        try:
+            return await manager.start()
+        except BaseException:
+            if getattr(manager, "_connection", None) is not None:
+                with suppress(Exception):
+                    await manager.__aexit__()
+            raise
+
+    from playwright._impl.out_of_process import PlaywrightClient  # noqa: PLC0415
+    from playwright.async_api import Playwright  # noqa: PLC0415
+
+    # In 1.65.3 the stock manager doesn't save its client until initialization succeeds.
+    client = manager._client = PlaywrightClient()
+    try:
+        playwright = Playwright(await asyncio.shield(client._playwright))
+    except BaseException:
+        transport = client._transport
+        transport.on_error_future.cancel()  # Wake a stalled initialization even if no reply comes back.
+        if (process := getattr(transport, "_proc", None)) is None:
+            client._playwright.cancel()  # asyncio tears down an in-progress subprocess spawn.
+        else:
+            # This unused driver has no browser session. Don't rely on it processing a graceful stop.
+            with suppress(ProcessLookupError):
+                process.kill()
+            await manager.__aexit__()  # Close stdin and join the reader/driver.
+        await asyncio.gather(client._playwright, transport.on_error_future, return_exceptions=True)
+        raise
+    playwright.stop = manager.__aexit__
+    return playwright
 
 
 def _cdp_version_url(validated_url: str) -> str:
@@ -341,6 +378,7 @@ __all__ = [
     "resolve_local_cdp_ws_url",
     "resolve_local_chromium_executable",
     "resolve_profile_chromium_executable",
+    "start_local_playwright",
     "validate_local_browser_url",
     "write_pdf_artifact",
 ]

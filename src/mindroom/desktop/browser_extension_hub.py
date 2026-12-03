@@ -71,6 +71,7 @@ class ExtensionPeer:
     instance_id: str = ""
     paused: bool = False
     attached_tab_ids: set[int] = field(default_factory=set)
+    relay_retirement: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
     _write_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _pending: dict[str, asyncio.Future[Any]] = field(default_factory=dict, repr=False)
     _pending_hooks: dict[str, Callable[[Any, ExtensionRPCError | None], None]] = field(default_factory=dict, repr=False)
@@ -81,7 +82,12 @@ class ExtensionPeer:
         """Whether this peer transport is still open."""
         return not self._disconnected and not self.writer.is_closing()
 
-    async def send_message(self, payload: dict[str, Any]) -> None:
+    async def send_message(
+        self,
+        payload: dict[str, Any],
+        *,
+        before_send: Callable[[], None] | None = None,
+    ) -> None:
         """Encode and send one JSON message over the Unix socket with transparent chunking."""
         if not self.connected:
             raise ExtensionPeerDisconnectedError
@@ -93,6 +99,8 @@ class ExtensionPeer:
         async with self._write_lock:
             if not self.connected:
                 raise ExtensionPeerDisconnectedError
+            if before_send is not None:
+                before_send()
             for frame in frames:
                 self.writer.write(struct.pack("<I", len(frame)) + frame)
             await self.writer.drain()
@@ -104,6 +112,7 @@ class ExtensionPeer:
         *,
         timeout_seconds: float = _DEFAULT_RPC_TIMEOUT_SECONDS,
         on_response: Callable[[Any, ExtensionRPCError | None], None] | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> Any:  # noqa: ANN401 - JSON RPC result varies by method
         """Send one correlated RPC request and await the extension response."""
         if not self.connected:
@@ -117,7 +126,10 @@ class ExtensionPeer:
         if on_response is not None:
             self._pending_hooks[request_id] = on_response
         try:
-            await self.send_message({"t": "req", "id": request_id, "method": method, "params": params or {}})
+            await self.send_message(
+                {"t": "req", "id": request_id, "method": method, "params": params or {}},
+                before_send=before_send,
+            )
             return await asyncio.wait_for(future, timeout=timeout_seconds)
         except TimeoutError as exc:
             msg = f"Browser extension RPC {method!r} timed out after {timeout_seconds:g}s."

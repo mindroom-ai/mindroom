@@ -43,7 +43,11 @@ from mindroom.custom_tools.desktop_attachment import (
     register_runtime_screenshot_attachment,
     screenshot_attachment_result_fields,
 )
-from mindroom.desktop.browser_contract import SUPPORTED_BROWSER_ACTIONS, browser_action_requires_control
+from mindroom.desktop.browser_contract import (
+    BROWSER_OUTCOME_UNKNOWN_WARNING,
+    SUPPORTED_BROWSER_ACTIONS,
+    browser_action_requires_control,
+)
 from mindroom.desktop.client import desktop_response_router
 from mindroom.desktop.configuration import DesktopConfigurationStatus
 from mindroom.desktop.media import download_encrypted_screenshot
@@ -62,9 +66,7 @@ from mindroom.server_fetch_url import is_loopback_url_target, validate_server_fe
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.media_attachments import finalize_tool_media
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
-from mindroom.tool_system.tool_function import (
-    ToolValue,  # noqa: TC001 - The schema reads the tool's annotations at runtime.
-)
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget  # noqa: TC001 - runtime constructor reflection
 from mindroom.worker_computer.browser_bundle import COMPUTER_BROWSER_EXECUTABLE
 
@@ -76,10 +78,10 @@ if TYPE_CHECKING:
     from mindroom.browser.destination_proxy import BrowserEgress
     from mindroom.config.models import FileAccess
     from mindroom.constants import RuntimePaths
+    from mindroom.desktop.client import DesktopResponseRouter
     from mindroom.tool_system.tool_function import ToolFunction
 
 _DEFAULT_PROFILE = "mindroom"
-_DESKTOP_STABLE_TARGETING_FALSE_TTL_SECONDS = 30.0
 _DEFAULT_AI_SNAPSHOT_MAX_CHARS = pc.DEFAULT_AI_SNAPSHOT_MAX_CHARS
 _TAB_TITLE_TIMEOUT_SECONDS = pc.TAB_TITLE_TIMEOUT_SECONDS
 _MAX_STAGED_UPLOAD_BYTES = pc.MAX_STAGED_UPLOAD_BYTES
@@ -360,6 +362,59 @@ def _browser_help_payload(action: str) -> dict[str, Any]:
         ],
         "status": "ok",
     }
+
+
+def _safe_failed_batch_progress(result: Mapping[str, object]) -> dict[str, object]:
+    completed, total, failed = (result.get(key) for key in ("completedSteps", "totalSteps", "failedStep"))
+    if (
+        result.get("kind") != "batch"
+        or type(completed) is not int
+        or type(total) is not int
+        or not 0 <= completed < total <= pc.MAX_BATCH_STEPS
+        or not isinstance(failed, dict)
+        or type(index := failed.get("index")) is not int
+        or index != completed  # The producer's index is zero-based.
+    ):
+        return {}
+    step: dict[str, object] = {"index": index}
+    if (kind := failed.get("kind")) in pc.BATCH_STEP_KINDS:
+        step["kind"] = kind
+    return {"completedSteps": completed, "totalSteps": total, "failedStep": step}
+
+
+def _desktop_browser_failure(result: Mapping[str, object], *, is_act_batch: bool, wire_ok: bool) -> ToolOutcome | None:
+    """Translate execution failures without exposing driver diagnostics or implying safe replay."""
+    outcome = result.get("action_outcome")
+    if outcome != "unknown" and not (is_act_batch and (not wire_ok or result.get("status") == "error")):
+        return None
+    progress = _safe_failed_batch_progress(result)
+    interrupted = is_act_batch and result.get("interrupted_by_user") is True
+    if outcome == "not_sent" and progress.get("completedSteps", 0 if interrupted else None) != 0:
+        outcome = None
+    warning = BROWSER_OUTCOME_UNKNOWN_WARNING
+    if is_act_batch:
+        detail = (
+            "The helper reports that requested input was not sent."
+            if outcome == "not_sent"
+            else "The batch outcome is unknown; actions may already have taken effect."
+            if outcome == "unknown"
+            else "The desktop browser batch failed; actions may already have taken effect."
+            if outcome == "partial" or progress
+            else "The desktop browser batch failed. Check desktop access and browser status."
+        )
+        warning = (
+            "Do not retry the batch automatically. Read a desktop snapshot(diff=False) with the original targetId. "
+            f"If omitted or uncertain, list tabs or stop. The new read shows later state, not failure-time evidence. {detail}"
+        )
+    payload: dict[str, object] = {"action_outcome": outcome} if outcome in ("not_sent", "partial", "unknown") else {}
+    if interrupted:
+        payload.update({flag: True for flag in ("interrupted_by_user", "requires_requery") if result.get(flag) is True})
+        warning = f"Interrupted by Esc. {warning}"
+    return ToolOutcome(
+        content=json.dumps({**payload, "warning": warning, **progress}),
+        is_error=True,
+        counts_as_tool_failure=False,
+    )
 
 
 async def _host_call_within_time_limit[T](action: str, call: Awaitable[T]) -> T:
@@ -703,7 +758,6 @@ class BrowserTools(Toolkit):
         self._timeout_seconds = float(timeout_seconds)
         self._command_session_id = uuid4().hex
         self._command_sequences = count()
-        self._desktop_stable_targeting: dict[tuple[str, str, str], tuple[bool, float]] = {}
         self._worker_display: str | None = None
         self._worker_workspace: Path | None = None
         self._worker_process_env: dict[str, str] | None = None
@@ -1414,9 +1468,8 @@ class BrowserTools(Toolkit):
         assert credential_scope is not None
         requester_id, agent_name = credential_scope
         target = self._resolve_desktop_target(credential_scope)
-        device_key = (target.user_id, target.device_id, target.ed25519)
-        cached_entry = self._desktop_stable_targeting.get(device_key)
-        known_stable: bool | None = cached_entry[0] if cached_entry is not None else None
+        router = desktop_response_router(context.client)
+        known_stable = router.browser_stable_targeting(target, credential_scope)
         normalized_target_url = _clean_str(target_url) if action in {"open", "navigate"} else None
         needs_stable = (
             action not in SUPPORTED_BROWSER_ACTIONS
@@ -1435,79 +1488,49 @@ class BrowserTools(Toolkit):
         )
         # Validate arguments and URLs before any Matrix round trip (including capability probes).
         precheck_stable = True if probe_stable else known_stable
+        kwargs: dict[str, Any] = {
+            "target_url": target_url,
+            "target_id": target_id,
+            "limit": limit,
+            "max_chars": max_chars,
+            "mode": mode,
+            "snapshot_format": snapshot_format,
+            "refs": refs,
+            "interactive": interactive,
+            "compact": compact,
+            "diff": diff,
+            "selector": selector,
+            "depth": depth,
+            "full_page": full_page,
+            "ref": ref,
+            "input_ref": input_ref,
+            "element": element,
+            "image_type": image_type,
+            "return_attachment": return_attachment,
+            "level": level,
+            "paths": paths,
+            "timeout_ms": timeout_ms,
+            "accept": accept,
+            "prompt_text": prompt_text,
+            "request": request,
+            "observation": observation,
+            "focus": focus,
+            "allow_private_networks": self._allow_private_networks,
+        }
         parameters = await run_browser_tool_url_check(
             _desktop_browser_parameters,
             action,
             stable_targeting=precheck_stable,
-            target_url=target_url,
-            target_id=target_id,
-            limit=limit,
-            max_chars=max_chars,
-            mode=mode,
-            snapshot_format=snapshot_format,
-            refs=refs,
-            interactive=interactive,
-            compact=compact,
-            diff=diff,
-            selector=selector,
-            depth=depth,
-            full_page=full_page,
-            ref=ref,
-            input_ref=input_ref,
-            element=element,
-            image_type=image_type,
-            return_attachment=return_attachment,
-            level=level,
-            paths=paths,
-            timeout_ms=timeout_ms,
-            accept=accept,
-            prompt_text=prompt_text,
-            request=request,
-            observation=observation,
-            focus=focus,
-            allow_private_networks=self._allow_private_networks,
+            **kwargs,
         )
         if probe_stable:
-            known_stable = await self._ensure_desktop_stable_targeting(
-                cached_entry=cached_entry,
-                context_client=context.client,
-                target=target,
-                device_key=device_key,
-                requester_id=requester_id,
-                agent_name=agent_name,
-            )
+            known_stable = await self._ensure_desktop_stable_targeting(router, target, credential_scope)
             if known_stable is False:
                 parameters = await run_browser_tool_url_check(
                     _desktop_browser_parameters,
                     action,
                     stable_targeting=False,
-                    target_url=target_url,
-                    target_id=target_id,
-                    limit=limit,
-                    max_chars=max_chars,
-                    mode=mode,
-                    snapshot_format=snapshot_format,
-                    refs=refs,
-                    interactive=interactive,
-                    compact=compact,
-                    diff=diff,
-                    selector=selector,
-                    depth=depth,
-                    full_page=full_page,
-                    ref=ref,
-                    input_ref=input_ref,
-                    element=element,
-                    image_type=image_type,
-                    return_attachment=return_attachment,
-                    level=level,
-                    paths=paths,
-                    timeout_ms=timeout_ms,
-                    accept=accept,
-                    prompt_text=prompt_text,
-                    request=request,
-                    observation=observation,
-                    focus=focus,
-                    allow_private_networks=self._allow_private_networks,
+                    **kwargs,
                 )
         now_ms = round(time.time() * 1000)
         command = DesktopCommand(
@@ -1521,22 +1544,22 @@ class BrowserTools(Toolkit):
             agent_name=agent_name,
             parameters={"browser_action": action, "browser_parameters": parameters},
         )
-        response = await desktop_response_router(context.client).request(
-            target,
-            command,
-            timeout_seconds=self._timeout_seconds,
-        )
-        if not response.ok:
+        response = await router.request(target, command, timeout_seconds=self._timeout_seconds)
+        is_act_batch = action == "act" and request is not None and _clean_str(request.get("kind")) == "batch"
+        if not response.ok and not is_act_batch:
             error_message = response.error or "Desktop Playwright browser request failed."
-            if "stable page identity is unavailable" in error_message:
-                self._desktop_stable_targeting[device_key] = (False, time.monotonic())
+            if response.result.get("interrupted_by_user") is True:
+                return ToolOutcome(
+                    content=json.dumps({**response.result, "error": error_message}, sort_keys=True, ensure_ascii=False),
+                    is_error=True,
+                    counts_as_tool_failure=False,
+                )
             raise ValueError(error_message)
+        if (
+            failure := _desktop_browser_failure(response.result, is_act_batch=is_act_batch, wire_ok=response.ok)
+        ) is not None:
+            return failure
         result_payload = dict(response.result)
-        if isinstance(result_payload.get("stable_targeting"), bool):
-            self._desktop_stable_targeting[device_key] = (
-                cast("bool", result_payload["stable_targeting"]),
-                time.monotonic(),
-            )
         if response.screenshot is None:
             return json.dumps(result_payload, sort_keys=True, ensure_ascii=False)
         if return_attachment:
@@ -1568,57 +1591,29 @@ class BrowserTools(Toolkit):
 
     async def _ensure_desktop_stable_targeting(
         self,
-        *,
-        cached_entry: tuple[bool, float] | None,
-        context_client: Any,  # noqa: ANN401 - Matrix AsyncClient
+        router: DesktopResponseRouter,
         target: PinnedMatrixDevice,
-        device_key: tuple[str, str, str],
-        requester_id: str,
-        agent_name: str,
+        scope: tuple[str, str],
     ) -> bool:
-        now_mono = time.monotonic()
-        if cached_entry is not None and (
-            cached_entry[0] is True or (now_mono - cached_entry[1]) < _DESKTOP_STABLE_TARGETING_FALSE_TTL_SECONDS
-        ):
-            return cached_entry[0]
-        return await self._refresh_desktop_stable_targeting(
-            context_client=context_client,
-            target=target,
-            device_key=device_key,
-            requester_id=requester_id,
-            agent_name=agent_name,
-        )
-
-    async def _refresh_desktop_stable_targeting(
-        self,
-        *,
-        context_client: Any,  # noqa: ANN401 - Matrix AsyncClient
-        target: PinnedMatrixDevice,
-        device_key: tuple[str, str, str],
-        requester_id: str,
-        agent_name: str,
-    ) -> bool:
-        """Re-probe desktop browser status once when stable_targeting was cached False, so mode switches take effect."""
-        now_ms = round(time.time() * 1000)
-        probe = DesktopCommand(
-            request_id=uuid4().hex,
-            session_id=self._command_session_id,
-            sequence=next(self._command_sequences),
-            issued_at_ms=now_ms,
-            expires_at_ms=now_ms + round(self._timeout_seconds * 1000),
-            action="browser_observe",
-            requester_id=requester_id,
-            agent_name=agent_name,
-            parameters={"browser_action": "status", "browser_parameters": {}},
-        )
-        response = await desktop_response_router(context_client).request(
-            target,
-            probe,
-            timeout_seconds=self._timeout_seconds,
-        )
-        stable = bool(response.ok and response.result.get("stable_targeting") is True)
-        self._desktop_stable_targeting[device_key] = (stable, time.monotonic())
-        return stable
+        if (stable := router.browser_stable_targeting(target, scope)) is not None:
+            return stable
+        async with router.browser_probe_lock(target, scope):
+            if (stable := router.browser_stable_targeting(target, scope)) is not None:
+                return stable
+            now_ms = round(time.time() * 1000)
+            probe = DesktopCommand(
+                request_id=uuid4().hex,
+                session_id=self._command_session_id,
+                sequence=next(self._command_sequences),
+                issued_at_ms=now_ms,
+                expires_at_ms=now_ms + round(self._timeout_seconds * 1000),
+                action="browser_observe",
+                requester_id=scope[0],
+                agent_name=scope[1],
+                parameters={"browser_action": "status", "browser_parameters": {}},
+            )
+            response = await router.request(target, probe, timeout_seconds=self._timeout_seconds)
+            return response.ok and response.result.get("stable_targeting") is True
 
     async def _status_payload(self, profile_name: str) -> dict[str, Any]:
         session = self._session
