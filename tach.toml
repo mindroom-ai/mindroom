@@ -1530,7 +1530,7 @@ depends_on = ["mindroom.providers.extra_kwargs", "mindroom.providers.wire_option
 
 [[modules]]
 path = "mindroom.providers.openai.openrouter_cache"
-depends_on = ["mindroom.providers.cache_ladder"]
+depends_on = ["mindroom.providers.cache_ladder", "mindroom.providers.names"]
 
 [[modules]]
 path = "mindroom.providers.identity"
@@ -4840,6 +4840,7 @@ depends_on = [
 path = "mindroom.history.idle_keep_warm"
 depends_on = [
     "mindroom.background_tasks",
+    "mindroom.config.models",
     "mindroom.helper_usage",
     "mindroom.history.idle_compaction",
     "mindroom.history.runtime",

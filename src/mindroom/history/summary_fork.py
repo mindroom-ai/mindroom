@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from mindroom.history.request_size import RequestSizer
     from mindroom.history.types import HistoryScope, ScopeSummary
     from mindroom.llm.prompt_cache import PromptCacheReason
-    from mindroom.llm.provider import ModelIdentity
+    from mindroom.llm.provider import ModelIdentity, ModelProvider
     from mindroom.llm.runs import AnyRunRecord
 
 type WarmFrameKey = tuple[Path, str, str]
@@ -124,9 +124,26 @@ def build_scope_fork(
     summary: ScopeSummary | None,
     runs: Sequence[AnyRunRecord],
     pruned_tool_outputs: Mapping[str, int] | None = None,
-    native_basis: str | None = None,
 ) -> SummaryFork:
     """Build a turn-less whole-history fork candidate covering ``summary`` and ``runs``."""
+    return SummaryFork(
+        sizer=sizer,
+        request=build_scope_replay_request(template, system_messages, scope, summary, runs, pruned_tool_outputs),
+        context_window=context_window,
+        reserve_tokens=reserve_tokens,
+        mid_turn=False,
+    )
+
+
+def build_scope_replay_request(
+    template: ModelRequest,
+    system_messages: Sequence[Message],
+    scope: HistoryScope,
+    summary: ScopeSummary | None,
+    runs: Sequence[AnyRunRecord],
+    pruned_tool_outputs: Mapping[str, int] | None = None,
+) -> ModelRequest:
+    """Rebuild whole-history replay without sizing it or appending any new input."""
     history = scope_history_messages(
         runs,
         scope=scope,
@@ -135,15 +152,7 @@ def build_scope_fork(
         max_tool_calls_from_history=None,
         pruned_tool_outputs=pruned_tool_outputs,
     )
-    messages = (*system_messages, *request_layout(summary=summary, history=history))
-    return SummaryFork(
-        sizer=sizer,
-        request=replace(template, messages=messages),
-        context_window=context_window,
-        reserve_tokens=reserve_tokens,
-        mid_turn=False,
-        native_basis=native_basis,
-    )
+    return replace(template, messages=(*system_messages, *request_layout(summary=summary, history=history)))
 
 
 def holds_fold_basis(
@@ -278,7 +287,10 @@ def prepare_fork_request(
         assert native.threshold is not None
         if size.tokens + 4_096 >= native.threshold:
             return None, "near_native_trigger"
-    return pin_warm_dispatch(fork, fork_request, clock) if fork_only else (fork_request, None)
+    if not fork_only:
+        return fork_request, None
+    answer = next(message for message in reversed(base.messages) if message.role == "assistant")
+    return pin_warm_dispatch(fork.sizer.model, answer, fork_request, clock)
 
 
 def compaction_fork_request(base: ModelRequest, *, warm_only: bool) -> ModelRequest:
@@ -297,13 +309,12 @@ def compaction_fork_request(base: ModelRequest, *, warm_only: bool) -> ModelRequ
 
 
 def pin_warm_dispatch(
-    fork: SummaryFork,
+    model: ModelProvider,
+    answer: Message,
     request: ModelRequest,
     clock: Callable[[], float],
 ) -> tuple[ModelRequest | None, str | None]:
     """Recheck the proven cache's lifetime and routing at send time; refuse gateway model lists."""
-    model = fork.sizer.model
-    answer = next(message for message in reversed(fork.request.messages) if message.role == "assistant")
     if answer.meta.fallback_model is not None or answering_identity(answer, model.identity) != model.identity:
         return None, "different_model"
     context = answer.metrics.context
@@ -367,6 +378,7 @@ __all__ = [
     "WarmFrameKey",
     "build_fork_compaction_prompt",
     "build_scope_fork",
+    "build_scope_replay_request",
     "clear_fork_frames",
     "compaction_fork_request",
     "has_fork_frame",

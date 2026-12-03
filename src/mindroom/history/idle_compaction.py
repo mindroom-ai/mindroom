@@ -82,11 +82,11 @@ def resolve_idle_prompt_cache_policy(config: Config, model_name: str) -> PromptC
     return configured_prompt_cache_policy(model_config) if model_config is not None else None
 
 
-def latest_idle_answer(visible_runs: Sequence[AnyRunRecord]) -> Message | None:
-    """Find the newest assistant answer in the visible runs, not a replayed copy."""
+def latest_idle_anchor(visible_runs: Sequence[AnyRunRecord]) -> tuple[AnyRunRecord, Message] | None:
+    """Find the newest assistant answer and its owning run, not a replayed copy."""
     return next(
         (
-            message
+            (run, message)
             for run in reversed(visible_runs)
             for message in reversed(run.messages)
             if message.role == "assistant" and not message.from_history
@@ -97,8 +97,8 @@ def latest_idle_answer(visible_runs: Sequence[AnyRunRecord]) -> Message | None:
 
 def latest_answer_window(visible_runs: Sequence[AnyRunRecord]) -> tuple[float, float] | None:
     """Return the idle anchor's cache activity, including confirmed keep-warm hits."""
-    answer = latest_idle_answer(visible_runs)
-    return effective_activity_window(answer) if answer is not None else None
+    anchor = latest_idle_anchor(visible_runs)
+    return effective_activity_window(anchor[1]) if anchor is not None else None
 
 
 def _idle_timing(

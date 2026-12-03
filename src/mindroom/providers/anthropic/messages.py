@@ -113,9 +113,9 @@ from mindroom.providers.errors import (
 )
 from mindroom.providers.extra_kwargs import force_prewarm_kwargs, sdk_request_body, settings_params
 from mindroom.providers.google_adc import load_ambient_google_credentials, with_runtime_application_credentials
-from mindroom.providers.identity import model_identity
+from mindroom.providers.identity import model_identity, resolve_base_url
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
-from mindroom.providers.names import ENDPOINT_VARIABLES, provider_route
+from mindroom.providers.names import ENDPOINT_VARIABLES, is_openrouter_anthropic_model, provider_route
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.runtime_env_policy import AWS_ENV_BY_KEY, VERTEXAI_CLAUDE_ENV_BY_KEY
 from mindroom.token_counting.families import counter_for_model
@@ -669,6 +669,9 @@ class ClaudeProvider:
     def _prepare(self, request: ModelRequest) -> tuple[_AsyncClaudeClient, _RequestBody]:
         """Build the wire body and the SDK client of one request."""
         body = self._request_body(request)
+        if request.prewarm and not self.capabilities.prompt_cache_prewarm:
+            reason = "prewarm_unsupported"
+            raise WarmCacheUnavailableError(reason)
         return self._client(), body
 
     def _client(self) -> _AsyncClaudeClient:
@@ -1012,7 +1015,13 @@ def _claude_capabilities(
         prompt_cache=prompt_cache,
         prompt_cache_prewarm=(
             route == "anthropic"
-            and endpoint in {ANTHROPIC_BASE_URL_DEFAULT, ANTHROPIC_OPENROUTER_BASE_URL}
+            and (
+                endpoint == ANTHROPIC_BASE_URL_DEFAULT
+                or (
+                    endpoint == ANTHROPIC_OPENROUTER_BASE_URL
+                    and is_openrouter_anthropic_model(settings.sent_model_id(model_id))
+                )
+            )
             and prompt_cache is not None
             and (settings.effective_thinking() or {}).get("type") != "enabled"
             and not contains_cache_marker(sdk_request_body(settings.request_params or {}, _SDK_OPTION_KEYS))
@@ -1027,10 +1036,9 @@ def _anthropic_kwargs(authored: dict[str, Any], api_key: str | None, runtime_pat
     client_params = kwargs.get("client_params") or {}
     if "base_url" in kwargs or "base_url" in client_params:
         return kwargs
-    name = ENDPOINT_VARIABLES["anthropic"]
-    base_url = get_secret_from_env(name, runtime_paths=runtime_paths)
+    base_url = resolve_base_url("anthropic", runtime_paths)
     # Given no endpoint, the SDK reads the variable itself and would take an exported blank as one.
-    if base_url is None and name in runtime_paths.process_env:
+    if base_url is None and ENDPOINT_VARIABLES["anthropic"] in runtime_paths.process_env:
         base_url = ANTHROPIC_BASE_URL_DEFAULT
     if base_url is not None:
         kwargs["client_params"] = {**client_params, "base_url": base_url}

@@ -17,23 +17,8 @@ from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complet
 from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.config.models import resolve_prompt_cache_keep_warm
 from mindroom.history.compaction import ConversationChangedError, SummaryBudgetExceededError
-from mindroom.history.idle_compaction import (
-    compact_idle_scope,
-    fast_below_idle_threshold,
-    idle_compaction_window,
-    idle_policy_eligible,
-    idle_session_blocked,
-    latest_idle_answer,
-    resolve_idle_compaction_threshold,
-    resolve_idle_prompt_cache_policy,
-)
-from mindroom.history.idle_keep_warm import (
-    cached_anchor_tokens,
-    idle_keep_warm_window,
-    keep_warm_idle_scope,
-    keep_warm_ping_cap,
-    keep_warm_policy_eligible,
-)
+from mindroom.history.idle_compaction import compact_idle_scope, idle_session_blocked, latest_idle_anchor
+from mindroom.history.idle_keep_warm import idle_keep_warm_window, idle_work_settings, keep_warm_idle_scope
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import scope_visible_runs
 from mindroom.history.session_context import load_scope_session, scope_session_database_path
@@ -82,14 +67,11 @@ class _PingAnchor(NamedTuple):
 
 
 def _ping_anchor(key: _CandidateKey, answer: Message | None) -> _PingAnchor | None:
-    if answer is None:
-        return None
-    stamp, route = answer.meta.request_identity, answer.meta.cache_routing
-    return (
-        _PingAnchor(key, answer.id, stamp, route)
-        if stamp and route and is_v2_stamp(stamp) and is_v2_stamp(route)
-        else None
-    )
+    if answer is not None:
+        stamp, route = answer.meta.request_identity, answer.meta.cache_routing
+        if stamp and route and is_v2_stamp(stamp) and is_v2_stamp(route):
+            return _PingAnchor(key, answer.id, stamp, route)
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,28 +232,17 @@ class IdleCompactionService:
         ):
             return
         paths = self.runtime_paths
-        turn_model = resolve_turn_model(
-            config,
-            paths,
-            ModelScope(entity, room, thread),
-            TurnBudget(self.budget_monitor, requester_id, log_fallback=False),
+        model_scope = ModelScope(entity, room, thread)
+        idle_config = (
+            history.compaction_config.idle
+            if history.idle_compaction_enabled and not candidate.compaction_checked
+            else None
         )
-        model_name = turn_model.model_name
-        idle = history.compaction_config.idle
-        policy = resolve_idle_prompt_cache_policy(config, model_name)
-        keep_warm_cfg = resolve_prompt_cache_keep_warm(config, entity)
-        model_config = config.models.get(model_name)
-        effective_cap = keep_warm_ping_cap(keep_warm_cfg, model_config)
-        compaction_active = (
-            idle is not None
-            and history.idle_compaction_enabled
-            and not candidate.compaction_checked
-            and idle_policy_eligible(policy, idle.idle_seconds)
-        )
-        keep_warm_active = (
-            keep_warm_cfg.enabled and thread is not None and keep_warm_policy_eligible(policy) and effective_cap > 0
-        )
-        if not (compaction_active or keep_warm_active):
+        settings_for = partial(idle_work_settings, config, entity, idle=idle_config, threaded=thread is not None)
+        turn_model = resolve_turn_model(config, paths, model_scope, None)
+        settings = settings_for(turn_model.model_name)
+        budgets = config.budgets
+        if not settings.enabled and (budgets is None or not settings_for(budgets.fallback_model).enabled):
             return
         scope = HistoryScope("team" if entity in config.teams else "agent", entity)
         identity = bot.tool_runtime_support.build_execution_identity(target=target, user_id=requester_id)
@@ -292,50 +263,62 @@ class IdleCompactionService:
         if context is None or (session := context.session) is None or idle_session_blocked(session):
             return
         runs = scope_visible_runs(session)
-        now = self.clock()
-        compaction_window = (
-            idle_compaction_window(
-                session.updated_at,
-                runs,
-                policy=policy,
-                idle_seconds_override=idle.idle_seconds,
-                now=now,
+        if (latest := latest_idle_anchor(runs)) is None or self._pending.get(key) is not candidate:
+            return
+        run, answer = latest
+        # A fixed reply may have requeued a shared thread for someone who did not use this cache.
+        payer = run.user_id
+        if payer is not None and payer != requester_id:
+            if key.execution_identity_key is not None:
+                return  # Never switch private workspaces based on a stored run.
+            requester_id = payer
+            identity = bot.tool_runtime_support.build_execution_identity(target=target, user_id=payer)
+        if budgets is not None:
+            turn_model = resolve_turn_model(
+                config,
+                paths,
+                model_scope,
+                TurnBudget(self.budget_monitor, payer, log_fallback=False),
             )
-            if compaction_active and idle is not None
-            else None
-        )
-        answer = latest_idle_answer(runs)
+            settings = settings_for(turn_model.model_name)
+        model_name = turn_model.model_name
+        idle, policy, min_tokens, ping_cap = settings
         anchor = _ping_anchor(key, answer)
         pings_sent = self._ping_progress.get(anchor, 0) if anchor is not None else None
         if anchor is not None and anchor in self._ping_progress:
             self._ping_progress.move_to_end(anchor)
-        keep_warm_window = (
-            idle_keep_warm_window(session.updated_at, runs, policy=policy, now=now)
-            if keep_warm_active
-            and pings_sent is not None
-            and pings_sent < effective_cap
-            and answer is not None
-            and cached_anchor_tokens(answer) >= keep_warm_cfg.min_tokens
-            else None
-        )
-        # A ping cannot precede compaction, even with an explicit idle delay.
-        window = compaction_window or keep_warm_window
-        if window is None or self._pending.get(key) is not candidate:
+        now = self.clock()
+        plan = settings.deadlines(session.updated_at, runs, answer, pings_sent, now)
+        if (window := plan.deadline(now)) is None:
             return
 
-        def schedule(update: _PendingCandidate) -> None:
+        def schedule(at: float, *, ping: bool = False, retry: bool = False) -> None:
             if self._pending.get(key) is candidate:
-                self._pending[key] = update
+                self._pending[key] = replace(
+                    candidate,
+                    wake_at=at,
+                    compaction_checked=candidate.compaction_checked or ping,
+                    retried=not ping and (retry or candidate.retried),
+                )
 
         fire_at, warm_expires_at = window
         if fire_at > now:
-            schedule(replace(candidate, wake_at=fire_at))
+            schedule(fire_at)
             return
+
+        def ping_due() -> bool:
+            current = self.clock()
+            if (ping := plan.deadline(current, compaction_checked=True)) is None:
+                return False
+            if ping[0] <= current:
+                return True
+            schedule(ping[0], ping=True)
+            return False
 
         def retry() -> None:
             wake_at = self.clock() + _TRANSIENT_RETRY_SECONDS
             if not candidate.retried and wake_at < warm_expires_at:
-                schedule(replace(candidate, wake_at=wake_at, retried=True))
+                schedule(wake_at, retry=True)
 
         blockers = bot.idle_blocker(room, thread)
         sync_blocked, journal_blocked = blockers
@@ -343,11 +326,12 @@ class IdleCompactionService:
             retry()
             return
         redactions = partial(bot.redacted_history_events_for_room, room)
-        if compaction_window is not None:
+        if plan.compaction is not None:
             if await remove_history_of_redacted_events(context.storage, session, redactions):
                 runs = scope_visible_runs(session)
-                anchor = _ping_anchor(key, latest_idle_answer(runs))
-                keep_warm_window = None
+                latest = latest_idle_anchor(runs)
+                anchor = _ping_anchor(key, latest[1]) if latest is not None else None
+                plan = plan._replace(keep_warm=None)
         elif await redacted_scope_history_events(context.storage, session, redactions):
             return
         inputs = resolve_history_preparation_inputs(
@@ -356,22 +340,9 @@ class IdleCompactionService:
             active_model_name=model_name,
             active_context_window=turn_model.context_window,
         )
-        threshold = (
-            resolve_idle_compaction_threshold(inputs.execution_plan, idle)
-            if compaction_window is not None and idle is not None
-            else None
-        )
-        if not runs or (
-            threshold is not None
-            and fast_below_idle_threshold(runs, model_config=model_config, idle_threshold=threshold)
-        ):
-            threshold = None
-        if threshold is None:
-            if keep_warm_window is None:
-                return
-            if keep_warm_window[0] > self.clock():
-                schedule(replace(candidate, wake_at=keep_warm_window[0], compaction_checked=True, retried=False))
-                return
+        threshold = plan.compaction_threshold(inputs, idle, runs, config.models.get(model_name))
+        if threshold is None and not ping_due():
+            return
         if thread is not None:
             try:
                 content = await get_thread_tag_content(client, room, thread, RESOLVED_THREAD_TAG)
@@ -426,7 +397,7 @@ class IdleCompactionService:
                     prices=model_prices(self.config_provider()),
                 )
                 self.budget_monitor.response_finished(
-                    requester_id,
+                    payer,
                     None if unknown else amount,
                     datetime.fromtimestamp(usage.created_at, tz=UTC),
                 )
@@ -462,13 +433,8 @@ class IdleCompactionService:
                         before_request=before_compaction,
                         clock=self.clock,
                     )
-                    if dispatched or outcome is not None:
+                    if dispatched or outcome is not None or not ping_due():
                         return
-                if keep_warm_window is None:
-                    return
-                if keep_warm_window[0] > self.clock():
-                    schedule(replace(candidate, wake_at=keep_warm_window[0], compaction_checked=True, retried=False))
-                    return
                 assert anchor is not None
                 assert pings_sent is not None
                 sent = False
@@ -488,8 +454,8 @@ class IdleCompactionService:
                         runtime_paths=paths,
                         runs=runs,
                         answer_id=anchor.answer_id,
-                        min_tokens=keep_warm_cfg.min_tokens,
-                        requester_id=requester_id,
+                        min_tokens=min_tokens,
+                        requester_id=payer,
                         before_request=before_ping,
                         can_touch=lambda: not self._stopped,
                         clock=self.clock,
@@ -501,12 +467,12 @@ class IdleCompactionService:
                         self._remember_ping(anchor, pings_sent + 1 if refreshed else None)
                 if (
                     refreshed
-                    and pings_sent + 1 < effective_cap
+                    and pings_sent + 1 < ping_cap
                     and (
                         next_window := idle_keep_warm_window(session.updated_at, runs, policy=policy, now=self.clock())
                     )
                 ):
-                    schedule(replace(candidate, wake_at=next_window[0], compaction_checked=True, retried=False))
+                    schedule(next_window[0], ping=True)
 
         await bot.run_idle_compaction(
             target,

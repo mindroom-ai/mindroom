@@ -238,10 +238,10 @@ async def compact_native_scope(  # noqa: C901, PLR0915 - keep the provider call 
         raise ConversationChangedError
     idle = warm_clock is not None
     request = compaction_fork_request(replace(fork.request, compact_on_demand=True), warm_only=idle)
-    sent = request if warm_clock is None else pin_warm_dispatch(fork, request, warm_clock)[0]
+    model = fork.sizer.model
+    sent = request if warm_clock is None else pin_warm_dispatch(model, answer, request, warm_clock)[0]
     if sent is None:
         return None
-    model = fork.sizer.model
     try:
         item, usage = await request_native_compaction(
             model=model,

@@ -55,6 +55,11 @@ def provider_route(provider: str) -> str:
     return _PROVIDER_ALIASES.get(canonical, canonical)
 
 
+def is_openrouter_anthropic_model(model_id: str) -> bool:
+    """Whether OpenRouter routes the named model to an Anthropic-family upstream."""
+    return model_id.startswith(("anthropic/", "~anthropic/"))
+
+
 def is_openrouter_gemini_model(model: str) -> bool:
     """Return whether OpenRouter routes the ``model`` a request names through its Gemini request translator."""
     return model.casefold().startswith(_OPENROUTER_GEMINI_MODEL_PREFIXES)

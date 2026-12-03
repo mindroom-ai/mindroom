@@ -144,24 +144,18 @@ def prompt_activity_window(message: Message) -> tuple[float, float] | None:
 type SessionWarmKey = tuple[Path, str, str, ModelIdentity, str]
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class _Refresh:
+    request_key: tuple[str, str]
+    session_key: SessionWarmKey | None
+    window: tuple[float, float]
+
+
 _REFRESH_LOCK = Lock()
 _MAX_REFRESHES = 512
-_CACHE_REFRESHES: OrderedDict[tuple[str, str], tuple[float, float]] = OrderedDict()
-_SESSION_WARM_TOUCHES: OrderedDict[SessionWarmKey, float] = OrderedDict()
-
-
-def _remember[K, T](ledger: OrderedDict[K, T], key: K, value: T) -> None:
-    ledger[key] = value
-    ledger.move_to_end(key)
-    if len(ledger) > _MAX_REFRESHES:
-        ledger.popitem(last=False)
-
-
-def _lookup[K, T](ledger: OrderedDict[K, T], key: K) -> T | None:
-    value = ledger.get(key)
-    if value is not None:
-        ledger.move_to_end(key)
-    return value
+_REFRESHES: OrderedDict[_Refresh, None] = OrderedDict()
+_BY_REQUEST: dict[tuple[str, str], _Refresh] = {}
+_BY_SESSION: dict[SessionWarmKey, _Refresh] = {}
 
 
 def record_prompt_cache_refresh(
@@ -172,13 +166,34 @@ def record_prompt_cache_refresh(
     finished_at: float,
     session_key: SessionWarmKey | None = None,
 ) -> None:
-    """Record a confirmed cache hit without modifying the answer or session it refreshed."""
+    """Index a confirmed hit by both its proof and its owning session, with one shared LRU."""
     key, window = (request_identity, cache_route_key), (started_at, finished_at)
+    refresh = _Refresh(key, session_key, window)
     with _REFRESH_LOCK:
-        if (previous := _CACHE_REFRESHES.get(key)) is None or window >= previous:
-            _remember(_CACHE_REFRESHES, key, window)
-        if session_key is not None and finished_at >= _SESSION_WARM_TOUCHES.get(session_key, float("-inf")):
-            _remember(_SESSION_WARM_TOUCHES, session_key, finished_at)
+        prior = _BY_REQUEST.get(key)
+        touched = _BY_SESSION.get(session_key) if session_key is not None else None
+        replace_request = prior is None or window >= prior.window
+        replace_session = session_key is not None and (touched is None or finished_at >= touched.window[1])
+        if not (replace_request or replace_session):
+            return
+        _REFRESHES[refresh] = None
+        if replace_request:
+            _BY_REQUEST[key] = refresh
+        if replace_session and session_key is not None:
+            _BY_SESSION[session_key] = refresh
+        for old in (prior, touched):
+            if (
+                old is not None
+                and _BY_REQUEST.get(old.request_key) is not old
+                and (old.session_key is None or _BY_SESSION.get(old.session_key) is not old)
+            ):
+                _REFRESHES.pop(old, None)
+        if len(_REFRESHES) > _MAX_REFRESHES:
+            old, _ = _REFRESHES.popitem(last=False)
+            if _BY_REQUEST.get(old.request_key) is old:
+                del _BY_REQUEST[old.request_key]
+            if old.session_key is not None and _BY_SESSION.get(old.session_key) is old:
+                del _BY_SESSION[old.session_key]
 
 
 def effective_activity_window(message: Message, *, routing: str | None = None) -> tuple[float, float] | None:
@@ -190,21 +205,28 @@ def effective_activity_window(message: Message, *, routing: str | None = None) -
     if base is None or identity is None or route is None or not (is_v2_stamp(identity) and is_v2_stamp(route)):
         return base
     with _REFRESH_LOCK:
-        refreshed = _lookup(_CACHE_REFRESHES, (identity, route))
-    return refreshed if refreshed is not None and refreshed[0] >= base[0] and refreshed[1] >= base[1] else base
+        if (refresh := _BY_REQUEST.get((identity, route))) is not None:
+            _REFRESHES.move_to_end(refresh)
+            if refresh.window[0] >= base[0] and refresh.window[1] >= base[1]:
+                return refresh.window
+    return base
 
 
 def session_warm_touch(key: SessionWarmKey) -> float | None:
     """Read the last keep-warm hit without loading the conversation store."""
     with _REFRESH_LOCK:
-        return _lookup(_SESSION_WARM_TOUCHES, key)
+        if (refresh := _BY_SESSION.get(key)) is not None:
+            _REFRESHES.move_to_end(refresh)
+            return refresh.window[1]
+    return None
 
 
 def clear_prompt_cache_refreshes() -> None:
     """Forget all in-memory cache refreshes."""
     with _REFRESH_LOCK:
-        _CACHE_REFRESHES.clear()
-        _SESSION_WARM_TOUCHES.clear()
+        _REFRESHES.clear()
+        _BY_REQUEST.clear()
+        _BY_SESSION.clear()
 
 
 def assess_idle_prompt_cache(

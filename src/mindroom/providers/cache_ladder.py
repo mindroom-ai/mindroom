@@ -59,7 +59,11 @@ def contains_cache_marker(body: object) -> bool:
         or marked_blocks(body.get("tools"))
         or (
             isinstance(messages, (list, tuple))
-            and any(marked_blocks(message.get("content")) for message in messages if isinstance(message, Mapping))
+            and any(
+                "cache_control" in message or marked_blocks(message.get("content"))
+                for message in messages
+                if isinstance(message, Mapping)
+            )
         )
     )
 

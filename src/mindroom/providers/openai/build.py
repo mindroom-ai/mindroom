@@ -37,7 +37,7 @@ from mindroom.model_defaults import (
 from mindroom.providers.credentials import model_api_key, own_api_key, uses_alternative_auth
 from mindroom.providers.errors import CliLoginError, missing_api_key_error, provider_failure
 from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings_keys
-from mindroom.providers.identity import model_identity
+from mindroom.providers.identity import model_identity, resolve_base_url
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import ENDPOINT_VARIABLES as PROVIDER_ENDPOINT_VARIABLES
 from mindroom.providers.names import provider_route
@@ -205,11 +205,6 @@ def _provider_default_sampling(model_id: str) -> bool:
     return claude_rejects_sampling_controls(model_id) or openai_rejects_sampling_controls(model_id)
 
 
-def _authored_base_url(client_params: Mapping[str, Any] | None, base_url: str | None) -> str | None:
-    """Return the endpoint a config sets; ``client_params`` wins over ``base_url``, as over every client option."""
-    return (client_params or {}).get("base_url") or base_url
-
-
 def _client_options(settings: ChatSettings | ResponsesSettings, *, base_url: str) -> dict[str, Any]:
     """Return the SDK client options a route configures; ``client_params`` is merged over them per client."""
     return {
@@ -283,10 +278,7 @@ def _route_base_url(
 ) -> str:
     """Return a route's endpoint: the config's, else its endpoint variable's, else its default."""
     route = _CHAT_ROUTES[route_key]
-    variable = ENDPOINT_VARIABLES.get(route_key)
-    configured = _authored_base_url(client_params, base_url) or (
-        get_secret_from_env(variable, runtime_paths=runtime_paths) if variable else None
-    )
+    configured = resolve_base_url(route_key, runtime_paths, base_url=base_url, client_params=client_params)
     # Groq and Cerebras endpoints are hosts, as configs for their SDKs give them; the route appends its API path.
     if route_key == "groq":
         return f"{(configured or GROQ_HOST_DEFAULT).rstrip('/')}/openai/v1"
@@ -573,7 +565,15 @@ def _build_responses(
     store = settings.effective_body_field("store", settings.store)
     if route_key == "codex":
         store = False if store is None else store
-        base_url = _authored_base_url(settings.client_params, settings.base_url) or CODEX_BASE_URL
+        base_url = (
+            resolve_base_url(
+                route_key,
+                runtime.runtime_paths,
+                base_url=settings.base_url,
+                client_params=settings.client_params,
+            )
+            or CODEX_BASE_URL
+        )
     else:
         base_url = _route_base_url(route_key, settings.client_params, settings.base_url, runtime.runtime_paths)
     endpoint = base_url.rstrip("/")

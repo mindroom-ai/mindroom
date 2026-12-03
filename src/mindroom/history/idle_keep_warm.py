@@ -7,13 +7,14 @@ from contextlib import suppress
 from dataclasses import replace
 from functools import partial
 from math import floor
-from typing import TYPE_CHECKING, TypeGuard
+from typing import TYPE_CHECKING, NamedTuple, TypeGuard
 from uuid import uuid4
 
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.config.models import resolve_prompt_cache_keep_warm
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
-from mindroom.history.idle_compaction import latest_answer_window
-from mindroom.history.runtime import scope_fork_from_warm_frame
+from mindroom.history import idle_compaction
+from mindroom.history.runtime import scope_prewarm_request
 from mindroom.history.summary_fork import compaction_fork_request, pin_warm_dispatch
 from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
 from mindroom.llm.prompt_cache import assess_request_prompt_cache, record_prompt_cache_refresh
@@ -32,7 +33,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.main import Config
-    from mindroom.config.models import ModelConfig, PromptCacheKeepWarmConfig
+    from mindroom.config.models import IdleCompactionConfig, ModelConfig, PromptCacheKeepWarmConfig
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import HistoryPreparationInputs
@@ -45,12 +46,12 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
-def keep_warm_policy_eligible(policy: PromptCachePolicy | None) -> TypeGuard[PromptCachePolicy]:
+def _keep_warm_policy_eligible(policy: PromptCachePolicy | None) -> TypeGuard[PromptCachePolicy]:
     """Only bet on long fixed TTL caches."""
     return policy is not None and policy.fixed_ttl and policy.warm_ttl_seconds >= 1800.0
 
 
-def keep_warm_ping_cap(config: PromptCacheKeepWarmConfig, model_config: ModelConfig | None) -> int:
+def _keep_warm_ping_cap(config: PromptCacheKeepWarmConfig, model_config: ModelConfig | None) -> int:
     """Spend no more than half the difference between a cache write and a cache read."""
     if (pricing := model_config.pricing if model_config is not None else None) is not None:
         write, read = pricing.cache_write_price, pricing.cache_read_price
@@ -67,7 +68,7 @@ def idle_keep_warm_window(
     now: float,
 ) -> tuple[float, float] | None:
     """Plan a ping near conservative expiry, provided the scope has been quiet long enough."""
-    if not keep_warm_policy_eligible(policy) or (window := latest_answer_window(visible_runs)) is None:
+    if not _keep_warm_policy_eligible(policy) or (window := idle_compaction.latest_answer_window(visible_runs)) is None:
         return None
     earliest, latest = window
     expires = earliest + policy.warm_ttl_seconds
@@ -76,7 +77,101 @@ def idle_keep_warm_window(
     return (fire_at, expires) if fire_at < expires - 15 and now < expires else None
 
 
-def cached_anchor_tokens(answer: Message) -> int:
+class _IdleWorkPlan(NamedTuple):
+    """Idle compaction precedes a cache ping even when its configured delay is longer."""
+
+    compaction: tuple[float, float] | None
+    keep_warm: tuple[float, float] | None
+
+    def deadline(self, now: float, *, compaction_checked: bool = False) -> tuple[float, float] | None:
+        """Return the next viable window, or stop when neither phase can run warm."""
+        window = (None if compaction_checked else self.compaction) or self.keep_warm
+        return window if window is not None and now < window[1] else None
+
+    def compaction_threshold(
+        self,
+        inputs: HistoryPreparationInputs,
+        idle: IdleCompactionConfig | None,
+        runs: Sequence[AnyRunRecord],
+        model_config: ModelConfig | None,
+    ) -> int | None:
+        """Return the threshold only when due compaction can benefit from opening a fork."""
+        if self.compaction is None or idle is None or not runs:
+            return None
+        threshold = idle_compaction.resolve_idle_compaction_threshold(inputs.execution_plan, idle)
+        return (
+            None
+            if threshold is not None
+            and idle_compaction.fast_below_idle_threshold(
+                runs,
+                model_config=model_config,
+                idle_threshold=threshold,
+            )
+            else threshold
+        )
+
+
+class _IdleWorkSettings(NamedTuple):
+    """Applicable compaction and keep-warm limits before opening the conversation store."""
+
+    idle: IdleCompactionConfig | None
+    policy: PromptCachePolicy | None
+    min_tokens: int
+    ping_cap: int
+
+    @property
+    def enabled(self) -> bool:
+        """Whether either kind of idle work can run on this route."""
+        return self.idle is not None or self.ping_cap > 0
+
+    def deadlines(
+        self,
+        updated_at: float,
+        runs: Sequence[AnyRunRecord],
+        answer: Message,
+        pings_sent: int | None,
+        now: float,
+    ) -> _IdleWorkPlan:
+        """Compute both deadlines from the same stored answer and cache lifetime."""
+        idle, policy, min_tokens, ping_cap = self
+        return _IdleWorkPlan(
+            idle_compaction.idle_compaction_window(
+                updated_at,
+                runs,
+                policy=policy,
+                idle_seconds_override=idle.idle_seconds,
+                now=now,
+            )
+            if idle is not None
+            else None,
+            idle_keep_warm_window(updated_at, runs, policy=policy, now=now)
+            if pings_sent is not None and pings_sent < ping_cap and _cached_anchor_tokens(answer) >= min_tokens
+            else None,
+        )
+
+
+def idle_work_settings(
+    config: Config,
+    entity: str,
+    model_name: str,
+    *,
+    idle: IdleCompactionConfig | None,
+    threaded: bool,
+) -> _IdleWorkSettings:
+    """Resolve both idle policies without loading stored history."""
+    policy = idle_compaction.resolve_idle_prompt_cache_policy(config, model_name)
+    if idle is not None and not idle_compaction.idle_policy_eligible(policy, idle.idle_seconds):
+        idle = None
+    keep_warm = resolve_prompt_cache_keep_warm(config, entity)
+    cap = (
+        _keep_warm_ping_cap(keep_warm, config.models.get(model_name))
+        if threaded and keep_warm.enabled and _keep_warm_policy_eligible(policy)
+        else 0
+    )
+    return _IdleWorkSettings(idle, policy, keep_warm.min_tokens, cap)
+
+
+def _cached_anchor_tokens(answer: Message) -> int:
     """Read cached input from the exact context, falling back to the billed counters."""
     counts = answer.metrics.context or answer.metrics.tokens
     return counts.cache_read_tokens + counts.cache_write_tokens
@@ -106,23 +201,22 @@ async def keep_warm_idle_scope(  # noqa: C901, PLR0911, PLR0915
     on_usage: Callable[[HelperUsage], None],
 ) -> bool:
     """Replay exactly the prior request's prefix and refresh local warmth only on a substantial hit."""
-    if not model.capabilities.prompt_cache_prewarm or not keep_warm_policy_eligible(model.capabilities.prompt_cache):
+    if not model.capabilities.prompt_cache_prewarm or not _keep_warm_policy_eligible(model.capabilities.prompt_cache):
         return False
-    fork = await scope_fork_from_warm_frame(context, inputs, model=model, config=config, runs=runs, fork_only=True)
-    if fork is None:
+    base = await scope_prewarm_request(context, inputs, model, runs)
+    if base is None:
         return False
-    model = fork.sizer.model
-    newest = next((message for message in reversed(fork.request.messages) if message.role == "assistant"), None)
+    newest = next((message for message in reversed(base.messages) if message.role == "assistant"), None)
     if (
         newest is None
         or newest.id != answer_id
         or (stamp := newest.meta.request_identity) is None
         or newest.meta.fallback_model is not None
         or answering_identity(newest, model.identity) != model.identity
-        or (expected_cached := cached_anchor_tokens(newest)) < min_tokens
+        or (expected_cached := _cached_anchor_tokens(newest)) < min_tokens
     ):
         return False
-    full = compaction_fork_request(fork.request, warm_only=True)
+    full = compaction_fork_request(base, warm_only=True)
     full = replace(full, overrides=replace(full.overrides, wait_for_connectivity=False))
     hold_path = full.prompt_hold
     snapshot_path, snapshot_inode = full.entrypoint_snapshot or (None, None)
@@ -144,7 +238,7 @@ async def keep_warm_idle_scope(  # noqa: C901, PLR0911, PLR0915
     prefix, hold_stat, snapshot_stat = await asyncio.to_thread(resolve)
     if not prefix or prefix[-1].role not in {"user", "tool"}:
         return False
-    pinned, _ = pin_warm_dispatch(fork, full, clock)
+    pinned, _ = pin_warm_dispatch(model, newest, full, clock)
     assert pinned is not None
     session_key = session_warm_key(
         context.storage.path.parent.parent,
@@ -190,25 +284,26 @@ async def keep_warm_idle_scope(  # noqa: C901, PLR0911, PLR0915
         logger.info("Prompt cache keep-warm stopped", reason=type(error).__name__)
         return False
     finally:
-        answer = completed.message if completed is not None else None
-        billed = reported.received or (answer.metrics if answer is not None else None)
-        entry = request_usage(answer) if answer is not None else None
-        usage = HelperUsage(
-            run_id=usage_id,
-            model=model.identity.id,
-            provider=model.identity.provider,
-            metrics=RunMetrics(tokens=billed.tokens) if billed is not None else RunMetrics(),
-            requests=(entry,) if entry is not None else (),
-            provider_calls=tuple(calls),
-            created_at=started_at if started_at is not None else clock(),
-        )
-        await record_helper_usage(
-            usage,
-            owner=HelperUsageOwner(context.storage_factory, context.session_id),
-            kind="prompt_cache_keep_warm",
-            requester_id=requester_id,
-        )
-        on_usage(usage)
+        if calls:
+            answer = completed.message if completed is not None else None
+            billed = reported.received or (answer.metrics if answer is not None else None)
+            entry = request_usage(answer) if answer is not None else None
+            usage = HelperUsage(
+                run_id=usage_id,
+                model=model.identity.id,
+                provider=model.identity.provider,
+                metrics=RunMetrics(tokens=billed.tokens) if billed is not None else RunMetrics(),
+                requests=(entry,) if entry is not None else (),
+                provider_calls=tuple(calls),
+                created_at=started_at if started_at is not None else clock(),
+            )
+            await record_helper_usage(
+                usage,
+                owner=HelperUsageOwner(context.storage_factory, context.session_id),
+                kind="prompt_cache_keep_warm",
+                requester_id=requester_id,
+            )
+            on_usage(usage)
     if started_at is None or completed is None or not _confirmed_hit(completed, max(min_tokens, expected_cached)):
         logger.info("Prompt cache keep-warm stopped", reason="no_confirmed_hit")
         return False

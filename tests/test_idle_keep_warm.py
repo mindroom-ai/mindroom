@@ -13,8 +13,8 @@ from structlog.testing import capture_logs
 
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, PromptCacheKeepWarmConfig, resolve_prompt_cache_keep_warm
-from mindroom.history.idle_keep_warm import idle_keep_warm_window, keep_warm_ping_cap, keep_warm_policy_eligible
+from mindroom.config.models import ModelConfig, ModelPricing, PromptCacheKeepWarmConfig, resolve_prompt_cache_keep_warm
+from mindroom.history import idle_keep_warm
 from mindroom.judgment.cold_cache import idle_seconds_before_turn
 from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
 from mindroom.llm.messages import Message, MessageMeta
@@ -86,11 +86,11 @@ def test_inherited_limits_and_cost_cap() -> None:
         id="claude-sonnet-5-5",
         pricing={"input": 5, "output": 25, "cache_write": 8, "cache_read": 1},
     )
-    assert keep_warm_ping_cap(team, model) == 1
-    assert keep_warm_ping_cap(resolve_prompt_cache_keep_warm(config, "agent"), model) == 3
-    assert keep_warm_ping_cap(PromptCacheKeepWarmConfig(), None) == 3
-    assert not keep_warm_policy_eligible(FIXED_5M_PROMPT_CACHE)
-    assert not keep_warm_policy_eligible(ELASTIC_PROMPT_CACHE)
+    assert idle_keep_warm._keep_warm_ping_cap(team, model) == 1
+    assert idle_keep_warm._keep_warm_ping_cap(resolve_prompt_cache_keep_warm(config, "agent"), model) == 3
+    assert idle_keep_warm._keep_warm_ping_cap(PromptCacheKeepWarmConfig(), None) == 3
+    assert not idle_keep_warm._keep_warm_policy_eligible(FIXED_5M_PROMPT_CACHE)
+    assert not idle_keep_warm._keep_warm_policy_eligible(ELASTIC_PROMPT_CACHE)
 
 
 @pytest.mark.parametrize("write", [1, 2])
@@ -101,7 +101,7 @@ def test_keep_warm_with_no_write_savings_has_zero_cap(write: int) -> None:
         id="claude-sonnet-5-5",
         pricing={"input": 5, "output": 25, "cache_read": 2, "cache_write": write},
     )
-    assert keep_warm_ping_cap(PromptCacheKeepWarmConfig(), model) == 0
+    assert idle_keep_warm._keep_warm_ping_cap(PromptCacheKeepWarmConfig(), model) == 0
 
 
 def _session_key(paths: RuntimePaths, session: str = "thread") -> SessionWarmKey:
@@ -138,9 +138,9 @@ def test_refresh_window_is_scoped_and_does_not_move_backward(tmp_path: Path) -> 
         100,
         100,
     )
-    assert idle_keep_warm_window(100, [run], policy=EXTENDED_PROMPT_CACHE, now=3282) == (6460, 6580)
-    assert idle_keep_warm_window(100, [run], policy=EXTENDED_PROMPT_CACHE, now=6580) is None
-    assert idle_keep_warm_window(6560, [run], policy=EXTENDED_PROMPT_CACHE, now=6550) is None
+    assert idle_keep_warm.idle_keep_warm_window(100, [run], policy=EXTENDED_PROMPT_CACHE, now=3282) == (6460, 6580)
+    assert idle_keep_warm.idle_keep_warm_window(100, [run], policy=EXTENDED_PROMPT_CACHE, now=6580) is None
+    assert idle_keep_warm.idle_keep_warm_window(6560, [run], policy=EXTENDED_PROMPT_CACHE, now=6550) is None
     assert session_warm_touch(_session_key(paths)) == 3282
     assert session_warm_touch(_session_key(paths, "other")) is None
     assert answer.created_at == 100
@@ -171,7 +171,6 @@ def test_refresh_ledger_is_bounded_lru(tmp_path: Path) -> None:
 
     for i in range(512):
         add(i)
-    assert window(0) == (2, 3)
     assert session_warm_touch(_session_key(paths, "0")) == 3
     add(512)
     assert window(0) == (2, 3)
@@ -258,6 +257,7 @@ async def test_claude_prewarm_sends_zero_nonstreaming_tokens(
         "anthropic",
         tmp_path,
         wire,
+        id="anthropic/claude-sonnet-5-5" if beta else "claude-sonnet-5-5",
         extra_kwargs={
             "base_url": ANTHROPIC_OPENROUTER_BASE_URL if beta else None,
             "thinking": {"type": "adaptive"},
@@ -479,6 +479,58 @@ def test_session_warmth_cannot_cross_model_or_private_requester(tmp_path: Path) 
     assert idle(key("@alice:example.org", "default")) == 99
 
 
+def test_session_warmth_survives_nondestination_model_reload(tmp_path: Path) -> None:
+    """Display and accounting edits keep the route's hint; moving the same model to a gateway drops it."""
+    paths = test_runtime_paths(tmp_path)
+    model = ModelConfig(provider="anthropic", id="claude-sonnet-5-5")
+
+    def key(config: ModelConfig) -> SessionWarmKey:
+        return session_warm_key(paths.storage_root, "agent", "thread", config, runtime_paths=paths)
+
+    record_prompt_cache_refresh(
+        request_identity=v2_digest("prefix"),
+        cache_route_key=v2_digest("route"),
+        started_at=90,
+        finished_at=91,
+        session_key=key(model),
+    )
+    updated = model.model_copy(
+        update={
+            "display_name": "Renamed Claude",
+            "icon": "claude.png",
+            "context_window": 100_000,
+            "pricing": ModelPricing(input=5, output=25, cache_write=8, cache_read=1),
+            "fallbacks": ["cheap"],
+        },
+    )
+    assert session_warm_touch(key(updated)) == 91
+    gateway = updated.model_copy(update={"extra_kwargs": {"base_url": ANTHROPIC_OPENROUTER_BASE_URL}})
+    assert session_warm_touch(key(gateway)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body_override", [False, True])
+async def test_openrouter_messages_does_not_prewarm_non_claude_models(tmp_path: Path, *, body_override: bool) -> None:
+    """The Anthropic-compatible gateway wire alone is not a promise of Claude's zero-output contract."""
+    wire = Wire()
+    gemini = "google/gemini-3.5-flash"
+    adapter = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        id="anthropic/claude-sonnet-5-5" if body_override else gemini,
+        extra_kwargs={
+            "base_url": ANTHROPIC_OPENROUTER_BASE_URL,
+            "request_params": {"extra_body": {"model": gemini}} if body_override else None,
+        },
+    )
+    assert not adapter.capabilities.prompt_cache_prewarm
+    request = ModelRequest(messages=(Message(role="user", content="Task"),), prewarm=True)
+    with pytest.raises(WarmCacheUnavailableError, match="prewarm_unsupported"):
+        _ = [event async for event in adapter.stream(request)]
+    assert not wire.requests
+
+
 @pytest.mark.parametrize("override", [None, "base_url", "client_params"])
 def test_session_warmth_tracks_the_endpoint_file(tmp_path: Path, override: str | None) -> None:
     """Rotating an env-backed endpoint invalidates its hint except when an authored URL wins."""
@@ -515,7 +567,7 @@ def test_session_warmth_tracks_the_endpoint_file(tmp_path: Path, override: str |
     assert session_warm_touch(current) == (91 if override else None)
 
 
-@pytest.mark.parametrize("field", ["cache_control", "system", "messages", "tools"])
+@pytest.mark.parametrize("field", ["cache_control", "system", "messages", "message-level", "tools"])
 @pytest.mark.parametrize("prewarm", [False, True])
 @pytest.mark.asyncio
 async def test_only_claude_prewarm_rejects_authored_cache_markers(
@@ -530,14 +582,16 @@ async def test_only_claude_prewarm_rejects_authored_cache_markers(
         **marker,
         "system": [{"type": "text", "text": "test", **marker}],
         "messages": [{"role": "user", "content": [{"type": "text", "text": "test", **marker}]}],
+        "message-level": [{"role": "user", "content": "test", **marker}],
         "tools": [{"name": "lookup", "input_schema": {"type": "object"}, **marker}],
     }
+    wire_field = "messages" if field == "message-level" else field
     wire = Wire(sse_reply([{"type": "text", "text": "Summary"}]))
     adapter = route_provider(
         "anthropic",
         tmp_path,
         wire,
-        extra_kwargs={"request_params": {"extra_body": {field: inline[field]}}},
+        extra_kwargs={"request_params": {"extra_body": {wire_field: inline[field]}}},
     )
     assert not adapter.capabilities.prompt_cache_prewarm
     request = ModelRequest(
@@ -552,7 +606,7 @@ async def test_only_claude_prewarm_rejects_authored_cache_markers(
     else:
         events = [event async for event in adapter.stream(request)]
         assert isinstance(events[-1], TurnCompleted)
-        assert wire.body()[field] == inline[field]
+        assert wire.body()[wire_field] == inline[field]
 
 
 def test_claude_tool_schema_property_is_not_an_authored_marker(tmp_path: Path) -> None:
