@@ -183,19 +183,21 @@ def _write_paste_payload(
 ) -> None:
     string_type = getattr(appkit, "NSPasteboardTypeString", "public.utf8-plain-text")
     html_type = getattr(appkit, "NSPasteboardTypeHTML", "public.html")
+    html_data = None if html_text is None else _ns_data(appkit, f'<meta charset="utf-8">{html_text}'.encode())
     pasteboard.clearContents()
     item_cls = getattr(appkit, "NSPasteboardItem", None)
     write_objects = getattr(pasteboard, "writeObjects_", None)
     if item_cls is not None and callable(write_objects):
         item = item_cls.alloc().init()
+        if html_data is not None:
+            # Publish HTML as data, ahead of the string fallback for consumers that choose in pasteboard order.
+            item.setData_forType_(html_data, html_type)
         item.setString_forType_(plain_text, string_type)
-        if html_text is not None:
-            item.setString_forType_(html_text, html_type)
         write_objects([item])
         return
+    if html_data is not None:
+        pasteboard.setData_forType_(html_data, html_type)
     pasteboard.setString_forType_(plain_text, string_type)
-    if html_text is not None:
-        pasteboard.setString_forType_(html_text, html_type)
 
 
 def _ns_data(appkit: Any, raw_bytes: bytes) -> object:

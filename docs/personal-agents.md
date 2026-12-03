@@ -222,7 +222,9 @@ The person asks `mind` for a helper, and `mind` calls `agent_manager_write(actio
 - Everything else is copied from the creator, including its model, memory backend, knowledge bases, skills, and worker settings, except `matrix_username`: the new agent gets its own default Matrix account.
 - Only the person who asked and any co-owners they add may use the agent, and only the owners may invite it.
   Its `credential_managers` stay the creator's, because an unscoped agent shares its creator's credentials and OAuth connections; with a `user` or `user_agent` worker scope, each owner still manages their own connections.
-  It starts with no rooms and no delegation, takes its automations from `defaults`, gets no `self_config` from `allow_self_config`, and cannot create agents of its own.
+  It starts with no rooms, takes its automations from `defaults`, gets no `self_config` from `allow_self_config`, and cannot create agents of its own.
+- If the creator lists itself in `delegate_to`, the created agent can run fresh copies of itself as [subagents](tools/agent-orchestration.md#agent-delegation), even if its tool list was narrowed.
+  It never inherits the creator's other delegation targets, and its subagents can use dedicated workers only if the creator also has `dedicated_subagent_workers` enabled.
 
 Right after it is created, the new agent opens a private, invite-only room named after its `display_name`, makes the person who asked a room admin, and invites them.
 It signs in for this on a temporary Matrix device that it signs out right after, so its own device is created when it first starts.

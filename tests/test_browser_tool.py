@@ -18,7 +18,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 from urllib.parse import urlsplit
 
 import pytest
@@ -1554,6 +1554,7 @@ async def test_desktop_target_first_call_probes_status_and_respects_false_ttl(
         ("browser_read", "status", {"profile": "chrome"}, "does not support: profile"),
         ("browser_read", "tabs", {"frame": "main"}, "does not support: frame"),
         ("browser_read", "tabs", {"targetId": "1"}, "does not support targetId for action=tabs"),
+        ("browser_read", "snapshot", {"maxChars": -1}, "maxChars must be a non-negative integer"),
         ("browser_control", "open", {"timeoutMs": 1000}, "does not support: timeoutMs"),
         ("browser_control", "open", {}, "targetUrl required for action=open"),
         ("browser_control", "navigate", {"targetUrl": "file:///etc/passwd"}, "URL|scheme|http"),
@@ -1853,14 +1854,21 @@ async def test_act_click_uses_resolved_selector(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("accept", [True, False])
-async def test_dialog_action_answers_only_the_next_dialog(monkeypatch: pytest.MonkeyPatch, accept: bool) -> None:
+@pytest.mark.parametrize(("accept", "expired"), [(True, False), (False, False), (True, True)])
+async def test_dialog_action_answers_only_the_next_dialog(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    accept: bool,
+    expired: bool,
+) -> None:
     """A dialog action pre-arms only the next dialog; later unarmed dialogs surface live without auto-dismiss."""
     tool = BrowserTools(TEST_RUNTIME_PATHS)
     tab = _BrowserTabState(target_id="tab-1", page=SimpleNamespace(url="https://example.test/"))
     monkeypatch.setattr(tool, "_ensure_profile", AsyncMock(return_value=object()))
     monkeypatch.setattr(tool, "_resolve_tab", AsyncMock(return_value=("tab-1", tab)))
 
+    clock = Mock(return_value=10.0)
+    monkeypatch.setattr(pc, "time", SimpleNamespace(monotonic=clock), raising=False)
     payload = json.loads(await tool.browser_control(action="dialog", accept=accept, promptText="yes", timeoutMs=500))
 
     assert payload == {
@@ -1887,7 +1895,15 @@ async def test_dialog_action_answers_only_the_next_dialog(monkeypatch: pytest.Mo
         accept=AsyncMock(),
         dismiss=AsyncMock(),
     )
+    clock.return_value = 10.5 if expired else 10.499
     await pc.handle_dialog(tab, first)
+    if expired:
+        first.accept.assert_not_awaited()
+        first.dismiss.assert_not_awaited()
+        assert tab.active_dialog is not None
+        assert tab.active_dialog.dialog is first
+        assert tab.pending_dialog is None
+        return
     await pc.handle_dialog(tab, later)
     if accept:
         first.accept.assert_awaited_once_with("yes")
@@ -1901,6 +1917,18 @@ async def test_dialog_action_answers_only_the_next_dialog(monkeypatch: pytest.Mo
     assert tab.active_dialog.dialog is later
     assert tab.active_dialog.dialog_type == "alert"
     assert tab.dialog_opened_event.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_timeout", [0, -1, True, 1.5, "500"])
+async def test_host_dialog_rejects_invalid_timeout(monkeypatch: pytest.MonkeyPatch, invalid_timeout: object) -> None:
+    """Invalid arm lifetimes fail before launching a host browser or answering a dialog."""
+    tool = BrowserTools(TEST_RUNTIME_PATHS)
+    ensure_profile = AsyncMock()
+    monkeypatch.setattr(tool, "_ensure_profile", ensure_profile)
+    with pytest.raises(ValueError, match="timeoutMs must be a positive integer"):
+        await tool.browser_control(action="dialog", timeoutMs=cast("int", invalid_timeout))
+    ensure_profile.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1934,6 +1962,24 @@ async def test_dialog_action_resolves_open_dialog_immediately(monkeypatch: pytes
     assert payload["armed"] is False
     assert payload["dialogType"] == "prompt"
     assert "snapshot" in payload
+
+
+@pytest.mark.asyncio
+async def test_host_pdf_during_prompt_fails_the_tool_call(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Host PDF must raise the known refusal instead of returning a successful tool result with no file."""
+    tool = BrowserTools(TEST_RUNTIME_PATHS, output_dir=tmp_path)
+    page = SimpleNamespace(pdf=AsyncMock())
+    tab = _BrowserTabState(target_id="tab-1", page=page)
+    pc.record_active_dialog(tab, SimpleNamespace(type="prompt", message="Continue?", default_value=""))
+    monkeypatch.setattr(tool, "_ensure_profile", AsyncMock(return_value=object()))
+    monkeypatch.setattr(tool, "_resolve_tab", AsyncMock(return_value=(tab.target_id, tab)))
+
+    with pytest.raises(ValueError, match="active JavaScript prompt dialog") as failure:
+        await tool.browser_control(action="pdf", target="host", targetId=tab.target_id)
+
+    assert "may have completed" not in str(failure.value)
+    page.pdf.assert_not_awaited()
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.asyncio

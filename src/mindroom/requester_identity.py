@@ -25,6 +25,7 @@ _IDENTITY_MEMO_LIMIT = 8
 type IdentityMemo[T] = dict[tuple[object, ...], tuple[MatrixState, T]]
 _MANAGED_ENTITY_IDS: IdentityMemo[frozenset[str]] = {}
 _PERSISTED_MANAGED_ENTITY_IDS: IdentityMemo[frozenset[str]] = {}
+_HISTORICAL_MANAGED_ENTITY_IDS: IdentityMemo[frozenset[str]] = {}
 
 
 def runtime_matrix_domain(runtime_paths: RuntimePaths) -> str:
@@ -66,6 +67,19 @@ def is_persisted_managed_entity_id(
     for positive privilege grants such as ``include_bots`` exemptions.
     """
     return user_id in _persisted_managed_entity_ids(config, runtime_paths)
+
+
+def is_historical_managed_entity_id(user_id: str, config: Config, runtime_paths: RuntimePaths) -> bool:
+    """Recognize persisted bot accounts for denials only, including ones no longer configured."""
+
+    def derive(domain: str, state: MatrixState) -> frozenset[str]:
+        return frozenset(
+            matrix_account_user_id(account, domain)
+            for key, account in state.accounts.items()
+            if key.startswith("agent_") and key != managed_account_key(INTERNAL_USER_ENTITY_NAME)
+        )
+
+    return user_id in memoized_entity_identities(_HISTORICAL_MANAGED_ENTITY_IDS, config, runtime_paths, derive)
 
 
 def _persisted_managed_entity_ids(config: Config, runtime_paths: RuntimePaths) -> frozenset[str]:

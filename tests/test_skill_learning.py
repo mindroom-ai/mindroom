@@ -916,6 +916,7 @@ async def test_a_replayed_review_creates_views_and_patches_with_only_skill_tools
     assert (root / "older-lesson/SKILL.md").read_text().endswith("2. Check logs.\n")
     assert (root / "deploy-checks/SKILL.md").read_text().endswith("2. Retry.\n")
     assert all(tools == {"skill", "skill_manage"} for tools in model.offered_tools)
+    assert {request.overrides.prompt_cache_ttl for request in model.received} == {"5m"}
     # Provider adapters must leave tool selection on, or the reviewer can never call skill_manage.
     assert not any(model.provider_tools_blocked)
     evidence = model.requests[0][-1]
@@ -1725,7 +1726,13 @@ async def test_the_review_forks_the_final_request_and_runs_only_skill_tools(tmp_
     assert forked.deferred_tools == sent.deferred_tools == settings.deferred_tools
     # It reads the system prompt the conversation holds and never writes it: the conversation may have moved on.
     assert (sent.prompt_hold_pin, forked.prompt_hold_pin) == (None, [])
-    assert replace(forked, messages=(), tools=()) == replace(sent, messages=(), tools=(), prompt_hold_pin=[])
+    assert replace(forked, messages=(), tools=()) == replace(
+        sent,
+        messages=(),
+        tools=(),
+        prompt_hold_pin=[],
+        overrides=replace(sent.overrides, prompt_cache_ttl="5m"),
+    )
     assert shell_calls == deploy_calls == []
     assert denied[-1] == ("This tool is not available during a skill review; only skill_manage and skill run here.")
     # A call that would wait for a person is answered as unavailable instead of pausing the review.
@@ -2127,14 +2134,16 @@ async def test_the_fork_resends_the_final_request_as_sent_so_the_provider_reads_
     )
     assert isinstance(claude, ChatAdapter)
     main, fork = claude._request_kwargs(sent), claude._request_kwargs(forked)
+    assert claude.context_key(sent) == claude.context_key(forked)
+    assert main["tools"][-1]["cache_control"].pop("ttl") == "1h"
+    assert fork["tools"][-1]["cache_control"] == {"type": "ephemeral"}
     assert {key: value for key, value in fork.items() if key != "messages"} == {
         key: value for key, value in main.items() if key != "messages"
     }
-    assert any("cache_control" in tool for tool in main["tools"])
-    # The system prompt keeps its marker, and the conversation reads the same up to the answer and the review prompt.
+    # The system marker changes TTL, not placement or text; the conversation matches up to the review prompt.
     system, *conversation = main["messages"]
+    assert system["content"][0]["cache_control"].pop("ttl") == "1h"
     assert fork["messages"][0] == system
-    assert "cache_control" in system["content"][0]
     replayed = fork["messages"][1:]
     assert json.dumps(_without_cache_markers(replayed[: len(conversation)])) == json.dumps(
         _without_cache_markers(conversation),

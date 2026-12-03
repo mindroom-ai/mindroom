@@ -17,6 +17,7 @@ from mindroom.runtime_protocols import SupportsClientConfigOrchestrator  # noqa:
 from mindroom.tool_system.events import tool_args_chat_preview
 from mindroom.tool_system.plugin_identity import plugin_state_root
 from mindroom.tool_system.tool_environment import ToolEnvironment
+from mindroom.turn_restrictions import restamp_derived_turn_restrictions
 
 from .registry import HookRegistry
 from .sender import send_hook_message
@@ -470,6 +471,9 @@ class HookContext:
             self.logger.warning("send_message called but no sender registered")
             return None
         resolved_extra_content = dict(extra_content or {})
+        envelope = message_envelope_for_hook_context(self)
+        if envelope is not None and envelope.origin.restrictions.is_restricted:
+            restamp_derived_turn_restrictions(resolved_extra_content, envelope.origin.restrictions)
         requester_id = _requester_id_for_hook_send(self, trigger_dispatch=trigger_dispatch)
         if requester_id:
             resolved_extra_content.setdefault(ORIGINAL_SENDER_KEY, requester_id)

@@ -32,10 +32,12 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ToolConfigEntry
+from mindroom.config.triggers import GitHubEventSourceConfig
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, resolve_runtime_paths
 from mindroom.custom_tools import code_mode
 from mindroom.custom_tools.code_mode import _SESSION, CodeModeTools
 from mindroom.custom_tools.job import JobTools
+from mindroom.custom_tools.triggers import TriggersTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.lifecycle import child_run_context, child_tool_runtime_context, start_child_turn
 from mindroom.delegation.state import DelegationChild, SubagentPersona
@@ -1534,6 +1536,66 @@ assert len(list_tools()) == {0 if blocked else 2}
         )
     assert "Result: policy checked" in result
     assert len(reads) == (1 if blocked else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty", "enforce_turn_authorization")
+async def test_guest_matrix_catalog_survives_trigger_policy_reload(tmp_path: Path) -> None:
+    """Keep the prepared tool catalog while reading the live trigger policy in the same turn."""
+    github = GitHubEventSourceConfig(
+        secret_env="GITHUB_WEBHOOK_SECRET",  # noqa: S106 - this is an environment variable name, not its value.
+        allowed_repos=["org/app"],
+        allowed_events=["pull_request"],
+        subscribers=[_REQUESTER],
+    )
+    config = Config.model_validate(
+        {
+            "agents": {
+                "code": {"display_name": "Code", "tools": ["code_mode", "triggers"], "access": {"users": [_REQUESTER]}},
+            },
+            "triggers": {"enabled": True, "reactive_enabled": True, "event_sources": {"github": github}},
+        },
+    )
+    current = config
+    runtime = replace(await _matrix_runtime(tmp_path, config, "code"), config_provider=lambda: current)
+
+    def read() -> str:
+        return "visible"
+
+    def reload_config() -> None:
+        nonlocal current
+        reloaded = config.model_copy(deep=True)
+        source = reloaded.triggers.event_sources["github"]
+        assert isinstance(source, GitHubEventSourceConfig)
+        source.allowed_events.append("pull_request_review_comment")
+        current = reloaded
+
+    data = adapt_toolkit(Toolkit(name="data", tools=[read, reload_config]), key="data")
+    with tool_runtime_context(runtime):
+        result = await _script_result(
+            """\
+import json
+
+def check(expected_events):
+    names = sorted(row['function'] for row in list_tools())
+    assert names == ['read', 'reload_config', 'triggers_read', 'triggers_write'], names
+    assert tool('data.read') == 'visible'
+    listing = json.loads(tool('triggers.triggers_read', action='list'))
+    assert listing['status'] == 'ok', listing
+    source = listing['event_sources'][0]
+    assert source['source_id'] == 'github'
+    assert source['allowed_events'] == expected_events
+
+check(['pull_request'])
+tool('data.reload_config')
+check(['pull_request', 'pull_request_review_comment'])
+'policy reloaded'
+""",
+            runtime,
+            data,
+            adapt_toolkit(TriggersTools(), key="triggers"),
+        )
+    assert "Result: policy reloaded" in result
 
 
 def _requester_leaves(runtime: ToolRuntimeContext) -> None:

@@ -11,7 +11,13 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.bot_runtime_view import BotRuntimeState
-from mindroom.constants import ACTING_REQUESTER_KEY, ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY, SOURCE_KIND_KEY
+from mindroom.constants import (
+    ACTING_REQUESTER_KEY,
+    ORIGINAL_SENDER_KEY,
+    SKIP_MENTIONS_KEY,
+    SOURCE_KIND_KEY,
+    TURN_RESTRICTIONS_KEY,
+)
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, _contacts_path, update_contacts
 from mindroom.contacts.turns import _ContactAdmission, contact_admission
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -28,6 +34,7 @@ from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.reaction_dispatch import ReactionDispatcher, ReactionDispatcherDeps
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import TurnPolicy, TurnPolicyDeps
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from tests.bot_helpers import _hook_plugin
 from tests.conftest import make_conversation_reader_mock, make_matrix_client_mock, test_runtime_paths
 from tests.identity_helpers import persist_entity_accounts
@@ -122,6 +129,36 @@ def test_a_person_counterparty_is_admitted_under_any_of_their_aliases(tmp_path: 
     assert _admission(config, paths, DAVE) == _ContactAdmission(CO_OWNER)
     assert _admission(config, paths, DAVE_BRIDGE) == _ContactAdmission(CO_OWNER)
     assert _admission(config, paths, _agent(paths, "mind_alice")) == _ContactAdmission(None)
+
+
+def test_active_remote_contact_authenticates_only_its_physical_senders_denials(tmp_path: Path) -> None:
+    """An admitted remote agent can only narrow a turn in its own contact room."""
+    config, paths = _setup(tmp_path)
+    remote = "@remote:other.org"
+    _contact(paths, requester=ContactParty(kind="remote_agent", id=remote, owner=None))
+    validator = _validator(config, paths)
+    scope = GitHubPRScope("github", ADMIN, "mind_bob", CONTACT_ROOM, "$thread", "1" * 64)
+    denied = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    source = {
+        "content": {
+            SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+            ACTING_REQUESTER_KEY: ADMIN,
+            ORIGINAL_SENDER_KEY: remote,
+            TURN_RESTRICTIONS_KEY: denied.to_dict(),
+        },
+    }
+    admitted = validator.classify_source(remote, source, room_id=CONTACT_ROOM)
+    assert admitted.run_requester_id == CO_OWNER
+    assert admitted.restrictions == denied.derived()
+    assert admitted.source_kind == "message"
+    assert admitted.original_sender is None
+    assert not admitted.contact_refused
+    for sender, room in [(CO_OWNER, CONTACT_ROOM), (DAVE, CONTACT_ROOM), (remote, OTHER_ROOM)]:
+        assert not validator.classify_source(sender, source, room_id=room).restrictions.is_restricted
+    update_contacts(paths, lambda book: setattr(book.contacts[0], "status", "removed"))
+    removed = validator.classify_source(remote, source, room_id=CONTACT_ROOM)
+    assert removed.contact_refused
+    assert not removed.restrictions.is_restricted
 
 
 @pytest.mark.parametrize("status", ["pending", "declined"])

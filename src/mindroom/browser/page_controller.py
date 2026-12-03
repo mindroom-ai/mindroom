@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
@@ -33,6 +34,7 @@ from mindroom.browser.page_snapshot import (
     VIEWPORT_HEIGHT,
     VIEWPORT_WIDTH,
     ActiveDialog,
+    BrowserDialogOpenError,
     BrowserTabState,
     PendingDialog,
     ResolvedRef,
@@ -53,6 +55,7 @@ from mindroom.browser.page_snapshot import (
     friendly_playwright_browser_error_message,
     give_chromium_a_short_tmpdir,
     is_playwright_error,
+    is_session_detach_error,
     record_active_dialog,
     record_console,
     record_page_error,
@@ -92,11 +95,17 @@ async def _dismiss_then_close_cdp(tab: BrowserTabState, active: ActiveDialog) ->
     await tab.cdp_session.close(fast=True)
 
 
+def _take_pending_dialog(tab: BrowserTabState) -> PendingDialog | None:
+    behavior, tab.pending_dialog = tab.pending_dialog, None
+    if behavior is not None and (behavior.deadline is None or time.monotonic() < behavior.deadline):
+        return behavior
+    return None
+
+
 def _on_page_dialog(tab: BrowserTabState, dialog: Dialog) -> None:
-    if (behavior := tab.pending_dialog) is None:
+    if (behavior := _take_pending_dialog(tab)) is None:
         record_active_dialog(tab, dialog)
         return
-    tab.pending_dialog = None
     spawn_dialog_task(_answer_pending_dialog_safe(dialog, behavior))
 
 
@@ -377,10 +386,9 @@ async def list_tabs(
 
 async def handle_dialog(tab: BrowserTabState, dialog: Dialog) -> None:
     """Answer one browser dialog if pre-armed; otherwise record it passively as ``tab.active_dialog``."""
-    if (behavior := tab.pending_dialog) is None:
+    if (behavior := _take_pending_dialog(tab)) is None:
         record_active_dialog(tab, dialog)
         return
-    tab.pending_dialog = None
     await _answer_pending_dialog(dialog, behavior)
 
 
@@ -397,9 +405,10 @@ async def resolve_dialog_and_settle(
     return resolved
 
 
-def arm_dialog(tab: BrowserTabState, *, accept: bool, prompt_text: str | None) -> None:
-    """Arm how the next browser dialog on one tab should be handled."""
-    tab.pending_dialog = PendingDialog(accept=accept, prompt_text=prompt_text)
+def arm_dialog(tab: BrowserTabState, *, accept: bool, prompt_text: str | None, timeout_ms: int | None = None) -> None:
+    """Arm how the next browser dialog on one tab should be handled, optionally until a deadline."""
+    deadline = None if timeout_ms is None else time.monotonic() + timeout_ms / 1000
+    tab.pending_dialog = PendingDialog(accept=accept, prompt_text=prompt_text, deadline=deadline)
 
 
 __all__ = [
@@ -416,6 +425,7 @@ __all__ = [
     "VIEWPORT_WIDTH",
     "ActiveDialog",
     "BrowserActionNotSentError",
+    "BrowserDialogOpenError",
     "BrowserRefError",
     "BrowserTabRegistry",
     "BrowserTabState",
@@ -446,6 +456,7 @@ __all__ = [
     "goto_page",
     "handle_dialog",
     "is_playwright_error",
+    "is_session_detach_error",
     "list_tabs",
     "load_tab_interruptible",
     "navigate_tab",

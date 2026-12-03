@@ -37,6 +37,7 @@ from mindroom.entity_resolution import EntityIdentityRegistry, entity_identity_r
 from mindroom.helper_usage import record_system_usage
 from mindroom.llm.media import Audio, canonical_mime_type
 from mindroom.llm.messages import ModelProvenance
+from mindroom.llm.provider import RequestOverrides
 from mindroom.llm.usage import HelperUsage, MessageMetrics, RequestUsage, RunMetrics, TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.matrix.identity import parse_current_matrix_user_id
@@ -849,6 +850,7 @@ async def _process_transcription(
                     instructions=[
                         "Normalize voice transcriptions while preserving natural language and mention intent",
                     ],
+                    overrides=RequestOverrides(prompt_cache=False),
                 )
         except TimeoutError:
             logger.warning(

@@ -293,17 +293,18 @@ async function keepTab(tabId) {
   }
 }
 
+async function removeChromeTab(tabId) {
+  try {
+    await chrome.tabs.remove(tabId);
+  } catch (err) {
+    if ((err?.message ?? err) !== `No tab with id: ${tabId}.`) throw err;
+  }
+}
+
 async function closeAgentTabs(notifyHub = false) {
   const tabIds = Array.from(agentCreatedTabs).filter((tabId) => !userKeptTabs.has(tabId));
-  if (tabIds.length === 0) return;
-  const detachedIds = [];
-  for (const tabId of tabIds) {
-    agentCreatedTabs.delete(tabId);
-    agentTabGroupIds.delete(tabId);
-    groupingTabs.delete(tabId);
-    if (attachedTabs.delete(tabId)) detachedIds.push(tabId);
-  }
-  persistTabOwnership();
+  if (tabIds.length === 0) return { removedTabIds: [] };
+  const detachedIds = tabIds.filter((tabId) => attachedTabs.delete(tabId));
   if (detachedIds.length > 0) {
     updateBadge();
     emitStateChanged();
@@ -314,7 +315,19 @@ async function closeAgentTabs(notifyHub = false) {
       }
     }
   }
-  await Promise.all(tabIds.map((tabId) => chrome.tabs.remove(tabId).catch(() => {})));
+  const removedTabIds = [];
+  await Promise.all(tabIds.map(async (tabId) => {
+    if (!isAgentOwnedTab(tabId)) return; // The user might have kept it while detaching.
+    try {
+      await removeChromeTab(tabId);
+    } catch { return; } // Leave ownership intact so guards will be restored on reconnect.
+    agentCreatedTabs.delete(tabId);
+    agentTabGroupIds.delete(tabId);
+    groupingTabs.delete(tabId);
+    removedTabIds.push(tabId);
+  }));
+  await persistTabOwnership();
+  return { removedTabIds };
 }
 
 function parseDebuggerError(err) {
@@ -474,9 +487,7 @@ async function detachAllTabs(notifyHub = false, { closeAgentTabs: shouldCloseAge
       sendMessage({ t: "event", method: "chrome.debugger.onDetach", params: [{ tabId }, "canceled_by_user"] });
     }
   }
-  if (shouldCloseAgentTabs) {
-    await closeAgentTabs(false);
-  }
+  return shouldCloseAgentTabs ? closeAgentTabs(false) : { removedTabIds: [] };
 }
 
 async function activateTabAndWindow(tabId) {
@@ -516,16 +527,15 @@ async function handleRpc(method, params = {}) {
       await detachTabDebugger(params.tabId);
       return {};
     case "tabs.detachAll":
-      await detachAllTabs(false, { closeAgentTabs: params?.closeAgentTabs === true });
-      return {};
+      return detachAllTabs(false, { closeAgentTabs: params?.closeAgentTabs === true });
     case "tabs.keep":
       await keepTab(params.tabId);
       return {};
     case "tabs.remove":
+      await removeChromeTab(params.tabId);
       clearTabOwnership(params.tabId);
       groupingTabs.delete(params.tabId);
       if (attachedTabs.delete(params.tabId)) { updateBadge(); emitStateChanged(); }
-      await chrome.tabs.remove(params.tabId);
       return {};
     case "tabs.activate":
       await activateTabAndWindow(params.tabId);

@@ -1637,7 +1637,7 @@ async def test_fault_status_reports_the_draining_action_until_the_bridge_has_sto
             command: DesktopCommand,
             command_fingerprint: str,
             controller_key: str | None = None,
-        ) -> DesktopResponse:
+        ) -> DesktopResponse | None:
             entered.set()
             await release.wait()
             return await super()._process(command, command_fingerprint, controller_key)

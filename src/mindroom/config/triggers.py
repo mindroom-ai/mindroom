@@ -197,6 +197,7 @@ class GitHubEventSourceConfig(BaseModel):
             "issue_comment",
             "check_run",
             "check_suite",
+            "workflow_run",
             "release",
             "issues",
             "push",

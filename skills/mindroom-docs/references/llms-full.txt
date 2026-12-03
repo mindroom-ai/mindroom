@@ -8931,7 +8931,9 @@ The person asks `mind` for a helper, and `mind` calls `agent_manager_write(actio
 - Everything else is copied from the creator, including its model, memory backend, knowledge bases, skills, and worker settings, except `matrix_username`: the new agent gets its own default Matrix account.
 - Only the person who asked and any co-owners they add may use the agent, and only the owners may invite it.
   Its `credential_managers` stay the creator's, because an unscoped agent shares its creator's credentials and OAuth connections; with a `user` or `user_agent` worker scope, each owner still manages their own connections.
-  It starts with no rooms and no delegation, takes its automations from `defaults`, gets no `self_config` from `allow_self_config`, and cannot create agents of its own.
+  It starts with no rooms, takes its automations from `defaults`, gets no `self_config` from `allow_self_config`, and cannot create agents of its own.
+- If the creator lists itself in `delegate_to`, the created agent can run fresh copies of itself as [subagents](https://docs.mindroom.chat/tools/agent-orchestration/#agent-delegation), even if its tool list was narrowed.
+  It never inherits the creator's other delegation targets, and its subagents can use dedicated workers only if the creator also has `dedicated_subagent_workers` enabled.
 
 The new agent joins no room by itself.
 The owner invites its Matrix ID to a room to talk to it, and the agent accepts because the invitation comes from an owner.
@@ -11964,7 +11966,7 @@ For app-level control of the browser window, or for Safari and other browsers, a
 - **Ending or interrupting control**: **Revoke** in the macOS app or its menu, **Stop Access**, or stopping the terminal bridge ends a control lease; the pointer position never does.
   On macOS, when Accessibility event-tap monitoring is available, pressing physical `Esc` during an active desktop control action or batch immediately aborts in-flight control and returns `interrupted_by_user` with `requires_requery` so the agent stops and re-observes before resuming, without revoking idle leases or triggering on MindRoom's own synthetic `Esc` keypresses.
 - **Local audit log**: The bridge logs each completed or rejected command without its parameters, values, or typed text.
-- **One bridge per session**: While a shell command waits for local approval, the bridge refuses every control action except `launch_app`, so its own agents cannot click or type into the approval.
+- **One bridge per session**: While a shell command waits for local approval, the bridge refuses GUI input, app launches, and browser control so its own agents cannot interfere with the approval.
   Another bridge's agents could, so run at most one bridge in each logged-in graphical session.
 - **Not exposed**: The bridge offers no clipboard, microphone, webcam, unlock, privilege elevation, or arbitrary local RPC, and it cannot bypass operating-system permission prompts.
 
@@ -11981,7 +11983,7 @@ In extension mode, `tabs` lists open tabs without attaching the debugger, while 
 An agent does not need you to attach an eligible tab first.
 Mutating browser actions (`browser_control`) require an active local control lease, and pausing in the extension toolbar popup or disconnecting the browser session detaches all debugger sessions immediately.
 
-MindRoom validates the URLs explicitly passed to `open` and `navigate` regardless of tab ownership. The default policy blocks private-network and loopback destinations.
+MindRoom validates the URLs explicitly passed to `open` and `navigate` regardless of tab ownership. The default policy blocks private-network and loopback destinations. Allowing private networks on the bridge does not enable loopback; `browser.allow_loopback` governs that separately.
 In **Browser extension** and **Local CDP** modes, MindRoom also applies that policy to intercepted HTTP requests and WebSocket connections in agent-owned tabs.
 Existing user tabs do not get those request guards and keep the profile's normal network access.
 These checks do not cover all browser traffic and are not a network sandbox.
@@ -14001,11 +14003,11 @@ On both targets, `snapshot()` returns `ai` or `aria` format with a full element 
 `open`, `navigate`, and interactive `act` calls default to `observation="snapshot"`, settling the page and returning `snapshot`, `refCount`, `url`, `title`, `diff`, and `revision` in the same tool response — full snapshots on `open` and `navigate`, and compact incremental diffs on `act` (pass `observation="none"` to omit; `evaluate` and `close` default to `observation="none"`, and `evaluate` still accepts explicit `observation="snapshot"`).
 On `target="desktop"`, `open` creates new tabs in the background by default without stealing active tab or window focus; pass `focus=True` on `open` (or call `action="focus"`) to bring a tab to the foreground.
 When a ref-based `act` fails because a ref is stale, missing, or detached, MindRoom refreshes the page snapshot and attaches the current refs directly to the error so the agent can recover on the next call.
-When a JavaScript dialog (`alert`, `confirm`, `prompt`, or `beforeunload`) opens, MindRoom returns immediately with the dialog details and synthetic snapshot refs so you can answer it via `act()` (`click`, `fill`/`type`, or `press` `Enter`/`Escape`) or `browser_control(action="dialog")` (which also still pre-arms the next dialog when none is open).
+When a JavaScript dialog (`alert`, `confirm`, `prompt`, or `beforeunload`) opens, MindRoom returns immediately with the dialog details and synthetic snapshot refs so you can answer it via `act()` (`click`, `fill`/`type`, or `press` `Enter`/`Escape`) or `browser_control(action="dialog")` (which also pre-arms the next dialog when none is open). Pass `timeoutMs` to expire the arm; a later dialog waits for an explicit answer.
 Form interactions automatically handle controlled inputs, `contenteditable` editors, visually hidden checkboxes and radios, and open `<select>` menus.
 A host-target call that has not finished after 120 seconds fails with an error and the reply continues, but work it already sent to the page, such as a running script or a pending upload, may keep going.
 After such a failure, check the tab with `tabs()`: close it with `close()` if it is marked unresponsive, and otherwise take a new `snapshot()` before acting on it again.
-The desktop target supports stable `targetId` targeting and all `browser_read` and `browser_control` actions across extension, managed-profile, and CDP modes (while rejecting host-only options such as `profile`, `inputRef`, and `timeoutMs`).
+The desktop target supports stable `targetId` targeting and all `browser_read` and `browser_control` actions across extension, managed-profile, and CDP modes (it does not accept `profile`, `frame`, or `labels`; bridges without stable targeting also reject `timeoutMs`).
 Desktop-target calls always run in the primary process, so routing `browser` to a worker isolates only host-target calls.
 To show the worker browser to the user, see [Agent Chat UI Actions](https://docs.mindroom.chat/tools/chat-ui/#show-the-worker-browser).
 
@@ -23803,6 +23805,7 @@ triggers:
         - issue_comment
         - check_run
         - check_suite
+        - workflow_run
         - release
         - issues
         - push
@@ -24112,6 +24115,7 @@ triggers:
         - issue_comment
         - check_run
         - check_suite
+        - workflow_run
         - release
         - issues
         - push
@@ -24127,7 +24131,7 @@ Subscribe to the same events in GitHub's webhook delivery settings; `allowed_eve
 | `kind` | `"github"` | `"github"` | Selects GitHub HMAC-SHA256 webhook verification and normalization. |
 | `secret_env` | required | `^[A-Z_][A-Z0-9_]*$` | Environment variable name holding the GitHub webhook secret. |
 | `allowed_repos` | required | Non-empty list of `owner/repo` | Fail-closed allowlist of repositories accepted by this source. |
-| `allowed_events` | `["pull_request", "pull_request_review", "pull_request_review_comment", "issue_comment", "check_run", "check_suite", "release", "issues", "push"]` | Non-empty GitHub `X-GitHub-Event` names | Allowlisted GitHub webhook event types. |
+| `allowed_events` | `["pull_request", "pull_request_review", "pull_request_review_comment", "issue_comment", "check_run", "check_suite", "workflow_run", "release", "issues", "push"]` | Non-empty GitHub `X-GitHub-Event` names | Allowlisted GitHub webhook event types. |
 | `subscribers` | `[]` | Matrix user IDs | Non-admin users allowed to subscribe rules to this source. |
 | `max_body_bytes` | `262144` | 1024 to 1048576 | Maximum accepted webhook body size in bytes. |
 
@@ -24137,6 +24141,7 @@ Normalized GitHub events:
 
 - **`pull_request`**: `kind = "pull_request.merged"` when `action == "closed"` and `pull_request.merged` is `true`, otherwise `pull_request.<action>`. Structured `data`: `repo`, `number`, `action`, `merged`, `branch`, `base_branch`, `author`, `sha`, `url`.
 - **`pull_request_review`**, **`issues`**, **`release`**, **`check_suite`**: `kind = "<event>.<action>"` with structured `repo`, identifiers (`number`/`tag`/`id`), `action`, `author`, `state`/`conclusion`, and `url`.
+- **`workflow_run`**: `kind = "workflow_run.<action>"` with structured `repo`, `id`, `action`, `workflow` (the workflow file path, such as `.github/workflows/deploy.yml`), `event` (what started the run, such as `workflow_dispatch` or `push`), `status`, `conclusion`, `branch`, `sha`, `run_number`, `actor`, and `url`. The run name is free text that a commit message or PR title can set, so it is the event's `title`; to wake only on some runs of one workflow by their name, such as one service's deploys, put that condition in `triage_instructions`.
 - **`push`**: `kind = "push"` with structured `repo`, `ref`, `branch`, `after`, `pusher`, `url`.
 
 Attacker-controlled free text (such as PR titles and bodies) is isolated in `title` and `summary` as untrusted data and is never placed into structured `match` keys.

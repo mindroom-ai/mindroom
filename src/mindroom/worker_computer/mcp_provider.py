@@ -45,7 +45,7 @@ class WorkerBrowserMCP:
         workspace: Path,
         storage_root: Path,
         allow_private_networks: bool = False,
-        allow_loopback: bool = False,
+        allow_loopback: bool | None = None,
         egress: BrowserEgress | None = None,
     ) -> None:
         self._display = display

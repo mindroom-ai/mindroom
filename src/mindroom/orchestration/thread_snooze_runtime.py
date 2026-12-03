@@ -10,6 +10,7 @@ import nio
 
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.logging_config import get_logger
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.room_settings import seed_room_settings
 from mindroom.room_steward import room_poster, room_steward
@@ -33,6 +34,7 @@ from mindroom.thread_tags import (
     remove_thread_tag,
     snooze_until,
 )
+from mindroom.turn_restrictions import DENY_ALL
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -266,6 +268,7 @@ class ThreadSnoozeRuntimeCoordinator:
                 trigger_dispatch=False,
                 mentions=[snooze.mention] if snooze.mention is not None else [],
                 wake_mentioned=False,
+                provenance=TurnOutput(DENY_ALL),
             )
         except asyncio.CancelledError:
             raise

@@ -26,14 +26,13 @@ if TYPE_CHECKING:
 
 _INLINE_WAIT_SAFETY_SECONDS = 10.0
 _MAX_COMMAND = 8_192
-# Letters, marks, and symbols that render as nothing or as empty space: every default-ignorable code point outside
-# the control and format categories, which approval surfaces already escape, plus two blank symbols.
+# Default-ignorable letters, marks, and symbols, plus two blank symbols. The padding check also counts
+# whitespace and Unicode format (Cf) characters directly.
 _INVISIBLE_CHARACTERS = (
     "\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U0001d159\U000e0100-\U000e01ef"
 )
 INVISIBLE_CHARACTER = re.compile(f"[{_INVISIBLE_CHARACTERS}]")
 # Longer runs of whitespace or invisible characters could push part of a request out of an approver's view.
-_BLANK_RUN = re.compile(rf"[\s{_INVISIBLE_CHARACTERS}]+")
 _MAX_BLANK_RUN = 64
 _MAX_BLANK_LINES = 2
 # More combining marks on one character can be drawn over neighbouring text.
@@ -149,15 +148,21 @@ def _validate_command(command: object) -> None:
 
 
 def _reject_padding(text: str, field: str) -> None:
-    if any(len(run) > _MAX_BLANK_RUN or run.count("\n") > _MAX_BLANK_LINES + 1 for run in _BLANK_RUN.findall(text)):
-        message = (
-            f"{field} must not contain more than {_MAX_BLANK_RUN} whitespace or invisible characters or "
-            f"{_MAX_BLANK_LINES} blank lines in a row, which could hide part of the request from the approver."
-        )
-        raise DesktopShellError(message)
-    marks = 0
+    blanks = lines = marks = 0
     for character in text:
-        marks = marks + 1 if unicodedata.category(character).startswith("M") else 0
+        category = unicodedata.category(character)
+        if character.isspace() or category == "Cf" or INVISIBLE_CHARACTER.fullmatch(character):
+            blanks += 1
+            lines += character == "\n"
+        else:
+            blanks = lines = 0
+        if blanks > _MAX_BLANK_RUN or lines > _MAX_BLANK_LINES + 1:
+            message = (
+                f"{field} must not contain more than {_MAX_BLANK_RUN} whitespace or invisible characters or "
+                f"{_MAX_BLANK_LINES} blank lines in a row, which could hide part of the request from the approver."
+            )
+            raise DesktopShellError(message)
+        marks = marks + 1 if category.startswith("M") else 0
         if marks > _MAX_COMBINING_MARKS:
             message = (
                 f"{field} must not stack more than {_MAX_COMBINING_MARKS} combining marks on one character, "
@@ -496,8 +501,12 @@ class DesktopShell:
                 raise DesktopShellError(message)
             if self._cancel_event.is_set():
                 raise DesktopShellError(_NOT_STARTED)
-            if not Path(request.cwd).is_dir():
-                message = "Shell working directory must be an existing directory; the command did not run."
+            message = "Shell working directory must be an existing directory; the command did not run."
+            try:
+                is_directory = Path(request.cwd).is_dir()
+            except OSError as exc:
+                raise DesktopShellError(message) from exc
+            if not is_directory:
                 raise DesktopShellError(message)
             self._reserve_handle_capacity()
             self._active_request_id = request.request_id

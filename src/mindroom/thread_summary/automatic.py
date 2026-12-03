@@ -18,6 +18,7 @@ from mindroom.ai_policy import (
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_reads import refetched_thread_history, with_delivered_response
+from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import (
@@ -63,6 +64,7 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     set_thread_tags_if_empty,
 )
+from mindroom.turn_restrictions import DENY_ALL, TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Sequence
@@ -78,6 +80,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.thread_history_result import ThreadHistoryResult
 
 logger = get_logger(__name__)
+# Automatic notices may summarize any turn; add a wildcard to the system source's denials.
+_AUTOMATIC_TITLE_OUTPUT = TurnOutput(TurnRestrictions.combine((SYSTEM_OUTPUT.restrictions, DENY_ALL)))
 
 # Rooms already warned that their power levels refuse the agent's automatic tags.
 _rooms_refusing_automatic_tags: set[str] = set()
@@ -460,7 +464,7 @@ async def _deliver_generated_summary(
             projected_state.message_count,
             model_name,
             conversation_reader,
-            provenance=SYSTEM_OUTPUT,
+            provenance=_AUTOMATIC_TITLE_OUTPUT,
             initial_enrichment_complete=initial_enrichment_complete,
             generated_at=generated_at,
         )
@@ -689,7 +693,7 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
                 0,
                 model_name,
                 conversation_reader,
-                provenance=SYSTEM_OUTPUT,
+                provenance=_AUTOMATIC_TITLE_OUTPUT,
             )
     except Exception:
         logger.exception("Prompt thread summary failed", room_id=room_id, thread_id=thread_id)

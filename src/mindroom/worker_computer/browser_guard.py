@@ -24,7 +24,7 @@ _MAX_CONNECTIONS = 128
 class BrowserURLVerifier:
     """Keep immutable network policy outside model arguments and browser JavaScript."""
 
-    def __init__(self, *, allow_private_networks: bool = False, allow_loopback: bool = False) -> None:
+    def __init__(self, *, allow_private_networks: bool = False, allow_loopback: bool | None = None) -> None:
         self.token = secrets.token_urlsafe(32)
         self.endpoint = ""
         self._allow_private_networks = allow_private_networks

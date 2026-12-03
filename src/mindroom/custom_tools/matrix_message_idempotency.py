@@ -21,6 +21,7 @@ from mindroom.file_locks import async_exclusive_file_lock
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, prepare_message_content, send_frozen_outcome
 from mindroom.matrix.provenance import FrozenContent
 from mindroom.requester_identity import resolve_human_requester_alias
+from mindroom.turn_restrictions import TurnRestrictions, parse_turn_restrictions, turn_restrictions_from_trusted_content
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -60,10 +61,18 @@ class _Intent(BaseModel):
     thread_id: str | None
     starts_thread: bool
     title: str | None = None
-    title_turn_restrictions: dict[str, Any] | None = None
+    title_turn_restrictions: object = None
     event_id: str | None = None
     completed_at: float | None = None
     title_event_id: str | None = None
+
+    @property
+    def title_denials(self) -> TurnRestrictions:
+        """Read the original title policy, failing closed when a present field is invalid."""
+        return parse_turn_restrictions(
+            self.title_turn_restrictions,
+            allow_none="title_turn_restrictions" not in self.model_fields_set,
+        ).derived()
 
 
 class _State(BaseModel):
@@ -95,8 +104,10 @@ def _check_admission(state: _State) -> None:
 def _serialize_state(state: _State) -> dict[str, Any]:
     """Serialize state while omitting null title fields so untitled v1 receipts stay rollback-compatible."""
     payload = state.model_dump(mode="json")
-    for row in payload["sends"].values():
-        for field in ("title", "title_event_id", "title_turn_restrictions"):
+    for key, row in payload["sends"].items():
+        if "title_turn_restrictions" not in state.sends[key].model_fields_set:
+            row.pop("title_turn_restrictions")
+        for field in ("title", "title_event_id"):
             if row[field] is None:
                 row.pop(field)
     return payload
@@ -193,8 +204,9 @@ class MatrixMessageSendClaim:
             thread_id=thread_id,
             starts_thread=starts_thread,
             title=title,
-            title_turn_restrictions=provenance.restrictions.to_dict() if title is not None else None,
         )
+        if title is not None and (denials := provenance.restrictions.derived().to_dict()) is not None:
+            self.state.sends[self.key].title_turn_restrictions = denials
         reserved_size = (
             _serialized_size(_serialize_state(self.state)) + _pending_count(self.state) * _RECEIPT_RESERVE_BYTES
         )
@@ -228,6 +240,17 @@ class MatrixMessageSendClaim:
                 raise MatrixMessageIdempotencyError(msg)
             intent.event_id = outcome.event_id
             intent.completed_at = time.time()
+            # LEGACY_COMPAT: pending title intent without a separate denials field
+            # Legacy format: the frozen payload is the only remaining policy source.
+            # Last legacy release: v2026.12.105; current writes store title denials separately when restricted.
+            # Handling: recover only denials before discarding the payload. An explicit invalid field fails closed.
+            # Coverage: tests/test_matrix_message_idempotency.py::test_keyed_title_retains_original_and_retry_denials
+            if (
+                intent.title is not None
+                and "title_turn_restrictions" not in intent.model_fields_set
+                and (denials := turn_restrictions_from_trusted_content(intent.payload).derived().to_dict()) is not None
+            ):
+                intent.title_turn_restrictions = denials
             intent.payload = None
         # A prior replace may have succeeded before its directory fsync failed.
         # Re-publish even an existing receipt before reporting durable success.

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.constants import EXACT_MENTIONS_KEY, HOOK_SOURCE_KEY, SOURCE_KIND_KEY, WAKE_MENTIONED_KEY
 from mindroom.dispatch_source import HOOK_DISPATCH_SOURCE_KIND, HOOK_SOURCE_KIND
 from mindroom.hooks.types import HookMessageSender  # noqa: TC001
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.turn_restrictions import TurnRestrictions, extract_derived_turn_restrictions
 
 if TYPE_CHECKING:
     import nio
@@ -83,7 +85,11 @@ async def send_hook_message(
     if not wake_mentioned:
         # Receivers keep the people this message mentions and drop the agents, so no agent is woken by it.
         content[WAKE_MENTIONED_KEY] = False
-    delivered = await send_matrix_message(client, room_id, content, provenance=provenance or SYSTEM_OUTPUT)
+    output = provenance or SYSTEM_OUTPUT
+    denials = extract_derived_turn_restrictions(content_extra)
+    if denials.is_restricted:
+        output = replace(output, restrictions=TurnRestrictions.combine((output.restrictions, denials)))
+    delivered = await send_matrix_message(client, room_id, content, provenance=output)
     if delivered is not None:
         return delivered.event_id
     return None

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.provider import RequestOverrides
 
 pytestmark = pytest.mark.usefixtures("patch_vector_store")
 
@@ -40,7 +41,15 @@ async def test_chunk_contexts_situate_each_chunk_in_its_document(
     prompts: list[tuple[tuple[str, ...], str]] = []
     usage_kinds: list[str] = []
 
-    async def complete(_provider: object, prompt: str, *, instructions: tuple[str, ...]) -> _Answer:
+    async def complete(
+        _provider: object,
+        prompt: str,
+        *,
+        instructions: tuple[str, ...],
+        overrides: RequestOverrides,
+    ) -> _Answer:
+        assert overrides.prompt_cache
+        assert overrides.prompt_cache_ttl == "5m"
         prompts.append((instructions, prompt))
         return _Answer(content=f"  context {prompt.split('<chunk>', 1)[1].split(maxsplit=1)[0]}  ")
 

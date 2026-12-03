@@ -135,7 +135,7 @@ def test_extension_manifest_key_permissions_and_icons() -> None:
 
     assert manifest["manifest_version"] == 3
     assert manifest["name"] == "MindRoom Browser Control"
-    assert manifest["version"] == bundled_browser_extension_version() == "1.2.0"
+    assert manifest["version"] == bundled_browser_extension_version() == "1.2.1"
     assert manifest["minimum_chrome_version"] == "125"
     assert manifest["homepage_url"] == "https://mindroom.chat"
     assert manifest["permissions"] == ["debugger", "tabs", "tabGroups", "nativeMessaging", "alarms", "storage"]
@@ -229,11 +229,12 @@ def test_chrome_web_store_archive_is_keyless_and_deterministic(tmp_path: Path) -
 
 def test_store_and_unpacked_origins(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """The installer and shim agree on both IDs, and the shim still accepts exactly one origin."""
-    store_id = "a" * 32
-    monkeypatch.setattr(native_messaging_framing, "MINDROOM_CHROME_WEB_STORE_EXTENSION_ID", store_id)
+    store_id = native_messaging_framing.MINDROOM_CHROME_WEB_STORE_EXTENSION_ID
+    assert store_id == "fhemaejefdfpeohidegklmbpbnbbinij"
     monkeypatch.setattr(native_entry, "run_native_messaging_shim", lambda: 0)
     assert allowed_browser_extension_ids() == (store_id, MINDROOM_BROWSER_EXTENSION_ID)
-    origins = (f"chrome-extension://{store_id}/", f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/")
+    unpacked_origin = f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"
+    origins = (f"chrome-extension://{store_id}/", unpacked_origin)
     assert allowed_browser_extension_origins() == origins
     assert build_native_messaging_manifest(Path("/helper"))["allowed_origins"] == list(origins)
     for origin in origins:
@@ -241,6 +242,16 @@ def test_store_and_unpacked_origins(monkeypatch: pytest.MonkeyPatch, capsys: pyt
     assert native_entry._dispatch_native_messaging_argv(origins) == 1
     error = capsys.readouterr().err
     assert all(origin in error for origin in origins)
+
+    custom_id = "a" * 32
+    monkeypatch.setattr(native_messaging_framing, "MINDROOM_CHROME_WEB_STORE_EXTENSION_ID", custom_id)
+    assert allowed_browser_extension_ids() == (custom_id, MINDROOM_BROWSER_EXTENSION_ID)
+    assert allowed_browser_extension_origins() == (f"chrome-extension://{custom_id}/", unpacked_origin)
+
+    monkeypatch.setattr(native_messaging_framing, "MINDROOM_CHROME_WEB_STORE_EXTENSION_ID", None)
+    assert allowed_browser_extension_ids() == (MINDROOM_BROWSER_EXTENSION_ID,)
+    assert allowed_browser_extension_origins() == (unpacked_origin,)
+
     for invalid in ("a" * 31, "q" * 32, store_id.upper()):
         monkeypatch.setattr(native_messaging_framing, "MINDROOM_CHROME_WEB_STORE_EXTENSION_ID", invalid)
         with pytest.raises(ValueError, match="Invalid Chromium extension ID"):
@@ -327,18 +338,17 @@ async def test_uds_security_permissions_symlink_and_active_listener_protection(
 
 
 def test_native_entry_cli_validates_chrome_extension_origin(short_sock_dir: Path) -> None:
-    """native_entry accepts the pinned MindRoom extension origin and rejects unknown origins."""
-    src_env = {**os.environ, "PYTHONPATH": str(Path("src").resolve())}
+    """native_entry accepts both pinned MindRoom extension origins and rejects unknown origins."""
+    src_env = {
+        **os.environ,
+        "PYTHONPATH": str(Path("src").resolve()),
+        "MINDROOM_BROWSER_RELAY_SOCKET": str(short_sock_dir / "absent.sock"),
+    }
 
-    valid = subprocess.run(
-        [sys.executable, "-m", "mindroom.desktop.native_entry", f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"],
-        input=b"",
-        capture_output=True,
-        env={**src_env, "MINDROOM_BROWSER_RELAY_SOCKET": str(short_sock_dir / "absent.sock")},
-        timeout=15,
-        check=False,
-    )
-    assert valid.returncode == 0, valid.stderr
+    for origin in allowed_browser_extension_origins():
+        argv = [sys.executable, "-m", "mindroom.desktop.native_entry", origin]
+        valid = subprocess.run(argv, input=b"", capture_output=True, env=src_env, timeout=15, check=False)
+        assert valid.returncode == 0, valid.stderr
 
     invalid = subprocess.run(
         [sys.executable, "-m", "mindroom.desktop.native_entry", "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"],
@@ -457,14 +467,19 @@ async def test_native_messaging_shim_chunks_large_payloads_and_reconnects_across
 async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_dir: Path) -> None:
     """Hub supports multi-browser activatePeer switching, RPC error codes, and automatic disconnect failover."""
     sock_path = short_sock_dir / "live" / "relay.sock"
-    hub = BrowserExtensionHub(socket_path=sock_path, bundled_extension_version="1.2.0")
+    hub = BrowserExtensionHub(socket_path=sock_path)
     await hub.start()
 
     def hub_info(*, active: bool, outdated: bool) -> dict[str, object]:
-        return {"t": "hub_info", "bundledExtensionVersion": "1.2.0", "activePeer": active, "outdated": outdated}
+        return {"t": "hub_info", "bundledExtensionVersion": "1.2.1", "activePeer": active, "outdated": outdated}
 
     try:
-        r1, w1 = await _connect_raw_peer(sock_path, browser_name="Chrome", instance_id="chrome-1")
+        r1, w1 = await _connect_raw_peer(
+            sock_path,
+            browser_name="Chrome",
+            instance_id="chrome-1",
+            extension_version="1.2.0",
+        )
         assert await _read_shim_message(r1) == hub_info(active=True, outdated=True)
         chrome_peer = hub.active_peer
         assert chrome_peer is not None
@@ -473,13 +488,13 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
             sock_path,
             browser_name=" Brave ",
             instance_id="brave-1",
-            extension_version=" 1.2 ",
+            extension_version=" 1.2.1 ",
         )
         assert await _read_shim_message(r1) == hub_info(active=True, outdated=True)
         assert await _read_shim_message(r2) == hub_info(active=False, outdated=False)
         assert hub.active_peer is chrome_peer
         status = hub.status_summary()
-        assert status["bundled_extension_version"] == "1.2.0"
+        assert status["bundled_extension_version"] == "1.2.1"
         assert status["outdated"] is True
         assert [peer["outdated"] for peer in status["connected_browsers"]] == [True, False]
 
@@ -528,7 +543,7 @@ async def test_hub_reconnect_replaces_active_peer_without_transient_failover(sho
         pending_req = asyncio.create_task(old_peer.request("tabs.list", {}))
         assert await _read_shim_message(r1) == {
             "t": "hub_info",
-            "bundledExtensionVersion": "1.2.0",
+            "bundledExtensionVersion": "1.2.1",
             "activePeer": True,
             "outdated": True,
         }
@@ -536,7 +551,7 @@ async def test_hub_reconnect_replaces_active_peer_without_transient_failover(sho
         r3, w3 = await _connect_raw_peer(hub.socket_path, browser_name="Brave", instance_id=" brave-1 ")
         assert await _read_shim_message(r3) == {
             "t": "hub_info",
-            "bundledExtensionVersion": "1.2.0",
+            "bundledExtensionVersion": "1.2.1",
             "activePeer": True,
             "outdated": True,
         }
@@ -775,7 +790,7 @@ def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeyp
             str(first_host.resolve()),
             "stdio",
         )
-        assert data["allowed_origins"] == [f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"]
+        assert data["allowed_origins"] == list(allowed_browser_extension_origins())
 
     (res1.extension_dir / "stale-file.txt").write_text("stale", encoding="utf-8")
     second_host = tmp_path / "MindRoom Desktop Helper v2"
@@ -811,7 +826,7 @@ def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeyp
     )
     manifest = json.loads(chrome_manifest.read_text(encoding="utf-8"))
     assert manifest["path"] == str(wrapper)
-    assert manifest["allowed_origins"] == [f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"]
+    assert manifest["allowed_origins"] == list(allowed_browser_extension_origins())
 
 
 def test_installer_launcher_preserves_venv_symlink_and_executes_cleanly(
@@ -841,15 +856,10 @@ def test_installer_launcher_preserves_venv_symlink_and_executes_cleanly(
         "PYTHONPATH": str(Path("src").resolve()),
         "MINDROOM_BROWSER_RELAY_SOCKET": str(short_sock_dir / "absent.sock"),
     }
-    valid = subprocess.run(
-        [str(installed.host_executable), f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"],
-        input=b"",
-        capture_output=True,
-        env=run_env,
-        timeout=15,
-        check=False,
-    )
-    assert valid.returncode == 0, valid.stderr
+    for origin in allowed_browser_extension_origins():
+        argv = [str(installed.host_executable), origin]
+        valid = subprocess.run(argv, input=b"", capture_output=True, env=run_env, timeout=15, check=False)
+        assert valid.returncode == 0, valid.stderr
     invalid = subprocess.run(
         [str(installed.host_executable), "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"],
         input=b"",
@@ -886,7 +896,7 @@ def test_macos_brave_only_install_writes_chrome_native_messaging_manifest(tmp_pa
     data = json.loads(chrome_manifest.read_text(encoding="utf-8"))
     assert data["name"] == NATIVE_MESSAGING_HOST_NAME
     assert data["path"] == str(host_exe.absolute())
-    assert data["allowed_origins"] == [f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"]
+    assert data["allowed_origins"] == list(allowed_browser_extension_origins())
 
     # Also detects /Applications/Brave Browser.app even before Brave creates its Application Support profile dir.
     fresh_home = tmp_path / "fresh-home"

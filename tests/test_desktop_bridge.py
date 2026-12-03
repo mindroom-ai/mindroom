@@ -23,6 +23,7 @@ import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 
 from mindroom import __version__
+from mindroom.browser.page_snapshot import BrowserTabState, record_active_dialog
 from mindroom.desktop import bridge as desktop_bridge_module
 from mindroom.desktop.accessibility import (
     AccessibilityActionOutcomeUnknownError,
@@ -54,6 +55,7 @@ from mindroom.desktop.command_journal import (
     desktop_journal_path,
 )
 from mindroom.desktop.filesystem import DesktopFilesystem
+from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media
 from mindroom.desktop.protocol import (
     DESKTOP_COMMAND_EVENT_TYPE,
@@ -164,9 +166,10 @@ def _response(send: AsyncMock) -> DesktopResponse:
 
 
 @pytest.fixture(autouse=True)
-def _stub_macos_permissions(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stub host macOS TCC probes so fake-provider bridge tests do not depend on local grants."""
+def _stub_macos_console(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fake-provider tests assume an unlocked desktop with all required permissions."""
     monkeypatch.setattr("mindroom.desktop.bridge.missing_macos_desktop_permissions", lambda: ())
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
 
 
 @pytest.fixture
@@ -708,21 +711,46 @@ class _BlockingClickProvider(FakeProvider):
 
 
 @pytest.mark.asyncio
-async def test_launch_app_still_works_while_a_shell_command_awaits_approval(
+async def test_launch_and_browser_control_are_interlocked_with_shell_approval(
     transport: AsyncMock,
     tmp_path: Path,
 ) -> None:
-    """Launching or foregrounding an allowed app sends it no input, so it is not paused."""
-    provider = FakeProvider()
-    bridge = _control_shell_bridge(provider, _local_shell())
-    await bridge.on_to_device_event(_event(_run_shell(PRIVATE_COMMAND, tmp_path, expires_at_ms=120_000)))
+    """No app launch or browser mutation runs while a local shell approval is live, but reads stay available."""
+    provider, browser = FakeProvider(), FakeBrowserProvider()
+    bridge = DesktopBridge(
+        client=object(),
+        provider=provider,
+        policy=replace(_policy(allow_control=True, browser_enabled=True), shell_enabled=True),
+        shell=_local_shell(),
+        browser_provider=browser,
+        clock=lambda: NOW_SECONDS,
+    )
+    await bridge.on_to_device_event(_event(_run_shell(PRIVATE_COMMAND, tmp_path)))
     shell_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
     pending = await _wait_for_pending_shell(bridge)
-    await _handle(bridge, _event(_command("launch_app", request_id="launch", sequence=2)))
+    launch = _command("launch_app", request_id="launch", sequence=2)
+    focus = _command(
+        "browser_control",
+        request_id="focus",
+        sequence=3,
+        parameters={"browser_action": "focus", "browser_parameters": {"targetId": "tab-1"}},
+    )
+    for command in (launch, focus):
+        await _handle(bridge, _event(command))
+        response = _response(transport)
+        assert not response.ok
+        assert "waiting for local approval" in str(response.error)
+    assert provider.calls == browser.calls == []
+    await _send(bridge, "browser_observe", 4, browser_action="tabs", browser_parameters={})
     assert _response(transport).ok
-    assert provider.calls[0] == ("launch_app", APP_ID)
+    assert browser.calls == [("tabs", {})]
     bridge.decide_local_shell(str(pending["approval_id"]), approved=False, auto_approve_seconds=0)
     await shell_lane
+    for sequence, command in enumerate((launch, focus), 5):
+        await _handle(bridge, _event(replace(command, sequence=sequence, request_id=f"after-{sequence}")))
+        assert _response(transport).ok
+    assert provider.calls[0] == ("launch_app", APP_ID)
+    assert browser.calls[-1] == ("focus", {"targetId": "tab-1"})
     bridge.close()
 
 
@@ -1803,6 +1831,46 @@ async def test_browser_screenshot_is_uploaded_as_encrypted_matrix_media(transpor
         filename="browser-request-1.png",
         timeout_seconds=30.0,
     )
+
+
+@pytest.mark.parametrize(("action", "route"), [("screenshot", "browser_observe"), ("pdf", "browser_control")])
+@pytest.mark.asyncio
+async def test_browser_capture_during_prompt_is_a_failed_bridge_call(
+    monkeypatch: pytest.MonkeyPatch,
+    transport: AsyncMock,
+    tmp_path: Path,
+    action: str,
+    route: str,
+) -> None:
+    """A known pre-dispatch refusal must not become ok=True or an unknown outcome on the wire."""
+    page = SimpleNamespace(screenshot=AsyncMock(), pdf=AsyncMock())
+    tab = BrowserTabState(target_id="tab-1", page=page)
+    record_active_dialog(tab, SimpleNamespace(type="prompt", message="Continue?", default_value=""))
+    browser = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    monkeypatch.setattr(browser, "require_bound_tab", AsyncMock(return_value=(tab.target_id, tab)))
+    upload = AsyncMock()
+    monkeypatch.setattr("mindroom.desktop.bridge.upload_encrypted_media", upload)
+    bridge = DesktopBridge(
+        client=object(),
+        provider=FakeProvider(),
+        policy=_policy(allow_control=True, browser_enabled=True),
+        browser_provider=browser,
+        clock=lambda: NOW_SECONDS,
+    )
+
+    parameters = {"browser_action": action, "browser_parameters": {"targetId": tab.target_id}}
+    await _handle(bridge, _event(_command(route, parameters=parameters)))
+
+    response = _response(transport)
+    assert not response.ok
+    assert "active JavaScript prompt dialog" in (response.error or "")
+    assert "action_outcome" not in response.result
+    assert "path" not in response.result
+    assert response.screenshot is None
+    assert not list(tmp_path.iterdir())
+    page.screenshot.assert_not_awaited()
+    page.pdf.assert_not_awaited()
+    upload.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -3731,6 +3799,69 @@ async def test_kill_shell_by_request_id_dismisses_pending_approval_in_parallel_b
     assert transport.await_count == 2
     await shell.close()
     bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checking_pin", [False, True])
+async def test_kill_shell_retires_a_queued_start_in_the_durable_journal(
+    transport: AsyncMock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    checking_pin: bool,
+) -> None:
+    """The correct owner can cancel a start even if the shell lane snapshotted it or is verifying its pin."""
+    path = tmp_path / "commands.sqlite3"
+    bridge = _local_bridge(shell=_local_shell(), journal_path=path)
+    entered, release = asyncio.Event(), asyncio.Event()
+    if checking_pin:
+
+        async def hold_first_pin(*_args: object) -> None:
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+
+        monkeypatch.setattr("mindroom.desktop.bridge.resolve_pinned_device", hold_first_pin)
+    else:
+        await bridge.on_to_device_event(_event(_run_shell(PRIVATE_COMMAND, tmp_path)))
+    marker = tmp_path / "never-run"
+    queued = _run_shell(f"touch {marker}", tmp_path, request_id="queued", sequence=2)
+    await bridge.on_to_device_event(_event(queued))
+    lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+    pending = None
+    if checking_pin:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+    else:
+        pending = await _wait_for_pending_shell(bridge)
+        assert pending["request_id"] == "run"
+    kill = _command(
+        "kill_shell",
+        request_id="wrong-owner",
+        sequence=3,
+        requester_id=BOB,
+        parameters={"request_id": queued.request_id},
+    )
+    await _handle(bridge, _event(kill))
+    assert _response(transport).result["state"] == "not_found"
+    await _handle(bridge, _event(replace(kill, requester_id=ALICE, sequence=4, request_id="kill-queued")))
+    assert bridge._journal.get("kill-queued").response.result["state"] == "cancelled"
+    if pending is not None:
+        bridge.decide_local_shell(str(pending["approval_id"]), approved=False, auto_approve_seconds=0)
+    release.set()
+    await asyncio.wait_for(lane, timeout=2)
+    await bridge.deliver_pending()
+    transport.reset_mock()
+    bridge.close()
+
+    reopened = _local_bridge(shell=_local_shell(), journal_path=path)
+    reopened.grant_local_shell(60)
+    await _handle(reopened, _event(queued))
+    response = _response(transport)
+    assert response.request_id == "queued"
+    assert not response.ok
+    assert "was cancelled" in str(response.error)
+    assert not marker.exists()
+    reopened.close()
 
 
 async def _send(

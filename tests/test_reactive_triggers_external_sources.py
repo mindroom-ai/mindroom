@@ -471,7 +471,7 @@ def test_github_webhook_normalizes_other_event_types(tmp_path: Path) -> None:
             "release",
             "check_suite",
             "push",
-            "workflow_run",
+            "deployment_status",
         ],
     )
     runtime_paths = _runtime_paths(tmp_path, env={"GITHUB_WEBHOOK_SECRET": _GH_SECRET})
@@ -626,15 +626,15 @@ def test_github_webhook_normalizes_other_event_types(tmp_path: Path) -> None:
     assert "branch" not in tag_push_ev.data
 
     generic_ev = _run(
-        "workflow_run",
+        "deployment_status",
         {
-            "action": "completed",
+            "action": "created",
             "repository": {"full_name": "mindroom-ai/mindroom"},
         },
         "d-generic",
     )
-    assert generic_ev.kind == "workflow_run.completed"
-    assert generic_ev.data == {"repo": "mindroom-ai/mindroom", "action": "completed"}
+    assert generic_ev.kind == "deployment_status.created"
+    assert generic_ev.data == {"repo": "mindroom-ai/mindroom", "action": "created"}
 
 
 # ---------------------------------------------------------------------------
@@ -1602,6 +1602,7 @@ def test_github_event_source_scope_and_ping(
         ("issues", {"issue": ["list"]}, "'issue' object"),
         ("release", {}, "'release' object"),
         ("check_suite", {"check_suite": 123}, "'check_suite' object"),
+        ("workflow_run", {"workflow_run": "not-a-dict"}, "'workflow_run' object"),
         ("pull_request", {"repository": "not-a-dict"}, "Invalid repository in"),
         ("pull_request", {"repository": {}}, "Missing or invalid repository.full_name"),
         ("pull_request", {"repository": {"full_name": "  "}}, "Missing or invalid repository.full_name"),
@@ -1690,6 +1691,115 @@ def test_github_check_suite_preserves_id_and_url_for_subscription_matching(tmp_p
     assert due[0].event.data["id"] == 987654
     assert due[0].event.data["url"] == "https://api.github.com/repos/mindroom-ai/mindroom/check-suites/987654"
     assert config.triggers.enabled is True
+
+
+@pytest.mark.parametrize("use_fallbacks", [False, True], ids=["primary-fields", "fallback-fields"])
+def test_github_workflow_run_matches_on_workflow_and_keeps_run_name_untrusted(
+    tmp_path: Path,
+    use_fallbacks: bool,
+) -> None:
+    """Workflow runs match on structured fields and keep both title sources out of event data."""
+    secret = _GH_SECRET
+    runtime_paths, _config = _setup_event_source_api(
+        tmp_path,
+        event_sources={
+            "gh": {
+                "kind": "github",
+                "secret_env": "GH_WR_SECRET",
+                "allowed_repos": ["mindroom-ai/mindroom"],
+                "subscribers": [_ALICE],
+            },
+        },
+        env={"GH_WR_SECRET": secret},
+    )
+    store = ReactiveTriggerStore(runtime_paths)
+    store.create_trigger(
+        _make_external_rule(
+            trigger_id="wr-deploys",
+            owner_user_id=_ALICE,
+            source_id="gh",
+            kind="workflow_run.completed",
+            match={
+                "workflow": ".github/workflows/deploy.yml",
+                "event": "workflow_dispatch",
+                "branch": "main",
+                "conclusion": "success",
+            },
+        ),
+    )
+
+    def run(delivery: str, *, path: str, event: str, conclusion: str) -> dict[str, object]:
+        body = json.dumps(
+            {
+                "action": "completed",
+                "repository": {"full_name": "mindroom-ai/mindroom"},
+                "sender": {"login": "octocat"},
+                "workflow": None if use_fallbacks else {"path": path, "name": "Deploy Services"},
+                "workflow_run": {
+                    "id": 4242,
+                    "path": path,
+                    "event": event,
+                    "status": "completed",
+                    "conclusion": conclusion,
+                    "head_branch": "main",
+                    "head_sha": "abc1234",
+                    "run_number": 17,
+                    "display_title": None if use_fallbacks else "Deploy api-service to prod",
+                    "name": "Deploy Services",
+                    "triggering_actor": None if use_fallbacks else {"login": "octocat"},
+                    "actor": {"login": "original-actor"},
+                    "html_url": "https://github.com/mindroom-ai/mindroom/actions/runs/4242",
+                },
+            },
+        ).encode("utf-8")
+        with TestClient(api_main.app) as client:
+            resp = client.post(
+                "/api/event-sources/gh",
+                content=body,
+                headers={
+                    "X-GitHub-Event": "workflow_run",
+                    "X-GitHub-Delivery": delivery,
+                    "X-Hub-Signature-256": _github_signature(body, secret),
+                    "Content-Type": "application/json",
+                },
+            )
+        assert resp.status_code == 202
+        return resp.json()
+
+    assert (
+        run("wr-ci", path=".github/workflows/ci.yml", event="pull_request", conclusion="success")["matched_rules"] == 0
+    )
+    assert (
+        run("wr-failed", path=".github/workflows/deploy.yml", event="workflow_dispatch", conclusion="failure")[
+            "matched_rules"
+        ]
+        == 0
+    )
+    assert (
+        run("wr-deploy", path=".github/workflows/deploy.yml", event="workflow_dispatch", conclusion="success")[
+            "matched_rules"
+        ]
+        == 1
+    )
+    due = store.list_due_firings()
+    assert len(due) == 1
+    event = due[0].event
+    assert event.kind == "workflow_run.completed"
+    assert event.data == {
+        "repo": "mindroom-ai/mindroom",
+        "id": 4242,
+        "action": "completed",
+        "workflow": ".github/workflows/deploy.yml",
+        "event": "workflow_dispatch",
+        "status": "completed",
+        "conclusion": "success",
+        "branch": "main",
+        "sha": "abc1234",
+        "run_number": 17,
+        "actor": "original-actor" if use_fallbacks else "octocat",
+        "url": "https://github.com/mindroom-ai/mindroom/actions/runs/4242",
+    }
+    assert event.title == ("Deploy Services" if use_fallbacks else "Deploy api-service to prod")
 
 
 def _hmac_sig(body: bytes, secret: str, *, prefix: str = "sha256=") -> str:
