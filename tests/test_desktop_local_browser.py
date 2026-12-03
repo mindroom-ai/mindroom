@@ -1185,6 +1185,8 @@ async def test_guarded_gesture_limits(  # noqa: PLR0915
                 "Runtime.releaseObject",
             ]
         elif path == "modifier-click":
+            dry = await act({"kind": "batch", "steps": [click]})
+            assert (dry["status"], dry.get("action_outcome"), dry["completedSteps"]) == ("error", "not_sent", 0)
             batch = await act({"kind": "batch", "steps": [{"kind": "press", "key": "Tab"}, click]})
             assert (batch["action_outcome"], batch["completedSteps"]) == ("partial", 1)
             assert "not sent" in batch["failedStep"]["error"]

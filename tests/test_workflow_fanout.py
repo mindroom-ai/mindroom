@@ -52,14 +52,13 @@ def _node(stack: WorkflowStack, key: str) -> WorkflowNode:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wire_ok", [False, True], ids=["escape", "unknown"])
-async def test_foreach_desktop_browser_interruption_is_not_a_completed_node(
+@pytest.mark.parametrize("case", ["escape", "unknown", "partial", "dry"])
+async def test_foreach_desktop_browser_failure_does_not_replay_on_resume(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    wire_ok: bool,
+    case: str,
 ) -> None:
-    """A workflow lane with a possibly applied browser action is indeterminate, not a success."""
+    """The broker may not turn step-level refusal or user intervention into permission to retry."""
     stack.context.config.agents["watcher"].tools.append(
         ToolConfigEntry(
             name="browser",
@@ -71,40 +70,66 @@ async def test_foreach_desktop_browser_interruption_is_not_a_completed_node(
             },
         ),
     )
-    request = AsyncMock(
-        return_value=DesktopResponse(
-            "request",
-            "session",
-            wire_ok,
-            error=None if wire_ok else "Interrupted by Esc.",
-            result={"action_outcome": "unknown", "warning": "Driver detail: private fixture page text."}
-            if wire_ok
-            else {"interrupted_by_user": True, "requires_requery": True, "action_outcome": "unknown"},
-        ),
+    outcome = "not_sent" if case in {"escape", "dry"} else case
+    result: dict[str, object] = {"action_outcome": outcome, "warning": "private fixture page text"}
+    arguments = tool_args("browser", "browser_control", action="start")
+    is_batch = case in {"partial", "dry"}
+    if is_batch:
+        completed = int(case == "partial")
+        result.update(
+            kind="batch",
+            status="error",
+            completedSteps=completed,
+            totalSteps=2,
+            failedStep={"index": completed, "kind": "click", "error": "private fixture page text"},
+        )
+        arguments = tool_args(
+            "browser",
+            "browser_control",
+            action="act",
+            targetId="tab",
+            request={"kind": "batch", "steps": [{"kind": "click", "ref": "#a"}, {"kind": "click", "ref": "#b"}]},
+        )
+    if case == "escape":
+        result = {"interrupted_by_user": True, "requires_requery": True, "action_outcome": outcome}
+    reply = DesktopResponse(
+        "request",
+        "session",
+        case != "escape",
+        error="Interrupted by Esc." if case == "escape" else None,
+        result=result,
     )
+    status = DesktopResponse("status", "session", True, result={"stable_targeting": True})
+    request = AsyncMock(side_effect=[status, reply] if is_batch else [reply])
     monkeypatch.setattr("mindroom.desktop.client.DesktopResponseRouter.request", request)
     stack.show()  # Supply a weak-referenceable mocked Matrix client for the per-client router.
     await stack.start()
     await stack.submit("@0", "group", _FOREACH, {"members": ["/0:browser"]})
 
-    arguments = tool_args("browser", "browser_control", action="start")
-    pattern = "do not repeat the action automatically" if wire_ok else "Interrupted by Esc"
+    pattern = {
+        "escape": "Interrupted by Esc",
+        "unknown": "do not repeat the action automatically",
+        "partial": "may already have taken effect",
+        "dry": "requested input was not sent",
+    }[case]
     with pytest.raises(NodeFailed, match=pattern) as failure:
         await stack.result("/0:browser@0", "tool", arguments)
 
     assert failure.value.kind == "indeterminate"
-    assert '"action_outcome": "unknown"' in str(failure.value)
-    if wire_ok:
-        assert "snapshot" in str(failure.value)
-        assert "private fixture page text" not in str(failure.value)
-    else:
+    assert f'"action_outcome": "{outcome}"' in str(failure.value)
+    assert "private fixture page text" not in str(failure.value)
+    if case == "escape":
         assert '"requires_requery": true' in str(failure.value)
+    else:
+        assert "snapshot" in str(failure.value)
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     await stack.submit("@0", "group", _FOREACH, {"members": ["/0:browser"]})
     with pytest.raises(NodeFailed, match=pattern):
         await stack.result("/0:browser@0", "tool", arguments)
-    request.assert_awaited_once()
+    assert [call.args[1].parameters["browser_action"] for call in request.await_args_list] == (
+        ["status", "act"] if is_batch else ["start"]
+    )
 
 
 @pytest.mark.asyncio

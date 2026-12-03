@@ -5592,8 +5592,14 @@ async def test_browser_control_observation_and_batch_forwarding(monkeypatch: pyt
             ok=True,
             result={"action": "ok", "mode": "profile", "stable_targeting": True, "status": "ok"},
         )
-        for idx in range(5)
+        for idx in range(4)
     ]
+    completed_batch = {
+        **host_act.return_value,
+        "stable_targeting": True,
+        "steps": [{"index": 0, "kind": "click"}, {"index": 1, "kind": "wait"}],
+    }
+    responses.append(DesktopResponse("obs-batch", "session", True, result=completed_batch))
     desktop_request = AsyncMock(side_effect=responses)
     desktop_tool = _desktop_browser(monkeypatch, desktop_request)
     # Cold capability probe triggers automatically for action=open(focus=True, observation='none') and action=snapshot(diff=True).
@@ -5612,13 +5618,14 @@ async def test_browser_control_observation_and_batch_forwarding(monkeypatch: pyt
         targetUrl="https://example.org/page",
         observation="snapshot",
     )
-    await desktop_tool.browser_control(
+    desktop_batch = await desktop_tool.browser_control(
         action="act",
         target="desktop",
         targetId="tab-1",
         observation="snapshot",
         request=batch_req,
     )
+    assert json.loads(desktop_batch) == completed_batch
     cmds = [call.args[1] for call in desktop_request.await_args_list]
     assert cmds[0].parameters["browser_action"] == "status"
     assert cmds[1].parameters["browser_parameters"] == {

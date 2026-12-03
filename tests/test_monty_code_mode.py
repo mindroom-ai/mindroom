@@ -1445,13 +1445,16 @@ async def _matrix_runtime(tmp_path: Path, config: Config, agent_name: str) -> To
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("monty")
-@pytest.mark.parametrize("case", ["escape", "unknown", "progress", "private-kind", "bool-count", "out-of-range"])
-async def test_batch_marks_interrupted_desktop_browser_call_failed(
+@pytest.mark.parametrize(
+    "case",
+    ["escape", "unknown", "progress", "private-kind", "bool-count", "out-of-range", "partial", "dry", "legacy"],
+)
+async def test_batch_marks_unsuccessful_desktop_browser_call_failed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     case: str,
 ) -> None:
-    """Code Mode sees interruptions and unknown outcomes as failures, never as successful calls."""
+    """Code Mode reports helper execution errors, not just transport failures, without leaking step data."""
     config = Config.model_validate({"agents": {"code": {"display_name": "Code", "tools": ["code_mode"]}}})
     runtime = await _matrix_runtime(tmp_path, config, "code")
     monkeypatch.setattr(runtime.client, "add_to_device_callback", Mock())
@@ -1464,14 +1467,20 @@ async def test_batch_marks_interrupted_desktop_browser_call_failed(
     )
     wire_ok = case != "escape"
     is_batch = case not in {"escape", "unknown"}
-    result_payload: dict[str, object] = {"action_outcome": "unknown", "warning": "Driver detail: private fixture."}
+    outcome = {"partial": "partial", "dry": "not_sent", "legacy": None}.get(case, "unknown")
+    completed = 0 if case in {"dry", "legacy"} else 1
+    result_payload: dict[str, object] = {"warning": "Driver detail: private fixture."}
+    if outcome is not None:
+        result_payload["action_outcome"] = outcome
+    if outcome != "unknown":
+        result_payload.update(status="error", error="private fixture")
     if is_batch:
         result_payload.update(
             kind="batch",
-            completedSteps=True if case == "bool-count" else 1,
+            completedSteps=True if case == "bool-count" else completed,
             totalSteps=3,
             failedStep={
-                "index": 3 if case == "out-of-range" else 1,
+                "index": 3 if case == "out-of-range" else completed,
                 "kind": "private fixture" if case == "private-kind" else "click",
                 "error": "private fixture",
             },
@@ -1494,7 +1503,7 @@ async def test_batch_marks_interrupted_desktop_browser_call_failed(
         "{'action': 'start'}"
         if not is_batch
         else "{'action': 'act', 'targetId': 'tab', 'request': {'kind': 'batch', "
-        "'steps': [{'kind': 'press', 'key': 'Tab'}, {'kind': 'click', 'ref': '#target'}, {'kind': 'wait'}]}}"
+        "'steps': [{'kind': 'click', 'ref': '#first'}, {'kind': 'click', 'ref': '#target'}, {'kind': 'wait'}]}}"
     )
     with tool_runtime_context(runtime):
         result = await _script_result(
@@ -1506,15 +1515,24 @@ async def test_batch_marks_interrupted_desktop_browser_call_failed(
         )
     assert "Result: False" in result, result
     if wire_ok:
-        assert '"action_outcome": "unknown"' in result
-        assert "do not repeat the action automatically" in result
+        if outcome is None:
+            assert "action_outcome" not in result
+        else:
+            assert f'"action_outcome": "{outcome}"' in result
+        assert (
+            "do not repeat the action automatically" if outcome == "unknown" else "Do not retry the batch"
+        ) in result
         assert "snapshot" in result
         assert "private fixture" not in result
-        if case in {"progress", "private-kind"}:
-            assert '"completedSteps": 1' in result
+        if case == "dry":
+            assert "requested input was not sent" in result
+        if case in {"partial", "legacy"}:
+            assert "may already have taken effect" in result
+        if case in {"progress", "private-kind", "partial", "dry", "legacy"}:
+            assert f'"completedSteps": {completed}' in result
             assert '"totalSteps": 3' in result
-            failed = '{"index": 1, "kind": "click"}' if case == "progress" else '{"index": 1}'
-            assert f'"failedStep": {failed}' in result
+            failed = {"index": completed} if case == "private-kind" else {"index": completed, "kind": "click"}
+            assert f'"failedStep": {json.dumps(failed)}' in result
         else:
             assert not any(field in result for field in ("completedSteps", "totalSteps", "failedStep"))
     else:

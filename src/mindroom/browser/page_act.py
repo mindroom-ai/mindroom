@@ -16,7 +16,12 @@ from mindroom.browser.cdp_targeting import (
     dispatch_select,
     dispatch_type,
 )
-from mindroom.browser.input_authority import BrowserInputDeniedError, check_browser_input, dispatch_browser_input
+from mindroom.browser.input_authority import (
+    BROWSER_INPUT_GUARD,
+    BrowserInputDeniedError,
+    check_browser_input,
+    dispatch_browser_input,
+)
 from mindroom.browser.page_act_schema import (
     BrowserRefError,
     best_effort_snapshot,
@@ -411,6 +416,9 @@ async def _execute_batch(
         if completed or not not_sent:
             extra["action_outcome"] = "partial" if not_sent else "unknown"
             extra["warning"] = "Do not retry the batch automatically. Inspect its effects first."
+        elif BROWSER_INPUT_GUARD.get() is not None and isinstance(refusal, BrowserActionNotSentError):
+            # The requested input was refused, not proof the entire desktop command had no effects.
+            extra["action_outcome"] = "not_sent"
         if fresh_obs is not None:
             extra.update(fresh_obs)
         return False, extra

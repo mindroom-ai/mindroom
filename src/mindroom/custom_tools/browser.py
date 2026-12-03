@@ -364,7 +364,7 @@ def _browser_help_payload(action: str) -> dict[str, Any]:
     }
 
 
-def _safe_unknown_batch_progress(result: Mapping[str, object]) -> dict[str, object]:
+def _safe_failed_batch_progress(result: Mapping[str, object]) -> dict[str, object]:
     completed, total, failed = (result.get(key) for key in ("completedSteps", "totalSteps", "failedStep"))
     if (
         result.get("kind") != "batch"
@@ -380,6 +380,33 @@ def _safe_unknown_batch_progress(result: Mapping[str, object]) -> dict[str, obje
     if (kind := failed.get("kind")) in pc.BATCH_STEP_KINDS:
         step["kind"] = kind
     return {"completedSteps": completed, "totalSteps": total, "failedStep": step}
+
+
+def _desktop_browser_failure(result: Mapping[str, object], *, is_act_batch: bool) -> ToolOutcome | None:
+    """Translate execution failures without exposing driver diagnostics or implying safe replay."""
+    outcome = result.get("action_outcome")
+    if outcome != "unknown" and not (is_act_batch and result.get("status") == "error"):
+        return None
+    progress = _safe_failed_batch_progress(result)
+    if outcome == "not_sent" and progress.get("completedSteps") != 0:
+        outcome = None
+    warning = BROWSER_OUTCOME_UNKNOWN_WARNING
+    if outcome != "unknown":
+        detail = (
+            "The failed batch step's requested input was not sent."
+            if outcome == "not_sent"
+            else "The desktop browser batch stopped at a failed step; actions may already have taken effect."
+        )
+        warning = (
+            f"{detail} Do not retry the batch automatically. "
+            "Take a fresh desktop browser snapshot before deciding what to do next."
+        )
+    payload = {"action_outcome": outcome} if outcome in ("not_sent", "partial", "unknown") else {}
+    return ToolOutcome(
+        content=json.dumps({**payload, "warning": warning, **progress}),
+        is_error=True,
+        counts_as_tool_failure=False,
+    )
 
 
 async def _host_call_within_time_limit[T](action: str, call: Awaitable[T]) -> T:
@@ -1535,19 +1562,9 @@ class BrowserTools(Toolkit):
                     counts_as_tool_failure=False,
                 )
             raise ValueError(error_message)
-        if response.result.get("action_outcome") == "unknown":
-            # The wire receipt may include private diagnostics, snapshots, and step values.
-            return ToolOutcome(
-                content=json.dumps(
-                    {
-                        "action_outcome": "unknown",
-                        "warning": BROWSER_OUTCOME_UNKNOWN_WARNING,
-                        **_safe_unknown_batch_progress(response.result),
-                    },
-                ),
-                is_error=True,
-                counts_as_tool_failure=False,
-            )
+        is_act_batch = action == "act" and request is not None and _clean_str(request.get("kind")) == "batch"
+        if (failure := _desktop_browser_failure(response.result, is_act_batch=is_act_batch)) is not None:
+            return failure
         result_payload = dict(response.result)
         if response.screenshot is None:
             return json.dumps(result_payload, sort_keys=True, ensure_ascii=False)
