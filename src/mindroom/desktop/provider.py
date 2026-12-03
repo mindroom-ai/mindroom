@@ -733,21 +733,22 @@ class PyAutoGuiDesktopProvider:
         text: str,
         is_interrupted: Callable[[], bool] | None,
     ) -> None:
-        if target.window is None:
+        if (window := target.window) is None:
             raise DesktopProviderError(_WINDOW_BINDING_ERROR)
         resolved_target = _macos_input_target(
             process_id,
-            target.window,
+            window,
             expected_window_id=target.window_id,
             input_window_id=target.input_window_id,
             allow_xpc_panel=target.allow_xpc_panel,
         )
         target_pid, resolved_window_id, _ = resolved_target
+        target = target.for_recipient(target_pid)
         chunk_guard: Callable[[], None] = target
         if target_pid != process_id:
             verify = self._pinned_input_target_guard(
                 process_id,
-                target.window,
+                window,
                 window_id=target.window_id,
                 input_window_id=target.input_window_id,
                 allow_xpc_panel=target.allow_xpc_panel,
@@ -911,6 +912,7 @@ class PyAutoGuiDesktopProvider:
         state_id: str,
         target: KeyboardTarget,
         allow_activation: bool,
+        is_interrupted: Callable[[], bool] | None,
     ) -> tuple[Callable[[], None] | None, Callable[[], None]]:
         if target.process_id is not None:
             if target.window is None:
@@ -923,6 +925,8 @@ class PyAutoGuiDesktopProvider:
                 input_window_id=target.input_window_id,
                 allow_xpc_panel=target.allow_xpc_panel,
             )
+
+            target = _interruptible_keyboard_target(target.for_recipient(target_pid), is_interrupted)
 
             def send_paste() -> None:
                 if self._accessibility.perform_menu_shortcut(
@@ -976,7 +980,6 @@ class PyAutoGuiDesktopProvider:
                 allow_value_change=allow_value_change,
             )
         )
-        target = _interruptible_keyboard_target(target, is_interrupted)
         if (
             fmt == "text"
             and target.process_id is not None
@@ -984,7 +987,7 @@ class PyAutoGuiDesktopProvider:
                 app_id,
                 state_id,
                 text,
-                target=target,
+                target=_interruptible_keyboard_target(target, is_interrupted),
                 is_interrupted=is_interrupted,
             )
         ):
@@ -994,6 +997,7 @@ class PyAutoGuiDesktopProvider:
             state_id=state_id,
             target=target,
             allow_activation=fmt != "text",
+            is_interrupted=is_interrupted,
         )
         macos_paste.paste_with_clipboard(
             text=text,
@@ -1030,7 +1034,6 @@ class PyAutoGuiDesktopProvider:
                 msg = "element_index must be a nonnegative integer."
                 raise DesktopProviderError(msg)
             target = self._accessibility.prepare_element_keypress(app_id, state_id, element_index)
-        target = _interruptible_keyboard_target(target, is_interrupted)
         if sys.platform == "darwin" and target.process_id is not None:
             if target.window is None:
                 raise DesktopProviderError(_WINDOW_BINDING_ERROR)
@@ -1041,6 +1044,7 @@ class PyAutoGuiDesktopProvider:
                 input_window_id=target.input_window_id,
                 allow_xpc_panel=target.allow_xpc_panel,
             )
+            target = _interruptible_keyboard_target(target.for_recipient(target_pid), is_interrupted)
             if "command" in normalized and self._accessibility.perform_menu_shortcut(
                 app_id,
                 state_id,
@@ -1051,7 +1055,7 @@ class PyAutoGuiDesktopProvider:
                 return
             macos_input.keypress_background(target_pid, resolved_window_id, normalized, before_deliver=target)
             return
-        target()
+        _interruptible_keyboard_target(target, is_interrupted)()
         if len(normalized) == 1:
             self._pyautogui.press(normalized[0])
         else:

@@ -536,7 +536,11 @@ async def test_extension_e2e_guards_new_agent_popup_without_targeting_it(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("include_ownership", "expected_lists"), [(True, 0), (False, 1)], ids=["v1.2.0", "v1.1.0"])
+@pytest.mark.parametrize(
+    ("include_ownership", "expected_lists"),
+    [(True, 0), (False, 1)],
+    ids=["ownership-metadata", "legacy-no-metadata"],
+)
 async def test_extension_e2e_guards_popup_reattach_before_listing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -780,6 +784,7 @@ def _make_fake_relay_with_announced_tab() -> tuple[Any, Any, Any, list[tuple[str
     class _FakePeer:
         peer_id = "peer-1"
         user_agent = "Mozilla/5.0 Chrome/135.0.0.0"
+        extension_version = "1.2.1"
         connected = True
 
         async def request(
@@ -1932,6 +1937,16 @@ async def test_extension_relay_stop_and_controller_close_agent_tabs_flag() -> No
     await controller.stop(close_agent_tabs=True)
     assert controller.relay is None
     assert calls_close == [("tabs.detachAll", {"closeAgentTabs": True})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("peer_version", "close_tabs"), [("", False), ("1.2.0", False), ("1.2.1", True)])
+async def test_extension_relay_stop_only_closes_tabs_with_safe_worker(peer_version: str, *, close_tabs: bool) -> None:
+    """Old or unversioned peers must not run the unsafe automatic removal path."""
+    relay, peer, _session, calls = _make_fake_relay_with_announced_tab()
+    peer.extension_version = peer_version
+    assert await relay.stop(close_agent_tabs=True) == frozenset()
+    assert calls == [("tabs.detachAll", {"closeAgentTabs": close_tabs})]
 
 
 @pytest.mark.asyncio

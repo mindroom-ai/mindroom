@@ -258,7 +258,7 @@ class FakeMacServices:
                 windows = [self.window] if self.windows is None else self.windows
                 return 0, UserList(windows)
             if attribute == self.kAXFocusedUIElementAttribute:
-                return 0, self.focused_element
+                return 0, self.attributes.get(reference, {}).get(attribute, self.focused_element)
         value = self.attributes.get(reference, {}).get(attribute)
         return (0, value) if value is not None else (1, None)
 
@@ -1275,6 +1275,69 @@ def test_macos_type_text_reports_partial_if_secure_focus_changes_between_chunks(
     with pytest.raises(AccessibilityActionOutcomeUnknownError, match=r"secure text field took focus.*may be partial"):
         provider.type_text(app_id=state.app_id, state_id=state.state_id, text="a" * 32)
     assert chunks == ["a" * 16]
+
+
+@pytest.mark.parametrize(
+    ("action", "parameters", "allowed_chunks"),
+    [
+        ("type_text", {"text": "a" * 32}, 0),
+        ("type_text", {"text": "a" * 32}, 1),
+        ("keypress", {"keys": ["enter"]}, 0),
+        ("paste", {"text": "a"}, 0),
+    ],
+    ids=["typing-blocked", "typing-partial", "keypress-blocked", "paste-blocked"],
+)
+def test_macos_keyboard_checks_secure_focus_of_xpc_recipient(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    parameters: dict[str, object],
+    allowed_chunks: int,
+) -> None:
+    """Check the actual XPC recipient at delivery, even when the host still has non-secure focus."""
+    backend, services, _ = _fake_mac_backend()
+    window_ids = {"window-1": 81440, "button": 81441}
+    monkeypatch.setattr("mindroom.desktop.accessibility.macos_skylight.ax_window_id", lambda ref: window_ids.get(ref))
+    services.attributes["window-1"]["role"] = "AXSheet"
+    services.focused_element = "button"
+    state = backend.get_app_state("com.example.Editor")
+    assert backend.prepare_keyboard(state.app_id, state.state_id).allow_xpc_panel
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
+
+    def resolve(pid: int, rect: DesktopRect, *, allow_xpc_panel: bool, **_kw: object) -> tuple[int, int, DesktopRect]:
+        assert pid == 42
+        assert allow_xpc_panel
+        return 778, 81441, rect
+
+    posts: list[str | None] = []
+
+    def post_key(
+        pid: int,
+        _keycode: int,
+        *,
+        before_deliver: Callable[[], None],
+        unicode_chunk: str | None = None,
+        **_kw: object,
+    ) -> None:
+        assert pid == 778
+        if len(posts) == allowed_chunks:
+            services.attributes[("app", pid)] = {services.kAXFocusedUIElementAttribute: "password"}
+        before_deliver()
+        posts.append(unicode_chunk)
+
+    monkeypatch.setattr("mindroom.desktop.provider._macos_input_target", resolve)
+    monkeypatch.setattr("mindroom.desktop.macos_input._post_pid_key", post_key)
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_paste.paste_with_clipboard",
+        lambda *, send_paste, **_kw: send_paste(),
+    )
+    provider = object.__new__(PyAutoGuiDesktopProvider)
+    provider._accessibility = backend
+    error = AccessibilityActionOutcomeUnknownError if allowed_chunks else AccessibilityError
+    message = "outcome may be partial" if allowed_chunks else "no keyboard input was sent"
+    with pytest.raises(error, match=message) as refused:
+        getattr(provider, action)(app_id=state.app_id, state_id=state.state_id, **parameters)
+    assert type(refused.value) is error
+    assert posts == ["a" * 16] * allowed_chunks
 
 
 def test_prepare_keyboard_rejects_app_state_without_window_reference(monkeypatch: pytest.MonkeyPatch) -> None:

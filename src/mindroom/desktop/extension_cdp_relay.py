@@ -16,6 +16,7 @@ from uuid import uuid4
 from aiohttp import WSMsgType, web
 
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub, ExtensionPeer, ExtensionRPCError
+from mindroom.desktop.browser_extension_install import is_extension_version_outdated
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
@@ -24,6 +25,7 @@ _CHROME_VERSION_RE = re.compile(r"Chrome/(\d+\.\d+\.\d+\.\d+)")
 _DEFAULT_CHROME_PRODUCT = "Chrome/135.0.0.0"
 _MAX_WS_MSG_BYTES = 64 * 1024 * 1024
 _DETACH_ALL_STOP_TIMEOUT_SECONDS = 2.0
+_MIN_CONFIRMED_TAB_REMOVAL_VERSION = "1.2.1"
 _BROWSER_TARGET_INFO: dict[str, Any] = {
     "targetId": "mindroom-browser",
     "type": "browser",
@@ -156,6 +158,11 @@ class ExtensionCDPRelay:
             return frozenset()
         self._stopped = True
         self._clear_unsubs()
+        # Older workers drop ownership before Chrome confirms removal. Detach only on those peers.
+        close_agent_tabs = close_agent_tabs and not is_extension_version_outdated(
+            self._peer.extension_version,
+            _MIN_CONFIRMED_TAB_REMOVAL_VERSION,
+        )
         result: object = None
         if self._peer.connected:
             with suppress(Exception):
