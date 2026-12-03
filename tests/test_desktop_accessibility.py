@@ -3331,7 +3331,7 @@ def test_mac_perform_menu_shortcut_matches_modifiers_skips_disabled_guards_and_f
     ("mode", "expected_activations", "expected_press"),
     [
         ("enabled-after-activation", [42, 7], True),
-        ("still-disabled", [42, 7], False),
+        ("still-disabled", [42, 7], True),
         ("already-active", [], False),
         ("no-matching-item", [], False),
         ("select-all", [], False),
@@ -3416,6 +3416,135 @@ def test_mac_menu_shortcut_activates_only_for_disabled_match_and_restores_foregr
     assert bool(services.performed_actions) is expected_press
     expected_frontmost = {"user-switched": other, "already-active": application}.get(mode, previous)
     assert workspace.frontmostApplication() is expected_frontmost
+
+
+@pytest.fixture
+def stale_appkit_menu() -> tuple[MacAccessibilityBackend, FakeMacServices, FakeWorkspace]:
+    """Menu and AppKit apps whose cached state stays unchanged through live focus transitions."""
+    backend, services, workspace = _fake_mac_backend()
+    application = workspace.applications[0]
+    application.active = False
+    previous = FakeRunningApplication(pid=7, bundle_id="com.example.Previous")
+    protected = FakeRunningApplication(pid=8, active=False, bundle_id="com.apple.SecurityAgent")
+    other = FakeRunningApplication(pid=9, active=False, bundle_id="com.example.Other")
+    workspace.applications.extend([previous, protected, other])
+    services.attributes.update(
+        {
+            ("app", 42): {"AXMenuBar": "menubar"},
+            "menubar": {"role": "AXMenuBar", "children": ["file-bar"]},
+            "file-bar": {"role": "AXMenuBarItem", "enabled": False, "children": ["file-menu"]},
+            "file-menu": {"role": "AXMenu", "children": ["save"]},
+            "save": {"role": "AXMenuItem", "AXMenuItemCmdChar": "S", "enabled": False},
+            "save-enabled": {"role": "AXMenuItem", "AXMenuItemCmdChar": "S", "enabled": True},
+        },
+    )
+    return backend, services, workspace
+
+
+def _check_live_menu_press(
+    monkeypatch: pytest.MonkeyPatch,
+    services: FakeMacServices,
+    guarded: list[int | None],
+) -> None:
+    record_action = services.AXUIElementPerformAction
+
+    def press_item(item: object, action: str) -> int:
+        assert services.attributes[("app", 42)]["frontmost"] == 1
+        assert services.window == "window-1"
+        assert guarded == [7, 42]
+        return record_action(item, action)
+
+    monkeypatch.setattr(services, "AXUIElementPerformAction", press_item)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_activations", "expected_item"),
+    [
+        ("lazy-save", [42, 7], "save"),
+        ("prefer-enabled", [42, 7], "save-enabled"),
+        ("user-switched", [42], "save"),
+        ("ax-fallback", [42, 7], "save"),
+        ("already-frontmost", [], None),
+        ("target-pid", [], None),
+        ("protected", [], None),
+        ("unresolved", [], None),
+        ("missing-live-focus", [], None),
+        ("locked", [], None),
+        ("wrong-window", [42, 7], None),
+    ],
+)
+def test_mac_menu_shortcut_uses_live_focus_with_stale_appkit(
+    monkeypatch: pytest.MonkeyPatch,
+    stale_appkit_menu: tuple[MacAccessibilityBackend, FakeMacServices, FakeWorkspace],
+    mode: str,
+    expected_activations: list[int],
+    expected_item: str | None,
+) -> None:
+    """Activation and lazy menu validation must work without pumping the AppKit RunLoop."""
+    backend, services, workspace = stale_appkit_menu
+    application, previous, _, other = workspace.applications
+    live_pid: int | None = None
+
+    def move_focus(pid: int | None) -> None:
+        nonlocal live_pid
+        live_pid = pid
+        services.attributes["system-wide"] = {"AXFocusedApplication": ("app", pid)} if pid is not None else {}
+        services.attributes[("app", 42)]["frontmost"] = int(pid == 42 and mode != "target-pid")
+
+    initial_pid = {
+        "already-frontmost": 42,
+        "target-pid": 42,
+        "protected": 8,
+        "unresolved": 99,
+        "missing-live-focus": None,
+    }.get(mode, 7)
+    move_focus(initial_pid)
+    monkeypatch.setattr(services, "AXUIElementCreateSystemWide", lambda: "system-wide", raising=False)
+    monkeypatch.setattr(services, "AXUIElementGetPid", lambda ref, _: (0, ref[1]), raising=False)
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: mode == "locked")
+    activations: list[int] = []
+
+    def activate(pid: int) -> None:
+        activations.append(pid)
+        if mode != "ax-fallback":
+            move_focus(pid)
+        if pid == 42 and mode == "wrong-window":
+            services.window = "window-2"
+        if pid == 42 and mode == "prefer-enabled":
+            services.attributes["file-bar"]["enabled"] = True
+            services.attributes["file-menu"]["children"] = ["save", "save-enabled"]
+
+    application.activation_hook = lambda: activate(42)
+    application.activate_returns = mode != "ax-fallback"
+    previous.activation_hook = lambda: activate(7)
+    services.frontmost_hook = lambda: move_focus(services.frontmost_calls[-1][1])
+    state = backend.get_app_state("com.example.Editor")
+    guarded: list[int | None] = []
+    target = KeyboardTarget(guard=lambda: guarded.append(live_pid), process_id=42, window=state.window)
+    _check_live_menu_press(monkeypatch, services, guarded)
+
+    def on_settle(_delay: float) -> None:
+        assert services.performed_actions == [(expected_item, "AXPress")]
+        assert live_pid == 42
+        if mode == "user-switched":
+            move_focus(other.pid)
+
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", on_settle)
+
+    def press() -> bool:
+        return backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "s"), target=target)
+
+    if mode == "wrong-window":
+        with pytest.raises(AccessibilityWindowChangedError, match="target window changed"):
+            press()
+    else:
+        assert press() is (expected_item is not None)
+    assert activations == expected_activations
+    assert services.performed_actions == ([] if expected_item is None else [(expected_item, "AXPress")])
+    assert services.frontmost_calls == ([("app", 42), ("app", 7)] if mode == "ax-fallback" else [])
+    assert live_pid == (other.pid if mode == "user-switched" else initial_pid)
+    assert not application.isActive()
+    assert workspace.frontmostApplication() is previous
 
 
 def test_mac_menu_shortcut_prioritizes_edit_menu_depth_first_past_large_menus(
