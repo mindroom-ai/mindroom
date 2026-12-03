@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.history.idle_compaction import idle_session_blocked
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
@@ -313,8 +314,8 @@ async def test_member_terminal_save_failure_still_hands_an_outcome_to_the_leader
     writes: list[RunStatus] = []
 
     async def persist(record: AnyRunRecord) -> None:
+        writes.append(record.status)
         if isinstance(record, RunRecord):
-            writes.append(record.status)
             msg = "database is locked"
             raise sqlite3.OperationalError(msg)
 
@@ -328,7 +329,7 @@ async def test_member_terminal_save_failure_still_hands_an_outcome_to_the_leader
     )
 
     [member] = record.ended_member_runs
-    assert writes == [RunStatus.paused if paused else RunStatus.completed]
+    assert writes == ([RunStatus.paused, RunStatus.completed, RunStatus.error] if paused else [RunStatus.completed] * 3)
     assert member.status is (RunStatus.error if paused else RunStatus.completed)
     assert member.persist_failed
     assert not member.requirements
@@ -465,6 +466,52 @@ async def test_repausing_flushes_a_completed_member_before_saving_the_team(tmp_p
         assert finished.persist_failed
         assert not finished.requirements
         assert stored_member.status is RunStatus.paused
+
+
+@pytest.mark.parametrize("failure", ["member-once", "member-retry", "leader"])
+async def test_a_completed_team_retries_the_unsaved_member_only_after_saving_the_leader(
+    tmp_path: Path,
+    failure: str,
+) -> None:
+    scope = HistoryScope(kind="team", scope_id="squad")
+    store = create_state_storage("squad", tmp_path, scope)
+    save = persist_to(store, new_scope_session(session_id=SQUAD, scope=scope))
+    leader = scripted("leader-model", calls(_delegation("check", "checker", "Check")), answer("Checked."))
+    checker = scripted("checker-model", calls(tool_call("multiply", "c1", a=6, b=7)), answer("42"))
+    team = squad(leader, scripted("writer-model"), checker)
+    _, paused = await collect(start_team(team, prompt("Go"), ctx=run_context("team-run", SQUAD), persist=save))
+    writes: list[str] = []
+
+    async def persist(record: AnyRunRecord) -> None:
+        writes.append(record.run_id)
+        is_member = isinstance(record, RunRecord)
+        if (is_member and (len(writes) == 1 or failure == "member-retry")) or (not is_member and failure == "leader"):
+            msg = "database is locked"
+            raise sqlite3.OperationalError(msg)
+        await save(record)
+
+    _, finished = await collect(
+        resume_team(
+            team,
+            paused,
+            build_resume_request(paused=paused.messages, summary=None, history=[]),
+            context=lambda run_id: run_context(run_id, SQUAD),
+            approved={("checker", "c1"): approval("c1", "multiply", {"a": 6, "b": 7}, agent="checker")},
+            persist=persist,
+        ),
+    )
+
+    [member] = finished.ended_member_runs
+    assert (finished.status, finished.content) == (RunStatus.completed, "Checked.")
+    assert finished.persist_failed is (failure == "leader")
+    assert writes == [member.run_id, finished.run_id] + ([] if failure == "leader" else [member.run_id])
+    reloaded = store.load_session(SQUAD)
+    assert reloaded is not None
+    stored_member = next(row for row in reloaded.runs if row.run_id == member.run_id)
+    recovered = failure == "member-once"
+    assert stored_member.status is (RunStatus.completed if recovered else RunStatus.paused)
+    assert idle_session_blocked(reloaded) is not recovered
+    assert member.persist_failed is not recovered
 
 
 async def test_a_collaborate_run_stores_labeled_member_results_in_member_order() -> None:

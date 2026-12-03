@@ -437,6 +437,31 @@ def test_a_member_of_a_visible_team_run_is_final(team_store: ConversationStore) 
     assert _row(team_store, "m-new") is None
 
 
+@pytest.mark.asyncio
+async def test_a_deferred_member_save_respects_the_final_run_and_removal_fences(team_store: ConversationStore) -> None:
+    """A delayed terminal write can add a missing member, but cannot reopen, replace, or restore one."""
+    team = _team()
+    _save(team_store, _member("settled", "t0", content="original"), _team_run("t0"), session=team)
+    _remove(team_store, "removed")
+    save = persist_to(team_store, team)
+    for run_id, status in (
+        ("settled", RunStatus.completed),
+        ("removed", RunStatus.completed),
+        ("paused", RunStatus.paused),
+        ("missing", RunStatus.completed),
+    ):
+        retry = _member(run_id, "t0", status, content="deferred answer")
+        retry.persist_failed = True
+        await save(retry)
+
+    reloaded = team_store.load_session(team.session_id)
+    assert reloaded is not None
+    assert {run.run_id: run.content for run in reloaded.runs if run.parent_run_id == "t0"} == {
+        "settled": "original",
+        "missing": "deferred answer",
+    }
+
+
 def test_a_paused_team_run_behind_the_summary_keeps_writable_members_and_moves_on_completion(
     team_store: ConversationStore,
 ) -> None:

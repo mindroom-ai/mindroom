@@ -438,13 +438,29 @@ class _MemberRuns:
 
 
 async def _persist_leader(team_record: TeamRunRecord, *, persist: Persist[AnyRunRecord]) -> None:
-    if team_record.status is RunStatus.paused:
-        # Reloading a team pause reads every paused member row. Flush any unsaved outcomes before publishing it.
-        for member in team_record.ended_member_runs:
-            if member.persist_failed:
-                await persist(member)
-                member.persist_failed = False
-    await persist(team_record)
+    paused = team_record.status is RunStatus.paused
+    if not paused:
+        # Save the leader first: if storage is still failing, do not retry any of its members.
+        await persist(team_record)
+    for member in team_record.ended_member_runs:
+        if not member.persist_failed:
+            continue
+        try:
+            await persist(member)
+        except Exception:
+            if paused:
+                # Reloading a pause would pick up stale paused members, so it must not be saved.
+                raise
+            logger.exception(
+                "team_member_deferred_persist_failed",
+                run_id=member.run_id,
+                session_id=member.session_id,
+                team_run_id=team_record.run_id,
+            )
+        else:
+            member.persist_failed = False
+    if paused:
+        await persist(team_record)
 
 
 async def _drive_team(
