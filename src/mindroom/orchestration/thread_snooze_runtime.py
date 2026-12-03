@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -11,7 +10,7 @@ import nio
 
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.logging_config import get_logger
-from mindroom.requester_identity import is_human_requester_id, is_persisted_managed_entity_id
+from mindroom.requester_identity import is_historical_managed_entity_id, is_human_requester_id
 from mindroom.room_settings import seed_room_settings
 from mindroom.room_steward import room_poster, room_steward
 from mindroom.thread_snooze import (
@@ -31,6 +30,7 @@ from mindroom.thread_tags import (
     get_thread_tag_content,
     get_thread_tags,
     remove_thread_tag,
+    track_tag_removal,
 )
 from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, turn_restrictions_extra_content
 
@@ -42,8 +42,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.reactive_triggers.service import ReactiveTriggerService
-    from mindroom.thread_tags import ThreadTagRecord
+    from mindroom.thread_tags import TagRemovalTracker, ThreadTagRecord
 
 
 logger = get_logger(__name__)
@@ -57,7 +56,7 @@ class ThreadSnoozeRuntimeCoordinator:
     runtime_paths: RuntimePaths
     config_provider: Callable[[], Config]
     bots: Callable[[], Mapping[str, AgentBot]]
-    reactive_triggers: ReactiveTriggerService | None = None
+    reactive_triggers: TagRemovalTracker | None = None
     _runtime: ThreadSnoozeRuntime = field(init=False)
     _loop: SupervisedLoop = field(init=False)
     _restored_rooms: set[str] = field(default_factory=set, init=False)
@@ -118,7 +117,7 @@ class ThreadSnoozeRuntimeCoordinator:
             source,
             is_bot=self._is_bot,
             is_mindroom_account=self._is_mindroom_account,
-            is_managed_sender=self._is_persisted_managed_sender,
+            is_managed_sender=self._is_historical_managed_sender,
         )
 
     def _apply_state_event(self, room_id: str, parsed: tuple[str, Snooze | None]) -> None:
@@ -192,8 +191,8 @@ class ThreadSnoozeRuntimeCoordinator:
         """Return whether MindRoom runs this account: an agent, team, the router, or the internal user."""
         return self._is_bot(user_id) and user_id not in self.config_provider().bot_accounts
 
-    def _is_persisted_managed_sender(self, user_id: str) -> bool:
-        return is_persisted_managed_entity_id(user_id, self.config_provider(), self.runtime_paths)
+    def _is_historical_managed_sender(self, user_id: str) -> bool:
+        return is_historical_managed_entity_id(user_id, self.config_provider(), self.runtime_paths)
 
     def _joined_bots(self, room_id: str) -> Iterator[tuple[AgentBot, nio.AsyncClient]]:
         """Yield the bots joined to a room with their clients, the steward first and the rest by name; none of them posts."""
@@ -228,7 +227,7 @@ class ThreadSnoozeRuntimeCoordinator:
         return None if parsed is None else parsed[1]
 
     async def current_snooze(self, room_id: str, thread_root_id: str) -> Snooze | None:
-        """Read current snooze state with its Matrix sender, not just the state event's content."""
+        """Read current snooze from room state; the single-event endpoint returns content without its sender."""
         joined = next(self._joined_bots(room_id), None)
         if joined is None:
             self._restored_rooms.discard(room_id)
@@ -257,12 +256,7 @@ class ThreadSnoozeRuntimeCoordinator:
                 record = None if state is None else state.tags.get(SNOOZED_THREAD_TAG)
                 if self._snooze_from_record(room_id, record) != snooze:
                     return "changed"
-                tracker = (
-                    self.reactive_triggers.track_tag_removal(room_id, snooze.turn_restrictions)
-                    if self.reactive_triggers is not None
-                    else nullcontext()
-                )
-                async with tracker as on_removed:
+                async with track_tag_removal(self.reactive_triggers, room_id, snooze.turn_restrictions) as on_removed:
                     state = await remove_thread_tag(
                         client,
                         room_id,

@@ -342,7 +342,11 @@ async def test_set_thread_tag_writes_state_and_returns_state() -> None:
     assert TURN_RESTRICTIONS_KEY not in state.tags["resolved"].model_dump()
 
     receipts: list[str] = []
-    await remove_thread_tag(client, state.room_id, state.thread_root_id, "resolved", on_removed=receipts.append)
+
+    async def receipt(event_id: str) -> None:
+        receipts.append(event_id)
+
+    await remove_thread_tag(client, state.room_id, state.thread_root_id, "resolved", on_removed=receipt)
     assert client.room_put_state.await_args.kwargs["content"] == {}
     assert receipts == ["$state"]
 

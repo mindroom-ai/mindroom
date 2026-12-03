@@ -7,7 +7,6 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Mapping
-from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -56,7 +55,7 @@ from mindroom.requester_identity import (
     managed_entity_user_ids,
     resolve_human_requester_alias,
 )
-from mindroom.thread_tags import reopen_thread_if_resolved
+from mindroom.thread_tags import reopen_thread_if_resolved, track_tag_removal
 from mindroom.turn_restrictions import (
     ALL_CAPABILITIES,
     AUTOMATION_WRITE_CAPABILITY,
@@ -83,7 +82,7 @@ if TYPE_CHECKING:
         TriggerEvent,
         TriggerHealthNoticeRecord,
     )
-    from mindroom.reactive_triggers.service import ReactiveTriggerService
+    from mindroom.thread_tags import TagRemovalTracker
 
 logger = get_logger(__name__)
 
@@ -477,7 +476,7 @@ async def dispatch_reactive_trigger(
     memberships: AgentReplyMembershipIndex,
     event_sources: EventSourceRegistry | None = None,
     config_provider: Callable[[], Config] | None = None,
-    trigger_service: ReactiveTriggerService | None = None,
+    tag_removal_tracker: TagRemovalTracker | None = None,
 ) -> DispatchResult:
     """Verify owner-scoped policy/auth/membership/source access and post one Matrix wake-agent message."""
     rejection = await _check_dispatch_preconditions(
@@ -510,12 +509,8 @@ async def dispatch_reactive_trigger(
 
     if rule.target.reopen_on_fire and thread_event_id is not None:
         try:
-            tracker = (
-                trigger_service.track_tag_removal(rule.target.room_id, firing_turn_denials(rule, firing, event_sources))
-                if trigger_service is not None
-                else nullcontext()
-            )
-            async with tracker as on_removed:
+            restrictions = firing_turn_denials(rule, firing, event_sources)
+            async with track_tag_removal(tag_removal_tracker, rule.target.room_id, restrictions) as on_removed:
                 await reopen_thread_if_resolved(
                     target_bot.client,
                     rule.target.room_id,

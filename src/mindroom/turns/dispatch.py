@@ -558,6 +558,7 @@ class TurnDispatcher:
                 entity_name=self.deps.agent_name,
                 membership_index=self.deps.runtime.agent_reply_memberships,
                 requester_id=turn.facts.run_requester_id,
+                turn_restrictions=turn.facts.restrictions,
             ),
             name=f"prompt_summary_{turn.room.room_id}_{thread_id}",
             owner=self.deps.runtime,

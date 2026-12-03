@@ -340,8 +340,8 @@ def test_validate_source_with_deep_expression() -> None:
 
 
 @pytest.mark.parametrize("legacy_version", [1, 2, 3, 4, 5])
-def test_sqlite_migration_to_v6_preserves_existing_data(tmp_path: Path, legacy_version: int) -> None:
-    """Auto-migration adds health tracking without rewriting existing checkpoint data."""
+def test_sqlite_migration_preserves_existing_data(tmp_path: Path, legacy_version: int) -> None:
+    """Schema upgrades preserve existing checkpoints and add health tracking and tag receipts."""
     paths = _paths(tmp_path)
     store = ReactiveTriggerStore(paths)
     store.create_trigger(
@@ -374,6 +374,7 @@ def test_sqlite_migration_to_v6_preserves_existing_data(tmp_path: Path, legacy_v
         store.create_trigger(_sc_rule(), initial_script_check_checkpoint=checkpoint)
 
     with closing(sqlite3.connect(store.db_path)) as conn:
+        conn.execute("DROP TABLE tag_removal_receipts")
         conn.execute("DROP TABLE trigger_health_notices")
         conn.execute(
             "UPDATE github_pr_checkpoints SET checkpoint_json=json_remove(checkpoint_json, '$.active_error_streak_id')",
@@ -393,13 +394,14 @@ def test_sqlite_migration_to_v6_preserves_existing_data(tmp_path: Path, legacy_v
 
     upgraded = ReactiveTriggerStore(paths)
     with closing(sqlite3.connect(upgraded.db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 6
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 7
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {
             "github_pr_checkpoints",
             "applied_migrations",
             "script_check_checkpoints",
             "trigger_health_notices",
+            "tag_removal_receipts",
         } <= tables
     assert upgraded.get_trigger("legacy_room") is not None
     if legacy_version >= 2:

@@ -36,7 +36,7 @@ from mindroom.matrix.media import is_matrix_media_msgtype
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.message_builder import build_thread_relation
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
-from mindroom.requester_identity import is_persisted_managed_entity_id
+from mindroom.requester_identity import is_historical_managed_entity_id
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError, get_thread_tags, set_thread_tag
 from mindroom.thread_utils import history_mentioned_user_ids
 from mindroom.tool_system.authoring import Toolkit
@@ -319,7 +319,7 @@ async def _copy_tags(
             turn_restrictions_from_trusted_content(content)
             if isinstance(sender, str)
             and isinstance(content, Mapping)
-            and is_persisted_managed_entity_id(sender, context.current_config, context.runtime_paths)
+            and is_historical_managed_entity_id(sender, context.current_config, context.runtime_paths)
             else None
         )
         try:

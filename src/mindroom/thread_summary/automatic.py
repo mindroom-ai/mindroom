@@ -586,6 +586,7 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
     entity_name: str,
     membership_index: AgentReplyMembershipIndex,
     requester_id: str | None = None,
+    turn_restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> None:
     """Title a new thread from its first turn's messages without advancing the post-reply schedule.
 
@@ -692,6 +693,7 @@ async def maybe_generate_prompt_summary(  # noqa: PLR0911
                 0,
                 model_name,
                 conversation_reader,
+                turn_restrictions=turn_restrictions,
             )
     except Exception:
         logger.exception("Prompt thread summary failed", room_id=room_id, thread_id=thread_id)

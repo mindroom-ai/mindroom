@@ -56,6 +56,7 @@ from mindroom.reactive_triggers.store import ReactiveTriggerStore, ReactiveTrigg
 from mindroom.reactive_triggers.triage import evaluate_triage
 from mindroom.requester_identity import (
     equivalent_requester_ids,
+    is_historical_managed_entity_id,
     is_human_requester_id,
     is_persisted_managed_entity_id,
     managed_entity_user_ids,
@@ -77,6 +78,7 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import HookBindings
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.reactive_triggers.models import TriggerHealthNoticeRecord
+    from mindroom.thread_tags import TagRemovalCallback
 
 logger = get_logger(__name__)
 
@@ -270,7 +272,9 @@ class ReactiveTriggerService:
         )
         self._live_during_restore: dict[str, set[tuple[str, str]]] = {}
         self._tag_observe_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
-        self._tag_removal_denials: OrderedDict[str, tuple[str, ...]] = OrderedDict()
+        self._tag_removal_denials: OrderedDict[str, tuple[str, ...]] | None = (
+            OrderedDict() if self._store is None else None
+        )
         self._observed_state_events: OrderedDict[tuple[str, str, str, str, bool], None] = OrderedDict()
 
         self._unfinished_waits: dict[str, tuple[str, float]] = {}
@@ -632,29 +636,43 @@ class ReactiveTriggerService:
             self._tag_observe_locks[room_id] = lock = asyncio.Lock()
         return lock
 
-    def record_tag_removal(self, state_event_id: str, restrictions: TurnRestrictions) -> None:
+    async def record_tag_removal(self, state_event_id: str, restrictions: TurnRestrictions) -> None:
         """Associate a successful empty tombstone write with the originating turn's denials."""
-        self._tag_removal_denials[state_event_id] = tuple(sorted(restrictions.denied))
-        self._tag_removal_denials.move_to_end(state_event_id)
-        if len(self._tag_removal_denials) > _MAX_TAG_REMOVAL_RECEIPTS:
-            self._tag_removal_denials.popitem(last=False)
+        denials = tuple(sorted(restrictions.denied))
+        if self._store is not None:
+            try:
+                await run_blocking_until_complete(self._store.record_tag_removal, state_event_id, denials)
+            except _STORE_PERSIST_ERRORS:
+                # Matrix accepted the removal. A missing receipt will fail closed, not undo the write.
+                logger.warning("reactive_trigger_tag_receipt_failed", event_id=state_event_id, exc_info=True)
+            return
+        cache = self._tag_removal_denials
+        assert cache is not None
+        cache[state_event_id] = denials
+        cache.move_to_end(state_event_id)
+        if len(cache) > _MAX_TAG_REMOVAL_RECEIPTS:
+            cache.popitem(last=False)
 
     @contextlib.asynccontextmanager
     async def track_tag_removal(
         self,
         room_id: str,
         restrictions: TurnRestrictions,
-    ) -> AsyncIterator[Callable[[str], None]]:
+    ) -> AsyncIterator[TagRemovalCallback]:
         """Keep sync and restore from processing a tombstone before its write returns an event ID."""
         async with self._tag_observe_lock(room_id):
             yield partial(self.record_tag_removal, restrictions=restrictions)
 
     def _tag_removal_capabilities(self, event_id: str | None, actor: str | None, config: Config) -> tuple[str, ...]:
-        if actor is not None and not is_persisted_managed_entity_id(actor, config, self.runtime_paths):
+        if actor is not None and not is_historical_managed_entity_id(actor, config, self.runtime_paths):
             return ()
         # During offline restore the tag may be absent without a tombstone. Do not assume a human removed it.
         if actor is None or event_id is None:
             return _UNKNOWN_TAG_REMOVAL_DENIALS
+        if self._store is not None:
+            recorded = self._store.get_tag_removal_denials(event_id)
+            return _UNKNOWN_TAG_REMOVAL_DENIALS if recorded is None else recorded
+        assert self._tag_removal_denials is not None
         return self._tag_removal_denials.get(event_id, _UNKNOWN_TAG_REMOVAL_DENIALS)
 
     def _seen_state_event(self, dedupe_key: tuple[str, str, str, str, bool] | None) -> bool:
@@ -1463,7 +1481,7 @@ class ReactiveTriggerService:
                 runtime_paths=self.runtime_paths,
                 memberships=self.memberships,
                 event_sources=self.event_sources,
-                trigger_service=self,
+                tag_removal_tracker=self,
             )
             await self._record_dispatch_result(firing.id, result)
         except asyncio.CancelledError:

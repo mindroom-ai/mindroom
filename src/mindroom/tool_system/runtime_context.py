@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -64,6 +64,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
     from mindroom.response_turn import PausedAttempt
     from mindroom.runtime_protocols import OrchestratorRuntime
+    from mindroom.thread_tags import TagRemovalCallback
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
@@ -156,10 +157,11 @@ class ToolRuntimeContext:
         combined = TurnRestrictions.combine((self.turn_restrictions, restrictions))
         return self if combined == self.turn_restrictions else replace(self, turn_restrictions=combined)
 
-    def _track_tag_removal(self, room_id: str) -> AbstractAsyncContextManager[Callable[[str], None] | None]:
-        if self.orchestrator is None:
-            return nullcontext()
-        return self.orchestrator.reactive_triggers.track_tag_removal(room_id, self.turn_restrictions)
+    def _track_tag_removal(self, room_id: str) -> AbstractAsyncContextManager[TagRemovalCallback | None]:
+        from mindroom.thread_tags import track_tag_removal  # noqa: PLC0415 - keep nio out of slim tool imports
+
+        tracker = None if self.orchestrator is None else self.orchestrator.reactive_triggers
+        return track_tag_removal(tracker, room_id, self.turn_restrictions)
 
     def judgment_observation(
         self,

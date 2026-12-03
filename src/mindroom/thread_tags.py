@@ -7,9 +7,10 @@ import json
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from weakref import WeakValueDictionary
 
 import nio
@@ -22,6 +23,10 @@ from mindroom.matrix.room_power import user_power_level
 from mindroom.matrix.room_reconciliation import read_room_creators
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, turn_restrictions_extra_content
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable
+    from contextlib import AbstractAsyncContextManager
 
 logger = get_logger(__name__)
 
@@ -46,6 +51,8 @@ __all__ = [
     "SNOOZED_THREAD_TAG",
     "THREAD_TAGS_EVENT_TYPE",
     "SetThreadTagsIfEmptyResult",
+    "TagRemovalCallback",
+    "TagRemovalTracker",
     "ThreadTagRecord",
     "ThreadTagsError",
     "ThreadTagsListing",
@@ -63,11 +70,35 @@ __all__ = [
     "set_thread_tag",
     "set_thread_tags_if_empty",
     "snooze_until",
+    "track_tag_removal",
 ]
 
 type _ThreadTagMutationKey = tuple[str, str]
+type TagRemovalCallback = Callable[[str], Awaitable[None]]
 
 _thread_tag_mutation_locks: WeakValueDictionary[_ThreadTagMutationKey, asyncio.Lock] = WeakValueDictionary()
+
+
+class TagRemovalTracker(Protocol):
+    """Coordinate observing an empty tombstone with saving its event-ID receipt."""
+
+    def track_tag_removal(
+        self,
+        room_id: str,
+        restrictions: TurnRestrictions,
+    ) -> AbstractAsyncContextManager[TagRemovalCallback]:
+        """Hold observation until the write and receipt have finished."""
+        ...
+
+
+def track_tag_removal(
+    tracker: TagRemovalTracker | None,
+    room_id: str,
+    restrictions: TurnRestrictions,
+) -> AbstractAsyncContextManager[TagRemovalCallback | None]:
+    """Track a removal when the runtime observes tags, otherwise yield no receipt callback."""
+    return nullcontext() if tracker is None else tracker.track_tag_removal(room_id, restrictions)
+
 
 # ARCHITECTURE DECISION: One State Event Per Thread Tag
 #
@@ -555,7 +586,7 @@ async def _put_thread_tag_state(
     *,
     error_prefix: str,
     turn_restrictions: TurnRestrictions = UNRESTRICTED,
-    on_removed: Callable[[str], None] | None = None,
+    on_removed: TagRemovalCallback | None = None,
 ) -> None:
     """Write one tag state event and fail on Matrix errors."""
     content = {} if record is None else _thread_tag_record_content(record)
@@ -569,7 +600,7 @@ async def _put_thread_tag_state(
     )
     if isinstance(response, nio.RoomPutStateResponse):
         if record is None and on_removed is not None and response.event_id:
-            on_removed(response.event_id)
+            await on_removed(response.event_id)
         return
 
     msg = f"{error_prefix} for {thread_root_id} tag {tag!r} in {room_id}: {response}"
@@ -1002,7 +1033,7 @@ async def remove_thread_tag(
     *,
     requester_user_id: str | None = None,
     expected_record: ThreadTagRecord | None = None,
-    on_removed: Callable[[str], None] | None = None,
+    on_removed: TagRemovalCallback | None = None,
 ) -> ThreadTagsState:
     """Remove one tag from the persisted thread state.
 
@@ -1050,7 +1081,7 @@ async def _remove_thread_tag_under_lock(
     *,
     requester_user_id: str | None = None,
     expected_record: ThreadTagRecord | None = None,
-    on_removed: Callable[[str], None] | None = None,
+    on_removed: TagRemovalCallback | None = None,
 ) -> ThreadTagsState:
     """Remove one tag while the caller holds the thread mutation lock."""
     normalized_thread_root_id = _require_non_empty_string(
@@ -1134,7 +1165,7 @@ async def reopen_thread_if_resolved(
     thread_root_id: str,
     *,
     requester_user_id: str | None = None,
-    on_removed: Callable[[str], None] | None = None,
+    on_removed: TagRemovalCallback | None = None,
 ) -> bool:
     """Remove the ``resolved`` tag from a thread if currently set.
 

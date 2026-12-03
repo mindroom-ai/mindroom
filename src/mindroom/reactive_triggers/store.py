@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-_SCHEMA_VERSION = 6
+_SCHEMA_VERSION = 7
 _DB_FILENAME = "reactive_triggers.db"
 _TRIGGER_ID_LOCK_FILENAME = ".trigger_id_creation.lock"
 _FINISHED_FIRING_STATUSES = ("triaged_no", "delivered", "failed", "skipped")
@@ -203,6 +203,14 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_trigger_thread_keys_updated ON trigger_thread_keys(updated_at)",
     "CREATE INDEX IF NOT EXISTS idx_github_pr_checkpoints_due ON github_pr_checkpoints(next_poll_at)",
     "CREATE INDEX IF NOT EXISTS idx_script_check_checkpoints_due ON script_check_checkpoints(next_poll_at)",
+    """
+    CREATE TABLE IF NOT EXISTS tag_removal_receipts (
+        state_event_id TEXT PRIMARY KEY,
+        denied_capabilities_json TEXT NOT NULL,
+        created_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_tag_removal_receipts_created ON tag_removal_receipts(created_at)",
 )
 
 
@@ -1582,6 +1590,35 @@ class ReactiveTriggerStore:
                 )
             return len(inserted_ids)
 
+    def record_tag_removal(
+        self,
+        state_event_id: str,
+        denied_capabilities: tuple[str, ...],
+        *,
+        now: float | None = None,
+    ) -> None:
+        """Persist the denials for one accepted empty tag tombstone, including an unrestricted receipt."""
+        with self._write_transaction() as conn:
+            conn.execute(
+                "INSERT INTO tag_removal_receipts VALUES (?, ?, ?) ON CONFLICT(state_event_id) DO NOTHING",
+                (state_event_id, json.dumps(denied_capabilities), time.time() if now is None else now),
+            )
+
+    def get_tag_removal_denials(self, state_event_id: str) -> tuple[str, ...] | None:
+        """Read the recorded denials; missing or invalid receipts cannot vouch for a removal."""
+        with self._read_connection() as conn:
+            row = conn.execute(
+                "SELECT denied_capabilities_json FROM tag_removal_receipts WHERE state_event_id = ?",
+                (state_event_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            value = json.loads(row["denied_capabilities_json"])
+        except ValueError:
+            return None
+        return tuple(value) if isinstance(value, list) and all(isinstance(cap, str) and cap for cap in value) else None
+
     def prune_old_firings(
         self,
         *,
@@ -1589,7 +1626,7 @@ class ReactiveTriggerStore:
         thread_key_ttl_seconds: float = THREAD_KEY_TTL_SECONDS,
         now: float | None = None,
     ) -> int:
-        """Prune old firings, expired thread bindings and notices; return the deleted firing count."""
+        """Prune old firings and receipts, expired thread bindings and notices; return the deleted firing count."""
         current_time = time.time() if now is None else now
         cutoff = current_time - retention_seconds
         thread_key_cutoff = current_time - thread_key_ttl_seconds
@@ -1603,6 +1640,7 @@ class ReactiveTriggerStore:
                 (*_FINISHED_FIRING_STATUSES, cutoff),
             )
             conn.execute("DELETE FROM trigger_thread_keys WHERE updated_at < ?", (thread_key_cutoff,))
+            conn.execute("DELETE FROM tag_removal_receipts WHERE created_at < ?", (cutoff,))
             conn.execute(
                 "DELETE FROM trigger_health_notices WHERE trigger_id IN ("
                 "SELECT trigger_id FROM reactive_triggers WHERE expires_at IS NOT NULL AND expires_at <= ?)",
@@ -1634,7 +1672,7 @@ class ReactiveTriggerStore:
             # Legacy format: script_check_checkpoints without last_error_message (detected by column name).
             # Last legacy release: v2026.12.42 as of this change; replaced by schema v5.
             # Handling: add a nullable column in place without rewriting existing checkpoint data.
-            # Coverage: tests/test_script_check_store_and_poller.py::test_sqlite_migration_to_v6_preserves_existing_data
+            # Coverage: tests/test_script_check_store_and_poller.py::test_sqlite_migration_preserves_existing_data
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(script_check_checkpoints)")}
             if "last_error_message" not in columns:
                 conn.execute("ALTER TABLE script_check_checkpoints ADD COLUMN last_error_message TEXT")
@@ -1642,7 +1680,7 @@ class ReactiveTriggerStore:
             # Legacy format: script_check_checkpoints without active_error_streak_id (detected by column name).
             # Last legacy release: v2026.12.83 as of this change; replaced by schema v6.
             # Handling: add a nullable column; the next failed poll opens a streak if no ID is present.
-            # Coverage: tests/test_script_check_store_and_poller.py::test_sqlite_migration_to_v6_preserves_existing_data
+            # Coverage: tests/test_script_check_store_and_poller.py::test_sqlite_migration_preserves_existing_data
             if "active_error_streak_id" not in columns:
                 conn.execute("ALTER TABLE script_check_checkpoints ADD COLUMN active_error_streak_id TEXT")
             if version is None:
@@ -1698,7 +1736,7 @@ def _read_schema_version(conn: sqlite3.Connection) -> int | None:
     if row is None:
         return None
     version = int(row["version"])
-    if version not in (1, 2, 3, 4, 5, _SCHEMA_VERSION):
+    if version not in (1, 2, 3, 4, 5, 6, _SCHEMA_VERSION):
         msg = f"Unsupported reactive triggers schema version: {row['version']}"
         raise ReactiveTriggerStoreError(msg)
     return version

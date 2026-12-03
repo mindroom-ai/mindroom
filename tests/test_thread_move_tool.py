@@ -692,7 +692,7 @@ async def test_move_thread_copies_tags_posts_notice_and_resolves_source(tmp_path
     move.context = replace(move.context, turn_restrictions=mover_policy)
     runtime_paths = move.context.runtime_paths
     state = MatrixState.load(runtime_paths=runtime_paths)
-    state.add_account("agent_general", "renamed_general", "pw", domain="localhost")
+    state.add_account("agent_retired", "retired_general", "pw", domain="localhost")
     save_matrix_state(state, runtime_paths)
     record = ThreadTagRecord(
         set_by="@mindroom_general:localhost",
@@ -700,7 +700,7 @@ async def test_move_thread_copies_tags_posts_notice_and_resolves_source(tmp_path
         data={"level": "high"},
     )
     record._state_event = {
-        "sender": "@renamed_general:localhost",
+        "sender": "@retired_general:localhost",
         "content": {TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY]}},
     }
     forged = record.model_copy(deep=True)

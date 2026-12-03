@@ -613,7 +613,7 @@ async def test_thread_tag_live_observer_transitions_edits_and_rearming(tmp_path:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["live", "restore"])
 @pytest.mark.parametrize("transition", ["added", "removed"])
-@pytest.mark.parametrize("authorship", ["human", "managed", "unknown"])
+@pytest.mark.parametrize("authorship", ["human", "managed", "retired", "unknown"])
 async def test_watch_thread_relay_keeps_authenticated_denials(
     tmp_path: Path,
     mode: str,
@@ -624,6 +624,7 @@ async def test_watch_thread_relay_keeps_authenticated_denials(
     config, runtime_paths = _make_config(tmp_path)
     accounts = MatrixState.load(runtime_paths=runtime_paths)
     accounts.add_account("agent_research", "renamed_research", "pw", domain="localhost")
+    accounts.add_account("agent_retired", "renamed_retired", "pw", domain="localhost")
     save_matrix_state(accounts, runtime_paths)
     bot = _make_fake_bot()
     store = ReactiveTriggerStore(runtime_paths)
@@ -654,7 +655,10 @@ async def test_watch_thread_relay_keeps_authenticated_denials(
     source = _tag_state_source(
         present=present,
         event_id="$changed",
-        sender=_OWNER if authorship == "human" else "@renamed_research:localhost",
+        sender={"human": _OWNER, "retired": "@renamed_retired:localhost"}.get(
+            authorship,
+            "@renamed_research:localhost",
+        ),
     )
     if authorship == "unknown":
         del source["sender"]
@@ -668,24 +672,36 @@ async def test_watch_thread_relay_keeps_authenticated_denials(
             observing = asyncio.create_task(service.observe_state_event(_ROOM_A, source))
             await asyncio.sleep(0)
             assert not observing.done()
-            on_removed("$changed")
+            await on_removed("$changed")
         await observing
     elif mode == "live":
         await service.observe_state_event(_ROOM_A, source)
     else:
+        if not present and authorship in {"managed", "retired"}:
+            receipt = restrictions if authorship == "retired" else TurnRestrictions()
+            async with service.track_tag_removal(_ROOM_A, receipt) as on_removed:
+                await on_removed("$changed")
+            # Only the committed receipt can convey denials after both the runtime and store are reopened.
+            service = ReactiveTriggerService(
+                runtime_paths=runtime_paths,
+                config_provider=lambda: config,
+                bots=lambda: {"research": bot},
+                memberships=AgentReplyMembershipIndex(),
+            )
         events = [_member_state_source()]
         if present or authorship != "unknown":
             events.append(source)
         bot.client.room_get_state = AsyncMock(return_value=nio.RoomGetStateResponse(events, _ROOM_A))
         await service.restore_room(bot, _ROOM_A)
 
-    expected = (
-        (AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY)
-        if not present and (authorship == "unknown" or (mode == "restore" and authorship == "managed"))
-        else (AUTOMATION_WRITE_CAPABILITY,)
-        if authorship == "managed"
-        else ()
-    )
+    expected: tuple[str, ...] = ()
+    if (present and authorship in {"managed", "retired"}) or (mode, authorship) in {
+        ("live", "managed"),
+        ("restore", "retired"),
+    }:
+        expected = (AUTOMATION_WRITE_CAPABILITY,)
+    elif not present and (authorship == "unknown" or (mode, authorship) == ("live", "retired")):
+        expected = (AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY)
     [firing] = store.list_due_firings()
     assert firing.event.denied_capabilities == expected
     sent = _build_dispatch_content(

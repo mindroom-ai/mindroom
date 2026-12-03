@@ -18,6 +18,7 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix import state as matrix_state
 from mindroom.matrix.state import MatrixState
 from mindroom.requester_identity import (
+    is_historical_managed_entity_id,
     is_human_requester_id,
     is_managed_entity_id,
     is_persisted_managed_entity_id,
@@ -149,6 +150,28 @@ def test_managed_entity_ids_follow_renamed_accounts_and_added_agents(tmp_path: P
     registry = entity_identity_registry(config, runtime_paths)
     assert registry.current_entity_name_for_user_id("@renamed_helper:localhost") == "helper"
     assert registry.current_entity_name_for_user_id("@coder_account:localhost") == "coder"
+
+
+def test_historical_managed_entity_provenance_does_not_grant_current_trust(tmp_path: Path) -> None:
+    """A removed agent's persisted Matrix ID can vouch only for denials, never for positive trust."""
+    config = bind_runtime_paths(
+        Config(agents={"helper": AgentConfig(display_name="Helper")}),
+        test_runtime_paths(tmp_path),
+    )
+    runtime_paths = runtime_paths_for(config)
+    former_id = "@renamed_helper:old.example"
+    state = MatrixState.load(runtime_paths=runtime_paths)
+    state.add_account("agent_helper", "renamed_helper", "pw", domain="old.example")
+    state.add_account("agent_user", "internal_user", "pw", domain="localhost")
+    save_matrix_state(state, runtime_paths)
+
+    assert is_persisted_managed_entity_id(former_id, config, runtime_paths)
+    assert is_historical_managed_entity_id(former_id, config, runtime_paths)
+    del config.agents["helper"]
+    assert is_historical_managed_entity_id(former_id, config, runtime_paths)
+    assert not is_persisted_managed_entity_id(former_id, config, runtime_paths)
+    assert not is_historical_managed_entity_id("@mindroom_helper:localhost", config, runtime_paths)
+    assert not is_historical_managed_entity_id("@internal_user:localhost", config, runtime_paths)
 
 
 @pytest.mark.parametrize("owner_persisted", [False, True])

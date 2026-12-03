@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -26,6 +27,7 @@ from mindroom.event_journal import AdmissionFacts, IngestionBatchAdmission
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch
+from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
@@ -44,6 +46,14 @@ from mindroom.tool_system.runtime_context import (
     tool_runtime_context,
     tool_runtime_model_context,
 )
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    UNRESTRICTED,
+    GitHubPRScope,
+    TurnRestrictions,
+    turn_restrictions_extra_content,
+)
 from tests.conftest import (
     bind_runtime_paths,
     make_conversation_reader_mock,
@@ -52,10 +62,13 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
+
+    from mindroom.thread_tags import TagRemovalCallback, TagRemovalTracker
 
 ROOM, ROOT, HUMAN = "!room:localhost", "$root:localhost", "@alice:localhost"
 SET_AT = datetime.fromtimestamp(1.0, tz=UTC)
@@ -142,9 +155,41 @@ def _bot(state: _FakeRoomState, *room_ids: str, power: int = 50, name: str | Non
     return bot
 
 
-def _coord(tmp_path: Path, bots: dict[str, Any]) -> ThreadAutoReopenCoordinator:
+class _TagRemovalReceipts:
+    """Capture the restriction payload receipted after a real tag removal."""
+
+    def __init__(self) -> None:
+        self.receipts: list[tuple[str, str, TurnRestrictions]] = []
+        self.recorded = asyncio.Event()
+
+    @asynccontextmanager
+    async def track_tag_removal(
+        self,
+        room_id: str,
+        restrictions: TurnRestrictions,
+    ) -> AsyncIterator[TagRemovalCallback]:
+        async def record(event_id: str) -> None:
+            self.receipts.append((room_id, event_id, restrictions))
+            self.recorded.set()
+
+        yield record
+
+
+def _coord(
+    tmp_path: Path,
+    bots: dict[str, Any],
+    *,
+    reactive_triggers: TagRemovalTracker | None = None,
+    retry_delays: tuple[float, ...] = (0.0, 0.0),
+) -> ThreadAutoReopenCoordinator:
     config = _config(tmp_path)
-    return ThreadAutoReopenCoordinator(runtime_paths_for(config), lambda: config, lambda: bots, retry_delays=(0.0, 0.0))
+    return ThreadAutoReopenCoordinator(
+        runtime_paths_for(config),
+        lambda: config,
+        lambda: bots,
+        retry_delays=retry_delays,
+        reactive_triggers=reactive_triggers,
+    )
 
 
 def _tool_context(tmp_path: Path) -> tuple[Config, _MultiAgentOrchestrator, AsyncMock, ToolRuntimeContext]:
@@ -196,6 +241,77 @@ async def test_open_resolved_older_equal_and_sibling_tags(tmp_path: Path) -> Non
     await _settle()
     assert state.tags[resolved_key] == {}
     assert state.tags[blocked_key]["set_by"] == HUMAN
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("sender", "managed"), [("@mindroom_code:localhost", True), (HUMAN, False)])
+async def test_auto_reopen_receipts_only_derived_managed_denials(tmp_path: Path, sender: str, *, managed: bool) -> None:
+    """An authenticated reply passes on denials, not its PR exception; a human cannot forge either."""
+    state = _FakeRoomState()
+    resolved_key = state.set_tag(ROOT)
+    receipts = _TagRemovalReceipts()
+    coord = _coord(tmp_path, {"code": _bot(state, ROOM)}, reactive_triggers=receipts)
+    restrictions = TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        GitHubPRScope("test-source", HUMAN, "code", ROOM, ROOT, "a" * 64),
+    )
+
+    coord.observe_timeline_event(ROOM, _reply(sender=sender, extra=turn_restrictions_extra_content(restrictions)))
+    await _settle()
+
+    assert state.tags[resolved_key] == {}
+    assert receipts.receipts == [(ROOM, "$put", restrictions.derived() if managed else UNRESTRICTED)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True], ids=["during-read", "retry"])
+async def test_auto_reopen_unions_older_historical_denials(tmp_path: Path, *, retry: bool) -> None:
+    """Older qualifying replies restrict a batched removal without giving retired senders positive trust."""
+    state = _FakeRoomState()
+    resolved_key = state.set_tag(ROOT)
+    receipts = _TagRemovalReceipts()
+    coord = _coord(tmp_path, {"code": _bot(state, ROOM)}, reactive_triggers=receipts, retry_delays=(0.001,))
+    retired = "@renamed_code:localhost"
+    matrix_state = MatrixState.load(runtime_paths=coord.runtime_paths)
+    matrix_state.add_account("agent_former_code", "renamed_code", "pw", domain="localhost")
+    save_matrix_state(matrix_state, coord.runtime_paths)
+
+    automation = turn_restrictions_extra_content(TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})))
+    slack = turn_restrictions_extra_content(TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})))
+    notice = _reply(
+        sender=retired,
+        event_id="$retired-notice",
+        extra={"msgtype": "m.notice", STREAM_STATUS_KEY: STREAM_STATUS_STREAMING, **automation},
+    )
+    coord.observe_timeline_event(ROOM, notice)
+    await _settle()
+    assert state.tags[resolved_key] != {}
+    assert not receipts.receipts
+
+    def fail_first_get(state_key: str) -> object | None:
+        if state_key != resolved_key:
+            return None
+        state.before_get = None
+        coord.observe_timeline_event(
+            ROOM,
+            _reply(ts=1_500, sender=retired, event_id="$older-during-retry", extra=slack),
+        )
+        coord.observe_timeline_event(ROOM, _reply(ts=4_000, event_id="$human-during-retry"))
+        return nio.RoomGetStateEventError("temporary", status_code="M_UNKNOWN") if retry else None
+
+    state.before_get = fail_first_get
+    coord.observe_timeline_event(ROOM, _reply(ts=3_000, event_id="$human"))
+    coord.observe_timeline_event(
+        ROOM,
+        _reply(ts=2_000, sender=retired, event_id="$older", extra={RESOLVED_IN_TURN_KEY: True, **automation}),
+    )
+    async with asyncio.timeout(1):
+        await receipts.recorded.wait()
+
+    assert state.tags[resolved_key] == {}
+    assert receipts.receipts == [
+        (ROOM, "$put", TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))),
+    ]
 
 
 @pytest.mark.asyncio

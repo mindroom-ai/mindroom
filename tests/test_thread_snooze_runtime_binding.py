@@ -633,14 +633,13 @@ async def test_same_deadline_replacement_wakes_with_latest_authenticated_snooze(
     config = _config(tmp_path)
     runtime_paths = runtime_paths_for(config)
     accounts = MatrixState.load(runtime_paths=runtime_paths)
-    accounts.add_account("agent_code", "renamed_code", "pw", domain="localhost")
+    accounts.add_account("agent_retired", "retired_code", "pw", domain="localhost")
     save_matrix_state(accounts, runtime_paths)
     bot = _bot(ROOM)
-    bot.client.user_id = "@renamed_code:localhost"
     coordinator = _coordinator(config, {"code": bot})
     first = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
     latest = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
-    old = _snooze_source(sender=bot.client.user_id)
+    old = _snooze_source(sender="@retired_code:localhost")
     old["content"][TURN_RESTRICTIONS_KEY] = first.to_dict()
     replacement = {
         **old,
@@ -664,6 +663,7 @@ async def test_same_deadline_replacement_wakes_with_latest_authenticated_snooze(
     )
     await coordinator.restore_room(bot, ROOM)
     assert _tracked(coordinator)[ROOM, ROOT].turn_restrictions == first
+    assert _tracked(coordinator)[ROOM, ROOT].mention is None
     current_time = UNTIL
     coordinator._runtime._clock = lambda: current_time
     with patch(f"{_MODULE}.get_thread_tag_content", new=AsyncMock(return_value=None)):

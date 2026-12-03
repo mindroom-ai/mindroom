@@ -2871,6 +2871,7 @@ depends_on = [
     "mindroom.dispatch_source",
     "mindroom.logging_config",
     "mindroom.requester_identity",
+    "mindroom.turn_restrictions",
 ]
 
 [[interfaces]]
@@ -8794,6 +8795,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.hooks.execution",
     "mindroom.judgment.observation", "mindroom.turn_restrictions",
+    "mindroom.thread_tags",
 ]
 
 [[modules]]

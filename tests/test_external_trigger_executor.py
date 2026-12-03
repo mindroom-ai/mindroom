@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, create_autospec
 
 import pytest
 from structlog.testing import capture_logs
@@ -31,13 +32,18 @@ from mindroom.external_triggers.store import ExternalTriggerTarget, TriggerDeliv
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.identity import managed_account_key
 from mindroom.matrix.state import MatrixState
-from mindroom.thread_tags import ThreadTagsPermissionError
+from mindroom.thread_tags import TagRemovalTracker, ThreadTagsPermissionError
+from mindroom.turn_restrictions import UNRESTRICTED, turn_restrictions_from_trusted_content
 from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
     from typing import Literal
+
+    from mindroom.thread_tags import TagRemovalCallback
+    from mindroom.turn_restrictions import TurnRestrictions
 
 
 def _config(tmp_path: Path) -> Config:
@@ -416,11 +422,24 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """reopen_on_fire reopens targeted threads before send, skips room/new roots, and survives errors."""
+    """Authenticated direct deliveries record an unrestricted reopen before sending, when applicable."""
     config = _config(tmp_path)
     runtime_paths = runtime_paths_for(config)
     client = AsyncMock()
     events_order: list[str] = []
+    receipts: dict[str, tuple[str, ...]] = {}
+
+    @asynccontextmanager
+    async def track_removal(room_id: str, turn_restrictions: TurnRestrictions) -> AsyncIterator[TagRemovalCallback]:
+        assert room_id == "!fixed:localhost"
+
+        async def record(event_id: str) -> None:
+            receipts[event_id] = tuple(sorted(turn_restrictions.denied))
+
+        yield record
+
+    tracker = create_autospec(TagRemovalTracker, instance=True)
+    tracker.track_tag_removal.side_effect = track_removal
 
     async def fake_reopen(
         reopen_client: object,
@@ -428,17 +447,23 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
         thread_root_id: str,
         *,
         requester_user_id: str | None = None,
+        on_removed: TagRemovalCallback | None = None,
     ) -> bool:
         assert (reopen_client, room_id, requester_user_id) == (client, "!fixed:localhost", "@owner:localhost")
+        assert on_removed is not None
+        await on_removed("$removal")
         events_order.append(f"reopen:{thread_root_id}")
         return True
 
-    async def fake_send(*_args: object, **_kwargs: object) -> DeliveredMatrixEvent:
+    async def fake_send(_client: object, _room_id: str, content: dict[str, object]) -> DeliveredMatrixEvent:
+        assert turn_restrictions_from_trusted_content(content) == UNRESTRICTED
         events_order.append("send")
-        return DeliveredMatrixEvent(event_id="$delivered", content_sent={})
+        return DeliveredMatrixEvent(event_id="$delivered", content_sent=content)
 
     async def run(snapshot: TriggerDeliverySnapshot, *, continue_thread: str | None = None) -> str | None:
         events_order.clear()
+        receipts.clear()
+        tracker.track_tag_removal.reset_mock()
         return await execute_external_trigger(
             client=client,
             snapshot=snapshot,
@@ -446,6 +471,7 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
             config=config,
             runtime_paths=runtime_paths,
             conversation_reader=_conversation_reader(),
+            tag_removal_tracker=tracker,
             continue_thread_event_id=continue_thread,
         )
 
@@ -454,9 +480,11 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
 
     assert await run(_snapshot(thread_id="$thread-root", reopen_on_fire=True)) == "$delivered"
     assert events_order == ["reopen:$thread-root", "send"]
+    assert receipts == {"$removal": ()}
 
     await run(_snapshot(new_thread=True, thread_id=None, reopen_on_fire=True), continue_thread="$first-root")
     assert events_order == ["reopen:$first-root", "send"]
+    assert receipts == {"$removal": ()}
 
     for snap in (
         _snapshot(thread_id=None, new_thread=False, reopen_on_fire=True),
@@ -465,6 +493,7 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
     ):
         await run(snap)
         assert events_order == ["send"]
+        tracker.track_tag_removal.assert_not_called()
 
     monkeypatch.setattr(
         "mindroom.external_triggers.executor.reopen_thread_if_resolved",

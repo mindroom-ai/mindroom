@@ -31,7 +31,9 @@ from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.constants import (
     COMPACTION_NOTICE_CONTENT_KEY,
     FORK_CONTENT_KEY,
+    PER_FIRE_THREAD_ROOT_KEY,
     SKILL_REVIEW_NOTICE_CONTENT_KEY,
+    SOURCE_KIND_KEY,
     SUPPRESS_PUSH_KEY,
     THREAD_SUMMARY_CONTENT_KEY,
     TURN_RESTRICTIONS_KEY,
@@ -41,7 +43,7 @@ from mindroom.constants import (
 )
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_handoff import DispatchPayloadMetadata, PreparedIngress
-from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
+from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.hooks import MessageEnvelope
@@ -94,9 +96,16 @@ from mindroom.thread_summary.state import THREAD_SUMMARY_MAX_LENGTH, SummaryStat
 from mindroom.thread_tag_vocabulary import claim_vocabulary_check, load_tag_vocabulary_snapshot
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
-from mindroom.turn_policy import DispatchPlan, PreparedDispatch
+from mindroom.turn_policy import DispatchPlan, PreparedDispatch, ResponseAction
 from mindroom.turn_record import SourceDisposition, TurnRecord
-from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY, UNRESTRICTED, TurnRestrictions
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    UNRESTRICTED,
+    GitHubPRScope,
+    TurnRestrictions,
+    github_allowed_repos_digest,
+)
 from mindroom.turns.dispatch import TurnDispatchDeps, TurnDispatcher, _PreparedTextDispatch
 from mindroom.turns.facts import IngressFacts
 from tests.conftest import (
@@ -118,6 +127,7 @@ from tests.test_thread_export_projected_history import ROUTER as _PROJECTION_BOT
 from tests.test_thread_export_projected_history import FakeHomeserver as ProjectionHomeserver
 from tests.test_thread_export_projected_history import admit_live, prompt_reader_for, serve_thread
 from tests.test_thread_export_projected_history import raw as _projection_raw
+from tests.turn_dispatch_helpers import make_test_turn
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -1231,6 +1241,74 @@ class TestMaybeGenerateThreadSummary:
             entity_name="router",
             membership_index=AgentReplyMembershipIndex(),
         )
+
+    async def test_provisional_title_for_restricted_per_fire_turn_keeps_denials_without_pr_scope(self) -> None:
+        """A title derived from a restricted firing keeps the denials, not its in-turn PR exception."""
+        config = _mock_config(first_threshold=1)
+        config.agents["helper"] = AgentConfig(display_name="Helper", role="Check pull requests")
+        persist_entity_accounts(config, self.rp)
+        sender = entity_identity_registry(config, self.rp).current_id("helper").full_id
+        owner = "@alice:example.org"
+        restrictions = TurnRestrictions(
+            frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
+            GitHubPRScope(
+                source_id="pr-watch",
+                requester_id=owner,
+                agent_name="helper",
+                room_id=_ROOM,
+                thread_id=_THREAD,
+                allowed_repos_digest=github_allowed_repos_digest(("org/repo",)),
+            ),
+        )
+        prompt = "Review the updated pull request"
+        content = {
+            "msgtype": "m.text",
+            "body": prompt,
+            SOURCE_KIND_KEY: REACTIVE_TRIGGER_SOURCE_KIND,
+            PER_FIRE_THREAD_ROOT_KEY: True,
+            TURN_RESTRICTIONS_KEY: restrictions.to_dict(),
+        }
+        event = PreparedIngress(sender=sender, event_id=_THREAD, body=prompt, source={"content": content})
+        turn = make_test_turn(
+            nio.MatrixRoom(_ROOM, sender),
+            event,
+            facts=IngressFacts(
+                physical_sender=sender,
+                source_kind=REACTIVE_TRIGGER_SOURCE_KIND,
+                lane_requester_id=owner,
+                sender_entity_name="helper",
+                restrictions=restrictions,
+            ),
+        )
+        target = MessageTarget.resolve(_ROOM, None, _THREAD, thread_start_root_event_id=_THREAD)
+        prepared = _PreparedTextDispatch(
+            turn=turn,
+            handled_turn=turn.handled_turn,
+            dispatch=MagicMock(spec=PreparedDispatch, target=target),
+            dispatch_started_at=0,
+        )
+        deps = MagicMock(
+            spec=TurnDispatchDeps,
+            runtime_paths=self.rp,
+            agent_name="helper",
+            runtime=MagicMock(
+                config=config,
+                client=self.client,
+                agent_reply_memberships=AgentReplyMembershipIndex(),
+            ),
+            resolver=MagicMock(deps=MagicMock(conversation_reader=self.conversation_reader)),
+        )
+        prompt_message = ResolvedVisibleMessage.synthetic(sender=sender, body=prompt, event_id=_THREAD, content=content)
+        self._history([prompt_message])
+        self._summarizer(_title("Updated pull request"))
+
+        TurnDispatcher(deps)._queue_prompt_summary(prepared, ResponseAction(kind="individual"))
+
+        assert await wait_for_background_tasks(owner=deps.runtime)
+        self.client.room_send.assert_awaited_once()
+        notice = self.client.room_send.await_args.kwargs["content"]
+        assert notice[THREAD_SUMMARY_CONTENT_KEY]["message_count"] == 0
+        assert notice[TURN_RESTRICTIONS_KEY] == {"denied": sorted(restrictions.denied)}
 
     async def test_provisional_title_without_a_prompt_text_titles_the_message_the_thread_shows(self) -> None:
         """A routed responder's hidden route carries no text, so the person's message is read from the thread."""
