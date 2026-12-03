@@ -1746,22 +1746,30 @@ class MacAccessibilityBackend:
             not skip_host_menu
             and self._copy_attribute(app_reference, self._services.kAXFocusedWindowAttribute) != stored.window_reference
         )
-        # Paste and Undo use the active responder chain; AXPress can report success without invoking it in the background.
-        needs_active_responder = shortcut[0] in {"V", "Z"} and self._frontmost_pid() != pid
-        if not skip_host_menu and allow_activation and not select_all and (needs_raise or needs_active_responder):
-            return self._press_shortcut_with_activation(stored, application, app_reference, shortcut, target=target)
-        # A host menu would act on the sibling window, not the pinned window.
-        if not skip_host_menu and not needs_raise:
+        if not skip_host_menu:
             item, disabled_item = self._find_menu_shortcut_item(app_reference, shortcut)
-            if item is not None and self._press_pinned_menu_item(
-                item,
-                app_reference,
-                stored.window_reference,
-                target=target,
+            # Don't raise a sibling just to discover there's no menu equivalent. Paste and Undo can
+            # need the active responder chain even if an inactive menu exposes no usable match.
+            raise_for_menu = needs_raise and (item is not None or disabled_item is not None)
+            needs_active_menu = shortcut[0] in {"V", "Z"} or (item is None and disabled_item is not None)
+            if (
+                allow_activation
+                and not select_all
+                and (raise_for_menu or (needs_active_menu and self._frontmost_pid() != pid))
+            ):
+                return self._press_shortcut_with_activation(stored, application, app_reference, shortcut, target=target)
+            # A host menu would act on the sibling window, not the pinned window.
+            if (
+                not needs_raise
+                and item is not None
+                and self._press_pinned_menu_item(
+                    item,
+                    app_reference,
+                    stored.window_reference,
+                    target=target,
+                )
             ):
                 return True
-            if disabled_item is not None and allow_activation and not select_all and self._frontmost_pid() != pid:
-                return self._press_shortcut_with_activation(stored, application, app_reference, shortcut, target=target)
         return not needs_raise and select_all and self._select_all_focused_text_via_ax(app_reference, target=target)
 
     def _frontmost_pid(self) -> int | None:
@@ -1878,14 +1886,14 @@ class MacAccessibilityBackend:
         item, disabled_item = self._find_menu_shortcut_item(app_reference, shortcut, require_enabled=True)
         # AXPress lets AppKit validate the exact item even if AXEnabled is still stale after activation.
         item = item if item is not None else disabled_item
-        if target is not None and item is not None:
+        if item is None:
+            return False
+        if target is not None:
             target()
         if os_safety.is_macos_screen_locked() or self._frontmost_pid() != pid:
             msg = "The active accessibility target window changed before invoking the shortcut."
             raise AccessibilityWindowChangedError(msg)
         self._require_shortcut_window(app_reference, window)
-        if item is None:
-            return False
         try:
             return self._press_menu_item(item)
         finally:

@@ -37,6 +37,7 @@ from mindroom.desktop.accessibility import (
     state_fingerprint,
 )
 from mindroom.desktop.os_safety import UserInterruptedError
+from mindroom.desktop.provider import PyAutoGuiDesktopProvider
 
 
 class FakeOpenConfiguration:
@@ -3557,6 +3558,51 @@ def test_mac_menu_shortcut_uses_live_focus_with_stale_appkit(  # noqa: C901, PLR
     assert services.frontmost_calls == ([("app", 42), ("app", 7)] if mode == "ax-fallback" else [])
     assert live_pid == (other.pid if mode == "user-switched" else initial_pid)
     assert not application.isActive()
+    assert workspace.frontmostApplication() is previous
+
+
+@pytest.mark.parametrize("key", ["f", "v"], ids=["find-skips-activation", "paste-allows-late-lookup"])
+def test_mac_missing_menu_shortcut_falls_back_to_pinned_sibling(
+    monkeypatch: pytest.MonkeyPatch,
+    stale_appkit_menu: tuple[MacAccessibilityBackend, FakeMacServices, FakeWorkspace],
+    key: str,
+) -> None:
+    """Without a menu match, PID-targeted input still works when AXRaise cannot focus the pinned window."""
+    backend, services, workspace = stale_appkit_menu
+    app, previous, *_ = workspace.applications
+    services.windows = ["window-1", "window-2"]
+    window_ids = {"window-1": 101, "window-2": 202}
+
+    def activate(application: FakeRunningApplication) -> None:
+        app.active = application is app
+        previous.active = application is previous
+
+    app.activation_hook = lambda: activate(app)
+    previous.activation_hook = lambda: activate(previous)
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
+    monkeypatch.setattr("mindroom.desktop.accessibility._MENU_ACTIVATION_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr("mindroom.desktop.accessibility.macos_skylight.ax_window_id", lambda ref: window_ids.get(ref))
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
+    monkeypatch.setattr(
+        "mindroom.desktop.provider._macos_window_id",
+        lambda _pid, _rect, *, expected_window_id: expected_window_id,
+    )
+    sent: list[tuple[int, int, tuple[str, ...]]] = []
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_input.keypress_background",
+        lambda pid, window_id, keys: sent.append((pid, window_id, tuple(keys))),
+    )
+    provider = object.__new__(PyAutoGuiDesktopProvider)
+    provider._accessibility = backend
+    pinned = backend.get_app_state("com.example.Editor", window_id=202)
+
+    provider.keypress(app_id=pinned.app_id, state_id=pinned.state_id, keys=["command", key])
+
+    assert sent == [(42, 202, ("command", key))]
+    assert app.activation_options == previous.activation_options == ([0] if key == "v" else [])
+    assert services.frontmost_calls == []
+    assert services.performed_actions == ([("window-2", "AXRaise")] if key == "v" else [])
+    assert services.window == "window-1"
     assert workspace.frontmostApplication() is previous
 
 
