@@ -190,6 +190,7 @@ def test_github_and_ed25519_event_source_configs_and_yaml_roundtrip() -> None:
         "issue_comment",
         "check_run",
         "check_suite",
+        "workflow_run",
         "release",
         "issues",
         "push",
