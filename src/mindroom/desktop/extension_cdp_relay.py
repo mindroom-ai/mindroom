@@ -509,17 +509,18 @@ class ExtensionCDPRelay:
     def tab_for_page_identity(self, target_id: object) -> int | None:
         """Resolve a page proof against the current primary attachment, not a reused Chrome target ID."""
         tab_id = self._tab_id_for_target(target_id)
-        session = self._tab_sessions.get(tab_id) if tab_id is not None else None
-        if (
+        return tab_id if tab_id is not None and self.has_announced_page(tab_id) else None
+
+    def has_announced_page(self, tab_id: int) -> bool:
+        """Report whether the relay already announced this tab; this is not Page proof."""
+        return (
             not self._stopped
             and not self._invalidated
             and self._peer.connected
-            and session
+            and (session := self._tab_sessions.get(tab_id)) is not None
             and session.announced
             and session.target_info["type"] == "page"
-        ):
-            return tab_id
-        return None
+        )
 
     async def _handle_root_command(
         self,

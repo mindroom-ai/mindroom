@@ -15,7 +15,7 @@ from mindroom.desktop.browser_extension_hub import BrowserExtensionHub, Extensio
 from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from playwright.async_api import Page
 
@@ -163,7 +163,13 @@ class ExtensionBrowserController:
             and relay.tab_for_page_identity(binding[1]) == chrome_tab_id
         )
 
-    async def bind_new_page(self, page: Page, relay: ExtensionCDPRelay) -> str | None:
+    async def bind_new_page(
+        self,
+        page: Page,
+        relay: ExtensionCDPRelay,
+        *,
+        expected_target_id: str | None = None,
+    ) -> str | None:
         """Register a Page only after its page-scoped CDP session proves the current attachment."""
         if self.relay is not relay or not self.is_relay_for_active_peer() or page.is_closed():
             return None
@@ -186,6 +192,7 @@ class ExtensionBrowserController:
             or page.is_closed()
             or not isinstance(cdp_target, str)
             or (chrome_tab_id := relay.tab_for_page_identity(cdp_target)) is None
+            or (expected_target_id is not None and self.unattached_tab_ids.get(expected_target_id) != chrome_tab_id)
         ):
             return None
         existing_id = self._chrome_tab_to_target_id.get(chrome_tab_id)
@@ -202,7 +209,12 @@ class ExtensionBrowserController:
             ready.set()
         return target_id
 
-    async def ensure_target_attached(self, target_id: str) -> None:  # noqa: C901 - one scoped attach and Page-proof waiter
+    async def ensure_target_attached(  # noqa: C901 - one scoped attach and Page-proof waiter
+        self,
+        target_id: str,
+        *,
+        live_pages: Callable[[], Iterable[Page]],
+    ) -> None:
         """Attach once per Chrome tab and wait for that tab's verified Page, not just the next callback."""
         if target_id in self._registry.tabs or target_id in self._registry.retired_target_ids:
             return
@@ -234,21 +246,32 @@ class ExtensionBrowserController:
                 else:
                     ready = self._page_ready[chrome_tab_id] = asyncio.Event()
                     try:
-                        await relay.attach_tab(chrome_tab_id, before_send=before_send)
+                        if relay.has_announced_page(chrome_tab_id):
+                            await self._recover_page(relay, target_id, live_pages())
+                        else:
+                            await relay.attach_tab(chrome_tab_id, before_send=before_send)
                         await ready.wait()
                     finally:
                         if self._page_ready.get(chrome_tab_id) is ready:
                             self._page_ready.pop(chrome_tab_id)
                         ready.set()
-        except ExtensionRPCError as exc:
-            raise PlaywrightBrowserError(str(exc)) from exc
-        except TimeoutError as exc:
-            msg = f"Timed out waiting for browser extension tab {target_id!r} to attach."
+        except (ExtensionRPCError, TimeoutError) as exc:
+            msg = (
+                f"Timed out waiting for browser extension tab {target_id!r} to attach."
+                if isinstance(exc, TimeoutError)
+                else str(exc)
+            )
             raise PlaywrightBrowserError(msg) from exc
         tab = self._registry.tabs.get(target_id)
         if self.relay is not relay or tab is None or not self.is_bound(target_id, tab.page):
             msg = f"Browser extension tab {target_id!r} closed or detached before page initialization."
             raise PlaywrightBrowserError(msg)
+
+    async def _recover_page(self, relay: ExtensionCDPRelay, target_id: str, pages: Iterable[Page]) -> None:
+        # A fresh request can recover a missed proof, without reattaching or replaying input.
+        for page in pages:
+            if await self.bind_new_page(page, relay, expected_target_id=target_id) == target_id:
+                return
 
     async def activate_tab(self, target_id: str, page: Page) -> None:
         """Activate the verified Chrome tab and its window."""

@@ -2549,6 +2549,41 @@ def _install_fake_extension_page_identity(
 
 
 @pytest.mark.asyncio
+async def test_explicit_target_lazy_start_times_out_and_retires_partial_setup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled driver start times out as preparation, and cleanup has its own bound."""
+    provider = LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path, call_timeout_seconds=1)
+    extension = provider._extension
+    assert extension is not None
+    monkeypatch.setattr(extension, "should_auto_connect", lambda: True)
+    never = asyncio.Event()
+
+    async def stop(*, close_agent_tabs: bool) -> None:
+        assert not close_agent_tabs
+        await never.wait()
+
+    relay = SimpleNamespace(stop=AsyncMock(side_effect=stop))
+
+    async def start_relay(**_kwargs: object) -> str:
+        extension.relay = relay
+        return "ws://fixture.invalid"
+
+    monkeypatch.setattr(extension, "start_relay", start_relay)
+    start = AsyncMock(side_effect=never.wait)
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: SimpleNamespace(start=start))
+    async with asyncio.timeout(5):
+        with pytest.raises(PlaywrightBrowserError, match="did not finish within 1 second") as caught:
+            await provider.execute("snapshot", {"targetId": "known-target"})
+        assert type(caught.value) is PlaywrightBrowserError
+        assert extension.relay is None
+        await provider.close()
+    start.assert_awaited_once()
+    relay.stop.assert_awaited_once_with(close_agent_tabs=False)
+
+
+@pytest.mark.asyncio
 async def test_extension_popup_records_dialog_before_identity_is_verified(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

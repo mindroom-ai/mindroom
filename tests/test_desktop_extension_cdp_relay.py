@@ -35,6 +35,8 @@ from tests.desktop_extension_sim import (
     wait_for_condition,
 )
 from tests.test_desktop_local_browser import (
+    _FakeBrowser,
+    _FakeContext,
     _FakePage,
     _make_loopback_http_ws_handler,
     _patch_fake_dns,
@@ -1848,7 +1850,8 @@ async def test_extension_target_id_recovers_from_catalogue_and_is_retired_on_rem
         assert await controller.bind_new_page(page, relay) == expected
 
     relay.attach_tab.side_effect = attach
-    await controller.ensure_target_attached(expected)
+    relay.has_announced_page.return_value = False
+    await controller.ensure_target_attached(expected, live_pages=tuple)
     registry.active_target_id = expected
     bound, unattached = await controller.list_tabs()
     assert (bound["targetId"], bound["active"], bound["attached"], bound["owned"]) == (expected, False, True, True)
@@ -1872,6 +1875,41 @@ async def test_extension_target_id_recovers_from_catalogue_and_is_retired_on_rem
     relay.list_tabs.return_value = []
     assert await controller.list_tabs() == []
     assert replacement in registry.retired_target_ids
+
+
+@pytest.mark.asyncio
+async def test_explicit_read_rechecks_unbound_page_for_announced_tab(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retry proof on a new read without a new Page event, and never publish a different tab's proof."""
+    provider = LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path, call_timeout_seconds=1)
+    relay, _, session, calls = _make_fake_relay_with_announced_tab()
+    relay._emit_attached(session)
+    relay._emit_attached(relay._register_tab_session(8, {"targetInfo": {"targetId": "other"}}))
+    relay.list_tabs = AsyncMock(return_value=[{"tabId": 7, "attachable": True}])
+    extension = provider._extension
+    assert extension is not None
+    extension.relay = relay
+    page = _FakePage()
+    context = _FakeContext([page])
+    provider._browser = _FakeBrowser([context])
+    cdp = AsyncMock()
+    monkeypatch.setattr(context, "new_cdp_session", AsyncMock(return_value=cdp), raising=False)
+    cdp.send.return_value = {}
+    await provider.sync_contexts()  # The ordinary event path could not prove this Page.
+    [tab] = await provider.list_tabs()
+    target_id = tab["targetId"]
+    cdp.send.return_value = {"targetInfo": {"targetId": "other"}}
+    with pytest.raises(PlaywrightBrowserError):
+        await provider.execute("console", {"targetId": target_id})
+    assert not provider.registry.tabs
+    cdp.send.return_value = {"targetInfo": {"targetId": session.target_id}}
+    result = await provider.execute("console", {"targetId": target_id})
+    assert result.payload["targetId"] == target_id
+    assert provider.registry.tabs[target_id].page is page
+    assert cdp.send.await_count == 3
+    assert not calls
 
 
 @pytest.mark.asyncio

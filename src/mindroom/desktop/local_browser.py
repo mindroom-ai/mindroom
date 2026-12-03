@@ -262,7 +262,7 @@ class LocalPlaywrightDesktopBrowser:
             logger.debug("desktop_browser_background_task_failed", error=str(error))
 
     async def run_dispatched[T](self, action: str, call: Awaitable[T]) -> T:
-        """Await one post-dispatch Playwright call with timeout and outcome-unknown error mapping."""
+        """Bound a provider call and classify failure using the original command's dispatch history."""
         requires_control = browser_action_requires_control(action)
         try:
             return await pc.within_seconds(self._call_timeout_seconds, call)
@@ -326,7 +326,10 @@ class LocalPlaywrightDesktopBrowser:
                 await self._connect_cdp_locked(playwright, resolved_cdp_ws)
         except BaseException as exc:
             await self._discard_session()
-            if isinstance(exc, asyncio.CancelledError | PlaywrightBrowserError | BrowserInputDeniedError):
+            if isinstance(
+                exc,
+                asyncio.CancelledError | TimeoutError | PlaywrightBrowserError | BrowserInputDeniedError,
+            ):
                 raise
             friendly = (
                 pc.friendly_playwright_browser_error_message(cast("Exception", exc), include_desktop_sandbox_hint=True)
@@ -419,26 +422,38 @@ class LocalPlaywrightDesktopBrowser:
         relay: ExtensionCDPRelay | None,
         proxy: BrowserDestinationProxy | None,
         close_agent_tabs: bool = False,
+        deadline: float | None = None,
     ) -> None:
         try:
             if relay is not None:
                 guard = BROWSER_INPUT_GUARD.get()
                 with suppress(Exception):
-                    await relay.stop(close_agent_tabs=close_agent_tabs or (guard is not None and guard.stopping()))
+                    async with asyncio.timeout_at(deadline):
+                        await relay.stop(close_agent_tabs=close_agent_tabs or (guard is not None and guard.stopping()))
         finally:
             try:
                 if playwright is not None:
                     with suppress(Exception):
-                        await playwright.stop()
+                        async with asyncio.timeout_at(deadline):
+                            await playwright.stop()
             finally:
                 if proxy is not None:
                     with suppress(Exception):
-                        await proxy.close()
+                        async with asyncio.timeout_at(deadline):
+                            await proxy.close()
 
     async def _discard_session(self) -> None:
         """Retire partial handles without sending another browser command to a stalled session."""
         _, _, playwright, proxy, relay = self._clear_live_handles()
-        await self._close_resources(playwright=playwright, relay=relay, proxy=proxy)
+
+        # Begin retiring the captured relay before the lifecycle lock can pass to another caller.
+        deadline = asyncio.get_running_loop().time() + self._call_timeout_seconds
+        task = self._spawn_background_task(
+            self._close_resources(playwright=playwright, relay=relay, proxy=proxy, deadline=deadline),
+            eager=True,
+        )
+        if (owner := asyncio.current_task()) is None or not owner.cancelling():
+            await asyncio.shield(task)
 
     def _clear_live_handles(self) -> tuple[Any, ...]:
         handles = (
@@ -748,6 +763,14 @@ class LocalPlaywrightDesktopBrowser:
         require_explicit: bool = False,
     ) -> tuple[str, pc.BrowserTabState]:
         """Resolve and verify a live Page handle immediately before dispatch; fail closed on missing/closed tabs."""
+        return await self.run_dispatched(action, self._prepare_bound_tab(target_id, action, require_explicit))
+
+    async def _prepare_bound_tab(
+        self,
+        target_id: str | None,
+        action: str,
+        require_explicit: bool,
+    ) -> tuple[str, pc.BrowserTabState]:
         if require_explicit and target_id is None:
             msg = f"targetId is required for action={action}."
             raise PlaywrightBrowserError(msg)
@@ -761,7 +784,7 @@ class LocalPlaywrightDesktopBrowser:
             raise PlaywrightBrowserError(msg)
         if self._extension is not None:
             if target_id is not None:
-                await self._extension.ensure_target_attached(target_id)
+                await self._extension.ensure_target_attached(target_id, live_pages=self._live_pages)
         else:
             await self.sync_contexts()
         try:
