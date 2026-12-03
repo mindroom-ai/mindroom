@@ -3871,11 +3871,11 @@ There is no config setting for this; the mode travels on each message.
 ```
 
 **Steer** redirects the running reply, but only from the person that reply answers; a Steer from anyone else is handled as Auto.
-The reply ends after its current tool batch, with no wrap-up notice and no summary, and its message stays in the thread as completed with its text and tool calls so far.
+If the current model request has not yet emitted text, reasoning, a ready tool call, or committed provider work, it is interrupted immediately; otherwise the reply ends after its current tool batch, with no wrap-up notice and no summary, and its message stays in the thread as completed with its text and tool calls so far.
 The steering message then gets its own new reply below it, which is answered without a participation check and told to carry on with the task, taking the message into account.
 The earlier tool calls and results reach it through normal [history](https://docs.mindroom.chat/configuration/history/), so your configured history limits apply to what it sees.
 That follow-up extends the cut-off reply's last model request, so provider prompt caching still applies.
-A Steer that arrives while the agent is writing its final text simply becomes the next turn, still carrying on the task, and a Steer while the agent is idle is an ordinary message.
+A Steer that arrives after the agent has already started emitting text, reasoning, or tool calls for its final response simply becomes the next turn, still carrying on the task, and a Steer while the agent is idle is an ordinary message.
 A Steer also releases a tool call waiting to move to the background at once; see [When a call becomes a job](https://docs.mindroom.chat/tools/agent-orchestration/#when-a-call-becomes-a-job).
 A steered reply that showed nothing, because it wrote no text and its tool calls are hidden, has its placeholder removed with no failure note.
 The exception is a steered reply resuming after a [tool approval](https://docs.mindroom.chat/tool-approval/), which ends with the usual "Tool approval continuation completed" text.
