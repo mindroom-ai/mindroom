@@ -120,6 +120,7 @@ _ADMIN = "@admin:localhost"
 _ROOM_B = "!roomB:localhost"
 _PRIVATE_ROOM = "!priv:localhost"
 _SHARED_ROOM = "!shared:localhost"
+_ADMIN_ROOM = "!admin:example.org"
 _SAMPLE_PUBLIC_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 
@@ -1272,11 +1273,11 @@ class _SeamEnv:
         return json.loads(result.failure_text)
 
     async def admin_call(self, action: str, **kwargs: Any) -> dict[str, Any]:  # noqa: ANN401
-        return await self.call(action, requester_id=_ADMIN, room_id=_SHARED_ROOM, **kwargs)
+        return await self.call(action, requester_id=_ADMIN, room_id=_ADMIN_ROOM, **kwargs)
 
     async def subscribe(
         self,
-        trigger_id: str = "sl_1",
+        trigger_id: str | None = "sl_1",
         *,
         source_id: str = "slack_private",
         kind: str = "message",
@@ -1331,6 +1332,7 @@ def _seam_env(tmp_path: Path, *, connected_users: set[str] | None = None) -> _Se
     matrix_state = MatrixState.load(runtime_paths)
     matrix_state.add_room("priv", _PRIVATE_ROOM, "#priv:localhost", "Private")
     matrix_state.add_room("shared", _SHARED_ROOM, "#shared:localhost", "Shared")
+    matrix_state.add_account("agent_research", "mindroom_research", None)
     save_matrix_state(matrix_state, runtime_paths)
 
     registry = EventSourceRegistry(lambda: config, AsyncMock(return_value=0))
@@ -1343,6 +1345,7 @@ def _seam_env(tmp_path: Path, *, connected_users: set[str] | None = None) -> _Se
     )
     room_members = {
         _PRIVATE_ROOM: [_OWNER, "@mindroom_research:localhost"],
+        _ADMIN_ROOM: [_ADMIN],
         _SHARED_ROOM: [_OWNER, _OTHER, _ADMIN, "@mindroom_research:localhost"],
     }
     return _SeamEnv(
@@ -1380,7 +1383,7 @@ async def test_triggers_tool_registered_event_source_discovery_subscribe_and_bin
     }
 
     other_list = await env.call("list", requester_id=_OTHER, room_id=_SHARED_ROOM)
-    other_sub = await env.subscribe(requester_id=_OTHER, room_id=_SHARED_ROOM, prompt="Watch")
+    other_sub = await env.subscribe(None, requester_id=_OTHER, room_id=_SHARED_ROOM, prompt="Watch")
     assert other_list["event_sources"] == []
     assert other_sub["status"] == "error"
     assert "unavailable" in other_sub["message"]
@@ -1463,7 +1466,7 @@ async def test_triggers_tool_registered_event_source_paused_test_history_and_wat
     assert "binding" not in json.dumps(active_list)
 
     env.room_members[_PRIVATE_ROOM] = [_OWNER, _OTHER, "@mindroom_research:localhost"]
-    assert (await env.call("list"))["reactive_triggers"][0]["paused_reason"] == "Room is no longer private"
+    assert (await env.call("list"))["reactive_triggers"] == []
     env.room_members[_PRIVATE_ROOM] = [_OWNER, "@mindroom_research:localhost"]
 
     dry_hit = await env.call("test", trigger_id="sl_1", sample_data={"channel_id": "C3"})
@@ -1870,11 +1873,9 @@ async def test_registered_source_history_redaction_and_per_event_checks(tmp_path
     ) == ("admin-ev-allow", "Allowed admin DM", "T_TEAM:C_ALLOWED:1700000.001", "allowable note")
     _assert_redacted(denied_row, "another person is in this room", "T_TEAM:C_SECRET", "Top secret")
 
-    # In a shared room, both firings are redacted.
-    redacted_hist = await env.admin_call("history", trigger_id="admin_priv")
-    assert redacted_hist["count"] == 2
-    for row in redacted_hist["firings"]:
-        _assert_redacted(row)
+    # The same admin in a shared room cannot even learn that the trigger exists.
+    shared_hist = await env.call("history", requester_id=_ADMIN, room_id=_SHARED_ROOM, trigger_id="admin_priv")
+    assert (shared_hist["status"], shared_hist["message"]) == ("error", "Reactive trigger not found: admin_priv")
 
 
 @pytest.mark.asyncio
@@ -2044,3 +2045,54 @@ async def test_dry_run_test_unavailable_registered_source_errors_without_yaml_fa
     assert "plugin_alerts" in res["message"]
     assert res.get("would_fire") is not True
     assert triage_mock.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_shared_room_hides_rule_after_descriptor_only_plugin_reload(tmp_path: Path) -> None:
+    """A reloaded descriptor can make an existing public rule private without changing its saved spec."""
+    env = _seam_env(tmp_path)
+    source_id = "example_alerts"
+
+    async def shared_call(action: str, **kwargs: Any) -> dict[str, Any]:  # noqa: ANN401
+        return await env.call(action, room_id=_SHARED_ROOM, **kwargs)
+
+    args = {"source_id": source_id, "kind": "alert", "prompt": "Watch"}
+    invalid_requests = ({"prompt": "x" * 4_001}, {"new_thread": True, "target_thread_id": "$example"})
+    unavailable = {"status": "error", "tool": "triggers", "message": f"Event source {source_id!r} is unavailable."}
+    for overrides in invalid_requests:
+        assert await shared_call("subscribe_event", **(args | overrides)) == unavailable
+
+    source = FakeEventSource(source_id, allowed_kinds=("alert",))
+    env.registry.register(source, owner_plugin="example")
+    created = await shared_call("subscribe_event", **args)
+    assert created["status"] == "ok", created
+    trigger_id = created["trigger"]["trigger_id"]
+    assert [row["trigger_id"] for row in (await shared_call("list"))["reactive_triggers"]] == [trigger_id]
+    with patch.object(source, "describe_for_user", wraps=source.describe_for_user) as describe:
+        updated = await shared_call("update", trigger_id=trigger_id, match={"label": "example"})
+        assert updated["status"] == "ok", updated
+        describe.assert_awaited_once()
+    before = env.store.get_trigger(trigger_id)
+    assert before is not None
+    assert isinstance(before.source, ExternalEventSourceSpec)
+    assert not before.source.private_room_only
+
+    private = FakeEventSource(source_id, allowed_kinds=("alert",), descriptor_private_room_only=True)
+    env.registry.register(private, owner_plugin="example")
+    assert (await shared_call("list"))["reactive_triggers"] == []
+    for overrides in ({}, *invalid_requests):
+        assert await shared_call("subscribe_event", **(args | overrides)) == unavailable
+    for action, kwargs in (
+        ("history", {}),
+        ("test", {}),
+        ("update", {"match": {"label": "example"}}),
+        ("set_enabled", {"enabled": False}),
+        ("delete", {}),
+        ("rotate_key", {"public_key": "unused"}),
+    ):
+        absent = await shared_call(action, trigger_id="absent", **kwargs)
+        denied = await shared_call(action, trigger_id=trigger_id, **kwargs)
+        assert absent["status"] == "error"
+        assert denied == {**absent, "message": absent["message"].replace("absent", trigger_id)}
+    assert private.match_calls == private.delivery_contexts == []
+    assert env.store.get_trigger(trigger_id) == before

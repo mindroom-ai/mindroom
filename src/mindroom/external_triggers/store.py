@@ -30,6 +30,7 @@ from mindroom.requester_identity import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -453,11 +454,19 @@ class ExternalTriggerStore:
         heartbeat_interval_seconds: int | None,
         actor_user_id: str,
         config: Config,
+        authorize: Callable[[ExternalTriggerRecord], None] | None = None,
     ) -> ExternalTriggerRecord:
         """Set or clear a heartbeat interval as the trigger owner."""
         with advisory_file_lock(self._lock_path):
             records = self._read_records()
-            record = self._require_owned_record(records, trigger_id, actor_user_id, config, allow_admin=False)
+            record = self._require_owned_record(
+                records,
+                trigger_id,
+                actor_user_id,
+                config,
+                allow_admin=False,
+                authorize=authorize,
+            )
             if record.delivery_mode != "reusable":
                 msg = "Heartbeat monitoring is only supported for reusable triggers."
                 raise ExternalTriggerStoreError(msg)
@@ -479,11 +488,12 @@ class ExternalTriggerStore:
         enabled: bool,
         actor_user_id: str,
         config: Config,
+        authorize: Callable[[ExternalTriggerRecord], None] | None = None,
     ) -> ExternalTriggerRecord:
         """Enable or disable one trigger record."""
         with advisory_file_lock(self._lock_path):
             records = self._read_records()
-            record = self._require_owned_record(records, trigger_id, actor_user_id, config)
+            record = self._require_owned_record(records, trigger_id, actor_user_id, config, authorize=authorize)
             updated = _validate_record_update(
                 record,
                 enabled=enabled,
@@ -503,12 +513,13 @@ class ExternalTriggerStore:
         key_id: str,
         actor_user_id: str,
         config: Config,
+        authorize: Callable[[ExternalTriggerRecord], None] | None = None,
     ) -> ExternalTriggerRecord:
         """Rotate one trigger public key and advance the replay scope."""
         normalized_public_key, public_key_bytes = _normalize_public_key(public_key)
         with advisory_file_lock(self._lock_path):
             records = self._read_records()
-            record = self._require_owned_record(records, trigger_id, actor_user_id, config)
+            record = self._require_owned_record(records, trigger_id, actor_user_id, config, authorize=authorize)
             # A new key signs deliveries that run as the trigger's owner, which administrators may not do here.
             actor = resolve_human_requester_alias(actor_user_id, config, self._runtime_paths)
             owner = resolve_human_requester_alias(record.owner_user_id, config, self._runtime_paths)
@@ -533,11 +544,18 @@ class ExternalTriggerStore:
             self._write_records(records)
             return updated
 
-    def delete_record(self, trigger_id: str, *, actor_user_id: str, config: Config) -> None:
+    def delete_record(
+        self,
+        trigger_id: str,
+        *,
+        actor_user_id: str,
+        config: Config,
+        authorize: Callable[[ExternalTriggerRecord], None] | None = None,
+    ) -> None:
         """Delete one trigger record."""
         with advisory_file_lock(self._lock_path):
             records = self._read_records()
-            self._require_owned_record(records, trigger_id, actor_user_id, config)
+            self._require_owned_record(records, trigger_id, actor_user_id, config, authorize=authorize)
             records.triggers.pop(trigger_id)
             self._write_records(records)
 
@@ -662,11 +680,14 @@ class ExternalTriggerStore:
         config: Config,
         *,
         allow_admin: bool = True,
+        authorize: Callable[[ExternalTriggerRecord], None] | None = None,
     ) -> ExternalTriggerRecord:
         record = records.triggers.get(trigger_id)
         if record is None or _is_expired_single_use(record):
             msg = f"external trigger not found: {trigger_id}"
             raise ExternalTriggerStoreError(msg)
+        if authorize is not None:
+            authorize(record)
         actor_ids = equivalent_requester_ids(actor_user_id, config, self._runtime_paths)
         if record.owner_user_id in actor_ids or (
             allow_admin and is_external_trigger_administrator(config, self._runtime_paths, actor_user_id)

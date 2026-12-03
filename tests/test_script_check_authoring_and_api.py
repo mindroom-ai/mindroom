@@ -558,7 +558,7 @@ async def test_metadata_only_update_list_redaction_history_and_test(tmp_path: Pa
     assert "tok-1" not in json.dumps(owner_list)
     assert "def check" not in json.dumps(owner_list)
 
-    admin_ctx = replace(ctx, requester_id=_OTHER)
+    admin_ctx, _ = _make_ctx(tmp_path, requester_id=_OTHER, joined_users=(_OTHER,))
     admin_list = await _call(tool, admin_ctx, action="list")
     admin_hist = await _call(tool, admin_ctx, action="history", trigger_id="sc_u")
     assert "health" not in admin_list["reactive_triggers"][0]
@@ -1251,3 +1251,14 @@ async def test_monty_authoring_probe_reports_module_load_timeout() -> None:
     pytest.importorskip("pydantic_monty")
     with pytest.raises(MontyScriptCheckError, match="exceeded its time limit during module load"):
         await _probe_monty_script_check_source("while True: pass\n" + _SRC, timeout_seconds=1)
+
+
+@pytest.mark.asyncio
+async def test_shared_room_can_author_a_local_script_check(tmp_path: Path) -> None:
+    """A shared multi-user room can watch a check written for its own agent and room."""
+    context, _ = _make_ctx(tmp_path, joined_users=(_OWNER, _OTHER))
+    created = await _call(TriggersTools(), context, action="watch_script", prompt="Watch", source=_SRC)
+    assert created["status"] == "ok", created
+    trigger = created["trigger"]
+    assert trigger["source"]["room_id"] == trigger["target"]["room_id"] == context.room_id
+    assert trigger["source"]["agent"] == trigger["target"]["agent"] == context.agent_name

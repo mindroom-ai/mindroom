@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
+import nio
 import pytest
 
 from mindroom.agent_loop.build import AgentBuild, AgentSurface, prompt_for_turn
@@ -168,11 +169,18 @@ def _runtime_context(
     orchestrator: object | None = None,
 ) -> ToolRuntimeContext:
     """Build the real typed call context expected by production code."""
+    client = MagicMock()
+    client.room_get_state = AsyncMock(
+        return_value=nio.RoomGetStateResponse(
+            events=[{"type": "m.room.member", "state_key": REQUESTER, "content": {"membership": "join"}}],
+            room_id=target.room_id,
+        ),
+    )
     return make_test_tool_runtime_context(
         agent_name=AGENT,
         target=target,
         requester_id=REQUESTER,
-        client=MagicMock(),
+        client=client,
         config=config,
         runtime_paths=runtime_paths,  # type: ignore[arg-type]
         relations=make_relation_lookup(),
