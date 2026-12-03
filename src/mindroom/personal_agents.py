@@ -402,7 +402,7 @@ def _apply_tool_delta(
             if source := next((tool for tool in remaining if name in config.expand_tool_names([tool])), None):
                 msg = f"{name} is brought in by {source}; remove {source} instead"
                 raise _GeneratedAgentError(msg)
-        msg = f"Tools not present: {', '.join(missing)}; current: {', '.join(current)}"
+        msg = f"Tools not present: {', '.join(missing)}; current: {', '.join(current) or '(none)'}"
         raise _GeneratedAgentError(msg)
     _refuse_tools(added, allowed)
     tools = [*remaining, *added]

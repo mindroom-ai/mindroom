@@ -8898,7 +8898,7 @@ It calls `agent_settings` to read its current values and the tool names it may c
   After a tool delta, the owner controls the list: use `add_tools` to pick up tools the template or creator adds later, or `tools: null` to restore the base list.
   Use toolkit names such as `calculator`, never function names, and choose additions from the `allowed_tools` returned by `agent_settings`.
   The update rejects adding a tool already present, removing one that is absent, or doing both to the same tool.
-  After an “already present” or “not present” error, call `agent_settings` again.
+  After an `already present` or `not present` error, call `agent_settings` again.
   An added tool keeps its settings from the template or creator, as do tools it brings along.
   To remove a tool like `attachments`, also remove any tool that brings it along, such as `matrix_message`.
 - `null` restores the base value for a field, including `tools: null` to restore the template's or creator's tool list instead of applying a delta.
@@ -8980,8 +8980,8 @@ The 5, 10, and 30 minute options on a card are never offered for these calls, bu
 A created agent is built again from its creator at every config load, so changing the creator changes its agents.
 
 - A tool removed from the creator leaves the created agents that chose it, and the load logs `generated_agent_tool_dropped`.
-  A tool change rewrites the saved list, dropping names no longer offered or saved under an old alias so they do not come back if the template or creator offers them again.
   The choice stays stored, so the tool returns if the creator gets it back.
+  But a tool change rewrites the saved list, dropping names no longer offered or saved under an old alias so they do not come back if the template or creator offers them again.
 - Lowering `created_agents_per_owner` keeps each person's oldest agents up to the new cap and stops the rest with `created_agent_skipped` and `reason=over_cap`.
   Setting it to 0 stops them all and removes the `create` action from `agent_manager_write`.
 - Removing the creator stops its agents with `reason=creator_missing`.

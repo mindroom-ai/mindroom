@@ -757,6 +757,8 @@ def test_tool_deltas_compose_without_reloading_and_null_restores_base(tmp_path: 
     config = _load(tmp_path, data, created=[_created(edits=GeneratedAgentEdits(tools=[]))])
     paths = test_runtime_paths(tmp_path)
 
+    with pytest.raises(_GeneratedAgentError, match=r"Tools not present: shell; current: \(none\)$"):
+        _update(config, paths, {"remove_tools": ["shell"]})
     _update(config, paths, {"add_tools": ["file"]})
     _update(config, paths, {"add_tools": ["shell"]})
     settings = generated_agent_settings(config, paths, "creator_research", requester_id=OWNER)
