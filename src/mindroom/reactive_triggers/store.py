@@ -206,6 +206,9 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS tag_removal_receipts (
         state_event_id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL,
+        thread_root_id TEXT NOT NULL,
+        tag TEXT NOT NULL,
         denied_capabilities_json TEXT NOT NULL,
         created_at REAL NOT NULL
     )
@@ -1593,6 +1596,9 @@ class ReactiveTriggerStore:
     def record_tag_removal(
         self,
         state_event_id: str,
+        room_id: str,
+        thread_root_id: str,
+        tag: str,
         denied_capabilities: tuple[str, ...],
         *,
         now: float | None = None,
@@ -1600,8 +1606,19 @@ class ReactiveTriggerStore:
         """Persist the denials for one accepted empty tag tombstone, including an unrestricted receipt."""
         with self._write_transaction() as conn:
             conn.execute(
-                "INSERT INTO tag_removal_receipts VALUES (?, ?, ?) ON CONFLICT(state_event_id) DO NOTHING",
-                (state_event_id, json.dumps(denied_capabilities), time.time() if now is None else now),
+                """
+                INSERT INTO tag_removal_receipts (
+                    state_event_id, room_id, thread_root_id, tag, denied_capabilities_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(state_event_id) DO NOTHING
+                """,
+                (
+                    state_event_id,
+                    room_id,
+                    thread_root_id,
+                    tag,
+                    json.dumps(denied_capabilities),
+                    time.time() if now is None else now,
+                ),
             )
 
     def get_tag_removal_denials(self, state_event_id: str) -> tuple[str, ...] | None:
@@ -1640,7 +1657,23 @@ class ReactiveTriggerStore:
                 (*_FINISHED_FIRING_STATUSES, cutoff),
             )
             conn.execute("DELETE FROM trigger_thread_keys WHERE updated_at < ?", (thread_key_cutoff,))
-            conn.execute("DELETE FROM tag_removal_receipts WHERE created_at < ?", (cutoff,))
+            # An offline or paused watcher may not have reconciled the removal yet.
+            conn.execute(
+                """
+                DELETE FROM tag_removal_receipts AS receipt
+                WHERE receipt.created_at < ?
+                  AND NOT EXISTS (
+                    SELECT 1 FROM reactive_triggers AS rule
+                    JOIN thread_checkpoints AS checkpoint ON checkpoint.trigger_id = rule.trigger_id
+                    WHERE rule.source_type = 'thread_tag'
+                      AND rule.source_room_id = receipt.room_id
+                      AND json_extract(rule.spec_json, '$.source.thread_id') = receipt.thread_root_id
+                      AND lower(json_extract(rule.spec_json, '$.source.tag')) = receipt.tag
+                      AND checkpoint.tag_present = 1
+                )
+                """,
+                (cutoff,),
+            )
             conn.execute(
                 "DELETE FROM trigger_health_notices WHERE trigger_id IN ("
                 "SELECT trigger_id FROM reactive_triggers WHERE expires_at IS NOT NULL AND expires_at <= ?)",

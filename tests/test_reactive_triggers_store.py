@@ -456,8 +456,8 @@ def test_store_migrates_v6_receipts_without_rewriting_triggers(tmp_path: Path) -
 
     upgraded = ReactiveTriggerStore(paths)
     assert upgraded.get_trigger(rule.trigger_id) == rule
-    upgraded.record_tag_removal("$unrestricted", ())
-    upgraded.record_tag_removal("$restricted", ("slack:write",))
+    upgraded.record_tag_removal("$unrestricted", _ROOM_A, "$root", "resolved", ())
+    upgraded.record_tag_removal("$restricted", _ROOM_A, "$root", "resolved", ("slack:write",))
     with closing(sqlite3.connect(upgraded.db_path)) as conn:
         assert conn.execute("SELECT version FROM schema_version").fetchone() == (7,)
         assert "idx_tag_removal_receipts_created" in {
@@ -844,8 +844,8 @@ def test_prune_old_firings_only_deletes_old_finished_rows(tmp_path: Path) -> Non
         )
         conn.commit()
 
-    store.record_tag_removal("$old_removal", ("automation:write",), now=100.0)
-    store.record_tag_removal("$recent_removal", (), now=9900.0)
+    store.record_tag_removal("$old_removal", _ROOM_A, "$root", "resolved", ("automation:write",), now=100.0)
+    store.record_tag_removal("$recent_removal", _ROOM_A, "$root", "resolved", (), now=9900.0)
     pruned = store.prune_old_firings(retention_seconds=1000.0, now=10000.0)
     assert pruned == 4
 
@@ -855,6 +855,33 @@ def test_prune_old_firings_only_deletes_old_finished_rows(tmp_path: Path) -> Non
     assert remaining == {"$old_pending", "$old_claimed", "$recent_delivered"}
     assert store.get_tag_removal_denials("$old_removal") is None
     assert store.get_tag_removal_denials("$recent_removal") == ()
+
+
+def test_prune_preserves_tag_removal_receipts_until_checkpoint_reconciles(tmp_path: Path) -> None:
+    """A paused watcher retains its old removal receipt, but not receipts for unrelated tags."""
+    paths = _runtime_paths(tmp_path)
+    store = ReactiveTriggerStore(paths)
+    watcher = _make_record(
+        trigger_id="paused_watcher",
+        source=ThreadTagSourceSpec(room_id=_ROOM_A, thread_id="$root", tag="Resolved", transition="removed"),
+        enabled=False,
+    )
+    store.create_trigger(
+        watcher,
+        initial_checkpoint=ThreadCheckpoint(tag_present=True, state_event_id="$resolved", updated_at=50.0),
+    )
+    denials = ("automation:write",)
+    store.record_tag_removal("$removed", _ROOM_A, "$root", "resolved", denials, now=100.0)
+    store.record_tag_removal("$other_tag", _ROOM_A, "$root", "snoozed", (), now=100.0)
+
+    restarted = ReactiveTriggerStore(paths)
+    restarted.prune_old_firings(retention_seconds=1000.0, now=10000.0)
+    assert restarted.get_tag_removal_denials("$removed") == denials
+    assert restarted.get_tag_removal_denials("$other_tag") is None
+
+    restarted.update_thread_checkpoint_and_enqueue(watcher.trigger_id, tag_present=False, state_event_id="$removed")
+    restarted.prune_old_firings(retention_seconds=1000.0, now=10000.0)
+    assert restarted.get_tag_removal_denials("$removed") is None
 
 
 def test_firing_state_transition_guards(tmp_path: Path) -> None:

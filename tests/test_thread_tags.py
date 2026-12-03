@@ -341,14 +341,14 @@ async def test_set_thread_tag_writes_state_and_returns_state() -> None:
     assert state.tags["resolved"].note == "Fixed in abc123"
     assert TURN_RESTRICTIONS_KEY not in state.tags["resolved"].model_dump()
 
-    receipts: list[str] = []
+    receipts: list[tuple[str, str, str]] = []
 
-    async def receipt(event_id: str) -> None:
-        receipts.append(event_id)
+    async def receipt(event_id: str, thread_root_id: str, tag: str) -> None:
+        receipts.append((event_id, thread_root_id, tag))
 
-    await remove_thread_tag(client, state.room_id, state.thread_root_id, "resolved", on_removed=receipt)
+    await remove_thread_tag(client, state.room_id, state.thread_root_id, "Resolved", on_removed=receipt)
     assert client.room_put_state.await_args.kwargs["content"] == {}
-    assert receipts == ["$state"]
+    assert receipts == [("$state", state.thread_root_id, "resolved")]
 
 
 @pytest.mark.asyncio

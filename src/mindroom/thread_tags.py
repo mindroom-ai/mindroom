@@ -74,7 +74,7 @@ __all__ = [
 ]
 
 type _ThreadTagMutationKey = tuple[str, str]
-type TagRemovalCallback = Callable[[str], Awaitable[None]]
+type TagRemovalCallback = Callable[[str, str, str], Awaitable[None]]  # event ID, normalized thread root, normalized tag
 
 _thread_tag_mutation_locks: WeakValueDictionary[_ThreadTagMutationKey, asyncio.Lock] = WeakValueDictionary()
 
@@ -86,7 +86,7 @@ class TagRemovalTracker(Protocol):
         self,
         room_id: str,
         restrictions: TurnRestrictions,
-    ) -> AbstractAsyncContextManager[TagRemovalCallback]:
+    ) -> AbstractAsyncContextManager[TagRemovalCallback | None]:
         """Hold observation until the write and receipt have finished."""
         ...
 
@@ -600,7 +600,7 @@ async def _put_thread_tag_state(
     )
     if isinstance(response, nio.RoomPutStateResponse):
         if record is None and on_removed is not None and response.event_id:
-            await on_removed(response.event_id)
+            await on_removed(response.event_id, thread_root_id, tag)
         return
 
     msg = f"{error_prefix} for {thread_root_id} tag {tag!r} in {room_id}: {response}"

@@ -37,24 +37,12 @@ logger = get_logger(__name__)
 _MAX_SEEN_EVENTS = 2048
 type _ThreadKey = tuple[str, str]
 type _JoinedBot = tuple[AgentBot, nio.AsyncClient]
-
-
-@dataclass(frozen=True, slots=True)
-class _ReplyBatch:
-    newest_ts: int
-    turn_restrictions: TurnRestrictions
-
-    def combine(self, other: _ReplyBatch) -> _ReplyBatch:
-        """Keep every reply's denials; the newest timestamp alone determines whether to clear."""
-        return _ReplyBatch(
-            max(self.newest_ts, other.newest_ts),
-            TurnRestrictions.combine((self.turn_restrictions, other.turn_restrictions)),
-        )
+type _ReplyBatch = dict[TurnRestrictions, int]
 
 
 @dataclass
 class ThreadAutoReopenCoordinator:
-    """Clear a thread's ``resolved`` tag when a newer qualifying thread reply arrives."""
+    """Clear a thread's ``resolved`` tag when a qualifying reply is at least as recent."""
 
     name = "thread_auto_reopen"
     runtime_paths: RuntimePaths
@@ -105,9 +93,8 @@ class ThreadAutoReopenCoordinator:
             else UNRESTRICTED
         )
         key = (room_id, root)
-        batch = _ReplyBatch(origin_server_ts, restrictions)
-        previous = self._pending_replies.get(key)
-        self._pending_replies[key] = batch if previous is None else previous.combine(batch)
+        pending = self._pending_replies.setdefault(key, {})
+        pending[restrictions] = max(origin_server_ts, pending.get(restrictions, origin_server_ts))
         if (existing := self._in_flight.get(key)) is not None and not existing.done():
             return
         self._in_flight[key] = asyncio.create_task(self._process_thread(key), name=f"thread_auto_reopen:{room_id}")
@@ -119,8 +106,6 @@ class ThreadAutoReopenCoordinator:
                 for delay in (0.0, *self.retry_delays):
                     if delay > 0:
                         await asyncio.sleep(delay)
-                        if (pending := self._pending_replies.pop(key, None)) is not None:
-                            batch = batch.combine(pending)
                     if self._stopped or await self._attempt_reopen(key, batch, log):
                         break
                 else:
@@ -130,7 +115,7 @@ class ThreadAutoReopenCoordinator:
                 del self._in_flight[key]
 
     async def _attempt_reopen(self, key: _ThreadKey, batch: _ReplyBatch, log: structlog.stdlib.BoundLogger) -> bool:
-        """Check ``resolved`` via one GET and clear if older than the newest reply; return False to retry."""
+        """Clear ``resolved`` using denials only from replies at or after the resolution; return False to retry."""
         room_id, root = key
         joined = self._joined_bots(room_id)
         if not joined:
@@ -141,13 +126,17 @@ class ThreadAutoReopenCoordinator:
         except Exception as exc:
             log.warning("thread_auto_reopen_read_failed", agent=reader_bot.agent_name, error=str(exc))
             return False
-        # Replies that landed while the state read was pending also informed the removal decision.
-        if (pending := self._pending_replies.get(key)) is not None:
-            batch = batch.combine(pending)
+        # Include replies received during the state read or between attempts, without dropping earlier denials on retry.
+        for restrictions, reply_ts in self._pending_replies.pop(key, {}).items():
+            batch[restrictions] = max(reply_ts, batch.get(restrictions, reply_ts))
         record = None if content is None else parse_thread_tag_record(RESOLVED_THREAD_TAG, content)
-        if record is None or batch.newest_ts <= int(record.set_at.timestamp() * 1000):
+        if record is None:
             return True
-        return await self._clear_resolved(joined, key, record, batch.turn_restrictions, log)
+        resolved_at_ms = int(record.set_at.timestamp() * 1000)
+        qualifying = [restrictions for restrictions, reply_ts in batch.items() if reply_ts >= resolved_at_ms]
+        if not qualifying:
+            return True
+        return await self._clear_resolved(joined, key, record, TurnRestrictions.combine(qualifying), log)
 
     async def _clear_resolved(
         self,

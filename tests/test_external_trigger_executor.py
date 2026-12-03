@@ -433,7 +433,9 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
     async def track_removal(room_id: str, turn_restrictions: TurnRestrictions) -> AsyncIterator[TagRemovalCallback]:
         assert room_id == "!fixed:localhost"
 
-        async def record(event_id: str) -> None:
+        async def record(event_id: str, thread_root_id: str, tag: str) -> None:
+            assert thread_root_id in {"$thread-root", "$first-root"}
+            assert tag == "resolved"
             receipts[event_id] = tuple(sorted(turn_restrictions.denied))
 
         yield record
@@ -451,7 +453,7 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
     ) -> bool:
         assert (reopen_client, room_id, requester_user_id) == (client, "!fixed:localhost", "@owner:localhost")
         assert on_removed is not None
-        await on_removed("$removal")
+        await on_removed("$removal", thread_root_id, "resolved")
         events_order.append(f"reopen:{thread_root_id}")
         return True
 

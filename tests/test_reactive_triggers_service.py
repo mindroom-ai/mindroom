@@ -664,24 +664,27 @@ async def test_watch_thread_relay_keeps_authenticated_denials(
         del source["sender"]
     if present:
         source["content"][TURN_RESTRICTIONS_KEY] = restrictions.to_dict()
-    else:
-        assert source["content"] == {}
 
     if mode == "live" and not present and authorship == "managed":
         async with service.track_tag_removal(_ROOM_A, restrictions) as on_removed:
             observing = asyncio.create_task(service.observe_state_event(_ROOM_A, source))
             await asyncio.sleep(0)
             assert not observing.done()
-            await on_removed("$changed")
+            assert on_removed is not None
+            await on_removed("$changed", _THREAD_A, "resolved")
         await observing
     elif mode == "live":
         await service.observe_state_event(_ROOM_A, source)
     else:
         if not present and authorship in {"managed", "retired"}:
-            receipt = restrictions if authorship == "retired" else TurnRestrictions()
-            async with service.track_tag_removal(_ROOM_A, receipt) as on_removed:
-                await on_removed("$changed")
-            # Only the committed receipt can convey denials after both the runtime and store are reopened.
+            async with service.track_tag_removal(
+                _ROOM_A,
+                restrictions if authorship == "retired" else TurnRestrictions(),
+            ) as on_removed:
+                assert on_removed is not None
+                await on_removed("$changed", _THREAD_A, "resolved")
+            # Even after the normal retention window, the pending checkpoint keeps the durable receipt.
+            store.prune_old_firings(now=time.time() + 31 * 86400)
             service = ReactiveTriggerService(
                 runtime_paths=runtime_paths,
                 config_provider=lambda: config,

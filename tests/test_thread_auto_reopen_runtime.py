@@ -168,7 +168,8 @@ class _TagRemovalReceipts:
         room_id: str,
         restrictions: TurnRestrictions,
     ) -> AsyncIterator[TagRemovalCallback]:
-        async def record(event_id: str) -> None:
+        async def record(event_id: str, thread_root_id: str, tag: str) -> None:
+            assert (thread_root_id, tag) == (ROOT, "resolved")
             self.receipts.append((room_id, event_id, restrictions))
             self.recorded.set()
 
@@ -219,7 +220,7 @@ async def _settle() -> None:
 
 @pytest.mark.asyncio
 async def test_open_resolved_older_equal_and_sibling_tags(tmp_path: Path) -> None:
-    """Open threads do 1 GET / 0 writes; older/equal replies stay resolved; newer clears resolved preserving siblings."""
+    """Open threads do 1 GET / 0 writes; older replies stay resolved; equal timestamps qualify."""
     state = _FakeRoomState()
     bot = _bot(state, ROOM, name="code")
     coord = _coord(tmp_path, {"code": bot})
@@ -232,12 +233,11 @@ async def test_open_resolved_older_equal_and_sibling_tags(tmp_path: Path) -> Non
 
     resolved_key, blocked_key = state.set_tag(ROOT), state.set_tag(ROOT, "blocked")
     coord.observe_timeline_event(ROOM, _reply(ROOT, 999, event_id="$r-old"))
-    coord.observe_timeline_event(ROOM, _reply(ROOT, 1_000, event_id="$r-eq"))
     await _settle()
     assert state.tags[resolved_key] != {}
     assert bot.client.room_put_state.await_count == 0
 
-    coord.observe_timeline_event(ROOM, _reply(ROOT, 1_001, event_id="$r-new"))
+    coord.observe_timeline_event(ROOM, _reply(ROOT, 1_000, event_id="$r-eq"))
     await _settle()
     assert state.tags[resolved_key] == {}
     assert state.tags[blocked_key]["set_by"] == HUMAN
@@ -261,6 +261,30 @@ async def test_auto_reopen_receipts_only_derived_managed_denials(tmp_path: Path,
 
     assert state.tags[resolved_key] == {}
     assert receipts.receipts == [(ROOM, "$put", restrictions.derived() if managed else UNRESTRICTED)]
+
+
+@pytest.mark.asyncio
+async def test_auto_reopen_ignores_denials_from_replies_before_resolution(tmp_path: Path) -> None:
+    """Only replies that actually qualify to reopen contribute denials to the receipt."""
+    state = _FakeRoomState()
+    resolved_key = state.set_tag(ROOT)
+    receipts = _TagRemovalReceipts()
+    coord = _coord(tmp_path, {"code": _bot(state, ROOM)}, reactive_triggers=receipts)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    coord.observe_timeline_event(
+        ROOM,
+        _reply(
+            ts=999,
+            event_id="$old",
+            sender="@mindroom_code:localhost",
+            extra=turn_restrictions_extra_content(restrictions),
+        ),
+    )
+    coord.observe_timeline_event(ROOM, _reply(ts=1_001, event_id="$new", sender=HUMAN))
+    await _settle()
+
+    assert state.tags[resolved_key] == {}
+    assert receipts.receipts == [(ROOM, "$put", UNRESTRICTED)]
 
 
 @pytest.mark.asyncio
