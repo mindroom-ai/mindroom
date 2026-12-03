@@ -382,28 +382,34 @@ def _safe_failed_batch_progress(result: Mapping[str, object]) -> dict[str, objec
     return {"completedSteps": completed, "totalSteps": total, "failedStep": step}
 
 
-def _desktop_browser_failure(result: Mapping[str, object], *, is_act_batch: bool) -> ToolOutcome | None:
+def _desktop_browser_failure(result: Mapping[str, object], *, is_act_batch: bool, wire_ok: bool) -> ToolOutcome | None:
     """Translate execution failures without exposing driver diagnostics or implying safe replay."""
     outcome = result.get("action_outcome")
-    if outcome != "unknown" and not (is_act_batch and result.get("status") == "error"):
+    if outcome != "unknown" and not (is_act_batch and (not wire_ok or result.get("status") == "error")):
         return None
     progress = _safe_failed_batch_progress(result)
-    if outcome == "not_sent" and progress.get("completedSteps") != 0:
+    interrupted = is_act_batch and result.get("interrupted_by_user") is True
+    if outcome == "not_sent" and progress.get("completedSteps", 0 if interrupted else None) != 0:
         outcome = None
     warning = BROWSER_OUTCOME_UNKNOWN_WARNING
     if is_act_batch:
         detail = (
-            "The failed batch step's requested input was not sent."
+            "The helper reports that requested input was not sent."
             if outcome == "not_sent"
             else "The batch outcome is unknown; actions may already have taken effect."
             if outcome == "unknown"
-            else "The desktop browser batch stopped at a failed step; actions may already have taken effect."
+            else "The desktop browser batch failed; actions may already have taken effect."
+            if outcome == "partial" or progress
+            else "The desktop browser batch failed. Check desktop access and browser status."
         )
         warning = (
             "Do not retry the batch automatically. Read a desktop snapshot(diff=False) with the original targetId. "
             f"If omitted or uncertain, list tabs or stop. The new read shows later state, not failure-time evidence. {detail}"
         )
-    payload = {"action_outcome": outcome} if outcome in ("not_sent", "partial", "unknown") else {}
+    payload: dict[str, object] = {"action_outcome": outcome} if outcome in ("not_sent", "partial", "unknown") else {}
+    if interrupted:
+        payload.update({flag: True for flag in ("interrupted_by_user", "requires_requery") if result.get(flag) is True})
+        warning = f"Interrupted by Esc. {warning}"
     return ToolOutcome(
         content=json.dumps({**payload, "warning": warning, **progress}),
         is_error=True,
@@ -1555,7 +1561,8 @@ class BrowserTools(Toolkit):
             parameters={"browser_action": action, "browser_parameters": parameters},
         )
         response = await router.request(target, command, timeout_seconds=self._timeout_seconds)
-        if not response.ok:
+        is_act_batch = action == "act" and request is not None and _clean_str(request.get("kind")) == "batch"
+        if not response.ok and not is_act_batch:
             error_message = response.error or "Desktop Playwright browser request failed."
             if response.result.get("interrupted_by_user") is True:
                 return ToolOutcome(
@@ -1564,8 +1571,9 @@ class BrowserTools(Toolkit):
                     counts_as_tool_failure=False,
                 )
             raise ValueError(error_message)
-        is_act_batch = action == "act" and request is not None and _clean_str(request.get("kind")) == "batch"
-        if (failure := _desktop_browser_failure(response.result, is_act_batch=is_act_batch)) is not None:
+        if (
+            failure := _desktop_browser_failure(response.result, is_act_batch=is_act_batch, wire_ok=response.ok)
+        ) is not None:
             return failure
         result_payload = dict(response.result)
         if response.screenshot is None:

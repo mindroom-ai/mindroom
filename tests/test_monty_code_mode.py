@@ -1447,9 +1447,21 @@ async def _matrix_runtime(tmp_path: Path, config: Config, agent_name: str) -> To
 @pytest.mark.usefixtures("monty")
 @pytest.mark.parametrize(
     "case",
-    ["escape", "unknown", "progress", "private-kind", "bool-count", "out-of-range", "partial", "dry", "legacy"],
+    [
+        "escape",
+        "unknown",
+        "progress",
+        "private-kind",
+        "bool-count",
+        "out-of-range",
+        "partial",
+        "dry",
+        "legacy",
+        "opaque-wire",
+        "batch-escape",
+    ],
 )
-async def test_batch_marks_unsuccessful_desktop_browser_call_failed(
+async def test_batch_marks_unsuccessful_desktop_browser_call_failed(  # noqa: PLR0915 - shared receipt fixtures
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     case: str,
@@ -1465,16 +1477,25 @@ async def test_batch_marks_unsuccessful_desktop_browser_call_failed(
         device_id="DESKTOP",
         device_ed25519="fixture-fingerprint",
     )
-    wire_ok = case != "escape"
+    wire_ok = case not in {"escape", "opaque-wire", "batch-escape"}
     is_batch = case not in {"escape", "unknown"}
-    outcome = {"partial": "partial", "dry": "not_sent", "legacy": None}.get(case, "unknown")
+    outcome = {
+        "partial": "partial",
+        "dry": "not_sent",
+        "legacy": None,
+        "opaque-wire": None,
+        "batch-escape": "not_sent",
+    }.get(
+        case,
+        "unknown",
+    )
     completed = 0 if case in {"dry", "legacy"} else 1
     result_payload: dict[str, object] = {"warning": "Driver detail: private fixture."}
     if outcome is not None:
         result_payload["action_outcome"] = outcome
     if outcome != "unknown":
         result_payload.update(status="error", error="private fixture")
-    if is_batch:
+    if is_batch and wire_ok:
         result_payload.update(
             kind="batch",
             targetId="helper-private-id",
@@ -1488,14 +1509,15 @@ async def test_batch_marks_unsuccessful_desktop_browser_call_failed(
             steps=[{"value": "private fixture"}],
             snapshot="private fixture",
         )
+    if case in {"escape", "batch-escape"}:
+        result_payload = {"interrupted_by_user": True, "requires_requery": True, "action_outcome": "not_sent"}
+        result_payload.update({"targetId": "helper-private-id"} if is_batch else {})
     reply = DesktopResponse(
         "request",
         "session",
         wire_ok,
-        error=None if wire_ok else "Interrupted by Esc.",
-        result=result_payload
-        if wire_ok
-        else {"interrupted_by_user": True, "requires_requery": True, "action_outcome": "not_sent"},
+        error=None if wire_ok else "Interrupted by Esc." if case == "escape" else "private fixture: helper-private-id",
+        result=result_payload,
     )
     status = DesktopResponse("status", "session", True, result={"stable_targeting": True})
     request = AsyncMock(side_effect=[status, reply] if is_batch else [reply])
@@ -1517,7 +1539,7 @@ async def test_batch_marks_unsuccessful_desktop_browser_call_failed(
             adapt_toolkit(browser, key="browser"),
         )
     assert "Result: False" in result, result
-    if wire_ok:
+    if wire_ok or is_batch:
         if outcome is None:
             assert "action_outcome" not in result
         else:
@@ -1532,6 +1554,10 @@ async def test_batch_marks_unsuccessful_desktop_browser_call_failed(
             )
         ), result
         assert not any(private in result for private in ("private fixture", "helper-private-id"))
+        assert all(flag in result for flag in ('"interrupted_by_user": true', '"requires_requery": true')) is (
+            case == "batch-escape"
+        )
+        assert ("Check desktop access and browser status" in result) is (case == "opaque-wire")
         if case == "dry":
             assert "requested input was not sent" in result
         if case in {"partial", "legacy"}:

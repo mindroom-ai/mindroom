@@ -993,6 +993,23 @@ async def test_failed_batch_requires_next_full_snapshot_on_its_tab(
     assert provider.registry.tabs[target_id].refs["e1"] == "#replacement"
     assert full["revision"] == int(str(failed.payload["revision"])) + 1
     assert (await provider.execute("snapshot", read)).payload["diff"] is True
+
+    page.snapshot_rows[0].update(selector="#newer", name="Newer")
+    guard = BrowserInputGuard(lambda: None, lambda: False, lambda _task: None)
+    token = BROWSER_INPUT_GUARD.set(guard)
+    try:
+        with pytest.raises(PlaywrightBrowserError, match="stale or unknown") as caught:
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "request": {"kind": "batch", "steps": [{"kind": "click", "ref": "e999"}]}},
+            )
+        assert isinstance(caught.value.__cause__, pc.BrowserRefError)
+        assert guard.dispatches == 0
+    finally:
+        BROWSER_INPUT_GUARD.reset(token)
+    recovered = (await provider.execute("snapshot", read)).payload
+    assert recovered["diff"] is False
+    assert "[e1] button: Newer" in str(recovered["snapshot"])
     await provider.close()
 
 

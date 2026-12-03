@@ -533,6 +533,12 @@ def _build_act_payload(
     return payload
 
 
+def _hide_failed_batch_snapshot(tab: pc.BrowserTabState, observation: dict[str, Any] | None) -> None:
+    """Keep the next read independent of a capture hidden by the tool error."""
+    if observation is not None and "snapshot" in observation and tab.snapshot_baseline:
+        tab.snapshot_baseline = replace(tab.snapshot_baseline, truncated=True)
+
+
 async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
     """Validate and execute one ``act`` request (or ``batch``) on a bound live tab."""
     request, requested_target_id, observation, settle_ms = _parse_act_parameters(parameters)
@@ -566,21 +572,23 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
 
     try:
         kind, extra = await host.run_dispatched("act", do_act())
-    except PlaywrightActionOutcomeUnknownError as exc:
+    except PlaywrightBrowserError as exc:
         cause = exc.__cause__
         # Ref recovery after dispatch chains the original failure; a snapshot alone does not prove no input ran.
         ref_error = cause if isinstance(cause, pc.BrowserRefError) else None
+        if requested_kind == "batch" and ref_error is not None:
+            _hide_failed_batch_snapshot(tab, ref_error.snapshot_obs)
         not_sent = isinstance(ref_error.__cause__ if ref_error else cause, pc.BrowserActionNotSentError)
-        if not_sent or requested_kind == "wait" or (ref_error is not None and ref_error.__cause__ is None):
+        if isinstance(exc, PlaywrightActionOutcomeUnknownError) and (
+            not_sent or requested_kind == "wait" or (ref_error is not None and ref_error.__cause__ is None)
+        ):
             detail = str(cause or exc) or str(exc)
-            if not_sent and requested_kind == "click":
-                detail = f"No click was sent. {detail}"
+            detail = f"No click was sent. {detail}" if not_sent and requested_kind == "click" else detail
             raise PlaywrightBrowserError(truncate_result_text(detail, max_chars=MAX_RESULT_CHARS)) from (cause or exc)
         raise
 
-    if kind == "batch" and extra.get("status") == "error" and "snapshot" in extra and tab.snapshot_baseline:
-        # The caller cannot use the recovery snapshot hidden by the failed tool result as a diff base.
-        tab.snapshot_baseline = replace(tab.snapshot_baseline, truncated=True)
+    if kind == "batch" and extra.get("status") == "error":
+        _hide_failed_batch_snapshot(tab, extra)
     if kind != "close" and not tab.page.is_closed():
         host.registry.active_target_id = resolved_id
     return BrowserProviderResult(_build_act_payload(host, kind=kind, target_id=resolved_id, extra=extra))
