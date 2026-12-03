@@ -5,7 +5,8 @@ import contextlib
 import hashlib
 import hmac
 import secrets
-from dataclasses import dataclass
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from uuid import UUID
 
@@ -1104,6 +1105,32 @@ async def login_agent_owned_session(
         await _close_failed_owned_agent_login(opened)
         raise
     return opened
+
+
+@contextlib.asynccontextmanager
+async def throwaway_agent_session(
+    homeserver: str,
+    agent_user: AgentMatrixUser,
+    runtime_paths: RuntimePaths,
+) -> AsyncIterator[nio.AsyncClient]:
+    """Sign in on a new device that is signed out afterwards and never saved, before the account's bot first starts.
+
+    The bot refuses a saved device without its encryption store, so this session leaves the saved account untouched.
+    """
+    auth = appservice.resolve_managed_account_auth(runtime_paths)
+    fresh_device = replace(agent_user, device_id=None, access_token=None)
+    expected_user_id = _validated_expected_agent_user_id(agent_user)
+    credentials, _ = await _configured_auth_credentials(homeserver, fresh_device, expected_user_id, auth, runtime_paths)
+    client = create_matrix_http_client(homeserver, runtime_paths, credentials.user_id)
+    client.device_id = credentials.device_id
+    client.access_token = credentials.access_token
+    try:
+        yield client
+    finally:
+        try:
+            await client.logout()
+        finally:
+            await client.close()
 
 
 async def login_agent_http_client(

@@ -32,6 +32,7 @@ from mindroom.config.personal_agents import (
 from mindroom.config.resolution import authored_tool_entries
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.slack import slack_answering_agents
+from mindroom.matrix.invited_rooms_store import read_invited_rooms
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.personal_agents import (
@@ -56,6 +57,8 @@ from tests.test_plugins import _publish, _write_broken_tool_plugin
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
+
+    from aioresponses import aioresponses
 
     from mindroom.constants import RuntimePaths
 
@@ -595,7 +598,7 @@ async def _create(
     name: str = "Research",
     requester: str = OWNER,
     tools: list[str] | None = None,
-) -> str:
+) -> tuple[str, str | None]:
     with patch("mindroom.personal_agents.create_agent_user", new=register):
         return await provision_created_agent(
             config,
@@ -826,7 +829,7 @@ async def test_create_names_the_agent_after_its_creator_and_registers_it(tmp_pat
     pending: list[bool] = []
     register = _register(pending)
 
-    user_id = await _create(config, paths, register, name=" Research! ", tools=["shell"])
+    user_id, _room_id = await _create(config, paths, register, name=" Research! ", tools=["shell"])
 
     assert user_id == "@mindroom_creator_research:localhost"
     register.assert_awaited_once_with("http://localhost:8008", "creator_research", "Research", paths)
@@ -842,6 +845,91 @@ async def test_create_names_the_agent_after_its_creator_and_registers_it(tmp_pat
     reloaded = validate_config_with_runtime(deepcopy(BASE), paths)
     assert reloaded.generated_agent("creator_research") is not None
     assert [entry.name for entry in authored_tool_entries(reloaded, "creator_research")] == ["shell"]
+
+
+def _matrix(path: str) -> re.Pattern[str]:
+    return re.compile(rf"^http://localhost:8008/_matrix/client/v3/{path}(\\?|$)")
+
+
+def _register_with_password() -> AsyncMock:
+    def register(_homeserver: str, agent_name: str, display_name: str, _paths: RuntimePaths) -> AgentMatrixUser:
+        return AgentMatrixUser(
+            agent_name=agent_name,
+            user_id=f"@mindroom_{agent_name}:localhost",
+            display_name=display_name,
+            password="registered-password",  # noqa: S106
+        )
+
+    return AsyncMock(side_effect=register)
+
+
+def _requests(aioresponse: aioresponses, method: str, path: str) -> list[Any]:
+    pattern = _matrix(path)
+    return [
+        call
+        for (seen, url), calls in aioresponse.requests.items()
+        if seen == method and pattern.match(str(url))
+        for call in calls
+    ]
+
+
+def _login(aioresponse: aioresponses) -> None:
+    aioresponse.post(
+        _matrix("login"),
+        payload={
+            "user_id": "@mindroom_creator_research:localhost",
+            "device_id": "THROWAWAY",
+            "access_token": "throwaway-token",
+        },
+    )
+    aioresponse.get(_matrix("capabilities"), payload={"capabilities": {}})
+    aioresponse.post(_matrix("logout"), payload={})
+
+
+@pytest.mark.asyncio
+async def test_create_invites_the_owner_to_a_private_room_the_new_agent_keeps(
+    tmp_path: Path,
+    aioresponse: aioresponses,
+) -> None:
+    """The new account opens a private room on a throwaway device, keeps the room for its bot, and invites the owner."""
+    config = _config(tmp_path)
+    paths = test_runtime_paths(tmp_path)
+    _login(aioresponse)
+    aioresponse.post(_matrix("createRoom"), payload={"room_id": "!agent:localhost"})
+    aioresponse.post(_matrix(r"rooms/!agent:localhost/invite"), payload={})
+
+    created = await _create(config, paths, _register_with_password())
+
+    assert created == ("@mindroom_creator_research:localhost", "!agent:localhost")
+    (create_call,) = _requests(aioresponse, "POST", "createRoom")
+    room = json.loads(create_call.kwargs["data"])
+    assert room["name"] == "Research"
+    assert {"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": "invite"}} in room["initial_state"]
+    (invite_call,) = _requests(aioresponse, "POST", r"rooms/!agent:localhost/invite")
+    assert json.loads(invite_call.kwargs["data"]) == {"user_id": OWNER}
+    assert len(_requests(aioresponse, "POST", "logout")) == 1
+    # The bot starts on a device of its own, so the throwaway session is never saved for it.
+    assert MatrixState.load(runtime_paths=paths).get_account("agent_creator_research") is None
+    reloaded = validate_config_with_runtime(deepcopy(BASE), paths)
+    assert read_invited_rooms(paths, reloaded, "creator_research") == {"!agent:localhost"}
+
+
+@pytest.mark.asyncio
+async def test_a_room_that_cannot_be_opened_still_leaves_the_agent_created(
+    tmp_path: Path,
+    aioresponse: aioresponses,
+) -> None:
+    """A homeserver refusing the room keeps the agent, reports no room, and still signs the throwaway device out."""
+    config = _config(tmp_path)
+    paths = test_runtime_paths(tmp_path)
+    _login(aioresponse)
+    aioresponse.post(_matrix("createRoom"), status=403, payload={"errcode": "M_FORBIDDEN", "error": "no"})
+
+    created = await _create(config, paths, _register_with_password())
+
+    assert created == ("@mindroom_creator_research:localhost", None)
+    assert [entry.agent_name for entry in read_personal_agent_roster_file(paths).created] == ["creator_research"]
+    assert len(_requests(aioresponse, "POST", "logout")) == 1
 
 
 @pytest.mark.asyncio

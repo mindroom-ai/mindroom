@@ -21,11 +21,24 @@ from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import make_conversation_reader_mock, make_relation_lookup, test_runtime_paths
-from tests.test_generated_agents import CO_OWNER, OWNER, STRANGER, _config, _created, _load, _register
+from tests.test_generated_agents import (
+    CO_OWNER,
+    OWNER,
+    STRANGER,
+    _config,
+    _created,
+    _load,
+    _login,
+    _matrix,
+    _register,
+    _register_with_password,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
+
+    from aioresponses import aioresponses
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -170,6 +183,30 @@ async def test_create_agent_registers_it_for_the_owner_and_requests_a_reload(tmp
     (entry,) = read_personal_agent_roster_file(paths).created
     assert (entry.agent_name, entry.owner, entry.edits.tools) == ("creator_research", OWNER, ["shell"])
     orchestrator.config_reload.request_reload.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_create_agent_tells_the_owner_about_the_room_it_was_invited_to(
+    tmp_path: Path,
+    aioresponse: aioresponses,
+) -> None:
+    """When the new agent opens its private room, the reply names that room instead of asking for an invite."""
+    config = _config(tmp_path)
+    paths = test_runtime_paths(tmp_path)
+    tool = AgentManagerTools("creator", can_create=True, generated=False, created=False)
+    _login(aioresponse)
+    aioresponse.post(_matrix("createRoom"), payload={"room_id": "!agent:localhost"})
+    aioresponse.post(_matrix(r"rooms/!agent:localhost/invite"), payload={})
+
+    with (
+        _as_requester(tool, config, paths, orchestrator=MagicMock()),
+        patch("mindroom.personal_agents.create_agent_user", new=_register_with_password()),
+    ):
+        result = await tool.agent_manager_write("create", name="Research", display_name="Research", role="Finds things")
+
+    assert (
+        result == "Created @mindroom_creator_research:localhost and invited you to its private room !agent:localhost."
+    )
 
 
 @pytest.mark.asyncio
