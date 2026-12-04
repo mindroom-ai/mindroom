@@ -172,7 +172,7 @@ async def capture_observation_snapshot(
     timeout_seconds: float | None = _OBSERVATION_SNAPSHOT_TIMEOUT_SECONDS,
     diff: bool = True,
 ) -> dict[str, Any] | None:
-    """Capture a compact post-action snapshot dict (``snapshot``, ``refCount``, ``url``, ``title``, ``diff``, ``revision``)."""
+    """Capture a compact post-action snapshot, carrying any dialog metadata or fallback warning."""
     is_closed = getattr(tab.page, "is_closed", None)
     if callable(is_closed) and is_closed():
         return None
@@ -191,8 +191,9 @@ async def capture_observation_snapshot(
         "diff": bool(payload.get("diff", False)),
         "revision": int(payload.get("revision", 1)),
     }
-    if "dialog" in payload:
-        obs["dialog"] = payload["dialog"]
+    for key in ("dialog", "warning"):
+        if key in payload:
+            obs[key] = payload[key]
     return obs
 
 

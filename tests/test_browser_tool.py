@@ -319,6 +319,10 @@ async def test_host_snapshot_payload_by_format(
         "targetId": "tab-1",
         "title": "Page",
         "url": "https://example.com/",
+        "warning": (
+            "Accessibility snapshot unavailable (error). Frames, shadow DOM, and expanded/collapsed states "
+            "may be missing. A re-read may return the full tree."
+        ),
         **body,
     }
 
@@ -1290,7 +1294,12 @@ async def test_desktop_target_routes_snapshot_and_control_over_matrix(monkeypatc
                 request_id="observe",
                 session_id="session",
                 ok=True,
-                result={"action": "snapshot", "provider": "playwright_mcp_extension", "result": "plain-tree"},
+                result={
+                    "action": "snapshot",
+                    "provider": "local_playwright_extension",
+                    "snapshot": "plain-tree",
+                    "warning": "Accessibility snapshot unavailable (timeout).",
+                },
             ),
             DesktopResponse(
                 request_id="open",
@@ -1313,6 +1322,7 @@ async def test_desktop_target_routes_snapshot_and_control_over_matrix(monkeypatc
     tabs = await tool.browser_read(action="tabs")
 
     assert isinstance(plain_snapshot, str)
+    assert json.loads(plain_snapshot)["warning"] == "Accessibility snapshot unavailable (timeout)."
     assert isinstance(opened, str)
     assert json.loads(opened)["provider"] == "playwright_mcp_extension"
     assert json.loads(tabs)["result"] == "tab list"
