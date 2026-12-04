@@ -171,6 +171,79 @@ async def test_stdio_mcp_reaps_a_server_that_ignores_eof_and_sigterm(tmp_path: P
                 os.kill(int(pidfile.read_text()), signal.SIGKILL)
 
 
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX pipe and process-group semantics")
+async def test_stdio_mcp_closes_stdout_without_waiting_for_an_inheriting_helper(
+    tmp_path: Path,
+    mcp_script: Path,
+) -> None:
+    """A clean server exit closes the client pipe without terminating its surviving helper."""
+
+    async def wait_for_marker(name: str) -> None:
+        async with asyncio.timeout(3):
+            while not (tmp_path / name).exists():  # noqa: ASYNC110 - marker written by a subprocess
+                await asyncio.sleep(0.01)
+
+    (tmp_path / "helper.py").write_text(
+        textwrap.dedent("""\
+        import os
+        import signal
+        import time
+        from pathlib import Path
+
+        root = Path(__file__).parent
+        signal.signal(signal.SIGTERM, lambda *_: (root / "terminated").touch())
+        (root / "ready").touch()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if (root / "probe").exists():
+                try:
+                    os.write(1, b"probe\\n")
+                except BrokenPipeError:
+                    result = "closed"
+                else:
+                    result = "open"
+                (root / "result.tmp").write_text(result)
+                (root / "result.tmp").replace(root / "result")
+                break
+            time.sleep(0.01)
+        """),
+    )
+    mcp_script.write_text(
+        "import subprocess\nimport time\n"
+        + mcp_script.read_text().replace(
+            "server.run()",
+            'subprocess.Popen([sys.executable, str(Path(pidfile).with_name("helper.py"))], stdin=subprocess.DEVNULL)\n'
+            "server.run()\n"
+            "time.sleep(0.05)\n",  # Make sure the client starts its graceful wait before the server exits.
+        ),
+    )
+    pidfile = tmp_path / "server.pid"
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    config = validate_config_with_runtime(
+        {"mcp_servers": {"echo": {**_stdio(mcp_script, pidfile, "server"), "close_timeout_seconds": 6.0}}},
+        paths,
+    )
+    manager = MCPServerManager(paths)
+    try:
+        await manager.sync_servers(config)
+        assert manager.get_catalog("echo").tools
+        await wait_for_marker("ready")
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await manager.shutdown()
+        elapsed = loop.time() - started
+        _assert_process_gone(pidfile)
+    finally:
+        (tmp_path / "probe").touch()
+        await manager.shutdown()
+
+    await wait_for_marker("result")
+    assert (tmp_path / "result").read_text() == "closed"
+    assert not (tmp_path / "terminated").exists()
+    assert elapsed < 1.5  # Finish before the two-second EOF grace period expires.
+
+
 def test_import_headless_leaves_the_sdk_sse_opener_untouched() -> None:
     """Import in a fresh interpreter so an already-loaded MCP manager cannot hide an import side effect."""
     probe = textwrap.dedent("""\

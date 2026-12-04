@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 # As in the MCP SDK, cap the EOF and TERM waits even when the overall budget is large.
 _MAX_GRACE_SECONDS = 2.0
+_EXIT_POLL_SECONDS = 0.01
 _PIPE_ERRORS = (anyio.ClosedResourceError, anyio.BrokenResourceError, OSError)
 
 
@@ -85,6 +86,27 @@ async def _spawn_stdio_process(params: StdioServerParameters) -> ServerProcess:
     )
 
 
+async def _wait_for_process_exit(process: ServerProcess, deadline: float) -> bool:
+    # As in the MCP SDK, check for process exit independently of pipe EOF. In older AnyIO versions,
+    # waiting on the asyncio process can hang if a descendant inherits stdout.
+    loop = asyncio.get_running_loop()
+    while process.returncode is None:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return False
+        await anyio.sleep(min(_EXIT_POLL_SECONDS, remaining))
+    return True
+
+
+def _close_subprocess_transport(process: ServerProcess) -> None:
+    # AnyIO 4.10's reader close wakes waiters but does not close the OS pipe. Like the SDK, close the
+    # underlying asyncio transport for all three pipes. Duck-type it for uvloop and the Windows fallback.
+    transport = getattr(getattr(process, "_process", None), "_transport", None)
+    if callable(close := getattr(transport, "close", None)):
+        with suppress(PermissionError):
+            close()
+
+
 async def _stop_stdio_process(
     process: ServerProcess,
     stdin: ByteSendStream,
@@ -92,28 +114,27 @@ async def _stop_stdio_process(
     deadline: float,
 ) -> None:
     loop = asyncio.get_running_loop()
-    with suppress(*_PIPE_ERRORS):
-        await stdin.aclose()
     try:
+        with suppress(*_PIPE_ERRORS):
+            await stdin.aclose()
         # Reserve time for both escalating the process group and reaping after the hard kill.
-        with anyio.move_on_after(min(_MAX_GRACE_SECONDS, max(0.0, deadline - loop.time()) / 3)) as eof:
-            await process.wait()
-        if eof.cancelled_caught:
+        now = loop.time()
+        eof_deadline = now + min(_MAX_GRACE_SECONDS, max(0.0, deadline - now) / 3)
+        if not await _wait_for_process_exit(process, eof_deadline):
             if sys.platform == "win32":
                 await terminate_windows_process_tree(process)
             else:
                 assert isinstance(process, Process)
                 term_grace = min(_MAX_GRACE_SECONDS, max(0.0, deadline - loop.time()) / 2)
                 await terminate_posix_process_tree(process, term_grace)
+            await _wait_for_process_exit(process, deadline)
     finally:
         close_process_job(process)
-        if isinstance(process, Process):
-            # Closes the actual pipe transports, even if a descendant inherited a pipe end.
-            await process.aclose()
-        else:
+        try:
             with suppress(*_PIPE_ERRORS):
                 await stdout.aclose()
-            await process.wait()
+        finally:
+            _close_subprocess_transport(process)
 
 
 @asynccontextmanager
