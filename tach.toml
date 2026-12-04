@@ -1355,7 +1355,6 @@ depends_on = [
     "mindroom.session_storage.legacy_usage_ledger",
     "mindroom.session_storage.schema",
     "mindroom.session_storage.store",
-    "mindroom.tool_system.worker_routing",
     "mindroom.usage.storage",
     "mindroom.background_tasks",
     "mindroom.logging_config",
@@ -9228,7 +9227,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.tool_system.worker_routing"
-depends_on = ["mindroom.workers.models", "mindroom.workers.placements"]
+depends_on = ["mindroom.constants", "mindroom.workers.models", "mindroom.workers.placements"]
 
 # Local worker egress policy resolution (static allowlist + grant subjects).
 # The egress proxy enforces grants server-side; this module stays a thin,

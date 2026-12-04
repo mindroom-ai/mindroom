@@ -527,18 +527,22 @@ async def test_progress_does_not_guess_the_owner_when_a_removed_agents_database_
     assert flush.read_bytes() == before[flush]
 
 
-async def test_journal_bind_imports_removed_and_disabled_agents_before_bots_start(tmp_path: Path) -> None:
-    """Real journal binding imports ledgers independent of the configured fleet."""
+@pytest.mark.parametrize("bad_timestamp", [math.nan, 10**400], ids=["nan", "overflowing-int"])
+async def test_journal_bind_imports_removed_and_disabled_agents_before_bots_start(
+    tmp_path: Path,
+    bad_timestamp: float,
+) -> None:
+    """Journal binding imports disabled and removed agents, skipping malformed rows."""
     paths = _paths(tmp_path)
     root = paths.storage_root
     config = Config(agents={"disabled": AgentConfig(display_name="Disabled")})
     record = {"anchor_event_id": "$event", "source_event_ids": ["$event"], "completed": True, "timestamp": 1}
     payload = {"schema_version": 1, "records": {"$event": record}}
-    non_finite = {**record, "anchor_event_id": "$bad-time", "source_event_ids": ["$bad-time"], "timestamp": math.nan}
+    invalid = {**record, "anchor_event_id": "$bad-time", "source_event_ids": ["$bad-time"], "timestamp": bad_timestamp}
     files = [
         _write(
             root / "tracking" / "removed_responded.json",
-            {**payload, "records": {"$event": record, "$bad-time": non_finite}},
+            {**payload, "records": {"$event": record, "$bad-time": invalid}},
         ),
         _write(root / "tracking" / "disabled_responded.json", payload),
     ]

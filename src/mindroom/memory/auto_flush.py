@@ -66,6 +66,8 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import LoggedRun
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["FlushConversationState", "FlushScope", "MemoryAutoFlushService", "migrate_legacy_auto_flush_state"]
+
 logger = get_logger(__name__)
 
 _STATE_FILENAME = "memory_auto_flush.json"
@@ -75,7 +77,7 @@ _TAG_PREFIX = "[auto_flush:"
 
 
 @dataclass(frozen=True)
-class _FlushScope:
+class FlushScope:
     """One file-memory agent, or one requester's private instance of it, and its key in the progress file."""
 
     agent_name: str
@@ -83,7 +85,9 @@ class _FlushScope:
     key: str
 
 
-class _ConversationState(Cursor):
+class FlushConversationState(Cursor):
+    """Persisted memory auto-flush progress for one conversation."""
+
     # The log place of the last turn flushed or given up; None until the conversation is first read, when its turns from
     # before auto-flush started are skipped.
     seq: int | None
@@ -95,7 +99,7 @@ class _FlushState(TypedDict):
     # conversation was first read are never flushed.
     agents: dict[str, int]
     # Each scope's conversations by session ID.
-    scopes: dict[str, dict[str, _ConversationState]]
+    scopes: dict[str, dict[str, FlushConversationState]]
 
 
 def _auto_flush_enabled(config: Config) -> bool:
@@ -107,10 +111,10 @@ def _file_memory_agents(config: Config) -> list[str]:
     return [name for name in config.agents if memory_backend(config, name) == "file"]
 
 
-def _flush_scopes(config: Config, runtime_paths: RuntimePaths, agent_names: list[str]) -> list[_FlushScope]:
+def _flush_scopes(config: Config, runtime_paths: RuntimePaths, agent_names: list[str]) -> list[FlushScope]:
     """Return each shared agent and each private instance of a private one."""
     storage_root = runtime_paths.storage_root.expanduser().resolve()
-    scopes: list[_FlushScope] = []
+    scopes: list[FlushScope] = []
     for agent_name, requester_id in agent_instances(config, runtime_paths, agent_names):
         identity = (
             None
@@ -123,11 +127,11 @@ def _flush_scopes(config: Config, runtime_paths: RuntimePaths, agent_names: list
         )
         # The state root is unique per agent and per private instance, and stable across restarts.
         state_root = resolve_agent_storage(agent_name, config, runtime_paths, identity).state_root
-        scopes.append(_FlushScope(agent_name, identity, state_root.relative_to(storage_root).as_posix()))
+        scopes.append(FlushScope(agent_name, identity, state_root.relative_to(storage_root).as_posix()))
     return scopes
 
 
-def _new_conversation() -> _ConversationState:
+def _new_conversation() -> FlushConversationState:
     return {"updated_at": 0, "seq": None, "failures": 0, "failing_since": 0, "retry_at": 0}
 
 
@@ -144,11 +148,11 @@ async def migrate_legacy_auto_flush_state(runtime_paths: RuntimePaths, config: C
 
 
 def _progress(
-    conversations: dict[str, _ConversationState],
+    conversations: dict[str, FlushConversationState],
     session_id: str,
     turns: list[LoggedRun],
     started_at: int,
-) -> tuple[_ConversationState, int]:
+) -> tuple[FlushConversationState, int]:
     """Return the conversation's progress and the place its unflushed turns follow, fixed when it is first read."""
     entry = conversations.setdefault(session_id, _new_conversation())
     if (seq := entry.get("seq")) is not None:
@@ -158,7 +162,7 @@ def _progress(
         # A conversation first seen now starts with the turns after auto-flush started, so history is never flushed.
         seq = start_seq(turns, older=lambda run: run.created_at < started_at)
     # Rebuilt rather than updated, so a released entry's `marker` and `recheck_at` leave the file.
-    current: _ConversationState = {
+    current: FlushConversationState = {
         "updated_at": entry["updated_at"],
         "seq": seq,
         "failures": entry["failures"],
@@ -238,7 +242,7 @@ def _unflushed_turns(
     return [turn for turn in pending if turn.seq > through and not released_note_covers(named, turn)]
 
 
-def _record_failure(entry: _ConversationState, settings: MemoryAutoFlushConfig, failed_at: float) -> bool:
+def _record_failure(entry: FlushConversationState, settings: MemoryAutoFlushConfig, failed_at: float) -> bool:
     """Count one failed attempt, back off from when it failed, and return whether to give up on the failing turns."""
     back_off(
         entry,
@@ -250,7 +254,7 @@ def _record_failure(entry: _ConversationState, settings: MemoryAutoFlushConfig, 
 
 
 def _record_unreadable(
-    entry: _ConversationState,
+    entry: FlushConversationState,
     settings: MemoryAutoFlushConfig,
     updated_at: int,
     failed_at: float,
@@ -261,7 +265,7 @@ def _record_unreadable(
 
 
 def _record_progress(
-    entry: _ConversationState,
+    entry: FlushConversationState,
     pending: list[LoggedRun],
     fresh: list[LoggedRun],
     done: list[LoggedRun],
@@ -439,7 +443,7 @@ class _MemoryAutoFlushWorker:
     def _due(
         self,
         config: Config,
-        scope: _FlushScope,
+        scope: FlushScope,
         state: _FlushState,
         now: float,
         limit: int,
@@ -483,7 +487,7 @@ class _MemoryAutoFlushWorker:
     async def _flush(  # noqa: C901
         self,
         config: Config,
-        scope: _FlushScope,
+        scope: FlushScope,
         state: _FlushState,
         conversation: DueConversation,
     ) -> int:
@@ -567,7 +571,7 @@ class _MemoryAutoFlushWorker:
     async def _write_note(
         self,
         config: Config,
-        scope: _FlushScope,
+        scope: FlushScope,
         session_id: str,
         last_turn: LoggedRun,
         lines: list[str],

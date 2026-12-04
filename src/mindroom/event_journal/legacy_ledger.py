@@ -136,7 +136,7 @@ async def import_all_legacy_ledger_files(store: EventJournalStore, *, storage_pa
         try:
             if agent_name and path.is_file(follow_symlinks=False):
                 imported += await import_legacy_ledger_file(store.turn_records(agent_name), path=path)
-        except (OSError, ValueError) as exc:
+        except (OSError, OverflowError, ValueError) as exc:
             logger.warning(
                 "Handled-turn ledger migration skipped a file",
                 path=str(path),

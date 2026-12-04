@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.memory.auto_flush import _ConversationState, _FlushScope
+    from mindroom.memory.auto_flush import FlushConversationState, FlushScope
     from mindroom.session_storage.store import ConversationStore, LoggedRun
 
 _QUEUE_FILENAMES = ("memory_flush_state.json", "memory_flush_state.json.tmp")
@@ -33,8 +33,8 @@ def migrate_auto_flush_progress(
     path: Path,
     runtime_paths: RuntimePaths,
     config: Config,
-    scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[_FlushScope]],
-    new_conversation: Callable[[], _ConversationState],
+    scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[FlushScope]],
+    new_conversation: Callable[[], FlushConversationState],
 ) -> int:
     """Remove the old queue and atomically convert existing, safely resolvable cursors."""
     try:
@@ -66,7 +66,7 @@ def _needs_session_log(entry: dict[str, Any]) -> bool:
 
 def _migration_database_path(
     key: str,
-    scope: _FlushScope | None,
+    scope: FlushScope | None,
     runtime_paths: RuntimePaths,
     config: Config,
 ) -> Path:
@@ -92,7 +92,7 @@ def _migration_database_path(
 
 def _flush_migration_storage(
     key: str,
-    scope: _FlushScope | None,
+    scope: FlushScope | None,
     runtime_paths: RuntimePaths,
     config: Config,
 ) -> ConversationStore | None:
@@ -110,9 +110,9 @@ def _flush_migration_storage(
 def _migration_scopes(
     config: Config,
     runtime_paths: RuntimePaths,
-    scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[_FlushScope]],
-) -> dict[str, _FlushScope | None]:
-    configured: dict[str, _FlushScope | None] = {}
+    scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[FlushScope]],
+) -> dict[str, FlushScope | None]:
+    configured: dict[str, FlushScope | None] = {}
     for name in config.agents:
         try:
             scopes = scopes_for_agents(config, runtime_paths, [name])
@@ -132,8 +132,8 @@ def _migrate_flush_scopes(
     state: dict[str, Any],
     config: Config,
     runtime_paths: RuntimePaths,
-    scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[_FlushScope]],
-    new_conversation: Callable[[], _ConversationState],
+    scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[FlushScope]],
+    new_conversation: Callable[[], FlushConversationState],
 ) -> int:
     legacy = {
         key: {
@@ -168,7 +168,7 @@ def _migrate_flush_scopes(
 def _convert_flush_entries(
     entries: dict[str, dict[str, Any]],
     storage: ConversationStore | None,
-    new_conversation: Callable[[], _ConversationState],
+    new_conversation: Callable[[], FlushConversationState],
 ) -> dict[str, dict[str, Any]]:
     changed = {}
     for session_id, entry in entries.items():

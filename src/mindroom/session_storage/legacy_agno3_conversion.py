@@ -26,7 +26,7 @@ from itertools import count
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.constants import AGENT_NAME_PATTERN, resolve_session_state_root
+from mindroom.constants import AGENT_NAME_PATTERN, normalize_worker_dir_part, resolve_session_state_root
 from mindroom.history.legacy_stored_tool_calls import repair_legacy_tool_calls
 from mindroom.history.types import HistoryScope, with_force_compaction
 from mindroom.llm.messages import Message
@@ -74,7 +74,6 @@ from mindroom.session_storage.store import (
     source_event_ids,
     upsert_run,
 )
-from mindroom.tool_system.worker_routing import agent_state_root_path
 from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
 
 if TYPE_CHECKING:
@@ -176,7 +175,7 @@ def _migrate_databases(runtime_paths: RuntimePaths) -> None:
     stores: list[tuple[Path, TableNames, HistoryScope | None]] = [
         (directory, names, HistoryScope(kind="agent", scope_id=names.storage_name))
         for directory in _directories(root / "agents")
-        for names in _shared_agent_databases(root, directory)
+        for names in _shared_agent_databases(directory)
     ]
     for scope in _directories(root / "private_instances"):
         stores.extend(
@@ -201,7 +200,7 @@ def _migrate_databases(runtime_paths: RuntimePaths) -> None:
             logger.warning("conversation_conversion_skipped_store", path=str(path), error=str(error))
 
 
-def _shared_agent_databases(root: Path, directory: Path) -> list[TableNames]:
+def _shared_agent_databases(directory: Path) -> list[TableNames]:
     """Shared state directories normalize agent names, but their database names keep the original spelling."""
     names = {directory.name}
     sessions = TableNames(directory.name).database_path(directory).parent
@@ -211,7 +210,7 @@ def _shared_agent_databases(root: Path, directory: Path) -> list[TableNames]:
                 if not (candidate.suffix == ".db" and candidate.is_file(follow_symlinks=False)):
                     continue
                 name = TableNames.of_database(candidate).storage_name
-                if AGENT_NAME_PATTERN.fullmatch(name) and agent_state_root_path(root, name) == directory:
+                if AGENT_NAME_PATTERN.fullmatch(name) and normalize_worker_dir_part(name) == directory.name:
                     names.add(name)
     except OSError as error:
         logger.warning("Could not list shared agent session databases", path=str(sessions), error=str(error))

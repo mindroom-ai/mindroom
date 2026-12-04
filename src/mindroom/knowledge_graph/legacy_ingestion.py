@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.knowledge_graph.ingestion import _SessionState
+    from mindroom.knowledge_graph.ingestion import IngestionSessionState
     from mindroom.knowledge_graph.scope import GraphScope
     from mindroom.session_storage.store import ConversationStore, LoggedRun
 
@@ -34,7 +34,7 @@ type _MarkerTranslator = Callable[[Mapping[str, Sequence[int | str]], Sequence[L
 def migrate_ingestion_progress(
     runtime_paths: RuntimePaths,
     config: Config,
-    new_session_state: Callable[[], _SessionState],
+    new_session_state: Callable[[], IngestionSessionState],
     translate_markers: _MarkerTranslator,
 ) -> int:
     """Convert the legacy progress files, resolving graphs only once a file needs migration."""
@@ -146,7 +146,7 @@ def _convert_graph_progress(
     path: Path,
     legacy: dict[str, _LegacySession],
     storage: ConversationStore | None,
-    new_session_state: Callable[[], _SessionState],
+    new_session_state: Callable[[], IngestionSessionState],
     translate_markers: _MarkerTranslator,
 ) -> dict[str, dict[str, Any]]:
     changed = {}

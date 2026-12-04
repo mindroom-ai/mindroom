@@ -57,6 +57,13 @@ if TYPE_CHECKING:
     from mindroom.knowledge_graph.store import GraphStore
     from mindroom.session_storage.store import LoggedRun
 
+__all__ = [
+    "IngestionSessionState",
+    "KnowledgeGraphIngestionWorker",
+    "migrate_legacy_knowledge_graph_ingestion_state",
+    "wake_knowledge_graph_ingestion",
+]
+
 logger = get_logger(__name__)
 
 _DAY_SECONDS = 86_400
@@ -78,7 +85,9 @@ _WAKE_EVENTS: set[asyncio.Event] = set()
 _LISTING = ""
 
 
-class _SessionState(Cursor):
+class IngestionSessionState(Cursor):
+    """Persisted ingestion progress for one conversation."""
+
     # Where each episode kind has ingested to, as `[seq, lines]`, so a failing kind never repeats the other; empty
     # until the conversation is first read.
     markers: dict[str, list[int]]
@@ -90,7 +99,7 @@ class _SessionState(Cursor):
 
 class _GraphState(TypedDict):
     started_at: float
-    sessions: dict[str, _SessionState]
+    sessions: dict[str, IngestionSessionState]
 
 
 def wake_knowledge_graph_ingestion(*, after_seconds: float = 0) -> None:
@@ -103,7 +112,7 @@ def wake_knowledge_graph_ingestion(*, after_seconds: float = 0) -> None:
     asyncio.get_running_loop().call_later(after_seconds, wake)
 
 
-def _new_session_state() -> _SessionState:
+def _new_session_state() -> IngestionSessionState:
     return {
         "updated_at": 0,
         "markers": {},
@@ -127,12 +136,12 @@ async def migrate_legacy_knowledge_graph_ingestion_state(runtime_paths: RuntimeP
 
 
 def _progress(
-    sessions: dict[str, _SessionState],
+    sessions: dict[str, IngestionSessionState],
     session_id: str,
     turns: list[LoggedRun],
     *,
     cutoff: float,
-) -> _SessionState:
+) -> IngestionSessionState:
     """Return the conversation's progress, with where each kind starts fixed when it is first read."""
     entry = sessions.setdefault(session_id, _new_session_state())
     markers = released_ingestion_markers(entry["markers"], turns, kinds=_EPISODE_KINDS, run_done=RUN_DONE)
@@ -144,7 +153,7 @@ def _progress(
         start = start_seq(turns, older=lambda run: run.created_at < cutoff)
         markers = {kind: [start, RUN_DONE] for kind in _EPISODE_KINDS}
     # Rebuilt rather than updated, so a released entry's `recheck_at` leaves the file.
-    current: _SessionState = {
+    current: IngestionSessionState = {
         "updated_at": entry["updated_at"],
         "markers": markers,
         "failures": entry["failures"],
@@ -157,13 +166,13 @@ def _progress(
     return current
 
 
-def _finish(entry: _SessionState, updated_at: int) -> None:
+def _finish(entry: IngestionSessionState, updated_at: int) -> None:
     """Record every new turn as done, so the conversation waits for news."""
     caught_up(entry, updated_at)
     entry.update(bad_outputs=0, failing_piece=[])
 
 
-def _back_off(entry: _SessionState, now: float) -> None:
+def _back_off(entry: IngestionSessionState, now: float) -> None:
     """Count one more consecutive failure and wait longer before trying the conversation again."""
     back_off(entry, now, first_seconds=_FIRST_RETRY_SECONDS, max_seconds=_MAX_RETRY_SECONDS)
 
@@ -447,7 +456,7 @@ class KnowledgeGraphIngestionWorker:
         self,
         scope: GraphScope,
         state: _GraphState,
-        entry: _SessionState,
+        entry: IngestionSessionState,
         kind: str,
         rendered: RenderedEpisode,
         usage: UsageTarget,

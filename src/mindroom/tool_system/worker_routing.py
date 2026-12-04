@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 from urllib.parse import quote
 
+from mindroom.constants import normalize_worker_dir_part
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES, WorkerSandboxConfig
 from mindroom.workers.placements import DedicatedWorkerPlacement
 
@@ -358,11 +359,6 @@ def worker_id_for_key(worker_key: str, *, prefix: str) -> str:
 
 def _encode_worker_requester_part(value: str) -> str:
     return "~" + quote(value, safe="._:@+-")
-
-
-def _normalize_worker_dir_part(value: str) -> str:
-    normalized = re.sub(r"[^a-zA-Z0-9._@+-]+", "_", value.strip()).strip("_")
-    return normalized or "worker"
 
 
 def build_tool_execution_identity(
@@ -721,7 +717,7 @@ def worker_log_id(worker_key: str) -> str:
 
 def worker_dir_name(worker_key: str) -> str:
     """Return a stable filesystem-safe dirname for a worker key."""
-    prefix = _normalize_worker_dir_part(worker_key)
+    prefix = normalize_worker_dir_part(worker_key)
     prefix = prefix[:_WORKER_DIRNAME_MAX_PREFIX_LENGTH].rstrip("._-")
     if not prefix:
         prefix = "worker"
@@ -755,7 +751,7 @@ def agent_state_root_path(base_storage_path: Path, agent_name: str) -> Path:
     resolved_base_path = shared_storage_root(base_storage_path)
     if _is_resolved_agent_state_root(resolved_base_path, agent_name):
         return resolved_base_path
-    return resolved_base_path / "agents" / _normalize_worker_dir_part(agent_name)
+    return resolved_base_path / "agents" / normalize_worker_dir_part(agent_name)
 
 
 def private_instances_root_path(base_storage_path: Path) -> Path:
@@ -773,7 +769,7 @@ def private_instance_scope_root_path(base_storage_path: Path, worker_key: str) -
 
 def _is_resolved_agent_state_root(path: Path, agent_name: str) -> bool:
     resolved_path = path.expanduser().resolve()
-    return resolved_path.parent.name == "agents" and resolved_path.name == _normalize_worker_dir_part(agent_name)
+    return resolved_path.parent.name == "agents" and resolved_path.name == normalize_worker_dir_part(agent_name)
 
 
 def _is_resolved_private_instance_scope_root(path: Path, worker_key: str) -> bool:

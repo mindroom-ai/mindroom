@@ -88,6 +88,16 @@ def _mapping(value: object) -> Mapping[str, Any] | None:
     return cast("Mapping[str, Any]", value) if isinstance(value, Mapping) else None
 
 
+def _decode_timestamp(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        timestamp = float(value)
+    except OverflowError:
+        return None
+    return timestamp if math.isfinite(timestamp) else None
+
+
 # LEGACY_COMPAT: Ledger records carrying redaction cleanup obligations.
 # Legacy format: A stored record with pending_redaction_cleanup_event_ids, and revision replay entries with
 # cleanup_pending, naming session cleanup still owed for its tombstoned sources.
@@ -125,7 +135,7 @@ def _decode(raw: object) -> _Decoded | None:
     raw_redacted = stored.get("redacted_source_event_ids", [])
     anchor_event_id = stored.get("anchor_event_id")
     completed = stored.get("completed")
-    timestamp = stored.get("timestamp")
+    timestamp = _decode_timestamp(stored.get("timestamp"))
     response_event_id = stored.get("response_event_id")
     if (
         not isinstance(raw_sources, list)
@@ -134,9 +144,7 @@ def _decode(raw: object) -> _Decoded | None:
         or not isinstance(anchor_event_id, str)
         or not anchor_event_id
         or not isinstance(completed, bool)
-        or not isinstance(timestamp, int | float)
-        or isinstance(timestamp, bool)
-        or not math.isfinite(timestamp)
+        or timestamp is None
         or (response_event_id is not None and not isinstance(response_event_id, str))
     ):
         return None
@@ -204,7 +212,7 @@ def _decode(raw: object) -> _Decoded | None:
         deleted=frozenset(redacted) | redacted_sources,
         summary_revisions=MappingProxyType(dict(summary_revisions)),
         echo=canonical_optional_string(stored.get("visible_echo_event_id")),
-        timestamp=float(timestamp),
+        timestamp=timestamp,
     )
 
 

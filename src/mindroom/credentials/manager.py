@@ -90,6 +90,7 @@ __all__ = [
     "get_runtime_credentials_manager",
     "get_runtime_shared_credentials_manager",
     "load_scoped_credentials",
+    "primary_runtime_credential_document_path",
     "remove_worker_service_credentials",
     "runtime_credentials_manager_key",
     "save_scoped_credentials",
@@ -97,6 +98,7 @@ __all__ = [
     "sync_shared_credentials_to_worker",
     "update_stored_service_credentials",
     "validate_service_name",
+    "verifiable_primary_runtime_agent_scopes",
 ]
 
 

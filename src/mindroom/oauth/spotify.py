@@ -92,8 +92,12 @@ async def migrate_legacy_spotify_credentials(runtime_paths: RuntimePaths, config
                 else build_worker_target_from_runtime_env(
                     "shared",
                     name,
-                    build_requester_execution_identity(agent_name=name, runtime_paths=runtime_paths, requester_id=None),
-                    runtime_paths,
+                    execution_identity=build_requester_execution_identity(
+                        agent_name=name,
+                        runtime_paths=runtime_paths,
+                        requester_id=None,
+                    ),
+                    runtime_paths=runtime_paths,
                 )
             )
             context = resolve_oauth_credential_context(spotify_oauth_provider(), runtime_paths, manager, target)
