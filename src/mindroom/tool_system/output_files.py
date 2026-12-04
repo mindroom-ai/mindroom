@@ -638,6 +638,8 @@ def finalize_tool_output_file(
     """Apply the shared explicit redirect or large-result policy after execution."""
     if isinstance(result, ToolOutputFileHandled):
         return result.result
+    if isinstance(result, ToolOutcome) and result.keep_output_inline:
+        return result
     if request.path is not None and _skips_explicit_output_redirect(result):
         request = replace(request, path=None)
     serialized = (
@@ -657,6 +659,8 @@ async def _finalize_tool_output_file_async(request: ToolOutputFileRequest, resul
     """Apply explicit redirect or large-result auto-save off the event-loop thread."""
     if isinstance(result, ToolOutputFileHandled):
         return result.result
+    if isinstance(result, ToolOutcome) and result.keep_output_inline:
+        return result
     if request.path is not None:
         return await asyncio.to_thread(finalize_tool_output_file, request, result)
     if (serialized := _auto_save_payload(result, request.policy)) is None:

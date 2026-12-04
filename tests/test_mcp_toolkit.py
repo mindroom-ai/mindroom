@@ -571,8 +571,14 @@ async def test_a_typed_mcp_tool_names_arguments_its_schema_does_not_list_when_a_
         ),
         is_error=True,
         counts_as_tool_failure=False,
+        keep_output_inline=True,
     )
-    assert listed == ToolOutcome(content=_GENERIC_FAILURE, is_error=True, counts_as_tool_failure=False)
+    assert listed == ToolOutcome(
+        content=_GENERIC_FAILURE,
+        is_error=True,
+        counts_as_tool_failure=False,
+        keep_output_inline=True,
+    )
 
 
 @pytest.mark.asyncio
@@ -591,7 +597,12 @@ async def test_an_mcp_call_failure_stays_unchanged_when_the_called_tools_schema_
     """A failure that does not carry the schema the call was sent against keeps the server's error."""
     search = _search_toolkit({"type": "object", "properties": {}}, known_schema=False).functions["demo_search"]
 
-    assert await search(limit=5) == ToolOutcome(content=_GENERIC_FAILURE, is_error=True, counts_as_tool_failure=False)
+    assert await search(limit=5) == ToolOutcome(
+        content=_GENERIC_FAILURE,
+        is_error=True,
+        counts_as_tool_failure=False,
+        keep_output_inline=True,
+    )
 
 
 @pytest.mark.asyncio

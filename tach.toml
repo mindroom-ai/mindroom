@@ -18892,8 +18892,13 @@ path = "mindroom.mcp.results"
 depends_on = ["mindroom.json_utils", "mindroom.llm", "mindroom.mcp.errors", "mindroom.tool_system.tool_function"]
 
 [[modules]]
+path = "mindroom.mcp.stdio"
+depends_on = ["mindroom.background_tasks"]
+visibility = ["mindroom.mcp.transports"]
+
+[[modules]]
 path = "mindroom.mcp.transports"
-depends_on = ["mindroom.server_fetch_httpx2", "mindroom.server_fetch_url"]
+depends_on = ["mindroom.mcp.stdio", "mindroom.server_fetch_httpx2", "mindroom.server_fetch_url"]
 
 [[modules]]
 path = "mindroom.mcp.types"

@@ -292,7 +292,7 @@ class MindRoomMCPToolkit(Toolkit):
         except MCPToolCallError as exc:
             hint = self._argument_hint(exc, tool_name, arguments)
             msg = f"{exc}\n\n{hint}" if hint is not None else str(exc)
-            return ToolOutcome(content=msg, is_error=True, counts_as_tool_failure=False)
+            return ToolOutcome(content=msg, is_error=True, counts_as_tool_failure=False, keep_output_inline=True)
 
     def _build_function(self, tool: MCPDiscoveredTool) -> Callable[..., Awaitable[ToolValue | str]]:
         async def _call_tool(**kwargs: object) -> ToolValue | str:

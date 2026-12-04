@@ -329,6 +329,7 @@ def _patch_manager(monkeypatch: pytest.MonkeyPatch) -> None:
         _runtime_paths: RuntimePaths,
         *,
         extra_headers: Mapping[str, str] | None = None,
+        close_request: asyncio.Future[float] | None = None,  # noqa: ARG001 - match deferred transport builder
     ) -> _MCPTransportHandle:
         _FakeClientSession.transport_extra_headers.append(dict(extra_headers or {}))
         return _MCPTransportHandle(
@@ -2491,7 +2492,10 @@ async def test_oauth_mcp_bridge_gives_the_cached_input_schema_when_the_arguments
         f"{schema_text}",
         generic,
     ]
-    assert outcomes == [ToolOutcome(content=text, is_error=True, counts_as_tool_failure=False) for text in expected]
+    assert outcomes == [
+        ToolOutcome(content=text, is_error=True, counts_as_tool_failure=False, keep_output_inline=True)
+        for text in expected
+    ]
     assert _FakeClientSession.call_tool_arguments == calls
     assert _FakeClientSession.listed_cursors == [None]
 
@@ -2537,7 +2541,11 @@ async def test_mcp_invalid_params_error_gives_the_server_message_and_schema_with
         await manager.shutdown()
 
     expected = f"MCP error -32602: {refusal}\n\nInput schema of 'fetch': {json.dumps(schema)}"
-    assert bridge_failure == typed_failure == ToolOutcome(content=expected, is_error=True, counts_as_tool_failure=False)
+    assert (
+        bridge_failure
+        == typed_failure
+        == ToolOutcome(content=expected, is_error=True, counts_as_tool_failure=False, keep_output_inline=True)
+    )
     assert _FakeClientSession.call_tool_arguments == [{"url": "example"}, {"url": "example"}]
     assert len(_FakeClientSession.sessions) == 1
     assert _FakeClientSession.listed_cursors == [None]
@@ -5396,7 +5404,7 @@ async def test_mcp_manager_disconnect_clears_state_even_when_close_fails(
         await manager._disconnect_state(state)
 
     assert state.session_owner_task is None
-    assert state.session_close_event is None
+    assert state.session_close_request is None
     assert state.session is None
     assert state.connected is False
 
@@ -5421,13 +5429,13 @@ async def test_mcp_manager_disconnect_clears_a_state_whose_owner_task_was_cancel
     await manager._disconnect_state(state)
 
     assert state.session_owner_task is None
-    assert state.session_close_event is None
+    assert state.session_close_request is None
     assert state.session is None
     assert state.connected is False
 
 
 @pytest.mark.asyncio
-async def test_mcp_manager_disconnect_cancels_owner_task_when_close_event_missing(
+async def test_mcp_manager_disconnect_cancels_owner_task_when_close_request_missing(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -5440,14 +5448,14 @@ async def test_mcp_manager_disconnect_cancels_owner_task_when_close_event_missin
     state = manager._states["demo"]
     owner_task = state.session_owner_task
     assert owner_task is not None
-    state.session_close_event = None
+    state.session_close_request = None
 
-    with pytest.raises(RuntimeError, match="missing close event"):
+    with pytest.raises(RuntimeError, match="missing close request"):
         await asyncio.wait_for(manager._disconnect_state(state), timeout=1)
 
     assert owner_task.cancelled()
     assert state.session_owner_task is None
-    assert state.session_close_event is None
+    assert state.session_close_request is None
     assert state.session is None
     assert state.connected is False
 

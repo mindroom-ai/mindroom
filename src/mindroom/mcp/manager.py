@@ -1397,10 +1397,17 @@ class MCPServerManager:
         auth_headers: Mapping[str, str] | None = None,
     ) -> MCPServerCatalog:
         self._require_active_state(state)
-        handle = build_transport_handle(state.server_id, state.config, self.runtime_paths, extra_headers=auth_headers)
+        loop = asyncio.get_running_loop()
+        ready: asyncio.Future[tuple[ClientSession, MCPServerCatalog]] = loop.create_future()
+        close_request: asyncio.Future[float] = loop.create_future()
+        handle = build_transport_handle(
+            state.server_id,
+            state.config,
+            self.runtime_paths,
+            extra_headers=auth_headers,
+            close_request=close_request,
+        )
         state.oauth_transport_authorization_rejected = handle.authorization_rejected
-        ready: asyncio.Future[tuple[ClientSession, MCPServerCatalog]] = asyncio.get_running_loop().create_future()
-        close_event = asyncio.Event()
 
         async def session_owner() -> None:
             # MCP/AnyIO session contexts must exit in the same task that entered them.
@@ -1412,14 +1419,14 @@ class MCPServerManager:
                         read_stream,
                         write_stream,
                         read_timeout_seconds=state.config.call_timeout_seconds,
-                        message_handler=self._build_message_handler(state, close_event),
+                        message_handler=self._build_message_handler(state, close_request),
                     ),
                 )
                 initialize_result = await session.initialize()
                 catalog = await self._discover_catalog(state.server_id, state.config, session, initialize_result)
                 if not ready.done():
                     ready.set_result((session, catalog))
-                await close_event.wait()
+                await asyncio.shield(close_request)
             except asyncio.CancelledError:
                 if not ready.done():
                     ready.cancel()
@@ -1440,7 +1447,7 @@ class MCPServerManager:
 
         # The session outlives the tool call that opens it, and a turn's contextvars hold its Agent and tools.
         owner_task = asyncio.create_task(session_owner(), name=f"mcp_session:{state.server_id}", context=Context())
-        state.session_owner_task, state.session_close_event = owner_task, close_event
+        state.session_owner_task, state.session_close_request = owner_task, close_request
 
         try:
             session, catalog = await asyncio.wait_for(
@@ -1448,13 +1455,7 @@ class MCPServerManager:
                 timeout=state.config.startup_timeout_seconds,
             )
         except BaseException as exc:
-            state.session_owner_task = state.session_close_event = None
-            ready.cancel()
-            with suppress(asyncio.CancelledError):
-                ready.exception()
-            deadline = asyncio.get_running_loop().time() + state.config.close_timeout_seconds
-            with suppress(MCPTimeoutError):
-                await self._cancel_session_owner_task(state, owner_task, deadline=deadline, phase="startup")
+            await self._cancel_failed_startup(state, owner_task, ready, close_request)
             if not isinstance(exc, Exception):
                 raise
             if isinstance(exc, TimeoutError):
@@ -1470,6 +1471,22 @@ class MCPServerManager:
             tool_count=len(catalog.tools),
         )
         return catalog
+
+    async def _cancel_failed_startup(
+        self,
+        state: MCPServerState,
+        owner_task: asyncio.Task[None],
+        ready: asyncio.Future[tuple[ClientSession, MCPServerCatalog]],
+        close_request: asyncio.Future[float],
+    ) -> None:
+        state.session_owner_task = state.session_close_request = None
+        ready.cancel()
+        with suppress(asyncio.CancelledError):
+            ready.exception()
+        deadline = asyncio.get_running_loop().time() + state.config.close_timeout_seconds
+        close_request.set_result(deadline)
+        with suppress(MCPTimeoutError):
+            await self._cancel_session_owner_task(state, owner_task, deadline=deadline, phase="startup")
 
     async def _discover_catalog(
         self,
@@ -1544,9 +1561,9 @@ class MCPServerManager:
             catalog_hash=catalog_hash,
         )
 
-    def _build_message_handler(self, state: MCPServerState, close_event: asyncio.Event) -> MessageHandlerFnT:
+    def _build_message_handler(self, state: MCPServerState, close_request: asyncio.Future[float]) -> MessageHandlerFnT:
         async def handle_message(message: IncomingMessage) -> None:
-            if state.retired or state.session_close_event is not close_event:
+            if state.retired or state.session_close_request is not close_request:
                 return
             if isinstance(message, Exception):
                 logger.warning(
@@ -1697,9 +1714,9 @@ class MCPServerManager:
 
     async def _disconnect_state(self, state: MCPServerState) -> None:
         owner_task = state.session_owner_task
-        close_event = state.session_close_event
+        close_request = state.session_close_request
         state.session_owner_task = None
-        state.session_close_event = None
+        state.session_close_request = None
         if state.connected:
             logger.info("MCP server disconnected", server_id=state.server_id, transport=state.config.transport)
         state.session = None
@@ -1712,11 +1729,11 @@ class MCPServerManager:
         loop = asyncio.get_running_loop()
         budget = state.config.close_timeout_seconds
         deadline = loop.time() + budget
-        if close_event is None:
+        if close_request is None:
             await self._cancel_session_owner_task(state, owner_task, deadline=deadline, phase="disconnect")
-            msg = f"MCP server '{state.server_id}' session owner is missing close event"
+            msg = f"MCP server '{state.server_id}' session owner is missing close request"
             raise RuntimeError(msg)
-        close_event.set()
+        close_request.set_result(deadline)
         cancel_drain = min(_MAX_CLOSE_CANCEL_DRAIN_SECONDS, budget / 5)
         try:
             done, _ = await asyncio.wait((owner_task,), timeout=max(0.0, deadline - cancel_drain - loop.time()))

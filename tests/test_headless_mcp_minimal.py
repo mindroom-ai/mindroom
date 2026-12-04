@@ -8,10 +8,12 @@ import logging
 import os
 import pickle
 import shlex
+import signal
 import socket
 import subprocess
 import sys
 import textwrap
+from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -28,10 +30,12 @@ from mindroom.agent_cli.session import (
     scoped_agent_cli_endpoint,
 )
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.delegation.targets import minimal_mode_refusal
 from mindroom.headless import HeadlessConfigError, run_turn, validate_config
 from mindroom.mcp.errors import MCPConnectionError
+from mindroom.mcp.manager import MCPServerManager
 from mindroom.response_turn import detached_turn_context
 from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority
 from mindroom.tool_system.runtime_context import (
@@ -132,6 +136,39 @@ async def test_stdio_mcp_discovery_call_and_shutdown(
     assert "server:hello" in _tool_result(model.requests[1])
     _assert_process_gone(pidfile)
     assert not unused.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX signals")
+async def test_stdio_mcp_reaps_a_server_that_ignores_eof_and_sigterm(tmp_path: Path, mcp_script: Path) -> None:
+    """The close budget leaves enough time to kill and reap a non-cooperative stdio child."""
+    mcp_script.write_text(
+        "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        + mcp_script.read_text()
+        + "\nwhile True:\n    signal.pause()\n",
+    )
+    pidfile = tmp_path / "server.pid"
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    close_timeout = 0.6
+    config = validate_config_with_runtime(
+        {"mcp_servers": {"echo": {**_stdio(mcp_script, pidfile, "server"), "close_timeout_seconds": close_timeout}}},
+        paths,
+    )
+    manager = MCPServerManager(paths)
+    await manager.sync_servers(config)
+    try:
+        assert manager.get_catalog("echo").tools
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        async with asyncio.timeout(close_timeout + 0.2):
+            await manager.shutdown()
+        assert loop.time() - started < close_timeout + 0.2
+        _assert_process_gone(pidfile)
+    finally:
+        # A failing regression must not leave the test child running.
+        if pidfile.exists():
+            with suppress(ProcessLookupError):
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
 
 
 def test_import_headless_leaves_the_sdk_sse_opener_untouched() -> None:
