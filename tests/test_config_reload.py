@@ -1346,6 +1346,31 @@ async def test_a_hook_stays_active_through_a_config_edit_and_ends_with_a_plugin_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["Helpful", "Edited"], ids=["type-only", "with-agent-edit"])
+async def test_a_plugin_setting_type_edit_republishes_the_live_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    role: str,
+) -> None:
+    """Reload a setting whose YAML type changed even though the Python values compare equal."""
+    write_hook_plugin(tmp_path / "plugins" / "p", "p", [_audit])
+    _write_hook_plugins_config(tmp_path, [{"path": "./plugins/p", "settings": {"retry": 0}}])
+    _patch_orchestrator_plugin_update_test_runtime(monkeypatch)
+    orchestrator = await initialize_from_config_file(orchestrator_runtime_paths(tmp_path))
+    orchestrator.running = True
+    previous = _live_hook_context(orchestrator)
+    assert previous.is_active()
+    _write_hook_plugins_config(tmp_path, [{"path": "./plugins/p", "settings": {"retry": False}}], role=role)
+
+    assert await orchestrator.config_reload._update_config() is True
+    assert orchestrator.config.agents["assistant"].role == role
+    (hook_entry,) = orchestrator.hook_registry.hooks_for(EVENT_MESSAGE_RECEIVED)
+    assert hook_entry.settings["retry"] is False
+    assert not previous.is_active()
+    assert _live_hook_context(orchestrator).is_active()
+
+
+@pytest.mark.asyncio
 async def test_reordering_plugins_publishes_them_with_their_hooks_in_the_new_order(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

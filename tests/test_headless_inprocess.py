@@ -409,9 +409,10 @@ async def test_invalid_extensions_fail_before_connecting_or_running_callbacks(tm
     async def undecorated(_ctx: ToolBeforeCallContext) -> None:
         pytest.fail("validation ran a hook")
 
-    config = _config(worker_tools=["workspace_api"])
+    config = _config("shell", worker_tools=["workspace_api"])
     config["teams"] = {"crew": {"display_name": "Crew", "role": "Work together", "agents": ["coder"]}}
     config["mcp_servers"] = {"disabled": {"enabled": False, "transport": "stdio", "command": "unused"}}
+    reserved = _workspace_toolkit("borrowed", "coder", name="agent")
     for options, message in [
         ({"toolkits": [Connected()]}, "requires_connect"),
         ({"toolkits": {"unknown": [Toolkit()]}}, "unknown agent or team"),
@@ -421,6 +422,7 @@ async def test_invalid_extensions_fail_before_connecting_or_running_callbacks(tm
         ({"toolkits": [Toolkit(), Toolkit()]}, "Duplicate in-process toolkit"),
         ({"toolkits": [Toolkit(name="filesystem")]}, "conflicts"),
         ({"toolkits": [Toolkit(name="mcp_disabled")]}, "conflicts"),
+        ({"toolkits": [reserved], "minimal": True}, "'agent' conflicts"),
         ({"toolkits": [Toolkit(name="workspace_api")]}, "in a worker"),
         ({"hooks": [undecorated]}, "async callbacks decorated"),
         ({"hooks": [sync_callback]}, "async callbacks decorated"),
@@ -428,5 +430,6 @@ async def test_invalid_extensions_fail_before_connecting_or_running_callbacks(tm
     ]:
         with pytest.raises(HeadlessConfigError, match=message):
             validate_config(config, agent="coder", storage=tmp_path, **options)
-    with pytest.raises(HeadlessConfigError, match="requires_connect"):
-        await run_turn(config, agent="coder", prompt="go", storage=tmp_path, toolkits=[Connected()])
+    for toolkit, message in [(Connected(), "requires_connect"), (reserved, "'agent' conflicts")]:
+        with pytest.raises(HeadlessConfigError, match=message):
+            await run_turn(config, agent="coder", prompt="go", storage=tmp_path, toolkits=[toolkit], minimal=True)

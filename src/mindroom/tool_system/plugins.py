@@ -17,7 +17,6 @@ import tokenize
 import weakref
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime
 from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
@@ -65,44 +64,19 @@ _PLUGIN_LOCK = threading.RLock()
 _CANDIDATE_NAMESPACES = itertools.count()
 _EMPTY_HOOKS = HookRegistry.empty()
 
-type _SettingsKey = tuple[type, Hashable]
-type _HookKey = tuple[tuple[Path, int, _SettingsKey, _SettingsKey], ...]
-
-
-def _settings_key(value: object) -> _SettingsKey:
-    """Freeze config values by type, ignoring mapping order but not sequence order."""
-    kind = type(value)
-    if type(value) is dict:
-        return kind, frozenset((_settings_key(key), _settings_key(item)) for key, item in value.items())
-    if type(value) is list or type(value) is tuple:
-        return kind, tuple(_settings_key(item) for item in value)
-    if type(value) is set or type(value) is frozenset:
-        return kind, frozenset(_settings_key(item) for item in value)
-    if type(value) is float:
-        # Unlike float equality, this preserves signed zero and keys repeated YAML NaNs consistently.
-        return kind, value.hex()
-    if type(value) is datetime:
-        # Equal instants may have different local times or time zones.
-        return kind, (value.isoformat(), value.fold, value.tzname())
-    if value is None or type(value) in {bool, int, str, bytes, date}:
-        return kind, cast("Hashable", value)
-    msg = "Plugin settings contain a value outside the supported config types"
-    raise TypeError(msg)
+type _HookKey = tuple[tuple[Path, int, Hashable], ...]
 
 
 def _hook_cache_key(configured: Sequence[_ConfiguredPlugin]) -> _HookKey | None:
     """Key loaded roots and compilation inputs; arbitrary in-process objects need not be internable."""
     key = []
-    try:
-        for plugin in configured:
-            if plugin.loaded is None:
-                continue
-            entry = plugin.entry_config
-            settings = _settings_key(entry.settings)
-            overrides = _settings_key({name: override.model_dump() for name, override in entry.hooks.items()})
-            key.append((plugin.loaded.root, plugin.plugin_order, settings, overrides))
-    except (TypeError, RecursionError):
-        return None
+    for plugin in configured:
+        if plugin.loaded is None:
+            continue
+        inputs = plugin.entry_config.hook_inputs_key()
+        if inputs is None:
+            return None
+        key.append((plugin.loaded.root, plugin.plugin_order, inputs))
     return tuple(key)
 
 
@@ -587,7 +561,8 @@ def with_toolkit_grants(
     from mindroom.config.models import TOOL_PRESETS  # noqa: PLC0415 - keep tool registry imports slim.
     from mindroom.mcp.registry import mcp_tool_name  # noqa: PLC0415 - MCP toolkits import the plugin system.
 
-    reserved = TOOL_PRESETS.keys() | {mcp_tool_name(server_id) for server_id in mcp_servers}
+    # The agent catalog reserves "agent" for generated functions.
+    reserved = TOOL_PRESETS.keys() | {"agent"} | {mcp_tool_name(server_id) for server_id in mcp_servers}
     return registry.with_toolkit_grants(grants, reserved_names=reserved)
 
 

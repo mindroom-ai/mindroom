@@ -176,8 +176,8 @@ def configured_entity_names(config: Config) -> list[str]:
 
 def plugin_change_paths(current_config: Config, new_config: Config) -> tuple[str, ...]:
     """Return plugin paths whose entry config changed across a reload."""
-    old_entries = {entry.path: entry.model_dump(mode="python") for entry in current_config.plugins}
-    new_entries = {entry.path: entry.model_dump(mode="python") for entry in new_config.plugins}
+    old_entries = {entry.path: entry.reload_state() for entry in current_config.plugins}
+    new_entries = {entry.path: entry.reload_state() for entry in new_config.plugins}
     changed_paths = {
         path for path in set(old_entries) | set(new_entries) if old_entries.get(path) != new_entries.get(path)
     }
