@@ -14,7 +14,6 @@ from uuid import UUID, uuid4
 import aiohttp
 import nio
 from nio.durable import DurableSync, DurableSyncConfig, open_durable_sync
-from nio.store import DefaultStore
 
 from mindroom.desktop.cloudflare_access import cloudflare_access_headers
 from mindroom.desktop.login_method import DesktopLoginMethod
@@ -27,6 +26,7 @@ from mindroom.matrix.client_session import (
     login_flows,
     matrix_client_config,
     maybe_ssl_context,
+    olm_store_database,
     olm_store_dir,
     olm_store_exists,
 )
@@ -411,6 +411,7 @@ async def _open_owned_session(
     path = desktop_transport_binding_path(runtime_paths, session)
     binding = _transport_binding(path, session)
     store_path = olm_store_dir(session.user_id, runtime_paths)
+    database_name, source_store_class = olm_store_database(session.user_id, session.device_id)
     store_path.mkdir(parents=True, exist_ok=True, mode=0o700)
     if os.name != "nt":
         store_path.chmod(0o700)
@@ -431,7 +432,8 @@ async def _open_owned_session(
             client,
             consumer_id=UUID(str(binding["consumer_id"])),
             store_path=store_path,
-            source_store_class=DefaultStore,
+            database_name=database_name,
+            source_store_class=source_store_class,
             config=DurableSyncConfig(to_device_only=True),
         )
         _bind_stream(path, binding, source)

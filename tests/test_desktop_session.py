@@ -10,16 +10,19 @@ import stat
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from threading import Barrier, Event
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, NoReturn
+from typing import NoReturn
 from unittest.mock import AsyncMock
 
 import aiohttp
 import nio
 import pytest
 
+from mindroom.constants import encryption_keys_dir
 from mindroom.desktop import session as session_module
+from mindroom.desktop.account_key import desktop_account_key
 from mindroom.desktop.session import (
     DesktopLoginMethod,
     DesktopMatrixSession,
@@ -35,11 +38,9 @@ from mindroom.desktop.session import (
     resolve_desktop_login_method,
     save_desktop_session,
 )
+from mindroom.matrix.client_session import olm_store_dir
 from tests.conftest import test_runtime_paths as make_runtime_paths
 from tests.desktop_helpers import fake_cloudflare_access
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def _session() -> DesktopMatrixSession:
@@ -543,6 +544,32 @@ async def test_saved_session_requires_existing_crypto_store(tmp_path: Path) -> N
     """Restore cannot silently replace the established encryption identity."""
     with pytest.raises(DesktopSessionError, match="encryption store is missing"):
         await open_desktop_client(_session(), runtime_paths=make_runtime_paths(tmp_path))
+
+
+@pytest.mark.asyncio
+async def test_owned_session_confines_store_with_slash_in_localpart(tmp_path: Path) -> None:
+    """Matrix IDs with path separators still open and restore within the account slot."""
+    session = replace(_session(), user_id="@/desktop:example.org", device_id=r"DESKTOP\DEVICE")
+    slot = tmp_path / "accounts" / desktop_account_key(session.homeserver, session.user_id)
+    paths = make_runtime_paths(slot)
+    store_dir = olm_store_dir(session.user_id, paths)
+    assert store_dir.parent == encryption_keys_dir(paths)
+
+    owner = await _open_owned_session(session, runtime_paths=paths, allow_create=True)
+    try:
+        assert owner.client.store is not None
+        database = Path(owner.client.store.database_path)
+        assert database.parent.resolve() == store_dir.resolve()
+        assert database.is_file()
+        stream = owner.source.stream_id
+    finally:
+        await owner.close()
+
+    restored = await open_desktop_client(session, runtime_paths=paths)
+    try:
+        assert restored.source.stream_id == stream
+    finally:
+        await restored.close()
 
 
 @pytest.mark.asyncio

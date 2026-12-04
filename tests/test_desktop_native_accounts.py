@@ -311,6 +311,21 @@ async def test_two_live_accounts_isolate_authority_and_keep_root_lock_until_last
 
 
 @pytest.mark.asyncio
+async def test_stop_already_stopped_account_returns_current_status(tmp_path: Path) -> None:
+    """Stopping a known account is safe to repeat without changing its saved setup."""
+    host = NativeDesktopHost(_paths(tmp_path), helper_version="1")
+    key = desktop_account_key(_HOME, _ALICE)
+    configured = await host.handle(
+        _request("configure", account_key=key, expected_revision=0, config=_config_payload()),
+    )
+    assert _accounts(host)[key]["bridge"]["state"] == "stopped"
+
+    stopped = await host.handle(_request("stop", account_key=key))
+
+    assert stopped == configured == {"status": host.status()}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("shutdown", [False, True])
 async def test_stop_all_fences_every_slot_before_draining_any(tmp_path: Path, *, shutdown: bool) -> None:
     """The first still-draining runtime cannot delay fencing another account."""

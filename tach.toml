@@ -11112,6 +11112,11 @@ expose = [
 from = ["mindroom.matrix.client_session"]
 
 [[interfaces]]
+expose = ["olm_store_database"]
+from = ["mindroom.matrix.client_session"]
+visibility = ["mindroom.desktop.session", "mindroom.matrix._owned_session"]
+
+[[interfaces]]
 expose = [
     "MindRoomAsyncClient",
     "maybe_ssl_context",

@@ -596,7 +596,7 @@ class NativeDesktopHost:
             return result
         if action == "stop":
             _allow_keys(parameters, {"all"})
-            await self._stop_slots([slot], require_active=True)
+            await self._stop_slots([slot])
             return {}
         if action == "grant_control":
             # The whole computer is granted only until revoked; a duration grants only the saved apps.
@@ -891,11 +891,9 @@ class NativeDesktopHost:
         self._stop_all_epoch += 1
         await self._stop_slots(self._slots.accounts.values())
 
-    async def _stop_slots(self, slots: Iterable[DesktopAccountSlot], *, require_active: bool = False) -> None:
+    async def _stop_slots(self, slots: Iterable[DesktopAccountSlot]) -> None:
         # Fence every account before yielding the event loop to any of their drain tasks.
         tasks = [task for slot in slots if (task := self._begin_slot_stop(slot)) is not None]
-        if require_active and not tasks:
-            raise NativeProtocolError("not_running", "The desktop bridge is not running.")
         for result in await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True)):
             if isinstance(result, BaseException):
                 raise result

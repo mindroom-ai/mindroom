@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import ssl as ssl_module
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -12,6 +13,7 @@ import aiohttp
 import nio
 from nio.client.async_client import client_session
 from nio.client.base_client import logged_in_async
+from nio.store.database import DefaultStore, SqliteStore
 
 from mindroom.constants import (
     RuntimePaths,
@@ -286,16 +288,32 @@ def maybe_ssl_context(
     return None
 
 
+_OLM_PATH_ESCAPES = str.maketrans(
+    {char: f"%{ord(char):02X}" for char in "%/\\\0" + (':<>"|?*' if os.name == "nt" else "")},
+)
+
+
 def olm_store_dir(user_id: str, runtime_paths: RuntimePaths) -> Path:
-    """Return the per-user encryption store directory."""
-    safe_user_id = user_id.replace(":", "_").replace("@", "")
+    """Return the per-user encryption store directory as one path component."""
+    safe_user_id = user_id.replace(":", "_").replace("@", "").translate(_OLM_PATH_ESCAPES)
+    if safe_user_id in {"", ".", ".."}:
+        msg = "Matrix user ID does not name an encryption store directory."
+        raise ValueError(msg)
     return encryption_keys_dir(runtime_paths=runtime_paths) / safe_user_id
+
+
+def olm_store_database(user_id: str, device_id: str) -> tuple[str, type[DefaultStore | SqliteStore]]:
+    """Return the database basename and the nio source store class for adoption."""
+    default_name = f"{user_id}_{device_id}.db"
+    safe_name = default_name.translate(_OLM_PATH_ESCAPES)
+    # DefaultStore derives legacy trust sidecars from the raw IDs, not the supplied database name.
+    return safe_name, DefaultStore if safe_name == default_name else SqliteStore
 
 
 def olm_store_exists(user_id: str, device_id: str, runtime_paths: RuntimePaths) -> bool:
     """Return whether the persisted olm store for one device is present on disk."""
-    # nio's SqliteStore names its database {user_id}_{device_id}.db inside store_path.
-    return (olm_store_dir(user_id, runtime_paths) / f"{user_id}_{device_id}.db").is_file()
+    database_name, _ = olm_store_database(user_id, device_id)
+    return (olm_store_dir(user_id, runtime_paths) / database_name).is_file()
 
 
 def matrix_client_config(
@@ -380,6 +398,7 @@ __all__ = [
     "matrix_client_config",
     "matrix_startup_error",
     "maybe_ssl_context",
+    "olm_store_database",
     "olm_store_dir",
     "olm_store_exists",
     "require_runtime_paths_arg",
