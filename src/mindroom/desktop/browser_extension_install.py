@@ -210,9 +210,14 @@ def sync_browser_extension_dir(
             moved_old = True
         staging.rename(target)
     except BaseException:
-        if moved_old and (backup.exists() or backup.is_symlink()) and not target.exists():
-            backup.rename(target)
         shutil.rmtree(staging, ignore_errors=True)
+        if moved_old and (backup.exists() or backup.is_symlink()):
+            if not (target.exists() or target.is_symlink()):
+                backup.rename(target)
+            elif backup.is_symlink():
+                backup.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(backup, ignore_errors=True)
         raise
     if backup.is_symlink():
         backup.unlink(missing_ok=True)

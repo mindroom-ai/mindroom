@@ -765,6 +765,26 @@ def test_extension_sync_replaces_destination_symlink_without_leaking_backup(tmp_
     assert not list(tmp_path.glob(".extension.backup-*"))
 
 
+def test_extension_sync_discards_backup_when_target_reappears(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the competing install and remove the losing sync's staging and backup directories."""
+    dest = tmp_path / "extension"
+    dest.mkdir()
+    rename = Path.rename
+
+    def rename_with_competing_install(path: Path, target: Path) -> Path:
+        if target == dest:
+            dest.mkdir()
+            (dest / "winner").touch()
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", rename_with_competing_install)
+    with pytest.raises(OSError, match=r" -> .*extension"):
+        sync_browser_extension_dir(dest)
+
+    assert list(dest.iterdir()) == [dest / "winner"]
+    assert list(tmp_path.iterdir()) == [dest]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("version", "layout", "updated"),
