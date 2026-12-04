@@ -466,13 +466,18 @@ async def test_a_delegating_turns_last_state_save_patches_a_parent_a_summary_cov
         stored = self.get_run(run_id)
         if stored is not None and stored.status is RunStatus.completed and DELEGATION_STATE_KEY in changes:
             # Stands in for a compaction that summarized the finished parent just before the driver's state save.
-            covered = summary_rows.covered_runs(self, session_id=session_id, run_ids=["run-0", run_id])
+            proof = summary_rows.read_prefix_proof(
+                self,
+                session=ConversationSession(session_id=session_id, kind="agent", owner_id="leader"),
+                run_ids=["run-0", run_id],
+                previous_summary=None,
+            )
+            assert proof is not None
             assert summary_rows.append_summary(
                 self,
                 session_id=session_id,
                 scope_key="agent:leader",
-                based_on=None,
-                covered=covered,
+                proof=proof,
                 summary="Summary.",
             )
             # Marks the patch, so its write shows in the stored row and in the session's copy.

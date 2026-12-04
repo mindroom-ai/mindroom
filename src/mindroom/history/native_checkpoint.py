@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
-from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.history.compaction import (
     ConversationChangedError,
+    commit_compaction,
     compaction_hooks_registered,
-    emit_compaction_hook,
     iso_utc_now,
-    report_committed,
     scope_usage_recorder,
 )
 from mindroom.history.native_compaction_hook import native_transcript
@@ -23,7 +22,6 @@ from mindroom.history.summary_fork import SummaryFork, compaction_fork_request, 
 from mindroom.history.summary_message import is_scope_summary
 from mindroom.history.tool_pruning import tier1_min_headroom
 from mindroom.history.types import CompactionOutcome, NativeCompactionAnchor, owner_scope
-from mindroom.hooks import EVENT_COMPACTION_BEFORE
 from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
 from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
@@ -45,7 +43,6 @@ if TYPE_CHECKING:
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.types import CompactionLifecycleProgress, PendingIdleCompaction, ResolvedHistoryExecutionPlan
-    from mindroom.hooks import TranscriptLine
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
@@ -202,7 +199,7 @@ async def prepare_native_before_reply(
     return prefix_size, run
 
 
-async def compact_native_scope(  # noqa: C901, PLR0915 - keep the provider call and guarded commit boundaries together
+async def compact_native_scope(
     context: ScopeSessionContext,
     plan: ResolvedHistoryExecutionPlan,
     fork: SummaryFork,
@@ -284,71 +281,35 @@ async def compact_native_scope(  # noqa: C901, PLR0915 - keep the provider call 
         history_budget_tokens=plan.limit_tokens if plan.limit_tokens is not None and plan.limit_tokens > 0 else None,
         native_checkpoint_anchor=NativeCompactionAnchor(answer.id, native.route, basis.based_on),
     )
-    transcript: tuple[TranscriptLine, ...] = ()
-    if compaction_hooks_registered():
-        transcript = native_transcript(
+    transcript = (
+        native_transcript(
             fork.request,
             tail,
             native.route,
             reset_scope=model.capabilities.replay_reset_scope,
             session_runs=runs,
         )
-    workspace = await emit_compaction_hook(
-        event_name=EVENT_COMPACTION_BEFORE,
-        scope=scope,
-        transcript=transcript,
-        session_id=session.session_id,
-        token_count_before=outcome.before_tokens,
-        kind=kind,
-        mode="auto",
+        if compaction_hooks_registered()
+        else ()
     )
-
-    committed = False
-
-    def persist(opened: ConversationStore) -> bool:
-        nonlocal committed
-        committed = persist_native_after_checkpoint(
-            opened,
+    outcome = await commit_compaction(
+        outcome,
+        scope=scope,
+        kind=kind,
+        transcript=transcript,
+        storage=storage,
+        write=partial(
+            persist_native_after_checkpoint,
             session=session,
             basis=basis,
-            tail=tail,
             runs=runs,
             checkpoint=checkpoint,
-        )
-        return committed
-
-    async def append() -> bool:
-        return await run_session_storage_operation(lambda: storage, persist)
-
-    async def report() -> CompactionOutcome:
-        return await run_coroutine_until_complete(
-            report_committed(
-                outcome,
-                scope=scope,
-                transcript=transcript,
-                kind=kind,
-                workspace_root=workspace,
-                hook_run_count=None,
-                complete=complete,
-            ),
-        )
-
-    async def commit_and_report() -> CompactionOutcome:
-        try:
-            if not await (append() if guard_commit is None else guard_commit(append)):
-                raise ConversationChangedError  # noqa: TRY301 - reload on either the guard or the append rejecting
-        except ConversationChangedError:
-            await run_session_storage_operation(lambda: storage, lambda opened: opened.reload_log(session))
-            raise
-        except asyncio.CancelledError:
-            # The storage lane can commit before re-raising cancellation; the guard has released its lock now.
-            if committed:
-                await report()
-            raise
-        return await report()
-
-    commit = commit_and_report()
-    outcome = await (run_coroutine_until_complete(commit) if guard_commit is None else commit)
+        ),
+        guard_commit=guard_commit,
+        reload_session=session,
+        hook_run_count=None,
+        complete=complete,
+    )
     if not idle:
         logger.info(
             "Compaction completed",

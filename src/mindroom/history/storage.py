@@ -50,6 +50,11 @@ from mindroom.history.types import (
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.store import ConversationStore, save_compaction_usage, seen_event_ids, source_event_ids
+from mindroom.session_storage.summary_rows import (  # noqa: F401 - re-export fold storage contract
+    Fold,
+    StoredPrefixProof,
+    summarized_tool_call_ids,
+)
 from mindroom.session_storage.types import ConversationSession
 
 if TYPE_CHECKING:
@@ -330,11 +335,19 @@ def latest_summary_row_id(storage: ConversationStore, session: ConversationSessi
 
 @dataclass(frozen=True)
 class ChunkBasis:
-    """What one compaction chunk's summary is built on: the latest summary row and the candidate runs, as read."""
+    """Atomic snapshot proof of what one compaction chunk or native checkpoint builds on."""
 
-    based_on: int | None
-    covered: tuple[summary_rows.CoveredRun, ...]
-    tail_seq: int | None = None
+    proof: StoredPrefixProof
+
+    @property
+    def based_on(self) -> int | None:
+        """Return the latest summary row id captured in this proof."""
+        return self.proof.based_on
+
+    @property
+    def covered(self) -> tuple[summary_rows.CoveredRun, ...]:
+        """Return the candidate runs captured in this proof."""
+        return self.proof.covered
 
 
 def read_chunk_basis(
@@ -345,29 +358,20 @@ def read_chunk_basis(
     previous_summary: str | None,
     require_unmodified_tail: bool = False,
 ) -> ChunkBasis | None:
-    """Read what a chunk folding some of ``run_ids`` after ``previous_summary`` builds on, before its summary call.
+    """Read an atomic stored-prefix proof for ``run_ids`` after ``previous_summary``, before its summary call.
 
-    The chunk summarizes the session as it was loaded, so this returns ``None`` when its owner scope's stored history
-    has changed since: the latest row's text is not ``previous_summary``, or a candidate run is gone or hidden.
-    Idle compaction also ties the durable tail sequence to the session it sized, rather than adopting a newer tail.
+    Returns ``None`` when the owner scope's stored history no longer matches ``session``: the latest row's text is not
+    ``previous_summary``, a candidate run is gone, hidden, or had its status or unfolded messages replaced in place, or
+    (when ``require_unmodified_tail`` is set) the top-level tail, paused-run state, or scope metadata changed.
     """
-    tail_seq = None
-    if require_unmodified_tail:
-        tail = next((run for run in reversed(session.runs) if run.parent_run_id is None), None)
-        if tail is None:
-            return None
-        tail_seq = summary_rows.latest_top_level_seq(
-            storage,
-            session_id=session.session_id,
-            expected_tail=(tail.run_id, tail.status.value),
-        )
-        if tail_seq is None:
-            return None
-    based_on, latest_summary = _latest_summary_row(storage, session)
-    covered = tuple(summary_rows.covered_runs(storage, session_id=session.session_id, run_ids=run_ids))
-    if latest_summary != previous_summary or {run.run_id for run in covered if run.visible} != set(run_ids):
-        return None
-    return ChunkBasis(based_on=based_on, covered=covered, tail_seq=tail_seq)
+    proof = summary_rows.read_prefix_proof(
+        storage,
+        session=session,
+        run_ids=run_ids,
+        previous_summary=previous_summary,
+        require_unmodified_tail=require_unmodified_tail,
+    )
+    return ChunkBasis(proof=proof) if proof is not None else None
 
 
 def append_compaction_chunk(
@@ -381,21 +385,27 @@ def append_compaction_chunk(
 ) -> bool:
     """Durably append one compaction chunk's summary row to the scope owning ``session``, before the next chunk.
 
-    The append writes nothing when the scope's latest row, or a run the chunk folded,
-    changed since ``basis`` was read. ``session`` then holds the stored result.
-    Returns whether the row was appended.
+    Validates ``basis.proof`` inside the write transaction, rejecting changes to the latest row, covered run rows or
+    unfolded messages, and (when ``require_unmodified_tail`` is set) the tail, paused runs, or scope state.
+    ``session`` then holds the stored result. Returns whether the row was appended.
     """
-    if require_unmodified_tail and basis.tail_seq is None:
+    if require_unmodified_tail and basis.proof.tail_seq is None:
         return False
+    proof = (
+        basis.proof.subset(included_run_ids)
+        if require_unmodified_tail
+        else StoredPrefixProof(
+            based_on=basis.proof.based_on,
+            covered=tuple(run for run in basis.proof.covered if run.run_id in included_run_ids),
+        )
+    )
     row_id = summary_rows.append_summary(
         storage,
         session_id=session.session_id,
         scope_key=owner_scope(session).key,
-        based_on=basis.based_on,
-        covered=[run for run in basis.covered if run.run_id in included_run_ids],
+        proof=proof,
         summary=summary,
         session=session,
-        expected_max_seq=basis.tail_seq if require_unmodified_tail else None,
     )
     return row_id is not None
 
@@ -405,17 +415,15 @@ def persist_native_after_checkpoint(
     *,
     session: ConversationSession,
     basis: ChunkBasis,
-    tail: AnyRunRecord,
     runs: Sequence[AnyRunRecord],
     checkpoint: dict[str, Any],
 ) -> bool:
     """Attach a post-answer checkpoint to the unchanged tail of the covered scope."""
-    assert basis.tail_seq is not None
+    assert basis.proof.tail_seq is not None
     return summary_rows.attach_native_after_checkpoint(
         storage,
         session=session,
-        based_on=basis.based_on,
-        tail=(basis.tail_seq, tail.run_id, tail.status.value),
+        proof=basis.proof,
         runs=runs,
         checkpoint=checkpoint,
     )
@@ -423,37 +431,39 @@ def persist_native_after_checkpoint(
 
 @dataclass(frozen=True)
 class FoldBasis:
-    """What a mid-turn fold builds on: the scope's latest summary row and the stored runs after it, as read."""
+    """Atomic snapshot of what a mid-turn fold builds on: latest summary, visible runs, pruned map, and prefix proof."""
 
-    based_on: int | None
+    proof: StoredPrefixProof
     summary: str | None
     runs: tuple[AnyRunRecord, ...]
-    covered: tuple[summary_rows.CoveredRun, ...]
     pruned_tool_outputs: dict[str, int]
+
+    @property
+    def based_on(self) -> int | None:
+        """Return the latest summary row id captured in this proof."""
+        return self.proof.based_on
+
+    @property
+    def covered(self) -> tuple[summary_rows.CoveredRun, ...]:
+        """Return the covered runs captured in this proof."""
+        return self.proof.covered
 
 
 def read_fold_basis(storage: ConversationStore, session: ConversationSession) -> FoldBasis | None:
-    """Read the latest summary row of the scope owning ``session`` and the visible stored runs after it.
+    """Atomically read the scope's latest summary row, visible stored runs, pruned map, and stored-prefix proof.
 
     The stored log, not the running loop's own session, is authoritative for what earlier folds covered, so
-    the basis is read from it. A stored copy of the running run is paused or cancelled, so it never counts
-    as visible.
-    Returns ``None`` when the stored history changed between the reads.
+    the basis is read from it in one transaction. A stored copy of the running run is paused or cancelled, so it never
+    counts as visible. Returns ``None`` when the stored snapshot is inconsistent.
     """
-    based_on, latest_summary = _latest_summary_row(storage, session)
-    stored = storage.load_session(session.session_id)
-    scope = owner_scope(session)
-    runs = [run for run in (stored.runs if stored is not None else []) if replays_in_scope(run, scope)]
-    run_ids = [run.run_id for run in runs]
-    covered = tuple(summary_rows.covered_runs(storage, session_id=session.session_id, run_ids=run_ids))
-    if {run.run_id for run in covered if run.visible} != set(run_ids):
+    snapshot = summary_rows.read_prefix_snapshot(storage, session=session)
+    if snapshot is None:
         return None
     return FoldBasis(
-        based_on=based_on,
-        summary=latest_summary,
-        runs=tuple(runs),
-        covered=covered,
-        pruned_tool_outputs=read_scope_state(stored).pruned_tool_output_map() if stored is not None else {},
+        proof=snapshot.proof,
+        summary=snapshot.summary,
+        runs=snapshot.runs,
+        pruned_tool_outputs=snapshot.pruned_tool_outputs,
     )
 
 
@@ -463,21 +473,20 @@ def append_fold(
     session: ConversationSession,
     basis: FoldBasis,
     summary: str,
-    fold: summary_rows.Fold,
+    fold: Fold,
 ) -> bool:
     """Append a mid-turn fold's summary row to the scope owning ``session`` and store what it took.
 
-    Nothing is written when its basis went stale or a cut removed its run. ``session``, the turn's own, then holds
-    what a fresh load does, so a request rebuilt from it within the turn, as a delegation continuation is, replays
-    only what the summary does not cover.
+    Nothing is written when its basis proof went stale (including in-place message rewrites) or a cut removed its run.
+    ``session``, the turn's own, then holds what a fresh load does, so a request rebuilt from it within the turn, as a
+    delegation continuation is, replays only what the summary does not cover.
     """
     scope = owner_scope(session)
     row_id = summary_rows.append_summary(
         storage,
         session_id=session.session_id,
         scope_key=scope.key,
-        based_on=basis.based_on,
-        covered=basis.covered,
+        proof=basis.proof,
         summary=summary,
         fold=fold,
         session=session,

@@ -70,9 +70,9 @@ from mindroom.providers.assistant_turn import stamp_model
 from mindroom.providers.openai.responses_wire import conversation_digest
 from mindroom.providers.registry import build_model_provider
 from mindroom.run_storage import RunStorage
+from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_state_storage
 from mindroom.session_storage.schema import quote_identifier
-from mindroom.session_storage.summary_rows import latest_top_level_seq
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.agent_loop.helpers import run_loop, spec
 from tests.conftest import install_model_providers, request_frame, runtime_paths_for, seed_session
@@ -1251,12 +1251,18 @@ def _assert_native_idle_completion(outcome: CompactionOutcome | None, logs: list
     assert event["duration_ms"] >= 0
 
 
+def _latest_top_level_seq(db: ConversationStore, session_id: str) -> int | None:
+    with db.transaction(write=False) as connection:
+        tail = summary_rows._latest_top_level_run(connection, db.names, session_id)
+    return tail[0] if tail is not None else None
+
+
 def _save_paused_member_without_moving_tail(db: ConversationStore, session: ConversationSession) -> None:
-    tail = latest_top_level_seq(db, session_id=session.session_id)
+    tail = _latest_top_level_seq(db, session.session_id)
     assert tail is not None
     member = replace(_completed_run("paused"), parent_run_id=session.runs[-1].run_id, status=RunStatus.paused)
     assert db.save_interrupted_record(session, member) == "written"
-    assert latest_top_level_seq(db, session_id=session.session_id) == tail
+    assert _latest_top_level_seq(db, session.session_id) == tail
 
 
 @pytest.mark.asyncio

@@ -18,9 +18,9 @@ from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.constants import AI_RUN_METADATA_KEY, PRIOR_USAGE_BY_RUN_METADATA_KEY, PRIOR_USAGE_RUN_METADATA_KEY
 from mindroom.helper_usage import get_helper_usage_owner
 from mindroom.history.compaction import (
+    commit_compaction,
     compact_running_turn,
     compaction_hooks_registered,
-    emit_compaction_hook,
     iso_utc_now,
     projected_messages_transcript,
     scope_usage_recorder,
@@ -32,7 +32,14 @@ from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import HistorySummaryBudgetError, scope_visible_runs
 from mindroom.history.request_size import request_sizer
 from mindroom.history.runtime import run_scope_compaction_with_lifecycle
-from mindroom.history.storage import new_scope_session, read_fold_basis, read_scope_state, update_pruned_tool_outputs
+from mindroom.history.storage import (
+    Fold,
+    new_scope_session,
+    read_fold_basis,
+    read_scope_state,
+    summarized_tool_call_ids,
+    update_pruned_tool_outputs,
+)
 from mindroom.history.summarizer import load_summarizer, summarize_runs
 from mindroom.history.summary_fork import SummaryFork, holds_fold_basis, remember_fork_frame, warm_frame_key
 from mindroom.history.summary_message import (
@@ -51,8 +58,7 @@ from mindroom.history.tool_pruning import (
     select_mid_turn_tier1_prune_ids,
     tier1_pruning_avoids_compaction,
 )
-from mindroom.history.types import owner_scope
-from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
+from mindroom.history.types import CompactionOutcome, owner_scope
 from mindroom.llm.messages import (
     is_consumable_runtime_event,
     is_media_follow_up,
@@ -62,7 +68,6 @@ from mindroom.llm.messages import (
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.lanes import run_session_storage_operation
-from mindroom.session_storage.summary_rows import Fold, summarized_tool_call_ids
 from mindroom.token_counting.counts import count, fit_text, utf8_byte_bound
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, carry_request_usage
 
@@ -80,7 +85,6 @@ if TYPE_CHECKING:
         CompactionLifecycle,
         CompactionLifecycleProgress,
         CompactionMode,
-        CompactionOutcome,
         HistoryPreparationInputs,
         HistoryScope,
         ResolvedHistorySettings,
@@ -577,31 +581,31 @@ async def _summarize(
                     if compaction_hooks_registered()
                     else ()
                 )
-                workspace_root = await emit_compaction_hook(
-                    event_name=EVENT_COMPACTION_BEFORE,
-                    scope=compaction.scope,
-                    transcript=transcript,
-                    session_id=record.session_id or "",
-                    token_count_before=request_tokens,
-                    kind="run_local",
+                outcome = CompactionOutcome(
                     mode=hook_mode,
-                    compacted_run_count=compacted_run_count,
-                )
-                _apply_rewrite(messages, rewritten, layout, record, mark_stem=False)
-                await emit_compaction_hook(
-                    event_name=EVENT_COMPACTION_AFTER,
-                    scope=compaction.scope,
-                    transcript=transcript,
                     session_id=record.session_id or "",
-                    token_count_before=request_tokens,
-                    token_count_after=rewritten_tokens,
-                    compaction_summary=summary,
-                    kind="run_local",
-                    mode=hook_mode,
+                    scope=compaction.scope.key,
+                    summary=summary,
                     summary_model=summary_model.name,
+                    before_tokens=request_tokens,
+                    after_tokens=rewritten_tokens,
+                    window_tokens=inputs.execution_plan.replay_window_tokens or 0,
+                    threshold_tokens=inputs.execution_plan.trigger_threshold_tokens or 0,
+                    runs_before=compacted_run_count or 0,
+                    runs_after=1,
+                    compacted_run_count=compacted_run_count or 0,
                     compacted_at=iso_utc_now(),
-                    compacted_run_count=compacted_run_count,
-                    workspace_root=workspace_root,
+                    history_budget_tokens=policy.limit,
+                )
+                await commit_compaction(
+                    outcome,
+                    scope=compaction.scope,
+                    kind="run_local",
+                    transcript=transcript,
+                    on_commit=partial(_apply_rewrite, messages, rewritten, layout, record, mark_stem=False),
+                    hook_mode=hook_mode,
+                    before_run_count=compacted_run_count,
+                    hook_run_count=compacted_run_count,
                 )
 
             return _Fold(summary_message, rewritten_tokens, commit=commit_run_local)
@@ -689,8 +693,11 @@ async def _compact_scope(
         nonlocal prepared
         summary_message = compaction_summary_message(summary, run_local=False)
         rewritten = _rewritten_messages(messages, layout, summary_message)
+        rewritten_tokens = size_request(rewritten)
+        # Verify exact rewritten provider request fit before hooks, SQLite commit, live mutation, or notices.
+        _require_fit(policy, rewritten_tokens, summary_message)
         prepared = (summary_message, rewritten)
-        return size_request(rewritten)
+        return rewritten_tokens
 
     def on_commit(_summary: str) -> None:
         # Runs together with the row's commit, so a stopped or failed reply's record leaves the folded calls out.

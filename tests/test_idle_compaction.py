@@ -33,6 +33,7 @@ from mindroom.config.models import (
 )
 from mindroom.constants import AI_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.history import compaction as history_compaction
 from mindroom.history import native_checkpoint
 from mindroom.history.idle_compaction import idle_compaction_window, resolve_idle_prompt_cache_policy
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
@@ -752,6 +753,55 @@ async def test_native_idle_reports_when_stopped_during_the_checkpoint_write(
     pending = read_scope_state(session).pending_idle_compaction
     assert pending is not None
     assert (pending.checkpoint_message_id, pending.checkpoint_route) == (answer.id, route)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm_idle", ["text"], indirect=True)
+async def test_text_idle_reports_when_stopped_during_the_summary_write(
+    warm_idle: _WarmIdle,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An admitted text idle write drains on shutdown, then emits after-hook and pending marker outside the lock."""
+    case, store, _, _ = warm_idle
+    loop, writing, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    append = history_compaction.append_compaction_chunk
+    after_events: list[CompactionHookContext] = []
+
+    def held_write(opened: ConversationStore, **kwargs: Any) -> bool:  # noqa: ANN401
+        loop.call_soon_threadsafe(writing.set)
+        assert release.wait(timeout=10)
+        return append(opened, **kwargs)
+
+    @hook(EVENT_COMPACTION_AFTER)
+    async def after(ctx: CompactionHookContext) -> None:
+        assert not case.bot.lifecycle.is_conversation_busy(_ROOM, _THREAD)
+        after_events.append(ctx)
+
+    monkeypatch.setattr(history_compaction, "append_compaction_chunk", held_write)
+    case.bot.hooks = HookBindings(registry=HookRegistry.from_plugins([_plugin("idle-after", [after])]))
+    case.note()
+    case.now += 204
+    await case.service.sync(case.config)
+    try:
+        async with asyncio.timeout(5):
+            await writing.wait()
+            stop = asyncio.create_task(case.service.stop())
+            await asyncio.sleep(0)  # Issue cancellation while the write still holds the conversation lock.
+            release.set()
+            await stop
+    finally:
+        release.set()
+        await case.service.stop()
+
+    session = _stored(store)
+    assert session.summary is not None
+    (event,) = after_events
+    assert event.kind == "idle"
+    assert event.transcript
+    pending = read_scope_state(session).pending_idle_compaction
+    assert pending is not None
+    assert pending.summary_row_id == latest_summary_row_id(store, session)
+    assert pending.checkpoint_message_id is None
 
 
 @pytest.mark.asyncio

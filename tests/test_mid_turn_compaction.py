@@ -3464,6 +3464,57 @@ async def test_scoped_mid_turn_sizing_failure_aborts_before_commit_and_leaves_st
 
 
 @pytest.mark.asyncio
+async def test_scoped_mid_turn_rewritten_fit_failure_aborts_before_commit_and_leaves_state_untouched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    """When exact rewritten request exceeds fit_limit, scoped fold aborts before hooks, SQLite commit, mutation, or success notice."""
+    config, paths = _config(tmp_path)
+    storage = seeded_storage(config, paths)
+    lifecycle = RecordingCompactionLifecycle()
+    recorder = TurnRecorder()
+    hook_context, observed = _observed_compaction_hooks(config, paths)
+    append_calls = 0
+
+    def spy_append(*_args: object, **_kwargs: object) -> bool:
+        nonlocal append_calls
+        append_calls += 1
+        return False
+
+    monkeypatch.setattr("mindroom.history.compaction.append_fold", spy_append)
+    model = ToolLoopModel(tool_rounds=5)
+    real_request_tokens = model.request_tokens
+
+    def oversize_rewritten_request(request: ModelRequest, *, start: int = 0) -> int:
+        # Standalone summary estimate passes summarize_runs, while the full rewritten request exceeds fit_limit (3500).
+        if any(is_compaction_summary(m) for m in request.messages) and len(request.messages) > 1:
+            return 4_000
+        return real_request_tokens(request, start=start)
+
+    monkeypatch.setattr(model, "request_tokens", oversize_rewritten_request)
+
+    with tool_runtime_context(hook_context):
+        output = await _run(
+            _scoped_agent(model, config, paths, storage, lifecycle=lifecycle, turn_recorder=recorder),
+            "Do the task",
+        )
+
+    assert summary_calls.inputs
+    assert append_calls == 0
+    assert observed == []
+    assert summary_rows_of(storage, TEST_AGENT_SCOPE.key) == []
+    assert recorder.folded_tool_call_ids == set()
+    assert COMPACTED_REQUESTS_METADATA_KEY not in (output.metadata or {})
+    assert not any(is_compaction_summary(m) for req in model.requests for m in req.messages)
+    assert not any(summary_follows(m) for req in model.requests for m in req.messages)
+    assert not any(isinstance(event, CompactionOutcome) for event in lifecycle.events)
+    failures = [event for event in lifecycle.events if isinstance(event, CompactionLifecycleFailure)]
+    assert len(failures) == 1
+    assert "exceeds the available history budget" in failures[0].failure_reason
+
+
+@pytest.mark.asyncio
 async def test_run_local_mid_turn_budget_error_does_not_mutate_messages_or_record(
     tmp_path: Path,
     summary_calls: SummaryCalls,

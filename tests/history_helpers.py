@@ -648,17 +648,14 @@ def seed_folded_tool_output(
     run.metadata = metadata
     session = new_scope_session(session_id=session_id, scope=scope)
     storage.save_run(session, run, record_usage=False)
-    assert (
-        summary_rows.append_summary(
-            storage,
-            session_id=session_id,
-            scope_key=scope.key,
-            based_on=None,
-            covered=summary_rows.covered_runs(storage, session_id=session_id, run_ids=[run_id]),
-            summary="Earlier work was summarized.",
-            session=session,
-        )
-        is not None
+    basis = read_chunk_basis(storage, session, [run_id], previous_summary=None)
+    assert basis is not None
+    assert append_compaction_chunk(
+        storage,
+        session=session,
+        basis=basis,
+        included_run_ids=(run_id,),
+        summary="Earlier work was summarized.",
     )
     return session
 
