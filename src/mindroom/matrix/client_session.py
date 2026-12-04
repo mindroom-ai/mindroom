@@ -14,6 +14,7 @@ import nio
 from nio.client.async_client import client_session
 from nio.client.base_client import logged_in_async
 from nio.store.database import DefaultStore, SqliteStore
+from yarl import URL
 
 from mindroom.constants import (
     RuntimePaths,
@@ -37,6 +38,10 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _SINGLE_ATTEMPT_TRANSPORT: ContextVar[bool] = ContextVar("matrix_single_attempt_transport", default=False)
+
+_SAME_ORIGIN_REDIRECT_LIMIT = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_REDIRECT_TO_GET_STATUSES = frozenset({301, 302, 303})
 
 _PERMANENT_MATRIX_STARTUP_ERROR_CODES = frozenset(
     {
@@ -103,6 +108,26 @@ def single_attempt_transport() -> Iterator[None]:
         yield
     finally:
         _SINGLE_ATTEMPT_TRANSPORT.reset(token)
+
+
+def _http_origin(url: URL) -> tuple[str, str, int | None]:
+    # yarl's port property includes the default when the URL omits a port.
+    return url.scheme.lower(), (url.raw_host or "").lower(), url.port
+
+
+def _same_origin_redirect(url: URL, location: str | None) -> URL | None:
+    if not location or not (location := location.strip()):
+        return None
+    try:
+        reference = URL(location)
+        if (reference.scheme or location.startswith("//")) and not reference.raw_host:
+            return None
+        target = url.join(reference)
+        if target.raw_user is None and target.raw_password is None and _http_origin(target) == _http_origin(url):
+            return target
+    except ValueError:
+        return None
+    return None
 
 
 class MindRoomAsyncClient(nio.AsyncClient):
@@ -191,16 +216,36 @@ class MindRoomAsyncClient(nio.AsyncClient):
         if self.config.custom_headers is not None:
             request_headers.update(self.config.custom_headers)
         request_ssl = self.ssl if self.ssl is not None else True
-        return await self.client_session.request(
-            method,
-            self.homeserver + path,
-            data=data,
-            ssl=request_ssl,
-            headers=request_headers,
-            trace_request_ctx=trace_context,
-            timeout=request_timeout,
-            allow_redirects=allow_redirects,
-        )
+        url: str | URL = self.homeserver + path
+        remaining_redirects = _SAME_ORIGIN_REDIRECT_LIMIT
+        while True:
+            response = await self.client_session.request(
+                method,
+                url,
+                data=data,
+                ssl=request_ssl,
+                headers=request_headers,
+                trace_request_ctx=trace_context,
+                timeout=request_timeout,
+                allow_redirects=allow_redirects,
+            )
+            if allow_redirects or not remaining_redirects or response.status not in _REDIRECT_STATUSES:
+                return response
+            target = _same_origin_redirect(response.url, response.headers.get("Location"))
+            if target is None:
+                return response
+            if response.status in _REDIRECT_TO_GET_STATUSES and method.upper() not in {"GET", "HEAD"}:
+                method, data = "GET", None
+                request_headers = {
+                    key: value
+                    for key, value in request_headers.items()
+                    if key.lower() not in {"content-length", "content-type"}
+                }
+            elif data is not None and not isinstance(data, (bytes, str)):
+                return response  # A streamed body cannot safely be sent again.
+            response.release()
+            url = target
+            remaining_redirects -= 1
 
     @logged_in_async
     async def room_get_state(self, room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:

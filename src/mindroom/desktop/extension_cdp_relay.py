@@ -199,9 +199,9 @@ class ExtensionCDPRelay:
                         # Ask Chrome to check *current* ownership so keeping the tab beats cached ownership.
                         params = {"tabId": tab_id, **({"closeAgentTab": True} if close_agent_tabs else {})}
                         result = await self._peer.request("tabs.detach", params)
-                        if close_agent_tabs:
-                            self._known_tab_ids.discard(tab_id)
                         if isinstance(result, dict) and result.get("removedTabIds") == [tab_id]:
+                            if close_agent_tabs:
+                                self._known_tab_ids.discard(tab_id)
                             removed.add(tab_id)
         return frozenset(removed)
 

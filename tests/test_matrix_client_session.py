@@ -19,6 +19,7 @@ import aiohttp
 import nio
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import TestServer
 from nio.durable import DurableSyncConfig
 from nio.durable.transport import Transport
 from nio.store.database import DefaultStore, SqliteStore
@@ -1453,6 +1454,106 @@ async def test_outbox_sidecar_allows_slow_progress_past_request_timeout() -> Non
             wait_for_upload_outage=False,
         )
     assert prepared["file"]["url"] == uri
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "redirected_method", "streaming"),
+    [
+        (200, None, False),
+        (301, "GET", False),
+        (302, "GET", False),
+        (303, "GET", False),
+        (307, "POST", False),
+        (308, "POST", False),
+        pytest.param(307, None, True, id="do-not-replay-stream"),
+    ],
+)
+async def test_send_custom_headers_follows_same_origin_redirect(
+    status: int,
+    redirected_method: str | None,
+    *,
+    streaming: bool,
+) -> None:
+    """Keep custom headers and replay a body only when the same-origin redirect preserves the method."""
+    calls: list[tuple[web.Request, bytes]] = []
+
+    async def record(request: web.Request) -> web.Response:
+        calls.append((request, await request.read()))
+        if request.path == "/matrix/login" and status != 200:
+            return web.Response(status=status, headers={"Location": "canonical"})
+        return web.Response(text="ok")
+
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b"body"
+
+    app = web.Application()
+    app.router.add_route("*", "/matrix/{path}", record)
+    async with TestServer(app) as server:
+        client = MindRoomAsyncClient(
+            str(server.make_url("/matrix")),
+            "",
+            config=matrix_client_config(http_headers={"X-Custom": "fixture"}),
+        )
+        try:
+            headers = {"content-type": "text/plain"}
+            if not streaming:
+                headers["CONTENT-LENGTH"] = "4"
+            data = chunks() if streaming else "body"
+            async with await client.send("POST", "/login", data=data, headers=headers) as res:
+                assert res.status == (307 if streaming else 200)
+                assert await res.text() == ("" if streaming else "ok")
+        finally:
+            await client.close()
+
+    assert all(request.headers["X-Custom"] == "fixture" for request, _ in calls)
+    expected = [("POST", "/matrix/login", b"body")]
+    if redirected_method is not None:
+        expected.append((redirected_method, "/matrix/canonical", b"body" if redirected_method == "POST" else b""))
+    assert [(request.method, request.path, body) for request, body in calls] == expected
+    if redirected_method == "GET":
+        assert "Content-Length" not in calls[-1][0].headers
+        assert "Content-Type" not in calls[-1][0].headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loop", [False, True], ids=["foreign-origin", "loop"])
+async def test_send_custom_headers_stops_at_redirect_boundary(*, loop: bool) -> None:
+    """Return the last response when a later redirect leaves the origin or the hop limit is reached."""
+    foreign_requests: list[web.Request] = []
+    visited: list[str] = []
+
+    async def foreign(request: web.Request) -> web.Response:
+        foreign_requests.append(request)
+        return web.Response()
+
+    other_app = web.Application()
+    other_app.router.add_get("/", foreign)
+    async with TestServer(other_app) as other_server:
+
+        async def redirect(request: web.Request) -> web.Response:
+            visited.append(request.path)
+            location = "/next" if request.path == "/start" or loop else str(other_server.make_url("/"))
+            return web.Response(status=307, headers={"Location": location}, text="redirect")
+
+        app = web.Application()
+        app.router.add_get("/{path}", redirect)
+        async with TestServer(app) as server:
+            client = MindRoomAsyncClient(
+                str(server.make_url("")),
+                "",
+                config=matrix_client_config(http_headers={"X-Custom": "fixture"}),
+            )
+            try:
+                async with await client.send("GET", "/start") as res:
+                    assert res.status == 307
+                    assert res.url.path == "/next"
+                    assert await res.text() == "redirect"
+            finally:
+                await client.close()
+
+    assert visited == ["/start", *(["/next"] * (5 if loop else 1))]
+    assert not foreign_requests
 
 
 @pytest.mark.asyncio
