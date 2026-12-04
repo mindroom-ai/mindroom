@@ -173,7 +173,6 @@ from mindroom.turn_restrictions import TurnRestrictions
 
 from .delivery_gateway import (
     FinalDeliveryRequest,
-    FinalizeStreamedResponseRequest,
     MatrixCompactionLifecycle,
     ResponseIdentity,
     SendTextRequest,
@@ -200,9 +199,8 @@ if TYPE_CHECKING:
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps
     from mindroom.reply_turn.inbox import InboxResponses
-    from mindroom.streaming import StreamInputChunk
     from mindroom.tool_jobs.conversation_key import ConversationKey
-    from mindroom.tool_system.events import ToolTraceEntry
+    from mindroom.tool_system.events import StreamInputChunk, ToolTraceEntry
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_origin import TurnOrigin
@@ -255,14 +253,6 @@ def _thread_resolved_in_turn(tool_context: ToolRuntimeContext) -> bool:
 def _shows_placeholder(request: ResponseRequest) -> bool:
     """Return whether the event this response writes over is a placeholder rather than an answer."""
     return existing_event(request)[1]
-
-
-def _replaceable_placeholder(request: ResponseRequest) -> bool:
-    """Return whether the adopted event holds only a placeholder that terminal handling may replace or redact.
-
-    A resumed reply shows its stopped attempt's work, which no failure may remove.
-    """
-    return _shows_placeholder(request) and _stopped_work() is None
 
 
 def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
@@ -2479,8 +2469,6 @@ class ResponseRunner:
                     response_stream,
                     response_identity=response_identity,
                     run_metadata_content=run_metadata_content,
-                    tool_trace=tool_trace,
-                    compactions=compactions,
                     final_extra_content=final_extra_content,
                     progress=progress,
                 )
@@ -2516,8 +2504,6 @@ class ResponseRunner:
         *,
         response_identity: ResponseIdentity,
         run_metadata_content: dict[str, Any],
-        tool_trace: list[ToolTraceEntry],
-        compactions: ReplyCompactions,
         final_extra_content: Callable[[], dict[str, Any] | None],
         progress: TurnProgress,
     ) -> FinalDeliveryOutcome:
@@ -2536,7 +2522,7 @@ class ResponseRunner:
                 participation=participation,
                 active_runs=self.active_runs,
             ):
-                transport_outcome = await self.deps.delivery_gateway.deliver_stream(
+                completion = await self.deps.delivery_gateway.deliver_stream(
                     StreamingDeliveryRequest(
                         target=runtime.tool_context.target,
                         identity=response_identity,
@@ -2546,14 +2532,11 @@ class ResponseRunner:
                         ),
                         existing_event_id=shown_event_id,
                         adopt_existing_placeholder=_shows_placeholder(request),
-                        show_tool_calls=runtime.show_tool_calls,
-                        # Keep the collector live until the stream snapshots settled metadata for the final edit.
+                        # Progress writes read the live metadata; the final write gets its own settled snapshot.
                         extra_content=ChainMap(
                             merge_response_extra_content(None, request.attachment_ids) or {},
                             run_metadata_content,
                         ),
-                        tool_trace_collector=tool_trace,
-                        compactions=compactions,
                         streaming_cls=turn.streaming_cls,
                         pipeline_timing=request.pipeline_timing,
                         visible_event_id_callback=progress.note_delivery_started,
@@ -2563,14 +2546,32 @@ class ResponseRunner:
                         pending_mid_turn_callback=self.lifecycle_coordinator.pending_mid_turn_callback(
                             runtime.tool_context.target,
                         ),
-                        allow_new_terminal_message=lambda: participation is None or participation.approved,
                         placeholder_ready=None if participation is None else participation.wait_for_approval,
                         resolved_in_turn=lambda: _thread_resolved_in_turn(runtime.tool_context),
                     ),
                 )
-            if request.pipeline_timing is not None:
-                request.pipeline_timing.mark("streaming_complete")
-            _raise_if_process_shutdown()
+                if request.pipeline_timing is not None:
+                    request.pipeline_timing.mark("streaming_complete")
+                try:
+                    _raise_if_process_shutdown()
+                except asyncio.CancelledError:
+                    if completion.record_live_presentation is not None:
+                        await completion.record_live_presentation()
+                    raise
+                if participation is not None and participation.is_silent:
+                    return participation_silence(participation)
+                progress.note_delivery_started()
+                delivery = await self.deps.delivery_gateway.deliver_final(
+                    FinalDeliveryRequest(
+                        target=runtime.tool_context.target,
+                        stream_completion=completion,
+                        identity=response_identity,
+                        extra_content=final_extra_content(),
+                        existing_event_id=shown_event_id,
+                        allow_new_terminal_message=None if participation is None else lambda: participation.approved,
+                    ),
+                )
+                self._note_final_delivery_timing(request, delivery)
         except asyncio.CancelledError as exc:
             log_cancelled_response(
                 self.deps.logger,
@@ -2582,23 +2583,6 @@ class ResponseRunner:
             )
             raise
 
-        if participation is not None and participation.is_silent:
-            return participation_silence(participation)
-        progress.note_delivery_started()
-        delivery = await self.deps.delivery_gateway.finalize_streamed_response(
-            FinalizeStreamedResponseRequest(
-                target=runtime.tool_context.target,
-                stream_transport_outcome=transport_outcome,
-                initial_delivery_kind="edited" if shown_event_id else "sent",
-                identity=response_identity,
-                tool_trace=tool_trace if runtime.show_tool_calls else None,
-                extra_content=final_extra_content(),
-                # Read again after the stream, which may have sent the reply's first event.
-                existing_event_id=existing_event_id(request),
-                existing_event_is_placeholder=_replaceable_placeholder(request),
-            ),
-        )
-        self._note_final_delivery_timing(request, delivery)
         return delivery
 
     async def _deliver_collected(

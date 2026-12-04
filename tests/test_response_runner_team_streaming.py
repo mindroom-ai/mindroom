@@ -32,7 +32,6 @@ from mindroom.final_delivery import (
     Failed,
     FailureCause,
     FinalDeliveryOutcome,
-    StreamTransportOutcome,
 )
 from mindroom.history.session_context import create_scope_session_storage, load_scope_session
 from mindroom.history.types import HistoryScope
@@ -61,7 +60,7 @@ from mindroom.response_turn import (
 )
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.session_storage.types import ConversationSession
-from mindroom.streaming import StreamingDeliveryError
+from mindroom.streaming import StreamCompletion, StreamingDeliveryError
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import FailedReply
@@ -87,7 +86,7 @@ from tests.response_runner_helpers import (
     answering_event,
     assert_interrupted_messages,
     attempt_in_place,
-    stream_transport,
+    stream_completion,
     turn_left_to_replay,
 )
 from tests.team_turn_helpers import scripted_team_stream
@@ -216,7 +215,7 @@ def _shows_then_waits(text: str = "Team hello", *, before: Callable[[], None] | 
     return attempt
 
 
-async def _fail_after_the_first_chunk(request: StreamingDeliveryRequest) -> StreamTransportOutcome:
+async def _fail_after_the_first_chunk(request: StreamingDeliveryRequest) -> StreamCompletion:
     """Fail a stream's delivery after its first chunk, as the streamer does: it closes the stream, then raises."""
     async with closing_async_stream(request.response_stream):
         await anext(request.response_stream)
@@ -377,7 +376,7 @@ async def test_team_delivery_exposes_fixed_shutdown_phase(
     boundary_cancelled = asyncio.Event()
     release_boundary = asyncio.Event()
 
-    async def retained_boundary(_request: object) -> StreamTransportOutcome | FinalDeliveryOutcome:
+    async def retained_boundary(_request: object) -> StreamCompletion | FinalDeliveryOutcome:
         boundary_started.set()
         try:
             await asyncio.Event().wait()
@@ -398,9 +397,9 @@ async def test_team_delivery_exposes_fixed_shutdown_phase(
         _set_gateway_method(
             gateway,
             "deliver_stream",
-            AsyncMock(return_value=stream_transport("$team-stream", "Team answer")),
+            AsyncMock(return_value=stream_completion("$team-stream", "Team answer")),
         )
-        _set_gateway_method(gateway, "_finalize_streamed_response", AsyncMock(side_effect=retained_boundary))
+        _set_gateway_method(gateway, "_deliver_final", AsyncMock(side_effect=retained_boundary))
 
     async def fake_team_response_stream(*_args: object, **_kwargs: object) -> AsyncIterator[str]:
         yield "Team answer"
@@ -840,11 +839,11 @@ async def test_team_session_started_fires_once_for_the_reply_that_creates_its_se
         unique_room_send_responses(bot.client)
         streamed = iter(range(1, 100))
 
-        async def consume_delivery(request: StreamingDeliveryRequest) -> StreamTransportOutcome:
+        async def consume_delivery(request: StreamingDeliveryRequest) -> StreamCompletion:
             rendered = "".join([str(chunk) async for chunk in request.response_stream])
             event_id = f"$streamed{next(streamed)}"
             request.visible_event_id_callback(event_id)
-            return stream_transport(event_id, rendered)
+            return stream_completion(event_id, rendered)
 
         coordinator.deps.delivery_gateway.deliver_stream.side_effect = consume_delivery
 
@@ -928,7 +927,7 @@ async def test_generate_team_response_helper_streaming_emits_session_started_aft
             orchestrator=team_orchestrator(config, runtime_paths),
         )
 
-        async def deliver_and_fail(request: StreamingDeliveryRequest) -> StreamTransportOutcome:
+        async def deliver_and_fail(request: StreamingDeliveryRequest) -> StreamCompletion:
             sequence.append("deliver")
             return await _fail_after_the_first_chunk(request)
 
@@ -992,12 +991,12 @@ async def test_generate_team_response_helper_streaming_delivery_carries_live_met
             orchestrator=team_orchestrator(config, runtime_paths),
         )
 
-        async def consume_delivery(request: object) -> StreamTransportOutcome:
+        async def consume_delivery(request: object) -> StreamCompletion:
             async for _chunk in request.response_stream:
                 pass
             # Snapshot after stream exhaustion, like the real final edit.
             captured_extra_content.append(request.extra_content)
-            return stream_transport("$team-final", "Team hello")
+            return stream_completion("$team-final", "Team hello")
 
         coordinator.deps.delivery_gateway.deliver_stream.side_effect = consume_delivery
 
@@ -1123,7 +1122,7 @@ async def test_generate_team_response_helper_persists_minimal_interrupted_histor
             message_target=MessageTarget.resolve("!test:localhost", "$thread-root", "$user_msg"),
             orchestrator=team_orchestrator(config, runtime_paths),
         )
-        _set_gateway_method(coordinator.deps.delivery_gateway, "edit_text", AsyncMock())
+        _set_gateway_method(coordinator.deps.delivery_gateway, "_edit_content", AsyncMock(return_value=None))
 
         resolution = await coordinator.generate_team_response_helper(
             _response_request(prompt="Hello", user_id="@alice:localhost", thread_id="$thread-root"),
@@ -1218,7 +1217,7 @@ async def test_generate_team_response_helper_preserves_visible_stream_when_final
         )
         _set_gateway_method(
             coordinator.deps.delivery_gateway,
-            "finalize_streamed_response",
+            "deliver_final",
             AsyncMock(
                 return_value=FinalDeliveryOutcome(
                     ending=Cancelled("interrupted"),
@@ -1230,11 +1229,11 @@ async def test_generate_team_response_helper_preserves_visible_stream_when_final
             ),
         )
 
-        async def consume_stream(request: object) -> StreamTransportOutcome:
+        async def consume_stream(request: object) -> StreamCompletion:
             accumulated = ""
             async for chunk in request.response_stream:
                 accumulated += str(chunk)
-            return stream_transport("$team-msg", accumulated)
+            return stream_completion("$team-msg", accumulated)
 
         _set_gateway_method(
             coordinator.deps.delivery_gateway,
@@ -1349,7 +1348,7 @@ async def test_generate_team_response_helper_preserves_visible_stream_on_late_fi
         )
         _set_gateway_method(
             coordinator.deps.delivery_gateway,
-            "finalize_streamed_response",
+            "deliver_final",
             AsyncMock(
                 return_value=FinalDeliveryOutcome(
                     ending=Failed(FailureCause.ERROR, "delivery crash"),
@@ -1361,11 +1360,11 @@ async def test_generate_team_response_helper_preserves_visible_stream_on_late_fi
             ),
         )
 
-        async def consume_stream(request: object) -> StreamTransportOutcome:
+        async def consume_stream(request: object) -> StreamCompletion:
             accumulated = ""
             async for chunk in request.response_stream:
                 accumulated += str(chunk)
-            return stream_transport("$team-msg", accumulated)
+            return stream_completion("$team-msg", accumulated)
 
         _set_gateway_method(
             coordinator.deps.delivery_gateway,
@@ -1418,7 +1417,7 @@ async def test_generate_team_response_helper_settles_late_failure_without_finali
         )
         _set_gateway_method(
             coordinator.deps.delivery_gateway,
-            "finalize_streamed_response",
+            "deliver_final",
             AsyncMock(
                 return_value=FinalDeliveryOutcome(ending=Failed(FailureCause.ERROR, "stream boom")),
             ),
@@ -1433,7 +1432,7 @@ async def test_generate_team_response_helper_settles_late_failure_without_finali
     # The reply's own event: the placeholder its stream and notes write into.
     assert resolution == Owned()
     assert answering_event(effects) == "$thinking"
-    coordinator.deps.delivery_gateway.finalize_streamed_response.assert_not_awaited()
+    coordinator.deps.delivery_gateway.deliver_final.assert_not_awaited()
     coordinator.deps.delivery_gateway.deps.response_hooks._emit_cancelled_response.assert_awaited_once()
 
 
@@ -1550,7 +1549,7 @@ async def test_generate_team_response_helper_emits_session_started_after_persist
             message_target=MessageTarget.resolve("!test:localhost", "$thread-root", "$user_msg"),
             orchestrator=team_orchestrator(config, runtime_paths),
         )
-        _set_gateway_method(coordinator.deps.delivery_gateway, "edit_text", AsyncMock())
+        _set_gateway_method(coordinator.deps.delivery_gateway, "_edit_content", AsyncMock(return_value=None))
 
         resolution = await coordinator.generate_team_response_helper(
             _response_request(prompt="Hello", user_id="@alice:localhost", thread_id="$thread-root"),
@@ -1623,12 +1622,12 @@ async def test_generate_team_response_helper_streaming_emits_session_started_aft
             orchestrator=team_orchestrator(config, runtime_paths),
         )
 
-        async def consume_delivery_and_cancel(request: object) -> StreamTransportOutcome:
+        async def consume_delivery_and_cancel(request: object) -> StreamCompletion:
             accumulated = ""
             async for chunk in request.response_stream:
                 accumulated += str(chunk)
                 sequence.append(f"deliver:{accumulated}")
-            return stream_transport("$team-msg", accumulated)
+            return stream_completion("$team-msg", accumulated)
 
         coordinator.deps.delivery_gateway.deliver_stream.side_effect = consume_delivery_and_cancel
 
@@ -1783,10 +1782,10 @@ async def test_generate_team_response_helper_links_its_reply_event_to_the_report
             orchestrator=team_orchestrator(config, runtime_paths),
         )
 
-        async def consume_delivery(request: StreamingDeliveryRequest) -> StreamTransportOutcome:
+        async def consume_delivery(request: StreamingDeliveryRequest) -> StreamCompletion:
             async for _chunk in request.response_stream:
                 pass
-            return stream_transport("$team-final", "Team hello")
+            return stream_completion("$team-final", "Team hello")
 
         coordinator.deps.delivery_gateway.deliver_stream.side_effect = consume_delivery
         # The runner's state writer is a test double; its linkage writes through the real writer.
@@ -1887,12 +1886,12 @@ async def test_generate_team_response_helper_uses_delivery_result_ending_for_fai
             coordinator.deps.delivery_gateway,
             "deliver_stream",
             AsyncMock(
-                return_value=stream_transport("$team-msg", "Team hello"),
+                return_value=stream_completion("$team-msg", "Team hello"),
             ),
         )
         _set_gateway_method(
             coordinator.deps.delivery_gateway,
-            "finalize_streamed_response",
+            "deliver_final",
             AsyncMock(
                 return_value=FinalDeliveryOutcome(ending=Failed(FailureCause.ERROR, "stream failure")),
             ),
@@ -1963,9 +1962,9 @@ async def test_generate_team_response_helper_persists_interrupted_history_after_
         )
         _install_inert_post_response_effects(coordinator)
 
-        async def consume_delivery(request: StreamingDeliveryRequest) -> StreamTransportOutcome:
+        async def consume_delivery(request: StreamingDeliveryRequest) -> StreamCompletion:
             rendered = "".join([str(chunk) async for chunk in request.response_stream])
-            return stream_transport("$team-final", rendered)
+            return stream_completion("$team-final", rendered)
 
         coordinator.deps.delivery_gateway.deliver_stream.side_effect = consume_delivery
 

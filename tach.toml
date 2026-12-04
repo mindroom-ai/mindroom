@@ -4663,8 +4663,6 @@ depends_on = [
 path = "mindroom.delivery_gateway"
 depends_on = [
     "mindroom.ai_run_metadata",
-    "mindroom.cancellation",
-    "mindroom.failure_text",
     "mindroom.live_frames.frames",
     "mindroom.matrix.provenance",
     "mindroom.response_lifecycle",
@@ -9332,7 +9330,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.tool_system.events"
-depends_on = ["mindroom.constants", "mindroom.redaction"]
+depends_on = ["mindroom.constants", "mindroom.redaction", "mindroom.llm", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.tool_system.approval_exemptions"
@@ -9859,8 +9857,6 @@ depends_on = [
     "mindroom.live_frames.frames",
     "mindroom.live_frames.publisher",
     "mindroom.live_frames.transport",
-    "mindroom.error_handling",
-    "mindroom.final_delivery",
     "mindroom.logging_config",
     "mindroom.timing",
 ]
@@ -11866,6 +11862,11 @@ expose = [
     "with_stored_calls",
 ]
 from = ["mindroom.tool_system.events"]
+
+[[interfaces]]
+expose = ["tool_entry_live_started_at", "tool_trace_identity", "tool_traces_match"]
+from = ["mindroom.tool_system.events"]
+visibility = ["mindroom.streaming"]
 
 [[interfaces]]
 expose = ["ensure_visible_tool_marker_spacing"]

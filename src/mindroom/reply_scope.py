@@ -857,6 +857,7 @@ def pause_decision(
     *,
     in_place: bool,
     stage: rl.WriteStage | None,
+    frozen_display: Presentation | None = None,
 ) -> Decide:
     """Return the rule that pauses a span's reply for approval."""
     write = rl.PauseWrite(
@@ -864,6 +865,7 @@ def pause_decision(
         prepared_revision=handle.reply.revision,
         stage=stage,
         confirms=handle.unconfirmed_progress,
+        frozen_display=None if frozen_display is None else encode_presentation(frozen_display),
     )
     return lambda reply, span: rl.pause(
         reply,
@@ -903,6 +905,7 @@ def pause_write(
     *,
     in_place: bool,
     enqueue: ReplyRowEnqueuer,
+    frozen_display: Presentation | None = None,
 ) -> ReplyWrite:
     """Return a reply's pause row, recorded with the continuation that holds the paused run."""
     return ReplyWrite(
@@ -910,7 +913,13 @@ def pause_write(
         handle=handle,
         stage=rl.WriteStage.EDIT,
         shown=shown,
-        decide=pause_decision(handle, shown, in_place=in_place, stage=rl.WriteStage.EDIT),
+        decide=pause_decision(
+            handle,
+            shown,
+            in_place=in_place,
+            stage=rl.WriteStage.EDIT,
+            frozen_display=frozen_display,
+        ),
         enqueue=enqueue,
     )
 

@@ -53,17 +53,16 @@ from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput, persis
 from mindroom.history.run_checkpoint import recover_stopped_run, wake_was_folded
 from mindroom.history.session_context import load_scrubbed_scope_session
 from mindroom.history.turn_recorder import TurnRecorder
-from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.messages import EMPTY_META, MessageMeta, wake_prompt_event
 from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import RunRequirement, RunStatus, ToolExecution
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import owner_run_metadata
-from mindroom.streaming import StreamingLifecycleSuspensionError, StreamingPresentation, StreamInputChunk
+from mindroom.streaming import StreamingLifecycleSuspensionError, StreamingPresentation
 from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
-from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply, StructuredStreamChunk
+from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
 
 if TYPE_CHECKING:
@@ -92,7 +91,7 @@ if TYPE_CHECKING:
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.skill_learning.capture import SkillReviewCapture
     from mindroom.timing import DispatchPipelineTiming
-    from mindroom.tool_system.events import ToolTraceEntry
+    from mindroom.tool_system.events import StreamInputChunk, ToolTraceEntry
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.usage.storage import IndependentUsageKind
@@ -659,28 +658,6 @@ class ResponsePausedForApproval(StreamingLifecycleSuspensionError):  # noqa: N81
         self.paused = paused
 
 
-def _apply_collected_chunk(presentation: CollectedStreamPresentation, chunk: StreamInputChunk) -> None:
-    """Fold one stream chunk into a collected presentation; a team's document arrives whole in each structured chunk."""
-    if isinstance(chunk, str):
-        presentation.show_text(chunk)
-    elif isinstance(chunk, TextDelta):
-        presentation.append_text(chunk.text, separate=chunk.separate)
-    elif isinstance(chunk, FailedReply):
-        presentation.show_text(chunk.text)
-    elif isinstance(chunk, StructuredStreamChunk):
-        presentation.show_document(chunk)
-    elif isinstance(chunk, RunFinished):
-        if chunk.record.content is not None:
-            presentation.canonical_final_body_candidate = chunk.record.content
-    elif isinstance(chunk, ToolStarted):
-        presentation.start_tool(chunk.call, origin=chunk.origin)
-    elif isinstance(chunk, ToolCompleted):
-        presentation.complete_tool(chunk.call, origin=chunk.origin)
-    elif isinstance(chunk, ToolProgress):
-        presentation.show_tool_progress(chunk.tool_call_id, chunk.text)
-    # Reasoning is shown only while a reply streams; a collected reply drops it.
-
-
 async def collect_streamed_response_content(
     response_stream: AsyncIterator[StreamInputChunk],
     *,
@@ -695,7 +672,7 @@ async def collect_streamed_response_content(
     try:
         async with closing_async_stream(response_stream):
             async for chunk in response_stream:
-                _apply_collected_chunk(presentation, chunk)
+                presentation.apply_chunk(chunk)
                 if on_update is not None:
                     await on_update()
     except ResponsePausedForApproval as error:

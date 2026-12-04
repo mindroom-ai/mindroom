@@ -44,7 +44,6 @@ from mindroom.delivery_gateway import (
     DeliveryStage,
     EditTextRequest,
     FinalDeliveryRequest,
-    FinalizeStreamedResponseRequest,
     ResponseIdentity,
     SendTextRequest,
     StreamingDeliveryRequest,
@@ -67,7 +66,6 @@ from mindroom.final_delivery import (
     Failed,
     FailureCause,
     Owed,
-    StreamTransportOutcome,
     Suppressed,
     Suppression,
 )
@@ -90,7 +88,7 @@ from mindroom.reply_scope import current_span, initial_write, terminal_write
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
-from mindroom.streaming import ProgressPermission
+from mindroom.streaming import ProgressPermission, StreamCompletion
 from mindroom.tool_system.events import ToolTraceEntry, tool_markers_out_of_text
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
@@ -394,6 +392,9 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         A full turn's lifecycle also awaits `_emit_after_response` and `_emit_turn_event` on the gateway's hooks.
         """
         return MagicMock(
+            apply_final_response_transform=AsyncMock(
+                side_effect=lambda *, response_text, **_kwargs: SimpleNamespace(response_text=response_text),
+            ),
             apply_before_response=AsyncMock(
                 side_effect=lambda *, identity, response_text, tool_trace, extra_content: ResponseDraft(
                     response_text=response_text,
@@ -844,16 +845,16 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                     room_id=_ROOM_ID,
                     regenerated_event_id="$prior_answer",
                 ) as handle:
-                    outcome = await gateway.finalize_streamed_response(
-                        FinalizeStreamedResponseRequest(
+                    outcome = await gateway.deliver_final(
+                        FinalDeliveryRequest(
                             target=request.target,
                             # The regeneration's stream ran to its end without showing anything.
-                            stream_transport_outcome=StreamTransportOutcome(
-                                last_physical_stream_event_id="$prior_answer",
-                                rendered_body=None,
-                                visible_body_state="none",
+                            stream_completion=StreamCompletion(
+                                span=Segment(kind="answer", text=""),
+                                event_id="$prior_answer",
+                                acknowledged_body=None,
+                                acknowledged_visible_state="none",
                             ),
-                            initial_delivery_kind="edited",
                             identity=request.identity,
                             tool_trace=None,
                             extra_content=None,
@@ -900,23 +901,26 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                 room_id=_ROOM_ID,
                 placeholder_event_id="$placeholder",
             ) as handle:
-                outcome = await gateway.finalize_streamed_response(
-                    FinalizeStreamedResponseRequest(
-                        target=target,
-                        stream_transport_outcome=StreamTransportOutcome(
-                            last_physical_stream_event_id="$placeholder",
-                            rendered_body="Thinking...",
-                            visible_body_state="placeholder_only",
-                            failed=failed,
+                with patch.object(
+                    DeliveryGateway,
+                    "_capture_reply_row",
+                    AsyncMock(side_effect=RuntimeError("capture failed")),
+                ):
+                    outcome = await gateway.deliver_final(
+                        FinalDeliveryRequest(
+                            target=target,
+                            stream_completion=StreamCompletion(
+                                span=Segment(kind="answer", text="Answer" if failed else ""),
+                                event_id="$placeholder",
+                                acknowledged_body="Thinking...",
+                                acknowledged_visible_state="placeholder_only",
+                            ),
+                            identity=_identity(),
+                            tool_trace=None,
+                            extra_content=None,
+                            existing_event_id="$placeholder",
                         ),
-                        initial_delivery_kind="edited",
-                        identity=_identity(),
-                        tool_trace=None,
-                        extra_content=None,
-                        existing_event_id="$placeholder",
-                        existing_event_is_placeholder=True,
-                    ),
-                )
+                    )
                 outcome = await end_span_as_locked_turn(gateway, handle, target, outcome)
 
         gateway.deps.runtime.client.room_redact.assert_not_awaited()
@@ -1023,16 +1027,16 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                     outcome = await gateway.deliver_final(request)
                 elif ending == "streamed_answer":
                     # The stream showed nothing, and the run's final event carried the whole answer.
-                    outcome = await gateway.finalize_streamed_response(
-                        FinalizeStreamedResponseRequest(
+                    outcome = await gateway.deliver_final(
+                        FinalDeliveryRequest(
                             target=request.target,
-                            stream_transport_outcome=StreamTransportOutcome(
-                                last_physical_stream_event_id=None,
-                                rendered_body=None,
-                                visible_body_state="none",
+                            stream_completion=StreamCompletion(
+                                span=Segment(kind="answer", text=""),
+                                event_id=None,
+                                acknowledged_body=None,
+                                acknowledged_visible_state="none",
                                 canonical_final_body_candidate="the answer",
                             ),
-                            initial_delivery_kind="sent",
                             identity=request.identity,
                             tool_trace=None,
                             extra_content=None,
@@ -1077,20 +1081,19 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             ) as handle:
                 assert await handle.runtime.write_ahead(handle, Presentation()) is ProgressPermission.SEND
                 handle.unconfirmed_progress = rl.ProgressConfirmation(event_id="$prior_answer", placeholder_only=True)
-                outcome = await gateway.finalize_streamed_response(
-                    FinalizeStreamedResponseRequest(
+                outcome = await gateway.deliver_final(
+                    FinalDeliveryRequest(
                         target=target,
-                        stream_transport_outcome=StreamTransportOutcome(
-                            last_physical_stream_event_id="$prior_answer",
-                            rendered_body="Thinking...",
-                            visible_body_state="placeholder_only",
+                        stream_completion=StreamCompletion(
+                            span=Segment(kind="answer", text=""),
+                            event_id="$prior_answer",
+                            acknowledged_body="Thinking...",
+                            acknowledged_visible_state="placeholder_only",
                         ),
-                        initial_delivery_kind="edited",
                         identity=_identity(),
                         tool_trace=None,
                         extra_content=None,
                         existing_event_id="$prior_answer",
-                        existing_event_is_placeholder=False,
                     ),
                 )
                 outcome = await end_span_as_locked_turn(gateway, handle, target, outcome)
@@ -1348,7 +1351,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway.deps.response_hooks.apply_before_response = AsyncMock(side_effect=RuntimeError("hook failed"))
         send_text = AsyncMock(return_value="$unexpected")
 
-        with patch.object(DeliveryGateway, "send_text", new=send_text):
+        with patch.object(DeliveryGateway, "_send_text", new=send_text):
             outcome = await final_in_span(gateway, alice, self._final_request("answer"))
 
         assert outcome.ending == Failed(FailureCause.HOOK_FAILED)
@@ -3151,27 +3154,6 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         client.upload.assert_not_awaited()
         client.room_send.assert_not_awaited()
 
-    async def test_the_stream_is_given_both_terminal_paths(self, tmp_path: Path, alice: PrincipalStore) -> None:
-        """Streaming has to be handed the durable sender, not just the editor.
-
-        The two callbacks are what make a streamed answer recoverable, and a
-        stream reaches its answer through whichever one applies. Passing only
-        the editor leaves the no-placeholder shape silently direct.
-        """
-        gateway = _gateway(tmp_path, FakeOutbox())
-        request = StreamingDeliveryRequest(
-            target=MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True),
-            response_stream=_empty_stream(),
-            identity=_identity(),
-        )
-
-        with patch("mindroom.delivery_gateway.send_streaming_response", AsyncMock()) as stream:
-            async with reply_span(alice, source_event_id="$cause", room_id=request.target.room_id):
-                await gateway.deliver_stream(request)
-
-        assert stream.await_args.kwargs["terminal_edit"] is not None
-        assert stream.await_args.kwargs["terminal_send"] is not None
-
     async def test_streamed_reply_names_its_human_requester(self, tmp_path: Path, alice: PrincipalStore) -> None:
         """A streamed reply carries its human requester like a sent one, without freezing the caller's metadata."""
         gateway = _gateway(tmp_path, FakeOutbox())
@@ -3230,9 +3212,17 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                 room_id=_ROOM_ID,
                 placeholder_event_id="$placeholder",
             ):
-                outcome = await gateway.deliver_stream(request)
+                completion = await gateway.deliver_stream(request)
+                outcome = await gateway.deliver_final(
+                    FinalDeliveryRequest(
+                        target=request.target,
+                        identity=request.identity,
+                        existing_event_id=request.existing_event_id,
+                        stream_completion=completion,
+                    ),
+                )
 
-        assert not outcome.failed
+        assert outcome.ending == Completed()
         final = await _turn_row(alice, DeliveryStage.FINAL)
         assert final.edits_event_id == "$placeholder"
         assert final.payload[STREAM_STATUS_KEY] == STREAM_STATUS_COMPLETED
@@ -5065,7 +5055,7 @@ async def test_a_whole_reply_write_sends_its_trace_only_when_tool_calls_show(sho
 
     assert body.startswith("Earlier work\n\n")
     assert body.endswith("Waiting for approval")
-    assert trace == ([lookup] if show_tool_calls else None)
+    assert trace == ((lookup,) if show_tool_calls else ())
 
 
 @pytest.mark.asyncio
