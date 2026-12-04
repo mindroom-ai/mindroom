@@ -286,7 +286,7 @@ async def test_a_replay_s_prompt_lists_the_recovered_calls_the_agent_s_history_l
     account = interrupted_attempt_model_prompt(
         "Do the work",
         span_kind=rl.SpanKind.REPLAY,
-        unfinished=None,
+        stopped_work=None,
         recorded=(
             ToolTraceEntry(type="tool_call_completed", tool_name="read_file", result_preview="contents of a"),
             ToolTraceEntry(type="tool_call_started", tool_name="run_shell_command", args_preview="cmd=sleep 60"),

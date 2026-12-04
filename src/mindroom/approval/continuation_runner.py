@@ -141,7 +141,6 @@ from mindroom.reply_turn.request import (
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt
 from mindroom.run_telemetry import TurnTelemetry, prior_approval_provider_calls, project_run_telemetry
 from mindroom.session_storage.lanes import run_session_storage_operation
-from mindroom.streaming import PROGRESS_PLACEHOLDER
 from mindroom.teams.resume import continue_paused_team_run, hydrate_team_member_runs
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.events import body_without_tool_markers
@@ -162,7 +161,7 @@ if TYPE_CHECKING:
     from mindroom.response_lifecycle import ResponseLifecycleCoordinator
     from mindroom.run_telemetry import RunTelemetry
     from mindroom.session_storage.store import ConversationStore
-    from mindroom.streaming import ProgressPublisher
+    from mindroom.streaming import ProgressPublisher, ProgressStream
     from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -204,6 +203,7 @@ def _paused_answer() -> PausedAnswer:
 
 def _paused_presentation(handle: SpanHandle, paused: PausedAttempt, *, waiting_text: str | None) -> Presentation:
     """Return what a span's reply shows while it waits for approval."""
+    # The resume restores this trace even when the pause's Matrix payload hides tools.
     return handle.presentation(
         paused.response_text or "",
         tuple(paused.tool_trace),
@@ -375,7 +375,7 @@ class ApprovalContinuationRunner:
             visible_text = (
                 paused.acknowledged_response_text
                 if paused.acknowledged_response_text is not None
-                else snapshot_text or plan.waiting_text or PROGRESS_PLACEHOLDER
+                else snapshot_text or plan.waiting_text or AGENT_PLACEHOLDER
             )
             stream_status = STREAM_STATUS_APPROVAL_PENDING if approval_pending else STREAM_STATUS_PENDING
             shown = await self._show_pause(
@@ -768,7 +768,7 @@ class ApprovalContinuationRunner:
         )
         approval_pending = plan.waiting_text is not None
         visible_tool_trace = tuple(paused.tool_trace) if current.show_tool_calls else ()
-        visible_text = paused.response_text or plan.waiting_text or PROGRESS_PLACEHOLDER
+        visible_text = paused.response_text or plan.waiting_text or AGENT_PLACEHOLDER
         stream_status = STREAM_STATUS_APPROVAL_PENDING if approval_pending else STREAM_STATUS_PENDING
         advance = ApprovalAdvance(
             approval_id=current.approval_id,
@@ -928,7 +928,7 @@ class ApprovalContinuationRunner:
                 handle.set_reply_model(model)
         # Streaming requesters watch the resumed work in the reply it continues, unless the turn is quiet.
         # Progress closes before any terminal edit, which stays owned below.
-        progress_scope: AbstractAsyncContextManager[ProgressPublisher | None] = (
+        progress_scope: AbstractAsyncContextManager[ProgressStream | None] = (
             self.deps.delivery_gateway.stream_progress(
                 target=target,
                 event_id=claimed.response_event_id,
@@ -971,6 +971,7 @@ class ApprovalContinuationRunner:
                             tuple(tool_trace) if request.silent_schedule and not claimed.show_tool_calls else ()
                         ),
                         extra_content=merge_response_extra_content(result.metadata_content, claimed.attachment_ids),
+                        live_checkpoint=progress.live_checkpoint if progress is not None else None,
                     ),
                 ),
                 current,

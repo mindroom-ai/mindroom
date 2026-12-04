@@ -19,6 +19,7 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.message_target import MessageTarget
+from mindroom.reply_presentation import Presentation, Segment
 from mindroom.streaming import ProgressState, StreamingResponse
 from tests.conftest import bind_runtime_paths, test_runtime_paths
 
@@ -216,7 +217,10 @@ async def test_shutdown_fenced_delivery_exception_and_non_final_stream_edit_log_
         return_value=nio.RoomSendError("unknown error", room_id=_ROOM_ID, http_status=502),
     )
     stream.terminal_edit = AsyncMock(return_value=None)
-    progress = ProgressState(text="x", tool_trace=(), presentation_state=None, placeholder_only=False)
+    progress = ProgressState(
+        presentation=Presentation(segments=(Segment(kind="answer", text="x"),)),
+        placeholder_only=False,
+    )
     with capture_logs() as edit_logs:
         await stream._send_content(
             edit_client,
