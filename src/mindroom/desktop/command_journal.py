@@ -499,7 +499,7 @@ class DesktopCommandJournal:
     def _import_legacy(self, path: Path) -> None:
         if self._database.execute("SELECT 1 FROM metadata WHERE key='legacy_imported'").fetchone():
             return
-        if not _existing_private_journal(path):
+        if not _existing_private_journal(path, allow_dangling_symlink=True):
             return
         try:
             entries, sequences = parse_legacy_records(json.loads(path.read_text(encoding="utf-8")))
@@ -570,11 +570,16 @@ def _delivery_id(controller_key: str, encoded_response: str) -> str:
     ).hexdigest()
 
 
-def _existing_private_journal(path: Path) -> bool:
+def _existing_private_journal(path: Path, *, allow_dangling_symlink: bool = False) -> bool:
     try:
         mode = path.lstat().st_mode
+        if allow_dangling_symlink and stat.S_ISLNK(mode):
+            path.stat()  # Skip a missing legacy target, but reject a live link below.
     except FileNotFoundError:
         return False
+    except OSError as exc:
+        msg = "Desktop journal path could not be inspected."
+        raise DesktopCommandJournalError(msg) from exc
     if not stat.S_ISREG(mode):
         msg = "Desktop journal must be a regular file."
         raise DesktopCommandJournalError(msg)

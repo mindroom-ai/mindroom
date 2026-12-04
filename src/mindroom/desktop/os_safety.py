@@ -30,18 +30,15 @@ PROTECTED_SECURITY_APP_IDS: frozenset[str] = frozenset(
 )
 _PROTECTED_SECURITY_APP_IDS_LOWER = frozenset(app_id.lower() for app_id in PROTECTED_SECURITY_APP_IDS)
 # Direct targeting only. Seeing one of these apps does not block primary-screen access.
-_PROTECTED_PASSWORD_MANAGER_IDS = frozenset(
-    {
-        "com.1password.1password",
-        "com.1password.safari",
-        "com.agilebits.onepassword7",
-        "com.bitwarden.desktop",
-        "org.keepassxc.keepassxc",
-        "com.dashlane.dashlanephonefinal",
-        "me.proton.pass.electron",
-        "me.proton.pass.catalyst",
-        "in.sinew.enpass-desktop",
-    },
+_PASSWORD_MANAGER_PREFIXES = (
+    "com.1password.",
+    "com.agilebits.onepassword",
+    "com.bitwarden.desktop",
+    "com.bitwarden.beta.desktop",
+    "org.keepassxc.",
+    "com.dashlane.dashlane",
+    "me.proton.pass.",
+    "in.sinew.enpass",
 )
 _PROTECTED_WINDOW_OWNER_NAMES: dict[str, str] = {
     "securityagent": "com.apple.SecurityAgent",
@@ -114,7 +111,7 @@ _MESSAGING_APP_HINT = (
 )
 _MAIL_APP_HINT = (
     "Mail hint: verify To, CC, and Subject and focus the message body before typing; "
-    "confirm with the user before clicking Send."
+    "confirm with the user before sending."
 )
 _TERMINAL_APP_HINT = (
     "Terminal hint: prefer the desktop shell tool for running commands and reading full output; "
@@ -220,7 +217,7 @@ def is_protected_system_app(bundle_id: str) -> bool:
 def is_protected_app(bundle_id: str) -> bool:
     """Return whether an app is blocked from direct targeting, regardless of control scope."""
     normalized = bundle_id.strip().lower()
-    return normalized in _PROTECTED_SECURITY_APP_IDS_LOWER or normalized in _PROTECTED_PASSWORD_MANAGER_IDS
+    return normalized in _PROTECTED_SECURITY_APP_IDS_LOWER or normalized.startswith(_PASSWORD_MANAGER_PREFIXES)
 
 
 def protected_security_app_error(bundle_id: str, *, via_primary_screen: bool = False) -> str:

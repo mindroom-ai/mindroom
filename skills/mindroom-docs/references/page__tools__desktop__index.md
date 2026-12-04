@@ -289,6 +289,7 @@ A pre-armed JavaScript dialog answer only runs under the same live control grant
   `primary-screen` screenshots and input also fail closed whenever any of those protected security apps is frontmost or visible on screen.
 - **Third-party password managers are excluded from direct targeting**: Agents cannot list, launch, observe, or control supported versions of 1Password (including 1Password 7 and 1Password for Safari), Bitwarden, KeePassXC, Dashlane, Proton Pass, or Enpass by app ID, even under full control.
   Local app pickers can still list and save password managers, and access can start with only password managers selected.
+  Password-manager extensions in an allowlisted browser remain reachable through that browser.
   A visible third-party password manager does not block `primary-screen` screenshots or input, so close or hide its windows if you do not want the agent to see or interact with them.
 - **No remote authority**: Cloud configuration, chat messages, and model output cannot enable control or full control, extend a lease, change local allowlists or folders, enable shell commands, or approve one.
 - **Ending or interrupting control**: **Revoke** in the macOS app or its menu, **Stop Access**, or stopping the terminal bridge ends a control lease; the pointer position never does.

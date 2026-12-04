@@ -131,6 +131,8 @@ def test_protected_security_app_ids_and_targetability() -> None:
         assert app_targetable(app_id, frozenset(), all_apps=True) is False
     assert is_protected_system_app("com.apple.TextEdit") is False
     assert app_targetable("com.apple.TextEdit", frozenset(), all_apps=True) is True
+    assert app_targetable("ch.protonmail.desktop", frozenset(), all_apps=True) is True
+    assert app_targetable("com.bitwarden.authenticator", frozenset(), all_apps=True) is True
 
 
 def _fake_app(bundle_id: str, pid: int) -> SimpleNamespace:
@@ -335,7 +337,10 @@ def test_find_visible_protected_security_app_handles_non_dict_mapping_bounds() -
                 "com.1password.1password",
                 "com.1password.safari",
                 "com.agilebits.onepassword7",
+                "com.agilebits.onepassword-osx",
                 "com.bitwarden.desktop",
+                "com.bitwarden.desktop.beta",
+                "com.bitwarden.beta.desktop",
                 "org.keepassxc.keepassxc",
                 "com.dashlane.dashlanephonefinal",
                 "me.proton.pass.electron",
@@ -1765,7 +1770,7 @@ def test_per_app_guidance_hint_covers_expanded_macos_app_families() -> None:
         ),
         "mail": (
             ("com.apple.mail", "com.microsoft.Outlook"),
-            ("Send", "confirm"),
+            ("confirm with the user before sending",),
         ),
         "terminal": (
             ("com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable"),
