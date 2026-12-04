@@ -381,7 +381,7 @@ _DESKTOP_CONTROL_PARAMETERS: dict[str, object] = {
 _DESKTOP_READ_DESCRIPTION = (
     "Inspect the requester's paired local computer.\n"
     "Status: status reports enabled capabilities (apps, folders, shell); gui_mode (observe_only/control) covers app "
-    "control only. Use action='request_status' with request_id to recover unknown/timed-out desktop or shell outcomes "
+    "control only. For a missing or timed-out desktop or shell reply, use action='request_status' with request_id "
     "without repeating the action.\n"
     "Apps: list_apps -> get_app_state, wait_for (poll until text/role is present or absent), or screenshot "
     "(pass window_id from state.windows to target a specific window). "
