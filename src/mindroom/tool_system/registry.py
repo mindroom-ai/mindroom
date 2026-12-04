@@ -12,11 +12,12 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
+from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess, ToolMetadata, ToolValidationInfo
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Collection, Iterator, Mapping
 
     from mindroom.tool_system.authoring import Toolkit
 
@@ -127,14 +128,18 @@ class ToolRegistry:
         """Return toolkit names whose availability depends on an in-process grant."""
         return frozenset(name for grant in self.local_toolkits.values() for name in grant)
 
-    def with_toolkit_grants(self, grants: ToolkitGrants) -> ToolRegistry:
+    def with_toolkit_grants(self, grants: ToolkitGrants, *, reserved_names: Collection[str]) -> ToolRegistry:
         """Register metadata for borrowed toolkits, without sharing their instances across agents."""
         if not grants:
             return self
         functions: dict[str, set[str]] = {}
         for grant in grants.values():
             for name, toolkit in grant.items():
-                if name in self.entries or name in self.unavailable:
+                canonical = canonical_tool_name(name)
+                if name != canonical:
+                    msg = f"In-process toolkit {name!r} is an alias for {canonical!r}"
+                    raise ToolMetadataValidationError(msg)
+                if name in self.entries or name in self.unavailable or name in reserved_names:
                     msg = f"In-process toolkit {name!r} conflicts with a registered tool"
                     raise ToolMetadataValidationError(msg)
                 functions.setdefault(name, set()).update(toolkit.functions)

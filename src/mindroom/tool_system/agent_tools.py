@@ -250,17 +250,16 @@ class AgentTools:
             paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
             or self.runs_in_worker(entry.name, tool_placement(paths, self.tools))
         )
-        metadata = self.tools.entries[entry.name]
+        available_functions = None
         if (toolkit := self.local_toolkits.get(entry.name)) is not None:
             # Keep schema adaptation off the config-validation import path.
             from mindroom.tool_system.toolkits import toolkit_function_names  # noqa: PLC0415
 
-            if not (names := toolkit_function_names(toolkit)):
-                return frozenset(), False
-            metadata = replace(metadata, function_names=names)
+            available_functions = toolkit_function_names(toolkit)
         return offered_functions(
-            metadata,
+            self.tools.entries[entry.name],
             settings.values,
+            available_functions=available_functions,
             validate_filters=validate_filters,
             runs_in_worker=runs_in_worker,
         )

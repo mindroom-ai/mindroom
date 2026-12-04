@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import weakref
+from datetime import date
 from functools import wraps
 from typing import TYPE_CHECKING
 
@@ -89,13 +90,44 @@ def test_configured_hook_snapshots_are_interned_only_while_live(tmp_path: Path) 
     assert len(first.generation._hooks) == 2
 
 
-def _workspace_toolkit(label: str, agent: str) -> Toolkit:
+def test_hook_snapshots_preserve_nested_python_settings_types(tmp_path: Path) -> None:
+    """A date and its ISO string compile into hooks with their original settings."""
+    source = _plugin(tmp_path / "greet")
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "state")
+    cutoff = date(2026, 12, 4)
+    config = _config()
+
+    def configured(value: date | str) -> plugins.ConfigPlugins:
+        config["plugins"] = [{"path": str(source.parent), "settings": {"schedule": [{"cutoff": value}]}}]
+        validated = validate_config(config, agent="coder", storage=paths.storage_root, config_dir=paths.config_dir)
+        return plugins.load_headless_plugins(validated, paths)
+
+    typed = configured(cutoff)
+    text = configured(cutoff.isoformat())
+    assert typed.generation is text.generation
+    assert typed.hooks is not text.hooks
+    (typed_hook,) = typed.hooks.hooks_for("tool:result_transform")
+    (text_hook,) = text.hooks.hooks_for("tool:result_transform")
+    assert typed_hook.settings["schedule"][0]["cutoff"] == cutoff
+    assert text_hook.settings["schedule"][0]["cutoff"] == cutoff.isoformat()
+
+
+def test_borrowed_toolkit_name_cannot_alias_a_configured_tool(tmp_path: Path) -> None:
+    """A toolkit alias must not slip past the filters on its canonical name."""
+    config = _config()
+    config["agents"]["coder"]["tools"] = [{"file": {"include_tools": ["workspace_read"]}}]
+    borrowed = _workspace_toolkit("borrowed", "coder", name="file")
+    with pytest.raises(HeadlessConfigError, match="'file' is an alias for 'filesystem'"):
+        validate_config(config, agent="coder", storage=tmp_path, toolkits=[borrowed])
+
+
+def _workspace_toolkit(label: str, agent: str, *, name: str = "workspace_api", include_writer: bool = True) -> Toolkit:
     async def workspace_read() -> str:
         """Read the workspace label."""
         call, identity = current_call(), current_execution_identity()
         assert call is not None
         assert call.call_id
-        assert call.toolkit == "workspace_api"
+        assert call.toolkit == name
         assert identity is not None
         assert identity.channel == "headless"
         assert identity.agent_name == agent
@@ -106,7 +138,36 @@ def _workspace_toolkit(label: str, agent: str) -> Toolkit:
         """Write the workspace label."""
         pytest.fail("a filtered function was called")
 
-    return Toolkit(name="workspace_api", tools=[workspace_read, workspace_write])
+    return Toolkit(name=name, tools=[workspace_read, workspace_write] if include_writer else [workspace_read])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minimal", [False, True], ids=["standard", "minimal"])
+async def test_shared_exclusions_keep_the_narrower_toolkit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    minimal: bool,
+) -> None:
+    """A shared exclusion is a no-op when that agent's instance does not have the function."""
+    config = _config("shell")
+    config["defaults"]["tools"] = [{"workspace_api": {"exclude_tools": ["workspace_write"]}}]
+    config["agents"]["other"] = {"display_name": "Other"}
+    broad = _workspace_toolkit("other", "other")
+    narrow = _workspace_toolkit("read-only", "coder", include_writer=False)
+    call = ("bash", {"command": _cli("workspace_api.workspace_read")}) if minimal else ("workspace_read", {})
+    provider = ScriptedProvider([[call]])
+    provider.install(monkeypatch)
+    result = await run_turn(
+        config,
+        agent="coder",
+        prompt="Read the label",
+        storage=tmp_path,
+        toolkits={"coder": [narrow], "other": [broad]},
+        minimal=minimal,
+    )
+    assert result.completed
+    assert "read-only:coder" in _last_tool_result(provider.requests[1])
 
 
 @pytest.mark.asyncio

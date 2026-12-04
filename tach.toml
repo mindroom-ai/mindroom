@@ -9175,7 +9175,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.tool_system.registry"
-depends_on = ["mindroom.tool_system.declarations", "mindroom.logging_config"]
+depends_on = ["mindroom.config.tool_aliases", "mindroom.tool_system.declarations", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.tool_system.worker_media"
@@ -9702,6 +9702,7 @@ depends_on = [
     "mindroom.egress_broker.env",
     "mindroom.http_validation",
     "mindroom.automations.registry",
+    "mindroom.config.models",
     "mindroom.config.plugin",
     "mindroom.hooks",
     "mindroom.mcp.registry",
@@ -19395,7 +19396,6 @@ depends_on = [
     "mindroom.matrix.state",
     "mindroom.mcp.errors",
     "mindroom.mcp.manager",
-    "mindroom.mcp.registry",
     "mindroom.mcp.toolkit",
     "mindroom.providers.model_http_client",
     "mindroom.response_turn",

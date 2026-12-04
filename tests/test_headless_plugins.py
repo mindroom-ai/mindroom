@@ -149,9 +149,12 @@ async def test_turn_tools_skills_and_hooks(tmp_path: Path, monkeypatch: pytest.M
         assert "from hook" in _last_tool_result(reply)
 
 
+@pytest.mark.parametrize("linked_config", [False, True], ids=["no-config", "symlinked-config"])
 async def test_config_dir_resolves_relative_plugins_and_dotenv_and_merges_local_hooks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    linked_config: bool,
 ) -> None:
     """A mapping-backed turn uses the config dir without putting configuration files into storage."""
     config_dir, storage = tmp_path / "config", tmp_path / "state"
@@ -171,6 +174,15 @@ async def active(ctx):
         (ctx.state_root / 'active.txt').write_text(str(ctx.is_active()))
 """)
     (config_dir / ".env").write_text("SAMPLE_LABEL=from-config\n")
+    config_file = config_dir / "config.yaml"
+    if linked_config:
+        target_dir = tmp_path / "target"
+        target_dir.mkdir()
+        target_file = target_dir / "config.yaml"
+        target_file.write_text("{}\n")
+        (target_dir / ".env").write_text("SAMPLE_LABEL=from-target\n")
+        config_file.symlink_to(target_file)
+        assert resolve_runtime_paths(config_path=config_file).env_value("SAMPLE_LABEL") == "from-target"
     config = _config_for(source, "shell")
     config["plugins"][0].update(path="./greet", required=True)
 
@@ -208,8 +220,11 @@ async def active(ctx):
     assert "local:greet:hello" in [message.content for message in reply.messages if message.role == "tool"]
     assert "from-config" in _last_tool_result(reply)
     assert (storage / "plugins" / "greet" / "active.txt").read_text() == "True"
-    assert not any(path.exists() or path.is_symlink() for path in (storage / "config.yaml", config_dir / "config.yaml"))
-    paths = resolve_runtime_paths(config_path=config_dir / "config.yaml", storage_path=storage)
+    assert not (storage / "config.yaml").exists()
+    assert not (storage / "config.yaml").is_symlink()
+    assert config_file.is_symlink() is linked_config
+    assert config_file.exists() is linked_config
+    paths = resolve_runtime_paths(config_path=config_file, config_dir=config_dir, storage_path=storage)
     base = plugins.config_plugins(validated, paths).hooks
     assert base.automations.get("sample_check") is not None
     assert base.with_callbacks(callbacks).automations is base.automations

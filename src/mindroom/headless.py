@@ -37,7 +37,6 @@ from mindroom.llm.request_context import bind_request_headers
 from mindroom.logging_config import use_library_logging
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.mcp.errors import MCPConnectionError, MCPError
-from mindroom.mcp.registry import mcp_tool_name
 from mindroom.mcp.toolkit import mcp_server_manager_scope
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.response_turn import detached_turn_context
@@ -52,6 +51,7 @@ from mindroom.tool_system.plugins import (
     load_headless_plugins,
     mask_runtime_unavailable_tools,
     raise_if_required_plugin_skipped,
+    with_toolkit_grants,
 )
 from mindroom.tool_system.registry import ToolMetadataValidationError
 from mindroom.tool_system.runtime_context import (
@@ -310,14 +310,8 @@ class _LocalExtensions:
     hooks: tuple[HookCallback, ...]
 
     def overlay(self, config: Config, tools: ToolRegistry) -> ToolRegistry:
-        names = {name for grant in self.toolkits.values() for name in grant}
-        reserved_mcp = {mcp_tool_name(server_id) for server_id in config.mcp_servers}
-        if conflicts := sorted(
-            name for name in names if name in reserved_mcp or config.expand_tool_names([name]) != [name]
-        ):
-            raise HeadlessConfigError([f"In-process toolkit {conflicts[0]!r} conflicts with a configured tool name"])
         try:
-            return tools.with_toolkit_grants(self.toolkits)
+            return with_toolkit_grants(tools, self.toolkits, config.mcp_servers)
         except ToolMetadataValidationError as exc:
             raise HeadlessConfigError([str(exc)]) from exc
 
@@ -406,8 +400,11 @@ def _validated(
     # The calling program owns the process's output, so MindRoom logs through its logging setup instead of stdout.
     use_library_logging()
     storage = storage.expanduser().resolve()
-    config_dir = storage if config_dir is None else config_dir.expanduser().resolve()
-    runtime_paths = resolve_runtime_paths(config_path=config_dir / "config.yaml", storage_path=storage)
+    runtime_paths = resolve_runtime_paths(
+        config_path=(storage if config_dir is None else config_dir) / "config.yaml",
+        config_dir=config_dir,
+        storage_path=storage,
+    )
     local = _local_extensions(agent, toolkits, hooks)
     validated, tools, skipped = validate_config_with_runtime_tools(
         dict(config),

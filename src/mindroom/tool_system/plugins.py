@@ -68,6 +68,33 @@ _EMPTY_HOOKS = HookRegistry.empty()
 type _HookKey = tuple[tuple[Path, int, str], ...]
 
 
+def _json_settings(value: object) -> bool:
+    """Return whether JSON can key these settings without coercing their Python types."""
+    if type(value) is dict:
+        return all(type(key) is str and _json_settings(item) for key, item in value.items())
+    if type(value) is list:
+        return all(_json_settings(item) for item in value)
+    return value is None or type(value) in {str, int, float, bool}
+
+
+def _hook_cache_key(configured: Sequence[_ConfiguredPlugin]) -> _HookKey | None:
+    """Key loaded roots and compilation inputs, or leave non-JSON settings out of the interner."""
+    key = []
+    try:
+        for plugin in configured:
+            if plugin.loaded is None:
+                continue
+            entry = plugin.entry_config
+            if not _json_settings(entry.settings):
+                return None
+            overrides = {name: override.model_dump(mode="json") for name, override in entry.hooks.items()}
+            inputs = json.dumps((entry.settings, overrides), sort_keys=True, allow_nan=False, ensure_ascii=False)
+            key.append((plugin.loaded.root, plugin.plugin_order, inputs))
+    except (ValueError, RecursionError):
+        return None
+    return tuple(key)
+
+
 class _ConfiguredPluginRootCacheKey(NamedTuple):
     plugin_entries: tuple[tuple[str, bool], ...]
     config_path: str
@@ -139,15 +166,9 @@ class PluginGeneration:
         loaded = [plugin for plugin in configured if plugin.loaded is not None]
         if not loaded:
             return _EMPTY_HOOKS
-        key = tuple(
-            (
-                plugin.loaded.root,
-                plugin.plugin_order,
-                json.dumps(plugin.entry_config.model_dump(mode="json", include={"settings", "hooks"}), sort_keys=True),
-            )
-            for plugin in loaded
-            if plugin.loaded is not None
-        )
+        key = _hook_cache_key(loaded)
+        if key is None:
+            return HookRegistry.from_plugins(loaded)
         with self._hooks_lock:
             registry = self._hooks.get(key)
             if registry is None:
@@ -279,7 +300,11 @@ class ConfigPlugins:
             unavailable=unavailable,
             unresolved_plugin_sources=frozenset(unresolved),
         )
-        return mask_runtime_unavailable_tools(registry, self.runtime_paths).with_toolkit_grants(self.local_toolkits)
+        return with_toolkit_grants(
+            mask_runtime_unavailable_tools(registry, self.runtime_paths),
+            self.local_toolkits,
+            self.mcp_servers,
+        )
 
     @cached_property
     def hooks(self) -> HookRegistry:
@@ -538,6 +563,21 @@ def _mcp_tool_entries(mcp_servers: Mapping[str, MCPServerConfig]) -> dict[str, T
     from mindroom.mcp.registry import mcp_tool_entries  # noqa: PLC0415
 
     return mcp_tool_entries(mcp_servers)
+
+
+def with_toolkit_grants(
+    registry: ToolRegistry,
+    grants: ToolkitGrants,
+    mcp_servers: Mapping[str, MCPServerConfig],
+) -> ToolRegistry:
+    """Apply the same toolkit name reservations to preflight and loaded plugin registries."""
+    if not grants:
+        return registry
+    from mindroom.config.models import TOOL_PRESETS  # noqa: PLC0415 - keep tool registry imports slim.
+    from mindroom.mcp.registry import mcp_tool_name  # noqa: PLC0415 - MCP toolkits import the plugin system.
+
+    reserved = TOOL_PRESETS.keys() | {mcp_tool_name(server_id) for server_id in mcp_servers}
+    return registry.with_toolkit_grants(grants, reserved_names=reserved)
 
 
 def prepare_plugins(config: Config, runtime_paths: RuntimePaths) -> PluginGeneration:

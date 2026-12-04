@@ -401,17 +401,19 @@ def _default_control_state_root(storage_root: Path) -> Path:
 def resolve_runtime_paths(
     *,
     config_path: Path | None = None,
+    config_dir: Path | None = None,
     storage_path: Path | None = None,
     process_env: dict[str, str] | None = None,
 ) -> RuntimePaths:
     """Resolve the runtime config/env/storage paths for one execution context.
 
+    An explicit ``config_dir`` anchors relative paths and ``.env`` independently of the resolved config file.
     This is a pure resolver. It does not mutate `os.environ` or any module globals.
     """
     resolved_config_arg = Path(config_path).expanduser().resolve() if config_path is not None else None
     resolved_process_env = _copy_process_env(process_env)
     resolved_config_path = resolved_config_arg or find_config_path(process_env=resolved_process_env)
-    config_dir = resolved_config_path.parent
+    config_dir = config_dir.expanduser().resolve() if config_dir is not None else resolved_config_path.parent
     env_path = config_dir / ".env"
     env_file_values = _runtime_env_file_values_for_path(env_path)
 
