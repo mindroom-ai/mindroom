@@ -7,7 +7,7 @@ import hashlib
 import json
 import re
 import sys
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from importlib import import_module, machinery, util
 from pathlib import Path
 from types import CodeType, ModuleType
@@ -121,7 +121,6 @@ class SkippedPlugin:
     path: str
     error: Exception
     root: Path | None = None
-    source: tuple[tuple[Path, bytes | None], ...] | None = field(default=None, repr=False, compare=False)
 
 
 _PLUGIN_CACHE: dict[Path, _PluginCacheEntry] = {}

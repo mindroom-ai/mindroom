@@ -9,7 +9,6 @@ generations.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import inspect
 import itertools
 import json
@@ -192,7 +191,7 @@ class PluginInactiveError(RuntimeError):
 
 
 class HeadlessPluginOwnershipError(PluginValidationError):
-    """The headless config would need to change a primary-owned plugin generation."""
+    """Headless tried to run enabled plugins while a primary daemon owns this process's plugins."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -617,35 +616,16 @@ def refresh_plugins(config: Config, runtime_paths: RuntimePaths) -> ConfigPlugin
 
 
 def load_headless_plugins(config: Config, runtime_paths: RuntimePaths) -> ConfigPlugins:
-    """Load plugins additively for headless runs, or borrow an unchanged subset of a primary's plugins."""
+    """Load plugins additively for headless runs, refusing enabled plugins in a primary-owned process."""
     with _PLUGIN_LOCK:
         if not any(entry.enabled for entry in config.plugins):
             return config_plugins(config, runtime_paths)
-        published = _PUBLISHED
-        if not published.primary_owned:
-            return _refresh_plugins_locked(config, runtime_paths, raise_on_required_skipped=True)
-        if not _can_borrow_primary_plugins(config, runtime_paths, published):
-            msg = "Cannot change MindRoom-managed plugins; run headless with different plugins in a separate process."
+        if _PUBLISHED.primary_owned:
+            msg = (
+                "Cannot run headless with enabled plugins inside a running MindRoom process; run in a separate process."
+            )
             raise HeadlessPluginOwnershipError(msg)
-        return config_plugins(config, runtime_paths)
-
-
-def _can_borrow_primary_plugins(config: Config, paths: RuntimePaths, published: PluginGeneration) -> bool:
-    bases, skipped = plugin_imports._collect_plugin_bases(config.plugins, paths)
-    raise_if_required_plugin_skipped(config, skipped)
-    if any(plugin.root in published.plugins for plugin in skipped):
-        return False
-    for base, entry in bases:
-        if (loaded := published.plugins.get(base.root)) is not None:
-            if not _loaded_from_current_source(loaded, base) or _with_current_manifest(loaded, base) is not loaded:
-                return False
-            continue
-        prior_skip = _matching_published_skip(published, base)
-        if prior_skip is None:
-            return False
-        skipped.append(SkippedPlugin(entry.path, prior_skip.error, base.root))
-        raise_if_required_plugin_skipped(config, skipped)
-    return True
+        return _refresh_plugins_locked(config, runtime_paths, raise_on_required_skipped=True)
 
 
 def _refresh_plugins_locked(
@@ -721,9 +701,9 @@ def candidate_tool_registry(
 ) -> tuple[ToolRegistry, tuple[SkippedPlugin, ...]]:
     """Return the tools a candidate config can build and the plugins that failed to load, changing nothing live.
 
-    Unchanged plugins reuse the published generation's tools or skips. Other plugins execute under a separate module
-    namespace, which is removed afterwards with any task they started. The check holds the plugin lock, so no live load
-    publishes plugins or imports their modules meanwhile.
+    A plugin the published generation loaded from unchanged source is not executed again. A new or changed one
+    executes under a separate module namespace, which is removed afterwards with any task it started. The check holds
+    the plugin lock, so no live load publishes plugins or imports their modules meanwhile.
     """
     import mindroom.tools  # noqa: F401, PLC0415 - built-ins register before any plugin may collide with them.
 
@@ -736,12 +716,6 @@ def candidate_tool_registry(
             loaded = _PUBLISHED.plugins.get(plugin_base.root)
             if loaded is not None and _loaded_from_current_source(loaded, plugin_base):
                 tools: Mapping[str, ToolMetadata] = loaded.tools
-            elif (prior_skip := _matching_published_skip(_PUBLISHED, plugin_base)) is not None:
-                skipped.append(SkippedPlugin(plugin_entry.path, prior_skip.error, plugin_base.root))
-                if plugin_base.tools_module_path is not None:
-                    unresolved.add(plugin_base.name)
-                unavailable.update(_declared_tools(plugin_base))
-                continue
             else:
                 registrations: dict[str, ToolMetadata] = {}
                 completed: list[str] = []
@@ -812,51 +786,6 @@ def _module_within(module: ModuleType, root: Path) -> bool:
     return isinstance(module_file, str) and Path(module_file).resolve().is_relative_to(root)
 
 
-def _matching_published_skip(
-    published: PluginGeneration,
-    plugin_base: plugin_imports._PluginBase,
-) -> SkippedPlugin | None:
-    """Reuse a load failure only if its source still matches, including package initializers a candidate omits."""
-    prior_skip = next((skip for skip in published.skipped if skip.root == plugin_base.root), None)
-    if (
-        prior_skip is not None
-        and prior_skip.source is not None
-        and prior_skip.source == _skipped_plugin_source(plugin_imports._outside_other_plugins(plugin_base))
-    ):
-        return prior_skip
-    return None
-
-
-def _skipped_plugin_source(plugin: plugin_imports._PluginBase) -> tuple[tuple[Path, bytes | None], ...] | None:
-    """Fingerprint the manifest, entry modules, and package initializers without importing them."""
-    paths = [plugin.manifest_path]
-    for module in (
-        plugin.tools_module_path,
-        plugin.hooks_module_path,
-        plugin.oauth_module_path,
-        plugin.routes_module_path,
-        plugin.origin_module_path,
-        plugin.lifecycle_module_path,
-    ):
-        if module is not None:
-            paths.append(module)
-            paths.extend(parent / "__init__.py" for parent in module.parents if parent.is_relative_to(plugin.root))
-    if plugin.package is not None:
-        package_dirs = (plugin.root, *plugin.root.parents)[: len(plugin.package.split("."))]
-        paths.extend(directory / "__init__.py" for directory in package_dirs)
-
-    source = []
-    for path in dict.fromkeys(paths):
-        try:
-            digest = hashlib.sha256(path.read_bytes()).digest()
-        except FileNotFoundError:
-            digest = None
-        except OSError:
-            return None
-        source.append((path, digest))
-    return tuple(source)
-
-
 def _skipped_plugin(
     entry: PluginEntryConfig,
     plugin: plugin_imports._PluginBase,
@@ -864,10 +793,10 @@ def _skipped_plugin(
 ) -> SkippedPlugin:
     """Log one plugin that failed to load and return the record of its skip."""
     plugin_imports._log_failed_plugin_entry(entry, plugin.root, exc)
-    if not isinstance(exc, Exception):
-        msg = f"Plugin materialization failed for {plugin.root}: {exc}"
-        exc = PluginValidationError(msg)
-    return SkippedPlugin(entry.path, exc, plugin.root, source=_skipped_plugin_source(plugin))
+    if isinstance(exc, Exception):
+        return SkippedPlugin(entry.path, exc, plugin.root)
+    msg = f"Plugin materialization failed for {plugin.root}: {exc}"
+    return SkippedPlugin(entry.path, plugin_imports.PluginValidationError(msg), plugin.root)
 
 
 def _add_plugin_tools(

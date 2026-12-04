@@ -24939,7 +24939,7 @@ If discovery fails for one of those servers, `required: true` raises an `MCPConn
 If a `required: true` plugin fails to load, `validate_config`, `run_turn`, and `run_workflow` raise `PluginValidationError`; optional plugins log a warning and contribute no tools while unavailable.
 Plugin routes (`routes_module`), origins (`origin_module`), lifespans (`lifecycle_module`), OAuth flows, automations, worker services, and Matrix or daemon hooks such as `message:enrich` and `system:enrich` do not run headlessly.
 Plugins stay loaded in the calling process and reload when an entry module's modification time changes; editing only an imported helper may not trigger a reload.
-If the process already runs MindRoom-managed plugins, headless runs can use an unchanged subset; a change requires a separate process and raises `HeadlessConfigError`.
+Headless runs with enabled plugins cannot run in a process that already runs MindRoom-managed plugins; run them in a separate process (otherwise `run_turn` and `run_workflow` raise `HeadlessConfigError`).
 `validate_config` checks plugin manifests and tool placement without publishing the plugins.
 
 ## Subagents
