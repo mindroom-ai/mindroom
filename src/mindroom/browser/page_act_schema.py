@@ -191,9 +191,10 @@ async def capture_observation_snapshot(
         "diff": bool(payload.get("diff", False)),
         "revision": int(payload.get("revision", 1)),
     }
-    for key in ("dialog", "warning"):
-        if key in payload:
-            obs[key] = payload[key]
+    if "dialog" in payload:
+        obs["dialog"] = payload["dialog"]
+    if "warning" in payload:
+        obs["snapshotWarning"] = payload["warning"]
     return obs
 
 

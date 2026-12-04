@@ -616,7 +616,7 @@ async def test_cdp_unavailable_falls_back_cleanly_and_detaches_on_error() -> Non
     assert REDACTED_VALUE in str(fallback_snap["snapshot"])
     observation = await pc.capture_observation_snapshot(tab)
     assert observation is not None
-    assert observation["warning"] == fallback_snap["warning"]
+    assert observation["snapshotWarning"] == fallback_snap["warning"]
 
     detached = False
 
@@ -624,9 +624,9 @@ async def test_cdp_unavailable_falls_back_cleanly_and_detaches_on_error() -> Non
         async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
             _ = params
             if method == "Page.getFrameTree":
-                return {"frameTree": {"frame": {"id": "main", "url": "https://fail.example/"}}}
-            msg = "CDP failed"
-            raise RuntimeError(msg)
+                msg = "CDP failed"
+                raise RuntimeError(msg)
+            return {}
 
         async def detach(self) -> None:
             nonlocal detached

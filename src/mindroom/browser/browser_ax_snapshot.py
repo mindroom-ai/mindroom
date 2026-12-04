@@ -305,7 +305,10 @@ async def _fetch_frame_tree(
         status=status,
         raise_on_timeout=True,
     )
-    return _walk_frame_tree((frame_tree or {}).get("frameTree") or {}, is_main=not is_oopif)
+    frames = _walk_frame_tree((frame_tree or {}).get("frameTree") or {}, is_main=not is_oopif)
+    if not frames and not is_oopif:
+        raise _MainFrameAXUnavailableError(_AXFailureReason.ERROR)
+    return frames
 
 
 def _owner_eligible(
