@@ -92,7 +92,7 @@ async def ask_job_approvals(
     # A relaunched workflow child may still be saved as waiting even if policy now decides every call.
     await runtime.set_awaiting_approval(job_id, awaiting=False, pre_execution_approval=False if pre_execution else None)
     job_checkpoint(approval=True)
-    return tuple(decided)
+    return tuple((decision.status == "approved", decision.reason) for decision in decided)
 
 
 async def ask_tool_call_approval(
@@ -184,7 +184,7 @@ async def ask_tool_call_review(
         expires_at_ns=time.time_ns() + round(timeout_seconds * 1_000_000_000),
     )
     await runtime.set_awaiting_approval(job_id, awaiting=True, pre_execution_approval=True)
-    decision = await _request_job_card(
+    decision = await _decide(
         job_id,
         tool,
         call,
@@ -199,7 +199,7 @@ async def ask_tool_call_review(
     if decision.status == "approved":
         check_current_execution_authority()
         return "approved", None
-    if decision.status == "expired" or decision.reason == TIMEOUT_REASON or decision.answered_by_user:
+    if decision.reason == TIMEOUT_REASON or decision.answered_by_user:
         return "declined", decision.reason or "The requester declined."
     return "error", decision.reason
 
@@ -213,34 +213,11 @@ async def _decide(
     config: Config,
     runtime_paths: RuntimePaths,
     response_event_id: str | None,
-) -> tuple[bool, str | None]:
-    """Return a policy decision as is, or post one card into the thread and wait for the requester's decision."""
-    if call.decision is not None:
-        return call.approved, call.reason
-    decision = await _request_job_card(
-        job_id,
-        tool,
-        call,
-        owner=owner,
-        config=config,
-        runtime_paths=runtime_paths,
-        response_event_id=response_event_id,
-    )
-    return decision.status == "approved", decision.reason
-
-
-async def _request_job_card(
-    job_id: str,
-    tool: ToolExecution,
-    call: ApprovalCall,
-    *,
-    owner: ToolExecutionIdentity,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    response_event_id: str | None,
     expected_approver: str | None = None,
 ) -> BackgroundApprovalDecision:
-    """Post the generic job card and retain the kind of decision its manager reports."""
+    """Return a policy decision or post the job's card and wait for its decision."""
+    if call.decision is not None:
+        return BackgroundApprovalDecision("approved" if call.approved else "denied", call.reason)
     manager = approval_manager.get_approval_store()
     approver = resolve_tool_approval_approver(config, runtime_paths, owner.requester_id)
     # A live alias change must not expose the preflight diff to a different person.
@@ -275,7 +252,7 @@ async def _request_job_card(
     )
 
 
-async def _end_wait(decisions: Sequence[asyncio.Future[tuple[bool, str | None]]]) -> None:
+async def _end_wait(decisions: Sequence[asyncio.Future[BackgroundApprovalDecision]]) -> None:
     """Stop every card request of an ended wait, so none posts after the job's end denies its cards."""
     for decision in decisions:
         decision.cancel()

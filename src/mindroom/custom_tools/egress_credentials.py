@@ -213,7 +213,7 @@ _EDITABLE = ("restrict_to_rules", "display_name", "description")
 _EDIT_EFFECTS = {
     False: "Other requests to these hosts may now pass, possibly with another service's key or account; "
     "this key's destinations do not change.",
-    True: "Requests to these hosts outside this service's rules will be blocked.",
+    True: "Requests to these hosts outside your rules will be blocked.",
 }
 
 

@@ -1868,6 +1868,7 @@ async def _settle_edit(approvals: ApprovalManager, card: ApprovalCardView, decis
         "denied",
         "expired",
         "system-denied",
+        "system-expired",
         "stale",
         "scope-changed",
         "stop",
@@ -1902,7 +1903,7 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
         patch = {"restrict_to_rules": True}
         expected_review.update(
             restrict_to_rules="false → true",
-            effect="Requests to these hosts outside this service's rules will be blocked.",
+            effect="Requests to these hosts outside your rules will be blocked.",
         )
     _save_mine(manager, "github-acme", started, {})
     should_save = decision in {"approved", "labels", "restrict"}
@@ -1996,10 +1997,10 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
                 if decision == "stop":
                     await runtime.cancel(job.job_id, owner=owner, depth=0)
                     await asyncio.wait_for(asyncio.gather(reply, return_exceptions=True), JOB_TEST_TIMEOUT)
-                elif decision == "system-denied":
+                elif decision in {"system-denied", "system-expired"}:
                     await cards.approvals.resolve_approval_call(
                         card.call,
-                        requested_status="denied",
+                        requested_status="expired" if decision == "system-expired" else "denied",
                         reason="Unavailable.",
                     )
                     result = await asyncio.wait_for(reply, JOB_TEST_TIMEOUT)

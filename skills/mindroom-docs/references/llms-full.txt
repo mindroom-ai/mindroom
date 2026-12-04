@@ -27548,6 +27548,7 @@ agents:
 
 For a personal user-authored API-key service, an agent can call `edit_egress_service(service, edit_service={...})` to propose changing `display_name`, `description`, or `restrict_to_rules`.
 The approval card shows exactly what changes; the tool saves only after the requester approves and the service is still unchanged. It never reads or replaces the key or changes its destinations.
+The tool returns `saved` when it applies the edit, `declined` when the requester denies it or the card times out, and `error` for other refusals or failures.
 Turning off `restrict_to_rules` can let other traffic to the same hosts pass; operator restrictions still apply.
 Use the Agent Keys page for other edits or when the chat call cannot run as a managed conversation job.
 
