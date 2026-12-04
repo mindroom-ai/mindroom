@@ -57,6 +57,7 @@ from mindroom.event_journal.matrix_delivery import (
     MatrixDeliveryWorker,
     PermanentDeliveryError,
     RecoveryOutcome,
+    StuckDelivery,
 )
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.event_journal.sqlite_backend import SqliteBackend
@@ -2513,7 +2514,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
 
         assert not outcome.complete
         assert outcome.failed >= 1
-        assert outcome.stuck == ({"reply_id": final.reply_id, "reason": "owed_write"},)
+        assert outcome.stuck == (StuckDelivery(reason="owed_write", reply_id=final.reply_id),)
         client.upload.assert_awaited_once()
         sleep.assert_not_awaited()
         client.room_send.assert_not_awaited()
@@ -2576,7 +2577,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         outcome = await gateway.recover_deliveries()
         assert outcome == RecoveryOutcome(recovered=0, failed=1)
         assert outcome.busy_reply_debt == 0
-        assert outcome.stuck == ({"reply_id": final.reply_id, "reason": "redaction_pending"},)
+        assert outcome.stuck == (StuckDelivery(reason="redaction_pending", reply_id=final.reply_id),)
         client.room_redact.side_effect = None
         client.room_redact.return_value = nio.RoomRedactResponse("$redaction", _ROOM_ID)
         assert (await gateway.recover_deliveries()).complete
@@ -2627,7 +2628,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             assert outcome.busy_deliveries == {("$cause", DeliveryStage.FINAL)}
             assert outcome.failed_deliveries == outcome.busy_deliveries
             assert outcome.busy_reply_debt == (0 if redactions else 1)
-            stuck = ({"reply_id": final.reply_id, "reason": "redaction_pending"},) if redactions else ()
+            stuck = (StuckDelivery(reason="redaction_pending", reply_id=final.reply_id),) if redactions else ()
             assert outcome.stuck == stuck
             client.room_send.assert_awaited_once()
         finally:
@@ -2667,9 +2668,51 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         client.upload.reset_mock()
         outcome = await gateway.recover_deliveries()
         assert outcome.failed_deliveries == {("$cause", DeliveryStage.INITIAL), ("$cause", DeliveryStage.FINAL)}
+        assert not outcome.busy_deliveries
+        blocked = StuckDelivery(reason="retry_required", delivery_id="$cause", stage="final", room_id=_ROOM_ID)
+        assert blocked in outcome.stuck
         client.upload.assert_awaited_once()
         client.room_send.assert_not_awaited()
         assert any(stage is DeliveryStage.EDIT for _, stage in await alice.unresolved_reply_rows(final.reply_id))
+
+    async def test_recovery_keeps_a_row_behind_a_busy_predecessor_busy(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+    ) -> None:
+        """Releasing the lock does not unblock a successor while its skipped predecessor is still owed."""
+        gateway = _gateway(tmp_path, alice)
+        gateway.deps.runtime.client.room_send.side_effect = nio.LocalProtocolError("temporary send failure")
+        request = self._final_request("Answer")
+        async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
+            placeholder = initial_write(handle, Presentation(), placeholder_only=True)
+            await gateway.send_text(
+                SendTextRequest(request.target, "Thinking...", reply_write=placeholder, provenance=SYSTEM_OUTPUT),
+            )
+            assert (await gateway.deliver_final(request)).ending == Owed()
+
+        send = AsyncMock()
+        worker = MatrixDeliveryWorker(store=alice, send=send)
+        lock = asyncio.Lock()
+        worker.delivery_locks[f"reply:{handle.reply_id}"] = lock
+        await lock.acquire()
+        visited_predecessor = False
+
+        async def worker_for(_delivery_id: str) -> MatrixDeliveryWorker:
+            nonlocal visited_predecessor
+            if visited_predecessor:
+                lock.release()  # The live send let go without acknowledging the initial row.
+            visited_predecessor = True
+            return worker
+
+        outcome = await worker.recover(worker_for)
+        assert not outcome.complete
+        assert outcome.failed == 2
+        assert outcome.failed_deliveries == {("$cause", DeliveryStage.INITIAL), ("$cause", DeliveryStage.FINAL)}
+        assert outcome.busy_deliveries == outcome.failed_deliveries
+        assert not outcome.busy_attempted_prompt_rooms
+        assert not outcome.stuck
+        send.assert_not_awaited()
 
     async def test_deferred_reply_fits_the_edit_after_its_create_binds(
         self,

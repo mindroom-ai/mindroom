@@ -6,6 +6,7 @@ import asyncio
 import random
 import time
 from contextvars import Context
+from dataclasses import asdict
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import uuid4
@@ -1602,7 +1603,9 @@ class AgentBot:
             self.logger.warning(
                 "Deliveries still unsent after recovery",
                 deliveries=stuck_count,
-                stuck=list(outcome.stuck),
+                stuck=[
+                    {key: value for key, value in asdict(item).items() if value is not None} for item in outcome.stuck
+                ],
             )
         return outcome.complete
 

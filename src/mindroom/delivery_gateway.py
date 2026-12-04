@@ -38,6 +38,7 @@ from mindroom.event_journal.matrix_delivery import (
     ReplyRowDelivery,
     ReplyRowEnqueuer,
     SendDelivery,
+    StuckDelivery,
 )
 from mindroom.event_journal.replies import (
     AppliedTransition,
@@ -946,7 +947,7 @@ class DeliveryGateway:
             if reason == "busy":
                 busy_reply_debt += 1
             else:
-                stuck.append({"reply_id": reply.reply_id, "reason": reason})
+                stuck.append(StuckDelivery(reason=reason, reply_id=reply.reply_id))
         return replace(outcome, failed=failed, busy_reply_debt=busy_reply_debt, stuck=tuple(stuck))
 
     async def _frozen_delivery(self, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:
