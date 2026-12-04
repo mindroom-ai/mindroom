@@ -38,6 +38,8 @@ from tests.threading_helpers import (
 )
 
 if TYPE_CHECKING:
+    from unittest.mock import Mock
+
     from mindroom.bot import AgentBot
     from mindroom.runtime_shutdown import RuntimeShutdownIntent
 
@@ -530,6 +532,25 @@ class TestBotRunPhase(ThreadingBehaviorTestBase):
     async def _accepts_waiting_responses(bot: AgentBot) -> bool:
         return await asyncio.wait_for(bot._runtime_view.wait_for_admission_or_shutdown(), timeout=1.0)
 
+    @staticmethod
+    async def _stage_sync_frame(bot: AgentBot) -> tuple[Mock, SyncBatch]:
+        """Keep one frame available to the pump and make the room leave wait for its acknowledgement."""
+        batch = SyncBatch(uuid4(), 1, (), completes_sync=True)
+        principal = bot.journal_principal()
+        consumer = await principal.load_or_create_ingestion_consumer(new_generation=uuid4())
+        await principal.bind_ingestion_stream(generation=consumer.generation, stream_id=batch.stream_id)
+        frame_acked = asyncio.Event()
+        idle = asyncio.Event()
+        session = create_autospec(DurableSync, instance=True)
+        session.run.side_effect = idle.wait
+        session.wait_for_work.side_effect = idle.wait
+        session.next_batch.side_effect = lambda: None if frame_acked.is_set() else batch
+        session.ack.side_effect = lambda _batch: frame_acked.set()
+        session.wait_for_membership_idle.side_effect = frame_acked.wait
+        session.change_membership.return_value = True
+        bot._ingestion_session = session
+        return session, batch
+
     @pytest.mark.asyncio
     async def test_a_restart_drain_refuses_waiting_responses_until_the_next_sync_loop(self, bot: AgentBot) -> None:
         """A sync restart refuses work waiting for admission but keeps owned responses, and the next loop reopens."""
@@ -561,21 +582,7 @@ class TestBotRunPhase(ThreadingBehaviorTestBase):
         if already_draining:
             bot._runtime_view.begin_draining()
 
-        batch = SyncBatch(uuid4(), 1, (), completes_sync=True)
-        principal = bot.journal_principal()
-        consumer = await principal.load_or_create_ingestion_consumer(new_generation=uuid4())
-        await principal.bind_ingestion_stream(generation=consumer.generation, stream_id=batch.stream_id)
-        frame_acked = asyncio.Event()
-        idle = asyncio.Event()
-        session = create_autospec(DurableSync, instance=True)
-        session.run.side_effect = idle.wait
-        session.wait_for_work.side_effect = idle.wait
-        session.next_batch.side_effect = lambda: None if frame_acked.is_set() else batch
-        session.ack.side_effect = lambda _batch: frame_acked.set()
-        session.wait_for_membership_idle.side_effect = frame_acked.wait
-        session.change_membership.return_value = True
-        bot._ingestion_session = session
-
+        session, batch = await self._stage_sync_frame(bot)
         await bot.prepare_for_sync_shutdown(shutdown_intent=ENTITY_REMOVED_SHUTDOWN)
         budget = bot._sync_shutdown_budget
         assert budget is not None
@@ -597,7 +604,8 @@ class TestBotRunPhase(ThreadingBehaviorTestBase):
         session.ack.assert_awaited_once_with(batch)
         session.change_membership.assert_awaited_once()
         session.quiesce.assert_not_awaited()
-        assert bot.running and not bot.ingestion_quiesced
+        assert bot.running
+        assert not bot.ingestion_quiesced
         assert bot.seconds_since_last_sync_activity() is not None
         assert not bot.first_sync_complete
         arm.assert_not_called()
