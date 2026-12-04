@@ -13,7 +13,9 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.config.agent import AgentConfig
+from mindroom.config.knowledge_graph import KnowledgeGraphConfig
 from mindroom.config.main import Config
+from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.delivery_replay import DeliveryReplayStoreError
@@ -428,6 +430,59 @@ async def test_bridge_boot_upgrades_normalized_agent_db_before_resolving_legacy_
     assert await migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1
     assert json.loads(flush.read_bytes())["scopes"]["agents/off"]["healthy"]["seq"] == covered.seq
     assert json.loads(graph.read_bytes())["sessions"]["healthy"]["markers"]["conversation"] == [covered.seq, RUN_DONE]
+
+
+@pytest.mark.parametrize("agent_order", [("off", "off_"), ("off_", "off")], ids=["active-first", "active-last"])
+async def test_progress_keeps_history_markers_when_configured_agent_scopes_collide(
+    tmp_path: Path,
+    agent_order: tuple[str, str],
+) -> None:
+    """Do not choose between two logs for one progress file, even if only one agent currently uses it."""
+    paths = _paths(tmp_path)
+    agents = {
+        "off": AgentConfig(display_name="Active", memory_backend="file", knowledge_graph=True),
+        "off_": AgentConfig(display_name="Inactive", memory_backend="none", knowledge_graph=False),
+    }
+    config = Config(
+        agents={name: agents[name] for name in agent_order},
+        models={"test": ModelConfig(provider="openai", id="test-model")},
+        knowledge_graph=KnowledgeGraphConfig(model="test"),
+    )
+    config.memory.auto_flush.enabled = True
+    assert config.knowledge_graph_agents() == ["off"]
+    active = create_session_storage("off", config, paths, None)
+    inactive = create_session_storage("off_", config, paths, None)
+    assert active.path.parent == inactive.path.parent
+    assert active.path != inactive.path
+    _seed_turns(active, "history", "covered", "later")
+    _seed_turns(inactive, "history", "unrelated", "more-unrelated")
+
+    flush, graph = _legacy_progress_files(paths, config, "off", history="covered")
+    assert graph.stem == graph_scope("off_", config, paths, None).graph_name
+    flush_payload = json.loads(flush.read_bytes())
+    graph_payload = json.loads(graph.read_bytes())
+    flush_payload["scopes"]["agents/off"]["independent"] = {"marker": [], "recheck_at": 1}
+    graph_payload["sessions"]["independent"] = {"markers": {"conversation": [7, RUN_DONE]}, "recheck_at": 1}
+    _write(flush, flush_payload)
+    _write(graph, graph_payload)
+
+    with capture_logs() as logs:
+        assert await migrate_legacy_auto_flush_state(paths, config) == 1
+        assert await migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1
+
+    warnings = [log for log in logs if log["log_level"] == "warning"]
+    assert [(log["event"], log.get("scope", log.get("graph"))) for log in warnings] == [
+        ("Memory auto-flush migration found an ambiguous scope", "agents/off"),
+        ("Knowledge graph migration found an ambiguous scope", graph.stem),
+    ]
+    flush_entries = json.loads(flush.read_bytes())["scopes"]["agents/off"]
+    graph_entries = json.loads(graph.read_bytes())["sessions"]
+    assert flush_entries["history"] == flush_payload["scopes"]["agents/off"]["history"]
+    assert graph_entries["history"] == graph_payload["sessions"]["history"]
+    assert flush_entries["independent"]["seq"] is None
+    assert graph_entries["independent"]["markers"] == {"conversation": [7, RUN_DONE]}
+    assert "recheck_at" not in flush_entries["independent"]
+    assert "recheck_at" not in graph_entries["independent"]
 
 
 async def test_journal_bind_imports_removed_and_disabled_agents_before_bots_start(tmp_path: Path) -> None:

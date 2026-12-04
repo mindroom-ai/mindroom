@@ -106,6 +106,27 @@ def _flush_migration_storage(
     return None
 
 
+def _migration_scopes(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[_FlushScope]],
+) -> dict[str, _FlushScope | None]:
+    configured: dict[str, _FlushScope | None] = {}
+    for name in config.agents:
+        try:
+            scopes = scopes_for_agents(config, runtime_paths, [name])
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("Memory auto-flush migration skipped an agent scope", agent=name, error=str(exc))
+            continue
+        for scope in scopes:
+            if scope.key not in configured:
+                configured[scope.key] = scope
+            elif (previous := configured[scope.key]) is not None and previous != scope:
+                logger.warning("Memory auto-flush migration found an ambiguous scope", scope=scope.key)
+                configured[scope.key] = None
+    return configured
+
+
 def _migrate_flush_scopes(
     state: dict[str, Any],
     config: Config,
@@ -122,19 +143,19 @@ def _migrate_flush_scopes(
         for key, conversations in state["scopes"].items()
         if isinstance(conversations, dict)
     }
-    configured: dict[str, _FlushScope] = {}
-    if any(_needs_session_log(entry) for entries in legacy.values() for entry in entries.values()):
-        for name in config.agents:
-            try:
-                configured.update((scope.key, scope) for scope in scopes_for_agents(config, runtime_paths, [name]))
-            except (OSError, ValueError, RuntimeError) as exc:
-                logger.warning("Memory auto-flush migration skipped an agent scope", agent=name, error=str(exc))
+    configured = (
+        _migration_scopes(config, runtime_paths, scopes_for_agents)
+        if any(_needs_session_log(entry) for entries in legacy.values() for entry in entries.values())
+        else {}
+    )
 
     migrated = 0
     for key, entries in legacy.items():
+        scope = configured.get(key)
+        # A known but ambiguous scope must not fall back to the removed-agent path.
         storage = (
-            _flush_migration_storage(key, configured.get(key), runtime_paths, config)
-            if any(map(_needs_session_log, entries.values()))
+            _flush_migration_storage(key, scope, runtime_paths, config)
+            if (scope is not None or key not in configured) and any(map(_needs_session_log, entries.values()))
             else None
         )
         changed = _convert_flush_entries(entries, storage, new_conversation)

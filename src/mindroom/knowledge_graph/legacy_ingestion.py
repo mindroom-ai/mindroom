@@ -39,17 +39,18 @@ def migrate_ingestion_progress(
 ) -> int:
     """Convert the legacy progress files, resolving graphs only once a file needs migration."""
     directory = runtime_paths.storage_root / "knowledge_graph" / "ingestion"
-    scopes: dict[str, GraphScope] | None = None
+    scopes: dict[str, GraphScope | None] | None = None
     migrated = 0
     for path, state, legacy in _legacy_graphs(directory):
         if scopes is None:
             scopes = _migration_scopes(config, runtime_paths)
-        if (scope := scopes.get(path.stem)) is None:
+        if path.stem not in scopes:
             logger.debug("Knowledge graph migration skipped an orphaned graph", graph=path.stem)
             continue
+        scope = scopes[path.stem]
         storage = (
             _migration_storage(scope, config, runtime_paths)
-            if any(entry.old_marker for entry in legacy.values())
+            if scope is not None and any(entry.old_marker for entry in legacy.values())
             else None
         )
         changed = _convert_graph_progress(path, legacy, storage, new_session_state, translate_markers)
@@ -103,8 +104,8 @@ def _legacy_graphs(directory: Path) -> Iterator[tuple[Path, dict[str, Any], dict
             logger.warning("Knowledge graph migration skipped a file", path=str(path), error_type=type(exc).__name__)
 
 
-def _migration_scopes(config: Config, runtime_paths: RuntimePaths) -> dict[str, GraphScope]:
-    scopes = {}
+def _migration_scopes(config: Config, runtime_paths: RuntimePaths) -> dict[str, GraphScope | None]:
+    scopes: dict[str, GraphScope | None] = {}
     for agent in config.agents:
         try:
             instances = agent_instances(config, runtime_paths, [agent])
@@ -114,9 +115,15 @@ def _migration_scopes(config: Config, runtime_paths: RuntimePaths) -> dict[str, 
         for name, requester in instances:
             try:
                 scope = graph_scope_for_instance(name, requester, config, runtime_paths)
-                scopes[scope.graph_name] = scope
             except (OSError, ValueError, RuntimeError) as exc:
                 logger.warning("Knowledge graph migration skipped an agent scope", agent=name, error=str(exc))
+                continue
+            graph = scope.graph_name
+            if graph not in scopes:
+                scopes[graph] = scope
+            elif (previous := scopes[graph]) is not None and previous != scope:
+                logger.warning("Knowledge graph migration found an ambiguous scope", graph=graph)
+                scopes[graph] = None
     return scopes
 
 
