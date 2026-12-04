@@ -194,6 +194,22 @@ add_header X-Frame-Options "SAMEORIGIN" always;
 {{- end -}}
 {{- end -}}
 
+{{/* Nested so a server-level exact or longer prefix proxy can take precedence. */}}
+{{- define "mindroom-client.desktopOwnershipFallback" -}}
+location = {{ . }} {
+  add_header Access-Control-Allow-Origin "*" always;
+  add_header Access-Control-Allow-Methods "GET, OPTIONS" always;
+  add_header Access-Control-Allow-Headers "X-Matrix-OpenID-Token" always;
+  add_header Vary "Origin" always;
+  add_header Cache-Control "no-store" always;
+{{ include "mindroom-client.frameHeaders" "self" | indent 2 }}
+  if ($request_method = OPTIONS) {
+    return 204;
+  }
+  return 404;
+}
+{{- end -}}
+
 {{/*
 The nginx server config serving the client under basePath.
 The image entrypoint normally writes runtime-config.js into the app directory,
@@ -204,6 +220,7 @@ runtime-config.js straight from nginx and the Deployment bypasses the entrypoint
 {{- $base := include "mindroom-client.basePath" . -}}
 {{- $prefix := include "mindroom-client.pathPrefix" . -}}
 {{- $desktopOwnershipPath := "/v1/desktop/owned-agents" -}}
+{{- $desktopOwnershipInSpa := hasPrefix (printf "%s/" $prefix) $desktopOwnershipPath -}}
 {{- $navigationFallbackExcludePaths := default (list) .Values.serviceWorker.navigationFallbackExcludePaths | toJson -}}
 {{- $runtimeConfig := printf "window.__APP_BASE_PATH__ = \"%s\"; window.__ENABLE_SERVICE_WORKER__ = %t; window.__SERVICE_WORKER_NAVIGATION_FALLBACK_EXCLUDE_PATHS__ = %s;" $base .Values.serviceWorker.enabled $navigationFallbackExcludePaths -}}
 {{- if .Values.authenticationRecovery.enabled -}}
@@ -468,14 +485,17 @@ server {
 {{- else }}
     try_files /index.html =404;
 {{- end }}
-{{- if hasPrefix (printf "%s/" $prefix) $desktopOwnershipPath }}
+{{- if $desktopOwnershipInSpa }}
 
-    # Leave a server-level proxy free to serve this route.
-    location = {{ $desktopOwnershipPath }} {
-      return 404;
-    }
+{{ include "mindroom-client.desktopOwnershipFallback" $desktopOwnershipPath | indent 4 }}
 {{- end }}
   }
+{{- if not $desktopOwnershipInSpa }}
+
+  location / {
+{{ include "mindroom-client.desktopOwnershipFallback" $desktopOwnershipPath | indent 4 }}
+  }
+{{- end }}
 }
 {{- end -}}
 

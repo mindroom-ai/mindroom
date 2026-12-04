@@ -29,6 +29,8 @@ def _serve(
     files: dict[str, str],
     paths: list[str],
     headers: tuple[str, ...],
+    *,
+    curl_args: tuple[str, ...] = (),
 ) -> dict[str, tuple[str, ...]]:
     """Serve nginx_conf in nginx with files planted at their absolute paths.
 
@@ -51,7 +53,7 @@ def _serve(
             # The image logs requests to stdout, which carries the responses.
             "nginx >&2",
             *(
-                f"curl -s --path-as-is -o /tmp/body -w '{write_out}\\t' "
+                f"curl -s --path-as-is -o /tmp/body -w '{write_out}\\t' {shlex.join(curl_args)} "
                 f"{shlex.quote(f'http://127.0.0.1:8080{path}')} && tr -d '\\r\\n' < /tmp/body && echo"
                 for path in paths
             ),
@@ -230,22 +232,51 @@ def test_client_chart_allows_server_snippets_to_handle_provisioning(base_path: s
 
 
 @pytest.mark.parametrize("base_path", ["/", "/chat", "/v1/desktop", "/v1/desktop/owned-agents"])
-def test_client_chart_does_not_serve_spa_for_desktop_ownership_api(base_path: str) -> None:
-    """The API gets a 404 even when it falls within the client base path."""
+def test_client_chart_desktop_ownership_api_fallback_is_cors_readable(base_path: str) -> None:
+    """A cross-origin client without a backend proxy can read the 404, not the SPA shell."""
     path = "/v1/desktop/owned-agents"
     nginx_conf = _client_nginx_conf(f"basePath={base_path}", "nginx.ipv6=false")
-    responses = _serve(nginx_conf, {"/usr/share/nginx/html/index.html": "app shell"}, [path], ())
-    status, body = responses[path]
-    assert status == "404"
+    files = {"/usr/share/nginx/html/index.html": "app shell"}
+    headers = (
+        "access-control-allow-origin",
+        "access-control-allow-credentials",
+        "access-control-allow-methods",
+        "access-control-allow-headers",
+        "vary",
+        "content-security-policy",
+    )
+    origin = ("-H", "Origin: https://chat.example.org")
+    preflight = _serve(
+        nginx_conf,
+        files,
+        [path],
+        headers,
+        curl_args=(
+            "-X",
+            "OPTIONS",
+            *origin,
+            "-H",
+            "Access-Control-Request-Method: GET",
+            "-H",
+            "Access-Control-Request-Headers: x-matrix-openid-token",
+        ),
+    )
+    frame_policy = "frame-ancestors 'self'"
+    assert preflight[path] == ("204", "*", "", "GET, OPTIONS", "X-Matrix-OpenID-Token", "Origin", frame_policy, "")
+    response = _serve(nginx_conf, files, [path], (*headers[:2], headers[-1]), curl_args=origin)
+    status, allow_origin, allow_credentials, csp, body = response[path]
+    assert (status, allow_origin, allow_credentials, csp) == ("404", "*", "", frame_policy)
     assert "app shell" not in body
 
 
-def test_client_chart_allows_server_snippet_to_proxy_desktop_ownership_api() -> None:
-    """An explicit operator location takes precedence over the chart's 404."""
+@pytest.mark.parametrize("base_path", ["/", "/chat"])
+@pytest.mark.parametrize("location", ["= /v1/desktop/owned-agents", "/v1/desktop/"])
+def test_client_chart_allows_server_snippet_to_proxy_desktop_ownership_api(base_path: str, location: str) -> None:
+    """An operator's exact or prefix location takes precedence over the fallback."""
     path = "/v1/desktop/owned-agents"
     payload = '{"owned_agents":[]}'
-    snippet = f"location = {path} {{ return 200 '{payload}'; }}"
-    nginx_conf = _client_nginx_conf("basePath=/", "nginx.ipv6=false", f"nginx.serverSnippet={snippet}")
+    snippet = f"location {location} {{ return 200 '{payload}'; }}"
+    nginx_conf = _client_nginx_conf(f"basePath={base_path}", "nginx.ipv6=false", f"nginx.serverSnippet={snippet}")
     assert _serve(nginx_conf, {}, [path], ()) == {path: ("200", payload)}
 
 

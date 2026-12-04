@@ -95,18 +95,18 @@ class DesktopPairingReceiver:
     def _current_config(self) -> Config | None:
         return self.config_getter() if self.config_getter is not None else self.config
 
-    def _is_sender_authorized(self, sender_id: str, *, is_claim: bool = False) -> bool:
+    def _is_sender_authorized(self, sender_id: str, *, event_type: str) -> bool:
+        if event_type == DESKTOP_PAIRING_CLAIM_EVENT_TYPE:
+            # Manual claims may come from a dedicated bridge; authorize the pending requester instead.
+            return True
         config = self._current_config()
         if config is None:
             return True
-        owners = config.generated_agent_owners(self.agent_name)
-        if is_claim and owners is None:
-            # Shared agents still accept manual claims from a separate bridge account with the pairing code.
-            return True
         if self.agent_name not in config.agents or not is_human_requester_id(sender_id, config, self.runtime_paths):
             return False
-        if owners is not None:
-            return sender_id in owners
+        if (owners := config.generated_agent_owners(self.agent_name)) is not None:
+            # Former owners can still revoke their own credentials.
+            return event_type == DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE or sender_id in owners
         return self._is_shared_sender_authorized(sender_id, config)
 
     def _is_shared_sender_authorized(self, sender_id: str, config: Config) -> bool:
@@ -221,7 +221,7 @@ class DesktopPairingReceiver:
                 reason="untrusted_device",
             )
             return
-        if not self._is_sender_authorized(event.sender, is_claim=event.type == DESKTOP_PAIRING_CLAIM_EVENT_TYPE):
+        if not self._is_sender_authorized(event.sender, event_type=event.type):
             logger.warning(
                 "desktop_pairing_event_rejected",
                 agent=self.agent_name,
@@ -253,6 +253,7 @@ class DesktopPairingReceiver:
         if (error := self._check_eligibility()) is not None:
             logger.warning("desktop_pairing_claim_ineligible", agent=self.agent_name, reason=error)
             return
+        config = self._current_config()
         try:
             await asyncio.to_thread(
                 claim_desktop_pairing,
@@ -262,6 +263,7 @@ class DesktopPairingReceiver:
                 device_user_id=target.user_id,
                 device_id=target.device_id,
                 device_ed25519=target.ed25519,
+                allowed_requester_ids=config.generated_agent_owners(self.agent_name) if config is not None else None,
             )
         except DesktopPairingError as exc:
             logger.warning("desktop_pairing_claim_rejected", agent=self.agent_name, reason=str(exc))

@@ -61,18 +61,24 @@ def _discover_owned_agents(
 
     agents = []
     for name in config.agents:
-        if embedded.agent_is_disabled(name):
-            continue
         bot = embedded.agent_bot(name)
+        disabled = embedded.agent_is_disabled(name)
         applied = bot.config if bot is not None else config
         if applied is not config:
             _require_human_requester(user_id, applied, paths)
         applied_can_pair = _can_pair(applied, name, user_id)
-        if not applied_can_pair and (applied is config or not _can_pair(config, name, user_id)):
+        if disabled:
+            # Editing a stopped agent retries startup. The committed edit can be ahead of the fleet.
+            if not _can_pair(config, name, user_id) or (
+                bot is not None and applied_can_pair and applied.agents.get(name) == config.agents[name]
+            ):
+                continue
+        elif not applied_can_pair and (applied is config or not _can_pair(config, name, user_id)):
             continue
         # A committed grant may still be pending, and fleet replacement quiesces ingestion before clearing running.
         if (
-            not applied_can_pair
+            disabled
+            or not applied_can_pair
             or bot is None
             or not bot.running
             or bot.client is None

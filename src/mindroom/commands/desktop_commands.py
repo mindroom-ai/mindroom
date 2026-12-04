@@ -314,8 +314,8 @@ def handle_desktop_command(args_text: str, *, scope: DesktopCommandScope) -> str
             f"❌ Desktop setup failed: Desktop command targets agent '{parsed.target_agent}', not '{scope.agent_name}'."
         )
     owners = scope.config.generated_agent_owners(scope.agent_name)
-    if owners is not None and scope.requester_id not in owners:
-        return "❌ Desktop setup failed: Only this agent's owners can use `/desktop` with it."
+    if parsed.operation != "disconnect" and owners is not None and scope.requester_id not in owners:
+        return "❌ Desktop setup failed: Only this agent's owners can set up or inspect its Desktop pairing."
     try:
         if parsed.operation in {"setup", "rotate"}:
             response = _setup_response(scope, explicit_agent=parsed.target_agent is not None)

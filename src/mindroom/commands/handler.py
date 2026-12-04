@@ -498,7 +498,7 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
             response_text = (
                 "❌ Use `/desktop` in a private room containing only you and one Desktop-enabled agent, "
                 "or specify the agent name (e.g. `/desktop setup <agent>`). "
-                "Only owners can use `/desktop` with a personal or user-created agent."
+                "Only owners can set up or inspect Desktop pairing for a personal or user-created agent."
             )
         else:
             # An alias may act as the requester for other features, but cannot use a generated agent's Desktop pairing.
