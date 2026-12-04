@@ -67,6 +67,7 @@ from mindroom.reply_presentation import (
     is_interrupted_partial_reply,
     render_body,
     with_answer,
+    with_display_body,
 )
 from mindroom.streaming_warmup import RenderedWarmupLine, WorkerWarmupState
 from mindroom.timing import emit_timing_event
@@ -419,6 +420,11 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
         # Rendering segments trims text; only a word at the raw span's open end might be cut off.
         check_cutoff_mention=bool(snapshot.span.text[-1:].strip()),
     )
+    presentation = snapshot.presentation
+    if in_progress and display_text != snapshot.body:
+        # The journal is also the source for Stop/restart notes. Record what could
+        # actually have been shown, not a withheld interactive block or mention.
+        presentation = with_display_body(presentation, display_text, render_body(presentation)[1])
 
     latest_for_message = (
         snapshot.latest_thread_event_id if snapshot.event_id is None and not snapshot.room_mode else None
@@ -471,7 +477,7 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
     return _PreparedStreamingDelivery(
         content=content,
         display_text=display_text,
-        presentation=snapshot.presentation,
+        presentation=presentation,
         visible_trace=snapshot.visible_trace,
         committed_state=_CommittedDeliveryState(
             span=snapshot.span,

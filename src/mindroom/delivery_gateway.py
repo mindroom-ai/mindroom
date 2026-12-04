@@ -1771,13 +1771,6 @@ class DeliveryGateway:
         """Send one response message to a room."""
         config = self.deps.runtime.config
         resolved_target = request.target
-        if request.reply_write is not None:
-            response_text, tool_trace = _reply_body(
-                request.response_text,
-                request.tool_trace,
-                request.reply_write.shown,
-            )
-            request = replace(request, response_text=response_text, tool_trace=tool_trace)
         effective_thread_id = resolved_target.resolved_thread_id
         latest_thread_event_id = None
         if effective_thread_id is not None:
@@ -1873,9 +1866,6 @@ class DeliveryGateway:
         """Edit one existing response message."""
         config = self.deps.runtime.config
         target = request.target
-        if request.reply_write is not None:
-            new_text, tool_trace = _reply_body(request.new_text, request.tool_trace, request.reply_write.shown)
-            request = replace(request, new_text=new_text, tool_trace=tool_trace)
         # The edit envelope discards any pre-existing relation before adding m.replace.
         content = room_message_formatter(self.deps.runtime.client, target.room_id, config, self.deps.runtime_paths)(
             request.new_text,
@@ -2010,7 +2000,7 @@ class DeliveryGateway:
                 extra_content=draft.extra_content,
             )
         # What the reply shows is what its outcome reports and freezes, earlier spans' work included.
-        shown_text, _shown_trace = _reply_body(display_text, draft.tool_trace, reply_write.shown)
+        shown_text, shown_trace = _reply_body(display_text, draft.tool_trace, reply_write.shown)
         # Recovery after a restart registers an approved run's question from its frozen answer.
         metadata = interactive_response.interactive_metadata
         delivery_result: dict[str, object] | None = (
@@ -2041,9 +2031,9 @@ class DeliveryGateway:
             event_id = await self._send_reply_write(
                 reply_write,
                 request.target,
-                text=display_text,
+                text=shown_text,
                 provenance=self._reply_provenance(request.identity, handle),
-                tool_trace=draft.tool_trace,
+                tool_trace=shown_trace,
                 extra_content=delivery_extra_content,
                 event_id=edited_event_id,
                 skip_mentions=request.skip_mentions,

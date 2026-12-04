@@ -239,6 +239,11 @@ def render_body(presentation: Presentation) -> tuple[str, tuple[ToolTraceEntry, 
     return (body or presentation.placeholder), trace
 
 
+def with_display_body(presentation: Presentation, body: str, trace: tuple[ToolTraceEntry, ...]) -> Presentation:
+    """Freeze a whole display body separately from the canonical segments that produced it."""
+    return replace(presentation, segments=(Segment(kind="answer", text=body, tool_trace=trace),), trailing_note=None)
+
+
 def _terminal_status(state: str) -> Literal["completed", "cancelled", "error"]:
     if state == "completed":
         return "completed"

@@ -1755,8 +1755,12 @@ async def test_a_streamed_replay_keeps_the_newline_after_a_code_fence_for_the_tr
 
 
 @pytest.mark.parametrize("show_tool_calls", [False, True], ids=["tools-hidden", "tools-shown"])
-@pytest.mark.parametrize("new_text", [None, "New work."], ids=["before-text", "after-text"])
-async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(
+@pytest.mark.parametrize(
+    "new_text",
+    [None, "New work.", 'New work.\n\n```interactive\n{"question": "unfinished'],
+    ids=["before-text", "after-text", "withheld-interactive"],
+)
+async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     echo_tool: type[_EchoTools],
@@ -1764,7 +1768,8 @@ async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(
     new_text: str | None,
 ) -> None:
     """Pausing saves span-local work while the reply shows its whole body and tool sequence."""
-    resume = show_tool_calls and new_text is not None
+    withheld = new_text is not None and "```interactive" in new_text
+    resume = show_tool_calls and new_text is not None and not withheld
     running = asyncio.Event()
     turn = await _turn(
         tmp_path,
@@ -1789,6 +1794,11 @@ async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(
         assert (await turn.reply()).state is rl.ReplyState.PAUSED
         paused = await turn.presentation()
         paused_wire = turn.homeserver.writes[-1]
+        if withheld:
+            assert await _stop(turn)
+            stopped = await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE)
+            assert stopped is not None
+            await dispatch_approval(turn.runner.approvals, stopped, target=_target())
         if resume:
             approvals = turn.bot.journal_principal().approvals
             waiting = await approvals.approval_continuation_for_source(_SOURCE)
@@ -1814,7 +1824,14 @@ async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(
         parts.append("🔧 `echo` [2] ⏳")
     body = "\n\n".join(parts)
     assert render_body(paused)[0] == body
-    assert _body(paused_wire).rstrip() == body
+    if withheld:
+        assert _body(paused_wire).rstrip() == f"{prior}\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nNew work."
+        assert [entry.tool_call_id for entry in paused.segments[-1].tool_trace] == ["call-new"]
+        assert (await turn.reply()).state is rl.ReplyState.CANCELLED
+        assert "unfinished" not in turn.homeserver.bodies[-1]
+        assert turn.homeserver.bodies[-1].endswith(_CANCEL_NOTE)
+    else:
+        assert _body(paused_wire).rstrip() == body
     assert [event["tool_call_id"] for event in _trace_events(paused_wire)] == (
         ["call-old", "call-new"] if show_tool_calls else []
     )
