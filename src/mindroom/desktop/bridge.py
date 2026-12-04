@@ -3081,7 +3081,9 @@ class DesktopBridge:
             allow_diff=allow_diff,
         )
 
-    def _blocking_sheet_response(self, command: DesktopCommand, exc: AccessibilityBlockingSheetError) -> DesktopResponse:
+    def _blocking_sheet_response(
+        self, command: DesktopCommand, exc: AccessibilityBlockingSheetError
+    ) -> DesktopResponse:
         result: dict[str, object] = {"refusal_reason": "blocking_sheet"}
         if not exc.input_sent:
             result["action_outcome"] = "not_sent"
