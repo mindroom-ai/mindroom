@@ -281,7 +281,13 @@ async def _invoke_hook(hook: RegisteredHook, context: HookContext) -> _HookInvoc
     except (Exception, SystemExit) as error:
         duration_ms = elapsed_ms_since(started_at, ndigits=2)
         # A batch planner can see every call's arguments; do not log its exception payload.
-        log_failure = context.logger.error if hook.event_name == EVENT_TOOL_BEFORE_BATCH else context.logger.exception
+        if hook.event_name == EVENT_TOOL_BEFORE_BATCH:
+            log_failure = context.logger.bind(
+                error_type=type(error).__name__,
+                timed_out=isinstance(error, TimeoutError),
+            ).error
+        else:
+            log_failure = context.logger.exception
         log_failure(
             "Hook execution failed",
             correlation_id=context.correlation_id,
@@ -637,15 +643,16 @@ async def emit_tool_before_batch(registry: HookRegistry, context: ToolBeforeBatc
             correlation_id=context.correlation_id,
         )
     else:
-        token = _EMIT_DEPTH.set(depth + 1)
         task = asyncio.current_task()
+        assert task is not None
+        token = _EMIT_DEPTH.set(depth + 1)
         try:
             for hook in await _eligible_hooks(registry, event_name, context):
                 hook_context = cast("ToolBeforeBatchContext", _bind_hook_context(registry, hook, context))
                 snapshot = hook_context.calls
-                cancelling = 0 if task is None else task.cancelling()
+                cancelling = task.cancelling()
                 invocation = await _invoke_hook(hook, hook_context)
-                if task is not None and task.cancelling() > cancelling:
+                if task.cancelling() > cancelling:
                     raise asyncio.CancelledError
                 if not invocation.succeeded:
                     break

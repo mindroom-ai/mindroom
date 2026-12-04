@@ -387,18 +387,17 @@ def decline_planned_call(call: PlannedCall, reason: str) -> RefusedCall:
     return _refused(execution.tool_call_id, execution.tool_name, reason, execution.tool_args, counts=True)
 
 
-def skip_later_stage(call: PlannedCall) -> Message:
-    """Answer an unrun later-stage call and remove any approval or external execution it would have required."""
-    execution = call.execution
-    execution.is_error = True
-    execution.counts_as_tool_failure = False
-    execution.requires_confirmation = False
-    execution.external_execution_required = False
-    execution.approval_type = None
-    execution.result = (
-        "Tool call not executed because an earlier stage awaits a decision; request it again after resume."
-    )
-    return failed_answer(execution.tool_call_id, execution.tool_name, execution.result, tool_args=execution.tool_args)
+def skip_later_stages(planned: Sequence[PlannedCall], stage: int, reason: str) -> list[ToolExecution]:
+    """Mark strictly later calls as never dispatched and return their executions in call order."""
+    skipped = [call.execution for call in planned if call.stage > stage]
+    for execution in skipped:
+        execution.is_error = True
+        execution.counts_as_tool_failure = False
+        execution.requires_confirmation = False
+        execution.external_execution_required = False
+        execution.approval_type = None
+        execution.result = reason
+    return skipped
 
 
 def failed_answer(
@@ -591,7 +590,7 @@ __all__ = [
     "media_follow_up",
     "offered_toolkits",
     "plan_tool_batch",
-    "skip_later_stage",
+    "skip_later_stages",
     "sorted_specs",
     "tool_result_content",
     "tool_result_message",

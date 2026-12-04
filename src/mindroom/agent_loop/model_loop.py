@@ -31,7 +31,7 @@ from mindroom.agent_loop.tools import (
     ignored_refusal,
     media_follow_up,
     plan_tool_batch,
-    skip_later_stage,
+    skip_later_stages,
     tool_result_message,
 )
 from mindroom.background_tasks import wait_for_future_until_complete
@@ -574,24 +574,45 @@ async def _dispatch_waves(
     # The record already holds every native gate, including ones in later waves. Only this wave's gates and
     # requirements left by tools that ran (e.g. a delegation's paused member) can stop it.
     native_gates = {id(call.execution) for call in planned if call.execution.is_paused}
-    for stage, wave in sorted(waves.items()):
-        finished = dispatch_tool_calls(wave, run=state.run, middleware=hooks.tool_middleware)
-        async with closing_async_stream(finished):
-            async for item in finished:
-                if isinstance(item, ToolProgress):
-                    yield item
-                    continue
-                call, result = item
-                executed.append(result)
-                yield ToolCompleted(call.execution.call)
-        if any(call.execution.is_paused for call in wave) or any(
-            id(req.tool_execution) not in native_gates and not req.is_resolved() for req in state.record.requirements
-        ):
-            for later in planned:
-                if later.stage > stage:
-                    executed.append(skip_later_stage(later))
-                    yield ToolCompleted(later.execution.call)
-            break
+    current_stage = -1
+    try:
+        for stage, wave in sorted(waves.items()):
+            current_stage = stage
+            finished = dispatch_tool_calls(wave, run=state.run, middleware=hooks.tool_middleware)
+            async with closing_async_stream(finished):
+                async for item in finished:
+                    if isinstance(item, ToolProgress):
+                        yield item
+                        continue
+                    call, result = item
+                    executed.append(result)
+                    yield ToolCompleted(call.execution.call)
+            if any(call.execution.is_paused for call in wave) or any(
+                id(req.tool_execution) not in native_gates and not req.is_resolved()
+                for req in state.record.requirements
+            ):
+                break
+        else:
+            return
+    except (asyncio.CancelledError, GeneratorExit):
+        # Cancellation while sending an event closes the stream instead of raising inside its next pull.
+        skip_later_stages(
+            planned,
+            current_stage,
+            "Tool call not executed because the run was cancelled before this stage.",
+        )
+        raise
+
+    # Release every skipped slot before yielding events so a stop cannot leave the record partially settled.
+    skipped = skip_later_stages(
+        planned,
+        current_stage,
+        "Tool call not executed because an earlier stage awaits a decision; request it again after resume.",
+    )
+    executed.extend(tool_result_message(execution) for execution in skipped)
+    state.record.uncounted_tool_calls += len(skipped)
+    for execution in skipped:
+        yield ToolCompleted(execution.call)
 
 
 async def _settle_batch(
@@ -1025,7 +1046,7 @@ def _record_batch(record: AnyRunRecord, batch: ToolBatch) -> None:
     """Add every call's execution to the record in call order, refused and paused ones included.
 
     Recording before dispatch reserves the whole native batch against the shared limit. A resume inherits those
-    charges. Refusals that do not count toward the limit are tallied separately in ``uncounted_tool_calls``.
+    charges except for uncounted refusals and calls skipped when an earlier stage paused.
     """
     if record.tools is None:
         record.tools = []

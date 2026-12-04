@@ -136,8 +136,12 @@ async def test_planner_failure_discards_partial_decisions_and_fails_closed(tmp_p
     ]
     errors = [entry for entry in logs if entry["log_level"] == "error"]
     assert len(errors) == 1
-    assert errors[0]["correlation_id"] == "batch-correlation"
-    assert "exc_info" not in errors[0]
+    [error] = errors
+    assert error["correlation_id"] == "batch-correlation"
+    assert "exc_info" not in error
+    assert "private exception payload" not in str(error)
+    diagnostics = {"exception": ("RuntimeError", False), "timeout": ("TimeoutError", True)}
+    assert (error.get("error_type"), error.get("timed_out")) == diagnostics.get(failure, (None, None))
 
 
 async def test_caller_cancellation_propagates_even_if_a_planner_catches_it(tmp_path: Path) -> None:
@@ -162,7 +166,7 @@ async def test_caller_cancellation_propagates_even_if_a_planner_catches_it(tmp_p
 
 
 async def _stage_first(_state: LoopState, batch: ToolBatch) -> ToolBatch:
-    batch.planned[0].stage = 2
+    batch.planned[0].stage = 1
     return batch
 
 
@@ -198,7 +202,7 @@ async def test_waves_run_concurrent_peers_after_one_checkpoint_and_answer_in_cal
         _prompt(),
         hooks=LoopHooks(plan_tool_batch=_stage_first, before_dispatch=checkpoint),
     )
-    assert checkpoints == [[("first", 2), ("second", 0), ("third", 0)]]
+    assert checkpoints == [[("first", 1), ("second", 0), ("third", 0)]]
     assert order == ["third", "second", "first"]
     assert [event.call.tool_call_id for event in events if isinstance(event, ToolStarted)] == [
         "first",
@@ -282,6 +286,32 @@ async def test_pause_barrier_preserves_only_decisions_from_the_reached_wave(paus
         assert record.failing_tools == {"echo": FailingTool(failures=3)}
 
 
+async def test_resume_can_retry_a_skipped_call_when_the_original_batch_filled_the_limit() -> None:
+    """The approval counts toward the limit but the skipped call does not, even after loading the run."""
+    model = ScriptedModel(
+        [
+            calls(tool_call("echo", "skipped", text="done"), tool_call("add", "gate", a=1, b=2)),
+            calls(tool_call("echo", "retry", text="done")),
+            answer("Finished."),
+        ],
+    )
+    agent = spec(model, gated(add), toolkit(echo), max_tool_calls_per_turn=2)
+    messages = _prompt()
+    hooks = LoopHooks(plan_tool_batch=_stage_first)
+    events, paused = await run_loop(agent, messages, hooks=hooks)
+    assert events[-1] == LoopEnded(paused=True)
+
+    stored = RunRecord.from_dict(paused.to_dict())
+    [requirement] = stored.requirements
+    requirement.confirm()
+    events, record = await run_loop(agent, messages, record=stored, resumed=[requirement], hooks=hooks)
+
+    [retried] = [message for message in messages if message.tool_call_id == "retry"]
+    assert (retried.content, retried.tool_call_error) == ("done", False)
+    assert record.counted_tool_calls == 2
+    assert events[-1] == LoopEnded(paused=False)
+
+
 async def test_stop_after_call_finishes_later_waves_without_another_request() -> None:
     """A stop flag applies to the batch, not to the remaining waves."""
     model = ScriptedModel([calls(tool_call("add", "later", a=2, b=3), tool_call("echo", "stop", text="stop"))])
@@ -293,6 +323,33 @@ async def test_stop_after_call_finishes_later_waves_without_another_request() ->
     assert [event.call.tool_call_id for event in events if isinstance(event, ToolCompleted)] == ["stop", "later"]
     assert events[-1] == LoopEnded(paused=False)
     assert len(model.requests) == 1
+
+
+async def test_cancelling_an_active_wave_records_later_waves_as_never_executed() -> None:
+    """Recovery can distinguish calls that may have run from those that never reached dispatch."""
+    started = asyncio.Event()
+
+    async def wait() -> None:
+        """Block until the run is cancelled."""
+        started.set()
+        await asyncio.Future[None]()
+
+    model = ScriptedModel([calls(tool_call("add", "later", a=2, b=3), tool_call("wait", "first"))])
+    agent = spec(model, gated(add), toolkit(wait))
+    record = run_record()
+    task = asyncio.create_task(run_loop(agent, _prompt(), hooks=LoopHooks(plan_tool_batch=_stage_first), record=record))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert record.tools is not None
+    later, first = record.tools
+    assert (first.result, first.is_error) == (None, None)
+    assert later.result == "Tool call not executed because the run was cancelled before this stage."
+    assert (later.is_error, later.counts_as_tool_failure) == (True, False)
+    assert (later.requires_confirmation, later.external_execution_required, later.approval_type) == (False, False, None)
+    assert not record.requirements
 
 
 async def test_cancellation_at_the_wave_boundary_does_not_start_later_calls() -> None:
@@ -323,7 +380,12 @@ async def test_cancellation_at_the_wave_boundary_does_not_start_later_calls() ->
     with pytest.raises(asyncio.CancelledError):
         await asyncio.create_task(consume())
     assert record.tools is not None
-    assert [call.result for call in record.tools] == [None, "done"]
+    later, first = record.tools
+    assert (first.result, first.is_error) == ("done", False)
+    assert (later.result, later.is_error) == (
+        "Tool call not executed because the run was cancelled before this stage.",
+        True,
+    )
 
 
 async def test_answered_and_resumed_batches_skip_planning() -> None:
