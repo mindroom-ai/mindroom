@@ -442,7 +442,7 @@ async def _run_call(
 ) -> None:
     """Run one call, hand over its progress while it runs, record its outcome, and hand it over with its result."""
     execution = call.execution
-    context = run.call_context(execution.tool_call_id)
+    context = run.call_context(execution.tool_call_id, human_approved=execution.human_approved)
     loop = asyncio.get_running_loop()
     lock = threading.Lock()
     latest: str | None = None

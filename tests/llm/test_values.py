@@ -180,6 +180,16 @@ def test_run_requirement_rejects_decisions_it_does_not_need() -> None:
         confirmation.reject("twice")
 
 
+def test_human_approval_is_not_read_from_or_written_to_tool_records() -> None:
+    execution = ToolExecution(tool_call_id="call-t", tool_name="t", requires_confirmation=True)
+    RunRequirement(execution).confirm(human_approved=True)
+
+    assert execution.human_approved
+    stored = execution.to_dict()
+    assert "human_approved" not in stored
+    assert not ToolExecution.from_dict({**stored, "human_approved": True}).human_approved
+
+
 def test_two_requirements_of_one_call_are_the_same_requirement() -> None:
     """A requirement is a view of its call, so every read of a run's requirements gives equal ones."""
     execution = ToolExecution(tool_call_id="call-t", tool_name="t", requires_confirmation=True)

@@ -100,6 +100,8 @@ class ToolExecution:
     pause_id: str | None = None
     # Whether an errored call counts toward the consecutive-tool-failure circuit breaker; transient (not persisted).
     counts_as_tool_failure: bool = field(default=True, compare=False, repr=False)
+    # Only the trusted approval decision on this dispatch sets this, never a stored run record.
+    human_approved: bool = field(default=False, compare=False, repr=False)
 
     @property
     def is_paused(self) -> bool:
@@ -167,7 +169,9 @@ class ToolExecution:
         return cls(**values)
 
 
-_STORED_TOOL_FIELDS = tuple(item for item in fields(ToolExecution) if item.name != "counts_as_tool_failure")
+_STORED_TOOL_FIELDS = tuple(
+    item for item in fields(ToolExecution) if item.name not in {"counts_as_tool_failure", "human_approved"}
+)
 # Each tool-execution field by its stored key.
 _TOOL_FIELDS = {_STORED_TOOL_KEYS.get(item.name, item.name): item.name for item in _STORED_TOOL_FIELDS}
 # Each tool-execution field's default, ``MISSING`` for the call's id and name, which every stored dict holds.
@@ -223,12 +227,13 @@ class RunRequirement:
             raise ValueError(msg)
         return execution.confirmation_note
 
-    def confirm(self) -> None:
-        """Approve the call."""
+    def confirm(self, *, human_approved: bool = False) -> None:
+        """Approve the call, distinguishing a person's grant from policy alone."""
         if not self.needs_confirmation:
             msg = "This requirement does not require confirmation"
             raise ValueError(msg)
         self.tool_execution.confirmed = True
+        self.tool_execution.human_approved = human_approved
 
     def reject(self, note: str | None) -> None:
         """Deny the call; the model is told ``note``, or that the requester did not approve when it gave none."""

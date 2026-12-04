@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState
     from mindroom.llm.provider import ToolSpec
+    from mindroom.tool_jobs.approvals import ToolJobApproval
     from mindroom.tool_jobs.resources import ExecutionResourceReference, ExecutionResources
     from mindroom.tool_jobs.runtime import ToolJobRuntime
     from mindroom.tool_system.authoring import Toolkit
@@ -456,7 +457,7 @@ async def _call_job(
     # The reply making the call, so the job's card names it; a reply that shows no event yet has none to name.
     response_event_id = current_reply_event_id()
 
-    async def ask_approval() -> tuple[bool, str | None]:
+    async def ask_approval() -> ToolJobApproval:
         # The policy and approver current when the job asks decide, as for a paused reply.
         return await ask_tool_call_approval(
             scope.runtime,
@@ -630,8 +631,7 @@ async def _releasing(
             logger.exception("Tool execution resource cleanup failed", tool_name=tool_name)
 
 
-# The approval a gated call asks for as the first phase of its job: whether it was approved, and why not.
-type _AskApproval = Callable[[], Awaitable[tuple[bool, str | None]]]
+type _AskApproval = Callable[[], Awaitable[ToolJobApproval]]
 
 
 async def _run_operation(
@@ -644,9 +644,11 @@ async def _run_operation(
 ) -> BackgroundOutcome:
     """Run a managed call as its job: its approval first when it asks for one, then the call, then its saved outcome."""
     if approval is not None:
-        approved, reason = await approval()
-        if not approved:
-            return BackgroundOutcome("denied", denial_note_for(reason))
+        decision = await approval()
+        if not decision.approved:
+            return BackgroundOutcome("denied", denial_note_for(decision.reason))
+        if decision.human_approved:
+            call = replace(call, context=replace(call.context, human_approved=True))
     with authorized_tool_call(owner, call):
         job_checkpoint()
         check_current_execution_authority()

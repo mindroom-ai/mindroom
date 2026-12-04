@@ -158,7 +158,7 @@ def apply_exact_approval_decisions(
     for requirement, tool_call_id in zip(pending, call_ids, strict=True):
         call = decided[tool_call_id]
         if call.approved:
-            requirement.confirm()
+            requirement.confirm(human_approved=call.human_approval_required is True)
         else:
             requirement.reject(call.reason)
     return pending

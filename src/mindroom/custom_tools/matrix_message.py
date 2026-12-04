@@ -30,6 +30,7 @@ from mindroom.delegation.lifecycle import running_child_run
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, validate_thread_summary_text
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.invocation import current_tool_call
 
 if TYPE_CHECKING:
     from mindroom.config.models import FileAccess
@@ -43,6 +44,17 @@ _CONTACT_TURN_ERROR = (
     "Error: in a contact conversation you can only write to this room, or send a message without recipient or "
     "idempotency_key to your owner's personal room, in its timeline or a new thread"
 )
+
+
+def _human_approved_send() -> bool:
+    """The reply can report this exact approved action, but cannot substitute for it."""
+    call = current_tool_call()
+    return (
+        call is not None
+        and call.context.human_approved
+        and call.arguments.get("action") == "send"
+        and (call.function.registered_toolkit, call.function.name) == ("matrix_message", "matrix_message")
+    )
 
 
 def _contact_target_error(
@@ -411,6 +423,7 @@ class MatrixMessageTools(Toolkit):
             and target.recipient_user_id is None
             and not attachments
             and (send_claim is None or send_claim.intent is None)
+            and not _human_approved_send()
         ):
             return self._payload(
                 "error",

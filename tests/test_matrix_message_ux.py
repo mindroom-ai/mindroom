@@ -128,7 +128,11 @@ async def test_explicit_recipient_is_only_dispatched_agent(context: ToolRuntimeC
 
 
 @pytest.mark.asyncio
-async def test_new_thread_returns_usable_conversation_handle(context: ToolRuntimeContext) -> None:
+@pytest.mark.parametrize("recipient", [None, "general"], ids=["unaddressed", "addressed"])
+async def test_new_thread_returns_usable_conversation_handle(
+    context: ToolRuntimeContext,
+    recipient: str | None,
+) -> None:
     """A separate thread can be started even when the current reply is on the timeline."""
     runtime = replace(context, target=context.target.with_thread_root(None), _matrix_reply_available=True)
     with (
@@ -142,12 +146,16 @@ async def test_new_thread_returns_usable_conversation_handle(context: ToolRuntim
             await MatrixMessageTools().matrix_message(
                 action="send",
                 message="Investigate",
+                recipient=recipient,
                 new_thread=True,
             ),
         )
     assert result["thread_id"] == "$new-root"
     assert result["event_id"] == "$new-root"
-    assert "m.relates_to" not in send.await_args.args[2]
+    content = send.await_args.args[2]
+    assert "m.relates_to" not in content
+    if recipient is not None:
+        assert content["m.mentions"] == {"user_ids": ["@actual_general:localhost"]}
 
 
 @pytest.mark.asyncio

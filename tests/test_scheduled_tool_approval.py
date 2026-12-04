@@ -17,6 +17,8 @@ from unittest.mock import AsyncMock, patch
 import nio
 import pytest
 
+from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS
+from mindroom.agent_loop.run import resume_agent
 from mindroom.agent_loop.tools import offered_toolkits
 from mindroom.agents import create_agent
 from mindroom.approval import manager as approval_manager
@@ -57,6 +59,7 @@ from mindroom.hooks import (
     hook,
 )
 from mindroom.llm.media import Image  # noqa: TC001 - tool schema reads annotations at runtime
+from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.message_target import MessageTarget
 from mindroom.response_sources import ResponseSources
@@ -83,6 +86,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit, configure_toolkit_functions
+from tests.agent_loop import helpers as loop
 from tests.agent_tool_helpers import detached_policy
 from tests.approval_card_helpers import card_is_terminal, pending_card
 from tests.approval_continuation_helpers import approval_continuation
@@ -96,7 +100,7 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.fakes.scripted_model import ScriptedModel
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
 from tests.scheduling_helpers import (
@@ -241,8 +245,16 @@ async def _armed(manager: ApprovalManager, *, scope: str | None = None) -> None:
     assert await _arm(manager) == "armed"
 
 
-async def _ordinary_card(journal: EventJournalStore, manager: ApprovalManager, name: str) -> ApprovalContinuation:
+async def _ordinary_card(
+    journal: EventJournalStore,
+    manager: ApprovalManager,
+    name: str,
+    *,
+    function: str = "post_slack_message",
+    arguments: dict[str, object] | None = None,
+) -> ApprovalContinuation:
     """Pause one agent run on a gated call made directly, which asks for approval the ordinary way."""
+    arguments = _ARGUMENTS if arguments is None else arguments
     responder = journal.principal(journal_principal_id("agent", _AGENT))
     await responder.admit(
         InboundEvent(
@@ -269,10 +281,11 @@ async def _ordinary_card(journal: EventJournalStore, manager: ApprovalManager, n
         calls=(
             ApprovalCall(
                 tool_call_id="call-" + name,
-                tool_name="post_slack_message",
+                tool_name=function,
                 invoking_agent=_AGENT,
                 expires_at_ns=9_000_000_000_000_000_000,
-                arguments_digest=approval_arguments_digest(_ARGUMENTS),
+                human_approval_required=True,
+                arguments_digest=approval_arguments_digest(arguments),
             ),
         ),
         state="waiting",
@@ -286,8 +299,8 @@ async def _ordinary_card(journal: EventJournalStore, manager: ApprovalManager, n
         entity_name=_AGENT,
         response_event_id=continuation.response_event_id,
         tool_call_id="call-" + name,
-        tool_name="post_slack_message",
-        arguments=dict(_ARGUMENTS),
+        tool_name=function,
+        arguments=arguments,
         room_id=_ROOM,
         requester_id=_REQUESTER,
         approver_user_id=_REQUESTER,
@@ -2246,6 +2259,96 @@ async def test_a_preapproved_matrix_send_reaches_the_scheduled_turns_own_thread(
         assert sent["content"]["body"] == message
         assert sent["content"]["m.relates_to"]["event_id"] == _THREAD
         assert await _binding_column(journal, "outcome") == "completed"
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_an_expired_scheduled_matrix_send_can_be_approved_at_firing(
+    journal_database: Callable[[], EventJournalStore],
+    tmp_path: Path,
+) -> None:
+    """The ordinary card approves exactly the expired task's send, not later sends of the resumed reply."""
+    journal = journal_database()
+    manager = _manager(journal, tmp_path, [])
+    arguments = {"action": "send", "message": "Good morning!"}
+    binding = replace(
+        _binding(execute_at=datetime.now(UTC) - timedelta(minutes=1)),
+        toolkit_name="matrix_message",
+        tool_name="matrix_message",
+        arguments_json=canonical_arguments(arguments),
+    )
+    toolkit = MatrixMessageTools()
+    agent = _live_agent(toolkit=toolkit, toolkit_name="matrix_message", gate=ToolGate.POLICY)
+    context = replace(_turn_context(_code_config()), _matrix_reply_available=True)
+    send = cast("AsyncMock", context.client.room_send)
+    send.return_value = nio.RoomSendResponse("$sent", _ROOM)
+    cast("AsyncMock", context.conversation_reader.latest_thread_event_id).return_value = _THREAD
+    try:
+        assert await manager.request_scheduled_call_approval(
+            binding,
+            approver_user_id=_REQUESTER,
+            scheduled_for_text="9:00 AM EDT",
+            any_arguments_offered=False,
+        )
+        assert await manager.expire_cards(lambda card: card.owner_kind == "scheduled", "Timed out") == [True]
+        fallback = _failed_answer(await _run(manager, agent, context=context))
+        assert f"call `matrix_message` with these arguments: {binding.arguments_json}" in fallback
+        send.assert_not_awaited()
+
+        waiting = await _ordinary_card(journal, manager, "late", function="matrix_message", arguments=dict(arguments))
+        assert (
+            await handle_card_response_for_test(
+                manager,
+                room_id=_ROOM,
+                sender_id=_REQUESTER,
+                card_event_id="$card-late",
+                status="approved",
+                authorize_responder=lambda _agent: True,
+            )
+        ).consumed
+        ready = await journal.principal(journal_principal_id("agent", _AGENT)).approvals.approval_continuation(
+            waiting.approval_id,
+        )
+        assert ready is not None
+        paused = RunRecord(
+            run_id=waiting.run_id,
+            status=RunStatus.paused,
+            tools=[
+                ToolExecution(
+                    tool_call_id="call-late",
+                    tool_name="matrix_message",
+                    tool_args=arguments,
+                    requires_confirmation=True,
+                ),
+            ],
+        )
+        model = ScriptedModel(
+            [calls(tool_call("matrix_message", "later", action="send", message="Unapproved.")), answer("Done.")],
+        )
+        spec = loop.spec(model, adapt_toolkit(toolkit, key="matrix_message"))
+        with tool_runtime_context(context):
+            _, resumed = await loop.collect(
+                resume_agent(
+                    spec,
+                    paused,
+                    [],
+                    approved=ready.calls,
+                    denied={},
+                    external_results={},
+                    context=loop.context,
+                    hooks=NO_HOOKS,
+                    persist=None,
+                    request_template=EMPTY_REQUEST,
+                ),
+            )
+
+        approved, unapproved = resumed.tools or []
+        assert json.loads(approved.result or "{}").get("event_id") == "$sent", approved.result
+        assert "normal response" in (unapproved.result or "")
+        send.assert_awaited_once()
+        assert send.await_args.kwargs["content"]["body"] == arguments["message"]
+        assert send.await_args.kwargs["content"]["m.relates_to"]["event_id"] == _THREAD
     finally:
         await manager.shutdown()
 
