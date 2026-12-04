@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, ClassVar, Protocol
 from weakref import WeakValueDictionary
 
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -51,10 +51,14 @@ type ResolveDelivered = Callable[[MatrixDelivery], Awaitable[str | None]]
 class RecoveryOutcome:
     """What one recovery pass sent, and what it still owes."""
 
+    STUCK_SAMPLE_LIMIT: ClassVar[int] = 10  # Bound the warning; the counts still cover the whole pass.
     recovered: int
     failed: int
     failed_deliveries: frozenset[tuple[str, DeliveryStage]] = field(default_factory=frozenset, compare=False)
     busy_attempted_prompt_rooms: frozenset[str] = field(default_factory=frozenset, compare=False)
+    busy_deliveries: frozenset[tuple[str, DeliveryStage]] = field(default_factory=frozenset, compare=False)
+    busy_reply_debt: int = field(default=0, compare=False)
+    stuck: tuple[dict[str, str], ...] = field(default=(), compare=False)
 
     @property
     def complete(self) -> bool:
@@ -87,6 +91,10 @@ class _FlushOutcome:
     reply_effects: tuple[PostCommitEffect, ...] = ()
     skipped_busy: bool = False
 
+    @property
+    def retry_reason(self) -> str:
+        return "blocked_by_initial" if self.blocked_by_initial else "retry_required"
+
 
 @dataclass(slots=True)
 class _DeliveryPass:
@@ -99,6 +107,27 @@ class _DeliveryPass:
     failed_deliveries: set[tuple[str, DeliveryStage]] = field(default_factory=set)
     error: asyncio.CancelledError | None = None
     shutdown_seen: bool = False
+    busy_deliveries: set[tuple[str, DeliveryStage]] = field(default_factory=set)
+    busy_attempted_prompt_rooms: set[str] = field(default_factory=set)
+    stuck: list[dict[str, str]] = field(default_factory=list)
+
+    def record_stuck(self, delivery_id: str, stage: DeliveryStage, room_id: str | None, reason: str) -> None:
+        self.failed_deliveries.add((delivery_id, stage))
+        if self.for_recovery and len(self.stuck) < RecoveryOutcome.STUCK_SAMPLE_LIMIT:
+            item = {"delivery_id": delivery_id, "stage": stage.value, "reason": reason}
+            if room_id is not None:
+                item["room_id"] = room_id
+            self.stuck.append(item)
+
+    def record_retry(self, delivery: MatrixDelivery, outcome: _FlushOutcome) -> None:
+        key = (delivery.delivery_id, delivery.stage)
+        if not outcome.skipped_busy:
+            self.record_stuck(*key, delivery.room_id, outcome.retry_reason)
+            return
+        self.failed_deliveries.add(key)
+        self.busy_deliveries.add(key)
+        if delivery.attempted and (delivery.edits_event_id is not None or delivery.has_interactive_prompt):
+            self.busy_attempted_prompt_rooms.add(delivery.room_id)
 
     def stopping(self) -> bool:
         return self.shutdown_seen or self.process_shutdown_requested()
@@ -365,6 +394,7 @@ class MatrixDeliveryWorker:
         cancellation: _DeliveryPass,
         *,
         before_sequence: int | None = None,
+        room_id: str | None = None,
     ) -> bool:
         """Resolve a reply's earlier rows in write order; return whether none is left unknown.
 
@@ -380,7 +410,7 @@ class MatrixDeliveryWorker:
             outcome = await self._flush(delivery_id=delivery_id, stage=stage, cancellation=cancellation)
             await self._finish_flush(outcome, cancellation)
             if outcome.event_id is None and outcome.retry_required:
-                cancellation.failed_deliveries.add((delivery_id, stage))
+                cancellation.record_stuck(delivery_id, stage, room_id, outcome.retry_reason)
                 return False
         return not await self.store.unresolved_reply_rows(reply_id, before_sequence=before_sequence)
 
@@ -767,6 +797,7 @@ class MatrixDeliveryWorker:
                 reply_id,
                 cancellation,
                 before_sequence=delivery.reply_sequence,
+                room_id=delivery.room_id,
             ):
                 return _FlushOutcome(event_id=None, retry_required=True)
             return await self._flush(
@@ -800,7 +831,6 @@ class MatrixDeliveryWorker:
         """
         cancellation = _DeliveryPass(self.process_shutdown_requested, for_recovery=True)
         recovered = 0
-        busy_attempted_prompt_rooms: set[str] = set()
         failed_deliveries = cancellation.failed_deliveries
         # A failure leaves the row unacknowledged, so it stays in the query's
         # window. Filtering it in memory is not enough: a whole page of
@@ -814,11 +844,14 @@ class MatrixDeliveryWorker:
                     recovered=recovered,
                     failed=len(failed_deliveries),
                     failed_deliveries=frozenset(failed_deliveries),
-                    busy_attempted_prompt_rooms=frozenset(busy_attempted_prompt_rooms),
+                    busy_attempted_prompt_rooms=frozenset(cancellation.busy_attempted_prompt_rooms),
+                    busy_deliveries=frozenset(cancellation.busy_deliveries),
+                    stuck=tuple(cancellation.stuck),
                 )
             cursor = (batch[-1].created_at_ns, batch[-1].delivery_id, batch[-1].stage.value)
             for delivery in batch:
-                if (delivery.delivery_id, delivery.stage) in failed_deliveries:
+                key = (delivery.delivery_id, delivery.stage)
+                if key in failed_deliveries:
                     continue
                 if isinstance(delivery, UnreadableMatrixDelivery):
                     logger.error(
@@ -828,7 +861,7 @@ class MatrixDeliveryWorker:
                         room_id=delivery.room_id,
                         error=delivery.error,
                     )
-                    failed_deliveries.add((delivery.delivery_id, delivery.stage))
+                    cancellation.record_stuck(*key, delivery.room_id, "unreadable")
                     continue
                 try:
                     worker = self if worker_for is None else await worker_for(delivery.delivery_id)
@@ -843,22 +876,12 @@ class MatrixDeliveryWorker:
                     )
                     # Left unacknowledged deliberately: a later recovery pass
                     # picks it up again, while this pass moves on to the rest.
-                    failed_deliveries.add((delivery.delivery_id, delivery.stage))
+                    cancellation.record_stuck(*key, delivery.room_id, "recovery_exception")
                     continue
-                if sent is None:
-                    if outcome.retry_required:
-                        failed_deliveries.add((delivery.delivery_id, delivery.stage))
-                        if (
-                            outcome.skipped_busy
-                            and delivery.attempted
-                            and (delivery.edits_event_id is not None or delivery.has_interactive_prompt)
-                        ):
-                            busy_attempted_prompt_rooms.add(delivery.room_id)
-                        continue
-                    # The row was retired, permanently failed, or superseded.
-                    # Nothing remains for a later recovery pass.
-                    continue
-                recovered += 1
+                if sent is not None:
+                    recovered += 1
+                elif outcome.retry_required:
+                    cancellation.record_retry(delivery, outcome)
 
 
 __all__ = [

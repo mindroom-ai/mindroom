@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from fastapi import FastAPI
-from nio import LocalProtocolError
+from nio import LocalProtocolError, RoomSendResponse
 from structlog.testing import capture_logs
 
 from mindroom import runtime_shutdown
@@ -40,8 +40,9 @@ from mindroom.config.main import Config
 from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths
+from mindroom.delivery_gateway import SendTextRequest
 from mindroom.email_invites import store as email_invite_store
-from mindroom.event_journal.matrix_delivery import RecoveryOutcome
+from mindroom.event_journal.matrix_delivery import DeliveryStage, RecoveryOutcome
 from mindroom.hooks import HookRegistry, HookRegistryState
 from mindroom.integrations import bind_integrations
 from mindroom.journal_dispatch import JournalDispatcher
@@ -54,7 +55,9 @@ from mindroom.matrix.health import (
     reset_matrix_sync_health,
 )
 from mindroom.matrix.identity import MatrixID
+from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.message_target import MessageTarget
 from mindroom.orchestration import entity_fleet
 from mindroom.orchestration import runtime as runtime_helpers
 from mindroom.orchestration.config_updates import ConfigUpdatePlan
@@ -1881,6 +1884,60 @@ async def test_delivery_recovery_asks_the_outbox_on_every_sync_response(
         assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
     assert recover.await_count == len(outcomes)
+
+
+@pytest.mark.asyncio
+async def test_delivery_recovery_warns_after_a_send_fails_not_while_it_is_busy(tmp_path: Path) -> None:
+    """Holding the live lock keeps retries armed, but only a real failure gets a warning."""
+    room_id = "!room:localhost"
+    event = "Deliveries still unsent after recovery"
+    sending = asyncio.Event()
+    release = asyncio.Event()
+
+    async def send(*_args: object, **_kwargs: object) -> RoomSendResponse:
+        if client.room_send.await_count == 1:
+            sending.set()
+            await release.wait()
+        if client.room_send.await_count < 3:
+            msg = "temporary Matrix send failure"
+            raise LocalProtocolError(msg)
+        return RoomSendResponse("$sent", room_id)
+
+    with capture_logs() as logs, patch("mindroom.bot._DELIVERY_RECOVERY_RETRY_INITIAL_DELAY_SECONDS", 0.0):
+        bot = _durable_response_bot(tmp_path)
+        client = cast("AsyncMock", bot.client)
+        client.room_send.side_effect = send
+        live = asyncio.create_task(
+            bot._delivery_gateway.send_text(
+                SendTextRequest(
+                    MessageTarget.resolve(room_id, None, None),
+                    "Answer",
+                    provenance=SYSTEM_OUTPUT,
+                    delivery_turn_id="$answer",
+                ),
+            ),
+        )
+        try:
+            await asyncio.wait_for(sending.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            bot._schedule_delivery_recovery()
+            await asyncio.wait_for(bot._delivery_projection_progress.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            assert bot._delivery_recovery_task is not None
+            assert not any(log["event"] == event for log in logs)
+        finally:
+            release.set()
+            await asyncio.wait_for(live, timeout=SETTLE_TIMEOUT_SECONDS)
+        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
+
+    assert client.room_send.await_count == 3
+    row = await bot.journal_principal().load_matrix_delivery(delivery_id="$answer", stage=DeliveryStage.FINAL)
+    assert row is not None
+    assert row.acknowledged_event_id == "$sent"
+    (warning,) = [log for log in logs if log["event"] == event]
+    assert warning["log_level"] == "warning"
+    assert warning["deliveries"] == 1
+    assert warning["stuck"] == [
+        {"delivery_id": "$answer", "stage": "final", "room_id": room_id, "reason": "recovery_exception"},
+    ]
 
 
 @pytest.mark.asyncio

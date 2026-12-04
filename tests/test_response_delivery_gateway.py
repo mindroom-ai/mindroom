@@ -2465,6 +2465,9 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             outcome = await asyncio.wait_for(gateway.recover_deliveries(), timeout=SETTLE_TIMEOUT_SECONDS)
             assert outcome == RecoveryOutcome(recovered=1, failed=1)
             assert outcome.failed_deliveries == {("$cause", DeliveryStage.FINAL)}
+            assert not outcome.complete
+            assert outcome.busy_deliveries == outcome.failed_deliveries
+            assert not outcome.stuck
             assert (await _turn_row(alice, DeliveryStage.FINAL, "$ready")).acknowledged_event_id == "$ready-sent"
             assert await _turn_row(alice, DeliveryStage.FINAL) == busy
             assert not live.done()
@@ -2510,6 +2513,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
 
         assert not outcome.complete
         assert outcome.failed >= 1
+        assert outcome.stuck == ({"reply_id": final.reply_id, "reason": "owed_write"},)
         client.upload.assert_awaited_once()
         sleep.assert_not_awaited()
         client.room_send.assert_not_awaited()
@@ -2561,13 +2565,18 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             await asyncio.wait_for(started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
             outcome = await asyncio.wait_for(gateway.recover_deliveries(), timeout=SETTLE_TIMEOUT_SECONDS)
             assert outcome == RecoveryOutcome(recovered=0, failed=1)
+            assert outcome.busy_reply_debt == 1
+            assert not outcome.stuck
             client.room_redact.assert_awaited_once()
         finally:
             release.set()
             settled = await asyncio.wait_for(settlement, timeout=SETTLE_TIMEOUT_SECONDS)
 
         assert not settled
-        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=0, failed=1)
+        outcome = await gateway.recover_deliveries()
+        assert outcome == RecoveryOutcome(recovered=0, failed=1)
+        assert outcome.busy_reply_debt == 0
+        assert outcome.stuck == ({"reply_id": final.reply_id, "reason": "redaction_pending"},)
         client.room_redact.side_effect = None
         client.room_redact.return_value = nio.RoomRedactResponse("$redaction", _ROOM_ID)
         assert (await gateway.recover_deliveries()).complete

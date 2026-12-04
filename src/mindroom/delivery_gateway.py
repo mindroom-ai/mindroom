@@ -930,11 +930,19 @@ class DeliveryGateway:
         worker = self._recovery_worker()
         outcome = await worker.recover()
         # Debt a crash or an earlier failure left: notes owed, events to redact.
-        unsettled_debt = 0
+        failed = outcome.failed
+        busy_reply_debt = 0
+        stuck = list(outcome.stuck)
         for reply in await self.deps.outbox.replies.with_pending_work():
-            if not await self.settle_reply_debt(reply.reply_id, failed_deliveries=outcome.failed_deliveries):
-                unsettled_debt += 1
-        return replace(outcome, failed=outcome.failed + unsettled_debt)
+            reason = await self._settle_reply_debt(reply.reply_id, failed_deliveries=outcome.failed_deliveries)
+            if reason is None:
+                continue
+            failed += 1
+            if reason == "busy":
+                busy_reply_debt += 1
+            elif len(stuck) < RecoveryOutcome.STUCK_SAMPLE_LIMIT:
+                stuck.append({"reply_id": reply.reply_id, "reason": reason})
+        return replace(outcome, failed=failed, busy_reply_debt=busy_reply_debt, stuck=tuple(stuck))
 
     async def _frozen_delivery(self, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:
         """Find a retry that no longer needs admission or preparation as a new response."""
@@ -1652,7 +1660,16 @@ class DeliveryGateway:
         return await self.deps.outbox.replies.accepts_stop(event_id, room_id)
 
     async def settle_reply_debt(self, reply_id: str, *, failed_deliveries: _FailedDeliveries | None = None) -> bool:
-        """Redact what a reply owes removed and deliver its note; return whether both are settled.
+        """Redact what a reply owes removed and deliver its note; return whether both are settled."""
+        return await self._settle_reply_debt(reply_id, failed_deliveries=failed_deliveries) is None
+
+    async def _settle_reply_debt(
+        self,
+        reply_id: str,
+        *,
+        failed_deliveries: _FailedDeliveries | None,
+    ) -> Literal["busy", "redaction_pending", "owed_write"] | None:
+        """Return the reason reply debt remains unsettled, if any.
 
         A span ending the reply and a background settlement, such as the one a row's acknowledgement starts, can
         overlap. One waits for the other, so nothing is redacted twice and neither returns while the other is still
@@ -1664,11 +1681,11 @@ class DeliveryGateway:
             lock = asyncio.Lock()
             self._reply_debt_locks[reply_id] = lock
         if failed_deliveries is not None and lock.locked():
-            return False
+            return "busy"
         async with lock:
             reply = await self.deps.outbox.replies.load(reply_id)
             if reply is None:
-                return True
+                return None
             done = [
                 event_id for event_id in reply.redaction_pending if await self._redact_owed(reply.room_id, event_id)
             ]
@@ -1681,7 +1698,9 @@ class DeliveryGateway:
                 reply_id,
                 failed_deliveries=failed_deliveries,
             )
-            return len(done) == len(reply.redaction_pending) and note_settled
+            if len(done) != len(reply.redaction_pending):
+                return "redaction_pending"
+            return None if note_settled else "owed_write"
 
     async def _redact_owed(self, room_id: str, event_id: str) -> bool:
         """Redact one event a reply owes removed; a failed attempt stays owed for the next settlement."""
