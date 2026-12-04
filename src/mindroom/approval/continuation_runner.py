@@ -251,12 +251,13 @@ class _ShownPause:
 
     response_event_id: str | None
     delivery_kind: Literal["sent", "edited"] | None
-    final_visible_body: str | None
-    # The span, its paused presentation, and the stage of the row that shows
-    # it with the continuation (``None`` when its create already showed it).
     handle: SpanHandle
     display: _PauseDisplay
-    reply_stage: rl.WriteStage | None = None
+
+    @property
+    def edit_required(self) -> bool:
+        """Whether the pause still needs a row to update the reply."""
+        return self.delivery_kind == "edited"
 
 
 # How a paused reply's state, once its approval ended, ends its turn; one released to replay is not ended.
@@ -463,7 +464,7 @@ class ApprovalContinuationRunner:
                 shown.handle,
                 draft,
                 display=shown.display,
-                stage=shown.reply_stage,
+                edit_required=shown.edit_required,
                 # A response-local CLI wait keeps its span running while it waits.
                 in_place=paused.cli_call is not None,
                 target=target,
@@ -486,7 +487,7 @@ class ApprovalContinuationRunner:
                 ending=AwaitingApproval(),
                 event_id=response_event_id,
                 is_visible_response=True,
-                final_visible_body=shown.final_visible_body,
+                final_visible_body=shown.display.body if shown.delivery_kind is not None else None,
                 delivery_kind=shown.delivery_kind,
                 tool_trace=shown.display.trace,
                 extra_content={STREAM_STATUS_KEY: stream_status},
@@ -557,17 +558,10 @@ class ApprovalContinuationRunner:
                     ),
                 ),
             )
-            return _ShownPause(created, "sent", display.body, handle=handle, display=display)
+            return _ShownPause(created, "sent", handle, display)
         if not shows_text:
-            return _ShownPause(reply.event_id, None, None, handle=handle, display=display)
-        return _ShownPause(
-            reply.event_id,
-            "edited",
-            display.body,
-            handle=handle,
-            display=display,
-            reply_stage=rl.WriteStage.EDIT,
-        )
+            return _ShownPause(reply.event_id, None, handle, display)
+        return _ShownPause(reply.event_id, "edited", handle, display)
 
     async def _advance_reply_pause(
         self,
@@ -661,7 +655,7 @@ class ApprovalContinuationRunner:
         continuation: ApprovalContinuation,
         *,
         display: _PauseDisplay,
-        stage: rl.WriteStage | None,
+        edit_required: bool,
         in_place: bool,
         target: MessageTarget,
         stream_status: str,
@@ -673,7 +667,7 @@ class ApprovalContinuationRunner:
         permanent refusal fails the approval. A rule that refuses the pause (a
         Stop committed while it was prepared) raises ``ReplyWriteRefusedError``.
         """
-        if stage is None:
+        if not edit_required:
             return await self.deps.delivery_gateway.pause_shown_reply(
                 handle,
                 pause_decision(handle, display.canonical, in_place=in_place, stage=None),

@@ -169,8 +169,7 @@ class StreamCompletion:
     acknowledged_visible_state: Literal["none", "placeholder_only", "visible_body"] = "none"
     reasoning_content: dict[str, Any] | None = None
     live_checkpoint: dict[str, Any] | None = None
-    failed_reply_error: Exception | None = None
-    failed_reply_text: str | None = None
+    failed_reply: FailedReply | None = None
     record_live_presentation: Callable[[], Awaitable[None]] | None = None
 
 
@@ -320,10 +319,11 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
         check_cutoff_mention=bool(snapshot.span.text[-1:].strip()),
     )
     presentation = snapshot.presentation
-    if display_text != snapshot.body:
+    if snapshot.body.strip() and display_text != snapshot.body:
         # The journal is also the source for Stop/restart notes. Record what could
-        # actually have been shown, not a withheld interactive block or mention.
-        presentation = with_display_body(presentation, display_text, render_body(presentation)[1])
+        # actually have been shown, not a withheld block or mention, or a transport placeholder.
+        shown = "" if display_text == _PROGRESS_PLACEHOLDER else display_text
+        presentation = with_display_body(presentation, shown, render_body(presentation)[1])
 
     latest_for_message = (
         snapshot.latest_thread_event_id if snapshot.event_id is None and not snapshot.room_mode else None
@@ -525,8 +525,7 @@ class StreamingResponse:
     _shows_stream: bool = field(default=False, init=False, repr=False)
     _transport_ended: bool = field(default=False, init=False, repr=False)
     # Set when the stream yields a handled FailedReply, so final ai_run reports status="error" and error details.
-    _failed_reply_error: Exception | None = field(default=None, init=False, repr=False)
-    _failed_reply_text: str | None = field(default=None, init=False, repr=False)
+    _failed_reply: FailedReply | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         """Derive Matrix delivery fields from the canonical target."""
@@ -613,12 +612,6 @@ class StreamingResponse:
     def _body_and_trace(self, presentation: Presentation, span: Segment) -> tuple[str, tuple[ToolTraceEntry, ...]]:
         body, trace = render_stream_body(presentation, span, has_base=bool(self.base_presentation.segments))
         return body, trace if self.show_tool_calls else ()
-
-    def _update(self, new_chunk: str) -> None:
-        """Apply a text update without reattaching pending marker suffixes."""
-        weight = self._presentation.show_text(new_chunk)
-        if weight is not None:
-            self._count_text_mutation(weight)
 
     def add_reasoning(self, text: str, *, started_at: float | None = None) -> None:
         """Append model reasoning, starting a new segment after other output at ``started_at``, or now when unknown."""
@@ -1195,8 +1188,7 @@ class StreamingResponse:
             acknowledged_visible_state=state,
             reasoning_content=self._reasoning_content(),
             live_checkpoint=self.live.checkpoint() if self.live is not None else None,
-            failed_reply_error=self._failed_reply_error,
-            failed_reply_text=self._failed_reply_text,
+            failed_reply=self._failed_reply,
             record_live_presentation=self.record_live_presentation if self.live is not None else None,
         )
 
@@ -1508,29 +1500,6 @@ async def _flush_phase_boundary_if_needed(
     await completion
 
 
-async def _apply_visible_text_chunk(
-    streaming: StreamingResponse,
-    delivery_queue: asyncio.Queue[_DeliveryRequest | None],
-    text_chunk: str,
-    *,
-    apply_chunk: Callable[[str], None],
-    boundary_refresh: bool = False,
-) -> None:
-    """Apply one visible text-like chunk and queue the matching delivery request."""
-    if not text_chunk:
-        return
-
-    streaming._warmup_state.clear_terminal_failures()
-    prior_delta_at = streaming.last_delta_at
-    apply_chunk(text_chunk)
-    _queue_delivery_request(
-        delivery_queue,
-        boundary_refresh=boundary_refresh,
-        prior_delta_at=prior_delta_at,
-        boundary_refresh_prior_delta_at=streaming.last_delta_at if boundary_refresh else None,
-    )
-
-
 async def _consume_streaming_chunks(  # noqa: C901
     response_stream: AsyncIterator[StreamInputChunk],
     streaming: StreamingResponse,
@@ -1553,8 +1522,7 @@ async def _consume_streaming_chunks(  # noqa: C901
             prior_delta_at = streaming.last_delta_at
             weights = streaming.apply_chunk(chunk)
             if isinstance(chunk, FailedReply):
-                streaming._failed_reply_error = chunk.error
-                streaming._failed_reply_text = chunk.text.strip()
+                streaming._failed_reply = chunk
             if hidden_start:
                 cleared_failures = any(
                     warmup.last_event.phase == "failed" for warmup in streaming._warmup_state.active_warmups.values()
@@ -2156,28 +2124,8 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     return streaming.completion()
 
 
-async def _publish_progress_chunk(
-    streaming: StreamingResponse,
-    delivery_queue: asyncio.Queue[_DeliveryRequest | None],
-    chunk: StructuredStreamChunk,
-    *,
-    apply_presentation: Callable[[str], None],
-) -> None:
-    trace_changed = chunk.tool_trace is not None and streaming._presentation.replace_tool_trace(chunk.tool_trace)
-    if chunk.content != streaming.accumulated_text or (trace_changed and streaming.show_tool_calls):
-        await _apply_visible_text_chunk(
-            streaming,
-            delivery_queue,
-            chunk.content,
-            apply_chunk=apply_presentation,
-            boundary_refresh=trace_changed and streaming.show_tool_calls,
-        )
-    elif streaming.has_uncommitted_ai_run():
-        _queue_delivery_request(delivery_queue, progress_hint=True)
-
-
 @asynccontextmanager
-async def stream_progress_edits(
+async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope that owns its delivery tasks.
     client: nio.AsyncClient,
     target: MessageTarget,
     config: Config,
@@ -2237,13 +2185,6 @@ async def stream_progress_edits(
     )
     published = False
 
-    def apply_presentation(text: str) -> None:
-        if text.startswith(streaming.accumulated_text):
-            streaming._append_incremental_text(text[len(streaming.accumulated_text) :])
-            return
-        streaming.accumulated_text = text
-        streaming._count_text_mutation(1)
-
     worker_progress_queue: asyncio.Queue[WorkerProgressEvent] = asyncio.Queue()
     delivery_queue: asyncio.Queue[_DeliveryRequest | None] = asyncio.Queue()
     with worker_progress_pump_scope(asyncio.get_running_loop(), worker_progress_queue) as pump:
@@ -2262,19 +2203,36 @@ async def stream_progress_edits(
             if chunk.tool_progress is not None:
                 # Only live frames show it; no write carries it.
                 streaming._presentation.replace_tool_progress(chunk.tool_progress)
+            # Callers keep mutating their trace entries; hold an owned copy of the published state.
+            trace = chunk.tool_trace
+            trace_changed = trace is not None and streaming._presentation.replace_tool_trace(trace)
             if not published:
                 published = True
-                if chunk.tool_trace is not None:
-                    # Callers keep mutating their trace entries; hold the published state.
-                    streaming._presentation.replace_tool_trace(chunk.tool_trace)
                 streaming.accumulated_text = chunk.content
                 _queue_delivery_request(delivery_queue, force_refresh=True, allow_empty_progress=True)
                 return
-            await _publish_progress_chunk(
-                streaming,
+            text = chunk.content
+            boundary_refresh = trace_changed and streaming.show_tool_calls
+            if text == streaming.accumulated_text and not boundary_refresh:
+                if streaming.has_uncommitted_ai_run():
+                    _queue_delivery_request(delivery_queue, progress_hint=True)
+                return
+            if not text:
+                return
+
+            streaming._warmup_state.clear_terminal_failures()
+            prior_delta_at = streaming.last_delta_at
+            if text.startswith(streaming.accumulated_text):
+                # A nonempty trace-only refresh still samples the clock once, with zero new chars.
+                streaming._append_incremental_text(text[len(streaming.accumulated_text) :])
+            else:
+                streaming.accumulated_text = text
+                streaming._count_text_mutation(1)
+            _queue_delivery_request(
                 delivery_queue,
-                chunk,
-                apply_presentation=apply_presentation,
+                boundary_refresh=boundary_refresh,
+                prior_delta_at=prior_delta_at,
+                boundary_refresh_prior_delta_at=streaming.last_delta_at if boundary_refresh else None,
             )
 
         stream = ProgressStream(publish)

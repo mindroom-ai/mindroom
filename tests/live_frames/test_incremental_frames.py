@@ -578,7 +578,7 @@ async def test_every_mutation_path_updates_live_frame(tmp_path: Path, monkeypatc
     monkeypatch.setattr(publisher_module, "_SNAPSHOT_INTERVAL_SECONDS", 9999.0)
     replacement = _streaming(tmp_path, cls=ReplacementStreamingResponse)
     await harness.check(replacement, expect=True)
-    replacement._update("replaced body")
+    replacement.apply_chunk("replaced body")
     await harness.check(replacement, expect=True)
     await harness.check(replacement, expect=False)
 

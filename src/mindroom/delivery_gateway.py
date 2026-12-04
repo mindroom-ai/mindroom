@@ -296,8 +296,8 @@ def _ensure_terminal_ai_run_metadata(
 ) -> None:
     """Guarantee that a finalized write never leaves ``io.mindroom.ai_run`` status-less or drops an earlier one."""
     ai_run = extra_content.get(constants.AI_RUN_METADATA_KEY)
-    error = stream.failed_reply_error if stream is not None else None
-    status = "error" if error is not None else "completed"
+    failure = stream.failed_reply if stream is not None else None
+    status = "error" if failure is not None else "completed"
     if isinstance(ai_run, dict):
         if "status" not in ai_run:
             model = dict(reply_model) if reply_model is not None else None
@@ -311,7 +311,7 @@ def _ensure_terminal_ai_run_metadata(
                 ai_run = {"model": model, **ai_run}
             ai_run = {**ai_run, "status": status}
     elif edited_existing or (
-        stream is not None and (reply_model is not None or provisional is not None or error is not None)
+        stream is not None and (reply_model is not None or provisional is not None or failure is not None)
     ):
         extra_content.update(
             build_terminal_note_ai_run_metadata_content(
@@ -321,17 +321,17 @@ def _ensure_terminal_ai_run_metadata(
             ),
         )
         ai_run = extra_content.get(constants.AI_RUN_METADATA_KEY)
-    if error is not None and isinstance(ai_run, dict):
+    if failure is not None and isinstance(ai_run, dict):
         ai_run = {**ai_run, "status": "error"}
         if "error" not in ai_run:
             model = reply_model if reply_model is not None else ai_run.get("model")
             model_label, provider = model_error_labels(model if isinstance(model, Mapping) else None)
             ai_run["error"] = describe_reply_error(
-                error,
+                failure.error,
                 runtime_paths=runtime_paths,
                 model_label=model_label,
                 provider=provider,
-            ).to_wire(fallback=stream.failed_reply_text if stream is not None else None)
+            ).to_wire(fallback=failure.text.strip())
     if isinstance(ai_run, dict):
         extra_content[constants.AI_RUN_METADATA_KEY] = ai_run
 
@@ -1770,12 +1770,14 @@ class DeliveryGateway:
                 thread_id=effective_thread_id,
                 reply_to_event_id=resolved_target.reply_to_event_id,
             )
-        content = room_message_formatter(
+        formatter = room_message_formatter(
             self.deps.runtime.client,
             resolved_target.room_id,
             config,
             self.deps.runtime_paths,
-        )(
+        )
+        content = await asyncio.to_thread(
+            formatter,
             request.response_text,
             thread_event_id=effective_thread_id,
             reply_to_event_id=resolved_target.reply_to_event_id,
@@ -1861,7 +1863,9 @@ class DeliveryGateway:
         config = self.deps.runtime.config
         target = request.target
         # The edit envelope discards any pre-existing relation before adding m.replace.
-        content = room_message_formatter(self.deps.runtime.client, target.room_id, config, self.deps.runtime_paths)(
+        formatter = room_message_formatter(self.deps.runtime.client, target.room_id, config, self.deps.runtime_paths)
+        content = await asyncio.to_thread(
+            formatter,
             request.new_text,
             tool_trace=request.tool_trace,
             extra_content=request.extra_content,
@@ -2027,12 +2031,13 @@ class DeliveryGateway:
                 tool_trace=answer.trace,
                 extra_content=extra_content,
             )
+        prior_event_id = request.existing_event_id if streamed_answer is not None else edited_event_id
         return FinalDeliveryOutcome(
             ending=Completed(),
             event_id=delivered.event_id,
             is_visible_response=True,
             final_visible_body=delivered.body if streamed_answer is not None else answer.body,
-            delivery_kind="sent" if request.existing_event_id is None else "edited",
+            delivery_kind="sent" if prior_event_id is None else "edited",
             tool_trace=answer.trace,
             extra_content={**extra_content, **prompt_content},
             interactive_metadata=metadata,

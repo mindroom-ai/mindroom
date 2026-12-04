@@ -833,8 +833,8 @@ class TestStreamingBehavior:
             **reply_hooks(),
         )
 
-        streaming._update("abc")
-        streaming._update("abcdef")
+        streaming.apply_chunk("abc")
+        streaming.apply_chunk("abcdef")
 
         assert streaming.accumulated_text == "abcdef"
         assert streaming.chars_since_last_update == 9
@@ -1637,7 +1637,7 @@ class TestStreamingBehavior:
         streaming.last_update = float("-inf")
 
         with patch("mindroom.streaming.time.time", return_value=100.0):
-            streaming._update("\n")
+            streaming.apply_chunk("\n")
 
         delivery_queue: asyncio.Queue[_DeliveryRequest | None] = asyncio.Queue()
         delivery_task = asyncio.create_task(_drive_stream_delivery(mock_client, streaming, delivery_queue))
@@ -1679,7 +1679,7 @@ class TestStreamingBehavior:
             _ = (args, kwargs)
             send_times.append(clock)
             # The model streams on while the edit is in flight, so every edit lands behind the live text.
-            streaming._update("x" * 41)
+            streaming.apply_chunk("x" * 41)
             mock_response = MagicMock()
             mock_response.__class__ = nio.RoomSendResponse
             mock_response.event_id = "$fast_stream"
@@ -1722,7 +1722,7 @@ class TestStreamingBehavior:
             _ = (args, kwargs)
             if mock_client.room_send.await_count == 1:
                 # The team's next snapshot replaces the body, at the same length, while this edit is in flight.
-                streaming._update("abcdefghij")
+                streaming.apply_chunk("abcdefghij")
             mock_response = MagicMock()
             mock_response.__class__ = nio.RoomSendResponse
             mock_response.event_id = "$team_snapshot"
@@ -1734,7 +1734,7 @@ class TestStreamingBehavior:
         clock = 100.0
 
         with patch("mindroom.streaming.time.time", side_effect=lambda: clock):
-            streaming._update("0123456789")
+            streaming.apply_chunk("0123456789")
             _queue_delivery_request(delivery_queue)
             await first_send_landed.wait()
 
@@ -3141,7 +3141,7 @@ class TestStreamingBehavior:
         streaming.live = live
         streaming.presentation_state = sent_state
         streaming._presentation.append_tool_trace(sent_entry)
-        streaming._update("A")
+        streaming.apply_chunk("A")
 
         async def blocked_edit(
             _client: object,
@@ -3162,7 +3162,7 @@ class TestStreamingBehavior:
             try:
                 await asyncio.wait_for(entered.wait(), timeout=5)
                 assert visible == []
-                streaming._update(" then B")
+                streaming.apply_chunk(" then B")
                 streaming._presentation.append_tool_trace(_call("lookup"))
                 streaming.presentation_state = {"steps": ["A", "B"]}
                 live.seq = 8
@@ -3200,7 +3200,7 @@ class TestStreamingBehavior:
             runtime_paths=runtime_paths_for(self.config),
             **records.hooks(),
         )
-        streaming._update(" \n")
+        streaming.apply_chunk(" \n")
         completion = asyncio.get_running_loop().create_future()
         assert await streaming._send_or_edit_message(client, capture_completions=(completion,))
         assert completion.done()

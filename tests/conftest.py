@@ -1547,7 +1547,7 @@ def _outcome(
 async def push_stream_chunk(streaming: "StreamingResponse", chunk: str, client: object) -> None:
     """Apply one visible chunk to a stream and let its throttle decide whether to deliver it."""
     prior_delta_at = streaming.last_delta_at
-    streaming._update(chunk)
+    streaming.apply_chunk(chunk)
     await streaming._throttled_send(client, prior_delta_at=prior_delta_at)
 
 

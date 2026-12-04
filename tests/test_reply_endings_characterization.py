@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import re
 import threading
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -88,10 +89,15 @@ from mindroom.response_sources import Owned, SourceFate
 from mindroom.streaming import RESTART_INTERRUPTED_RESPONSE_NOTE, _flush_phase_boundary_if_needed
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.events import tool_markers_in_text
-from mindroom.tool_system.runtime_context import require_tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    WorkerProgressEvent,
+    get_worker_progress_pump,
+    require_tool_runtime_context,
+)
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import SourceDisposition, TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.workers.models import WorkerReadyProgress
 from tests.access_schema_support import with_current_room_member_access
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.bot_helpers import make_test_agent_bot
@@ -565,6 +571,23 @@ async def _past_edit_interval() -> None:
     await asyncio.sleep(0)
 
 
+def _queue_worker_warmup() -> None:
+    pump = get_worker_progress_pump()
+    assert pump is not None
+    pump.queue.put_nowait(
+        WorkerProgressEvent(
+            tool_name="shell",
+            function_name="run",
+            progress=WorkerReadyProgress(
+                phase="cold_start",
+                worker_key="worker-a",
+                backend_name="kubernetes",
+                elapsed_seconds=2.0,
+            ),
+        ),
+    )
+
+
 def _blocks(running: asyncio.Event) -> Await:
     """Return a model step that sets ``running``, then waits until it is cancelled."""
 
@@ -774,6 +797,37 @@ async def test_a_stream_that_creates_its_own_reply_reports_sent(
     assert turn.homeserver.statuses[-1] == "completed"
     assert turn.hooks.names == ["transform", "after"]
     assert turn.hooks.payload("after")["delivery_kind"] == "sent"
+
+
+async def test_a_final_only_answer_that_edits_its_own_stream_placeholder_reports_edited(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unlike a genuinely streamed answer, the whole-answer fallback is an edit of its placeholder."""
+
+    async def warm_up_then_finish() -> None:
+        _queue_worker_warmup()
+        await _wait_shown(turn, "Preparing isolated worker")
+
+    final = TurnCompleted(message=Message(role="assistant", content="Final answer."), stop_reason="end")
+    scripts = {"default": [[Await(warm_up_then_finish), final]]}
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts=scripts)
+    monkeypatch.setattr(turn.runner, "_has_queued_forced_compaction", AsyncMock(return_value=True))
+
+    assert await turn.runner.generate_response(_plain_request(_target())) == Owned()
+
+    placeholder, answer_edit = turn.homeserver.writes
+    assert _body(placeholder).startswith("Thinking...\n\n")
+    assert "Preparing isolated worker" in _body(placeholder)
+    assert answer_edit["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$sent0"}
+    assert _body(answer_edit) == "Final answer."
+    assert turn.hooks.names == ["before", "after"]
+    assert turn.hooks.payload("after") == {
+        "text": "Final answer.",
+        "event_id": "$sent0",
+        "delivery_kind": "edited",
+        "kind": "ai",
+    }
 
 
 @pytest.mark.usefixtures("echo_tool")
@@ -2130,6 +2184,44 @@ async def test_a_team_leader_failure_shows_the_error_in_place_of_the_document(
     [team_run] = [run for run in turn.team_runs() if isinstance(run, TeamRunRecord)]
     assert is_interrupted_replay_run(team_run)
     assert _original_status(team_run) == "error"
+
+
+async def test_a_team_stop_during_worker_warmup_does_not_keep_the_transport_placeholder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stopping an empty team stream during warmup leaves only the cancellation note."""
+
+    async def warm_up_and_block() -> None:
+        _queue_worker_warmup()
+        await asyncio.Event().wait()
+
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        scripts={"default": [[Await(warm_up_and_block)]]},
+    )
+    response = asyncio.create_task(_team_reply(turn))
+    try:
+        await _wait_shown(turn, "Preparing isolated worker")
+
+        assert turn.homeserver.bodies[0] == TEAM_PLACEHOLDER
+        assert turn.homeserver.bodies[-1].startswith("Thinking...\n\n")
+        assert await _stop(turn)
+        assert await asyncio.wait_for(response, timeout=10) == Owned()
+    finally:
+        if not response.done():
+            response.cancel()
+            with suppress(asyncio.CancelledError):
+                await response
+
+    final = await turn.final()
+    assert final is not None
+    assert final.payload is not None
+    assert (_body(final.payload), final.payload[STREAM_STATUS_KEY]) == (_CANCEL_NOTE, "cancelled")
+    assert turn.homeserver.bodies[-1] == _CANCEL_NOTE
+    assert (await turn.presentation()).segments == ()
 
 
 async def test_a_user_stop_mid_stream_cancels_the_team_reply(

@@ -927,6 +927,7 @@ def test_progress_with_only_an_unfinished_interactive_block_shows_placeholder(co
     warning.assert_not_called()
     assert in_progress.display_text == "Thinking..."
     assert in_progress.committed_state.visible_body_state == "placeholder_only"
+    assert [segment.text for segment in in_progress.presentation.segments] == [""]
 
 
 @pytest.mark.parametrize(
@@ -1119,6 +1120,26 @@ async def test_first_progress_publication_replaces_the_prior_reply_state_at_once
 
     assert [op.display_text for op in gateway.ops] == [_PROGRESS_PLACEHOLDER]
     assert gateway.ops[0].content[STREAM_STATUS_KEY] == STREAM_STATUS_STREAMING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", ["", "Answer."], ids=["empty", "visible"])
+async def test_trace_only_progress_samples_the_clock_only_for_a_visible_body(config: Config, body: str) -> None:
+    """A trace-only refresh with text behaves as a zero-character append; an empty one is not queued."""
+    gateway = _FakeGateway()
+    trace = [ToolTraceEntry(type="tool_call_started", tool_name="inspect", tool_call_id="call-1")]
+
+    with patch("mindroom.streaming.edit_message_result", new=gateway.edit):
+        async with _progress_edits(config) as publish:
+            await publish(StructuredStreamChunk(content=body))
+            await gateway.wait_for_ops(1)
+            with patch("mindroom.streaming.time.time", wraps=streaming_mod.time.time) as clock:
+                await publish(StructuredStreamChunk(content=body, tool_trace=trace))
+            assert clock.call_count == int(bool(body))
+            if body:
+                await gateway.wait_for_ops(2)
+
+    assert len(gateway.ops) == (2 if body else 1)
 
 
 @pytest.mark.asyncio
@@ -1597,7 +1618,7 @@ async def test_a_failed_first_resumed_edit_keeps_the_stopped_text(config: Config
         base_presentation=_REPLAY_BASE,
         **reply_hooks(),
     )
-    streaming._update("The second half")
+    streaming.apply_chunk("The second half")
     streaming._presentation.append_tool_trace(ToolTraceEntry("tool_call_started", "lookup"))
     with patch("mindroom.streaming.edit_message_result", return_value=None):
         assert not await streaming._send_or_edit_message(client)
