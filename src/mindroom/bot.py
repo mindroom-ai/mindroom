@@ -1149,63 +1149,9 @@ class AgentBot:
 
         return sync_blocked, async_journal_blocked
 
-    async def run_idle_compaction[Result](
-        self,
-        target: MessageTarget,
-        blockers: tuple[Callable[[], bool], Callable[[], Awaitable[bool]]],
-        compact: Callable[
-            [Callable[[Callable[[], Awaitable[bool]]], Awaitable[bool]]],
-            Coroutine[object, object, Result],
-        ],
-        *,
-        before_request: Callable[[], None],
-        activity_error: type[Exception],
-    ) -> Result:
-        """Watch for new activity and keep the final idle checks inside the existing lock admission."""
-        room_id, thread_id = target.room_id, target.resolved_thread_id
-        sync_blocked, journal_blocked = blockers
-        lifecycle = self._response_runner.lifecycle_coordinator
-        active = committing = False
-
-        def is_still_idle() -> bool:
-            before_request()
-            return not active and not sync_blocked()
-
-        async def guard_commit(operation: Callable[[], Awaitable[bool]]) -> bool:
-            async def commit() -> bool:
-                nonlocal committing
-                # Defer activity cancellation until the SQLite write finishes.
-                committing = True
-                try:
-                    return await operation()
-                finally:
-                    committing = False
-                    if active:
-                        task.cancel()
-
-            if await journal_blocked():
-                return False
-            return await lifecycle.run_idle_commit(room_id, thread_id, is_still_idle=is_still_idle, operation=commit)
-
-        def on_active() -> None:
-            nonlocal active
-            active = True
-            if not committing:
-                task.cancel()
-
-        task = asyncio.create_task(compact(guard_commit))
-        with (
-            lifecycle.watch_conversation_activity(room_id, thread_id, on_active),
-            self._coalescing_gate.watch_conversation_activity(room_id, thread_id, on_active),
-        ):
-            try:
-                return await task
-            except asyncio.CancelledError:
-                # A simultaneous service stop takes precedence over an activity-triggered child cancellation.
-                worker = asyncio.current_task()
-                if not active or (worker is not None and worker.cancelling()):
-                    raise
-                raise activity_error from None
+    async def try_run_locked[T](self, target: MessageTarget, op: Callable[[], Awaitable[T]]) -> tuple[bool, T | None]:
+        """Run non-reply work under one conversation's lock only if idle and admitting now."""
+        return await self._response_runner.lifecycle_coordinator.try_run_locked(target, self._runtime_view, op)
 
     async def admit_job_follow_up(
         self,

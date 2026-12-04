@@ -181,6 +181,7 @@ from .response_admission import ResponseAdmissionRefusedError, admitted_response
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
+    from contextlib import AbstractAsyncContextManager
 
     from mindroom.active_runs import ActiveRunPublisher
     from mindroom.agent_cli.cli_approval_waits import CliWaiters
@@ -685,10 +686,30 @@ class ResponseRunner:
                             # Contacts are excluded, and a hosted ad hoc team does not write the host's history.
                             notify_response_finished=request.contact is None
                             and (response_kind != "team" or self.deps.agent_name in self.deps.runtime.config.teams),
+                            on_lock_wait=self._lock_wait_indicator(request),
                         )
             finally:
                 gate.response_identities.remove(identity)
                 self._in_flight_response_count -= 1
+
+    def _lock_wait_indicator(
+        self,
+        request: ResponseRequest,
+    ) -> Callable[[], AbstractAsyncContextManager[object]] | None:
+        """Show Working and typing only while a visible human reply waits on a busy conversation lock."""
+        if request.quiet or request.participation is not None or request.contact is not None:
+            return None
+        if (client := self.deps.runtime.client) is not None:
+            return partial(
+                response_typing_indicator,
+                client,
+                request,
+                response_run_id=None,
+                active_runs=self.active_runs,
+            )
+        if self.active_runs is not None:
+            return partial(self.active_runs.track, request.room_id, request.thread_id)
+        return None
 
     async def _run_locked_ending_span(
         self,

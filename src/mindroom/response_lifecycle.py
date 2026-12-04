@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import Context, ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -61,6 +61,7 @@ from mindroom.tool_jobs.control import ReplyToolCalls, pending_human_messages_co
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
+    from contextlib import AbstractAsyncContextManager
 
     from structlog.stdlib import BoundLogger
 
@@ -243,7 +244,6 @@ class _Conversation:
     # Work that is no reply and waits here without a begun turn; the record, and so its one lock, stays while any does.
     pins: int = 0
     calls: ReplyToolCalls = field(init=False)
-    _activity_watchers: set[Callable[[], None]] = field(default_factory=set)
 
     def __post_init__(self) -> None:
         self._idle_event.set()
@@ -328,7 +328,6 @@ class _Conversation:
         existing_turn = self._active_response_turns > 0
         self._active_response_turns += 1
         self._idle_event.clear()
-        self._notify_activity()
         return existing_turn
 
     def finish_response_turn(self) -> None:
@@ -366,7 +365,6 @@ class _Conversation:
         entry = self._waiting_entries[source_event_id] = _WaitingEntry(message, retained_stop=retained_stop)
         self._remember_requester_message(entry)
         self._notify_changed()
-        self._notify_activity()
         return True
 
     def update_waiting_human_message(
@@ -399,10 +397,6 @@ class _Conversation:
     def _notify_changed(self) -> None:
         self._changed.set()
         self._changed = asyncio.Event()
-
-    def _notify_activity(self) -> None:
-        for on_active in tuple(self._activity_watchers):
-            on_active()
 
     def has_pending_human_messages(self) -> bool:
         return self.pending_human_messages > 0
@@ -593,44 +587,6 @@ class ResponseLifecycleCoordinator:
             )
         )
 
-    @contextmanager
-    def watch_conversation_activity(
-        self,
-        room_id: str,
-        thread_id: str | None,
-        on_active: Callable[[], None],
-    ) -> Iterator[None]:
-        """Notify synchronously when a turn or other foreground operation claims the conversation."""
-        conversation = self._conversation_for_key(ResponseLifecycleKey(room_id, thread_id))
-        conversation._activity_watchers.add(on_active)
-        try:
-            if self.is_conversation_busy(room_id, thread_id):
-                on_active()
-            yield
-        finally:
-            conversation._activity_watchers.discard(on_active)
-
-    async def run_idle_commit(
-        self,
-        room_id: str,
-        thread_id: str | None,
-        *,
-        is_still_idle: Callable[[], bool],
-        operation: Callable[[], Awaitable[bool]],
-    ) -> bool:
-        """Commit only if the conversation is idle now, without waiting behind foreground work."""
-        if self.is_conversation_busy(room_id, thread_id) or not is_still_idle():
-            return False
-        conversation = self._conversation_for_key(ResponseLifecycleKey(room_id, thread_id))
-        # No turn or pin means no lock waiter, so acquisition cannot suspend after the checks above.
-        async with conversation.lock:
-            conversation.pins += 1
-            try:
-                # The storage operation drains an accepted write even if its caller is cancelled.
-                return await operation()
-            finally:
-                conversation.pins -= 1
-
     def note_edited_source(self, source_event_id: str) -> None:
         """Count a continued reply's source as news again once its sender edits it."""
         self.continued_sources -= {source_event_id}
@@ -706,23 +662,26 @@ class ResponseLifecycleCoordinator:
         conversation = self._conversations.get(lifecycle_key)
         if conversation is not None:
             return conversation
-        # The table is capped softly: an entry stays while there is unfinished work or a watcher on it.
+        # The table is capped softly: an entry stays while there is unfinished work on it.
         # A held lock always has a begun turn or a pin; checking it too keeps a mistake from making a second lock.
         if len(self._conversations) >= 100:
             for key, candidate in list(self._conversations.items()):
-                if not (
-                    candidate._waiting_entries
-                    or candidate.has_active_response_turn()
-                    or candidate.lock.locked()
-                    or candidate.pins
-                    or candidate._activity_watchers
-                ):
+                if not self._conversation_in_use(candidate):
                     del self._conversations[key]
                     if len(self._conversations) < 100:
                         break
         conversation = _Conversation()
         self._conversations[lifecycle_key] = conversation
         return conversation
+
+    @staticmethod
+    def _conversation_in_use(conversation: _Conversation) -> bool:
+        return bool(
+            conversation._waiting_entries
+            or conversation.has_active_response_turn()
+            or conversation.lock.locked()
+            or conversation.pins,
+        )
 
     def visible_progress_callback(
         self,
@@ -834,7 +793,6 @@ class ResponseLifecycleCoordinator:
             claim = _ResponseLifecycleReservation(self, key, conversation, None, _turn=False)
             paused = False
             try:
-                conversation._notify_activity()
                 while key in self._approval_holds.values():
                     if not await runtime.wait_for_admission_or_shutdown(self._approval_released.wait()):
                         raise ResponseAdmissionRefusedError
@@ -849,6 +807,33 @@ class ResponseLifecycleCoordinator:
                 raise ResponseAdmissionRefusedError
             await asyncio.sleep(0)  # Others run before this waits for the approval that appeared.
 
+    async def try_run_locked[T](
+        self,
+        target: MessageTarget,
+        runtime: BotRuntimeView,
+        op: Callable[[], Awaitable[T]],
+    ) -> tuple[bool, T | None]:
+        """Run non-reply work under one conversation's lock only if idle and admitting now, without waiting."""
+        key = target.lifecycle_key
+        if (
+            self.is_conversation_busy(key.room_id, key.thread_id)
+            or not runtime.accepting_work
+            or not runtime.response_admission_gate.admit()
+        ):
+            return False, None
+        conversation = self._conversation_for_key(key)
+        conversation.pins += 1
+        try:
+            async with conversation.lock:
+                if not runtime.accepting_work or key in self._approval_holds.values():
+                    return False, None
+                return True, await op()
+        finally:
+            conversation.pins -= 1
+            if not self._conversation_in_use(conversation) and self._conversations.get(key) is conversation:
+                del self._conversations[key]
+            runtime.response_admission_gate.release()
+
     async def run_locked_response(
         self,
         *,
@@ -862,6 +847,7 @@ class ResponseLifecycleCoordinator:
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
         visible_event_ids: tuple[str, ...] | None = None,
         notify_response_finished: bool = True,
+        on_lock_wait: Callable[[], AbstractAsyncContextManager[object]] | None = None,
     ) -> _LockedResponseResult:
         """Run one locked response operation with shared queued-message bookkeeping.
 
@@ -889,7 +875,13 @@ class ResponseLifecycleCoordinator:
             conversation = reservation._conversation
             if pipeline_timing is not None:
                 pipeline_timing.mark("lock_wait_start")
-            await reservation.wait_until_acquired()
+            wait_cm = (
+                on_lock_wait()
+                if on_lock_wait is not None and not reservation._owns_lock and conversation.lock.locked()
+                else nullcontext()
+            )
+            async with wait_cm:
+                await reservation.wait_until_acquired()
             if pipeline_timing is not None:
                 pipeline_timing.mark("lock_acquired")
             # Keep any stop on an ingress notice that shares the re-armed lock-wait entry.

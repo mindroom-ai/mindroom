@@ -64,6 +64,9 @@ class BotRuntimeView(Protocol):
     @property
     def phase(self) -> RunPhase: ...  # noqa: D102
 
+    @property
+    def accepting_work(self) -> bool: ...  # noqa: D102
+
     def admission_fence(self) -> AbstractAsyncContextManager[None]: ...  # noqa: D102
 
     async def wait_for_admission_or_shutdown(self, ready: Awaitable[object] | None = None) -> bool: ...  # noqa: D102
