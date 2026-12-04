@@ -31,7 +31,7 @@ from mindroom.browser.browser_ax_snapshot import (
     redact_secrets,
 )
 from mindroom.browser.browser_dom_snapshot import index_dom_snapshot_documents
-from mindroom.browser.browser_snapshot_models import FrameAXContext, extract_ax_elements
+from mindroom.browser.browser_snapshot_models import MAX_SNAPSHOT_NAME_CHARS, FrameAXContext, extract_ax_elements
 from mindroom.browser.browser_state_diff import compute_snapshot_diff
 from mindroom.browser.cdp_targeting import ResolvedRef, dispatch_click, dispatch_drag, dispatch_fill, dispatch_select
 from mindroom.browser.input_authority import (
@@ -1350,6 +1350,31 @@ async def test_chromium_same_origin_cross_origin_and_nested_oopif_iframes(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dom_fallback", [False, True])
+@pytest.mark.parametrize(
+    ("secret", "visible_chars"),
+    [("sk-live-1234567890abcdef1234", 10), ("4532015112830366 12/29", 16)],
+)
+async def test_chromium_snapshot_redacts_names_at_clip_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dom_fallback: bool,
+    secret: str,
+    visible_chars: int,
+) -> None:
+    """Check both a secret split by clipping and a card exposed only after clipping."""
+    if dom_fallback:
+        monkeypatch.setattr("mindroom.browser.page_snapshot.capture_cdp_ax_snapshot", AsyncMock(return_value="timeout"))
+    prefix = "x" * (MAX_SNAPSHOT_NAME_CHARS - visible_chars - 1) + " "
+    label = prefix + secret
+    async with _launch_headless_chromium(tmp_path) as (_, _, page):
+        await page.set_content(f'<button aria-label="{label}">Go</button>')
+        result = await capture_snapshot(BrowserTabState(target_id="tab-label", page=page), snapshot_format="aria")
+    button = next(el for el in result["elements"] if el["role"] == "button")
+    assert button["name"] == prefix + REDACTED_VALUE
+
+
+@pytest.mark.asyncio
 async def test_chromium_password_otp_and_secret_redaction_in_snapshot(tmp_path: Path) -> None:
     """Real Chromium masks password inputs, OTP autocomplete inputs, and secret tokens as [REDACTED]."""
     server = _LocalHtmlServer(
@@ -1826,6 +1851,21 @@ async def test_chromium_below_fold_bordered_padded_cross_origin_iframe_first_cli
     finally:
         server_a.close()
         server_b.close()
+
+
+@pytest.mark.asyncio
+async def test_chromium_dom_fallback_redacts_card_after_long_bearer_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Removing a long token must not reveal a partial card introduced by a transfer cap."""
+    monkeypatch.setattr("mindroom.browser.page_snapshot.capture_cdp_ax_snapshot", AsyncMock(return_value="timeout"))
+    label = f"Bearer {'x' * 260} 4532015112830366"
+    async with _launch_headless_chromium(tmp_path) as (_, _, page):
+        await page.set_content(f"<button>{label}</button>")
+        result = await capture_snapshot(BrowserTabState(target_id="tab-label", page=page), snapshot_format="aria")
+    button = next(el for el in result["elements"] if el["role"] == "button")
+    assert button["name"] == f"Bearer {REDACTED_VALUE} {REDACTED_VALUE}"
 
 
 @pytest.mark.asyncio

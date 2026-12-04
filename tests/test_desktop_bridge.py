@@ -37,6 +37,7 @@ from mindroom.desktop.accessibility import (
     AccessibilityWindowChangedError,
     DesktopApp,
     DesktopRect,
+    DesktopWindowInfo,
     MacAccessibilityBackend,
     filter_accessibility_state,
 )
@@ -4127,12 +4128,12 @@ async def test_agent_status_exposes_gui_permissions_ready(
 async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
     transport: AsyncMock,
 ) -> None:
-    """Oversized AX replies drop a suffix within MAX_INLINE_RESPONSE_BYTES and refuse targeting dropped elements."""
+    """Wire fitting preserves a tail focus path and its refs while dropping ordinary breadth."""
     big_elements = tuple(
         AccessibilityElement(
             index=i,
-            depth=1,
-            parent_index=0,
+            depth=0 if i == 0 else 1,
+            parent_index=None if i == 0 else 0,
             role="AXButton",
             subrole=None,
             name=f"button-{i:03d}-" + ("n" * 140),
@@ -4144,6 +4145,16 @@ async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
         )
         for i in range(128)
     )
+    focus_parent = replace(big_elements[-2], role="AXGroup", name="Composer")
+    focus = replace(
+        big_elements[-1],
+        depth=2,
+        parent_index=focus_parent.index,
+        role="AXTextArea",
+        name="Distant note",
+        focused=True,
+    )
+    big_elements = (*big_elements[:-2], focus_parent, focus)
     state_seq = iter(f"big-state-{n}" for n in range(1, 5))
     provider = FakeProvider()
     provider.get_app_state = lambda _app_id, *, include_elements=True, **_kwargs: AccessibilityState(  # type: ignore[method-assign]
@@ -4167,17 +4178,22 @@ async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
     assert response.screenshot == MEDIA
     assert response.content_bytes() <= MAX_INLINE_RESPONSE_BYTES
     returned_state = response.result["state"]
-    kept_count = len(returned_state["elements"])
-    assert 0 < kept_count < 128
+    kept = {element["index"]: element for element in returned_state["elements"]}
+    assert kept[focus.index]["focused"] is True
+    assert kept[focus.index]["parent_index"] == focus_parent.index
+    assert kept[focus_parent.index]["parent_index"] == 0
+    assert 0 in kept
+    dropped_index = next(element.index for element in big_elements if element.index not in kept)
     assert returned_state["truncated"] is True
     assert returned_state["stability"] == "truncated"
+    assert not bridge._observations._states["big-state-1"].diff_base_eligible
 
     # A dropped element is rejected even with bare element_index; a kept element succeeds.
     dropped_cmd = _command(
         "click_element",
         request_id="r2",
         sequence=2,
-        parameters={"app": APP_ID, "state_id": "big-state-1", "element_index": kept_count, "observation": "tree"},
+        parameters={"app": APP_ID, "state_id": "big-state-1", "element_index": dropped_index, "observation": "tree"},
     )
     await bridge.on_to_device_event(_event(dropped_cmd))
     await _execute(bridge)
@@ -4230,13 +4246,108 @@ async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
         "click_element",
         request_id="r3",
         sequence=5,
-        parameters={"app": APP_ID, "state_id": "big-state-1", "element_index": kept_count - 1, "observation": "tree"},
+        parameters={
+            "app": APP_ID,
+            "state_id": "big-state-1",
+            "element_ref": kept[focus.index]["ref"],
+            "observation": "tree",
+        },
     )
     await bridge.on_to_device_event(_event(kept_cmd))
     await _execute(bridge)
     await bridge.deliver_pending()
     assert _response(transport).ok
     assert _response(transport).content_bytes() <= MAX_INLINE_RESPONSE_BYTES
+
+    assert ("click_element", (APP_ID, "big-state-1", focus.index)) in provider.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["tree", "both"])
+@pytest.mark.parametrize("app_id", [APP_ID, OTHER_APP_ID])
+async def test_app_read_rechecks_live_scope_after_collection(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    app_id: str,
+) -> None:
+    """Revoking whole-computer scope mid-read withholds only apps outside the saved allowlist."""
+    provider = FakeProvider()
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    collect = provider.get_app_state
+
+    def collect_then_revoke(app: str, **kwargs: object) -> AccessibilityState:
+        state = collect(app, **kwargs)
+        bridge.revoke_local_control()
+        return state
+
+    monkeypatch.setattr(provider, "get_app_state", collect_then_revoke)
+    bridge.grant_local_control(computer=True)
+    await _send(bridge, "get_app_state", 1, app=app_id, observation=mode)
+    response = _response(transport)
+    assert response.ok
+    if app_id == APP_ID:
+        assert "state" in response.result
+    else:
+        assert "state" not in response.result
+        assert not bridge._observations._states
+        assert response.screenshot is None
+        assert "Access to this application ended" in response.result["warning"]
+    bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["tree", "oversized_tree", "oversized_wait", "legacy_screenshot"])
+async def test_pending_app_observation_and_receipt_are_withheld_after_revoke(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+) -> None:
+    """Delivery, including a request_status lookup, must use current scope, not journal admission scope."""
+    provider = FakeProvider()
+    oversized_metadata = variant.startswith("oversized_")
+    if oversized_metadata:
+        collect = provider.get_app_state
+        windows = tuple(DesktopWindowInfo(index, "🌿" * 160, focused=False) for index in range(32))
+        monkeypatch.setattr(provider, "get_app_state", lambda app, **kw: replace(collect(app, **kw), windows=windows))
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    bridge.grant_local_control(computer=True)
+    parameters = {"app": OTHER_APP_ID}
+    action = "get_app_state"
+    if variant == "oversized_wait":
+        action = "wait_for"
+        parameters.update({"text": "Save", "observation": "tree"})
+    cmd = _command(action, request_id="pending-tree", sequence=1, parameters=parameters)
+    if variant == "legacy_screenshot":
+        legacy = DesktopResponse(cmd.request_id, cmd.session_id, True, {"action": action}, screenshot=MEDIA)
+        bridge._journal.remember_response(cmd, "legacy", legacy, controller_journal_key(CONTROLLER))
+    else:
+        await bridge.on_to_device_event(_event(cmd))
+        await _execute(bridge)
+    # Queue a status reply while the observation is still in scope, then revoke before either delivery.
+    status = _command("request_status", request_id="receipt", sequence=2, parameters={"request_id": cmd.request_id})
+    await bridge.on_to_device_event(_event(status))
+    bridge.revoke_local_control()
+    await bridge.deliver_pending()
+    sent = [DesktopResponse.from_content(call.kwargs["content"]) for call in transport.await_args_list]
+    assert len(sent) == 2
+    replies = {reply.request_id: reply for reply in sent}
+    for response in (replies[cmd.request_id], DesktopResponse.from_content(replies["receipt"].result["response"])):
+        assert response.ok
+        assert "state" not in response.result
+        assert response.screenshot is None
+        assert "matched" not in response.result
+        warning = "inline reply size limit" if oversized_metadata else "Access to this application ended"
+        assert warning in response.result["warning"]
+    if variant == "tree":
+        bridge.grant_local_control(computer=True)
+        await _send(bridge, "get_app_state", 3, app=OTHER_APP_ID, observation="tree")
+        fresh = _response(transport).result["state"]
+        assert "diff" not in fresh
+        assert fresh["elements"]
+        await _send(bridge, "get_app_state", 4, app=OTHER_APP_ID, observation="tree")
+        assert _response(transport).result["state"]["diff"]["base_state_id"] == fresh["state_id"]
+    bridge.close()
 
 
 @pytest.mark.asyncio
@@ -5915,6 +6026,46 @@ async def test_wait_for_does_not_poll_or_match_after_timeout_elapses(transport: 
 
 
 @pytest.mark.asyncio
+async def test_batch_wait_for_does_not_repoll_after_computer_scope_revoke(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A standalone batch wait cannot report a match from an app that left observation scope."""
+    provider = FakeProvider()
+    collect = provider.get_app_state
+
+    def poll(app: str, **kwargs: object) -> AccessibilityState:
+        state = collect(app, **kwargs)
+        return replace(state, elements=()) if provider.state_count == 1 else state
+
+    async def revoke_on_backoff(_seconds: float) -> None:
+        bridge.revoke_local_control()
+
+    monkeypatch.setattr(provider, "get_app_state", poll)
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        sleep=revoke_on_backoff,
+    )
+    bridge.grant_local_control(computer=True)
+    await _send(
+        bridge,
+        "batch",
+        1,
+        app=OTHER_APP_ID,
+        observation="none",
+        steps=[{"action": "wait_for", "text": "Save", "timeout_ms": 100}],
+    )
+    response = _response(transport)
+    assert not response.ok
+    assert "Access to this application ended" in (response.error or "")
+    assert provider.calls == [("get_app_state", OTHER_APP_ID)]
+    bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_wait_for_tree_discards_state_on_backoff_revocation_and_ttl_expiry(transport: AsyncMock) -> None:
     """Revocation or command TTL expiry during wait_for backoff sleep discards last_state and warns in tree mode."""
     wall = [NOW_SECONDS]
@@ -5973,6 +6124,49 @@ async def test_wait_for_tree_discards_state_on_backoff_revocation_and_ttl_expiry
     assert (exp_resp.ok, exp_resp.result["matched"], "state" in exp_resp.result) == (True, False, False)
     assert "expired" in str(exp_resp.result.get("warning", "")).lower()
     assert set(bridge._observations._states) == retained_before
+    bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lock_during", ["collection", "backoff"])
+async def test_wait_for_stops_polling_and_withholds_state_when_screen_locks(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    lock_during: str,
+) -> None:
+    """A lock discards both a matching in-flight result and the last poll before another read."""
+    provider = FakeProvider()
+    collect = provider.get_app_state
+    locked = False
+
+    def poll(app: str, **kwargs: object) -> AccessibilityState:
+        nonlocal locked
+        state = collect(app, **kwargs)
+        locked = lock_during == "collection"
+        return state
+
+    async def lock_on_backoff(_seconds: float) -> None:
+        nonlocal locked
+        locked = True
+
+    monkeypatch.setattr(provider, "get_app_state", poll)
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: locked)
+    bridge = DesktopBridge(object(), provider, _policy(), clock=lambda: NOW_SECONDS, sleep=lock_on_backoff)
+    await _send(
+        bridge,
+        "wait_for",
+        1,
+        app=APP_ID,
+        text="Save" if lock_during == "collection" else "Not ready",
+        observation="tree",
+    )
+    response = _response(transport)
+    assert response.ok
+    assert response.result["matched"] is False
+    assert "Screen is locked" in response.result["warning"]
+    assert "state" not in response.result
+    assert not bridge._observations._states
+    assert provider.calls == [("get_app_state", APP_ID)]
     bridge.close()
 
 

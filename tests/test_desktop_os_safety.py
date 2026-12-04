@@ -741,6 +741,19 @@ async def test_bridge_holds_display_sleep_assertion_only_during_control_executio
             "AWS_SECRET_ACCESS_KEY=[REDACTED_SECRET]",
         ),
         ('DB_PASSWORD="super_secret_password"', 'DB_PASSWORD="[REDACTED_SECRET]"'),
+        ('DB_PASSWORD="$(helper --api-key="sample-secret-1234")"', 'DB_PASSWORD="[REDACTED_SECRET]"'),
+        ("password='four plain words here'", "password='[REDACTED_SECRET]'"),
+        ('password="four plain words here"', 'password="[REDACTED_SECRET]"'),
+        ("ghs_1234567890abcdef1234", "[REDACTED_API_KEY]"),
+        ("ghu_1234567890abcdef1234", "[REDACTED_API_KEY]"),
+        ("ghr_1234567890abcdef1234", "[REDACTED_API_KEY]"),
+        ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature", "[REDACTED_JWT]"),
+        ("password=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature:tail8", "password=[REDACTED_SECRET]"),
+        # Outside the JWT, neither assignment has any digits or other secret-like characters.
+        ("password: prefix:eyJhbGciOiJIUzI1NiJ9.payload.signature:suffix", "password: [REDACTED_SECRET]"),
+        ("password: eyJhbGciOiJIUzI1NiJ9.payload.signature:suffix", "password: [REDACTED_SECRET]"),
+        ("password: eyJhbGciOiJIUzI1NiJ9.payload.signature", "password: [REDACTED_JWT]"),
+        ('password="ghs_1234567890abcdef1234!tail8"', 'password="[REDACTED_SECRET]"'),
         ("DB_PASSWORD=topsecretvalue99", "DB_PASSWORD=[REDACTED_SECRET]"),
         (
             "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
@@ -864,23 +877,23 @@ async def test_bridge_redacts_ax_observations_before_returning_to_model(
     assert "value" not in state_payload["elements"][1]
     assert state_payload["elements"][1]["role"] == "AXSecureTextField"
 
-    # wait_for matches on the raw state first, then returns only the redacted observation.
-    transport.reset_mock()
-    await _handle(
-        bridge,
-        _event(
-            _command(
-                "wait_for",
-                request_id="r-wait",
-                sequence=1,
-                session_id="wait-session",
-                parameters={"app": APP_ID, "text": "sk-proj-1234567890abcdef1234", "timeout_ms": 100},
+    # The wait predicate sees the same display text as the reply, not the credential.
+    for sequence, text, expected in [(1, "sk-proj-1234567890abcdef1234", False), (2, "[REDACTED_API_KEY]", True)]:
+        await _handle(
+            bridge,
+            _event(
+                _command(
+                    "wait_for",
+                    request_id=f"r-wait-{sequence}",
+                    sequence=1,
+                    session_id=f"wait-session-{sequence}",
+                    parameters={"app": APP_ID, "text": text, "timeout_ms": 100},
+                ),
             ),
-        ),
-    )
-    wait_result = _response(transport).result
-    assert wait_result["matched"] is True
-    assert wait_result["state"]["elements"][0]["name"] == "API key [REDACTED_API_KEY]"
+        )
+        wait_result = _response(transport).result
+        assert wait_result["matched"] is expected
+        assert wait_result["state"]["elements"][0]["name"] == "API key [REDACTED_API_KEY]"
     bridge.close()
 
 

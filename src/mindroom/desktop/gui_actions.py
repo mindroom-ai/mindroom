@@ -7,6 +7,7 @@ import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
+from mindroom.desktop import os_safety
 from mindroom.desktop.accessibility import (
     PRIMARY_SCREEN_APP_ID,
     AccessibilityError,
@@ -374,6 +375,10 @@ def _parse_batch_wait_for_parameters(
     return text, role, absent, resolved_timeout_ms, effective_window_id
 
 
+def _screen_lock_warning() -> str | None:
+    return os_safety.SCREEN_LOCKED_ERROR if os_safety.is_macos_screen_locked() else None
+
+
 async def _execute_batch_wait_for(
     provider: DesktopProvider,
     *,
@@ -383,7 +388,8 @@ async def _execute_batch_wait_for(
     sleep: Callable[[float], Awaitable[None]],
     monotonic_clock: Callable[[], float],
     deadline_monotonic: float | None,
-    is_interrupted: Callable[[], bool] | None = None,
+    is_interrupted: Callable[[], bool] | None,
+    check_wait: Callable[[], str | None],
 ) -> None:
     text, role, absent, resolved_timeout_ms, effective_window_id = _parse_batch_wait_for_parameters(
         app_id,
@@ -399,9 +405,15 @@ async def _execute_batch_wait_for(
         budget_seconds=max(0.0, wait_deadline - started_at),
         deadline=wait_deadline,
     )
+
+    def check_poll() -> None:
+        _raise_if_interrupted(is_interrupted)
+        if (warning := check_wait()) is not None:
+            raise AccessibilityError(warning)
+
     last_state: AccessibilityState | None = None
     while True:
-        _raise_if_interrupted(is_interrupted)
+        check_poll()
         if last_state is not None and monotonic_clock() >= wait_deadline:
             break
         polled = await asyncio.to_thread(
@@ -412,7 +424,7 @@ async def _execute_batch_wait_for(
             deadline_monotonic=wait_deadline,
             replace_state_id=None if last_state is None else last_state.state_id,
         )
-        _raise_if_interrupted(is_interrupted)
+        check_poll()
         last_state = polled
         if matches_wait_condition(last_state, text=text, role=role, absent=absent):
             return
@@ -443,6 +455,7 @@ async def execute_batch_step(
     monotonic_clock: Callable[[], float] = time.monotonic,
     deadline_monotonic: float | None = None,
     pinned_window_id: int | None = None,
+    check_wait: Callable[[], str | None] = _screen_lock_warning,
 ) -> None:
     """Run one pre-validated batch step: semantic action, fallback input, wait_for, or bounded wait."""
     if step_action == "wait":
@@ -460,6 +473,7 @@ async def execute_batch_step(
             monotonic_clock=monotonic_clock,
             deadline_monotonic=deadline_monotonic,
             is_interrupted=is_interrupted,
+            check_wait=check_wait,
         )
         return
     assert state_id is not None
