@@ -30,6 +30,7 @@ from mindroom.workers.backends.docker_config import DOCKER_HOST_ALIAS
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.agent_tools import AgentTools
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
@@ -39,18 +40,8 @@ _PRIMARY_URL_ENV = "MINDROOM_AGENT_CLI_PRIMARY_URL"
 _GATEWAY_URL_ENV = "MINDROOM_SCRIPT_GATEWAY_URL"
 
 
-def _shell_runs_in_primary(
-    config: Config,
-    runtime_paths: RuntimePaths,
-    agent_name: str,
-    *,
-    tools: ToolRegistry | None = None,
-) -> bool:
-    tools = tools if tools is not None else live_plugins(config, runtime_paths).tools
-    return not resolve_agent_tools(config, agent_name, tools).runs_in_worker(
-        "shell",
-        tool_placement(runtime_paths, tools),
-    )
+def _shell_runs_in_primary(agent_tools: AgentTools, runtime_paths: RuntimePaths) -> bool:
+    return not agent_tools.runs_in_worker("shell", tool_placement(runtime_paths, agent_tools.tools))
 
 
 def _ensure_launcher(bin_dir: Path, name: str, script: str) -> None:
@@ -197,10 +188,11 @@ def minimal_shell_problems(
 ) -> list[str]:
     """Return what keeps minimal Bash from reaching MindRoom where this agent's shell runs, each phrased as its fix."""
     tools = tools if tools is not None else live_plugins(config, runtime_paths).tools
-    runs_in_primary = _shell_runs_in_primary(config, runtime_paths, agent_name, tools=tools)
+    agent_tools = resolve_agent_tools(config, agent_name, tools)
+    runs_in_primary = _shell_runs_in_primary(agent_tools, runtime_paths)
     if runs_in_primary:
         try:
-            for entry in resolve_agent_tools(config, agent_name, tools).candidates():
+            for entry in agent_tools.candidates():
                 if entry.name != "shell":
                     continue
                 settings = resolve_tool_settings(
@@ -241,7 +233,8 @@ def agent_cli_shell_env(
     headless_base_url: str | None = None,
 ) -> AgentCliShellEnv:
     """Return the CLI environment once `minimal_shell_problems` found none, using the owning listener's origin."""
-    if _shell_runs_in_primary(config, runtime_paths, agent_name):
+    tools = live_plugins(config, runtime_paths).tools
+    if _shell_runs_in_primary(resolve_agent_tools(config, agent_name, tools), runtime_paths):
         base_url = headless_base_url
         if base_url is None:
             api_address = get_api_server_address()

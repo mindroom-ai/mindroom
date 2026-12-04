@@ -337,7 +337,6 @@ class DetachedToolRuntime:
 
     authority: DetachedRequesterContext
     execution_identity: ToolExecutionIdentity
-    plugins: ConfigPlugins
     correlation_id: str | None = None
     hooks: HookBindings = field(default_factory=HookBindings)
     tool_function_filter: Callable[[ToolFunction], bool] | None = None
@@ -347,6 +346,13 @@ class DetachedToolRuntime:
     def config(self) -> Config:
         """Return the validated invocation config."""
         return self.authority.config
+
+    @property
+    def plugins(self) -> ConfigPlugins:
+        """Return the invocation's admitted plugins."""
+        plugins = self.authority.plugins
+        assert plugins is not None
+        return plugins
 
     @property
     def current_config(self) -> Config:

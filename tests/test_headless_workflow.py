@@ -84,7 +84,7 @@ async def test_headless_attempt_recovery_rebinds_restrictions_for_cli_catalog(tm
         headless._requester_context(config, paths, identity, plugins=plugins),
         turn_restrictions=automation,
     )
-    detached = DetachedToolRuntime(authority, identity, plugins)
+    detached = DetachedToolRuntime(authority, identity)
     with closing(WorkflowRunStore(tmp_path / "workflow.sqlite3")) as store:
         owner = _Owner(detached, store)
         scripts = ScriptRunStore(paths)

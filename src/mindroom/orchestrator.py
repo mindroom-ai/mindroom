@@ -1708,9 +1708,6 @@ class _MultiAgentOrchestrator:
         # No bot owns the grant refresh, and after the last bot stopped no sync frame asks for another.
         await run_shutdown_step("reply_membership_refresh", self.agent_reply_membership_sync.close())
         await run_shutdown_step("plugin_lifespans", self._plugin_lifespans.stop())
-        if self._plugin_generation is not None:
-            release_plugins(self._plugin_generation)
-            self._plugin_generation = None
         await run_shutdown_step("attachment_cleanup", wait_for_attachment_cleanup_tasks())
         # Last, because every bot borrows it: closing it earlier would pull the
         # store out from under a bot still draining its outbox.
@@ -1720,6 +1717,9 @@ class _MultiAgentOrchestrator:
                 await run_shutdown_step("tool_job_runtime", self._tool_job_runtime.stop())
             except Exception:
                 logger.exception("Background tool job runtime shutdown failed")
+            if self._plugin_generation is not None:
+                release_plugins(self._plugin_generation)
+                self._plugin_generation = None
             if self._open_journal is not None:
                 journal, self._open_journal = self._open_journal, None
                 self._journal_held = False

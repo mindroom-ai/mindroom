@@ -6,12 +6,14 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from mindroom import headless, logging_config, plugin_worker_services
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import HeadlessConfigError, run_turn, run_workflow, validate_config
+from mindroom.orchestration.entity_fleet import _FleetShutdown
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_system import plugin_imports, plugins
@@ -256,6 +258,43 @@ async def test_primary_owned_generation_is_borrowed_not_replaced(
     assert plugins.config_plugins(subset, paths).hooks is hooks
 
 
+async def test_headless_borrows_primary_plugins_with_an_optional_import_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unchanged optional skip can be borrowed, but a required or repaired plugin cannot."""
+    source, broken = _plugin(tmp_path / "greet"), _plugin(tmp_path / "chime")
+    original = broken.read_text()
+    broken.write_text("import missing_sample_dependency\n")
+    data = _config_for(source, "chime")
+    data["plugins"].append({"path": str(broken.parent)})
+    config = validate_config(data, agent="coder", storage=tmp_path)
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    generation = plugins.prepare_plugins(config, paths)
+    plugins.publish_plugins(generation)
+    assert [skip.root for skip in generation.skipped] == [broken.parent]
+    assert plugins.load_headless_plugins(config, paths).generation is generation
+
+    provider = ScriptedProvider([[("greet", {})]])
+    provider.install(monkeypatch)
+    assert (await run_turn(data, agent="coder", prompt="go", storage=tmp_path)).completed
+    assert _last_tool_result(provider.requests[1]) == "greet:hello"
+    assert "chime" not in offered_tools(provider.requests[0])
+
+    required = config.model_copy(
+        update={
+            "plugins": [config.plugins[0], config.plugins[1].model_copy(update={"required": True})],
+        },
+    )
+    with pytest.raises(PluginValidationError, match=r"Required plugin .* failed to load: .*missing_sample_dependency"):
+        plugins.load_headless_plugins(required, paths)
+
+    broken.write_text(original)
+    with pytest.raises(HeadlessConfigError, match="separate process"):
+        await run_turn(data, agent="coder", prompt="go", storage=tmp_path)
+    assert plugins._PUBLISHED is generation
+
+
 @pytest.mark.parametrize("mode", ["turn", "workflow"])
 async def test_turn_uses_admitted_plugins_after_a_concurrent_reload(
     tmp_path: Path,
@@ -316,8 +355,14 @@ async def test_turn_uses_admitted_plugins_after_a_concurrent_reload(
     assert _last_tool_result(provider.requests[3]) == "greet:hello"
 
 
-async def test_orchestrator_shutdown_releases_plugin_ownership(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stopping a primary unpublishes its modules and lets a later headless run load different plugins."""
+@pytest.mark.parametrize("owns_resources", [False, True], ids=["drained", "deferred"])
+async def test_orchestrator_shutdown_releases_plugin_ownership(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    owns_resources: bool,
+) -> None:
+    """Keep plugins live for draining bots and jobs; release them only once both shut down."""
     data = _config_for(_plugin(tmp_path / "greet"))
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
     config = validate_config(data, agent="coder", storage=tmp_path)
@@ -325,7 +370,25 @@ async def test_orchestrator_shutdown_releases_plugin_ownership(tmp_path: Path, m
     generation = plugins.prepare_plugins(config, paths)
     daemon._commit_plugins(generation, config, daemon.plugin_watch.capture(config))
     assert plugins._PUBLISHED is generation
+
+    during_stop = []
+    stop = daemon._tool_job_runtime.stop
+
+    async def stop_jobs() -> None:
+        during_stop.append(plugins._PUBLISHED)
+        await stop()
+
+    monkeypatch.setattr(daemon._tool_job_runtime, "stop", stop_jobs)
+    if owns_resources:
+        monkeypatch.setattr(daemon.fleet, "stop_all", AsyncMock(return_value=_FleetShutdown([], owns_resources=True)))
+
     await daemon.stop()
+    if owns_resources:
+        assert during_stop == []
+        assert plugins._PUBLISHED is generation
+        return
+
+    assert during_stop == [generation]
     assert not plugins._PUBLISHED.primary_owned
     assert not generation.modules.keys() & plugins._canonical_plugin_modules().keys()
 

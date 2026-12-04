@@ -623,17 +623,34 @@ def load_headless_plugins(config: Config, runtime_paths: RuntimePaths) -> Config
         published = _PUBLISHED
         if not published.primary_owned:
             return _refresh_plugins_locked(config, runtime_paths, raise_on_required_skipped=True)
-        bases, skipped = plugin_imports._collect_plugin_bases(config.plugins, runtime_paths)
-        raise_if_required_plugin_skipped(config, skipped)
-        if any(plugin.root in published.plugins for plugin in skipped) or not all(
-            (loaded := published.plugins.get(base.root)) is not None
-            and _loaded_from_current_source(loaded, base)
-            and _with_current_manifest(loaded, base) is loaded
-            for base, _ in bases
-        ):
+        if not _can_borrow_primary_plugins(config, runtime_paths, published):
             msg = "Cannot change MindRoom-managed plugins; run headless with different plugins in a separate process."
             raise HeadlessPluginOwnershipError(msg)
         return config_plugins(config, runtime_paths)
+
+
+def _can_borrow_primary_plugins(config: Config, paths: RuntimePaths, published: PluginGeneration) -> bool:
+    bases, skipped = plugin_imports._collect_plugin_bases(config.plugins, paths)
+    raise_if_required_plugin_skipped(config, skipped)
+    if any(plugin.root in published.plugins for plugin in skipped):
+        return False
+    published_skipped_roots = {plugin.root for plugin in published.skipped if plugin.root is not None}
+    for base, entry in bases:
+        if (loaded := published.plugins.get(base.root)) is not None:
+            if not _loaded_from_current_source(loaded, base) or _with_current_manifest(loaded, base) is not loaded:
+                return False
+            continue
+        if base.root not in published_skipped_roots:
+            return False
+        # A skipped plugin can still be borrowed as absent, but not if it is now loadable.
+        try:
+            _execute_candidate_plugin(plugin_imports._outside_other_plugins(base), {}, [])
+        except (Exception, SystemExit) as exc:
+            skipped.append(_skipped_plugin(entry, base, exc))
+            raise_if_required_plugin_skipped(config, skipped)
+        else:
+            return False
+    return True
 
 
 def _refresh_plugins_locked(

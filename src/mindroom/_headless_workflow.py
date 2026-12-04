@@ -389,7 +389,6 @@ async def execute_workflow(
     context = DetachedToolRuntime(
         replace(authority, turn_restrictions=authority.turn_restrictions.derived()),
         identity,
-        plugins,
         hooks=HookBindings(registry=plugins.hooks),
     )
     assert paths.control_state_root is not None
