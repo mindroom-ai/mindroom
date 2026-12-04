@@ -772,7 +772,11 @@ def test_escape_around_scroll_to_visible_reports_actual_ax_progress(
 ) -> None:
     """Esc after a viewport mutation is partial even if no click or wheel event left the guard."""
     backend, services, _ = _batched_backend()
-    services.attributes["button"].update(role="AXRow", position=SimpleNamespace(x=100, y=900))
+    services.attributes["button"].update(
+        role="AXRow",
+        position=SimpleNamespace(x=100, y=900),
+        size=SimpleNamespace(width=200, height=30),
+    )
     services.actions["button"] = UserList(["AXScrollToVisible"])
     state = backend.get_app_state(APP_ID)
     services.multi_calls.clear()
