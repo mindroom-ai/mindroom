@@ -11,7 +11,7 @@ from contextlib import closing
 from typing import TYPE_CHECKING, TypeVar
 
 from mindroom.mcp_gateway.legacy_schema import CURRENT_SCHEMA_VERSION, migrate_schema
-from mindroom.mcp_gateway.selection_schema import initialize_selections
+from mindroom.mcp_gateway.selection_schema import has_legacy_selections, initialize_selections
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -77,7 +77,8 @@ def migrate_existing_gateway_oauth_store(storage_root: Path) -> bool:
         return False
     try:
         with closing(_connect(path, existing_only=True)) as connection:
-            if connection.execute("PRAGMA user_version").fetchone()[0] >= CURRENT_SCHEMA_VERSION:
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if version >= CURRENT_SCHEMA_VERSION and not has_legacy_selections(connection):
                 return False
             _initialize_schema(connection, clock=time.time)
             return True

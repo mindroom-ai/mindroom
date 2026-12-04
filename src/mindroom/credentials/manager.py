@@ -756,13 +756,34 @@ def _credentials_base_path(storage_root: Path) -> Path:
     return Path(storage_root).expanduser().resolve() / "credentials"
 
 
+def _primary_runtime_agent_credentials_root(storage_root: Path) -> Path:
+    return storage_root / _PRIMARY_RUNTIME_SCOPED_CREDENTIALS_DIRNAME / _PRIMARY_RUNTIME_AGENT_SCOPED_DIRNAME
+
+
 def _primary_runtime_agent_credentials_dir(storage_root: Path, agent_name: str) -> Path:
-    return (
-        storage_root
-        / _PRIMARY_RUNTIME_SCOPED_CREDENTIALS_DIRNAME
-        / _PRIMARY_RUNTIME_AGENT_SCOPED_DIRNAME
-        / _scoped_credentials_dir_part(agent_name)
-    )
+    return _primary_runtime_agent_credentials_root(storage_root) / _scoped_credentials_dir_part(agent_name)
+
+
+def verifiable_primary_runtime_agent_scopes(storage_root: Path) -> list[str]:
+    """List stored agent scopes whose exact name can be verified without configuration."""
+    root = _primary_runtime_agent_credentials_root(storage_root)
+    if not root.is_dir(follow_symlinks=False) or root.resolve() != root:
+        return []
+    names = []
+    for directory in sorted(root.iterdir()):
+        candidate, _, _ = directory.name.rpartition("-")
+        # The prefix can be normalized or truncated. Only the full digest can confirm the binding.
+        if (
+            directory.is_dir(follow_symlinks=False)
+            and candidate
+            and directory
+            == _primary_runtime_agent_credentials_dir(
+                storage_root,
+                candidate,
+            )
+        ):
+            names.append(candidate)
+    return names
 
 
 def _credential_document_path(directory: Path, normalized_service: str) -> Path:

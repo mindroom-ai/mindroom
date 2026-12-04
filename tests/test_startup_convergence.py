@@ -13,18 +13,22 @@ import pytest
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.delivery_replay import DeliveryReplayStoreError
 from mindroom.event_journal import turn_rows
 from mindroom.event_journal.legacy_ledger import import_all_legacy_ledger_files
 from mindroom.external_triggers.store import external_trigger_replay_store
+from mindroom.knowledge_graph.episodes import RUN_DONE
 from mindroom.knowledge_graph.ingestion import migrate_legacy_knowledge_graph_ingestion_state
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.matrix.sync_continuity import migrate_legacy_sync_continuity_files
-from mindroom.mcp_gateway.store import migrate_existing_gateway_oauth_store
+from mindroom.mcp_gateway.store import GatewayOAuthStore, migrate_existing_gateway_oauth_store
 from mindroom.memory.auto_flush import migrate_legacy_auto_flush_state
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
 from mindroom.orchestration.storage_preparation import prepare_runtime_storage
 from mindroom.orchestrator import _MultiAgentOrchestrator, main
+from mindroom.session_storage.agent_storage import agent_session_database_path, create_session_storage
+from mindroom.session_storage.schema import LOG_VERSION, quote_identifier
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -51,7 +55,7 @@ async def test_fresh_storage_migrations_do_not_initialize_stores(tmp_path: Path)
     assert paths.control_state_root is not None
     assert not external_trigger_replay_store(paths.control_state_root).migrate_legacy_shared_file()
     assert not migrate_existing_gateway_oauth_store(root)
-    assert await migrate_legacy_spotify_credentials(paths) == 0
+    assert await migrate_legacy_spotify_credentials(paths, Config()) == 0
     assert migrate_legacy_sync_continuity_files(root) == 0
     assert await migrate_legacy_auto_flush_state(paths, Config()) == 0
     assert await migrate_legacy_knowledge_graph_ingestion_state(paths, Config()) == 0
@@ -87,11 +91,6 @@ async def test_storage_preparation_converges_before_loading_config(tmp_path: Pat
     _write(root / "sync_continuity" / "broken.json", {**previous, "revision": False})
     linked_record = _write(tmp_path / "outside.json", previous)
     removed.with_name("linked.json").symlink_to(linked_record)
-    spotify = _write(
-        root / "credentials" / "spotify_credentials.json",
-        {"access_token": "old-token", "default_market": "GB"},
-    )
-
     await prepare_runtime_storage(paths)
 
     assert not shared.exists()
@@ -107,15 +106,41 @@ async def test_storage_preparation_converges_before_loading_config(tmp_path: Pat
     }
     assert json.loads(removed.read_bytes()) == json.loads(disabled.read_bytes()) == current
     assert json.loads(linked_record.read_bytes()) == previous
-    assert json.loads(spotify.read_bytes()) == {"default_market": "GB"}
-    oauth_db = spotify.with_name("spotify_oauth_credentials.sqlite3")
-    assert oauth_db.is_file()
-
     removed.with_suffix(".json.lock").unlink()
-    mtimes = {path: path.stat().st_mtime_ns for path in (gateway, removed, disabled, spotify, oauth_db)}
+    mtimes = {path: path.stat().st_mtime_ns for path in (gateway, removed, disabled)}
     await prepare_runtime_storage(paths)
     assert not removed.with_suffix(".json.lock").exists()
     assert {path: path.stat().st_mtime_ns for path in mtimes} == mtimes
+
+
+async def test_storage_preparation_converts_released_v3_gateway_selections(tmp_path: Path) -> None:
+    """Selection arrays need conversion even when the gateway is disabled and SQLite already reports v3."""
+    paths = _paths(tmp_path)
+    gateway = GatewayOAuthStore(
+        paths.storage_root,
+        onboarding_max_bytes=10_000,
+        max_bytes=10_000,
+        user_max_bytes=10_000,
+        clock=lambda: 10,
+    )
+    with closing(sqlite3.connect(gateway.path)) as db, db:
+        assert db.execute("PRAGMA user_version").fetchone() == (3,)
+        db.execute(
+            "INSERT INTO gateway_selections (owner_key, requester_id, agents) VALUES (?, ?, ?)",
+            ("owner", "@owner:example.org", '["demo"]'),
+        )
+
+    await prepare_runtime_storage(paths)
+
+    with closing(sqlite3.connect(gateway.path)) as db:
+        agents, charge = db.execute("SELECT agents, accounted_bytes FROM gateway_selections").fetchone()
+        assert json.loads(agents) == {"demo": None}
+        assert db.execute("SELECT bytes_used FROM requester_usage").fetchone() == (charge,)
+        assert db.execute("PRAGMA user_version").fetchone() == (3,)
+    mtime = gateway.path.stat().st_mtime_ns
+    assert not migrate_existing_gateway_oauth_store(paths.storage_root)
+    await prepare_runtime_storage(paths)
+    assert gateway.path.stat().st_mtime_ns == mtime
 
 
 async def test_pre_config_preserves_fail_closed_replay_and_skips_linked_databases(tmp_path: Path) -> None:
@@ -124,7 +149,9 @@ async def test_pre_config_preserves_fail_closed_replay_and_skips_linked_database
     assert paths.control_state_root is not None
     replay = external_trigger_replay_store(paths.control_state_root)
     assert replay.legacy_shared_file is not None
-    shared = _write(replay.legacy_shared_file, ["invalid"])
+    malformed = {"nonces": {}, "events": {"scope": {"id": {"state": [], "expires_at": 300}}}}
+    shared = _write(replay.legacy_shared_file, malformed)
+    before = shared.read_bytes()
     gateway = paths.storage_root / "mcp_gateway" / "oauth.sqlite3"
     gateway.parent.mkdir()
     outside = tmp_path / "outside.sqlite3"
@@ -134,7 +161,8 @@ async def test_pre_config_preserves_fail_closed_replay_and_skips_linked_database
 
     await prepare_runtime_storage(paths)
 
-    assert shared.is_file()
+    assert shared.read_bytes() == before
+    assert not replay.root.exists()
     with pytest.raises(DeliveryReplayStoreError):
         replay.claim_nonce("scope", "nonce", now=1, ttl_seconds=300)
     with closing(sqlite3.connect(outside)) as db:
@@ -153,27 +181,34 @@ async def test_post_config_migrations_run_before_the_runtime_is_created(tmp_path
     """The post-config migrations finish even when their workers are disabled."""
     paths = _paths(tmp_path)
     root = paths.storage_root
-    config = Config(agents={"off": AgentConfig(display_name="Off", knowledge_graph=False)})
+    config = Config(agents={"off_": AgentConfig(display_name="Off", knowledge_graph=False)})
     assert not config.memory.auto_flush.enabled
     flush = _write(
         root / "tracking" / "memory_auto_flush.json",
         {"scopes": {"agents/off": {"session": {"marker": []}}}},
     )
-    scope = graph_scope("off", config, paths, None)
+    scope = graph_scope("off_", config, paths, None)
     graph = _write(
         root / "knowledge_graph" / "ingestion" / f"{scope.graph_name}.json",
         {"sessions": {"session": {"recheck_at": 1}}},
     )
     queue = _write(root / "memory_flush_state.json", {})
+    manager = get_runtime_credentials_manager(paths)
+    for credentials in (manager, manager.for_primary_runtime_agent_scope("off_")):
+        credentials.save_credentials("spotify", {"access_token": "legacy", "default_market": "GB"})
+    assert not (root / "agents").exists()
 
     class StartupReachedRuntimeError(Exception):
         pass
 
     def inspect_state(**_kwargs: object) -> None:
         assert not queue.exists()
-        assert json.loads(flush.read_bytes())["scopes"]["agents/off"]["session"]["seq"] == 0
+        assert json.loads(flush.read_bytes())["scopes"]["agents/off"]["session"]["seq"] is None
         assert "recheck_at" not in json.loads(graph.read_bytes())["sessions"]["session"]
         assert not list(root.rglob("*.db"))
+        for credentials in (manager, manager.for_primary_runtime_agent_scope("off_")):
+            assert credentials.load_credentials("spotify") == {"default_market": "GB"}
+            assert credentials.get_credentials_path("spotify_oauth").with_suffix(".sqlite3").is_file()
         raise StartupReachedRuntimeError
 
     with (
@@ -182,6 +217,63 @@ async def test_post_config_migrations_run_before_the_runtime_is_created(tmp_path
         pytest.raises(StartupReachedRuntimeError),
     ):
         await main(log_level="INFO", runtime_paths=paths, api=False)
+
+
+@pytest.mark.parametrize("database", ["missing", "older-layout", "incompatible-table"])
+async def test_progress_preserves_history_dependent_markers_without_a_prepared_db(
+    tmp_path: Path,
+    database: str,
+) -> None:
+    """Do not overwrite old cursors or recover session directories just to strip stale recheck times."""
+    paths = _paths(tmp_path)
+    root = paths.storage_root
+    config = Config(agents={"off": AgentConfig(display_name="Off", knowledge_graph=False)})
+    db_path = agent_session_database_path("off", config, paths, None)
+    if database == "older-layout":
+        store = create_session_storage("off", config, paths, None)
+        with store.transaction(write=True) as db:
+            db.execute(f"UPDATE {quote_identifier(store.names.log_meta)} SET version = ?", (LOG_VERSION - 1,))  # noqa: S608
+    elif database == "incompatible-table":
+        db_path.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("CREATE TABLE off_sessions (not_a_session TEXT)")
+    before = {path: path.read_bytes() for path in db_path.parent.glob("*")}
+    flush_marker = {"marker": [2, "old"], "recheck_at": 1}
+    graph_marker = {"markers": {"conversation": [2, "old", RUN_DONE]}, "recheck_at": 1}
+    flush = _write(
+        root / "tracking" / "memory_auto_flush.json",
+        {
+            "scopes": {
+                "agents/off": {
+                    "legacy": flush_marker,
+                    "current": {"seq": 7, "recheck_at": 1},
+                },
+            },
+        },
+    )
+    graph = _write(
+        root / "knowledge_graph" / "ingestion" / f"{graph_scope('off', config, paths, None).graph_name}.json",
+        {
+            "sessions": {
+                "legacy": graph_marker,
+                "current": {"markers": {"conversation": [7, RUN_DONE]}, "recheck_at": 1},
+            },
+        },
+    )
+
+    assert await migrate_legacy_auto_flush_state(paths, config) == 1
+    assert await migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1
+
+    flush_entries = json.loads(flush.read_bytes())["scopes"]["agents/off"]
+    graph_entries = json.loads(graph.read_bytes())["sessions"]
+    assert flush_entries["legacy"] == flush_marker
+    assert graph_entries["legacy"] == graph_marker
+    assert flush_entries["current"]["seq"] == 7
+    assert graph_entries["current"]["markers"] == {"conversation": [7, RUN_DONE]}
+    assert "recheck_at" not in flush_entries["current"]
+    assert "recheck_at" not in graph_entries["current"]
+    assert {path: path.read_bytes() for path in db_path.parent.glob("*")} == before
+    assert not list(root.rglob("sessions.incompatible-*"))
 
 
 async def test_journal_bind_imports_removed_and_disabled_agents_before_bots_start(tmp_path: Path) -> None:

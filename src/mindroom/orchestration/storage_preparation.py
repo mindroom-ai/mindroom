@@ -16,7 +16,6 @@ from mindroom.legacy_state_root_records import migrate_state_root_records
 from mindroom.logging_config import get_logger
 from mindroom.matrix.sync_continuity import migrate_legacy_sync_continuity_files
 from mindroom.mcp_gateway.store import migrate_existing_gateway_oauth_store
-from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
 from mindroom.private_storage.legacy_private_storage import migrate_private_storage
 from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
 from mindroom.workers.backends.legacy_state_root_mounts import retire_state_root_worker_mounts
@@ -43,7 +42,6 @@ async def prepare_runtime_storage(
     await migrate_state_root_records(runtime_paths)
     await migrate_subagent_sessions(runtime_paths)
     await migrate_tool_credential_defaults(runtime_paths)
-    await migrate_legacy_spotify_credentials(runtime_paths)
     await migrate_knowledge_index_state(runtime_paths)
     if runtime_paths.control_state_root is not None:
         replay = external_trigger_replay_store(runtime_paths.control_state_root)

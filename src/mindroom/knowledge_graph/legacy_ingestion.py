@@ -2,17 +2,161 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import json
+import sqlite3
+from typing import TYPE_CHECKING, Any, NamedTuple
 
-from mindroom.history.session_runs import start_seq
+from mindroom.durable_write import write_json_file_durable
+from mindroom.history.session_runs import matrix_turns, start_seq
+from mindroom.knowledge_graph.scope import graph_scope_for_instance
+from mindroom.logging_config import get_logger
+from mindroom.requester_identity import agent_instances
+from mindroom.session_storage.agent_storage import agent_session_database_path
+from mindroom.session_storage.store import open_prepared_conversation_store
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from pathlib import Path
 
-    from mindroom.session_storage.store import LoggedRun
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.knowledge_graph.ingestion import _SessionState
+    from mindroom.knowledge_graph.scope import GraphScope
+    from mindroom.session_storage.store import ConversationStore, LoggedRun
 
 # A released ingestion marker is `[created_at, run_id, piece]`.
 _RELEASED_MARKER_LENGTH = 3
+logger = get_logger(__name__)
+
+type _MarkerTranslator = Callable[[Mapping[str, Sequence[int | str]], Sequence[LoggedRun]], dict[str, list[int]] | None]
+
+
+def migrate_ingestion_progress(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    new_session_state: Callable[[], _SessionState],
+    translate_markers: _MarkerTranslator,
+) -> int:
+    """Convert the legacy progress files, resolving graphs only once a file needs migration."""
+    directory = runtime_paths.storage_root / "knowledge_graph" / "ingestion"
+    if directory.parent.is_symlink() or directory.is_symlink() or not directory.is_dir():
+        return 0
+    scopes: dict[str, GraphScope] | None = None
+    migrated = 0
+    for path, state, legacy in _legacy_graphs(directory):
+        if scopes is None:
+            scopes = _migration_scopes(config, runtime_paths)
+        if (scope := scopes.get(path.stem)) is None:
+            logger.debug("Knowledge graph migration skipped an orphaned graph", graph=path.stem)
+            continue
+        storage = (
+            _migration_storage(scope, config, runtime_paths)
+            if any(entry.old_marker for entry in legacy.values())
+            else None
+        )
+        changed = _convert_graph_progress(path, legacy, storage, new_session_state, translate_markers)
+        if changed:
+            state["sessions"].update(changed)
+            try:
+                write_json_file_durable(path, state, strict_atomic_replace=True)
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.warning("Could not save migrated graph ingestion progress", path=str(path), error=str(exc))
+                continue
+            migrated += len(changed)
+            logger.info("Migrated knowledge graph ingestion progress", graph=path.stem, migrated_count=len(changed))
+    return migrated
+
+
+class _LegacySession(NamedTuple):
+    entry: dict[str, Any]
+    markers: dict[str, Any]
+    old_marker: bool
+
+
+def _legacy_sessions(sessions: dict[str, Any]) -> Iterator[tuple[str, _LegacySession]]:
+    for session_id, entry in sessions.items():
+        if not isinstance(entry, dict) or not isinstance(markers := (entry.get("markers") or {}), dict):
+            continue
+        old_marker = any(isinstance(m, list) and len(m) == _RELEASED_MARKER_LENGTH for m in markers.values())
+        if old_marker or "recheck_at" in entry:
+            yield session_id, _LegacySession(entry, markers, old_marker)
+
+
+def _legacy_graphs(directory: Path) -> Iterator[tuple[Path, dict[str, Any], dict[str, _LegacySession]]]:
+    for path in sorted(directory.glob("*.json")):
+        try:
+            if not path.is_file(follow_symlinks=False):
+                continue
+            state = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(state, dict) or not isinstance(sessions := state.get("sessions"), dict):
+                logger.warning("Invalid knowledge graph ingestion progress", path=str(path))
+                continue
+            if legacy := dict(_legacy_sessions(sessions)):
+                yield path, state, legacy
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("Knowledge graph migration skipped a file", path=str(path), error_type=type(exc).__name__)
+
+
+def _migration_scopes(config: Config, runtime_paths: RuntimePaths) -> dict[str, GraphScope]:
+    scopes = {}
+    for agent in config.agents:
+        try:
+            instances = agent_instances(config, runtime_paths, [agent])
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("Knowledge graph migration could not list agent instances", agent=agent, error=str(exc))
+            continue
+        for name, requester in instances:
+            try:
+                scope = graph_scope_for_instance(name, requester, config, runtime_paths)
+                scopes[scope.graph_name] = scope
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.warning("Knowledge graph migration skipped an agent scope", agent=name, error=str(exc))
+    return scopes
+
+
+def _migration_storage(scope: GraphScope, config: Config, runtime_paths: RuntimePaths) -> ConversationStore | None:
+    try:
+        path = agent_session_database_path(scope.agent_name, config, runtime_paths, scope.execution_identity)
+        if (storage := open_prepared_conversation_store(path)) is not None:
+            return storage
+        logger.warning("Knowledge graph migration could not find the session database", graph=scope.graph_name)
+    except (OSError, TypeError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        logger.warning(
+            "Knowledge graph migration could not read the session database",
+            graph=scope.graph_name,
+            error=str(exc),
+        )
+    return None
+
+
+def _convert_graph_progress(
+    path: Path,
+    legacy: dict[str, _LegacySession],
+    storage: ConversationStore | None,
+    new_session_state: Callable[[], _SessionState],
+    translate_markers: _MarkerTranslator,
+) -> dict[str, dict[str, Any]]:
+    changed = {}
+    for session_id, candidate in legacy.items():
+        entry, markers, old_marker = candidate
+        if old_marker:
+            if storage is None:
+                continue
+            try:
+                current = translate_markers(markers, matrix_turns(storage, session_id))
+            except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+                logger.warning(
+                    "Knowledge graph migration skipped a session",
+                    path=str(path),
+                    error_type=type(exc).__name__,
+                )
+                continue
+            if current is None:
+                logger.warning("Knowledge graph migration skipped a session with mixed marker formats", path=str(path))
+                continue
+            markers = current
+        changed[session_id] = {**{k: entry.get(k, v) for k, v in new_session_state().items()}, "markers": markers}
+    return changed
 
 
 # LEGACY_COMPAT: Knowledge-graph ingestion progress kept as run keys.

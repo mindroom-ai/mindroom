@@ -13,6 +13,8 @@ Always back up configuration and persistent storage before replacing the running
 MindRoom migrates storage automatically when it starts. There is no migration command to run and nothing to click.
 When a future release declares a higher supported upgrade floor, it will direct older deployments to the designated bridge release. Start MindRoom once on that bridge release and let startup finish before upgrading further. Follow the same hop when restoring a backup from before the floor.
 
+The bridge moves legacy Spotify tokens out of the `spotify` credential document and into the OAuth database, leaving tool settings in place. If you roll back to a release that reads tokens from that document, the Spotify connection will need to be re-established there unless you restore its pre-bridge credentials backup.
+
 ## Upgrading to the top-level `judgments` registry
 
 Inline `judgment:` backend blocks on `router`, `participation`, `mid_turn`, `cold_cache`, `contacts`, and reactive trigger triage are removed with no compatibility shim.
@@ -79,7 +81,7 @@ That start also checks again every copy a `Left` warning named, so first remove 
 
 ## Upgrading to progress kept in conversation order
 
-This upgrade needs no action: conversation databases convert at the first start without a backup, and memory auto-flush, knowledge-graph ingestion, and the `exploration` automation convert their progress when they next read each conversation.
+This upgrade needs no action: conversation databases convert at the first start without a backup. Memory auto-flush and knowledge-graph ingestion then convert progress at startup, leaving history-dependent cursors untouched if their conversation database is missing or not ready. The `exploration` automation still converts its progress on its next check.
 
 ### Going back from progress kept in conversation order
 

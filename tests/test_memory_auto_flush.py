@@ -1528,7 +1528,7 @@ async def test_startup_migrates_flush_progress_for_all_locatable_agents(tmp_path
     assert migrated["agents/general"][session]["seq"] == 1
     assert migrated["agents/general"]["unstarted"] == unstarted
     assert migrated["agents/empty"][session] == {**unstarted, "seq": 7, "updated_at": 0}
-    assert migrated["agents/absent"][session]["seq"] == 0
+    assert migrated["agents/absent"][session]["seq"] is None
     assert migrated["agents/broken"][session] == migrated["private_instances/unknown/agent"][session] == legacy
     assert not any(path.exists() for path in queues)
     assert sorted(p.stem for p in tmp_path.rglob("*.db")) == ["broken", "general", "removed"]
@@ -1555,7 +1555,7 @@ async def test_startup_never_guesses_a_removed_agents_custom_session_path(tmp_pa
     config = Config(agents={"general": AgentConfig(display_name="General")})
     current = {"scopes": {"agents/general": {"current": {"seq": None}}}}
     progress.write_text(json.dumps(current), encoding="utf-8")
-    with patch.object(auto_flush, "agent_session_database_path", side_effect=AssertionError("looked up a clean scope")):
+    with patch.object(auto_flush, "_flush_scopes", side_effect=AssertionError("looked up a clean scope")):
         assert await auto_flush.migrate_legacy_auto_flush_state(paths, config) == 0
     assert json.loads(progress.read_bytes()) == current
     assert not (tmp_path / "external-sessions").exists()

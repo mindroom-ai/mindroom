@@ -20,7 +20,7 @@ from mindroom.config.models import ModelConfig
 from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, resolve_runtime_paths
 from mindroom.contacts.store import update_contacts
 from mindroom.history import session_runs
-from mindroom.knowledge_graph import ingestion
+from mindroom.knowledge_graph import ingestion, legacy_ingestion
 from mindroom.knowledge_graph.episodes import RUN_DONE
 from mindroom.knowledge_graph.ingestion import KnowledgeGraphIngestionWorker, wake_knowledge_graph_ingestion
 from mindroom.knowledge_graph.scope import graph_scope
@@ -1639,10 +1639,14 @@ async def test_tightening_allow_ai_tags_between_episodes_aborts_superseded_pass(
 @pytest.mark.asyncio
 async def test_startup_converges_disabled_graph_progress_but_leaves_unresolvable_files(tmp_path: Path) -> None:
     """Translate a real log cursor without ingesting anything, and leave unrelated files alone."""
-    config, paths = _config(), _paths(tmp_path)
+    config, paths = _config(), _paths(tmp_path / "data")
     config.agents["mind"].knowledge_graph = False
+    config.agents["unrelated"] = AgentConfig(display_name="Unrelated", knowledge_graph=False)
     session = "!room:x:$startup"
     _seed(config, paths, session, ["A", "B"])
+    (paths.storage_root / "agents" / "unrelated").symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ValueError, match="subpath"):
+        graph_scope("unrelated", config, paths, None)
     _save_released_state(config, paths, session, {"conversation": [T0, "A", RUN_DONE]})
     path = _state_path(config, paths)
     state = _state(config, paths)
@@ -1681,7 +1685,12 @@ async def test_startup_converges_disabled_graph_progress_but_leaves_unresolvable
     assert broken.read_bytes() == b"[]"
     del migrated["malformed"]
     path.write_text(json.dumps({"sessions": migrated}), encoding="utf-8")
+    orphan.unlink()
     before = path.stat().st_mtime_ns
-    with patch.object(ingestion, "create_session_storage", side_effect=AssertionError("opened a clean graph")):
+    with patch.object(
+        legacy_ingestion,
+        "agent_instances",
+        side_effect=AssertionError("resolved scopes for clean files"),
+    ):
         assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 0
     assert path.stat().st_mtime_ns == before

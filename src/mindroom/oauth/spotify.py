@@ -6,7 +6,12 @@ import sqlite3
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.credentials.manager import get_runtime_credentials_manager, primary_runtime_credential_document_path
+from mindroom.constants import AGENT_NAME_PATTERN
+from mindroom.credentials.manager import (
+    get_runtime_credentials_manager,
+    primary_runtime_credential_document_path,
+    verifiable_primary_runtime_agent_scopes,
+)
 from mindroom.logging_config import get_logger
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
 from mindroom.oauth.credential_store import oauth_credential_transaction
@@ -17,6 +22,7 @@ from mindroom.tool_system.worker_routing import resolve_worker_target
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
 __all__ = ["SPOTIFY_SCOPES", "migrate_legacy_spotify_credentials", "spotify_oauth_provider"]
@@ -54,21 +60,16 @@ def spotify_oauth_provider() -> OAuthProvider:
     )
 
 
-def _legacy_agent_scopes(root: Path) -> list[str]:
-    agents = root / "agents"
-    if agents.is_symlink() or not agents.is_dir():
-        return []
-    return [path.name for path in sorted(agents.iterdir()) if path.is_dir(follow_symlinks=False)]
-
-
-def _legacy_scopes(root: Path) -> list[str | None]:
-    scopes: list[str | None] = [None]
+def _legacy_scopes(root: Path, config: Config) -> list[str | None]:
+    names = set(config.agents)
     try:
-        scopes.extend(_legacy_agent_scopes(root))
-    except OSError as exc:
+        names.update(
+            name for name in verifiable_primary_runtime_agent_scopes(root) if AGENT_NAME_PATTERN.fullmatch(name)
+        )
+    except (OSError, RuntimeError) as exc:
         logger.warning("Could not discover legacy Spotify credential scopes", error_type=type(exc).__name__)
     found = []
-    for name in scopes:
+    for name in (None, *sorted(names)):
         try:
             path = primary_runtime_credential_document_path(root, "spotify", agent_name=name)
             if path.is_file(follow_symlinks=False) and path.resolve() == path:
@@ -78,9 +79,9 @@ def _legacy_scopes(root: Path) -> list[str | None]:
     return found
 
 
-async def migrate_legacy_spotify_credentials(runtime_paths: RuntimePaths) -> int:
+async def migrate_legacy_spotify_credentials(runtime_paths: RuntimePaths, config: Config) -> int:
     """Adopt or clear old Spotify tokens in the scopes the dashboard could write; return scopes converged."""
-    scopes = await run_blocking_until_complete(_legacy_scopes, runtime_paths.storage_root)
+    scopes = await run_blocking_until_complete(_legacy_scopes, runtime_paths.storage_root, config)
     migrated = 0
     for name in scopes:
         try:

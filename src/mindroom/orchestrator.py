@@ -80,6 +80,7 @@ from mindroom.mcp.toolkit import bind_mcp_server_manager
 from mindroom.memory import MemoryAutoFlushService
 from mindroom.memory.auto_flush import migrate_legacy_auto_flush_state
 from mindroom.memory.legacy_team_memory import migrate_team_memory
+from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
 from mindroom.plugin_lifecycle import PluginLifespans
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.response_activity import ActiveResponseIdentity
@@ -2263,6 +2264,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
             # Before the API serves and before the homeserver answers, so the dashboard has this one load meanwhile.
             startup_config = await load_startup_config(runtime_paths, api_enabled=api)
             await migrate_team_memory(runtime_paths, startup_config)
+            await migrate_legacy_spotify_credentials(runtime_paths, startup_config)
             await migrate_legacy_auto_flush_state(runtime_paths, startup_config)
             await migrate_legacy_knowledge_graph_ingestion_state(runtime_paths, startup_config)
 

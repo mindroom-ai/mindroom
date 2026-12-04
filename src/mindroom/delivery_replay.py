@@ -426,7 +426,7 @@ def _normalize_events(raw_events: Mapping[object, object]) -> dict[str, _Seriali
         record_mapping = cast("Mapping[object, object]", record)
         state = record_mapping.get("state")
         expires_at = record_mapping.get("expires_at")
-        if state not in {"in_progress", "delivered"} or not _is_json_int(expires_at):
+        if not isinstance(state, str) or state not in {"in_progress", "delivered"} or not _is_json_int(expires_at):
             raise _invalid_store_structure()
         events[event_id] = {
             "state": cast("Literal['in_progress', 'delivered']", state),

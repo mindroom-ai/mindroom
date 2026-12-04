@@ -51,7 +51,7 @@ def session_storage_preflight(
     db_dir = db_file.parent
     session_table = names.sessions
     with _recovery_lock(state_root, timeout_seconds=timeout_seconds):
-        if existing_session_database(db_file):
+        if _existing_session_database(db_file):
             try:
                 columns = _session_columns(db_file, session_table, timeout_seconds=timeout_seconds, mode="ro")
             except sqlite3.OperationalError as error:
@@ -84,7 +84,7 @@ def _recovery_lock(state_root: Path, *, timeout_seconds: float) -> Iterator[None
         os.close(descriptor)
 
 
-def existing_session_database(db_file: Path) -> bool:
+def _existing_session_database(db_file: Path) -> bool:
     """Distinguish an absent database from one that is unsafe to open, without opening it."""
     try:
         directory_mode = db_file.parent.lstat().st_mode
