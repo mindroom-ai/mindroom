@@ -40,6 +40,7 @@ from mindroom.reply_presentation import (
     AGENT_PLACEHOLDER,
     NoteKind,
     Presentation,
+    ProgressPermission,
     Segment,
     after_restart,
     continued_by,
@@ -52,14 +53,12 @@ from mindroom.reply_presentation import (
 )
 from mindroom.response_sources import ResponseSources
 from mindroom.stop import SpanRegistry
-from mindroom.streaming import ProgressPermission, UnfinishedStreamedReply
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.events import (
     DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
     ToolTraceEntry,
     deserialize_tool_trace,
     format_tool_combined,
-    remap_visible_tool_marker_indices,
     serialize_tool_trace,
 )
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
@@ -86,8 +85,6 @@ class SpanHandle:
     reply: rl.Reply
     # What earlier spans left above this span's answer.
     base: Presentation
-    # What a stopped attempt showed, for the streamer to continue below.
-    resumed: UnfinishedStreamedReply | None = None
     # The span's last direct progress edit that Matrix accepted and no durable
     # write has recorded yet.
     unconfirmed_progress: rl.ProgressConfirmation | None = None
@@ -154,36 +151,9 @@ class SpanHandle:
             # A durable write recorded the last progress edit's confirmation.
             self.unconfirmed_progress = None
 
-    def _answer_segment(
-        self,
-        text: str,
-        tool_trace: tuple[ToolTraceEntry, ...],
-        *,
-        team_state: Mapping[str, object] | None = None,
-    ) -> Segment:
-        """Return this span's answer as one segment, its markers counted from one.
-
-        A stream that continues a stopped attempt starts with what that attempt showed; a whole answer is the span's own.
-        """
-        resumed = self.resumed
-        own_text = text
-        own_trace = tool_trace
-        if resumed is not None and text.startswith(resumed.resumed_text):
-            own_text = text.removeprefix(resumed.resumed_text)
-            resumed_count = len(resumed.tool_trace)
-            own_trace = tool_trace[resumed_count:]
-            if resumed_count and own_trace:
-                own_text = remap_visible_tool_marker_indices(
-                    own_text,
-                    {index + resumed_count: index for index in range(1, len(own_trace) + 1)},
-                )
-        return Segment(
-            kind="answer",
-            text=own_text,
-            span_id=self.span.span_id,
-            tool_trace=own_trace,
-            team_state=team_state,
-        )
+    def stopped_work(self) -> Segment | None:
+        """Return the visible stopped work a replay continues below."""
+        return self.base.segments[0] if self.span.kind is rl.SpanKind.REPLAY and self.base.segments else None
 
     def presentation(
         self,
@@ -194,14 +164,14 @@ class SpanHandle:
         trailing_note: Segment | None = None,
     ) -> Presentation:
         """Return the whole reply as it would show with this span's answer so far."""
-        answer = self._answer_segment(text, tool_trace, team_state=team_state)
-        presentation = with_answer(self.base, answer) if answer.text.strip() or answer.tool_trace else self.base
+        answer = Segment(kind="answer", text=text, span_id=self.span_id, tool_trace=tool_trace, team_state=team_state)
+        presentation = with_answer(self.base, answer)
+        return self.with_live_ai_run(replace(presentation, trailing_note=trailing_note))
+
+    def with_live_ai_run(self, presentation: Presentation) -> Presentation:
+        """Overlay the active span's run metadata, or keep what's already shown."""
         ai_run = self.ai_run_progress.payload(fallback_model=self.reply_model)
-        return replace(
-            presentation,
-            trailing_note=trailing_note,
-            ai_run=ai_run if ai_run is not None else presentation.ai_run,
-        )
+        return replace(presentation, ai_run=ai_run) if ai_run is not None else presentation
 
 
 @dataclass
@@ -815,31 +785,14 @@ def _handle_for(
     empty = empty.with_turn_restrictions(canonical.turn_restrictions, shown.turn_restrictions)
     if span.kind in {rl.SpanKind.TURN, rl.SpanKind.REGENERATION}:
         # A first answer starts empty; a regeneration replaces the answer with a fresh body.
-        return SpanHandle(runtime=runtime, span=span, reply=reply, base=replace(empty, segments=()))
+        return SpanHandle(runtime=runtime, span=span, reply=reply, base=empty)
     if span.kind is rl.SpanKind.APPROVAL_RESUME:
         base = continued_by(canonical, span.span_id).with_turn_restrictions(empty.turn_restrictions)
         return SpanHandle(runtime=runtime, span=span, reply=reply, base=base)
     # A replay continues below what the stopped attempt may have shown: its work, then the restart note.
     restarted = after_restart(shown, config_change=config_change)
-    work = restarted.segments[0] if restarted.segments else None
-    base = restarted if work is not None else replace(empty, segments=())
-    resumed = (
-        None
-        if work is None
-        else UnfinishedStreamedReply(work.text, work.tool_trace, restart_note=restarted.segments[-1].text)
-    )
-    return SpanHandle(
-        runtime=runtime,
-        span=span,
-        reply=reply,
-        base=replace(
-            base,
-            placeholder=empty.placeholder,
-            show_tool_calls=empty.show_tool_calls,
-            turn_restrictions=empty.turn_restrictions,
-        ),
-        resumed=resumed,
-    )
+    base = replace(empty, segments=restarted.segments, ai_run=restarted.ai_run)
+    return SpanHandle(runtime=runtime, span=span, reply=reply, base=base)
 
 
 # ---------------------------------------------------------------------------

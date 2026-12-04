@@ -8,7 +8,6 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from enum import Enum
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Protocol
 
@@ -31,7 +30,6 @@ from mindroom.constants import (
 )
 from mindroom.error_handling import describe_reply_error, model_error_labels
 from mindroom.final_delivery import StreamTransportOutcome
-from mindroom.legacy_streaming import has_legacy_terminal_suffix, strip_legacy_terminal_suffixes
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LiveDocs, recover_job_handle
 from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import homeserver_relays_live_frames
@@ -52,6 +50,24 @@ from mindroom.orchestration.runtime import (
     log_cancelled_response,
     request_task_cancel,
 )
+from mindroom.reply_presentation import (
+    CANCELLED_RESPONSE_NOTE,
+    CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
+    INTERRUPTED_RESPONSE_NOTE,
+    PROGRESS_PLACEHOLDER,
+    RESTART_INTERRUPTED_RESPONSE_NOTE,
+    STREAM_ERROR_RESPONSE_NOTE,
+    TEAM_PROGRESS_PLACEHOLDER,
+    Presentation,
+    ProgressPermission,
+    Segment,
+    build_restart_interrupted_body,
+    clean_partial_reply_text,
+    format_stream_error_note,
+    is_interrupted_partial_reply,
+    render_body,
+    with_answer,
+)
 from mindroom.streaming_warmup import RenderedWarmupLine, WorkerWarmupState
 from mindroom.timing import emit_timing_event
 from mindroom.tool_system.context_bound_streams import closing_async_stream
@@ -61,7 +77,6 @@ from mindroom.tool_system.events import (
     StructuredStreamChunk,
     append_stream_text,
     complete_pending_tool_block,
-    remap_visible_tool_marker_indices,
     serialize_tool_trace_entry,
     strip_visible_tool_markers,
     tool_markers_match_trace,
@@ -98,10 +113,10 @@ __all__ = [
     "FinalTextTransform",
     "PausePresentationError",
     "ProgressDelivered",
-    "ProgressEditPublisher",
     "ProgressPermission",
     "ProgressPublisher",
     "ProgressState",
+    "ProgressStream",
     "ProgressWriteAhead",
     "ReplacementStreamingResponse",
     "StreamInputChunk",
@@ -111,10 +126,8 @@ __all__ = [
     "StreamingResponse",
     "TerminalEdit",
     "TerminalSend",
-    "UnfinishedStreamedReply",
     "build_restart_interrupted_body",
     "clean_partial_reply_text",
-    "copy_changed_tool_trace",
     "current_task_is_process_shutdown",
     "format_stream_error_note",
     "interactive_response_for_visible_body",
@@ -125,17 +138,18 @@ __all__ = [
     "strip_matching_visible_tool_markers",
 ]
 
-_PROGRESS_PLACEHOLDER = "Thinking..."
-TEAM_PROGRESS_PLACEHOLDER = "🤝 Team Response: Thinking..."
+_PROGRESS_PLACEHOLDER = PROGRESS_PLACEHOLDER
+_INTERRUPTED_RESPONSE_NOTE = INTERRUPTED_RESPONSE_NOTE
+_STREAM_ERROR_RESPONSE_NOTE = STREAM_ERROR_RESPONSE_NOTE
 _IN_PROGRESS_STREAM_STATUSES = frozenset({STREAM_STATUS_PENDING, STREAM_STATUS_STREAMING})
 
 
 @dataclass(frozen=True, slots=True)
 class StreamingPresentation:
-    """Ordered response state known to have reached Matrix before suspension."""
+    """The suspending span's ordered answer and, for a stream, its acknowledged whole reply body."""
 
     response_text: str
-    rendered_response_text: str | None = None
+    acknowledged_body: str | None = None
     tool_trace: tuple[ToolTraceEntry, ...] = ()
     state: dict[str, object] | None = None
 
@@ -151,14 +165,6 @@ class StreamingLifecycleSuspensionError(Exception):
         """Attach the last transport-committed presentation before handoff."""
         self.presentation = presentation
 
-
-PROGRESS_PLACEHOLDER = _PROGRESS_PLACEHOLDER
-CANCELLED_RESPONSE_NOTE = "**[Response cancelled by user]**"
-INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted]**"
-_INTERRUPTED_RESPONSE_NOTE = INTERRUPTED_RESPONSE_NOTE
-RESTART_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted by service restart]**"
-CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted: agent restarted to apply a config change]**"
-_STREAM_ERROR_RESPONSE_NOTE = "**[Response interrupted by an error"
 
 StreamInputChunk = (
     str
@@ -213,93 +219,11 @@ def _complete_capture_completions(capture_completions: tuple[asyncio.Future[None
             capture_completion.set_result(None)
 
 
-def format_stream_error_note(error: Exception | str) -> str:
-    """Return a concise user-facing note for stream-time exceptions."""
-    normalized_error = " ".join(str(error).split())
-    if not normalized_error:
-        return f"{_STREAM_ERROR_RESPONSE_NOTE}. Please retry.]**"
-    if len(normalized_error) > 220:
-        normalized_error = f"{normalized_error[:219]}…"
-    return f"{_STREAM_ERROR_RESPONSE_NOTE}: {normalized_error}]**"
-
-
-# The notes that end a reply a Stop, a restart, or an interruption cut short, in the order their stripping checks them.
-_PARTIAL_REPLY_NOTES = (
-    CANCELLED_RESPONSE_NOTE,
-    _INTERRUPTED_RESPONSE_NOTE,
-    RESTART_INTERRUPTED_RESPONSE_NOTE,
-    CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
-)
-
-
-def is_interrupted_partial_reply(text: object) -> bool:
-    """Return True when text carries a terminal interrupted partial-reply marker."""
-    if not isinstance(text, str):
-        return False
-    trimmed_text = text.rstrip()
-    return (
-        has_legacy_terminal_suffix(trimmed_text)
-        or trimmed_text.endswith(_PARTIAL_REPLY_NOTES)
-        or (_STREAM_ERROR_RESPONSE_NOTE in trimmed_text)
-    )
-
-
-def clean_partial_reply_text(text: str) -> str:
-    """Strip partial-reply status notes from persisted text."""
-    cleaned = strip_legacy_terminal_suffixes(text.rstrip())
-
-    while True:
-        matched = next((marker for marker in _PARTIAL_REPLY_NOTES if cleaned.endswith(marker)), None)
-        if matched is None:
-            break
-        cleaned = cleaned[: -len(matched)].rstrip()
-
-    if _STREAM_ERROR_RESPONSE_NOTE in cleaned:
-        cleaned = cleaned.split(_STREAM_ERROR_RESPONSE_NOTE, 1)[0].rstrip()
-
-    if cleaned in {_PROGRESS_PLACEHOLDER, TEAM_PROGRESS_PLACEHOLDER} or not any(char.isalnum() for char in cleaned):
-        return ""
-    return cleaned
-
-
-def build_restart_interrupted_body(text: str, note: str = RESTART_INTERRUPTED_RESPONSE_NOTE) -> str:
-    """Return restart-note text for a stale in-progress message body."""
-    stripped_text = text.rstrip()
-    if not stripped_text or stripped_text == _PROGRESS_PLACEHOLDER:
-        return note
-    if stripped_text.endswith(note):
-        return stripped_text
-    return f"{stripped_text}\n\n{note}"
-
-
-@dataclass(frozen=True)
-class UnfinishedStreamedReply:
-    """What one reply showed when the process streaming it stopped before finishing it."""
-
-    # The visible text as the user saw it, tool markers included.
-    visible_text: str
-    tool_trace: tuple[ToolTraceEntry, ...]
-    # The note below it, which names why the attempt stopped.
-    restart_note: str = RESTART_INTERRUPTED_RESPONSE_NOTE
-
-    @property
-    def partial_text(self) -> str:
-        """Return the prose alone, without the display-only tool markers."""
-        return strip_visible_tool_markers(self.visible_text).strip()
-
-    @property
-    def resumed_text(self) -> str:
-        """Return the text a continuation streams below: what was shown, then the restart note."""
-        return f"{build_restart_interrupted_body(self.visible_text, self.restart_note)}\n\n"
-
-
 @dataclass(frozen=True)
 class _CommittedDeliveryState:
     """The frozen stream state one delivery attempt carries; once that delivery lands, it is what reached Matrix."""
 
-    accumulated_text: str
-    tool_trace: list[ToolTraceEntry]
-    presentation_state: dict[str, object] | None
+    span: Segment
     placeholder_progress_sent: bool
     rendered_body: str
     visible_body_state: Literal["placeholder_only", "visible_body"]
@@ -344,7 +268,7 @@ def _tool_entry_live_started_at(entry: ToolTraceEntry) -> float | None:
     return entry.started_at if entry.type == "tool_call_started" else None
 
 
-def copy_changed_tool_trace(
+def _copy_changed_tool_trace(
     existing: Sequence[ToolTraceEntry],
     incoming: Sequence[ToolTraceEntry],
 ) -> list[ToolTraceEntry]:
@@ -369,6 +293,7 @@ class _LiveStateKey:
     activity_key: tuple[int, bool]
     compactions_key: tuple[ReplyCompactions | None, int]
     tools_key: tuple[bool, int, int, int]
+    includes_answer: bool
     pending_mid_turn: tuple[dict[str, str], ...]
 
 
@@ -405,13 +330,13 @@ class _PreparedStreamingDelivery:
 
     content: dict[str, Any]
     display_text: str
+    presentation: Presentation
+    visible_trace: tuple[ToolTraceEntry, ...]
     committed_state: _CommittedDeliveryState
     had_warmup_suffix: bool
     # The stream's pending-character count when this delivery's state was captured.
     chars_since_last_update: int
-    # The text before the final transform reshaped it, when it did.
-    untransformed_text: str | None = None
-    progress_provenance: object | None = None
+    transformed_text: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -420,15 +345,15 @@ class _StreamingDeliverySnapshot:
 
     config: Config
     runtime_paths: RuntimePaths
-    accumulated_text: str
+    span: Segment
+    presentation: Presentation
+    body: str
+    visible_trace: tuple[ToolTraceEntry, ...]
     event_id: str | None
     effective_thread_id: str | None
     reply_to_event_id: str | None
     latest_thread_event_id: str | None
     room_mode: bool
-    show_tool_calls: bool
-    tool_trace: tuple[ToolTraceEntry, ...]
-    presentation_state: dict[str, object] | None
     extra_content: Mapping[str, Any] | None
     warmup_suffix_lines: tuple[RenderedWarmupLine, ...]
     stream_status: str
@@ -437,22 +362,17 @@ class _StreamingDeliverySnapshot:
     markdown_renderer: Callable[[str], str]
     allowed_entity_names: frozenset[str] | None
     chars_since_last_update: int
-    untransformed_text: str | None = None
+    transformed_text: str | None = None
     suppress_push: bool = False
     tool_trace_version: int = 0
     ai_run_version: tuple[int, str | None] | None = None
-    progress_provenance: object | None = None
 
 
 def _progress_state(prepared: _PreparedStreamingDelivery) -> ProgressState:
-    committed = prepared.committed_state
     return ProgressState(
-        text=committed.accumulated_text,
-        tool_trace=tuple(committed.tool_trace),
-        presentation_state=deepcopy(committed.presentation_state),
-        placeholder_only=committed.visible_body_state == "placeholder_only",
-        untransformed_text=prepared.untransformed_text,
-        provenance=prepared.progress_provenance,
+        presentation=prepared.presentation,
+        placeholder_only=prepared.committed_state.visible_body_state == "placeholder_only",
+        transformed_text=prepared.transformed_text,
     )
 
 
@@ -460,6 +380,7 @@ def _visible_text(
     accumulated_text: str,
     *,
     in_progress: bool,
+    check_cutoff_mention: bool,
 ) -> tuple[str, interactive.InteractiveMetadata | None]:
     """Return the text a reply shows for its accumulated text, and the interactive question it carries.
 
@@ -476,7 +397,7 @@ def _visible_text(
     if in_progress:
         # A cut-off mention can be another valid user ID (@grace:matrix of @grace:matrix.localhost), so it waits.
         last_word = display_text.rsplit(maxsplit=1)[-1] if display_text[-1:].strip() else ""
-        if "@" in last_word:
+        if check_cutoff_mention and "@" in last_word:
             display_text = display_text.removesuffix(last_word).rstrip()
         # An interactive block still arriving is raw JSON; its question renders once the block closes.
         display_text = interactive.hide_unfinished_interactive(display_text) or _PROGRESS_PLACEHOLDER
@@ -492,7 +413,12 @@ def is_error_ai_run(extra_content: Mapping[str, Any] | None) -> bool:
 def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _PreparedStreamingDelivery:
     """Format one outbound payload from immutable stream state."""
     in_progress = snapshot.stream_status in _IN_PROGRESS_STREAM_STATUSES
-    display_text, interactive_metadata = _visible_text(snapshot.accumulated_text, in_progress=in_progress)
+    display_text, interactive_metadata = _visible_text(
+        snapshot.transformed_text or snapshot.body,
+        in_progress=in_progress,
+        # Rendering segments trims text; only a word at the raw span's open end might be cut off.
+        check_cutoff_mention=bool(snapshot.span.text[-1:].strip()),
+    )
 
     latest_for_message = (
         snapshot.latest_thread_event_id if snapshot.event_id is None and not snapshot.room_mode else None
@@ -514,7 +440,6 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
         )
     if snapshot.stream_status == STREAM_STATUS_COMPLETED and snapshot.suppress_push and interactive_metadata is None:
         extra_content[SUPPRESS_PUSH_KEY] = True
-    tool_trace = list(snapshot.tool_trace)
 
     content = format_message_with_mentions(
         config=snapshot.config,
@@ -523,7 +448,7 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
         thread_event_id=snapshot.effective_thread_id if snapshot.event_id is None else None,
         reply_to_event_id=snapshot.reply_to_event_id if snapshot.event_id is None else None,
         latest_thread_event_id=latest_for_message,
-        tool_trace=tool_trace if snapshot.show_tool_calls else None,
+        tool_trace=list(snapshot.visible_trace) or None,
         extra_content=extra_content,
         markdown_renderer=snapshot.markdown_renderer,
         allowed_entity_names=snapshot.allowed_entity_names,
@@ -546,11 +471,11 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
     return _PreparedStreamingDelivery(
         content=content,
         display_text=display_text,
+        presentation=snapshot.presentation,
+        visible_trace=snapshot.visible_trace,
         committed_state=_CommittedDeliveryState(
-            accumulated_text=_normalize_stream_accumulated_text(snapshot.accumulated_text),
-            tool_trace=tool_trace,
-            presentation_state=snapshot.presentation_state,
-            placeholder_progress_sent=not snapshot.accumulated_text.strip(),
+            span=snapshot.span,
+            placeholder_progress_sent=not snapshot.body.strip(),
             rendered_body=canonical_visible_body,
             visible_body_state=(
                 "placeholder_only" if canonical_visible_body == _PROGRESS_PLACEHOLDER else "visible_body"
@@ -561,32 +486,17 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
         ),
         had_warmup_suffix=bool(snapshot.warmup_suffix_lines),
         chars_since_last_update=snapshot.chars_since_last_update,
-        untransformed_text=snapshot.untransformed_text,
-        progress_provenance=snapshot.progress_provenance,
+        transformed_text=snapshot.transformed_text,
     )
 
 
 @dataclass(frozen=True, slots=True)
 class ProgressState:
-    """What one direct progress edit of a reply shows."""
+    """The canonical reply captured for a streaming write, with any final display override."""
 
-    text: str
-    tool_trace: tuple[ToolTraceEntry, ...]
-    presentation_state: dict[str, object] | None
+    presentation: Presentation
     placeholder_only: bool
-    # The whole reply before the final transform reshaped it into ``text``, when it did.
-    untransformed_text: str | None = None
-    provenance: object | None = None
-
-
-class ProgressPermission(Enum):
-    """What a reply's records allow for one direct progress edit."""
-
-    SEND = "send"
-    # An earlier durable write of the reply is unresolved, and a later edit shows this progress; or a Stop is
-    # recorded, and its note is the only write left.
-    DEFER = "defer"
-    REFUSE = "refuse"
+    transformed_text: str | None = None
 
 
 class ProgressWriteAhead(Protocol):
@@ -609,12 +519,16 @@ type FinalTextTransform = Callable[[str], Awaitable[str]]
 type ProgressPublisher = Callable[[StructuredStreamChunk], Awaitable[None]]
 
 
-class ProgressEditPublisher(Protocol):
-    """A transport publisher that can carry an opaque value with its presentation."""
+@dataclass
+class ProgressStream:
+    """Publish span progress and retain its final live watermark after the stream closes."""
 
-    def __call__(self, chunk: StructuredStreamChunk, *, provenance: object | None = None) -> Awaitable[None]:
-        """Publish the presentation and its optional provenance as one unit."""
-        ...
+    _publish: ProgressPublisher
+    live_checkpoint: dict[str, Any] | None = None
+
+    async def __call__(self, chunk: StructuredStreamChunk) -> None:
+        """Publish the span's latest progress."""
+        await self._publish(chunk)
 
 
 @dataclass
@@ -689,11 +603,8 @@ class StreamingResponse:
     # answer and stranding one the homeserver may already hold.
     transport_is_current: Callable[[], Awaitable[bool]] | None = None
     canonical_final_body_candidate: str | None = None
-    # What a stopped attempt at this reply showed, which stays above the
-    # continuation: its text ends in the restart note, and its tool calls keep
-    # the first trace slots so the continuation's markers number after them.
-    resumed_text: str = ""
-    resumed_tool_trace: tuple[ToolTraceEntry, ...] = ()
+    base_presentation: Presentation = field(default_factory=Presentation)
+    span_id: str | None = None
     # The reply's automatic compactions, which every write and frame shows.
     compactions: ReplyCompactions | None = None
     # Reads the active model payload for provisional streaming metadata until settled run metadata arrives.
@@ -712,15 +623,13 @@ class StreamingResponse:
         repr=False,
     )
     _acknowledged_progress: _CommittedDeliveryState | None = field(default=None, init=False, repr=False)
-    _matched_presentation_state: tuple[dict[str, object] | None, dict[str, object] | None] | None = field(
+    _matched_presentation_state: tuple[Mapping[str, object] | None, Mapping[str, object] | None] | None = field(
         default=None,
         init=False,
         repr=False,
     )
     # The last live frame the last landed progress edit covers.
     _committed_live_seq: int = field(default=-1, init=False, repr=False)
-    # The latest publication supersedes the previous one; only a captured edit can still hold it.
-    _progress_provenance: object | None = field(default=None, init=False, repr=False)
     _inflight_nonterminal_capture: asyncio.Future[None] | None = field(default=None, init=False, repr=False)
     _inflight_nonterminal_capture_state: _CommittedDeliveryState | None = field(default=None, init=False, repr=False)
     # The model's reasoning this stream showed, which the terminal update keeps, and how long it was observed.
@@ -761,20 +670,44 @@ class StreamingResponse:
         self.thread_id = self.target.resolved_thread_id
         self.reply_to_event_id = self.target.reply_to_event_id
         self.room_mode = self.target.is_room_mode
-        if self.resumed_text or self.resumed_tool_trace:
-            # The stopped attempt's part is already visible in Matrix, so a failed
-            # edit rolls back to it, and no terminal path treats it as a placeholder.
-            self.accumulated_text = self.resumed_text
-            self.tool_trace = deepcopy(list(self.resumed_tool_trace))
+        if self.base_presentation.segments:
             self._acknowledged_progress = _CommittedDeliveryState(
-                accumulated_text=self.resumed_text,
-                tool_trace=deepcopy(self.tool_trace),
-                presentation_state=None,
+                span=Segment(kind="answer", text="", span_id=self.span_id),
                 placeholder_progress_sent=False,
-                rendered_body=self.resumed_text.rstrip(),
+                rendered_body=render_body(self.base_presentation)[0],
                 visible_body_state="visible_body",
                 interactive_metadata=None,
             )
+
+    def _span_answer(self) -> Segment:
+        return Segment(
+            kind="answer",
+            text=_normalize_stream_accumulated_text(self.accumulated_text),
+            span_id=self.span_id,
+            tool_trace=tuple(self.tool_trace),
+            team_state=self.presentation_state,
+        )
+
+    def _visible_trace(self, presentation: Presentation) -> tuple[ToolTraceEntry, ...]:
+        if not self.show_tool_calls:
+            return ()
+        return tuple(entry for segment in presentation.segments for entry in segment.tool_trace)
+
+    def _body_and_trace(self, presentation: Presentation, span: Segment) -> tuple[str, tuple[ToolTraceEntry, ...]]:
+        body = span.text
+        if self.base_presentation.segments:
+            body = render_body(presentation)[0]
+            # Keep the rendered tool numbering but restore whitespace at the active span's open end.
+            stripped = span.text.rstrip()
+            if (
+                presentation.trailing_note is None
+                and presentation.segments
+                and presentation.segments[-1] is span
+                and stripped
+                and stripped != presentation.placeholder
+            ):
+                body += span.text[len(stripped) :]
+        return body, self._visible_trace(presentation)
 
     def _update(self, new_chunk: str) -> None:
         """Append new chunk to accumulated text."""
@@ -804,13 +737,19 @@ class StreamingResponse:
             self._reasoning_segments[-1]["duration_ms"] = round(elapsed * 1000)
             self._reasoning_segment_started_at = None
 
+    def visible_tool_trace(self) -> tuple[ToolTraceEntry, ...]:
+        """Return the visible tool trace in reply order, including work from earlier spans."""
+        return self._visible_trace(with_answer(self.base_presentation, self._span_answer()))
+
     def visible_tool_count(self) -> int:
         """Return how many tool calls the reply shows so far, where a new reasoning segment or compaction anchors."""
-        return len(self.tool_trace) if self.show_tool_calls else 0
+        return len(self.visible_tool_trace())
 
     def has_progress(self) -> bool:
         """Return whether the reply produced any text or tool call yet, a resumed attempt's included."""
-        return bool(self.accumulated_text or self.tool_trace or self._has_hidden_tool_calls)
+        return bool(
+            self.base_presentation.segments or self.accumulated_text or self.tool_trace or self._has_hidden_tool_calls,
+        )
 
     @property
     def live_active(self) -> bool:
@@ -832,26 +771,21 @@ class StreamingResponse:
         """Record an in-place tool trace mutation."""
         self._tool_trace_version += 1
 
-    def _merge_tool_trace(self, incoming: list[ToolTraceEntry], *, prefix_len: int = 0) -> bool:
-        """Replace entries after ``prefix_len`` with owned copies; return whether durable identity changed."""
-        existing = self.tool_trace if prefix_len == 0 else self.tool_trace[prefix_len:]
+    def replace_tool_trace(self, incoming: list[ToolTraceEntry]) -> bool:
+        """Replace the span's trace with owned entry copies; return whether durable identity changed."""
+        existing = self.tool_trace
         durable_changed = not _tool_traces_match(existing, incoming)
         if not durable_changed and all(
             _tool_entry_live_started_at(a) == _tool_entry_live_started_at(b)
             for a, b in zip(existing, incoming, strict=True)
         ):
             return False
-        merged = copy_changed_tool_trace(existing, incoming)
-        self.tool_trace = merged if prefix_len == 0 else [*self.tool_trace[:prefix_len], *merged]
+        self.tool_trace = _copy_changed_tool_trace(existing, incoming)
         if durable_changed:
             self._tool_trace_version += 1
         else:
             self._tool_progress_version += 1
         return durable_changed
-
-    def replace_tool_trace(self, entries: list[ToolTraceEntry]) -> bool:
-        """Replace the tool trace with owned entry copies; return whether durable trace identity changed."""
-        return self._merge_tool_trace(entries)
 
     def set_tool_progress(self, tool_call_id: str, text: str) -> None:
         """Set one running tool's live progress text if it changed."""
@@ -872,10 +806,8 @@ class StreamingResponse:
         self.tool_progress = dict(incoming)
         self._tool_progress_version += 1
 
-    def _sync_live_tools(self) -> tuple[dict[str, object], ...]:
-        if not self.show_tool_calls:
-            return ()
-        cache, trace, progress_map = self._live_tool_cache, self.tool_trace, self.tool_progress
+    def _sync_live_tools(self, trace: tuple[ToolTraceEntry, ...]) -> tuple[dict[str, object], ...]:
+        cache, progress_map = self._live_tool_cache, self.tool_progress
         del cache[len(trace) :]
         for index, entry in enumerate(trace):
             running = entry.type == "tool_call_started"
@@ -926,35 +858,56 @@ class StreamingResponse:
                 self._tool_progress_version,
                 len(self.tool_trace),
             ),
+            includes_answer=(
+                bool(self.accumulated_text and not self.accumulated_text.isspace())
+                or bool(self.tool_trace)
+                or self.presentation_state is not None
+            ),
             pending_mid_turn=self.pending_mid_turn_callback() if self.pending_mid_turn_callback is not None else (),
         )
         cached = self._live_state_cache
         if cached is not None and cached[0] == key:
             return self.event_id, cached[1]
-        if (
+        reuse_body = (
             cached is not None
             and cached[0].accumulated_text == key.accumulated_text
             and cached[0].allowed_entity_names == key.allowed_entity_names
-        ):
-            md = cached[1].md
+            and cached[0].includes_answer == key.includes_answer
+            and (not self.base_presentation.segments or cached[0].tools_key[-1] == key.tools_key[-1])
+        )
+        reuse_tools = (
+            cached is not None
+            and cached[0].tools_key == key.tools_key
+            and cached[0].includes_answer == key.includes_answer
+        )
+        if reuse_body and reuse_tools and cached is not None:
+            md, tools = cached[1].md, cached[1].tools
         else:
-            display_text, _ = _visible_text(self.accumulated_text, in_progress=True)
-            md = (
-                ""
-                if display_text == _PROGRESS_PLACEHOLDER
-                else visible_markdown(
-                    self.config,
-                    self.runtime_paths,
-                    display_text,
-                    allowed_entity_names=key.allowed_entity_names,
+            span = self._span_answer()
+            body, trace = self._body_and_trace(with_answer(self.base_presentation, span), span)
+            if reuse_body and cached is not None:
+                md = cached[1].md
+            else:
+                display_text, _ = _visible_text(
+                    body,
+                    in_progress=True,
+                    check_cutoff_mention=bool(span.text[-1:].strip()),
                 )
-            )
+                md = (
+                    ""
+                    if display_text == _PROGRESS_PLACEHOLDER
+                    else visible_markdown(
+                        self.config,
+                        self.runtime_paths,
+                        display_text,
+                        allowed_entity_names=key.allowed_entity_names,
+                    )
+                )
+            tools = cached[1].tools if reuse_tools and cached is not None else self._sync_live_tools(trace)
         docs = LiveDocs(
             md=md,
             reasoning=self.reasoning_text,
-            tools=cached[1].tools
-            if cached is not None and cached[0].tools_key == key.tools_key
-            else self._sync_live_tools(),
+            tools=tools,
             status=self._resolve_stream_status(is_final=False),
             activity=(
                 cached[1].activity
@@ -979,11 +932,9 @@ class StreamingResponse:
         return self.event_id, docs
 
     def apply_tool_trace_snapshot(self, incoming: list[ToolTraceEntry]) -> None:
-        """Merge one trace snapshot after the stopped attempt's calls, which keep the first slots."""
-        resumed_count = len(self.resumed_tool_trace)
-        if len(incoming) < len(self.tool_trace) - resumed_count:
-            return
-        self._merge_tool_trace(incoming, prefix_len=resumed_count)
+        """Apply a span-local snapshot that covers all known calls."""
+        if len(incoming) >= len(self.tool_trace):
+            self.replace_tool_trace(incoming)
 
     def _append_incremental_text(self, new_chunk: str, *, marker: bool = False) -> None:
         """Append additive streaming text regardless of snapshot replacement mode; a tool ``marker`` is a paragraph."""
@@ -1075,9 +1026,9 @@ class StreamingResponse:
     def _live_state_matches(self, captured: _CommittedDeliveryState) -> bool:
         """Return whether the live text, tool trace, and presentation still equal one captured state."""
         return (
-            _normalize_stream_accumulated_text(self.accumulated_text) == captured.accumulated_text
-            and _tool_traces_match(self.tool_trace, captured.tool_trace)
-            and self.presentation_state == captured.presentation_state
+            _normalize_stream_accumulated_text(self.accumulated_text) == captured.span.text
+            and _tool_traces_match(self.tool_trace, captured.span.tool_trace)
+            and self.presentation_state == captured.span.team_state
         )
 
     def matching_inflight_nonterminal_capture(self) -> asyncio.Future[None] | None:
@@ -1138,15 +1089,6 @@ class StreamingResponse:
                 capture_completions=capture_completions,
             )
 
-    def _place_final_only_continuation(self, canonical_final_body_candidate: str | None) -> None:
-        """Put a continuation that arrived only as its final event below the stopped attempt it resumes."""
-        if (
-            canonical_final_body_candidate is not None
-            and self.resumed_text
-            and not self.accumulated_text.removeprefix(self.resumed_text).strip()
-        ):
-            self.accumulated_text = self.resumed_text + canonical_final_body_candidate
-
     async def finalize(self, client: nio.AsyncClient) -> StreamTransportOutcome:
         """Send a finished stream's terminal update and return immutable transport facts.
 
@@ -1173,7 +1115,12 @@ class StreamingResponse:
         has_placeholder = (
             self.event_id is not None and self.placeholder_progress_sent and not self.accumulated_text.strip()
         )
-        self._place_final_only_continuation(self.canonical_final_body_candidate)
+        if (
+            canonical_final_body_candidate is not None
+            and self.base_presentation.segments
+            and not self.accumulated_text.strip()
+        ):
+            self.accumulated_text = canonical_final_body_candidate
         ack = self._acknowledged_progress
         if (
             not self.accumulated_text.strip()
@@ -1181,7 +1128,7 @@ class StreamingResponse:
             and (ack is None or ack.visible_body_state != "visible_body")
         ):
             return self._committed_outcome(canonical_final_body_candidate)
-        if not self.accumulated_text.strip() and not has_placeholder:
+        if not self.accumulated_text.strip() and not self.base_presentation.segments and not has_placeholder:
             # Nothing to send: no text arrived and no placeholder waits for an ending.
             return StreamTransportOutcome(
                 last_physical_stream_event_id=self.event_id,
@@ -1340,7 +1287,7 @@ class StreamingResponse:
             self._warmup_state.note_nonterminal_delivery(
                 had_warmup_suffix=prepared_delivery.had_warmup_suffix,
             )
-            self._mark_delivery_committed(prepared_delivery.committed_state)
+            self._mark_delivery_committed(prepared_delivery)
             self._committed_live_seq = prepared_delivery.content.get(LIVE_CHECKPOINT_KEY, {}).get("seq", -1)
             self._mark_nonterminal_delivery(prepared_delivery, boundary_refresh=boundary_refresh)
         else:
@@ -1412,22 +1359,30 @@ class StreamingResponse:
     ) -> _StreamingDeliverySnapshot | None:
         """Freeze all mutable stream state needed for one formatting pass."""
         warmup_suffix_lines = self._warmup_state.render_lines(show_tool_calls=self.show_tool_calls)
-        if not self.accumulated_text.strip() and not allow_empty_progress and not warmup_suffix_lines:
+        if (
+            not self.base_presentation.segments
+            and not self.accumulated_text.strip()
+            and not allow_empty_progress
+            and not warmup_suffix_lines
+        ):
             return None
 
         ai_run_version = self.ai_run_progress.snapshot_version() if self.ai_run_progress is not None else None
+        span = deepcopy(self._span_answer())
+        presentation = with_answer(self.base_presentation, span)
+        body, trace = self._body_and_trace(presentation, span)
         return _StreamingDeliverySnapshot(
             config=self.config,
             runtime_paths=self.runtime_paths,
-            accumulated_text=self.accumulated_text,
+            span=span,
+            presentation=presentation,
+            body=body,
+            visible_trace=trace,
             event_id=self.event_id,
             effective_thread_id=self.target.resolved_thread_id,
             reply_to_event_id=self.target.reply_to_event_id,
             latest_thread_event_id=self.latest_thread_event_id,
             room_mode=self.room_mode,
-            show_tool_calls=self.show_tool_calls,
-            tool_trace=tuple(deepcopy(self.tool_trace)),
-            presentation_state=deepcopy(self.presentation_state),
             extra_content=self._delivery_extra_content(is_final=is_final),
             warmup_suffix_lines=tuple(warmup_suffix_lines),
             stream_status=self._resolve_stream_status(is_final=is_final),
@@ -1438,7 +1393,6 @@ class StreamingResponse:
             chars_since_last_update=self.chars_since_last_update,
             tool_trace_version=self._tool_trace_version,
             ai_run_version=ai_run_version,
-            progress_provenance=self._progress_provenance,
         )
 
     def _active_model_payload(self) -> dict[str, str] | None:
@@ -1571,23 +1525,19 @@ class StreamingResponse:
         )
         if snapshot is None:
             return None
-        if is_final and self.final_text_transform is not None and snapshot.accumulated_text.strip():
+        if is_final and self.final_text_transform is not None and snapshot.body.strip():
             # A transform that fails must not cost the answer. The streamed text
             # is already correct and already visible; shaping it is an
             # improvement, not a precondition, so a failure here degrades to
             # delivering what the stream produced rather than delivering
             # nothing. Cancellation is left alone: that is the turn ending.
             try:
-                transformed = await self.final_text_transform(snapshot.accumulated_text)
+                transformed = await self.final_text_transform(snapshot.body)
             except Exception:
                 logger.exception("final_response_transform_failed_preserving_streamed_text")
             else:
-                if transformed.strip() and transformed != snapshot.accumulated_text:
-                    snapshot = replace(
-                        snapshot,
-                        accumulated_text=transformed,
-                        untransformed_text=snapshot.accumulated_text,
-                    )
+                if transformed.strip() and transformed != snapshot.body:
+                    snapshot = replace(snapshot, transformed_text=transformed)
         if (
             is_final
             and not self._saw_failed_reply
@@ -1598,14 +1548,14 @@ class StreamingResponse:
             snapshot = replace(snapshot, suppress_push=True)
         return await asyncio.to_thread(_prepare_delivery_from_snapshot, snapshot)
 
-    def _mark_delivery_committed(self, committed_state: _CommittedDeliveryState) -> None:
+    def _mark_delivery_committed(self, prepared: _PreparedStreamingDelivery) -> None:
         """Own the last non-terminal progress that actually reached Matrix."""
-        self._acknowledged_progress = replace(committed_state, tool_trace=deepcopy(committed_state.tool_trace))
+        committed_state = prepared.committed_state
+        # Progress callbacks may retain the capture's mutable trace and team state.
+        self._acknowledged_progress = replace(committed_state, span=deepcopy(committed_state.span))
         self.placeholder_progress_sent = committed_state.placeholder_progress_sent
         if self.visible_progress_callback is not None:
-            # Hidden tool calls leave no markers, so the text keeps its marker-shaped lines.
-            public_trace = tuple(committed_state.tool_trace) if self.show_tool_calls else ()
-            self.visible_progress_callback(committed_state.rendered_body, public_trace)
+            self.visible_progress_callback(committed_state.rendered_body, prepared.visible_trace)
 
     def _committed_outcome(
         self,
@@ -1633,9 +1583,9 @@ class StreamingResponse:
     def restore_last_delivered_state(self) -> None:
         """Discard buffered state that never reached Matrix after a delivery failure."""
         ack = self._acknowledged_progress
-        self.accumulated_text = ack.accumulated_text if ack is not None else ""
-        self.tool_trace = deepcopy(ack.tool_trace) if ack is not None else []
-        self.presentation_state = deepcopy(ack.presentation_state) if ack is not None else None
+        self.accumulated_text = ack.span.text if ack is not None else ""
+        self.tool_trace = deepcopy(list(ack.span.tool_trace)) if ack is not None else []
+        self.presentation_state = self._committed_team_state(ack) if ack is not None else None
         self.chars_since_last_update = 0
         self.placeholder_progress_sent = ack.placeholder_progress_sent if ack is not None else False
         self._tool_trace_version += 1
@@ -1658,19 +1608,19 @@ class StreamingResponse:
         ack = self._acknowledged_progress
         if ack is None:
             return bool(self.accumulated_text.strip() or self.tool_trace) or self.presentation_state is not None
-        if self.accumulated_text != ack.accumulated_text and _normalize_stream_accumulated_text(
+        if self.accumulated_text != ack.span.text and _normalize_stream_accumulated_text(
             self.accumulated_text,
-        ) != _normalize_stream_accumulated_text(ack.accumulated_text):
+        ) != _normalize_stream_accumulated_text(ack.span.text):
             return True
-        if self.presentation_state is not ack.presentation_state:
+        if self.presentation_state is not ack.span.team_state:
             matched = self._matched_presentation_state
-            if matched is None or self.presentation_state is not matched[0] or ack.presentation_state is not matched[1]:
-                if self.presentation_state != ack.presentation_state:
+            if matched is None or self.presentation_state is not matched[0] or ack.span.team_state is not matched[1]:
+                if self.presentation_state != ack.span.team_state:
                     return True
-                self._matched_presentation_state = (self.presentation_state, ack.presentation_state)
-        if self._tool_trace_version == ack.tool_trace_version and len(self.tool_trace) == len(ack.tool_trace):
+                self._matched_presentation_state = (self.presentation_state, ack.span.team_state)
+        if self._tool_trace_version == ack.tool_trace_version and len(self.tool_trace) == len(ack.span.tool_trace):
             return False
-        return not _tool_traces_match(self.tool_trace, ack.tool_trace)
+        return not _tool_traces_match(self.tool_trace, ack.span.tool_trace)
 
     async def record_live_presentation(self) -> None:
         """Record what live frames showed past the last progress edit, once a stream that ends early stopped them.
@@ -1707,13 +1657,18 @@ class StreamingResponse:
         ack = self._acknowledged_progress
         if ack is None:
             return StreamingPresentation(response_text="")
-        response_text = ack.accumulated_text.rstrip()
+        response_text = ack.span.text.rstrip()
+        # Keep a placeholder that withheld raw text; an empty one can give way to the approval wait message.
         return StreamingPresentation(
             response_text=response_text,
-            rendered_response_text=ack.rendered_body if response_text else None,
-            tool_trace=tuple(deepcopy(ack.tool_trace)),
-            state=deepcopy(ack.presentation_state),
+            acknowledged_body=ack.rendered_body if ack.visible_body_state == "visible_body" or response_text else None,
+            tool_trace=deepcopy(ack.span.tool_trace),
+            state=self._committed_team_state(ack),
         )
+
+    @staticmethod
+    def _committed_team_state(ack: _CommittedDeliveryState) -> dict[str, object] | None:
+        return deepcopy(dict(ack.span.team_state)) if ack.span.team_state is not None else None
 
     def _resolve_stream_status(self, *, is_final: bool) -> str:
         """Return the content status for the current send or edit: only a stream that finished writes a final one."""
@@ -1880,14 +1835,8 @@ class ReplacementStreamingResponse(StreamingResponse):
     replaces_text: ClassVar[bool] = True
 
     def _update(self, new_chunk: str) -> None:
-        """Replace the text below any stopped attempt's text with new chunk, numbering its tools after that attempt's."""
-        resumed_count = len(self.resumed_tool_trace)
-        if resumed_count:
-            new_chunk = remap_visible_tool_marker_indices(
-                new_chunk,
-                {index: index + resumed_count for index in range(1, len(self.tool_trace) - resumed_count + 1)},
-            )
-        self.accumulated_text = self.resumed_text + new_chunk
+        """Replace this span's text with its latest snapshot."""
+        self.accumulated_text = new_chunk
         self.chars_since_last_update += len(new_chunk)
         self.last_delta_at = time.time()
 
@@ -2603,15 +2552,15 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     interactive_creator_agent: str | None = None,
     interactive_source_event_id: str | None = None,
     allow_new_terminal_message: Callable[[], bool] | None = None,
-    resumed: UnfinishedStreamedReply | None = None,
+    base_presentation: Presentation | None = None,
+    span_id: str | None = None,
     placeholder_ready: Callable[[], Awaitable[bool]] | None = None,
     suppress_final_push: Callable[[], Awaitable[bool]] | None = None,
     resolved_in_turn: Callable[[], bool] | None = None,
 ) -> StreamTransportOutcome:
     """Stream chunks to a Matrix room and return the canonical transport outcome.
 
-    ``resumed`` is what a stopped attempt at ``existing_event_id`` showed; the
-    stream continues below it instead of replacing it. ``placeholder_ready``
+    ``base_presentation`` is what earlier spans left on the reply. ``placeholder_ready``
     resolves ``True`` once a reply that started without a placeholder may show one.
     ``compactions`` records the reply's automatic compactions, which every write and frame of the stream shows.
     """
@@ -2639,8 +2588,8 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
         interactive_creator_agent=interactive_creator_agent,
         interactive_source_event_id=interactive_source_event_id,
         allow_new_terminal_message=allow_new_terminal_message,
-        resumed_text=resumed.resumed_text if resumed is not None else "",
-        resumed_tool_trace=resumed.tool_trace if resumed is not None else (),
+        base_presentation=base_presentation if base_presentation is not None else Presentation(),
+        span_id=span_id,
         compactions=compactions,
         active_model=active_model,
         ai_run_progress=ai_run_progress,
@@ -2743,7 +2692,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
             transport_outcome = await streaming.finalize(client)
         finally:
             if tool_trace_collector is not None:
-                tool_trace_collector[:] = streaming.tool_trace
+                tool_trace_collector[:] = streaming.visible_tool_trace()
             if compactions is not None:
                 compactions.unbind()
 
@@ -2788,7 +2737,9 @@ async def stream_progress_edits(
     visible_progress_callback: Callable[[str, Sequence[ToolTraceEntry]], None] | None = None,
     pending_mid_turn_callback: Callable[[], tuple[dict[str, str], ...]] | None = None,
     transport_is_current: Callable[[], Awaitable[bool]] | None = None,
-) -> AsyncIterator[ProgressEditPublisher]:
+    base_presentation: Presentation | None = None,
+    span_id: str | None = None,
+) -> AsyncIterator[ProgressStream]:
     """Stream progress into one existing reply whose terminal update belongs to the caller.
 
     Each publication is the caller's complete presentation. Appended text is
@@ -2809,6 +2760,8 @@ async def stream_progress_edits(
         config=config,
         runtime_paths=runtime_paths,
         event_id=event_id,
+        base_presentation=base_presentation if base_presentation is not None else Presentation(),
+        span_id=span_id,
         last_update=float("-inf"),
         update_interval=stream_config.update_interval,
         min_update_interval=stream_config.min_update_interval,
@@ -2843,12 +2796,12 @@ async def stream_progress_edits(
         )
         live_task = _start_live_frames(client, streaming, delivery_queue)
 
-        async def publish(chunk: StructuredStreamChunk, *, provenance: object | None = None) -> None:
+        async def publish(chunk: StructuredStreamChunk) -> None:
             nonlocal published
             if delivery_task.done():
                 return
-            if not published or chunk.content or not streaming.accumulated_text:
-                streaming._progress_provenance = provenance
+            if chunk.presentation_state is not None:
+                streaming.presentation_state = deepcopy(chunk.presentation_state)
             if chunk.tool_progress is not None:
                 # Only live frames show it; no write carries it.
                 streaming.replace_tool_progress(chunk.tool_progress)
@@ -2867,9 +2820,10 @@ async def stream_progress_edits(
                 apply_presentation=apply_presentation,
             )
 
+        stream = ProgressStream(publish)
         ended_early = True
         try:
-            yield publish
+            yield stream
             ended_early = False
         finally:
             task_errors = await _stop_progress_tasks(
@@ -2881,6 +2835,7 @@ async def stream_progress_edits(
                 event_id=event_id,
                 room_id=target.room_id,
             )
+            stream.live_checkpoint = streaming.live.checkpoint() if streaming.live is not None else None
             _log_progress_task_errors(task_errors, event_id=event_id, room_id=target.room_id)
             if ended_early:
                 await streaming.record_live_presentation()

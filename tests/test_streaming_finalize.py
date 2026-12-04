@@ -214,14 +214,17 @@ async def test_a_completed_first_event_answer_goes_through_the_durable_sender(tm
     records = FakeReplyRecords(send=AsyncMock(return_value=delivered))
     streaming = _streaming_response(_config(tmp_path), records)
     streaming.event_id = None
-    streaming.accumulated_text = "complete answer"
+    streaming.accumulated_text = "complete answer "
+    transform = AsyncMock(return_value="checked answer")
+    streaming.final_text_transform = transform
 
     outcome = await streaming.finalize(_client())
 
     assert outcome.failed is False
     [answer] = records.writes
     assert (answer.kind, answer.event_id) == ("terminal", None)
-    assert answer.display_text == "complete answer"
+    transform.assert_awaited_once_with("complete answer ")
+    assert answer.display_text == "checked answer"
 
 
 @pytest.mark.asyncio

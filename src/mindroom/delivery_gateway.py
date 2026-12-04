@@ -6,8 +6,7 @@ import asyncio
 import json
 import time
 from collections.abc import Mapping
-from contextlib import asynccontextmanager, suppress
-from copy import deepcopy
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from html import escape as html_escape
@@ -60,6 +59,7 @@ from mindroom.final_delivery import (
     Suppression,
     hook_failure_reason,
 )
+from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
@@ -132,7 +132,6 @@ from mindroom.streaming import (
     ProgressPermission,
     ProgressState,
     StreamingResponse,
-    copy_changed_tool_trace,
     current_task_is_process_shutdown,
     interactive_response_for_visible_body,
     is_error_ai_run,
@@ -164,15 +163,14 @@ if TYPE_CHECKING:
     from mindroom.response_sources import ResponseSources
     from mindroom.streaming import (
         ProgressDelivered,
-        ProgressEditPublisher,
-        ProgressPublisher,
+        ProgressStream,
         ProgressWriteAhead,
         StreamInputChunk,
         TerminalEdit,
         TerminalSend,
     )
     from mindroom.timing import DispatchPipelineTiming
-    from mindroom.tool_system.events import StructuredStreamChunk, ToolTraceEntry
+    from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.turn_restrictions import TurnRestrictions
 
 logger = get_logger(__name__)
@@ -255,26 +253,6 @@ def _reply_body(
         return text, tool_trace
     body, trace = render_body(shown)
     return body, (list(trace) or None) if shown.show_tool_calls else None
-
-
-@asynccontextmanager
-async def _whole_reply_progress(
-    progress: AbstractAsyncContextManager[ProgressEditPublisher],
-    handle: SpanHandle,
-) -> AsyncIterator[ProgressPublisher]:
-    """Publish each span update as a whole reply, with the owned presentation used to render it."""
-    span_trace: list[ToolTraceEntry] = []
-    async with progress as publish:
-
-        async def publish_whole(chunk: StructuredStreamChunk) -> None:
-            nonlocal span_trace
-            # Producers can complete a tool in place or reuse the team's nested document state.
-            span_trace = copy_changed_tool_trace(span_trace, chunk.tool_trace or ())
-            shown = handle.presentation(chunk.content, tuple(span_trace), team_state=deepcopy(chunk.presentation_state))
-            body, trace = render_body(shown)
-            await publish(replace(chunk, content=body, tool_trace=list(trace)), provenance=shown)
-
-        yield publish_whole
 
 
 def _unfinished_stream_outcome(
@@ -500,6 +478,7 @@ class FinalDeliveryRequest:  # noqa: D101
     tool_trace: list[ToolTraceEntry] | None
     extra_content: dict[str, Any] | None
     skip_mentions: bool = False
+    live_checkpoint: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -2032,16 +2011,20 @@ class DeliveryGateway:
             )
         # What the reply shows is what its outcome reports and freezes, earlier spans' work included.
         shown_text, _shown_trace = _reply_body(display_text, draft.tool_trace, reply_write.shown)
-        delivery_result: dict[str, object] | None = None
+        # Recovery after a restart registers an approved run's question from its frozen answer.
         metadata = interactive_response.interactive_metadata
-        if handle.span.kind is rl.SpanKind.APPROVAL_RESUME:
-            # Recovery after a restart registers an approved run's question from its frozen answer.
-            delivery_result = None if metadata is None else {"interactive": metadata.to_metadata()}
+        delivery_result: dict[str, object] | None = (
+            {"interactive": metadata.to_metadata()}
+            if handle.span.kind is rl.SpanKind.APPROVAL_RESUME and metadata is not None
+            else None
+        )
 
         edited_event_id = request.existing_event_id
         if edited_event_id is not None:
             # The answer replaces an earlier visible message, so mark it finished as a streamed final does.
             delivery_extra_content[constants.STREAM_STATUS_KEY] = constants.STREAM_STATUS_COMPLETED
+        if request.live_checkpoint is not None:
+            delivery_extra_content[LIVE_CHECKPOINT_KEY] = dict(request.live_checkpoint)
         _ensure_terminal_ai_run_metadata(
             delivery_extra_content,
             reply_model=handle.reply_model,
@@ -2379,8 +2362,9 @@ class DeliveryGateway:
             placeholder_ready=request.placeholder_ready,
             suppress_final_push=lambda: self._should_suppress_final_push(request.target, request.identity),
             resolved_in_turn=request.resolved_in_turn,
-            # What a stopped attempt at the reply showed; the stream continues below it.
-            resumed=handle.resumed,
+            # The streamer composes this reply base with its span-local answer.
+            base_presentation=handle.base,
+            span_id=handle.span_id,
             initial_send=reply_hooks.initial_send,
             terminal_send=reply_hooks.terminal_send,
             terminal_edit=reply_hooks.terminal_edit,
@@ -2402,14 +2386,7 @@ class DeliveryGateway:
         """
 
         def shown(progress: ProgressState) -> Presentation:
-            if isinstance(whole := progress.provenance, Presentation):
-                ai_run = handle.ai_run_progress.payload(fallback_model=handle.reply_model)
-                return replace(whole, ai_run=ai_run) if ai_run is not None else whole
-            return handle.presentation(
-                progress.text,
-                progress.tool_trace,
-                team_state=progress.presentation_state,
-            )
+            return handle.with_live_ai_run(progress.presentation)
 
         async def deliver(
             write: ReplyWrite,
@@ -2456,20 +2433,18 @@ class DeliveryGateway:
         # showed only its placeholder answered nothing, and the span's end notes that.
 
         def terminal(progress: ProgressState) -> ReplyWrite:
-            if progress.untransformed_text is None:
-                return terminal_write(handle, shown(progress), state=ReplyState.COMPLETED)
-            # The final transform reshaped the whole reply: that is what it
-            # shows from now on, and the span's own answer stays canonical.
-            whole = replace(
-                handle.base,
-                segments=(
-                    Segment(kind="answer", text=progress.text, span_id=handle.span_id, tool_trace=progress.tool_trace),
-                ),
-                trailing_note=None,
-                ai_run=handle.ai_run_progress.payload(fallback_model=handle.reply_model),
+            canonical = shown(progress)
+            if progress.transformed_text is None:
+                return terminal_write(handle, canonical, state=ReplyState.COMPLETED)
+            # The final transform reshaped the whole reply; keep the original segments as its canonical answer.
+            answer = Segment(
+                kind="answer",
+                text=progress.transformed_text,
+                span_id=handle.span_id,
+                tool_trace=render_body(canonical)[1],
             )
-            canonical = shown(replace(progress, text=progress.untransformed_text))
-            return terminal_write(handle, canonical, state=ReplyState.COMPLETED, frozen_display=whole)
+            display = replace(canonical, segments=(answer,), trailing_note=None)
+            return terminal_write(handle, canonical, state=ReplyState.COMPLETED, frozen_display=display)
 
         async def terminal_send(
             client: nio.AsyncClient,
@@ -2526,24 +2501,25 @@ class DeliveryGateway:
         extra_content: dict[str, Any] | None = None,
         visible_progress_callback: Callable[[str, Sequence[ToolTraceEntry]], None] | None = None,
         pending_mid_turn_callback: Callable[[], tuple[dict[str, str], ...]] | None = None,
-    ) -> AbstractAsyncContextManager[ProgressPublisher]:
+    ) -> AbstractAsyncContextManager[ProgressStream]:
         """Stream live progress into an existing reply whose terminal delivery the caller owns.
 
-        Each publication is the span's own answer; once the reply also shows
-        earlier spans' work, such as a resume below a replay's stopped attempt,
-        the stream sends the whole reply so that work stays.
+        Publications contain only the span-local answer. The streamer combines
+        it with the handle's base to render the whole reply.
         """
         handle = current_span()
         assert handle is not None, "progress streams into the reply of the span that runs it"
         handle.base = handle.base.with_turn_restrictions(identity.response_envelope.origin.restrictions)
         provenance = TurnOutput(handle.base.turn_restrictions)
         hooks = self._reply_stream_hooks(handle, target, provenance)
-        progress = stream_progress_edits(
+        return stream_progress_edits(
             self._ready_client(),
             target,
             self.deps.runtime.config,
             self.deps.runtime_paths,
             event_id=event_id,
+            base_presentation=handle.base,
+            span_id=handle.span_id,
             show_tool_calls=show_tool_calls,
             extra_content=dict(extra_content) if extra_content is not None else None,
             provenance=provenance,
@@ -2559,9 +2535,6 @@ class DeliveryGateway:
             progress_write_ahead=hooks.progress_write_ahead,
             progress_delivered=hooks.progress_delivered,
         )
-        if all(segment.span_id == handle.span_id for segment in handle.base.segments):
-            return progress
-        return _whole_reply_progress(progress, handle)
 
     def _stream_transport_gate(
         self,

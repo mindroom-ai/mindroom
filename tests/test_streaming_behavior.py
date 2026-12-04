@@ -47,6 +47,7 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
+from mindroom.reply_presentation import render_body
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned, ResponseSources
@@ -3270,7 +3271,7 @@ class TestStreamingBehavior:
 
         def note_visible(body: str, _trace: Sequence[ToolTraceEntry]) -> None:
             assert records.writes[-1].kind == "progress_delivered"
-            assert streaming.committed_presentation().rendered_response_text == body
+            assert streaming.committed_presentation().acknowledged_body == body
             visible.append(body)
 
         streaming = StreamingResponse(
@@ -3328,7 +3329,7 @@ class TestStreamingBehavior:
         with pytest.raises(RuntimeError, match="suspension presentation was not acknowledged"):
             streaming.require_committed_presentation()
         # Neither the captured write-ahead trace nor the caller's state aliases the checkpoint.
-        records.writes[0].progress.tool_trace[0].tool_name = "changed after delivery"
+        render_body(records.writes[0].progress.presentation)[1][0].tool_name = "changed after delivery"
         sent_state["steps"].append("changed after delivery")
         assert streaming.committed_presentation() == (
             StreamingPresentation("A", "A", (sent_entry,), {"steps": ["A"]}) if accepted else StreamingPresentation("")
@@ -3566,7 +3567,7 @@ class TestStreamingBehavior:
         assert raised_pause.value is pause
         assert pause.presentation is not None
         assert pause.presentation.response_text == f"{raw_interactive}\n\n{marker}"
-        assert pause.presentation.rendered_response_text == f"{rendered_interactive}\n\n{marker}"
+        assert pause.presentation.acknowledged_body == f"{rendered_interactive}\n\n{marker}"
         assert pause.presentation.tool_trace == (trace_entry,)
 
     @pytest.mark.asyncio

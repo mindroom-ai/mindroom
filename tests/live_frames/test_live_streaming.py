@@ -17,21 +17,28 @@ import mindroom.tool_system.events as events_module
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig, RouterConfig, StreamingConfig
-from mindroom.constants import COMPACTIONS_CONTENT_KEY
+from mindroom.constants import (
+    COMPACTIONS_CONTENT_KEY,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+)
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.history.types import CompactionLifecycleStart
-from mindroom.live_frames.frames import LIVE_EVENT_TYPE, LiveDocs, fitted_tools
+from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LIVE_EVENT_TYPE, LiveDocs, fitted_tools
 from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import LiveSendOutcome, frame_fits
 from mindroom.llm.events import ReasoningDelta, ReportedCall, TextDelta, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.provider import TextDelta as ProviderTextDelta
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.message_target import MessageTarget
+from mindroom.reply_presentation import Presentation, Segment, after_restart, render_body
 from mindroom.streaming import (
     PROGRESS_PLACEHOLDER,
     StreamingLifecycleSuspensionError,
     StreamingResponse,
-    UnfinishedStreamedReply,
     send_streaming_response,
     stream_progress_edits,
 )
@@ -39,7 +46,15 @@ from mindroom.tool_system.events import StructuredStreamChunk, ToolTraceEntry, s
 from mindroom.tool_system.runtime_context import WorkerProgressEvent, get_worker_progress_pump
 from mindroom.workers.models import WorkerReadyProgress
 from tests.conftest import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for, test_runtime_paths
+from tests.fakes.scripted_model import Await, answer, calls, tool_call
+from tests.response_runner_helpers import _plain_request, _target
 from tests.streaming_helpers import FakeReplyRecords
+from tests.test_reply_endings_characterization import (  # noqa: F401 - echo_tool is a pytest fixture
+    _ECHO_TOOL,
+    _respond_auto_approved,
+    _turn,
+    echo_tool,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
@@ -160,7 +175,7 @@ async def _run(
     existing_answer_event_id: str | None = None,
     show_tool_calls: bool = True,
     compactions: ReplyCompactions | None = None,
-    resumed: UnfinishedStreamedReply | None = None,
+    base_presentation: Presentation | None = None,
     placeholder_ready: Callable[[], Awaitable[bool]] | None = None,
     allow_new_terminal_message: Callable[[], bool] | None = None,
     client: nio.AsyncClient | None = None,
@@ -177,7 +192,7 @@ async def _run(
             adopt_existing_placeholder=placeholder_event_id is not None,
             show_tool_calls=show_tool_calls,
             compactions=compactions,
-            resumed=resumed,
+            base_presentation=base_presentation,
             placeholder_ready=placeholder_ready,
             allow_new_terminal_message=allow_new_terminal_message,
             **records.hooks(),
@@ -480,16 +495,31 @@ async def test_compaction_in_a_resumed_reply_anchors_after_the_resumed_tools(
     show_tool_calls: bool,
     after_tool: int,
 ) -> None:
-    """A resumed reply's earlier tool calls count when shown: a compaction before any new tool sits after them."""
+    """Earlier visible calls count in the replay's frame and terminal reasoning anchors, as well as its compactions."""
     records, edits, recorder = _records(), _Edits(), ReplyCompactions()
     compaction = _Compaction(recorder)
-    resumed = UnfinishedStreamedReply(
-        visible_text="🔧 `counter` [1]\n\nHalf of the report",
-        tool_trace=(
-            ToolTraceEntry(type="tool_call_completed", tool_name="counter", args_preview="{}", result_preview="1"),
+    base_presentation = after_restart(
+        Presentation(
+            segments=(
+                Segment(
+                    kind="answer",
+                    text="🔧 `counter` [1]\n\nHalf of the report",
+                    tool_trace=(
+                        ToolTraceEntry("tool_call_completed", "counter", args_preview="{}", result_preview="1"),
+                    ),
+                ),
+            ),
         ),
     )
-    stream = _stream(compaction.start, 0.05, compaction.succeed, 0.05, "The rest.", 0.03)
+    stream = _stream(
+        compaction.start,
+        0.05,
+        compaction.succeed,
+        0.05,
+        ReasoningDelta("Continue the report."),
+        "Hello @alice:matrix.org ",
+        0.05,
+    )
     await _run(
         _config(tmp_path),
         stream,
@@ -498,10 +528,17 @@ async def test_compaction_in_a_resumed_reply_anchors_after_the_resumed_tools(
         placeholder_event_id="$placeholder",
         show_tool_calls=show_tool_calls,
         compactions=recorder,
-        resumed=resumed,
+        base_presentation=base_presentation,
     )
 
-    [entry] = _terminal(records)[COMPACTIONS_CONTENT_KEY]
+    terminal = _terminal(records)
+    [entry] = terminal[COMPACTIONS_CONTENT_KEY]
+    [reasoning] = terminal["io.mindroom.reasoning"]["segments"]
+    assert reasoning["after_tool"] == after_tool
+    assert _live_list(frames.sent, "segments") == [{"start": 0, "after_tool": after_tool}]
+    # The raw span's trailing space makes this a complete mention, even though segment rendering trims it.
+    assert _shown_by(frames, "@alice:matrix.org")()
+    assert _shown_by(frames, "Half of the report")()
     assert entry["after_tool"] == after_tool
     assert [live["after_tool"] for live in _live_list(frames.sent, "compactions")] == [after_tool]
     # The stopped attempt already showed part of the reply, so the compaction sits inside it.
@@ -1358,7 +1395,7 @@ async def test_a_terminal_update_cancelled_before_it_is_recorded_keeps_what_fram
 
     assert any("world" in json.dumps(frame) for frame in frames.sent)
     assert [write.kind for write in records.writes] == ["create", "shown_live"]
-    assert records.writes[-1].progress.text == "Hello world"
+    assert render_body(records.writes[-1].progress.presentation)[0] == "Hello world"
 
 
 async def _until(condition: Callable[[], bool]) -> None:
@@ -1368,6 +1405,84 @@ async def _until(condition: Callable[[], bool]) -> None:
 
 def _shown_by(frames: _Frames, text: str) -> Callable[[], bool]:
     return lambda: any(text in json.dumps(frame) for frame in frames.sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize(
+    ("live", "refuse_final"),
+    [
+        pytest.param(True, False, id="frames"),
+        pytest.param(False, False, id="no-frames"),
+        pytest.param(True, True, id="frozen-retry"),
+    ],
+)
+async def test_approval_final_acknowledges_the_last_live_frame(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    frames: _Frames,
+    live: bool,
+    refuse_final: bool,
+) -> None:
+    """The resumed FINAL freezes the frame watermark even before the next durable progress checkpoint is due."""
+
+    async def wait_for_frame(text: str) -> None:
+        if live:
+            await asyncio.wait_for(_until(_shown_by(frames, text)), timeout=5)
+
+    first, later = "First portion.", " Later finding."
+    resumed = [
+        ProviderTextDelta(first),
+        Await(lambda: wait_for_frame(first)),
+        ProviderTextDelta(later),
+        Await(lambda: wait_for_frame(later)),
+        *answer(first + later)[-2:],
+    ]
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [calls(tool_call("echo", "call-1", text="hi")), resumed]},
+    )
+    turn.bot.config.defaults.streaming.live_frames = live
+    turn.bot.config.defaults.streaming.update_interval = 60
+    turn.homeserver.fail_completed = int(refuse_final)
+    await _respond_auto_approved(turn, _plain_request(_target()))
+
+    final = await turn.final()
+    assert final is not None
+    assert final.payload is not None
+    frozen = visible_content_from_content(final.payload)
+    assert str(frozen["body"]).endswith(first + later)
+    if live:
+        frame = frames.sent[-1]
+        checkpoint = {"sid": frame["sid"], "seq": frame["seq"]}
+        [*_, last_progress] = [
+            visible_content_from_content(write)
+            for write in turn.homeserver.writes
+            if write.get(STREAM_STATUS_KEY) == STREAM_STATUS_STREAMING
+        ]
+        assert last_progress.get(LIVE_CHECKPOINT_KEY, {}).get("seq", -1) < checkpoint["seq"]
+        assert frozen[LIVE_CHECKPOINT_KEY] == checkpoint
+    else:
+        assert frames.sent == []
+        assert LIVE_CHECKPOINT_KEY not in frozen
+
+    if refuse_final:
+        # The approval's recovery loop already retried the refused send by the time it settled.
+        sender = turn.bot.client.room_send
+        assert isinstance(sender, AsyncMock)
+        refused, retried = [
+            call.kwargs
+            for call in sender.await_args_list
+            if call.kwargs["content"].get(STREAM_STATUS_KEY) == STREAM_STATUS_COMPLETED
+        ]
+        assert refused["tx_id"] == retried["tx_id"]
+        assert visible_content_from_content(refused["content"])[LIVE_CHECKPOINT_KEY] == frozen[LIVE_CHECKPOINT_KEY]
+    assert turn.homeserver.statuses[-1] == STREAM_STATUS_COMPLETED
+    wire = visible_content_from_content(turn.homeserver.writes[-1])
+    assert wire.get(LIVE_CHECKPOINT_KEY) == frozen.get(LIVE_CHECKPOINT_KEY)
 
 
 async def _until_stopped(*chunks: str, ready: Callable[[], bool] | None = None) -> AsyncIterator[Any]:
@@ -1430,7 +1545,7 @@ async def test_frames_that_stopped_on_their_own_record_no_text_nothing_showed(tm
     assert len(frames.sent) == 2
     assert not any("unseen" in json.dumps(frame) for frame in frames.sent)
     assert not any("unseen" in content["body"] for content in edits.contents)
-    assert not any("unseen" in write.progress.text for write in records.writes)
+    assert not any("unseen" in render_body(write.progress.presentation)[0] for write in records.writes)
 
 
 @pytest.mark.asyncio
@@ -1476,7 +1591,7 @@ async def test_a_continued_reply_left_early_keeps_what_frames_showed(
         assert [write.kind for write in records.writes] == ["progress", "progress_delivered"]
         return
     assert [write.kind for write in records.writes] == ["progress", "progress_delivered", "shown_live"]
-    assert records.writes[-1].progress.text == "Approved. Building now"
+    assert render_body(records.writes[-1].progress.presentation)[0] == "Approved. Building now"
 
 
 @pytest.mark.asyncio
@@ -1524,7 +1639,8 @@ async def test_frames_are_recorded_only_after_the_edit_in_flight_landed(tmp_path
 
     kinds = [write.kind for write in records.writes]
     assert kinds == ["progress", "progress_delivered", "progress", "progress_delivered", "shown_live"]
-    assert records.writes[-1].progress.text == "Approved. Building now"
+    assert edits.contents[-1]["body"] == "Approved. Building"
+    assert render_body(records.writes[-1].progress.presentation)[0] == "Approved. Building now"
 
 
 @pytest.mark.asyncio
@@ -1573,15 +1689,15 @@ def test_sync_live_tools_cache_key_tracks_started_at(tmp_path: Path) -> None:
     )
     entry = ToolTraceEntry(type="tool_call_started", tool_name="bash", tool_call_id="c1", started_at=None)
     streaming.append_tool_trace(entry)
-    assert "started_at" not in streaming._sync_live_tools()[0]
+    assert "started_at" not in streaming._sync_live_tools(tuple(streaming.tool_trace))[0]
 
     entry.started_at = 1001.25
     streaming.note_tool_trace_changed()
-    assert streaming._sync_live_tools()[0]["started_at"] == 1001.25
+    assert streaming._sync_live_tools(tuple(streaming.tool_trace))[0]["started_at"] == 1001.25
 
     entry.type = "tool_call_completed"
     streaming.note_tool_trace_changed()
-    assert "started_at" not in streaming._sync_live_tools()[0]
+    assert "started_at" not in streaming._sync_live_tools(tuple(streaming.tool_trace))[0]
 
 
 def test_sync_live_tools_guards_reused_call_id_progress_to_running_entry(tmp_path: Path) -> None:
@@ -1603,7 +1719,7 @@ def test_sync_live_tools_guards_reused_call_id_progress_to_running_entry(tmp_pat
     )
     streaming.set_tool_progress("c1", "step 2")
 
-    completed_row, running_row = streaming._sync_live_tools()
+    completed_row, running_row = streaming._sync_live_tools(tuple(streaming.tool_trace))
     assert "progress" not in completed_row
     assert "started_at" not in completed_row
     assert running_row["progress"] == "step 2"
@@ -1629,7 +1745,7 @@ async def test_structured_started_at_update_reaches_live_frames_without_durable_
     streaming.apply_tool_trace_snapshot([initial])
     prepared = await streaming._prepare_delivery_async(is_final=False, allow_empty_progress=True)
     assert prepared is not None
-    streaming._mark_delivery_committed(prepared.committed_state)
+    streaming._mark_delivery_committed(prepared)
     assert not streaming.has_uncommitted_presentation()
 
     progress_version = streaming._tool_progress_version
@@ -1639,7 +1755,7 @@ async def test_structured_started_at_update_reaches_live_frames_without_durable_
     assert streaming.tool_trace[0].started_at == 1001.25
     assert streaming._tool_progress_version > progress_version
     assert not streaming.has_uncommitted_presentation()
-    assert streaming._sync_live_tools()[0]["started_at"] == 1001.25
+    assert streaming._sync_live_tools(tuple(streaming.tool_trace))[0]["started_at"] == 1001.25
 
     edits = _Edits()
     records = FakeReplyRecords()

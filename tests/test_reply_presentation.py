@@ -188,6 +188,18 @@ def test_continued_by_hands_the_paused_answer_to_the_resume() -> None:
     assert resumed.segments[-1].text == "partial"
 
 
+def test_with_answer_leaves_a_continued_answer_until_the_span_has_output() -> None:
+    """An empty span cannot replace a resumed answer; team state and nonblank text can."""
+    presentation = continued_by(Presentation(segments=(_answer("partial"),)), "resume")
+    for text in ("", " \t\n"):
+        assert with_answer(presentation, _answer(text, span_id="resume")) is presentation
+
+    team_answer = Segment(kind="answer", text="", span_id="resume", team_state={})
+    assert with_answer(presentation, team_answer).segments == (team_answer,)
+    answer = _answer("continued  ", span_id="resume")
+    assert with_answer(presentation, answer).segments == (answer,)
+
+
 @pytest.mark.parametrize(
     ("state", "expected"),
     [
