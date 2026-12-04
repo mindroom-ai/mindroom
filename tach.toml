@@ -2845,6 +2845,7 @@ depends_on = ["mindroom.requester_identity"]
 [[modules]]
 path = "mindroom.trigger_registry"
 depends_on = [
+    "mindroom.delivery_replay",
     "mindroom.external_triggers.models",
     "mindroom.logging_config",
     "mindroom.sqlite_utils",

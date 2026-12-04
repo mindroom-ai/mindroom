@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import json
 from typing import TYPE_CHECKING
 
 import pytest
@@ -132,3 +133,21 @@ def test_delete_scopes_fails_closed_on_root_io_errors_and_handles_missing_root(
     monkeypatch.setattr(type(replay_root), "iterdir", _fail_iterdir)
     with pytest.raises(DeliveryReplayStoreError, match="unavailable"):
         DeliveryReplayStore(root=replay_root).delete_scopes(["scope-a"])
+
+
+def test_corrupt_utf8_and_unhashable_event_state_raise_store_error(tmp_path: Path) -> None:
+    """Invalid UTF-8 bytes and unhashable event states map to DeliveryReplayStoreError instead of raw errors."""
+    store = DeliveryReplayStore(root=tmp_path / "replay")
+    store.root.mkdir(parents=True)
+    scope_path = store._scope_path("scope-utf8")
+    scope_path.write_bytes(b"\xff\xfe")
+    with pytest.raises(DeliveryReplayStoreError, match="invalid delivery replay store JSON"):
+        store.claim_event_id("scope-utf8", "ev-1", now=0, ttl_seconds=60)
+
+    bad_state_path = store._scope_path("scope-state")
+    bad_state_path.write_text(
+        json.dumps({"nonces": {}, "events": {"ev-1": {"state": ["in_progress"], "expires_at": 100}}, "threads": {}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(DeliveryReplayStoreError, match="invalid delivery replay store structure"):
+        store.claim_event_id("scope-state", "ev-1", now=0, ttl_seconds=60)

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from mindroom.delivery_replay import DeliveryReplayStore, DeliveryReplayStoreError
 from mindroom.external_triggers.models import (
     ExternalTriggerRecord,
     direct_replay_scope,
@@ -30,7 +31,7 @@ logger = get_logger(__name__)
 
 _TRIGGER_REGISTRY_SCHEMA_VERSION = 7
 _TRIGGER_REGISTRY_DB_FILENAME = "reactive_triggers.db"
-LEGACY_EXTERNAL_TRIGGERS_DIR = "external_triggers"
+_LEGACY_EXTERNAL_TRIGGERS_DIR = "external_triggers"
 _LEGACY_EXTERNAL_TRIGGERS_FILENAME = "triggers.json"
 _LEGACY_EXTERNAL_TRIGGERS_MIGRATED_FILENAME = "triggers.json.migrated"
 LEGACY_EXTERNAL_TRIGGERS_MIGRATION_NAME = "external_triggers_json_v1"
@@ -154,26 +155,40 @@ def trigger_registry_db_path(control_state_root: Path) -> Path:
 
 def legacy_external_triggers_path(control_state_root: Path) -> Path:
     """Return the legacy JSON direct-trigger store path."""
-    return control_state_root / LEGACY_EXTERNAL_TRIGGERS_DIR / _LEGACY_EXTERNAL_TRIGGERS_FILENAME
+    return control_state_root / _LEGACY_EXTERNAL_TRIGGERS_DIR / _LEGACY_EXTERNAL_TRIGGERS_FILENAME
 
 
-def _tighten_private_file_mode(path: Path) -> None:
-    """Restrict an existing regular file to ``0o600`` without touching files already at ``0o600``."""
+def external_trigger_replay_store(control_state_root: Path) -> DeliveryReplayStore:
+    """Return the replay store for external trigger deliveries, including the shared file older releases wrote."""
+    state_dir = control_state_root / _LEGACY_EXTERNAL_TRIGGERS_DIR
+    return DeliveryReplayStore(root=state_dir / "replay", legacy_shared_file=state_dir / "replay.json")
+
+
+def _legacy_file_present(path: Path) -> bool:
+    """Return whether ``path`` exists, treating only ``FileNotFoundError`` as absent."""
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _tighten_private_file_mode(path: Path) -> bool:
+    """Restrict an existing regular file to ``0o600`` without touching ``0o600`` files; return whether it existed."""
     try:
         file_stat = path.stat()
     except FileNotFoundError:
-        return
+        return False
     if stat.S_ISREG(file_stat.st_mode) and stat.S_IMODE(file_stat.st_mode) != _PRIVATE_DB_FILE_MODE:
         path.chmod(_PRIVATE_DB_FILE_MODE)
+    return True
 
 
 def _ensure_private_db_file(db_path: Path) -> None:
     """Ensure ``db_path`` exists with mode ``0o600`` before SQLite opens it, tightening permissive files/sidecars."""
     if os.name == "nt":
         return
-    try:
-        file_stat = db_path.stat()
-    except FileNotFoundError:
+    if not _tighten_private_file_mode(db_path):
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(db_path, flags, _PRIVATE_DB_FILE_MODE)
         try:
@@ -181,9 +196,6 @@ def _ensure_private_db_file(db_path: Path) -> None:
                 os.fchmod(fd, _PRIVATE_DB_FILE_MODE)
         finally:
             os.close(fd)
-    else:
-        if stat.S_ISREG(file_stat.st_mode) and stat.S_IMODE(file_stat.st_mode) != _PRIVATE_DB_FILE_MODE:
-            db_path.chmod(_PRIVATE_DB_FILE_MODE)
     for suffix in ("-wal", "-shm", "-journal"):
         _tighten_private_file_mode(db_path.with_name(f"{db_path.name}{suffix}"))
 
@@ -307,8 +319,21 @@ def ensure_direct_trigger_store_ready(control_state_root: Path) -> Path:
 def migrate_legacy_external_triggers_if_present(runtime_paths: RuntimePaths, *, best_effort: bool = False) -> int:
     """Run the one-time legacy ``external_triggers/triggers.json`` import if present."""
     root = runtime_paths.control_state_root
-    if root is None or not legacy_external_triggers_path(root).exists():
+    if root is None:
         return 0
+    legacy_path = legacy_external_triggers_path(root)
+    try:
+        if not _legacy_file_present(legacy_path):
+            return 0
+    except OSError as exc:
+        if best_effort:
+            logger.exception(
+                "Failed to inspect legacy external triggers JSON; direct triggers will fail closed until repaired",
+                legacy_path=str(legacy_path),
+            )
+            return 0
+        msg = "invalid external trigger store"
+        raise TriggerRegistryError(msg) from exc
     return import_legacy_external_triggers(root, ensure_trigger_registry_schema(root), best_effort=best_effort)
 
 
@@ -374,13 +399,13 @@ def _insert_legacy_external_triggers(
     records: list[ExternalTriggerRecord],
     *,
     now: float,
-) -> int:
+) -> tuple[bool, int, frozenset[str], list[str]]:
     claimed = conn.execute(
         "INSERT INTO applied_migrations (name, applied_at) VALUES (?, ?) ON CONFLICT(name) DO NOTHING",
         (LEGACY_EXTERNAL_TRIGGERS_MIGRATION_NAME, now),
     )
     if claimed.rowcount == 0:
-        return 0
+        return False, 0, frozenset(), []
     now_sec = int(now)
     active_records: list[ExternalTriggerRecord] = []
     expired_scopes: list[str] = []
@@ -418,7 +443,8 @@ def _insert_legacy_external_triggers(
                 source_type=str(row["source_type"]),
             )
         insert_direct_trigger_row(conn, record)
-    return len(active_records)
+    live_scopes = frozenset(direct_replay_scope(record) for record in active_records)
+    return True, len(active_records), live_scopes, expired_scopes
 
 
 # LEGACY_COMPAT: One-time migration of `<control_state>/external_triggers/triggers.json` into SQLite.
@@ -426,7 +452,8 @@ def _insert_legacy_external_triggers(
 # Last legacy release: pre-unification release; replacement: `reactive_triggers.db` (`trigger_ids` + `direct_triggers`).
 # Handling: Atomically import into SQLite once under marker `external_triggers_json_v1`, re-keying safe colliding
 #   reactive rules (such as legacy Slack watches) to preserve webhook URLs and reactive history, failing closed on
-#   corrupt JSON or un-rekeyable collisions, and archiving `triggers.json` -> `triggers.json.migrated` only after commit.
+#   corrupt JSON or un-rekeyable collisions, reconciling orphaned pre-upgrade replay files, and archiving
+#   `triggers.json` -> `triggers.json.migrated` only after commit.
 # Coverage: tests/test_external_trigger_store.py::test_legacy_json_import_preserves_state_and_is_idempotent.
 def import_legacy_external_triggers(
     control_state_root: Path,
@@ -436,20 +463,28 @@ def import_legacy_external_triggers(
 ) -> int:
     """Import ``triggers.json`` into SQLite once; when ``best_effort=True`` log errors instead of raising."""
     legacy_path = legacy_external_triggers_path(control_state_root)
-    if not legacy_path.exists():
-        return 0
+    replay_store = external_trigger_replay_store(control_state_root)
     try:
+        if not _legacy_file_present(legacy_path):
+            return 0
         with closing(connect_trigger_registry(db_path)) as conn:
             already_migrated = has_applied_migration(conn, LEGACY_EXTERNAL_TRIGGERS_MIGRATION_NAME)
         if already_migrated:
             _archive_legacy_external_triggers_file(legacy_path)
             return 0
         records = read_legacy_external_triggers_readonly(legacy_path)
-        if not legacy_path.exists():
+        if not _legacy_file_present(legacy_path):
             return 0
+        # Snapshot pre-migration replay stems before committing so post-commit pruning can never delete
+        # scopes created by triggers inserted concurrently after this migration commits.
+        candidate_stems = replay_store.snapshot_scope_stems()
         with closing(connect_trigger_registry(db_path)) as conn, begun(conn, write=True):
-            imported = _insert_legacy_external_triggers(conn, records, now=time.time())
-    except (TriggerRegistryError, sqlite3.Error, OSError) as exc:
+            claimed, imported, live_scopes, expired_scopes = _insert_legacy_external_triggers(
+                conn,
+                records,
+                now=time.time(),
+            )
+    except (TriggerRegistryError, DeliveryReplayStoreError, sqlite3.Error, OSError) as exc:
         if best_effort:
             logger.exception(
                 "Failed to migrate legacy external triggers JSON; direct triggers will fail closed until repaired",
@@ -460,8 +495,47 @@ def import_legacy_external_triggers(
             raise
         msg = "invalid external trigger store"
         raise TriggerRegistryError(msg) from exc
+    if claimed:
+        _reconcile_legacy_replay_scopes(
+            replay_store,
+            db_path=db_path,
+            legacy_path=legacy_path,
+            live_scopes=live_scopes,
+            candidate_stems=candidate_stems,
+            expired_scopes=expired_scopes,
+        )
     _archive_legacy_external_triggers_file(legacy_path)
     return imported
+
+
+def _reconcile_legacy_replay_scopes(
+    replay_store: DeliveryReplayStore,
+    *,
+    db_path: Path,
+    legacy_path: Path,
+    live_scopes: frozenset[str],
+    candidate_stems: set[str],
+    expired_scopes: list[str],
+) -> None:
+    try:
+        replay_store.prune_unreferenced_scopes(live_scopes, candidate_stems=candidate_stems)
+    except DeliveryReplayStoreError:
+        logger.warning(
+            "Migrated legacy external triggers JSON into SQLite, but pruning orphaned replay scopes failed",
+            legacy_path=str(legacy_path),
+            exc_info=True,
+        )
+        return
+    if expired_scopes:
+        try:
+            with closing(connect_trigger_registry(db_path)) as conn, begun(conn, write=True):
+                ack_retired_replay_scopes(conn, expired_scopes)
+        except (TriggerRegistryError, sqlite3.Error, OSError):
+            logger.warning(
+                "Pruned expired legacy replay scopes, but acknowledging queue rows failed; will retry on next write",
+                legacy_path=str(legacy_path),
+                exc_info=True,
+            )
 
 
 def _archive_legacy_external_triggers_file(legacy_path: Path) -> None:

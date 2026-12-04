@@ -1653,7 +1653,7 @@ def list_active_triggers_readonly(
         raise ReactiveTriggerStoreError(msg) from exc
 
     legacy_path = legacy_external_triggers_path(root)
-    if not legacy_migrated and legacy_path.is_file():
+    if not legacy_migrated:
         now_sec = now_ms // 1000
         try:
             for record in read_legacy_external_triggers_readonly(legacy_path):

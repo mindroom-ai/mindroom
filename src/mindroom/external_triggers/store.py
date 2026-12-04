@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict
 from mindroom import trigger_registry
 from mindroom.authorization import administrators_pass_access
 from mindroom.config.validation import non_empty_stripped
-from mindroom.delivery_replay import DeliveryReplayStore, DeliveryReplayStoreError
+from mindroom.delivery_replay import DeliveryReplayStoreError
 from mindroom.entity_resolution import configured_routable_entity_names_for_room, names_room
 from mindroom.entity_rooms import get_rooms_for_entity
 from mindroom.external_triggers.models import (
@@ -38,11 +38,11 @@ from mindroom.requester_identity import (
 )
 from mindroom.sqlite_utils import begun
 from mindroom.trigger_registry import (
-    LEGACY_EXTERNAL_TRIGGERS_DIR,
     TriggerRegistryError,
     delete_direct_trigger_row,
     delete_expired_single_use_direct_triggers,
     ensure_direct_trigger_store_ready,
+    external_trigger_replay_store,
     insert_direct_trigger_row,
     legacy_external_triggers_path,
     list_direct_trigger_rows,
@@ -596,7 +596,7 @@ class ExternalTriggerStore:
 
     def _has_any_store_file(self) -> bool:
         try:
-            return self._db_path.exists() or self._legacy_path.exists()
+            return _path_present(self._db_path) or _path_present(self._legacy_path)
         except OSError as exc:
             msg = "invalid external trigger store"
             raise ExternalTriggerStoreError(msg) from exc
@@ -673,10 +673,13 @@ class ExternalTriggerStore:
             raise ExternalTriggerStoreError(msg) from exc
 
 
-def external_trigger_replay_store(control_state_root: Path) -> DeliveryReplayStore:
-    """Return the replay store for external trigger deliveries, including the shared file older releases wrote."""
-    state_dir = control_state_root / LEGACY_EXTERNAL_TRIGGERS_DIR
-    return DeliveryReplayStore(root=state_dir / "replay", legacy_shared_file=state_dir / "replay.json")
+def _path_present(path: Path) -> bool:
+    """Return whether ``path`` exists, treating only ``FileNotFoundError`` as absent."""
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _validate_trigger_id(trigger_id: str) -> None:

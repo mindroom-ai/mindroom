@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -1756,3 +1757,182 @@ def test_rotating_webhook_before_first_delivery_retires_scope_from_legacy_replay
     assert replay_store.claim_event_id(scope_b1, "event-b1", now=1_000, ttl_seconds=300) is DeliveryEventClaim.DELIVERED
     assert replay_store.claim_nonce(scope_a2, "nonce-a2", now=1_000, ttl_seconds=300) is True
     assert not list(replay_dir.glob(f"{retired_stem}*"))
+
+
+@pytest.mark.asyncio
+async def test_unreadable_legacy_triggers_json_allows_startup_and_reactive_but_fails_direct_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PermissionError on legacy triggers.json lets startup and reactive rules run while failing direct ops closed."""
+    paths = _runtime_paths(tmp_path)
+    assert paths.control_state_root is not None
+    legacy_path = legacy_external_triggers_path(paths.control_state_root)
+    real_stat = type(legacy_path).stat
+    real_read_text = type(legacy_path).read_text
+
+    def _permission_denied_stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self == legacy_path:
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return real_stat(self, follow_symlinks=follow_symlinks)
+
+    def _permission_denied_read_text(
+        self: Path,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> str:
+        if self == legacy_path:
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return real_read_text(self, encoding=encoding, errors=errors, newline=newline)
+
+    monkeypatch.setattr(type(legacy_path), "stat", _permission_denied_stat)
+    monkeypatch.setattr(type(legacy_path), "read_text", _permission_denied_read_text)
+
+    # Startup storage preparation (best_effort=True) logs and succeeds.
+    with capture_logs() as logs:
+        await prepare_runtime_storage(paths)
+    assert any(log.get("log_level") == "error" and "triggers.json" in str(log.get("legacy_path", "")) for log in logs)
+
+    # ReactiveTriggerStore works normally despite unreadable legacy direct JSON.
+    reactive_store = ReactiveTriggerStore(paths)
+    created = reactive_store.create_trigger(_reactive_record("healthy_reactive"))
+    assert reactive_store.get_trigger("healthy_reactive") == created
+
+    # Strict migration and direct-trigger reads/writes fail closed instead of treating triggers.json as absent.
+    with pytest.raises(TriggerRegistryError, match="invalid"):
+        migrate_legacy_external_triggers_if_present(paths)
+    direct_store = ExternalTriggerStore(paths)
+    with pytest.raises(ExternalTriggerStoreError, match="invalid"):
+        direct_store.list_records()
+    with pytest.raises(ExternalTriggerStoreError, match="invalid"):
+        direct_store.get_record("legacy_hook")
+    with pytest.raises(ExternalTriggerStoreError, match="invalid"):
+        _create(direct_store, _config(), trigger_id="legacy_hook")
+
+    # Read-only active listing fails closed by default and reports via on_legacy_error when provided.
+    with pytest.raises(ReactiveTriggerStoreError, match="invalid"):
+        list_active_triggers_readonly(paths, now_ms=1_764_000_000_000)
+    legacy_errors: list[Exception] = []
+    reactive_active, direct_active = list_active_triggers_readonly(
+        paths,
+        now_ms=1_764_000_000_000,
+        on_legacy_error=legacy_errors.append,
+    )
+    assert [r.trigger_id for r in reactive_active] == ["healthy_reactive"]
+    assert direct_active == []
+    assert len(legacy_errors) == 1
+
+
+def test_cold_upgrade_reconciles_orphaned_replay_files_for_empty_legacy_triggers_json(tmp_path: Path) -> None:
+    """Cold upgrade with an empty triggers.json still removes orphaned pre-upgrade consumed single-use replay files."""
+    paths = _runtime_paths(tmp_path)
+    assert paths.control_state_root is not None
+    legacy_path = legacy_external_triggers_path(paths.control_state_root)
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text(json.dumps({"version": 1, "triggers": {}}), encoding="utf-8")
+
+    replay_store = external_trigger_replay_store(paths.control_state_root)
+    orphaned_scope = "consumed-before-upgrade:1"
+    legacy_orphaned_scope = "consumed-in-legacy-replay:1"
+    assert replay_store.claim_event_id(orphaned_scope, "ev-1", now=1_000, ttl_seconds=300) is DeliveryEventClaim.FRESH
+    replay_store.mark_event_delivered(orphaned_scope, "ev-1", now=1_000, ttl_seconds=300)
+    legacy_replay = paths.control_state_root / "external_triggers" / "replay.json"
+    legacy_replay.write_text(
+        json.dumps(
+            {
+                "nonces": {},
+                "events": {legacy_orphaned_scope: {"ev-2": {"state": "delivered", "expires_at": 2_000}}},
+                "threads": {},
+            },
+        ),
+        encoding="utf-8",
+    )
+    replay_dir = paths.control_state_root / "external_triggers" / "replay"
+    orphan_stem = hashlib.sha256(orphaned_scope.encode()).hexdigest()
+    legacy_orphan_stem = hashlib.sha256(legacy_orphaned_scope.encode()).hexdigest()
+    assert list(replay_dir.glob(f"{orphan_stem}*"))
+
+    assert migrate_legacy_external_triggers_if_present(paths) == 0
+    assert not legacy_path.exists()
+    assert legacy_path.with_name("triggers.json.migrated").is_file()
+    assert not legacy_replay.exists()
+    assert not list(replay_dir.glob(f"{orphan_stem}*"))
+    assert not list(replay_dir.glob(f"{legacy_orphan_stem}*"))
+
+
+def test_cold_upgrade_reconciles_orphaned_split_and_legacy_replay_without_touching_concurrent_new_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cold upgrade prunes pre-upgrade dead scopes from replay/ and replay.json while preserving live and post-migration scopes."""
+    config = _config()
+    seed_store = ExternalTriggerStore(_runtime_paths(tmp_path / "seed"))
+    live_record = _create(seed_store, config, trigger_id="live_hook")
+    live_scope = f"{live_record.uid}:1"
+    orphan_split_scope = "orphan-split-cb:1"
+    orphan_legacy_scope = "orphan-legacy-cb:1"
+
+    paths = _runtime_paths(tmp_path / "live")
+    assert paths.control_state_root is not None
+    legacy_path = legacy_external_triggers_path(paths.control_state_root)
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text(
+        json.dumps({"version": 1, "triggers": {live_record.trigger_id: live_record.model_dump(mode="json")}}),
+        encoding="utf-8",
+    )
+
+    # Seed both an orphaned split file in replay/ and a legacy replay.json holding live + orphaned scopes.
+    replay_store = external_trigger_replay_store(paths.control_state_root)
+    assert replay_store.claim_nonce(orphan_split_scope, "n-split", now=1_000, ttl_seconds=300)
+    legacy_replay = paths.control_state_root / "external_triggers" / "replay.json"
+    legacy_replay.write_text(
+        json.dumps(
+            {
+                "nonces": {
+                    live_scope: {"n-live": {"expires_at": 2_000}},
+                    orphan_legacy_scope: {"n-old": {"expires_at": 2_000}},
+                },
+                "events": {},
+                "threads": {},
+            },
+        ),
+        encoding="utf-8",
+    )
+
+    # Simulate a concurrent post-migration trigger creation + delivery between commit and prune.
+    concurrent_live_scopes: list[str] = []
+    real_prune = trigger_registry.DeliveryReplayStore.prune_unreferenced_scopes
+
+    def _prune_after_concurrent_create(
+        self: trigger_registry.DeliveryReplayStore,
+        live_scopes: Iterable[str],
+        *,
+        candidate_stems: Iterable[str] | None = None,
+    ) -> None:
+        concurrent_record = _create(ExternalTriggerStore(paths), config, trigger_id="concurrent_new_hook")
+        new_scope = f"{concurrent_record.uid}:1"
+        concurrent_live_scopes.append(new_scope)
+        assert replay_store.claim_nonce(new_scope, "n-new", now=1_000, ttl_seconds=300)
+        real_prune(
+            self,
+            frozenset(live_scopes),
+            candidate_stems=None if candidate_stems is None else frozenset(candidate_stems),
+        )
+
+    monkeypatch.setattr(
+        trigger_registry.DeliveryReplayStore,
+        "prune_unreferenced_scopes",
+        _prune_after_concurrent_create,
+    )
+
+    assert migrate_legacy_external_triggers_if_present(paths) == 1
+    assert not legacy_replay.exists()
+    replay_dir = paths.control_state_root / "external_triggers" / "replay"
+    for orphan in (orphan_split_scope, orphan_legacy_scope):
+        assert not list(replay_dir.glob(f"{hashlib.sha256(orphan.encode()).hexdigest()}*"))
+
+    # Both the imported live scope and the concurrently created post-migration scope survived intact.
+    assert len(concurrent_live_scopes) == 1
+    assert replay_store.claim_nonce(live_scope, "n-live", now=1_000, ttl_seconds=300) is False
+    assert replay_store.claim_nonce(concurrent_live_scopes[0], "n-new", now=1_000, ttl_seconds=300) is False

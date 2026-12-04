@@ -269,17 +269,76 @@ class DeliveryReplayStore:
         try:
             self._split_legacy_store(skip_scopes=retired_scopes)
             retired_file_stems = {_scope_file_stem(scope) for scope in retired_scopes}
-            try:
-                entries = list(self.root.iterdir())
-            except FileNotFoundError:
-                return
-            for path in entries:
-                # Lock and temporary files share their scope file's stem.
-                if path.name.partition(".")[0] in retired_file_stems:
-                    path.unlink(missing_ok=True)
+            self._unlink_matching_stems(retired_file_stems)
         except OSError as exc:
             msg = "delivery replay store is unavailable"
             raise DeliveryReplayStoreError(msg) from exc
+
+    def snapshot_scope_stems(self) -> set[str]:
+        """Return pre-existing scope file stems present in ``legacy_shared_file`` and ``root``."""
+        stems: set[str] = set()
+        try:
+            legacy_path = self.legacy_shared_file
+            if legacy_path is not None:
+                try:
+                    raw_store = _read_json(legacy_path)
+                except FileNotFoundError:
+                    raw_store = None
+                if raw_store is not None:
+                    scope_sections = split_shared_replay_store(raw_store)
+                    if scope_sections is None:
+                        raise _invalid_store_structure()
+                    stems.update(_scope_file_stem(scope) for scope in scope_sections)
+            try:
+                entries = list(self.root.iterdir())
+            except FileNotFoundError:
+                return stems
+            for path in entries:
+                if stem := path.name.partition(".")[0]:
+                    stems.add(stem)
+        except OSError as exc:
+            msg = "delivery replay store is unavailable"
+            raise DeliveryReplayStoreError(msg) from exc
+        return stems
+
+    def prune_unreferenced_scopes(
+        self,
+        live_scopes: Collection[str],
+        *,
+        candidate_stems: Collection[str] | None = None,
+    ) -> None:
+        """One-time cold-upgrade reconciliation removing orphaned pre-upgrade replay files not in ``live_scopes``."""
+        live_scope_set = frozenset(live_scopes)
+        live_stems = {_scope_file_stem(scope) for scope in live_scope_set}
+        stems_to_delete = None if candidate_stems is None else (frozenset(candidate_stems) - live_stems)
+        try:
+            self._split_legacy_store(keep_scopes=live_scope_set)
+            if stems_to_delete is not None:
+                self._unlink_matching_stems(stems_to_delete)
+            else:
+                try:
+                    entries = list(self.root.iterdir())
+                except FileNotFoundError:
+                    return
+                for path in entries:
+                    stem = path.name.partition(".")[0]
+                    if stem and stem not in live_stems:
+                        path.unlink(missing_ok=True)
+        except OSError as exc:
+            msg = "delivery replay store is unavailable"
+            raise DeliveryReplayStoreError(msg) from exc
+
+    def _unlink_matching_stems(self, stems: Collection[str]) -> None:
+        if not stems:
+            return
+        try:
+            entries = list(self.root.iterdir())
+        except FileNotFoundError:
+            return
+        for path in entries:
+            # Lock and temporary files share their scope file's stem.
+            if path.name.partition(".")[0] in stems:
+                path.unlink(missing_ok=True)
 
     @contextmanager
     def _scope_lock(self, replay_scope: str) -> Iterator[Path]:
@@ -297,7 +356,12 @@ class DeliveryReplayStore:
         # Hashing makes every scope one fixed-length name that is valid on every filesystem.
         return self.root / f"{_scope_file_stem(replay_scope)}.json"
 
-    def _split_legacy_store(self, *, skip_scopes: Collection[str] = ()) -> None:
+    def _split_legacy_store(
+        self,
+        *,
+        skip_scopes: Collection[str] = (),
+        keep_scopes: Collection[str] | None = None,
+    ) -> None:
         legacy_path = self.legacy_shared_file
         if legacy_path is None:
             return
@@ -316,8 +380,9 @@ class DeliveryReplayStore:
                 raise _invalid_store_structure()
             scope_stores = {scope: _normalize_store(sections) for scope, sections in scope_sections.items()}
             for scope, store in scope_stores.items():
-                if scope not in skip_scopes:
-                    self._write_store(self._scope_path(scope), store)
+                if scope in skip_scopes or (keep_scopes is not None and scope not in keep_scopes):
+                    continue
+                self._write_store(self._scope_path(scope), store)
             legacy_path.unlink()
             legacy_lock_path.unlink(missing_ok=True)
 
@@ -346,6 +411,9 @@ def _read_json(path: Path) -> object:
         raw_text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         raise
+    except UnicodeDecodeError as exc:
+        msg = "invalid delivery replay store JSON"
+        raise DeliveryReplayStoreError(msg) from exc
     except OSError as exc:
         msg = "delivery replay store is unavailable"
         raise DeliveryReplayStoreError(msg) from exc
@@ -414,10 +482,10 @@ def _normalize_events(raw_events: Mapping[object, object]) -> dict[str, _Seriali
         record_mapping = cast("Mapping[object, object]", record)
         state = record_mapping.get("state")
         expires_at = record_mapping.get("expires_at")
-        if state not in {"in_progress", "delivered"} or not _is_json_int(expires_at):
+        if not isinstance(state, str) or state not in {"in_progress", "delivered"} or not _is_json_int(expires_at):
             raise _invalid_store_structure()
         events[event_id] = {
-            "state": cast("Literal['in_progress', 'delivered']", state),
+            "state": state,
             "expires_at": expires_at,
         }
     return events
