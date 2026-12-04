@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.agent_loop.spec import RunContext
 from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.approval.resume import resume_inputs
+from mindroom.history.native import rebase_resumed_native_history
 from mindroom.llm.usage import team_run_usage
 from mindroom.run_storage import persist_into
 from mindroom.teams.runtime import continue_team, run_team
@@ -105,6 +106,14 @@ class LeaderRun:
             compaction_requests=self.compaction_requests,
             tool_output_reader=self.tool_output_reader,
         )
+        template = rebase_resumed_native_history(
+            self.built.spec.leader.model,
+            self.request_template,
+            persisted_run=paused,
+            session=self.storage.session if self.storage.scope is not None else None,
+            replay_plan=plan,
+            history_settings=self.built.history_settings,
+        )
         return continue_team(
             self.built.spec,
             paused,
@@ -113,7 +122,7 @@ class LeaderRun:
             context=context,
             hooks=self.hooks,
             persist=persist_into(records, self.storage, on_saved=acknowledge_saved_run),
-            request_template=self.request_template,
+            request_template=template,
             on_usage_updated=self.on_usage_updated,
             member_tool_output_readers=self._member_tool_output_readers,
         )

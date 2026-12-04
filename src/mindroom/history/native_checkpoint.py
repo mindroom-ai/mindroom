@@ -98,7 +98,10 @@ def native_prefix_overhead(model: ModelProvider, request: ModelRequest) -> tuple
     # Resets keep canonical history; only include the boundary when replay actually dropped the prefix.
     tail = (
         (request.messages[replay.boundary],)
-        if 0 <= replay.boundary < len(request.messages) and checkpoint_items(request.messages[replay.boundary], route)
+        if (
+            0 <= replay.boundary < len(request.messages)
+            and checkpoint_items(request.messages[replay.boundary], replay.route)
+        )
         else tuple(message for message in request.messages if is_scope_summary(message))
     )
     return static_tokens, model.request_tokens(replace(request, messages=(*static, *tail))) if tail else static_tokens

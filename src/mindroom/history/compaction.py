@@ -17,8 +17,8 @@ from mindroom.history.replay import (
     scope_visible_runs,
 )
 from mindroom.history.storage import (
-    ChunkBasis,
     FoldBasis,
+    StoredPrefixProof,
     append_compaction_chunk,
     append_fold,
     read_chunk_basis,
@@ -433,21 +433,16 @@ async def commit_compaction(
     scope: HistoryScope,
     kind: CompactionKind,
     transcript: Sequence[TranscriptLine],
-    storage: ConversationStore | None = None,
-    write: Callable[[ConversationStore], bool] | None = None,
+    storage: ConversationStore,
+    write: Callable[[ConversationStore], bool],
     on_commit: Callable[[], None] | None = None,
     guard_commit: CompactionCommitGuard | None = None,
     reload_session: ConversationSession | None = None,
     hook_mode: CompactionMode | None = None,
-    before_run_count: int | None = None,
     hook_run_count: int | None = None,
     complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]] | None = None,
 ) -> CompactionOutcome:
-    """Emit before-hook, commit once (optionally guarded), drain reporting outside any lock, and return the outcome.
-
-    Token units follow the caller's contract: history-share tokens for pre-reply/idle text, persisted-prefix tokens
-    for native checkpoints, and whole-request tokens for mid-turn and run-local folds.
-    """
+    """Emit before-hook, commit once (optionally guarded), drain reporting outside any lock, and return the outcome."""
     effective_hook_mode = outcome.mode if hook_mode is None else hook_mode
     workspace_root = await emit_compaction_hook(
         event_name=EVENT_COMPACTION_BEFORE,
@@ -457,11 +452,20 @@ async def commit_compaction(
         token_count_before=outcome.before_tokens,
         kind=kind,
         mode=effective_hook_mode,
-        compacted_run_count=before_run_count,
     )
 
-    async def report() -> CompactionOutcome:
-        return await run_coroutine_until_complete(
+    async def commit_and_report() -> CompactionOutcome:
+        appended, cancelled = await _execute_storage_write(
+            storage,
+            write,
+            guard_commit=guard_commit,
+            reload_session=reload_session,
+        )
+        if not appended:
+            raise ConversationChangedError
+        if on_commit is not None:
+            on_commit()
+        reported = await run_coroutine_until_complete(
             report_committed(
                 outcome,
                 scope=scope,
@@ -473,28 +477,11 @@ async def commit_compaction(
                 workspace_root=workspace_root,
             ),
         )
-
-    async def commit_and_report() -> CompactionOutcome:
-        cancelled: asyncio.CancelledError | None = None
-        if storage is not None and write is not None:
-            appended, cancelled = await _execute_storage_write(
-                storage,
-                write,
-                guard_commit=guard_commit,
-                reload_session=reload_session,
-            )
-            if not appended:
-                raise ConversationChangedError
-        if on_commit is not None:
-            on_commit()
         if cancelled is not None:
-            await report()
             raise cancelled
-        return await report()
+        return reported
 
-    if storage is not None and write is not None and guard_commit is None:
-        return await run_coroutine_until_complete(commit_and_report())
-    return await commit_and_report()
+    return await (run_coroutine_until_complete(commit_and_report()) if guard_commit is None else commit_and_report())
 
 
 async def _summarize_next_chunk(
@@ -560,18 +547,10 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
     scope = owner_scope(persisted_session)
     state = ChunkState(summarizer.model, summarizer.fallback, fork=fork, fork_only=fork_only)
     last_chunk: SummaryChunk | None = None
-    reported = False
     previous_summary = current_summary_text(persisted_session)
     remaining = list(runs)
 
-    async def _finish_report(chunk: SummaryChunk, compacted_count: int) -> None:
-        nonlocal reported
-        if reported:
-            return
-        reported = True
-        await run_coroutine_until_complete(report(chunk, compacted_count))
-
-    async def _write(chunk: SummaryChunk, basis: ChunkBasis, remaining_after: Sequence[AnyRunRecord]) -> bool:
+    async def _write(chunk: SummaryChunk, basis: StoredPrefixProof, remaining_after: Sequence[AnyRunRecord]) -> bool:
         nonlocal last_chunk, previous_summary, remaining
         appended, cancelled = await _execute_storage_write(
             storage,
@@ -591,57 +570,55 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
             on_chunk_committed(chunk)
         last_chunk, previous_summary, remaining = chunk, replayed_summary_text(chunk.summary), list(remaining_after)
         if cancelled is not None:
-            await _finish_report(chunk, len(runs) - len(remaining))
+            # Drain terminal reporting only for a committed idle write or completed final chunk;
+            # an unfinished foreground /compact stays queued for recovery after restart/reload.
+            if guard_commit is not None or not remaining:
+                await run_coroutine_until_complete(report(chunk, len(runs) - len(remaining)))
             raise cancelled
         await after_persist(chunk, len(runs) - len(remaining), remaining)
         if not remaining:
-            await _finish_report(chunk, len(runs))
+            await run_coroutine_until_complete(report(chunk, len(runs)))
         return True
 
-    try:
-        while remaining:
-            compacted_run_count = len(runs) - len(remaining)
-            basis = await run_blocking_until_complete(
-                partial(
-                    read_chunk_basis,
-                    storage,
-                    persisted_session,
-                    [run.run_id for run in remaining],
-                    previous_summary=previous_summary,
-                    require_unmodified_tail=require_unmodified_tail,
-                ),
-            )
-            if basis is None:
-                _stop_compaction(ConversationChangedError(), persisted_session.session_id, scope, compacted_run_count)
-                break
-            chunk = await _summarize_next_chunk(
-                summarizer,
+    while remaining:
+        compacted_run_count = len(runs) - len(remaining)
+        basis = await run_blocking_until_complete(
+            partial(
+                read_chunk_basis,
+                storage,
+                persisted_session,
+                [run.run_id for run in remaining],
                 previous_summary=previous_summary,
-                remaining=remaining,
-                state=state,
-                max_summary_tokens=max_summary_tokens,
-                model=model,
-                fork_only=fork_only,
-                session_id=persisted_session.session_id,
-                scope=scope,
-                compacted_run_count=compacted_run_count,
-            )
-            if chunk is None:
-                break
-            remaining_after = remaining[len(chunk.included_runs) :]
-            await before_persist(chunk.included_runs)
-            commit = _write(chunk, basis, remaining_after)
-            if not remaining_after and guard_commit is None:
-                commit = run_coroutine_until_complete(commit)
-            if not await commit:
-                _stop_compaction(ConversationChangedError(), persisted_session.session_id, scope, compacted_run_count)
-                break
-    except asyncio.CancelledError:
-        if last_chunk is not None and not reported:
-            await _finish_report(last_chunk, len(runs) - len(remaining))
-        raise
-    if last_chunk is not None and not reported:
-        await _finish_report(last_chunk, len(runs) - len(remaining))
+                require_unmodified_tail=require_unmodified_tail,
+            ),
+        )
+        if basis is None:
+            _stop_compaction(ConversationChangedError(), persisted_session.session_id, scope, compacted_run_count)
+            break
+        chunk = await _summarize_next_chunk(
+            summarizer,
+            previous_summary=previous_summary,
+            remaining=remaining,
+            state=state,
+            max_summary_tokens=max_summary_tokens,
+            model=model,
+            fork_only=fork_only,
+            session_id=persisted_session.session_id,
+            scope=scope,
+            compacted_run_count=compacted_run_count,
+        )
+        if chunk is None:
+            break
+        remaining_after = remaining[len(chunk.included_runs) :]
+        await before_persist(chunk.included_runs)
+        commit = _write(chunk, basis, remaining_after)
+        if not remaining_after and guard_commit is None:
+            commit = run_coroutine_until_complete(commit)
+        if not await commit:
+            _stop_compaction(ConversationChangedError(), persisted_session.session_id, scope, compacted_run_count)
+            break
+    if remaining and last_chunk is not None:
+        await run_coroutine_until_complete(report(last_chunk, len(runs) - len(remaining)))
 
 
 class ConversationChangedError(RuntimeError):

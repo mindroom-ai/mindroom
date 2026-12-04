@@ -15,9 +15,7 @@ rows, flagged so it never replays.
 
 from __future__ import annotations
 
-import hashlib
 import json
-from collections import defaultdict
 from dataclasses import dataclass, field
 from time import time
 from typing import TYPE_CHECKING, Any, Literal
@@ -38,6 +36,7 @@ from mindroom.session_storage.store import (
     delete_runs_in_transaction,
     ensure_session_row,
     is_removed,
+    read_run_messages,
     report_created_row,
     seen_event_ids,
     source_event_ids,
@@ -79,14 +78,14 @@ class _SummaryRow:
 
 
 @dataclass(frozen=True, slots=True)
-class CoveredRun:
-    """A run a summary read before its summary call, as it was stored then."""
+class _CoveredRun:
+    """A run a summary read before its summary call, holding its stored order, status, and source snapshot."""
 
     run_id: str
     seq: int
     status: str
-    # Digest of the run's unfolded log_messages rows at snapshot time; catches in-place interrupted rewrites.
-    messages_digest: bytes | None = field(default=None, compare=False)
+    # Source snapshot compared only for the runs actually included at publication; catches in-place interrupted rewrites.
+    snapshot: AnyRunRecord | None = field(default=None, compare=False, repr=False)
 
     @property
     def visible(self) -> bool:
@@ -99,21 +98,19 @@ class StoredPrefixProof:
     """Atomic snapshot proof of a scope's stored prefix, validated inside the publishing write transaction."""
 
     based_on: int | None
-    covered: tuple[CoveredRun, ...]
+    covered: tuple[_CoveredRun, ...]
     tail: tuple[int, str, str] | None = None
     expected_scope_state: HistoryScopeState | None = None
     reject_paused: bool = False
 
-    @property
-    def tail_seq(self) -> int | None:
-        """Return the top-level tail sequence pinned by this proof, if any."""
-        return self.tail[0] if self.tail is not None else None
-
-    def subset(self, included_run_ids: Collection[str]) -> StoredPrefixProof:
-        """Return a proof covering only ``included_run_ids`` while preserving row and tail guards."""
+    def subset(self, included_run_ids: Collection[str], *, keep_tail_guard: bool = True) -> StoredPrefixProof:
+        """Return a proof covering only ``included_run_ids``, optionally retaining the idle-tail guards."""
+        included = tuple(run for run in self.covered if run.run_id in included_run_ids)
+        if not keep_tail_guard:
+            return StoredPrefixProof(based_on=self.based_on, covered=included)
         return StoredPrefixProof(
             based_on=self.based_on,
-            covered=tuple(run for run in self.covered if run.run_id in included_run_ids),
+            covered=included,
             tail=self.tail,
             expected_scope_state=self.expected_scope_state,
             reject_paused=self.reject_paused,
@@ -121,22 +118,13 @@ class StoredPrefixProof:
 
 
 @dataclass(frozen=True, slots=True)
-class _PrefixSnapshot:
-    """One-transaction read of a scope's latest summary, visible runs, pruned tool outputs, and prefix proof."""
+class FoldBasis:
+    """Atomic snapshot of what a mid-turn fold builds on: latest summary, visible runs, pruned map, and prefix proof."""
 
     proof: StoredPrefixProof
     summary: str | None
     runs: tuple[AnyRunRecord, ...]
     pruned_tool_outputs: dict[str, int]
-
-
-@dataclass(frozen=True, slots=True)
-class _ValidatedPrefix:
-    """Store-side state confirmed by ``_validate_prefix_proof`` inside one write transaction."""
-
-    latest_row: _SummaryRow | None
-    through: int
-    run_metadata: list[dict[str, Any] | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,73 +143,35 @@ def latest_row(storage: ConversationStore, *, session_id: str, scope_key: str) -
     return rows[-1] if rows else None
 
 
-def _run_message_rows(
-    connection: sqlite3.Connection,
-    names: TableNames,
-    run_ids: Sequence[str],
-) -> dict[str, list[tuple[int, str, str]]]:
-    """Return each run's unfolded ``(ord, message_id, data)`` rows in ``ord`` order."""
-    if not run_ids:
-        return {}
-    by_run: defaultdict[str, list[tuple[int, str, str]]] = defaultdict(list)
-    for run_id, order, message_id, data in connection.execute(
-        f"SELECT run_id, ord, message_id, data FROM {quote_identifier(names.log_messages)} "  # noqa: S608
-        "WHERE folded_by IS NULL AND run_id IN (SELECT value FROM json_each(?)) ORDER BY run_id, ord",
-        (json.dumps(list(run_ids)),),
-    ):
-        by_run[run_id].append((order, message_id, data))
-    return dict(by_run)
-
-
-def _digest_message_rows(rows: Sequence[tuple[int, str, str]]) -> bytes:
-    """Hash unfolded message rows with length-prefixed framing to detect any in-place rewrite."""
-    hasher = hashlib.blake2b(digest_size=16)
-    for order, message_id, data in rows:
-        hasher.update(f"{order}:{len(message_id)}:{message_id}:{len(data)}:".encode())
-        hasher.update(data.encode())
-    return hasher.digest()
-
-
-def _covered_runs_with_rows(
+def _select_covered_runs(
     connection: sqlite3.Connection,
     names: TableNames,
     *,
     session_id: str,
     run_ids: Sequence[str],
-) -> tuple[list[CoveredRun], dict[str, list[tuple[int, str, str]]]]:
+    snapshots: Mapping[str, AnyRunRecord],
+) -> list[_CoveredRun]:
     if not run_ids:
-        return [], {}
+        return []
     rows = connection.execute(
         f"SELECT run_id, seq, status FROM {quote_identifier(names.log_runs)} "  # noqa: S608
         "WHERE session_id = ? AND run_id IN (SELECT value FROM json_each(?)) ORDER BY seq",
         (session_id, json.dumps(list(run_ids))),
     ).fetchall()
-    found_ids = [run_id for run_id, _, _ in rows]
-    message_rows = _run_message_rows(connection, names, found_ids)
-    covered = [
-        CoveredRun(
-            run_id=run_id,
-            seq=seq,
-            status=status,
-            messages_digest=_digest_message_rows(message_rows.get(run_id, ())),
-        )
-        for run_id, seq, status in rows
-    ]
-    return covered, message_rows
+    return [_CoveredRun(run_id, seq, status, snapshots.get(run_id)) for run_id, seq, status in rows]
 
 
-def _stored_messages_match(expected: AnyRunRecord, rows: Sequence[tuple[int, str, str]]) -> bool:
+def _messages_match(expected: AnyRunRecord, stored: Sequence[Message]) -> bool:
     paused = expected.status is RunStatus.paused
-    expected_messages = [
+    kept = [
         message for message in expected.messages if not message.from_history and (paused or message.role != "system")
     ]
-    if len(expected_messages) != len(rows):
-        return False
-    for current, (_, _, data) in zip(expected_messages, rows, strict=True):
-        stored = Message.from_dict(json.loads(data))
-        if current != stored and Message.from_dict(current.to_dict()) != stored:
-            return False
-    return True
+    if kept == list(stored):
+        return True
+    return len(kept) == len(stored) and all(
+        current == actual or Message.from_dict(current.to_dict()) == actual
+        for current, actual in zip(kept, stored, strict=True)
+    )
 
 
 def _has_paused_run(connection: sqlite3.Connection, names: TableNames, session_id: str) -> bool:
@@ -246,68 +196,12 @@ def _latest_top_level_run(
     ).fetchone()
 
 
-def _stored_scope_state(
-    connection: sqlite3.Connection,
-    names: TableNames,
-    session_id: str,
-) -> HistoryScopeState | None:
-    session_row = connection.execute(
+def _stored_scope_state(connection: sqlite3.Connection, names: TableNames, session_id: str) -> HistoryScopeState | None:
+    row = connection.execute(
         f"SELECT metadata FROM {quote_identifier(names.sessions)} WHERE session_id = ?",  # noqa: S608
         (session_id,),
     ).fetchone()
-    return history_scope_state_from_metadata(decoded_mapping(session_row[0])) if session_row is not None else None
-
-
-def _read_tail_guard(
-    connection: sqlite3.Connection,
-    names: TableNames,
-    session: ConversationSession,
-) -> tuple[tuple[int, str, str], HistoryScopeState] | None:
-    expected_tail = next((run for run in reversed(session.runs) if run.parent_run_id is None), None)
-    if expected_tail is None:
-        return None
-    stored_tail = _latest_top_level_run(connection, names, session.session_id)
-    if (
-        stored_tail is None
-        or stored_tail[1:] != (expected_tail.run_id, expected_tail.status.value)
-        or _has_paused_run(connection, names, session.session_id)
-    ):
-        return None
-    expected_scope_state = history_scope_state_from_metadata(session.metadata)
-    if _stored_scope_state(connection, names, session.session_id) != expected_scope_state:
-        return None
-    return stored_tail, expected_scope_state
-
-
-def _tail_guard_matches(
-    connection: sqlite3.Connection,
-    names: TableNames,
-    session_id: str,
-    proof: StoredPrefixProof,
-) -> bool:
-    if proof.tail is not None and _latest_top_level_run(connection, names, session_id) != proof.tail:
-        return False
-    if proof.reject_paused and _has_paused_run(connection, names, session_id):
-        return False
-    return (
-        proof.expected_scope_state is None
-        or _stored_scope_state(connection, names, session_id) == proof.expected_scope_state
-    )
-
-
-def _loaded_runs_match_stored(
-    covered: Sequence[CoveredRun],
-    expected_by_id: Mapping[str, AnyRunRecord],
-    message_rows: Mapping[str, Sequence[tuple[int, str, str]]],
-) -> bool:
-    for run in covered:
-        expected = expected_by_id.get(run.run_id)
-        if expected is not None and (
-            expected.status.value != run.status
-            or not _stored_messages_match(expected, message_rows.get(run.run_id, ()))
-        ):
-            return False
-    return True
+    return history_scope_state_from_metadata(decoded_mapping(row[0])) if row is not None else None
 
 
 def read_prefix_proof(
@@ -318,27 +212,34 @@ def read_prefix_proof(
     previous_summary: str | None,
     require_unmodified_tail: bool = False,
 ) -> StoredPrefixProof | None:
-    """Capture a stored-prefix proof for ``run_ids`` in one transaction, verifying against loaded ``session`` runs."""
+    """Capture a stored-prefix proof for ``run_ids`` in one transaction, retaining ``session``'s run snapshots."""
     session_id, scope, names = session.session_id, owner_scope(session), storage.names
-    expected_by_id = {run.run_id: run for run in session.runs}
+    snapshots = {run.run_id: run for run in session.runs}
     with storage.transaction(write=False) as connection:
         latest = _rows(connection, names, session_id=session_id, scope_key=scope.key, latest_only=True)
         based_on = latest[-1].id if latest else None
         latest_summary = replayed_summary_text(latest[-1].summary) if latest else None
-        covered, message_rows = _covered_runs_with_rows(connection, names, session_id=session_id, run_ids=run_ids)
+        covered = _select_covered_runs(connection, names, session_id=session_id, run_ids=run_ids, snapshots=snapshots)
         if (
             latest_summary != previous_summary
             or {run.run_id for run in covered if run.visible} != set(run_ids)
-            or not _loaded_runs_match_stored(covered, expected_by_id, message_rows)
+            or any(run.snapshot is not None and run.snapshot.status.value != run.status for run in covered)
         ):
             return None
         tail: tuple[int, str, str] | None = None
         expected_scope_state: HistoryScopeState | None = None
         if require_unmodified_tail:
-            tail_guard = _read_tail_guard(connection, names, session)
-            if tail_guard is None:
+            expected_tail = next((run for run in reversed(session.runs) if run.parent_run_id is None), None)
+            tail = _latest_top_level_run(connection, names, session_id)
+            expected_scope_state = history_scope_state_from_metadata(session.metadata)
+            if (
+                expected_tail is None
+                or tail is None
+                or tail[1:] != (expected_tail.run_id, expected_tail.status.value)
+                or _has_paused_run(connection, names, session_id)
+                or _stored_scope_state(connection, names, session_id) != expected_scope_state
+            ):
                 return None
-            tail, expected_scope_state = tail_guard
     return StoredPrefixProof(
         based_on=based_on,
         covered=tuple(covered),
@@ -348,7 +249,7 @@ def read_prefix_proof(
     )
 
 
-def read_prefix_snapshot(storage: ConversationStore, *, session: ConversationSession) -> _PrefixSnapshot | None:
+def read_fold_basis(storage: ConversationStore, *, session: ConversationSession) -> FoldBasis | None:
     """Atomically load the latest summary, visible stored runs, pruned tool outputs, and prefix proof."""
     session_id, scope, names = session.session_id, owner_scope(session), storage.names
     with storage.transaction(write=False) as connection:
@@ -357,37 +258,25 @@ def read_prefix_snapshot(storage: ConversationStore, *, session: ConversationSes
         latest_summary = replayed_summary_text(latest[-1].summary) if latest else None
         loaded = storage.read_log(connection, session_id)
         runs = tuple(run for run in (loaded.runs if loaded is not None else ()) if replays_in_scope(run, scope))
-        run_ids = [run.run_id for run in runs]
-        covered, _ = _covered_runs_with_rows(connection, names, session_id=session_id, run_ids=run_ids)
-        if {run.run_id for run in covered if run.visible} != set(run_ids):
+        covered = _select_covered_runs(
+            connection,
+            names,
+            session_id=session_id,
+            run_ids=[run.run_id for run in runs],
+            snapshots={run.run_id: run for run in runs},
+        )
+        if {run.run_id for run in covered if run.visible} != {run.run_id for run in runs}:
             return None
         pruned_tool_outputs = (
             history_scope_state_from_metadata(decoded_mapping(loaded.row[1])).pruned_tool_output_map()
             if loaded is not None
             else {}
         )
-    return _PrefixSnapshot(
+    return FoldBasis(
         proof=StoredPrefixProof(based_on=based_on, covered=tuple(covered)),
         summary=latest_summary,
         runs=runs,
         pruned_tool_outputs=pruned_tool_outputs,
-    )
-
-
-def _digests_match_stored(
-    connection: sqlite3.Connection,
-    names: TableNames,
-    covered: Sequence[CoveredRun],
-) -> bool:
-    digest_ids = [run.run_id for run in covered if run.messages_digest is not None]
-    if not digest_ids:
-        return True
-    # IDs and seq alone cannot detect save_interrupted_record replacing messages in place.
-    message_rows = _run_message_rows(connection, names, digest_ids)
-    return all(
-        _digest_message_rows(message_rows.get(run.run_id, ())) == run.messages_digest
-        for run in covered
-        if run.messages_digest is not None
     )
 
 
@@ -398,9 +287,16 @@ def _validate_prefix_proof(
     session_id: str,
     scope_key: str,
     proof: StoredPrefixProof,
-) -> _ValidatedPrefix | None:
-    """Validate ``proof`` inside a write transaction; return confirmed row state or None when stale."""
-    if not _tail_guard_matches(connection, names, session_id, proof):
+) -> tuple[_SummaryRow | None, int, list[dict[str, Any] | None]] | None:
+    """Validate ``proof`` inside a write transaction, decoding only the included runs' unfolded messages."""
+    if (
+        (proof.tail is not None and _latest_top_level_run(connection, names, session_id) != proof.tail)
+        or (proof.reject_paused and _has_paused_run(connection, names, session_id))
+        or (
+            proof.expected_scope_state is not None
+            and _stored_scope_state(connection, names, session_id) != proof.expected_scope_state
+        )
+    ):
         return None
     latest = _rows(connection, names, session_id=session_id, scope_key=scope_key, latest_only=True)
     latest_row = latest[-1] if latest else None
@@ -411,25 +307,25 @@ def _validate_prefix_proof(
     ):
         return None
     if not proof.covered:
-        return _ValidatedPrefix(latest_row=latest_row, through=through, run_metadata=[])
-    run_ids = [run.run_id for run in proof.covered]
+        return latest_row, through, []
     stored = connection.execute(
         f"SELECT run_id, seq, status, metadata FROM {quote_identifier(names.log_runs)} "  # noqa: S608
         "WHERE session_id = ? AND run_id IN (SELECT value FROM json_each(?))",
-        (session_id, json.dumps(run_ids)),
+        (session_id, json.dumps([run.run_id for run in proof.covered])),
     ).fetchall()
     current = {run_id: (seq, status) for run_id, seq, status, _ in stored}
-    if any(current.get(run.run_id) != (run.seq, run.status) for run in proof.covered) or not _digests_match_stored(
-        connection,
-        names,
-        proof.covered,
-    ):
+    if any(current.get(run.run_id) != (run.seq, run.status) for run in proof.covered):
         return None
-    return _ValidatedPrefix(
-        latest_row=latest_row,
-        through=through,
-        run_metadata=[decoded_mapping(metadata) for *_, metadata in stored],
-    )
+    checked = [run for run in proof.covered if run.snapshot is not None]
+    if checked:
+        # IDs and seq alone cannot detect save_interrupted_record replacing messages in place.
+        stored_messages = read_run_messages(connection, names, [run.run_id for run in checked])
+        if any(
+            run.snapshot is not None and not _messages_match(run.snapshot, stored_messages.get(run.run_id, ()))
+            for run in checked
+        ):
+            return None
+    return latest_row, through, [decoded_mapping(metadata) for *_, metadata in stored]
 
 
 def attach_native_after_checkpoint(
@@ -448,27 +344,22 @@ def attach_native_after_checkpoint(
     if answer is None or answer.role != "assistant" or answer.from_history or not answer.id:
         return False
     with storage.log_transaction(session_id, session=session) as connection:
-        validated = _validate_prefix_proof(
-            connection,
-            names,
-            session_id=session_id,
-            scope_key=scope.key,
-            proof=proof,
-        )
+        validated = _validate_prefix_proof(connection, names, session_id=session_id, scope_key=scope.key, proof=proof)
         if validated is None:
             return False
+        latest_row, through, _ = validated
         visible_ids = [
             row[0]
             for row in connection.execute(
                 f"SELECT run_id FROM {quote_identifier(names.log_runs)} "  # noqa: S608
                 "WHERE session_id = ? AND parent_run_id IS NULL AND scope_key = ? AND kind = ? "
                 f"AND seq > ? AND status NOT IN ({NON_VISIBLE_RUN_STATUS_SQL}) ORDER BY seq",
-                (session_id, scope.key, scope.kind, validated.through),
+                (session_id, scope.key, scope.kind, through),
             )
         ]
         if visible_ids != [run.run_id for run in proof.covered]:
             return False
-        summary = replayed_summary_text(validated.latest_row.summary) if validated.latest_row is not None else None
+        summary = replayed_summary_text(latest_row.summary) if latest_row is not None else None
         if replay_basis(summary, runs) != checkpoint["basis"]:
             return False
         table = quote_identifier(names.log_messages)
@@ -494,39 +385,19 @@ def append_summary(
     *,
     session_id: str,
     scope_key: str,
-    based_on: int | None = None,
-    covered: Sequence[CoveredRun] = (),
+    proof: StoredPrefixProof,
     summary: str,
-    proof: StoredPrefixProof | None = None,
     fold: Fold | None = None,
     session: ConversationSession | None = None,
     initial_session: ConversationSession | None = None,
 ) -> int | None:
-    """Append one summary row after the newest covered run, unless its input went stale; return its id.
-
-    The input is stale when ``proof`` (or ``based_on`` / ``covered``) no longer matches the stored log: the scope's
-    latest row changed, a covered run sorts at or behind that row, a covered run is gone or has another ``seq``,
-    status, or unfolded message content than was read, an idle-tail guard no longer holds, or a cut removed the
-    fold's running run or its team run. The row's event sets come from the covered runs as they are stored now, so
-    metadata linked during the summary call counts, and for a fold also from the running run's live metadata, which
-    the row keeps as its provenance. A fold then stores what it took out of its run (``store_fold``).
-    ``initial_session``, when given, is the empty session row the append creates first when no write has yet, as a
-    first turn's fold needs when its summary call reported no usage. ``session``, when given, then holds the runs and
-    summary a load returns.
-    """
+    """Append one summary row after the newest covered run, unless ``proof`` went stale; return its id."""
     created, names = None, storage.names
-    effective_proof = proof if proof is not None else StoredPrefixProof(based_on=based_on, covered=tuple(covered))
     with storage.log_transaction(session_id, session=session) as connection:
-        validated = _validate_prefix_proof(
-            connection,
-            names,
-            session_id=session_id,
-            scope_key=scope_key,
-            proof=effective_proof,
-        )
+        validated = _validate_prefix_proof(connection, names, session_id=session_id, scope_key=scope_key, proof=proof)
         if validated is None:
             return None
-        run_metadata = list(validated.run_metadata)
+        _, through, run_metadata = validated
         provenance: tuple[str | None, ...] = (None, None, None)
         if fold is not None:
             if is_removed(connection, names, session_id, fold.run.run_id, fold.run.parent_run_id):
@@ -547,7 +418,7 @@ def append_summary(
                 session_id,
                 scope_key,
                 # With nothing covered, the row sorts where the latest one does.
-                max((run.seq for run in effective_proof.covered), default=validated.through),
+                max((run.seq for run in proof.covered), default=through),
                 summary,
                 _encoded(event_ids),
                 _encoded(seen),

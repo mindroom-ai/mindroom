@@ -225,6 +225,26 @@ def request_replay_basis(
     return replay_basis(summary, runs)
 
 
+def resumed_replay_basis(
+    summary: str | None,
+    runs: Sequence[AnyRunRecord],
+    paused: AnyRunRecord,
+    route: str,
+) -> str:
+    """Return the replay basis for a resume sending ``runs`` before ``paused``, or empty if a checkpoint would hide runs."""
+    basis = request_replay_basis(summary, runs, route)
+    if not basis:
+        return ""
+    for message in paused.messages:
+        for _, checkpoint_route, recorded, _ in _checkpoints(message):
+            if checkpoint_route != route:
+                continue
+            # A checkpoint already inside the paused run only covers the prefix that existed when it was emitted.
+            if recorded != basis and (recorded is not None or bool(runs)):
+                return ""
+    return basis
+
+
 def iter_readable_checkpoints(runs: Sequence[AnyRunRecord]) -> Iterator[tuple[int, int, bool, str, str]]:
     """Yield (run, position, after_answer, basis, summary) newest-first for readable checkpoints."""
     for index in range(len(runs) - 1, -1, -1):
@@ -246,12 +266,14 @@ class _NativeReplay:
 
     ``messages`` are the latest checkpoint with its tail and the system messages, or every message when none stands.
     Those before ``encrypted_from`` go without provider-encrypted state. ``boundary`` indexes the request's message
-    the replay starts over at, -1 for none: usage an answer up to it reported sized another replay.
+    the replay starts over at, -1 for none: usage an answer up to it reported sized another replay. ``route`` is the
+    effective checkpoint route for serializers, None when stripped, reset, or suppressed by an incomplete checkpoint.
     """
 
     messages: list[Message]
     encrypted_from: int = 0
     boundary: int = -1
+    route: str | None = None
 
 
 def native_replay(
@@ -267,23 +289,18 @@ def native_replay(
     state, as a ``stripped`` request sends them all.
     """
     if stripped:
-        return _NativeReplay(list(messages), encrypted_from=len(messages), boundary=len(messages))
+        return _NativeReplay(list(messages), encrypted_from=len(messages), boundary=len(messages), route=None)
     active_route = (
         None if route is not None and any(_has_incomplete_checkpoint(message, route) for message in messages) else route
     )
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
         if checkpoint_items(message, active_route):
-            return _NativeReplay(checkpoint_tail(messages, index), boundary=index)
+            return _NativeReplay(checkpoint_tail(messages, index), boundary=index, route=active_route)
         if (
             reset_scope is not None
             and message.role == "assistant"
             and message.meta.encrypted_replay_reset == reset_scope
         ):
-            return _NativeReplay(list(messages), encrypted_from=index, boundary=index)
-    return _NativeReplay(list(messages))
-
-
-def native_replay_messages(messages: Sequence[Message], route: str | None) -> list[Message]:
-    """Project the latest checkpoint plus tail, retaining current system messages."""
-    return native_replay(messages, route).messages
+            return _NativeReplay(list(messages), encrypted_from=index, boundary=index, route=None)
+    return _NativeReplay(list(messages), route=active_route)

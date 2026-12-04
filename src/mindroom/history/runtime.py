@@ -483,38 +483,6 @@ def _record_pending_idle_compaction(
     lifecycle.record_idle(pending, on_delivered)
 
 
-async def prepare_unreplayed_scope_history(
-    *,
-    sizer: RequestSizer,
-    frame: RequestFrame,
-    resolved_inputs: HistoryPreparationInputs,
-    reason: str = "scheduled_history_disabled",
-    pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
-) -> PreparedScopeHistory:
-    """Build a prepared scope state for a turn barred from persisted replay, without touching durable scope state."""
-    model = sizer.model
-    execution_plan = resolved_inputs.execution_plan
-    static_tokens, policy_static_tokens = await asyncio.to_thread(frame_static_tokens, model, frame)
-    native_history = configure_native_history(
-        model,
-        plan=execution_plan,
-        history_settings=resolved_inputs.history_settings,
-        session=None,
-        allowed=False,
-        runs=(),
-        static_tokens=policy_static_tokens,
-    )
-    return PreparedScopeHistory(
-        session=None,
-        resolved_inputs=resolved_inputs,
-        compaction_decision=CompactionDecision(mode="none", reason=reason),
-        native_history=native_history,
-        model=model,
-        static_tokens=static_tokens,
-        pruned_tool_output_version=pruned_tool_output_version,
-    )
-
-
 async def _maybe_run_on_demand_native_compaction(
     *,
     scope_context: ScopeSessionContext,
@@ -546,6 +514,9 @@ async def _maybe_run_on_demand_native_compaction(
             initial_size=(sized.request, sized.size),
         )
         return visible_runs, refreshed, "none"
+    session = scope_context.session
+    assert session is not None
+    summary_before = session.summary
     prefix_tokens, compact = attempt
     native_result = await run_scope_compaction_with_lifecycle(
         mode="auto",
@@ -558,14 +529,19 @@ async def _maybe_run_on_demand_native_compaction(
         compaction_lifecycle=compaction_lifecycle,
         compact=compact,
     )
-    session = scope_context.session
-    assert session is not None
     updated_runs = scope_visible_runs(session)
     updated_native = configure_native(session=session, runs=updated_runs)
+    unchanged = (
+        native_result.outcome is None
+        and session.summary == summary_before
+        and updated_native == sized.native_history
+        and updated_runs == visible_runs
+    )
     refreshed = await size_replay(
         visible_runs=updated_runs,
         native_history=updated_native,
-        defer_client_compaction=native_result.outcome is not None,
+        defer_client_compaction=False,
+        initial_size=(sized.request, sized.size) if unchanged else None,
     )
     return updated_runs, refreshed, native_result.reply_outcome
 
@@ -591,17 +567,11 @@ async def prepare_scope_history(
     ``frame`` holds what the run's first request holds around the scope's history, with the turn as provisionally
     prepared; compaction is decided from that request's size.
     """
-    if max_persisted_messages is not None and max_persisted_messages <= 0:
-        return await prepare_unreplayed_scope_history(
-            sizer=sizer,
-            frame=frame,
-            resolved_inputs=resolved_inputs,
-            pruned_tool_output_version=pruned_tool_output_version,
-        )
     model = sizer.model
     execution_plan = resolved_inputs.execution_plan
     # Encoding a long prompt would stall the replies sharing the event loop.
     static_tokens, policy_static_tokens = await asyncio.to_thread(frame_static_tokens, model, frame)
+    persisted_replay_disabled = max_persisted_messages is not None and max_persisted_messages <= 0
     whole_history_allowed = max_persisted_messages is None
     configure_native = partial(
         configure_native_history,
@@ -611,18 +581,22 @@ async def prepare_scope_history(
         allowed=allow_native_compaction and whole_history_allowed,
         static_tokens=policy_static_tokens,
     )
-    if scope_context is None or scope_context.session is None:
+    if persisted_replay_disabled or scope_context is None or scope_context.session is None:
         native_history = configure_native(session=None, runs=())
-        _remember_scope_frame(scope_context, frame, native_history)
+        if not persisted_replay_disabled:
+            _remember_scope_frame(scope_context, frame, native_history)
         return PreparedScopeHistory(
             session=None,
             resolved_inputs=resolved_inputs,
-            compaction_decision=CompactionDecision(mode="none", reason="missing_session"),
+            compaction_decision=CompactionDecision(
+                mode="none",
+                reason="scheduled_history_disabled" if persisted_replay_disabled else "missing_session",
+            ),
             native_history=native_history,
             model=model,
             static_tokens=static_tokens,
             pruned_tool_output_version=pruned_tool_output_version,
-            max_persisted_messages=max_persisted_messages,
+            max_persisted_messages=None if persisted_replay_disabled else max_persisted_messages,
         )
 
     session = scope_context.session

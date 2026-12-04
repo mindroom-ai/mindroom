@@ -51,7 +51,7 @@ from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt
 from mindroom.response_turn import TurnSinks, build_matrix_run_metadata
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.session_storage.summary_rows import Fold, append_summary
+from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage.storage import run_usage_snapshot
@@ -606,8 +606,7 @@ async def test_redacting_a_reply_removes_an_attempt_whose_calls_a_mid_turn_fold_
         store,
         session_id=_SESSION,
         scope_key=_SCOPE.key,
-        based_on=None,
-        covered=[],
+        proof=StoredPrefixProof(based_on=None, covered=()),
         summary="PRIVATE_RESULT from this turn",
         fold=fold,
         session=session,

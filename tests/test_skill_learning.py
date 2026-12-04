@@ -1573,8 +1573,7 @@ async def test_compaction_never_lowers_the_count_and_the_replay_sees_its_summary
         storage,
         session_id="session",
         scope_key="agent:mind",
-        based_on=None,
-        covered=[],
+        proof=summary_rows.StoredPrefixProof(based_on=None, covered=()),
         summary="The user wants release notes in the #deploys channel.",
     )
     model = _model()

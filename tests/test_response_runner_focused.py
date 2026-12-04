@@ -154,7 +154,7 @@ from mindroom.runtime_shutdown import (
     ResponseShutdownTimeoutError,
     RuntimeShutdownIntent,
 )
-from mindroom.session_storage.summary_rows import Fold, append_summary
+from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
 from mindroom.stop import SpanRegistry
 from mindroom.streaming import (
     INTERRUPTED_RESPONSE_NOTE,
@@ -2018,8 +2018,7 @@ async def test_restart_does_not_send_a_folded_wake_again(tmp_path: Path, fold: s
                 storage,
                 session_id=session.session_id,
                 scope_key=scope.key,
-                based_on=None,
-                covered=[],
+                proof=StoredPrefixProof(based_on=None, covered=()),
                 summary="The job was collected.",
                 fold=Fold(checkpoint, (wake, call, result), frozenset()),
                 session=session,

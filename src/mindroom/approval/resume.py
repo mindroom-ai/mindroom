@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Protocol
 from mindroom.agent_loop.run import resume_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.approval.receipt_readers import add_approval_receipt_reader
-from mindroom.history.native import restore_native_history, with_native_history
+from mindroom.history.native import rebase_resumed_native_history, restore_native_history, with_native_history
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import build_resume_request, replayed_history
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
@@ -156,6 +156,14 @@ def resume_from_session(
         compaction_requests=compaction_requests,
         tool_output_reader=tool_output_reader,
     )
+    template = rebase_resumed_native_history(
+        spec.model,
+        request_template,
+        persisted_run=paused,
+        session=storage.session if storage.scope is not None else None,
+        replay_plan=plan,
+        history_settings=settings,
+    )
     return resume_agent(
         spec,
         paused,
@@ -169,7 +177,7 @@ def resume_from_session(
         context=context,
         hooks=hooks,
         persist=persist,
-        request_template=request_template,
+        request_template=template,
     )
 
 
@@ -294,7 +302,13 @@ class ResumeRunner:
     def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:
         """Resume ``paused`` with ``decisions``; the stream ends with ``RunFinished`` as ``resume_agent``'s does."""
         build = self.build
-        native = restore_native_history(build.spec.model, persisted_run=paused, session=self.storage.session)
+        native = restore_native_history(
+            build.spec.model,
+            persisted_run=paused,
+            session=self.storage.session if self.storage.scope is not None else None,
+            replay_plan=self._replay_plan,
+            history_settings=build.history_settings,
+        )
         template = with_native_history(build.request_template, native)
         if self.storage.store is not None and build.spec.model.capabilities.system_updates:
             # The paused run was sent the prompt its conversation held: the resume's requests all send it, read only.

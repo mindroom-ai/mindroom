@@ -24,7 +24,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import watch_session_row
-from mindroom.session_storage.summary_rows import CoveredRun, Fold
+from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, _CoveredRun
 from mindroom.session_storage.types import ConversationSession
 from tests.conftest import delete_runs, seed_session_row
 
@@ -90,15 +90,15 @@ def _latest_id(store: ConversationStore, scope_key: str = _AGENT) -> int | None:
     return latest.id if latest is not None else None
 
 
-def _covered_runs(store: ConversationStore, *, session_id: str, run_ids: Sequence[str]) -> list[CoveredRun]:
+def _covered_runs(store: ConversationStore, *, session_id: str, run_ids: Sequence[str]) -> list[_CoveredRun]:
     with store.transaction(write=False) as connection:
-        covered, _ = summary_rows._covered_runs_with_rows(
+        return summary_rows._select_covered_runs(
             connection,
             store.names,
             session_id=session_id,
             run_ids=run_ids,
+            snapshots={},
         )
-        return covered
 
 
 def _chunk(store: ConversationStore, run_ids: list[str], summary: str, scope_key: str = _AGENT) -> int | None:
@@ -107,13 +107,15 @@ def _chunk(store: ConversationStore, run_ids: list[str], summary: str, scope_key
         store,
         session_id="s1",
         scope_key=scope_key,
-        based_on=_latest_id(store, scope_key),
-        covered=_covered_runs(store, session_id="s1", run_ids=run_ids),
+        proof=StoredPrefixProof(
+            based_on=_latest_id(store, scope_key),
+            covered=tuple(_covered_runs(store, session_id="s1", run_ids=run_ids)),
+        ),
         summary=summary,
     )
 
 
-def _basis(store: ConversationStore, scope_key: str) -> tuple[int | None, list[CoveredRun]]:
+def _basis(store: ConversationStore, scope_key: str) -> tuple[int | None, list[_CoveredRun]]:
     """Read a fold's basis: the latest row and the visible top-level runs a load returns after it."""
     loaded = store.load_session("s1")
     run_ids = [
@@ -131,7 +133,7 @@ def _fold(
     *,
     folded: Sequence[Message] = (),
     members: Sequence[str] = (),
-    basis: tuple[int | None, list[CoveredRun]] | None = None,
+    basis: tuple[int | None, list[_CoveredRun]] | None = None,
 ) -> int | None:
     """Fold the stored runs a load replays and part of the running ``run``, as a mid-turn fold commits."""
     scope_key = _TEAM if isinstance(run, TeamRunRecord) else _AGENT
@@ -140,8 +142,7 @@ def _fold(
         store,
         session_id="s1",
         scope_key=scope_key,
-        based_on=based_on,
-        covered=covered,
+        proof=StoredPrefixProof(based_on=based_on, covered=tuple(covered)),
         summary=summary,
         fold=Fold(run=run, messages=tuple(folded), member_run_ids=frozenset(members)),
         initial_session=_session("team" if scope_key == _TEAM else "agent"),
@@ -320,9 +321,9 @@ def test_covered_runs_read_seq_and_status_in_log_order(store: ConversationStore)
     covered = _covered_runs(store, session_id="s1", run_ids=["r2", "p1", "r0", "missing"])
 
     assert covered == [
-        CoveredRun("r0", 1, RunStatus.completed.value),
-        CoveredRun("p1", 2, RunStatus.paused.value),
-        CoveredRun("r2", 3, RunStatus.completed.value),
+        _CoveredRun("r0", 1, RunStatus.completed.value),
+        _CoveredRun("p1", 2, RunStatus.paused.value),
+        _CoveredRun("r2", 3, RunStatus.completed.value),
     ]
     assert [run.visible for run in covered] == [True, False, True]
     assert _covered_runs(store, session_id="s2", run_ids=["r0"]) == []
@@ -357,8 +358,7 @@ def test_an_append_refuses_input_that_changed_since_it_was_read(store: Conversat
         store,
         session_id="s1",
         scope_key=_AGENT,
-        based_on=based_on,
-        covered=covered,
+        proof=StoredPrefixProof(based_on=based_on, covered=tuple(covered)),
         summary="stale",
     )
 
@@ -1216,8 +1216,16 @@ def test_text_compaction_cas_rejects_same_seq_interrupted_answer_replacement(sto
     assert store.save_interrupted_record(separate, rewritten) == "written"
     assert _query(store, "SELECT run_id, seq FROM code_sessions_log_runs ORDER BY seq") == seq_before
 
-    # Both already-captured proofs and a fresh basis read against the stale loaded session reject publication.
-    assert read_chunk_basis(store, stale_snapshot, ["r0", "r1"], previous_summary=None) is None
+    # Both already-captured proofs and a fresh proof carrying the stale snapshot reject publication of the rewritten run.
+    stale_proof = read_chunk_basis(store, stale_snapshot, ["r0", "r1"], previous_summary=None)
+    assert stale_proof is not None
+    assert not append_compaction_chunk(
+        store,
+        session=stale_snapshot,
+        basis=stale_proof,
+        included_run_ids=("r0",),
+        summary="stale snapshot chunk",
+    )
     assert not append_compaction_chunk(
         store,
         session=session,
@@ -1233,6 +1241,28 @@ def test_text_compaction_cas_rejects_same_seq_interrupted_answer_replacement(sto
         fold=Fold(run=_run("live"), messages=(), member_run_ids=frozenset()),
     )
     assert _query(store, "SELECT id, summary FROM code_sessions_log_summaries") == []
+
+    # Publication compares only the included prefix: rewriting an unincluded suffix run does not block an earlier chunk.
+    fresh = _loaded(store)
+    chunk_proof = read_chunk_basis(store, fresh, ["r0", "r1"], previous_summary=None)
+    assert chunk_proof is not None
+    suffix_writer = _loaded(store)
+    suffix_writer.runs[1].messages[0].content = "Suffix rewritten in place."
+    assert store.save_interrupted_record(suffix_writer, suffix_writer.runs[1]) == "written"
+    assert append_compaction_chunk(
+        store,
+        session=fresh,
+        basis=chunk_proof,
+        included_run_ids=("r0",),
+        summary="S0 unaffected by suffix",
+    )
+    assert not append_compaction_chunk(
+        store,
+        session=fresh,
+        basis=chunk_proof,
+        included_run_ids=("r1",),
+        summary="S1 stale suffix",
+    )
 
 
 def test_ordinary_chunk_permits_unrelated_later_append_while_idle_tail_guard_rejects_paused_or_metadata_change(

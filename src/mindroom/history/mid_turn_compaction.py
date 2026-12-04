@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from functools import partial
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -19,9 +18,9 @@ from mindroom.constants import AI_RUN_METADATA_KEY, PRIOR_USAGE_BY_RUN_METADATA_
 from mindroom.helper_usage import get_helper_usage_owner
 from mindroom.history.compaction import (
     ConversationChangedError,
-    commit_compaction,
     compact_running_turn,
     compaction_hooks_registered,
+    emit_compaction_hook,
     iso_utc_now,
     projected_messages_transcript,
     scope_usage_recorder,
@@ -55,7 +54,8 @@ from mindroom.history.tool_pruning import (
     is_prunable_tool_output,
     select_mid_turn_tier1_prune_ids,
 )
-from mindroom.history.types import CompactionOutcome, owner_scope
+from mindroom.history.types import owner_scope
+from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.messages import (
     is_consumable_runtime_event,
     is_media_follow_up,
@@ -82,6 +82,7 @@ if TYPE_CHECKING:
         CompactionLifecycle,
         CompactionLifecycleProgress,
         CompactionMode,
+        CompactionOutcome,
         HistoryPreparationInputs,
         HistoryScope,
         ResolvedHistorySettings,
@@ -587,31 +588,31 @@ async def _summarize(
                     if compaction_hooks_registered()
                     else ()
                 )
-                outcome = CompactionOutcome(
-                    mode=hook_mode,
-                    session_id=record.session_id or "",
-                    scope=compaction.scope.key,
-                    summary=summary,
-                    summary_model=summary_model.name,
-                    before_tokens=request_tokens,
-                    after_tokens=rewritten_tokens,
-                    window_tokens=inputs.execution_plan.replay_window_tokens or 0,
-                    threshold_tokens=inputs.execution_plan.trigger_threshold_tokens or 0,
-                    runs_before=compacted_run_count or 0,
-                    runs_after=1,
-                    compacted_run_count=compacted_run_count or 0,
-                    compacted_at=iso_utc_now(),
-                    history_budget_tokens=policy.limit,
-                )
-                await commit_compaction(
-                    outcome,
+                workspace_root = await emit_compaction_hook(
+                    event_name=EVENT_COMPACTION_BEFORE,
                     scope=compaction.scope,
-                    kind="run_local",
                     transcript=transcript,
-                    on_commit=partial(_apply_rewrite, messages, rewritten, layout, record, mark_stem=False),
-                    hook_mode=hook_mode,
-                    before_run_count=compacted_run_count,
-                    hook_run_count=compacted_run_count,
+                    session_id=record.session_id or "",
+                    token_count_before=request_tokens,
+                    kind="run_local",
+                    mode=hook_mode,
+                    compacted_run_count=compacted_run_count,
+                )
+                _apply_rewrite(messages, rewritten, layout, record, mark_stem=False)
+                await emit_compaction_hook(
+                    event_name=EVENT_COMPACTION_AFTER,
+                    scope=compaction.scope,
+                    transcript=transcript,
+                    session_id=record.session_id or "",
+                    token_count_before=request_tokens,
+                    token_count_after=rewritten_tokens,
+                    compaction_summary=summary,
+                    kind="run_local",
+                    mode=hook_mode,
+                    summary_model=summary_model.name,
+                    compacted_at=iso_utc_now(),
+                    compacted_run_count=compacted_run_count,
+                    workspace_root=workspace_root,
                 )
 
             return _Fold(summary_message, rewritten_tokens, commit=commit_run_local)

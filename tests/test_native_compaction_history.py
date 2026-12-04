@@ -67,12 +67,13 @@ from mindroom.native_compaction import (
     extract_native_checkpoint,
     iter_readable_checkpoints,
     native_replay,
-    native_replay_messages,
     replay_basis,
     request_replay_basis,
 )
+from mindroom.providers.anthropic.native_compaction import native_replay_messages_for_route
 from mindroom.providers.assistant_turn import stamp_model
-from mindroom.providers.openai.responses_wire import conversation_digest
+from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
+from mindroom.providers.openai.responses_wire import conversation_digest, responses_replay
 from mindroom.providers.registry import build_model_provider
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage import summary_rows
@@ -1106,10 +1107,15 @@ def test_native_replay_starts_over_at_the_later_of_a_checkpoint_and_a_reset() ->
     assert replayed(checkpoint_first, reset_scope="scope-1") == _NativeReplay(checkpoint_first, 4, 4)
     # A checkpoint after the reset stands for what precedes it, the reset included.
     after_checkpoint = [system, checkpoint, follow_up]
-    assert replayed(reset_first, reset_scope="scope-1") == _NativeReplay(after_checkpoint, 0, 4)
+    assert replayed(reset_first, reset_scope="scope-1") == _NativeReplay(after_checkpoint, 0, 4, route="route-1")
     # Another route's reset, or a route that records none, leaves the checkpoint standing.
-    assert replayed(checkpoint_first, reset_scope="scope-2") == _NativeReplay([system, *checkpoint_first[2:]], 0, 2)
-    assert replayed(checkpoint_first).messages == native_replay_messages(checkpoint_first, "route-1")
+    assert replayed(checkpoint_first, reset_scope="scope-2") == _NativeReplay(
+        [system, *checkpoint_first[2:]],
+        0,
+        2,
+        route="route-1",
+    )
+    assert replayed(checkpoint_first).messages == native_replay(checkpoint_first, "route-1").messages
     # A request resent without encrypted state replays everything rebuilt, and no earlier usage sizes it.
     assert replayed(checkpoint_first, reset_scope="scope-1", stripped=True) == _NativeReplay(checkpoint_first, 6, 6)
     assert native_replay(checkpoint_first, None) == _NativeReplay(checkpoint_first)
@@ -1756,6 +1762,7 @@ async def test_foreground_native_compaction_records_outcome_stays_native_within_
 
     assert prepared.compaction_reply_outcome == "success"
     assert prepared.compaction_decision.mode == "none"
+    assert prepared.compaction_decision.reason == "trigger_unreachable"
     assert prepared.native_history is not None
     assert prepared.native_history.native_compaction is not None
     assert prepared.session is not None
@@ -1799,6 +1806,158 @@ async def test_foreground_native_compaction_records_outcome_stays_native_within_
     assert len(sized_requests) == 2
     assert sum("Incoming prompt." in str(req.messages[-1].content) for req in sized_requests) == 1
     assert not tiny_wire.requests
+
+
+@pytest.mark.asyncio
+async def test_foreground_native_compaction_falls_back_when_post_checkpoint_request_exceeds_reachable_trigger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With fixed input below trigger, a post-checkpoint request still above trigger falls back to portable compaction."""
+    verbose_checkpoint = {
+        "type": "compaction",
+        "content": "<summary>" + "Detailed prior conversation recap. " * 1_100 + "</summary>",
+        "signature": "sig-verbose",
+    }
+    wire = Wire(httpx.Response(200, json=claude_message([verbose_checkpoint], stop_reason="compaction")))
+    model, _native, config, context, _warm = _direct_claude_scope(tmp_path, wire, threshold=10_000)
+    portable = summary_model("Portable soft-trigger fallback.")
+    install_model_providers(monkeypatch, {"default": portable})
+    # Fixed input stays below the 10k trigger (~7.2k tokens), while checkpoint (~5k) + fixed input exceeds 10k.
+    frame = request_frame("Incoming prompt context. " * 1_000)
+    static_tokens = model.request_tokens(frame.request(history=(), summary=None, native=None))
+    assert 4_000 < static_tokens < 10_000
+    lifecycle = RecordingCompactionLifecycle()
+
+    prepared = await _prepare(model, config, context, lifecycle=lifecycle, frame=frame)
+
+    assert len(wire.requests) == 1
+    assert len(portable.requests) == 1
+    assert prepared.compaction_reply_outcome == "success"
+    assert prepared.compaction_decision.mode == "required"
+    assert prepared.compaction_decision.reason == "over_trigger_native_disabled"
+    assert prepared.native_history is not None
+    assert prepared.native_history.native_compaction is None
+    assert prepared.session is not None
+    assert prepared.session.summary is not None
+    assert prepared.session.summary.text == "Portable soft-trigger fallback."
+
+
+def test_incomplete_checkpoint_suppresses_earlier_checkpoint_in_claude_and_responses_serializers(
+    tmp_path: Path,
+) -> None:
+    """When an incomplete checkpoint disables slicing on a route, neither Claude nor Responses emits earlier checkpoints."""
+    route = "route-shared"
+    claude_checkpoint = {
+        "type": "compaction",
+        "content": "<summary>Earlier Claude summary</summary>",
+        "signature": "sig",
+    }
+    responses_checkpoint = {"type": "compaction", "id": "cmp_old", "encrypted_content": "enc-old"}
+    earlier_claude = Message(
+        role="assistant",
+        content="Earlier Claude answer",
+        provider_data={CLAUDE_BLOCKS_KEY: [{"type": "text", "text": "Earlier Claude answer"}]},
+        meta=MessageMeta(
+            native_compaction={
+                "route": route,
+                "threshold": 10_000,
+                "basis": "valid-basis",
+                "checkpoint_prefix": True,
+                "items": [claude_checkpoint, {"type": "text", "text": "Earlier Claude answer"}],
+            },
+        ),
+    )
+    incomplete_claude = Message(
+        role="assistant",
+        content="Incomplete Claude answer",
+        provider_data={CLAUDE_BLOCKS_KEY: [{"type": "text", "text": "Incomplete Claude answer"}]},
+        meta=MessageMeta(
+            native_compaction={
+                "route": route,
+                "threshold": 10_000,
+                "basis": "",
+                "checkpoint_prefix": True,
+                "items": [
+                    {"type": "compaction", "content": "<summary>Incomplete</summary>", "signature": "sig-bad"},
+                    {"type": "text", "text": "Incomplete Claude answer"},
+                ],
+            },
+        ),
+    )
+    claude_messages = [
+        Message(role="user", content="Earlier canonical prompt"),
+        earlier_claude,
+        Message(role="user", content="Middle prompt"),
+        incomplete_claude,
+        Message(role="user", content="Latest prompt"),
+    ]
+    projected_claude = native_replay(claude_messages, route)
+    assert projected_claude.messages == claude_messages
+    assert projected_claude.route is None
+    replayed_claude, replays_checkpoint = native_replay_messages_for_route(
+        claude_messages,
+        route=route,
+        manual_thinking=False,
+    )
+    assert not replays_checkpoint
+    assert len(replayed_claude) == len(claude_messages)
+    assert replayed_claude[0].content == "Earlier canonical prompt"
+    assert not any(
+        block.get("type") == "compaction"
+        for msg in replayed_claude
+        for block in (msg.provider_data or {}).get(CLAUDE_BLOCKS_KEY, [])
+    )
+
+    earlier_responses = Message(
+        role="assistant",
+        content="Earlier Responses answer",
+        meta=MessageMeta(
+            native_compaction={
+                "route": route,
+                "threshold": 10_000,
+                "basis": "valid-basis",
+                "checkpoint_prefix": True,
+                "items": [responses_checkpoint],
+            },
+        ),
+    )
+    incomplete_responses = Message(
+        role="assistant",
+        content="Incomplete Responses answer",
+        meta=MessageMeta(
+            native_compaction={
+                "route": route,
+                "threshold": 10_000,
+                "basis": "",
+                "checkpoint_prefix": True,
+                "items": [{"type": "compaction", "id": "cmp_bad", "encrypted_content": "enc-bad"}],
+            },
+        ),
+    )
+    responses_messages = [
+        Message(role="user", content="Earlier canonical prompt"),
+        earlier_responses,
+        Message(role="user", content="Middle prompt"),
+        incomplete_responses,
+        Message(role="user", content="Latest prompt"),
+    ]
+    native_settings = NativeCompactionReplay(route=route, threshold=10_000, basis="next-basis")
+    replay_state = responses_replay(
+        responses_messages,
+        store=False,
+        portable_replay=True,
+        native_compaction=native_settings,
+    )
+    assert replay_state.native_route is None
+    wire_input = responses_adapter(tmp_path)._request_kwargs(
+        ModelRequest(messages=tuple(responses_messages), portable_replay=True, native_compaction=native_settings),
+    )["input"]
+    assert not any(isinstance(item, dict) and item.get("type") == "compaction" for item in wire_input)
+    rendered = json.dumps(wire_input)
+    assert "Earlier canonical prompt" in rendered
+    assert "Middle prompt" in rendered
+    assert "Latest prompt" in rendered
 
 
 @pytest.mark.asyncio

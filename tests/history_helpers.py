@@ -612,8 +612,7 @@ def seed_summary(storage: ConversationStore, session: ConversationSession, scope
         storage,
         session_id=session.session_id,
         scope_key=scope.key,
-        based_on=latest.id if latest is not None else None,
-        covered=[],
+        proof=summary_rows.StoredPrefixProof(based_on=latest.id if latest is not None else None, covered=()),
         summary=summary,
         session=session,
     )
@@ -682,8 +681,7 @@ def store_fold(
         storage,
         session_id=session_id,
         scope_key=scope.key,
-        based_on=latest.id if latest is not None else None,
-        covered=[],
+        proof=summary_rows.StoredPrefixProof(based_on=latest.id if latest is not None else None, covered=()),
         summary="FOLD",
         fold=summary_rows.Fold(
             run=run,
