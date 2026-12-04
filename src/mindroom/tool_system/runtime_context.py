@@ -130,7 +130,7 @@ class ToolRuntimeContext:
     # Whether people see this turn's calls in its reply, which tool hooks read as ``shown``; only a reply that shows tool
     # calls in a turn that is not quiet sets it.
     tool_calls_shown: bool = False
-    # Only Matrix reply runners set this. Listening, voice, and standalone scripts have no normal Matrix reply.
+    # Quiet turns can send explicitly without a final reply; detached tool calls have no reply at all.
     _matrix_reply_available: bool = field(default=False, kw_only=True, repr=False, compare=False)
     # The agent turn the calls run in, and in a delegated child's turn the turn that delegated it; None outside a turn.
     turn_id: str | None = None
@@ -155,7 +155,7 @@ class ToolRuntimeContext:
 
     @property
     def matrix_reply_available(self) -> bool:
-        """Whether the turn can post its normal text reply in this Matrix conversation."""
+        """Whether tools should leave ordinary text for the turn's normal Matrix reply."""
         return self._matrix_reply_available
 
     def with_turn_restrictions(self, restrictions: TurnRestrictions) -> ToolRuntimeContext:

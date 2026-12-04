@@ -2192,7 +2192,7 @@ class ResponseRunner:
             tool_context=replace(
                 tool_context,
                 tool_calls_shown=show_tool_calls and not request.quiet,
-                _matrix_reply_available=True,
+                _matrix_reply_available=not request.quiet,
             ),
         )
         self._set_span_reply_model(runtime.active_model_name)
@@ -2729,8 +2729,8 @@ class ResponseRunner:
             tool_context=replace(
                 tool_context,
                 tool_calls_shown=show_tool_calls and not request.quiet,
-                # Contacts can only answer through matrix_message; silent schedules can still post a final report.
-                _matrix_reply_available=request.contact is None,
+                # Contacts and silent schedules can send through tools without a final reply.
+                _matrix_reply_available=request.contact is None and not request.quiet,
             ),
             participation=participation,
             budget_fallback_from=turn_model.budget_fallback_from,

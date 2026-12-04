@@ -1409,7 +1409,7 @@ class ApprovalContinuationRunner:
         tool_context = replace(
             tool_context,
             tool_calls_shown=continuation.show_tool_calls and not request.quiet,
-            _matrix_reply_available=request.contact is None,
+            _matrix_reply_available=request.contact is None and not request.quiet,
         )
         if cli_approval_handler is not None:
             tool_context = replace(tool_context, cli_approval_handler=cli_approval_handler)
