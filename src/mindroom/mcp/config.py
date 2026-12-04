@@ -193,6 +193,13 @@ class MCPServerConfig(BaseModel):
     exclude_tools: list[str] = Field(default_factory=list, description="Optional remote tool denylist")
     startup_timeout_seconds: float = Field(default=20.0, gt=0, description="Startup timeout")
     call_timeout_seconds: float = Field(default=120.0, gt=0, description="Default call timeout")
+    close_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        strict=True,
+        allow_inf_nan=False,
+        description="Close timeout",
+    )
     max_concurrent_calls: int = Field(default=1, ge=1, description="Maximum concurrent calls")
     auto_reconnect: bool = Field(default=True, description="Whether to reconnect automatically")
 

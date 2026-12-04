@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from contextvars import Context
 from dataclasses import dataclass
 from time import monotonic
@@ -88,6 +88,8 @@ _DISCOVERY_RETRY_MAX_DELAY_SECONDS = 60.0
 _STALE_REFRESH_MIN_INTERVAL_SECONDS = 60.0
 # Bound request-local retries when concurrent credential or config publication keeps invalidating leases.
 _MAX_REQUEST_STATE_RETRIES = 8
+# Keep part of each graceful close budget available to drain cancellation.
+_MAX_CLOSE_CANCEL_DRAIN_SECONDS = 0.1
 
 
 def _discovery_retry_delay_seconds(consecutive_failures: int) -> float:
@@ -224,6 +226,7 @@ class MCPServerManager:
         self._states: dict[str, MCPServerState] = {}
         self._scoped_states: dict[_MCPSessionKey, MCPServerState] = {}
         self._retiring_states: dict[int, MCPServerState] = {}
+        self._abandoned_session_owners: set[tuple[asyncio.Task[None], str, _MCPOAuthScopeKey | None]] = set()
         self._scope_retirement_locks: WeakValueDictionary[_MCPOAuthScopeKey, asyncio.Lock] = WeakValueDictionary()
         self._retired_scope_keys: set[_MCPOAuthScopeKey] = set()
         self._state_lifecycle_lock = asyncio.Lock()
@@ -654,6 +657,11 @@ class MCPServerManager:
                         states.append(state)
                         seen_state_ids.add(id(state))
                 await run_coroutine_until_complete(self._drain_retired_oauth_scope_states(tuple(states)))
+                # Even a state detached by an earlier reset or reload may still own a transport with these credentials.
+                for owner, server_id, owner_scope in self._abandoned_session_owners:
+                    if owner_scope == scope_key and not owner.done():
+                        msg = f"MCP server '{server_id}' still has a session owner after close timed out"
+                        raise MCPTimeoutError(server_id, msg)
                 yield
             finally:
                 self._retired_scope_keys.discard(scope_key)
@@ -1404,7 +1412,7 @@ class MCPServerManager:
                         read_stream,
                         write_stream,
                         read_timeout_seconds=state.config.call_timeout_seconds,
-                        message_handler=self._build_message_handler(state),
+                        message_handler=self._build_message_handler(state, close_event),
                     ),
                 )
                 initialize_result = await session.initialize()
@@ -1424,7 +1432,7 @@ class MCPServerManager:
                         "MCP server session owner failed",
                         server_id=state.server_id,
                         transport=state.config.transport,
-                        error=self._runtime_exception_message(exc),
+                        error_type=type(exc).__name__,
                     )
                 raise
             finally:
@@ -1432,25 +1440,29 @@ class MCPServerManager:
 
         # The session outlives the tool call that opens it, and a turn's contextvars hold its Agent and tools.
         owner_task = asyncio.create_task(session_owner(), name=f"mcp_session:{state.server_id}", context=Context())
+        state.session_owner_task, state.session_close_event = owner_task, close_event
 
         try:
             session, catalog = await asyncio.wait_for(
                 asyncio.shield(ready),
                 timeout=state.config.startup_timeout_seconds,
             )
-        except asyncio.CancelledError:
-            await self._cancel_session_owner_task(owner_task)
-            raise
-        except Exception as exc:
-            await self._cancel_session_owner_task(owner_task)
-            if isinstance(exc, TimeoutError | asyncio.TimeoutError):
+        except BaseException as exc:
+            state.session_owner_task = state.session_close_event = None
+            ready.cancel()
+            with suppress(asyncio.CancelledError):
+                ready.exception()
+            deadline = asyncio.get_running_loop().time() + state.config.close_timeout_seconds
+            with suppress(MCPTimeoutError):
+                await self._cancel_session_owner_task(state, owner_task, deadline=deadline, phase="startup")
+            if not isinstance(exc, Exception):
+                raise
+            if isinstance(exc, TimeoutError):
                 msg = f"MCP startup timed out after {state.config.startup_timeout_seconds} seconds"
                 raise MCPTimeoutError(state.server_id, msg) from exc
             self._raise_runtime_exception(state.server_id, exc)
 
         state.session = session
-        state.session_owner_task = owner_task
-        state.session_close_event = close_event
         logger.info(
             "MCP server connected",
             server_id=state.server_id,
@@ -1532,8 +1544,10 @@ class MCPServerManager:
             catalog_hash=catalog_hash,
         )
 
-    def _build_message_handler(self, state: MCPServerState) -> MessageHandlerFnT:
+    def _build_message_handler(self, state: MCPServerState, close_event: asyncio.Event) -> MessageHandlerFnT:
         async def handle_message(message: IncomingMessage) -> None:
+            if state.retired or state.session_close_event is not close_event:
+                return
             if isinstance(message, Exception):
                 logger.warning(
                     "MCP server emitted message handler exception",
@@ -1682,40 +1696,87 @@ class MCPServerManager:
             await self._disconnect_state(state)
 
     async def _disconnect_state(self, state: MCPServerState) -> None:
-        close_error: BaseException | None = None
         owner_task = state.session_owner_task
         close_event = state.session_close_event
         state.session_owner_task = None
         state.session_close_event = None
-        if owner_task is not None and not (owner_task.done() and owner_task.cancelled()):
-            try:
-                if close_event is None:
-                    await self._cancel_session_owner_task(owner_task)
-                    close_error = RuntimeError(
-                        f"MCP server '{state.server_id}' session owner is missing close event",
-                    )
-                else:
-                    close_event.set()
-                    await owner_task
-            except BaseException as exc:
-                close_error = exc
         if state.connected:
-            logger.info(
-                "MCP server disconnected",
-                server_id=state.server_id,
-                transport=state.config.transport,
-            )
+            logger.info("MCP server disconnected", server_id=state.server_id, transport=state.config.transport)
         state.session = None
         state.connected = False
         state.oauth_session_lease_version = None
         state.oauth_transport_authorization_rejected = None
-        if close_error is not None:
-            raise close_error
+        if owner_task is None or (owner_task.done() and owner_task.cancelled()):
+            return
 
-    @staticmethod
-    async def _cancel_session_owner_task(owner_task: asyncio.Task[None]) -> None:
+        loop = asyncio.get_running_loop()
+        budget = state.config.close_timeout_seconds
+        deadline = loop.time() + budget
+        if close_event is None:
+            await self._cancel_session_owner_task(state, owner_task, deadline=deadline, phase="disconnect")
+            msg = f"MCP server '{state.server_id}' session owner is missing close event"
+            raise RuntimeError(msg)
+        close_event.set()
+        cancel_drain = min(_MAX_CLOSE_CANCEL_DRAIN_SECONDS, budget / 5)
+        try:
+            done, _ = await asyncio.wait((owner_task,), timeout=max(0.0, deadline - cancel_drain - loop.time()))
+        except asyncio.CancelledError:
+            with suppress(MCPTimeoutError):
+                await self._cancel_session_owner_task(state, owner_task, deadline=deadline, phase="disconnect")
+            raise
+        if done:
+            owner_task.result()
+            return
+        await self._cancel_session_owner_task(state, owner_task, deadline=deadline, phase="disconnect")
+        if not owner_task.cancelled():
+            owner_task.result()
+
+    async def _cancel_session_owner_task(
+        self,
+        state: MCPServerState,
+        owner_task: asyncio.Task[None],
+        *,
+        deadline: float,
+        phase: str,
+    ) -> None:
+        """Cancel and drain a session owner without letting it keep the caller past the deadline."""
         owner_task.cancel()
-        await asyncio.gather(owner_task, return_exceptions=True)
+        try:
+            await asyncio.wait((owner_task,), timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
+        finally:
+            if not owner_task.done():
+                self._retain_abandoned_session_owner(state, owner_task, phase=phase)
+            elif not owner_task.cancelled():
+                owner_task.exception()
+        if not owner_task.done():
+            msg = f"MCP server '{state.server_id}' close timed out"
+            raise MCPTimeoutError(state.server_id, msg)
+
+    def _retain_abandoned_session_owner(
+        self,
+        state: MCPServerState,
+        owner_task: asyncio.Task[None],
+        *,
+        phase: str,
+    ) -> None:
+        scope = None
+        if state.oauth_provider_id is not None and state.oauth_credential_scope is not None:
+            scope = _MCPOAuthScopeKey(state.oauth_provider_id, state.oauth_credential_scope)
+        entry = (owner_task, state.server_id, scope)
+        self._abandoned_session_owners.add(entry)
+
+        def finished(task: asyncio.Task[None]) -> None:
+            self._abandoned_session_owners.discard(entry)
+            if not task.cancelled():
+                task.exception()
+
+        owner_task.add_done_callback(finished, context=Context())
+        logger.warning(
+            "MCP session owner did not close",
+            server_id=state.server_id,
+            transport=state.config.transport,
+            phase=phase,
+        )
 
     def _require_state(self, server_id: str) -> MCPServerState:
         state = self._states.get(server_id)

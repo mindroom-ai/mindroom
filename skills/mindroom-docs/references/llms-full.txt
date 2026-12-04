@@ -9727,6 +9727,7 @@ Without a usable icon, Connections picks one matching the server's name, or a pl
 | `required` | bool | `false` | Keep dependent agents and teams from starting while the server is unavailable |
 | `startup_timeout_seconds` | float | `20.0` | Time allowed to connect, initialize, and list tools; must be greater than 0 |
 | `call_timeout_seconds` | float | `120.0` | Default timeout per tool call; must be greater than 0 |
+| `close_timeout_seconds` | float | `5.0` | Maximum wait for session teardown, including cleanup after failed startup; must be finite and greater than 0 |
 | `max_concurrent_calls` | int | `1` | Maximum concurrent tool calls to the server; at least 1 |
 | `auto_reconnect` | bool | `true` | Reconnect for later calls after a dropped connection or timeout; the failed call is never replayed |
 

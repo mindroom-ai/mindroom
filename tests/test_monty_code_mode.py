@@ -46,13 +46,16 @@ from mindroom.desktop.client import DesktopRequestError
 from mindroom.desktop.protocol import DesktopResponse
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.request_messages import build_resume_request
-from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, hook
+from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_RESULT_TRANSFORM, HookBindings, HookRegistry, hook
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.mcp.errors import MCPToolCallError
+from mindroom.mcp.manager import MCPServerManager
+from mindroom.mcp.toolkit import MindRoomMCPToolkit
+from mindroom.mcp.types import MCPDiscoveredTool, MCPServerCatalog
 from mindroom.message_target import MessageTarget
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, resolve_owner_run
 from mindroom.redaction import REDACTED
@@ -98,7 +101,7 @@ if TYPE_CHECKING:
 
     import pydantic_monty
 
-    from mindroom.hooks import ToolBeforeCallContext
+    from mindroom.hooks import ToolBeforeCallContext, ToolResultTransformContext
     from mindroom.llm.events import RunEvent
     from mindroom.tool_system.invocation import ToolCall, ToolNext
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolkitClose
@@ -1152,6 +1155,11 @@ print(refusal(lambda: tool('data.fail'), 'invalid arguments did not raise'))
         pytest.param(KeyError("secret"), None, id="key-error"),
         pytest.param(PermissionError("secret"), None, id="permission-error"),
         pytest.param(
+            ToolOutcome(content="Expected failure", is_error=True, counts_as_tool_failure=False),
+            "Expected failure",
+            id="non-mcp-application-error",
+        ),
+        pytest.param(
             ToolOutcome(content="Approval denied", is_error=True, refused_by="approval"),
             "Approval denied",
             id="approval-denial",
@@ -1186,6 +1194,69 @@ async def test_guest_failure_details_surface_actionable_errors_and_refusals(
     assert "secret" not in result
     if mcp_error:
         assert "Input schema of 'fail':" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check", ["keep", "rewrite", "withhold"])
+async def test_guest_sees_only_the_checked_mcp_application_error(
+    authority: DetachedRequesterContext,
+    check: str,
+) -> None:
+    """A checked MCP schema hint gets more than 500 characters, but no unchecked or unbounded text escapes."""
+    raw = "Invalid arguments\nAuthorization: Bearer example-token\n" + "detail " * 90
+    schema = {"type": "object", "properties": {"query": {"description": "use a search phrase " * 100}}}
+    remote = MCPDiscoveredTool("search", "demo_search", None, schema, None)
+    manager = MCPServerManager(authority.runtime_paths)
+    catalog = MCPServerCatalog("demo", "mcp_demo", "demo", (remote,), None, "hash")
+    toolkit = adapt_toolkit(MindRoomMCPToolkit(server_id="demo", manager=manager, catalog=catalog), key="mcp_demo")
+    manager.call_tool = AsyncMock(side_effect=MCPToolCallError("demo", raw, input_schema=schema))
+    config = Config.model_validate(
+        {
+            "administrators": [_REQUESTER],
+            "agents": {"code": {"display_name": "Code", "tools": ["code_mode", "mcp_demo"]}},
+            "mcp_servers": {"demo": {"transport": "stdio", "command": "example"}},
+        },
+    )
+    patched = replace(authority, config=config, config_provider=lambda: config)
+    identity = current_execution_identity()
+    assert identity is not None
+    checked: list[str] = []
+    rewritten = "Checked MCP arguments. " + "detail " * 90 + "Checked hint."
+
+    @hook(EVENT_TOOL_RESULT_TRANSFORM)
+    async def transform(ctx: ToolResultTransformContext) -> str | None:
+        if ctx.tool_name != "demo_search":
+            return None
+        checked.append(ctx.result)
+        if check == "withhold":
+            msg = "MCP result check failed"
+            raise ValueError(msg)
+        return rewritten if check == "rewrite" else None
+
+    registry = HookRegistry.from_plugins([_hook_plugin("mcp-result-check", [transform])])
+    policy = build_tool_hook_middleware(HookBindings(registry=registry), config, authority.runtime_paths)
+    with detached_authority_scope(patched, identity):
+        result = await _script_result(
+            f"{_REFUSAL}\nerror = refusal(lambda: tool('mcp_demo.demo_search'), 'MCP call should fail')\n"
+            "assert len(error) <= 2000\nerror",
+            patched,
+            toolkit,
+            hooks=LoopHooks(tool_middleware=(policy,)),
+        )
+
+    assert checked == [f"{raw}\n\nInput schema of 'search': {json.dumps(schema)}"]
+    assert "example-token" not in result
+    if check == "keep":
+        assert REDACTED in result
+        assert "Input schema of 'search':" in result
+    elif check == "rewrite":
+        assert rewritten in result
+        assert "Input schema" not in result
+        assert "Invalid arguments" not in result
+    else:
+        assert "The result of demo_search was withheld because a result check failed." in result
+        assert "Input schema" not in result
+        assert "Invalid arguments" not in result
 
 
 @pytest.mark.asyncio

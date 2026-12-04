@@ -114,7 +114,7 @@ async def test_stdio_mcp_discovery_call_and_shutdown(
     pidfile, unused = tmp_path / "server.pid", tmp_path / "unused.pid"
     config = _config("mcp_echo")
     config["mcp_servers"] = {
-        "echo": _stdio(mcp_script, pidfile, "server"),
+        "echo": {**_stdio(mcp_script, pidfile, "server"), "close_timeout_seconds": 3.0},
         "unused": {**_stdio(mcp_script, unused, "unrelated"), "required": True},
     }
     config["agents"]["other"] = {"display_name": "Other", "tools": ["mcp_unused"]}

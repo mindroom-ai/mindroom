@@ -6703,6 +6703,7 @@ depends_on = [
     "mindroom.mcp.errors",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.filters",
+    "mindroom.tool_system.tool_function",
 ]
 visibility = [
     "mindroom.agents",
