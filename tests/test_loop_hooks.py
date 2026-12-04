@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from mindroom import loop_hooks
 from mindroom.agent_loop.build import AgentBuild, AgentSurface
-from mindroom.agent_loop.model_loop import ContinueText, LoopHooks, PassText, StopText
+from mindroom.agent_loop.model_loop import ContinueText, LoopEnded, LoopHooks, PassText, StopText
 from mindroom.agent_loop.prompt import PromptSpec
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.ai_runtime import (
@@ -19,12 +21,26 @@ from mindroom.ai_runtime import (
 )
 from mindroom.config.main import Config
 from mindroom.history.types import HistoryScope
+from mindroom.hooks import (
+    EVENT_TOOL_AFTER_CALL,
+    EVENT_TOOL_BEFORE_BATCH,
+    EVENT_TOOL_BEFORE_CALL,
+    EVENT_TOOL_RESULT_TRANSFORM,
+    HookBindings,
+    ToolAfterCallContext,
+    ToolBeforeBatchContext,
+    ToolBeforeCallContext,
+    ToolResultTransformContext,
+    hook,
+)
 from mindroom.hooks.enrichment import continuation_notice_message
+from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message, is_continuation_notice, is_queued_notice_message
 from mindroom.llm.provider import DeferredTools, ModelRequest
-from mindroom.llm.runs import RunRecord
+from mindroom.llm.runs import FailingTool, RunRecord
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
+from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.participation import ParticipationGate
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
@@ -33,20 +49,36 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.skill_learning.capture import SkillReviewCapture
 from mindroom.teams.members import BuiltTeam
 from mindroom.tool_jobs.execution import JobActor
-from tests.agent_loop.helpers import run_loop, spec
-from tests.conftest import bind_runtime_paths, test_runtime_paths
-from tests.fakes.scripted_model import ScriptedModel, answer
+from mindroom.tool_system.runtime_context import (
+    DetachedRequesterContext,
+    detached_requester_context,
+    detached_tool_scope,
+    tool_runtime_context,
+)
+from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from tests.agent_loop.helpers import add, boom, echo, gated, run_loop, run_record, spec, toolkit
+from tests.authorization_helpers import isolated_membership_index, make_test_tool_runtime_context
+from tests.conftest import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_relation_lookup,
+    publish_hook_plugin,
+    test_runtime_paths,
+)
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import replay_settings
 from tests.teams.squad import team_spec
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, TextContinuation
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.llm.provider import TurnCompleted
     from mindroom.tool_system.invocation import ToolCall, ToolNext
+    from mindroom.tool_system.plugins import ConfigPlugins
 
 
 async def _middleware(call: ToolCall, call_next: ToolNext) -> object:
@@ -151,6 +183,170 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
         assert _stages(hooks.on_resume_entry) == ["queued_notice_on_resume_entry"]
     assert agent.on_loop_end is not None
     assert leader.on_loop_end is None
+
+
+@contextmanager
+def _provider_batch_runtime(
+    turn: HookTurn,
+    plugins: ConfigPlugins,
+    agent_name: str,
+    requester: str,
+    session: str,
+    *,
+    headless: bool,
+) -> Iterator[None]:
+    config, paths = turn.config, turn.runtime_paths
+    if headless:
+        detached = DetachedRequesterContext(
+            requester_id=requester,
+            config=config,
+            runtime_paths=paths,
+            agent_reply_memberships=isolated_membership_index(),
+            config_provider=lambda: config,
+            budget_monitor=None,
+            plugins=plugins,
+        )
+        identity = ToolExecutionIdentity(
+            channel="headless",
+            agent_name=agent_name,
+            requester_id=requester,
+            room_id=None,
+            thread_id=None,
+            resolved_thread_id=None,
+            session_id=session,
+        )
+        with detached_requester_context(detached), detached_tool_scope(identity):
+            yield
+
+    else:
+        runtime = make_test_tool_runtime_context(
+            agent_name=agent_name,
+            target=MessageTarget(
+                room_id="!room:example.org",
+                source_thread_id=None,
+                resolved_thread_id="$thread",
+                reply_to_event_id=None,
+                session_id=session,
+            ),
+            requester_id=requester,
+            client=AsyncMock(),
+            config=config,
+            runtime_paths=paths,
+            conversation_reader=make_conversation_reader_mock(),
+            relations=make_relation_lookup(),
+            hooks=HookBindings(registry=plugins.hooks),
+            correlation_id="matrix-correlation",
+            turn_id="turn-1",
+            tool_calls_shown=True,
+        )
+        with tool_runtime_context(runtime):
+            yield
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["minimal-agent", "headless-leader"])
+async def test_provider_batch_policy_runs_before_per_call_hooks(tmp_path: Path, mode: str) -> None:
+    """The shared planner sees admitted siblings and can decline them without per-call middleware or a pause."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(Config(), paths)
+    seen: list[tuple[str, str]] = []
+    agent_name = "general" if mode == "minimal-agent" else "squad"
+    requester = "@alice:example.org"
+    session = "session-1"
+
+    @hook(EVENT_TOOL_BEFORE_BATCH, agents=(agent_name,))
+    async def plan(ctx: ToolBeforeBatchContext) -> None:
+        assert [(call.index, call.tool_name, call.paused) for call in ctx.calls] == [
+            (1, "echo", False),
+            (2, "boom", False),
+            (3, "add", True),
+        ]
+        assert (ctx.agent_name, ctx.requester_id, ctx.session_id) == (agent_name, requester, session)
+        if mode == "minimal-agent":
+            assert (ctx.room_id, ctx.thread_id, ctx.correlation_id, ctx.turn_id, ctx.shown) == (
+                "!room:example.org",
+                "$thread",
+                "matrix-correlation",
+                "turn-1",
+                True,
+            )
+        else:
+            assert (ctx.room_id, ctx.thread_id, ctx.shown) == (None, None, False)
+        for call in ctx.calls:
+            if call.tool_name != "echo":
+                call.decline("Run echo by itself.")
+
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def before(ctx: ToolBeforeCallContext) -> None:
+        seen.append(("before", ctx.tool_name))
+
+    @hook(EVENT_TOOL_AFTER_CALL)
+    async def after(ctx: ToolAfterCallContext) -> None:
+        seen.append(("after", ctx.tool_name))
+
+    @hook(EVENT_TOOL_RESULT_TRANSFORM)
+    async def transform(ctx: ToolResultTransformContext) -> str:
+        seen.append(("transform", ctx.tool_name))
+        return ctx.result + " (checked)"
+
+    plugins = publish_hook_plugin(config, paths, "batch-policy", [plan, before, after, transform])
+    bindings = HookBindings(registry=plugins.hooks)
+    middleware = (build_tool_hook_middleware(bindings, config, paths),)
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call("missing", "missing"),
+                tool_call("echo", "echo", text="done"),
+                tool_call("boom", "declined", reason="never ran"),
+                tool_call("add", "declined-gate", a=1, b=2),
+            ),
+            answer("finished"),
+        ],
+    )
+    turn = HookTurn(
+        config=config,
+        runtime_paths=paths,
+        model_name="default",
+        storage=None,
+        replay_plan=None,
+        prompt_id=None,
+    )
+    record = run_record()
+    record.failing_tools = {"boom": FailingTool(failures=2), "add": FailingTool(failures=3)}
+    messages = [Message(role="user", content="Work on this.")]
+    agent = spec(model, toolkit(echo, boom), gated(add), max_tool_calls_per_turn=3)
+    if mode == "minimal-agent":
+        build = _agent_build(model)
+        hooks = agent_loop_hooks(
+            replace(build, surface=replace(build.surface, mode="minimal"), tool_policy=middleware),
+            turn,
+        )
+    else:
+        hooks = leader_loop_hooks(replace(_built_team(model), leader_middleware=middleware), turn)
+    with _provider_batch_runtime(turn, plugins, agent_name, requester, session, headless=mode == "headless-leader"):
+        events, _ = await run_loop(agent, messages, hooks=hooks, record=record)
+
+    assert events[-1] == LoopEnded(paused=False)
+    announced = [
+        (type(event), event.call.tool_call_id) for event in events if isinstance(event, ToolStarted | ToolCompleted)
+    ]
+    assert announced == [
+        *((ToolStarted, call_id) for call_id in ("missing", "echo", "declined", "declined-gate")),
+        *((ToolCompleted, call_id) for call_id in ("missing", "declined", "declined-gate", "echo")),
+    ]
+    assert {phase for phase, name in seen if name == "echo"} == {"before", "after", "transform"}
+    assert len(seen) == 3
+    assert record.counted_tool_calls == 3
+    assert not record.requirements
+    assert record.failing_tools == {"boom": FailingTool(failures=2), "add": FailingTool(failures=3)}
+    results = [message for message in model.requests[1].messages if message.role == "tool"]
+    assert [m.tool_call_id for m in results] == ["missing", "echo", "declined", "declined-gate"]
+    assert [m.get_content_string() for m in results[1:]] == [
+        "done (checked)",
+        "Run echo by itself.",
+        "Run echo by itself.",
+    ]
+    assert [m.tool_call_error for m in results] == [True, False, True, True]
 
 
 def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

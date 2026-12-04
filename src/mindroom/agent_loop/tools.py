@@ -181,6 +181,8 @@ class PlannedCall:
 
     function: ToolFunction
     execution: ToolExecution
+    index: int = 0
+    stage: int = 0
     answer: Message | None = None
 
 
@@ -300,7 +302,7 @@ def plan_tool_batch(
     context = get_tool_runtime_context()
     authority = context or get_detached_requester_context()
     restrictions = authority.turn_restrictions if authority is not None else TurnRestrictions()
-    for tool_call in tool_calls:
+    for index, tool_call in enumerate(tool_calls):
         call_id = tool_call["id"]
         function_data = tool_call.get("function") or {}
         name = function_data.get("name")
@@ -341,7 +343,9 @@ def plan_tool_batch(
             outcome = turn_restrictions_refusal(function, denial)
             calls.append(_refused(call_id, function.name, outcome.content, arguments, counts=True))
             continue
-        calls.append(PlannedCall(function=function, execution=function.planned_execution(call_id, arguments)))
+        calls.append(
+            PlannedCall(function=function, execution=function.planned_execution(call_id, arguments), index=index),
+        )
     return ToolBatch(calls=tuple(calls), refused_for_failures=tuple(refused_for_failures))
 
 
@@ -375,6 +379,26 @@ def _refused(call_id: str, name: str, text: str, arguments: dict[str, Any] | Non
         answer=failed_answer(call_id, name, text, tool_args=arguments),
         counts=counts,
     )
+
+
+def decline_planned_call(call: PlannedCall, reason: str) -> RefusedCall:
+    """Refuse an admitted call without dispatching it or leaving a decision to resume."""
+    execution = call.execution
+    return _refused(execution.tool_call_id, execution.tool_name, reason, execution.tool_args, counts=True)
+
+
+def skip_later_stage(call: PlannedCall) -> Message:
+    """Answer an unrun later-stage call and remove any approval or external execution it would have required."""
+    execution = call.execution
+    execution.is_error = True
+    execution.counts_as_tool_failure = False
+    execution.requires_confirmation = False
+    execution.external_execution_required = False
+    execution.approval_type = None
+    execution.result = (
+        "Tool call not executed because an earlier stage awaits a decision; request it again after resume."
+    )
+    return failed_answer(execution.tool_call_id, execution.tool_name, execution.result, tool_args=execution.tool_args)
 
 
 def failed_answer(
@@ -559,6 +583,7 @@ __all__ = [
     "answered_tool_batch",
     "count_tool_failures",
     "count_tool_refusals",
+    "decline_planned_call",
     "dispatch_tool_calls",
     "failed_answer",
     "failing_tool_stop_text",
@@ -566,6 +591,7 @@ __all__ = [
     "media_follow_up",
     "offered_toolkits",
     "plan_tool_batch",
+    "skip_later_stage",
     "sorted_specs",
     "tool_result_content",
     "tool_result_message",

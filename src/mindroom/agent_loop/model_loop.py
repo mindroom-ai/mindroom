@@ -30,6 +30,7 @@ from mindroom.agent_loop.tools import (
     ignored_refusal,
     media_follow_up,
     plan_tool_batch,
+    skip_later_stage,
     tool_result_message,
 )
 from mindroom.background_tasks import wait_for_future_until_complete
@@ -61,6 +62,7 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+    from collections.abc import Set as AbstractSet
 
     from mindroom.agent_loop.spec import RunContext
     from mindroom.agent_loop.tools import NestedToolHost, PreparedTools, ToolBatch
@@ -153,6 +155,7 @@ type AfterTurnHook = Callable[[LoopState, ModelRequest, Message], Awaitable[None
 type ContinueAfterTextHook = Callable[[LoopState, TurnCompleted], Awaitable[TextContinuation]]
 type RewriteToolCalls = Callable[[list[dict[str, Any]], Mapping[str, ToolFunction]], list[dict[str, Any]]]
 type AnswerToolCalls = Callable[[Sequence[Message], StopReason | None], list[Message] | None]
+type PlanToolBatchHook = Callable[[LoopState, ToolBatch], Awaitable[ToolBatch]]
 type BeforeDispatchHook = Callable[[LoopState, Sequence[PlannedCall]], Awaitable[None]]
 type AfterToolBatchHook = Callable[[list[Message], Sequence[Message]], Awaitable[bool | None]]
 type TurnProgressHook = Callable[[LoopState], None]
@@ -186,7 +189,9 @@ class LoopHooks:
       the batch in place of running it, and each call is recorded and announced as a failed call (the output-limit
       policy).
     - ``rewrite_tool_calls``: rewrites an assistant message's tool calls before they are resolved to functions
-      (portable tool search), and the rewritten calls are what the message stores.
+      (portable tool search), preserving call order; the rewritten calls are what the message stores.
+    - ``plan_tool_batch``: awaited after admission and before recording or checkpointing the batch. It may decline
+      admitted calls or assign them execution stages; a batch answered wholesale or resumed does not run it.
     - ``before_dispatch``: awaited with the loop state, whose messages end with the batch's assistant message and
       whose record holds the batch's executions, and the planned calls before any call of the batch runs (minimal
       mode's checkpoint of the batch); a resume awaits it with each approved call before that call runs.
@@ -213,6 +218,7 @@ class LoopHooks:
     continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
     answer_tool_calls: AnswerToolCalls | None = None
     rewrite_tool_calls: RewriteToolCalls | None = None
+    plan_tool_batch: PlanToolBatchHook | None = None
     before_dispatch: BeforeDispatchHook | None = None
     tool_middleware: tuple[ToolMiddleware, ...] = ()
     after_tool_batch: tuple[AfterToolBatchHook, ...] = ()
@@ -513,31 +519,64 @@ async def _run_tool_batch(
             entity=_entity(record),
             failing_tools=record.failing_tools,
         )
+        if hooks.plan_tool_batch is not None and batch.planned:
+            batch = await hooks.plan_tool_batch(state, batch)
     _record_batch(record, batch)
     _notify_usage_updated(hooks, state)
+    planned = batch.planned
     if hooks.before_dispatch is not None:
-        await hooks.before_dispatch(state, batch.planned)
+        await hooks.before_dispatch(state, planned)
     for call in batch.calls:
         yield ToolStarted(call.execution.call)
     for call in batch.calls:
         if isinstance(call, RefusedCall):
             yield ToolCompleted(call.execution.call)
     executed: list[Message] = []
-    finished = dispatch_tool_calls(batch.planned, run=state.run, middleware=hooks.tool_middleware)
-    async with closing_async_stream(finished):
-        async for item in finished:
-            if isinstance(item, ToolProgress):
-                yield item
-                continue
-            call, result = item
-            executed.append(result)
-            yield ToolCompleted(call.execution.call)
-    # The calls that ran tell whether their tools work, in call order whatever order they finished in.
-    _count_batch_failures(record, (call.execution for call in batch.planned), nested_host, batch.refused_for_failures)
-    # A call of this batch paused, or a tool left a decision on the record (a delegation whose member paused).
+    waves = _dispatch_waves(planned, state, hooks, executed)
+    async with closing_async_stream(waves):
+        async for event in waves:
+            yield event
+    # Only calls that ran tell whether their tools work, in call order whatever order they finished in.
+    _count_batch_failures(
+        record,
+        (call.execution for call in planned if call.answer is not None),
+        nested_host,
+        batch.refused_for_failures,
+    )
     progress.paused = batch.paused or _waits_for_decision(record)
     async for event in _settle_batch(batch.answers(executed), state, progress, hooks.after_tool_batch):
         yield event
+
+
+async def _dispatch_waves(
+    planned: Sequence[PlannedCall],
+    state: LoopState,
+    hooks: LoopHooks,
+    executed: list[Message],
+) -> AsyncIterator[ToolProgress | ToolCompleted]:
+    """Run waves serially, dispatching peers together and stopping at a wave that leaves a decision."""
+    waves: dict[int, list[PlannedCall]] = {}
+    for call in planned:
+        waves.setdefault(call.stage, []).append(call)
+    # The record already holds every native gate, including ones in later waves. Only this wave's gates and
+    # requirements left by tools that ran (e.g. a delegation's paused member) can stop it.
+    native_gates = {id(call.execution) for call in planned if call.execution.is_paused}
+    for stage, wave in sorted(waves.items()):
+        finished = dispatch_tool_calls(wave, run=state.run, middleware=hooks.tool_middleware)
+        async with closing_async_stream(finished):
+            async for item in finished:
+                if isinstance(item, ToolProgress):
+                    yield item
+                    continue
+                call, result = item
+                executed.append(result)
+                yield ToolCompleted(call.execution.call)
+        if any(call.execution.is_paused for call in wave) or _waits_for_decision(state.record, ignoring=native_gates):
+            for later in planned:
+                if later.stage > stage:
+                    executed.append(skip_later_stage(later))
+                    yield ToolCompleted(later.execution.call)
+            break
 
 
 async def _settle_batch(
@@ -636,8 +675,8 @@ def _entity(record: AnyRunRecord) -> str | None:
     return record.agent_id if isinstance(record, RunRecord) else record.team_id
 
 
-def _waits_for_decision(record: AnyRunRecord) -> bool:
-    return any(not requirement.is_resolved() for requirement in record.requirements)
+def _waits_for_decision(record: AnyRunRecord, *, ignoring: AbstractSet[int] = frozenset()) -> bool:
+    return any(id(req.tool_execution) not in ignoring and not req.is_resolved() for req in record.requirements)
 
 
 async def _answer_batch(
@@ -996,6 +1035,7 @@ __all__ = [
     "LoopHooks",
     "LoopState",
     "PassText",
+    "PlanToolBatchHook",
     "RequestDecision",
     "RewriteToolCalls",
     "SendRequest",

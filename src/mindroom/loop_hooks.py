@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 from mindroom import ai_runtime
 from mindroom.agent_loop.model_loop import LoopHooks, SendRequest, StreamSteerHook
 from mindroom.agent_loop.output_limit import output_limit_policy
-from mindroom.agent_loop.tools import failed_answer
+from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
 from mindroom.ai_policy import restricted_ai_policy_scope
 from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
@@ -41,6 +41,7 @@ from mindroom.history.native_compaction_hook import native_compaction_after_turn
 from mindroom.history.run_checkpoint import checkpoint_hooks
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import HistoryScope
+from mindroom.hooks import EVENT_TOOL_BEFORE_BATCH, ToolBatchCall, ToolBeforeBatchContext, emit_tool_before_batch
 from mindroom.llm.provider import DeferredTools
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.memory import stamp_entrypoint_snapshot
@@ -50,6 +51,7 @@ from mindroom.skill_learning.capture import capture_final_request
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
 from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
+from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
 from mindroom.usage.storage import carry_request_usage
 
 if TYPE_CHECKING:
@@ -62,9 +64,11 @@ if TYPE_CHECKING:
         BeforeRequestHook,
         ContinueAfterTextHook,
         LoopState,
+        PlanToolBatchHook,
         TurnProgressHook,
     )
     from mindroom.agent_loop.spec import AgentSpec
+    from mindroom.agent_loop.tools import RefusedCall, ToolBatch
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.turn_recorder import TurnRecorder
@@ -331,6 +335,7 @@ def _loop_hooks(
         ),
         answer_tool_calls=_answer_tool_calls(),
         rewrite_tool_calls=resolve_call_tool_calls if deferred_tools.portable else None,
+        plan_tool_batch=_tool_batch_planner(turn, scope.scope_id),
         before_dispatch=checkpoint.before_dispatch if checkpoint is not None else None,
         tool_middleware=tool_middleware,
         after_tool_batch=(
@@ -347,6 +352,43 @@ def _loop_hooks(
             else None
         ),
     )
+
+
+def _tool_batch_planner(turn: HookTurn, entity: str) -> PlanToolBatchHook:
+    async def plan(state: LoopState, batch: ToolBatch) -> ToolBatch:
+        resolved = resolve_tool_batch_hooks(turn.config, turn.runtime_paths, identity=turn.execution_identity)
+        if resolved is None:
+            return batch
+        calls = tuple(
+            ToolBatchCall(
+                tool_call_id=call.execution.tool_call_id,
+                tool_name=call.execution.tool_name,
+                index=call.index,
+                arguments=call.execution.tool_args or {},
+                paused=call.execution.is_paused,
+            )
+            for call in batch.planned
+        )
+        kwargs = resolved.turn_hook_context_kwargs(EVENT_TOOL_BEFORE_BATCH)
+        kwargs.update(
+            agent_name=resolved.agent_name or entity,
+            requester_id=resolved.requester_id or state.run.user_id,
+            session_id=resolved.session_id or state.run.session_id,
+        )
+        await emit_tool_before_batch(resolved.hooks.registry, ToolBeforeBatchContext(**kwargs, calls=calls))
+        decisions = iter(calls)
+        updated: list[PlannedCall | RefusedCall] = []
+        for call in batch.calls:
+            if isinstance(call, PlannedCall):
+                decision = next(decisions)
+                if decision.declined:
+                    updated.append(decline_planned_call(call, decision.decline_reason))
+                    continue
+                call.stage = decision.stage
+            updated.append(call)
+        return replace(batch, calls=tuple(updated))
+
+    return plan
 
 
 def _stream_steer() -> StreamSteerHook | None:

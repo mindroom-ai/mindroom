@@ -31,6 +31,7 @@ from mindroom.config.resolution import authored_tool_entries
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.hooks import (
     EVENT_TOOL_AFTER_CALL,
+    EVENT_TOOL_BEFORE_BATCH,
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
@@ -265,7 +266,7 @@ class _ResolvedToolContext:
     def channel(self) -> str | None:
         return None if self.execution_identity is None else self.execution_identity.channel
 
-    def hook_context_kwargs(self, event_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def hook_context_kwargs(self, event_name: str) -> dict[str, Any]:
         """Return the fields every tool hook context of this call shares."""
         return {
             **self.hooks.context_kwargs(
@@ -276,21 +277,24 @@ class _ResolvedToolContext:
             ),
             "turn_id": self.turn_id,
             "parent_turn_id": self.parent_turn_id,
-            "arguments": arguments,
             "agent_name": self.agent_name or "",
             "room_id": self.room_id,
             "requester_id": self.requester_id,
             "message_received_depth": self.message_received_depth,
         }
 
-    def call_hook_context_kwargs(self, event_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Return the fields the before-call and after-call hook contexts of this call share."""
+    def turn_hook_context_kwargs(self, event_name: str) -> dict[str, Any]:
+        """Return the identity and bindings for hooks on tool calls and batches."""
         return {
-            **self.hook_context_kwargs(event_name, arguments),
+            **self.hook_context_kwargs(event_name),
             "thread_id": self.thread_id,
             "session_id": self.session_id,
             "shown": self.shown,
         }
+
+    def call_hook_context_kwargs(self, event_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Return the fields the before-call and after-call hook contexts of this call share."""
+        return {**self.turn_hook_context_kwargs(event_name), "arguments": arguments}
 
     def record_kwargs(self) -> dict[str, Any]:
         return {
@@ -362,6 +366,26 @@ def _resolve_tool_context(
         correlation_id=_correlation_id_for_runtime_context(None, origin),
         origin=origin,
         turn_restrictions=detached.turn_restrictions if detached else TurnRestrictions(),
+    )
+
+
+def resolve_tool_batch_hooks(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    identity: ToolExecutionIdentity | None,
+) -> _ResolvedToolContext | None:
+    """Resolve the active batch hook context only when the turn has registered planners."""
+    context = get_tool_runtime_context()
+    registry = context.hooks.registry if context is not None else current_plugins(config, runtime_paths).hooks
+    if not registry.has_hooks(EVENT_TOOL_BEFORE_BATCH):
+        return None
+    return _resolve_tool_context(
+        current_execution_identity() or identity,
+        detached_hooks=lambda: HookBindings(registry=registry),
+        config=config,
+        runtime_paths=runtime_paths,
+        origin=None,
     )
 
 
@@ -558,7 +582,8 @@ async def _collect_environment(
     """
     started_at = time.perf_counter()
     context = ToolEnvironmentContext(
-        **resolved_context.hook_context_kwargs(EVENT_TOOL_ENVIRONMENT, arguments),
+        **resolved_context.hook_context_kwargs(EVENT_TOOL_ENVIRONMENT),
+        arguments=arguments,
         function_name=tool_name,
         registered_toolkit=registered_toolkit,
     )
