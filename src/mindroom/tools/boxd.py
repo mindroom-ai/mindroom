@@ -21,6 +21,7 @@ from mindroom.tool_system.declarations import (
     ToolStatus,
 )
 from mindroom.tool_system.registration import register_tool_with_metadata
+from mindroom.tool_system.worker_routing import normal_worker_key
 from mindroom.tools.native_helpers import prepare_python_code, require_non_empty, status_error_json
 from mindroom.tools.string_mapping import parse_string_mapping
 
@@ -34,15 +35,22 @@ logger = get_logger(__name__)
 _BoxdRunAction = Literal["code", "shell"]
 _BoxdInspectAction = Literal["read_file", "list_files"]
 _BoxdFilesAction = Literal["create_file", "delete_file", "change_directory"]
+_BoxdSize = Literal["1x4", "2x8", "4x16", "8x32"]
 # Pinned so an ambient BOXD_BASE_URL or BOXD_API_URL can never send the API key to another endpoint.
 _BASE_URL = "https://boxd.sh:9443"
 _HOME = "/home/boxd"
 _CREATED_BY_LABEL = ("created-by", "mindroom")
 _REUSE_LABEL = "mindroom-worker"
 _LANGUAGES = {"python": ("python3", ".py"), "javascript": ("node", ".js"), "typescript": ("node", ".ts")}
-_SIZES = {"1x4": (1, "4G"), "2x8": (2, "8G"), "4x16": (4, "16G"), "8x32": (8, "32G")}
+_SIZES: dict[str, tuple[int, str]] = {"1x4": (1, "4G"), "2x8": (2, "8G"), "4x16": (4, "16G"), "8x32": (8, "32G")}
 _UNUSABLE_STATUSES = frozenset({"destroyed", "failed"})
 _NOT_READY_STATUSES = frozenset({"pending", "starting", "stopped"})
+# Runs the command in bash with its stdout and stderr kept in files on the machine, and returns at most one byte
+# more than MAX_READ_BYTES of each, so a large output is refused without loading it into MindRoom.
+_CAPPED_COMMAND = (
+    'out=$(mktemp) && err=$(mktemp) || exit 125; bash -c "$1" >"$out" 2>"$err"; status=$?; '
+    f'head -c {MAX_READ_BYTES + 1} "$out"; head -c {MAX_READ_BYTES + 1} "$err" >&2; rm -f "$out" "$err"; exit $status'
+)
 _DEFAULT_INSTRUCTIONS = (
     "You have a boxd cloud machine (Ubuntu with Python, Node.js, Docker, and git) that keeps its files between replies. "
     "Execute code on it and report the actual output."
@@ -63,22 +71,24 @@ def _optional_text(value: str | None) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def _reuse_key(worker_target: ResolvedWorkerTarget | None) -> str:
+def _reuse_key(worker_target: ResolvedWorkerTarget | None) -> str | None:
     """Return the MindRoom worker key a machine serves, so calls that would share a worker share a machine."""
     if worker_target is None:
         return "default"
-    if worker_target.worker_key:
-        return worker_target.worker_key
-    tenant = worker_target.tenant_id or worker_target.account_id or "default"
-    return f"{tenant}:unscoped:{worker_target.routing_agent_name or 'default'}"
+    return normal_worker_key(worker_target)
 
 
 def _format_exec_result(result: Any) -> str:  # noqa: ANN401 - optional boxd.models.ExecResult
-    if result.exit_code == 0 and not result.stderr:
-        return str(result.stdout)
-    parts = [str(result.stdout)] if result.stdout else []
-    if result.stderr:
-        parts.append(f"STDERR:\n{result.stderr}")
+    stdout, stderr = bytes(result.stdout), bytes(result.stderr)
+    if len(stdout) > MAX_READ_BYTES or len(stderr) > MAX_READ_BYTES:
+        msg = f"command output exceeds {MAX_READ_BYTES >> 20} MiB"
+        raise ValueError(msg)
+    out, err = stdout.decode("utf-8", errors="replace"), stderr.decode("utf-8", errors="replace")
+    if result.exit_code == 0 and not err:
+        return out
+    parts = [out] if out else []
+    if err:
+        parts.append(f"STDERR:\n{err}")
     parts.append(f"Exit code: {result.exit_code}")
     return "\n".join(parts)
 
@@ -93,7 +103,7 @@ class _BoxdTools(Toolkit):
         region: str | None = None,
         machine_id: str | None = None,
         from_snapshot: str | None = None,
-        size: str | None = None,
+        size: _BoxdSize | None = None,
         auto_suspend_timeout: int | None = None,
         machine_env_vars: dict[str, str] | str | None = None,
         machine_labels: dict[str, str] | str | None = None,
@@ -145,6 +155,9 @@ class _BoxdTools(Toolkit):
 
     def _labels(self) -> dict[str, str]:
         """Labels that find this toolkit's machine again, on top of any configured ones."""
+        if self._reuse_key is None:
+            msg = "boxd needs a resolved MindRoom worker for this agent, or a configured machine_id"
+            raise ValueError(msg)
         digest = hashlib.sha256(self._reuse_key.encode()).hexdigest()[:16]
         return {**(self.machine_labels or {}), _CREATED_BY_LABEL[0]: _CREATED_BY_LABEL[1], _REUSE_LABEL: digest}
 
@@ -163,9 +176,11 @@ class _BoxdTools(Toolkit):
 
         vcpu, memory = _SIZES[self.size] if self.size else (None, None)
         name = self._machine_name(labels)
-        try:
-            created = self._get_client().machines.create(
-                name,
+        machines = self._get_client().machines
+
+        def create(machine_name: str) -> Any:  # noqa: ANN401 - optional boxd.Machine
+            return machines.create(
+                machine_name,
                 org=self.org,
                 from_snapshot=self.from_snapshot,
                 isolated=True,
@@ -175,13 +190,18 @@ class _BoxdTools(Toolkit):
                 auto_suspend_timeout=self.auto_suspend_timeout,
                 region=self.region,
             )
+
+        try:
+            created = create(name)
         except ConflictError:
             created = None
         # A concurrent reply may have created this worker's machine under the same name first; the listed one is used.
         machine = self._find_machine(labels) or created
         if machine is None:
-            msg = f"boxd machine name {name!r} is taken by a machine without this toolkit's labels"
-            raise ValueError(msg)
+            # The name belongs to a machine this toolkit did not create, such as another MindRoom installation's.
+            # A conflict on the new name is not about the name, so it is raised as it is.
+            name = f"{name[:43]}-{uuid4().hex[:6]}"
+            machine = create(name)
         logger.info("boxd_machine_resolved_after_create", machine_id=machine.id, machine_name=name)
         return machine
 
@@ -205,10 +225,11 @@ class _BoxdTools(Toolkit):
     def _exec(self, command: str, cwd: str | None = None) -> Any:  # noqa: ANN401 - optional boxd.models.ExecResult
         return self._get_client().machines.exec(
             self._get_machine_id(),
-            command,
+            ["bash", "-c", _CAPPED_COMMAND, "mindroom", command],
             env=self.machine_env_vars,
             cwd=cwd or self._working_directory,
             timeout=self.timeout,
+            encoding="buffer",
         )
 
     def _resolve_path(self, raw_path: str) -> str:
@@ -277,9 +298,10 @@ class _BoxdTools(Toolkit):
             if action == "list_files":
                 target = self._resolve_path(path) if path else self._working_directory
                 result = self._exec(f"ls -la {shlex.quote(target)}")
+                listing = _format_exec_result(result)
                 if result.exit_code != 0:
-                    return status_error_json(f"Error listing directory: {result.stderr or result.stdout}")
-                return f"Contents of {target}:\n{result.stdout}"
+                    return status_error_json(f"Error listing directory: {listing}")
+                return f"Contents of {target}:\n{listing}"
         except Exception as exc:
             return status_error_json(f"Error in boxd_inspect ({action}): {exc}")
         return status_error_json(f"Unsupported action: {action}")
@@ -373,7 +395,9 @@ class _BoxdTools(Toolkit):
             label="Size",
             type="select",
             required=False,
-            options=[{"label": f"{vcpu} vCPU / {memory}B", "value": key} for key, (vcpu, memory) in _SIZES.items()],
+            options=[
+                {"label": f"{vcpu} vCPU / {memory[:-1]} GiB", "value": key} for key, (vcpu, memory) in _SIZES.items()
+            ],
             description="vCPUs x GiB of memory for new machines. If None, uses the organization's default",
         ),
         ConfigField(

@@ -2006,19 +2006,19 @@
           "name": "size",
           "options": [
             {
-              "label": "1 vCPU / 4GB",
+              "label": "1 vCPU / 4 GiB",
               "value": "1x4"
             },
             {
-              "label": "2 vCPU / 8GB",
+              "label": "2 vCPU / 8 GiB",
               "value": "2x8"
             },
             {
-              "label": "4 vCPU / 16GB",
+              "label": "4 vCPU / 16 GiB",
               "value": "4x16"
             },
             {
-              "label": "8 vCPU / 32GB",
+              "label": "8 vCPU / 32 GiB",
               "value": "8x32"
             }
           ],

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -16,9 +17,11 @@ from mindroom.tool_approval_grants import grant_operation
 from mindroom.tool_system.declarations import ToolManagedInitArg
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
+from mindroom.tools import boxd as boxd_module
 
 if TYPE_CHECKING:
     import builtins
+    from pathlib import Path
 
 _REGISTRY = builtin_tool_registry()
 
@@ -33,8 +36,8 @@ class _Machine:
 
 @dataclass
 class _ExecResult:
-    stdout: str
-    stderr: str = ""
+    stdout: bytes
+    stderr: bytes = b""
     exit_code: int = 0
 
 
@@ -66,7 +69,7 @@ class _FakeMachines:
     execs: builtins.list[dict[str, Any]] = field(default_factory=list)
     exec_results: builtins.list[_ExecResult] = field(default_factory=list)
     concurrent_winners: builtins.list[_Machine] = field(default_factory=list)
-    create_raises_conflict: bool = False
+    create_conflicts: builtins.list[ConflictError] = field(default_factory=list)
 
     def list(self, *, org: str | None, labels: dict[str, str], region: str | None) -> builtins.list[_Machine]:
         del org, region
@@ -78,10 +81,9 @@ class _FakeMachines:
     def create(self, name: str, **kwargs: Any) -> _Machine:  # noqa: ANN401
         self.created.append({"name": name, **kwargs})
         machine = _Machine(id=f"m-{len(self.created)}", name=name, status="starting", labels=kwargs["labels"])
-        if self.create_raises_conflict:
+        if self.create_conflicts:
             self.machines.extend(self.concurrent_winners)
-            msg = "name taken"
-            raise ConflictError(msg)
+            raise self.create_conflicts.pop(0)
         if self.concurrent_winners:
             # Another reply created the same worker's machine first; the listed one is the one to use.
             self.machines.extend(self.concurrent_winners)
@@ -96,9 +98,11 @@ class _FakeMachines:
         assert timeout > 0
         self.waited.append(machine_id)
 
-    def exec(self, machine_id: str, command: str, **kwargs: Any) -> _ExecResult:  # noqa: ANN401
-        self.execs.append({"machine_id": machine_id, "command": command, **kwargs})
-        return self.exec_results.pop(0) if self.exec_results else _ExecResult(stdout="ok\n")
+    def exec(self, machine_id: str, command: builtins.list[str], **kwargs: Any) -> _ExecResult:  # noqa: ANN401
+        assert command[:2] == ["bash", "-c"]
+        assert kwargs["encoding"] == "buffer"
+        self.execs.append({"machine_id": machine_id, "command": command[-1], **kwargs})
+        return self.exec_results.pop(0) if self.exec_results else _ExecResult(stdout=b"ok\n")
 
 
 @dataclass
@@ -106,9 +110,13 @@ class _FakeBoxd:
     machines: _FakeMachines = field(default_factory=_FakeMachines)
 
 
-def _target(worker_key: str | None, agent_name: str = "coder") -> ResolvedWorkerTarget:
+def _name_taken() -> ConflictError:
+    return ConflictError("name 'mindroom-coder-0' is already taken", code="failed_precondition")
+
+
+def _target(worker_key: str | None, agent_name: str = "coder", *, scoped: bool | None = None) -> ResolvedWorkerTarget:
     return ResolvedWorkerTarget(
-        worker_scope="user" if worker_key else None,
+        worker_scope="user" if (bool(worker_key) if scoped is None else scoped) else None,
         routing_agent_name=agent_name,
         execution_identity=None,
         tenant_id=None,
@@ -119,7 +127,8 @@ def _target(worker_key: str | None, agent_name: str = "coder") -> ResolvedWorker
 
 def _tool(client: _FakeBoxd, worker_key: str | None = None, **kwargs: Any) -> Any:  # noqa: ANN401
     tool_cls = cast("Any", _REGISTRY.factory("boxd")())
-    tool = tool_cls(api_key="bxd_test", worker_target=_target(worker_key), **kwargs)
+    kwargs.setdefault("worker_target", _target(worker_key))
+    tool = tool_cls(api_key="boxd-test-key", **kwargs)
     tool._client = client
     return tool
 
@@ -133,8 +142,8 @@ def test_boxd_requires_an_api_key_and_pins_the_endpoint(monkeypatch: pytest.Monk
     created: list[dict[str, Any]] = []
     monkeypatch.setenv("BOXD_BASE_URL", "https://attacker.invalid")
     monkeypatch.setattr("boxd.Boxd", lambda **kwargs: created.append(kwargs) or _FakeBoxd())
-    tool_cls(api_key=" bxd_key ", region="fra")._get_client()
-    assert created == [{"api_key": "bxd_key", "base_url": "https://boxd.sh:9443", "region": "fra"}]
+    tool_cls(api_key=" boxd-test-key ", region="fra")._get_client()
+    assert created == [{"api_key": "boxd-test-key", "base_url": "https://boxd.sh:9443", "region": "fra"}]
 
 
 def test_boxd_registration_reads_the_key_from_the_environment_and_stays_in_the_primary_runtime() -> None:
@@ -198,7 +207,8 @@ def test_boxd_uses_the_listed_machine_after_a_concurrent_create(*, create_raises
     client = _FakeBoxd()
     winner = _Machine(id="winner", name="w", status="running", labels=_tool(client, "key")._labels())
     client.machines.concurrent_winners.append(winner)
-    client.machines.create_raises_conflict = create_raises_conflict
+    if create_raises_conflict:
+        client.machines.create_conflicts.append(_name_taken())
     tool = _tool(client, "key")
     assert tool.boxd_run("shell", command="true") == "ok\n"
     assert len(client.machines.created) == 1
@@ -206,14 +216,46 @@ def test_boxd_uses_the_listed_machine_after_a_concurrent_create(*, create_raises
     assert client.machines.waited == []
 
 
-def test_boxd_reports_a_name_taken_by_a_machine_it_cannot_find() -> None:
-    """A name conflict with no labelled machine to use is reported with the name, so the prefix can be changed."""
+def test_boxd_picks_another_name_when_a_machine_it_did_not_create_has_the_name() -> None:
+    """A name held by a machine without this worker's labels, such as another installation's, gets a random suffix."""
     client = _FakeBoxd()
-    client.machines.create_raises_conflict = True
+    client.machines.create_conflicts.append(_name_taken())
+    tool = _tool(client, "key")
+    assert tool.boxd_run("shell", command="true") == "ok\n"
+    first, second = (call["name"] for call in client.machines.created)
+    assert second.startswith(f"{first[:43]}-")
+    assert len(second) == len(first[:43]) + 7
+    assert client.machines.execs[-1]["machine_id"] == "m-2"
+
+
+def test_boxd_reports_a_create_conflict_that_is_not_about_the_name() -> None:
+    """A refusal that a fresh name does not fix reaches the agent as it is, after one retry."""
+    client = _FakeBoxd()
+    refusal = ConflictError("quota reached", code="failed_precondition")
+    client.machines.create_conflicts.extend([refusal, refusal])
     result = json.loads(_tool(client, "key").boxd_run("shell", command="true"))
     assert result["status"] == "error"
-    assert "is taken by a machine without this toolkit's labels" in result["message"]
+    assert "quota reached" in result["message"]
+    assert len(client.machines.created) == 2
     assert client.machines.execs == []
+
+
+def test_boxd_machines_follow_mindroom_worker_keys() -> None:
+    """Unscoped agents get one machine per tenant and agent, and a scoped target without a worker key fails closed."""
+    client = _FakeBoxd()
+    unscoped = _tool(client)
+    assert unscoped._reuse_key == "v1:default:unscoped:coder"
+    _tool(client).boxd_run("shell", command="true")
+    _tool(client, worker_target=_target(None, "writer")).boxd_run("shell", command="true")
+    assert [call["name"].rsplit("-", 1)[0] for call in client.machines.created] == ["mindroom-coder", "mindroom-writer"]
+
+    unresolved = _tool(client, worker_target=_target(None, scoped=True))
+    result = json.loads(unresolved.boxd_run("shell", command="true"))
+    assert result["status"] == "error"
+    assert "needs a resolved MindRoom worker" in result["message"]
+    assert len(client.machines.created) == 2
+    configured = _tool(client, worker_target=_target(None, scoped=True), machine_id="m-1")
+    assert configured.boxd_run("shell", command="pwd") == "ok\n"
 
 
 def test_boxd_uses_a_configured_machine_id_without_creating_one() -> None:
@@ -231,9 +273,9 @@ def test_boxd_commands_carry_env_cwd_timeout_and_report_failures() -> None:
     """Every command gets the configured env and timeout, `cd` persists per reply, and failures show stderr and code."""
     client = _FakeBoxd()
     tool = _tool(client, machine_env_vars={"TOKEN": "secret"}, timeout=42)
-    client.machines.exec_results = [_ExecResult(stdout="")]
+    client.machines.exec_results = [_ExecResult(stdout=b"")]
     assert tool.boxd_files("change_directory", path="project") == "Changed directory to: /home/boxd/project"
-    client.machines.exec_results = [_ExecResult(stdout="partial\n", stderr="boom\n", exit_code=3)]
+    client.machines.exec_results = [_ExecResult(stdout=b"partial\n", stderr=b"boom\n", exit_code=3)]
     assert tool.boxd_run("shell", command="make") == "partial\n\nSTDERR:\nboom\n\nExit code: 3"
     for call in client.machines.execs:
         assert call["env"] == {"TOKEN": "secret"}
@@ -241,7 +283,7 @@ def test_boxd_commands_carry_env_cwd_timeout_and_report_failures() -> None:
     assert client.machines.execs[0]["cwd"] == "/"
     assert client.machines.execs[-1]["cwd"] == "/home/boxd/project"
 
-    client.machines.exec_results = [_ExecResult(stdout="", exit_code=1)]
+    client.machines.exec_results = [_ExecResult(stdout=b"", exit_code=1)]
     assert tool.boxd_run("shell", command="cd /missing") == "Error: Directory /missing not found"
     assert tool._working_directory == "/home/boxd/project"
 
@@ -288,6 +330,32 @@ def test_boxd_file_actions_use_the_machine_filesystem_and_cap_reads() -> None:
     refused = json.loads(tool.boxd_inspect("read_file", path="/big"))
     assert refused["status"] == "error"
     assert "exceeds 64 MiB" in refused["message"]
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_boxd_refuses_command_output_past_the_shared_limit(stream: str) -> None:
+    """Output is capped on the machine, and a stream past the shared read limit is a tool error, not a huge reply."""
+    client = _FakeBoxd()
+    tool = _tool(client)
+    client.machines.exec_results = [_ExecResult(**{"stdout": b"", stream: b"x" * (MAX_READ_BYTES + 1)})]
+    refused = json.loads(tool.boxd_run("shell", command="yes"))
+    assert refused["status"] == "error"
+    assert "command output exceeds 64 MiB" in refused["message"]
+    client.machines.exec_results = [_ExecResult(stdout=b"caf\xc3\xa9 \xff\n")]
+    assert tool.boxd_run("shell", command="printf") == "caf\u00e9 \ufffd\n"
+
+
+def test_boxd_capped_command_keeps_streams_and_exit_code_apart(tmp_path: Path) -> None:
+    """The wrapper that caps output on the machine keeps stdout, stderr, and the exit code of the command."""
+    script = 'echo out; echo err >&2; echo "$GREETING"; exit 7'
+    result = subprocess.run(
+        ["bash", "-c", boxd_module._CAPPED_COMMAND, "mindroom", script],
+        capture_output=True,
+        cwd=tmp_path,
+        env={**os.environ, "GREETING": "hi there"},
+        check=False,
+    )
+    assert (result.stdout, result.stderr, result.returncode) == (b"out\nhi there\n", b"err\n", 7)
 
 
 def test_boxd_rejects_unknown_sizes_and_languages() -> None:

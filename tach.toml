@@ -17771,6 +17771,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
+    "mindroom.tool_system.worker_routing",
     "mindroom.tools.native_helpers",
     "mindroom.tools.string_mapping",
     "mindroom.logging_config",

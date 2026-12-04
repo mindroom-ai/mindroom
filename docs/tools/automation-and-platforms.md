@@ -188,12 +188,12 @@ Without `machine_id`, the tool finds or creates a machine on the first call of a
 Machines follow the agent's `worker_scope`: without one or with `shared`, each agent has its own machine; with `user`, each requester has one machine for all of their agents; with `user_agent`, each requester has one per agent.
 Changing `machine_labels` or the worker scope makes the tool create a new machine.
 Machines the tool creates are isolated: they cannot reach other machines in the boxd organization and hold no boxd credentials.
-The API key stays in MindRoom, and only `machine_env_vars` reach the machine, with every command.
+The API key stays in MindRoom and is never sent to the machine, and `machine_env_vars` reach every command.
 An idle machine hibernates and the next call wakes it; a stopped machine is started.
 The tool never deletes machines, so delete the ones you no longer need in the boxd console.
 The working directory persists only within one reply, and the next reply starts in `/home/boxd`.
 Change it with `boxd_files(action="change_directory", ...)` or a standalone `boxd_run(action="shell", command="cd <directory>")` call.
-A command still running after `timeout` seconds is stopped, and `boxd_inspect(action="read_file", ...)` refuses files larger than 64 MiB.
+A command still running after `timeout` seconds is stopped, a command or code run whose output is larger than 64 MiB returns an error instead of its output, and `boxd_inspect(action="read_file", ...)` refuses files larger than 64 MiB.
 It fails to load when no API key is available, reporting `boxd API key is required.`
 
 | Option | Type | Default | Notes |
