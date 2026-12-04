@@ -14016,6 +14016,7 @@ depends_on = ["mindroom.desktop.accessibility", "mindroom.desktop.macos_imageio"
 path = "mindroom.desktop.native_config"
 depends_on = [
     "mindroom.desktop.input",
+    "mindroom.desktop.os_safety",
     "mindroom.matrix.device_identity",
     "mindroom.durable_write",
     "mindroom.file_locks",
