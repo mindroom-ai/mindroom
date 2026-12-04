@@ -11,8 +11,9 @@ import nio
 import pytest
 
 import mindroom.tools  # noqa: F401
+from mindroom.agent_descriptions import describe_agent
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.agents import create_agent, describe_agent
+from mindroom.agents import create_agent
 from mindroom.ai import TurnResult
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config

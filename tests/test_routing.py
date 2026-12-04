@@ -14,7 +14,7 @@ import pytest
 
 import mindroom.routing
 import mindroom.thread_utils
-from mindroom.agents import describe_agent
+from mindroom.agent_descriptions import describe_agent
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
