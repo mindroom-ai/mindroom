@@ -1374,7 +1374,7 @@ class MacAccessibilityBackend:
     ) -> ElementActionTarget | None:
         """Perform AXPress when supported, else scroll into view and return a validated center-click target."""
         observed = self._stored_state(app_id, state_id)
-        current, current_index = self._current_action_state(app_id, state_id, element_index)
+        current, current_index = self._current_action_state(app_id, state_id, element_index, allow_dismissed_sheet=True)
         reference = self._validate_element_index(current, current_index)
         self._require_element_enabled(current, current_index)
         element = current.public.elements[current_index]
@@ -1414,6 +1414,7 @@ class MacAccessibilityBackend:
             self._states.pop(observed.public.state_id, None)
             msg = "Accessibility target window title changed; request get_app_state again before acting."
             raise AccessibilityWindowChangedError(msg)
+        self._require_same_attached_sheets(observed, current.attached_sheets)
         element = current.public.elements[current_index]
         if _is_secure_role(element.role, element.subrole):
             msg = "Secure text fields cannot be clicked through fallback coordinates."
@@ -1508,7 +1509,7 @@ class MacAccessibilityBackend:
         if type(pages) is not int or not 1 <= pages <= 10:
             msg = "pages must be between 1 and 10."
             raise AccessibilityError(msg)
-        current, current_index = self._current_action_state(app_id, state_id, element_index)
+        current, current_index = self._current_action_state(app_id, state_id, element_index, allow_dismissed_sheet=True)
         reference = self._validate_element_index(current, current_index)
         self._require_element_enabled(current, current_index)
         scroll_action = _AX_SCROLL_PAGE_ACTIONS[direction]
@@ -1526,6 +1527,7 @@ class MacAccessibilityBackend:
                 raise AccessibilityActionOutcomeUnknownError(msg)
             else:
                 return None
+        self._require_same_attached_sheets(self._stored_state(app_id, state_id), current.attached_sheets)
         element = current.public.elements[current_index]
         ax_scroll_sent = False
         if "AXScrollToVisible" in element.actions and (
@@ -1561,7 +1563,7 @@ class MacAccessibilityBackend:
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Invoke native ``AXScrollToVisible`` on one validated element."""
-        current, current_index = self._current_action_state(app_id, state_id, element_index)
+        current, current_index = self._current_action_state(app_id, state_id, element_index, allow_dismissed_sheet=True)
         reference = self._validate_element_index(current, current_index)
         self._require_element_enabled(current, current_index)
         self._check_ax_dispatch(current, is_interrupted=is_interrupted)
@@ -2247,6 +2249,7 @@ class MacAccessibilityBackend:
             state_id,
             element_index,
             allow_value_change=allow_value_change,
+            allow_dismissed_sheet=True,
         )
         reference = self._writable_value_target(current, current_index)
         element = current.public.elements[current_index]
@@ -2278,7 +2281,7 @@ class MacAccessibilityBackend:
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Perform only an action present in the fresh element's advertised action list without raising."""
-        current, current_index = self._current_action_state(app_id, state_id, element_index)
+        current, current_index = self._current_action_state(app_id, state_id, element_index, allow_dismissed_sheet=True)
         reference = self._advertised_action_target(current, current_index, action)
         self._check_ax_dispatch(current, is_interrupted=is_interrupted)
         error = self._services.AXUIElementPerformAction(reference, action)
@@ -2332,6 +2335,7 @@ class MacAccessibilityBackend:
         element_index: int,
         *,
         allow_value_change: bool = False,
+        allow_dismissed_sheet: bool = False,
     ) -> tuple[_StoredMacState, int]:
         observed = self._stored_state(app_id, state_id)
         application = observed.application
@@ -2349,7 +2353,7 @@ class MacAccessibilityBackend:
         except AccessibilityError:
             self._states.pop(state_id, None)
             raise
-        if current.attached_sheets:
+        if not allow_dismissed_sheet or current.attached_sheets:
             self._require_same_attached_sheets(observed, current.attached_sheets)
         reference = self._validate_element_index(observed, element_index)
         matching_indexes = [index for index, candidate in enumerate(current.references) if candidate == reference]

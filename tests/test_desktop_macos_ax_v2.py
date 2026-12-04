@@ -23,6 +23,7 @@ from mindroom.desktop.accessibility import (
     AccessibilityElement,
     AccessibilityError,
     AccessibilityState,
+    AccessibilityWindowChangedError,
     DesktopRect,
     KeyboardTarget,
     MacAccessibilityBackend,
@@ -979,10 +980,16 @@ def test_native_press_checks_current_sheet_before_dispatch(monkeypatch: pytest.M
         assert services.performed_actions == [("button", "AXPress")]
 
 
-def test_native_press_allows_main_window_control_after_sheet_dismissal() -> None:
-    """A dismissed sheet does not invalidate semantic actions on the still-pinned main window."""
+@pytest.mark.parametrize("fallback", ["click", "wheel"])
+def test_sheet_dismissal_allows_native_press_but_not_coordinate_fallback(fallback: str) -> None:
+    """Native AXPress may use the old state, but a coordinate fallback must refuse."""
     backend, services, _ = _batched_backend()
     window = services.attributes["window-1"]
+    services.attributes["button"].update(
+        role="AXRow",
+        position=SimpleNamespace(x=100, y=120),
+        size=SimpleNamespace(width=200, height=30),
+    )
     services.attributes["modal"] = {"role": "AXSheet"}
     window["children"] = UserList(["button", "modal"])
     state = backend.get_app_state(APP_ID)
@@ -990,8 +997,36 @@ def test_native_press_allows_main_window_control_after_sheet_dismissal() -> None
     button = next(element for element in state.elements if element.name == "Save")
 
     window["children"] = UserList(["button"])
-    backend.perform_action(APP_ID, state.state_id, button.index, "AXPress")
+    assert backend.click_element(APP_ID, state.state_id, button.index) is None
+    if fallback == "click":
+        with pytest.raises(AccessibilityWindowChangedError, match="window sheet changed"):
+            backend.click_element(APP_ID, state.state_id, button.index, require_fallback=True)
+    else:
+        with pytest.raises(AccessibilityWindowChangedError, match="window sheet changed"):
+            backend.scroll_element(APP_ID, state.state_id, button.index, "down", 1)
     assert services.performed_actions == [("button", "AXPress")]
+
+
+@pytest.mark.parametrize("action", ["select_text", "prepare_typing", "prepare_element_keypress"])
+def test_sheet_dismissal_refuses_text_actions_before_focus_changes(action: str) -> None:
+    """Do not make the window main or focus the target before refusing a stale sheet observation."""
+    backend, services, _ = _batched_backend()
+    window = services.attributes["window-1"]
+    window["children"] = UserList(["editor", "modal"])
+    services.attributes["modal"] = {"role": "AXSheet"}
+    services.attributes["editor"] = {"role": "AXTextArea", "title": "Notes", "value": "draft", "enabled": True}
+    services.settable_attributes["editor"] = {"value", "focused", "AXSelectedTextRange"}
+    state = backend.get_app_state(APP_ID)
+    editor = next(element for element in state.elements if element.name == "Notes")
+    assert state.has_attached_sheet
+
+    window["children"] = UserList(["editor"])
+    services.set_attribute_calls.clear()
+    args = {"start": 0, "end": 1} if action == "select_text" else {}
+    with pytest.raises(AccessibilityWindowChangedError, match="window sheet changed"):
+        getattr(backend, action)(APP_ID, state.state_id, editor.index, **args)
+    assert not services.set_attribute_calls
+    assert services.focused_element is None
 
 
 def test_native_scroll_checks_for_a_sheet_between_pages() -> None:
